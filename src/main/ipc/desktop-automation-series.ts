@@ -2557,7 +2557,26 @@ export function createDesktopAutomationSeries(options: {
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
       productionOrder: item.productionOrder, story: item.story,
     });
+    let storyEvidenceToken: string | undefined;
+    let boundIdentityIds: string[] | undefined;
+    if (command.storyEvidencePin) {
+      // A single scoped declaration/binding snapshot spans the two requested
+      // story times. A caller must not mix current and older queries if this
+      // metadata changes while the existing query observes saved projects.
+      const requested = new Set(command.identityIds!);
+      const proof = (entry: Series) => fingerprint({
+        episodes: entry.episodes, bindings: entry.bindings.filter(row => requested.has(row.identityId)),
+        facts: entry.facts.filter(row => requested.has(row.context.identityId)),
+      });
+      const captured = proof(series);
+      const latest = await latestPerformanceSeries(series.id);
+      if (!latest || proof(latest) !== captured) return reject('The scoped story evidence changed; query again.');
+      storyEvidenceToken = captured;
+      boundIdentityIds = [...new Set(series.bindings.filter(row => row.episodeId === command.episodeId && requested.has(row.identityId))
+        .map(row => row.identityId))];
+    }
     return ok({
+      ...(storyEvidenceToken && { storyEvidenceToken, boundIdentityIds }),
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
       ...(habit && { habit: { key: command.habitKey, status: habitContextCurrent ? habit.status : 'opening-unverified',

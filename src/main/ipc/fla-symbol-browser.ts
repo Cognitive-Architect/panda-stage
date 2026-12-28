@@ -358,11 +358,13 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const files = links && actor ? new Set([...links.values()].filter(link => link.label === actor.label).map(link => link.file)) : undefined;
         const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: files ? undefined : operation.relativePath,
           scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', detail: 'full',
-          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset }] }, signal, index, pictures.shelf, files);
+          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset, purpose: operation.purpose }] }, signal, index, pictures.shelf, files);
         const matches = ActorGroups.parse(data(result)).roles[0]?.groups.filter(({ choices }) => {
-          const item = choices[0]?.nextCommand.params;
-          return choices[0]?.libraryItemName === operation.libraryItemName && item?.expectedSource === operation.sourceVersion &&
-            item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
+          return choices.some(choice => {
+            const item = choice.nextCommand.params;
+            return choice.libraryItemName === operation.libraryItemName && item.expectedSource === operation.sourceVersion &&
+              item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
+          });
         });
         if (matches?.length !== 1) throw Error('来源已变化或未找到对应造型，请重新搜索。');
         const profile = matches[0]!.profile;

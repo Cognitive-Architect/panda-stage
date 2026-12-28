@@ -309,6 +309,7 @@ const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const ArsenalProfileSchema = z.strictObject({
   kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), recordedAssignment: z.literal(true).optional(),
   selectedAssignmentVerified: z.literal(true).optional(), total: z.int().positive(),
+  purpose: z.enum(['same','variant']).optional(), rankingBasis: z.enum(['exact-selected-first','different-author-name-first']).optional(),
   items: z.array(Candidate.extend({ variant: z.string(), parts: z.array(z.string()).optional() })).max(24),
   next: z.int().nonnegative().nullable(),
 });
@@ -366,7 +367,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('inspection-handoff'), batchId: z.uuid(), coverId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
-    includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
+    includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional(), purpose: z.enum(['same','variant']).optional() }),
   z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), pathFilter: z.string().trim().max(260).optional(), text: z.string().trim().min(1).max(260).optional(),

@@ -2070,7 +2070,7 @@ export async function startDesktopAutomation(options: {
             .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
           return { ok: true, data: { ...exact.data, exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
         })()
-          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
+          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity)
           : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf, jobs)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
           : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview);

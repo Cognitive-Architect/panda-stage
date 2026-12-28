@@ -20,6 +20,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
   const [deep, setDeep] = useState(!!anchor.location && anchor.location !== 'stage');
   const [actor, setActor] = useState<ArsenalProfile>();
   const [offset, setOffset] = useState(0);
+  const [purpose, setPurpose] = useState<'same' | 'variant'>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [details, setDetails] = useState(false);
@@ -37,7 +38,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
     const { code, relativePath, sourceVersion, archiveEntry, libraryItemName } = anchor;
     setLoading(true);
     setError('');
-    void invoke({ kind: 'profile', code, relativePath, sourceVersion, libraryItemName, archiveEntry, offset, includeLibrary: deep })
+    void invoke({ kind: 'profile', code, relativePath, sourceVersion, libraryItemName, archiveEntry, offset, includeLibrary: deep, ...(purpose && { purpose }) })
       .then(result => {
         if (!alive || result?.kind !== 'profile') return;
         setActor(old => !offset || !old ? result : { ...result, items: [...old.items, ...result.items] });
@@ -45,7 +46,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         if (alive) setError(reason instanceof Error ? reason.message : '未能读取档案。');
       }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [anchor, deep, invoke, offset]);
+  }, [anchor, deep, invoke, offset, purpose]);
 
   useEffect(() => {
     if (!actor || !root.current) return;
@@ -87,6 +88,11 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         icon={<ArrowLeft size={16} />} onClick={onClose} />
       <strong className="arsenal-caption" title={actor?.recordedAssignment ? (actor.assigned ? '手动归组 · 所选原件已核对 · ' : actor.selectedAssignmentVerified ? '所选原件已核对；其余历史归组需核对现版本 · ' : '历史归组需核对现版本 · ') + actor.label : actor?.label}>
         {actor?.recordedAssignment ? actor.label + (actor.assigned ? '' : '（历史归组，需核对现版本）') : actor?.label.split('/').pop() || anchor.libraryItemName}</strong>
+      <select aria-label="造型排序目的" disabled={busy || loading} value={purpose ?? 'same'} onChange={event => {
+        setPurpose(event.currentTarget.value as 'same' | 'variant'); setOffset(0); setActor(undefined); setHover(undefined);
+      }}>
+        <option value="same">原造型优先</option><option value="variant">不同原名造型优先</option>
+      </select>
       <IconButton aria-label="悬停试播造型" aria-pressed={motion.enabled} title="悬停试播"
         icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'}
         onClick={() => { setHover(undefined); motion.toggle(); }} />
@@ -97,6 +103,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         variant="secondary" onClick={() => setDetails(!details)} />
     </div>
 
+    {actor?.rankingBasis && <small>{actor.rankingBasis === 'exact-selected-first' ? '已选原件优先' : '同组不同作者原名优先，身份和动作仍需核对'}</small>}
     {details && <div className="arsenal-actor-details">
       <strong>{selected?.libraryItemName ?? anchor.libraryItemName}</strong>
       <div>{[anchor.relativePath, anchor.archiveEntry].filter(Boolean).join(' › ')}</div>

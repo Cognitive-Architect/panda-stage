@@ -2091,9 +2091,14 @@ const CastRole = z.strictObject({
   performanceBeats: z.array(z.strictObject({ phrase: CastTerms.element, orientation: z.enum(['front', 'back', 'side', 'left-side', 'right-side']).optional() })).min(1).max(12).optional(),
   lock: z.string().regex(/^#?[a-f0-9]{8}$/iu).optional(),
   profileOffset: z.int().nonnegative().optional(),
+  purpose: z.enum(['same', 'explore', 'variant', 'continue']).optional(),
+  continuityIdentityId: z.string().min(1).max(128).optional(),
 }).refine(role => !!(role.must || role.any || role.beats || role.performanceBeats || role.lock),
   'Provide positive name conditions, beats, or a selected code.')
-  .refine(role => !(role.beats && role.performanceBeats), 'Use either plain or structured performance beats.');
+  .refine(role => !(role.beats && role.performanceBeats), 'Use either plain or structured performance beats.')
+  .refine(role => (role.purpose !== 'same' && role.purpose !== 'variant' || !!role.lock) &&
+    (role.purpose !== 'explore' || !role.lock) && (role.purpose === 'continue') === !!role.continuityIdentityId,
+  'Same/variant requires a selected code; exploration must not lock one actor; continuation requires an explicit series identity.');
 
 // A renderer can only request a native picker. Absolute destinations stay
 // on the trusted desktop command boundary.
@@ -2152,9 +2157,13 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
     scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().trim().min(1).max(32_767).optional(),
     roles: z.array(CastRole).min(1).max(16), limit: z.int().min(1).max(12).optional(),
+    continuityContext: z.strictObject({ seriesId: z.string().min(1).max(128), episodeId: z.string().min(1).max(128),
+      openingShotId: z.string().min(1).max(128), storyTime: TimeMsSchema, priorStoryTime: TimeMsSchema.optional(),
+    }).refine(context => context.priorStoryTime === undefined || context.priorStoryTime < context.storyTime).optional(),
     detail: z.enum(['summary', 'standard', 'full']).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
-  }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length, 'Use unique role labels.'),
+  }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length &&
+    !!c.continuityContext === c.roles.some(role => role.purpose === 'continue'), 'Use unique role labels and explicit context only for continuation.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
     flaCandidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12).optional(),
     search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,
