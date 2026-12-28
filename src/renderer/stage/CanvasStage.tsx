@@ -1,20 +1,19 @@
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import { useLayoutEffect, useRef, useState } from 'react';
-import type Konva from 'konva';
 import { calculateViewportTransform } from '../../domain';
 import type { CameraView, EvaluatedShot, Project, SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
 import type { StageAssetUrlMap } from '../../shared/stage/render-model';
 import type { DirectExportViewport } from '../../shared/stage/direct-export-viewport';
 import type { LayerEffectPreview } from './LayerEffectPreview';
-import { StageRenderer } from './StageRenderer';
+import { StageRenderer, type StageReadiness } from './StageRenderer';
 import {
   previewDiagnosticNow,
   recordPreviewDuration,
 } from './previewDiagnostics';
 import type { StageImageResourceFailure } from './stageImageResourceSession';
 
-interface CanvasStageProps {
+type CanvasStageProps = StageReadiness & {
   project: Project;
   evaluatedShot: EvaluatedShot;
   assetUrls: StageAssetUrlMap;
@@ -24,7 +23,6 @@ interface CanvasStageProps {
   captions?: readonly ActiveSubtitleCaption[];
   overlayCaptions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
-  onReady?: (stage: Konva.Stage) => void;
   onDisplayReady?: () => void;
   onError?: (error: Error) => void;
   onImageResourceFailure?: (failure: StageImageResourceFailure) => void;
@@ -32,14 +30,13 @@ interface CanvasStageProps {
   degraded?: boolean;
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
-  preferDirectCanvas?: boolean;
   solidClear?: boolean;
   stageSize?: { width: number; height: number };
   directOutput?: DirectExportViewport;
   dirtyRectScope?: string;
   previewDirtyRectScope?: string;
   layerEffectPreview?: LayerEffectPreview;
-}
+};
 
 export function CanvasStage(props: CanvasStageProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();

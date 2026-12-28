@@ -17,7 +17,7 @@ import {
   type DirectCanvas2D,
   type DirectCanvasSurface,
 } from './effectsDirectCanvas';
-import { CachedSubtitlePainter } from './subtitleDirectCanvas';
+import { CachedSubtitlePainter, textBaselineOffset } from './subtitleDirectCanvas';
 
 export interface DirectPaintFrameOptions {
   readonly camera?: CameraView | null;
@@ -453,9 +453,9 @@ export class DirectStagePainter {
       ctx.save();
       ctx.font = '24px "Segoe UI", sans-serif';
       ctx.fillStyle = '#e3e7ed';
-      ctx.textBaseline = 'middle';
+      ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'left';
-      ctx.fillText('PANDA STAGE · 1920 × 1080', 42, 48);
+      ctx.fillText('PANDA STAGE · 1920 × 1080', 42, 36 + textBaselineOffset(ctx, 24));
       ctx.restore();
     }
   }
@@ -526,6 +526,11 @@ export class DirectStagePainter {
       (visibleParts.length > 1 && render.opacity < 1);
 
     if (needsLocalCache) {
+      // A first decode does not replace an existing bitmap. Never cache a partial composite.
+      if (visibleParts.some(part => !this.hasAsset(part.asset.id))) {
+        ctx.restore();
+        return;
+      }
       const bounds = pinWarp ? pinWarpMeshDrawBounds(pinWarp) : layer.visual.combinedLocalBounds;
       const cacheKey = buildLocalEffectsCacheKey(layer, pinWarp);
       const cached = this.effectsPool.renderAndCacheLocal(cacheKey, bounds, fx, (localCtx) => {

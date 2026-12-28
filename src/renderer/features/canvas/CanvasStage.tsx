@@ -189,6 +189,7 @@ import {
   buildEditorTemporalCanvasModel,
   evaluateEditorCanvasShot,
 } from './editorTemporalCanvasModel';
+import { useInteractivePaint } from '../../stage/direct-painter/useInteractivePaint';
 import { DirectStagePainter } from '../../stage/direct-painter/DirectStagePainter';
 import { buildEditorDirectStagePlan } from './editorDirectStageModel';
 import { visualAssetIds } from './temporalVisualContinuity';
@@ -487,7 +488,6 @@ export function CanvasStage({
   const konvaArtworkCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const directCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const directPainterRef = useRef<DirectStagePainter | null>(null);
-  const directFontsReadyHandledRef = useRef<Promise<FontFaceSet> | null>(null);
   const prevDirectPlaybackActiveRef = useRef(false);
   const directCanvasSupportedRef = useRef<boolean | null>(null);
   if (directCanvasSupportedRef.current === null) {
@@ -3022,9 +3022,10 @@ export function CanvasStage({
       selectedStageLayer?.layer.contactMarks &&
       selectedStageLayer.layer.contactMarks.length > 0,
   );
+  const { paint, failed } = useInteractivePaint(`${projectInstanceId}:${currentShotId}`);
   const directPlaybackEligible = Boolean(
     (playbackActive || timelineScrubbing) &&
-      directCanvasSupportedRef.current &&
+      !failed && directCanvasSupportedRef.current &&
       snapshot &&
       shot &&
       stageModel &&
@@ -3104,7 +3105,7 @@ export function CanvasStage({
       directCanvas.dataset.stageContent = 'true';
       const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
       painter.syncBorrowedAssets(directStagePlan.borrowedImages);
-      painter.paintFrame(directCanvas, directStagePlan.model, {
+      paint(painter, directCanvas, directStagePlan.model, {
         camera: displayCamera ?? null,
         backgroundColor: displayCamera ? 'black' : '#111914',
         pixelRatio: directPixelRatio,
@@ -3118,37 +3119,7 @@ export function CanvasStage({
       }
     }
     prevDirectPlaybackActiveRef.current = directPlaybackActive;
-  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera]);
-  useEffect(() => {
-    if (
-      !directPlaybackActive ||
-      activeCaptions.length === 0 ||
-      typeof document === 'undefined' ||
-      !document.fonts?.ready ||
-      document.fonts.status === 'loaded' ||
-      directFontsReadyHandledRef.current === document.fonts.ready
-    ) {
-      return;
-    }
-    const readyPromise = document.fonts.ready;
-    directFontsReadyHandledRef.current = readyPromise;
-    let cancelled = false;
-    void readyPromise.then(() => {
-      if (cancelled || !directCanvasRef.current || !directPainterRef.current || !directStagePlan) {
-        return;
-      }
-      directPainterRef.current.clearCaches(true);
-      directPainterRef.current.paintFrame(directCanvasRef.current, directStagePlan.model, {
-        camera: displayCamera ?? null,
-        backgroundColor: displayCamera ? 'black' : '#111914',
-        pixelRatio: directPixelRatio,
-        captions: activeCaptions,
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera]);
+  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, paint]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}

@@ -71,9 +71,10 @@ describe('Phase D3: StageRenderer DirectStagePainter opt-in seam', () => {
     vi.restoreAllMocks();
   });
 
-  function installImmediateImageAndCanvasMocks() {
+  function installImmediateImageAndCanvasMocks(failTarget = false) {
     const ctx = createMock2dContext();
-    HTMLCanvasElement.prototype.getContext = vi.fn(function (contextId: string) {
+    HTMLCanvasElement.prototype.getContext = vi.fn(function (this: HTMLCanvasElement, contextId: string) {
+      if (failTarget && this.dataset.stageDirectCanvas) return null;
       return contextId === '2d' ? (ctx as unknown as CanvasRenderingContext2D) : null;
     }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
 
@@ -159,14 +160,85 @@ describe('Phase D3: StageRenderer DirectStagePainter opt-in seam', () => {
     expect(rendererEl?.dataset.layerRenderJson).toBeTruthy();
     expect(rendererEl?.dataset.layerVisualStateJson).toBeTruthy();
     expect(ctx.drawImage).toHaveBeenCalled();
-    expect(ctx.fillText).toHaveBeenCalledWith('PANDA STAGE · 1920 × 1080', 42, 48);
+    expect(ctx.fillText).toHaveBeenCalledWith('PANDA STAGE · 1920 × 1080', 42, 54);
     expect(onError).not.toHaveBeenCalled();
     expect(onReady).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledWith(directCanvas);
     expect(onDisplayReady).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it.each(['#000000', '#ff0000'])('paints the opaque subtitle background %s', async (backgroundColor) => {
+    const { ctx } = installImmediateImageAndCanvasMocks();
+    const colors: string[] = [];
+    ctx.fill.mockImplementation(() => colors.push(ctx.fillStyle));
+    const root = createRoot(document.createElement('div'));
+    const project = buildProject();
+    try {
+      await act(async () => root.render(React.createElement(StageRenderer, {
+        project,
+        evaluatedShot: evaluateShotAtTime(project.shots[0]!, 0, project),
+        assetUrls: Object.fromEntries(project.assets.map(a => [a.id, `blob:${a.id}`])),
+        caption: '字幕',
+        captionStyle: { ...project.subtitleStyles[0]!, backgroundColor },
+        preferDirectCanvas: true,
+      })));
+      expect(colors).toContain(backgroundColor);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('shows the Konva artwork if the target canvas has no 2D context after a successful probe', async () => {
+    installImmediateImageAndCanvasMocks(true);
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    const project = buildProject();
+    const onReady = vi.fn();
+    try {
+      await act(async () => root.render(React.createElement(StageRenderer, {
+        project,
+        evaluatedShot: evaluateShotAtTime(project.shots[0]!, 0, project),
+        assetUrls: Object.fromEntries(project.assets.map(a => [a.id, `blob:${a.id}`])),
+        caption: null,
+        onReady,
+        preferDirectCanvas: true,
+      })));
+      expect(host.querySelector('[data-stage-direct-canvas]')).toBeNull();
+      expect(host.querySelector('.konvajs-content canvas')).toBeTruthy();
+      expect(onReady.mock.lastCall?.[0].getLayers()).toHaveLength(1);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('redraws the current subtitle when fonts finish loading across a frame change', async () => {
+    const { ctx } = installImmediateImageAndCanvasMocks();
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts');
+    let finish!: () => void;
+    const fonts = { status: 'loading', ready: new Promise<void>(resolve => { finish = resolve; }) };
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fonts });
+    const root = createRoot(document.createElement('div'));
+    const project = buildProject();
+    const assetUrls = Object.fromEntries(project.assets.map(a => [a.id, `blob:${a.id}`]));
+    const render = (time: number, caption: string) => act(async () => root.render(React.createElement(StageRenderer, {
+      project, assetUrls, caption, preferDirectCanvas: true, showStageLabel: false,
+      evaluatedShot: evaluateShotAtTime(project.shots[0]!, time, project),
+    })));
+    try {
+      await render(0, '旧字幕');
+      await render(500, '新字幕');
+      ctx.fillText.mockClear();
+      await act(async () => { fonts.status = 'loaded'; finish(); });
+      expect(ctx.fillText.mock.calls.map(([text]) => text)).toEqual(['新字幕']);
+    } finally {
+      await act(async () => root.unmount());
+      if (originalFonts) Object.defineProperty(document, 'fonts', originalFonts);
+      else Reflect.deleteProperty(document, 'fonts');
+    }
   });
 
   it('stays on Konva fallback when preferDirectCanvas is false or when an unsupported feature is present', async () => {

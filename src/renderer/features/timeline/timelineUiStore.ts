@@ -719,14 +719,6 @@ export function useTimelineCurrentTime(): number {
   return useSyncExternalStore(timelineUiStore.subscribeTime, timelineUiStore.getCurrentTime, timelineUiStore.getCurrentTime);
 }
 
-export function useTimelineScrubbing(): boolean {
-  return useSyncExternalStore(
-    timelineUiStore.subscribeSettings,
-    () => timelineUiStore.getSettings().scrubbing,
-    () => timelineUiStore.getSettings().scrubbing,
-  );
-}
-
 export function useTimelineSettings(): Omit<TimelineUiState, 'currentTimeMs'> {
   return useSyncExternalStore(timelineUiStore.subscribeSettings, timelineUiStore.getSettings, timelineUiStore.getSettings);
 }
