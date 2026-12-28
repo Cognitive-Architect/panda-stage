@@ -2,12 +2,13 @@
 // pnpm exec vitest run --config vitest.integration.config.ts tests/integration/arsenal-2480-regressions.test.ts
 // All files and databases belong to disposable test profiles.
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as windowsVolume from '../../src/main/services/windows-volume';
+import { createArsenalStorage } from '../../src/main/services/arsenal-storage';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 
@@ -465,4 +466,84 @@ it('P7 previews each paged knowledge source with explicit separate rights and no
     expect(missing.knowledge?.pending).toBe(1);
     expect(missing.sourceVersion).toBe(present.sourceVersion);
   } finally { await b.close(); await a.close(); }
+});
+
+it.each(['marker', 'settings', 'database-truncate', ...(process.platform === 'win32' ? [] : ['database-replace'])])(
+  'does not restore a selected Director dossier through a migrated store after %s changes during the native source probe', async invalidation => {
+  const a = await fixture(), b = await fixture();
+  const probe = vi.mocked(windowsVolume.queryWindowsFileAvailability);
+  const normalProbe = probe.getMockImplementation()!;
+  let movedShelf: ReturnType<typeof createArsenalShelf> | undefined;
+  try {
+    const name = '道具.png', source = path.join(a.root, name), target = path.join(b.destination, name);
+    await writeFile(source, 'same prop bytes'); await writeFile(target, 'same prop bytes');
+    const anchor = await identity(a.root, name), destinationAnchor = await identity(b.destination, name);
+    const record = { type: 'material-dossier-record', entry: { field: 'usage', value: '第一用途' }, basis: 'observed', note: '原观察' } as const;
+    await a.shelf.run(a.root, { ...record, anchor, category: 'prop' }, 'director');
+    const first = await a.shelf.run(a.root, { type: 'material-dossier', anchor, category: 'prop' }, 'director');
+    if (first.kind !== 'material-dossier') throw Error('missing source dossier');
+    await a.shelf.run(a.root, { ...record, anchor, category: 'prop', priorId: first.fields.find(row => row.field === 'usage')!.current!.id,
+      entry: { field: 'usage', value: '第二用途' } }, 'director');
+    const backup = path.join(a.profile, 'selected.arsenal');
+    await a.shelf.transfer(a.root, { type: 'backup', file: backup, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    await b.shelf.setAgentAccess(b.destination, { level: 1 });
+    b.shelf.close();
+    const newStorage = path.join(b.profile, 'moved'); await mkdir(newStorage);
+    const initial = await createArsenalStorage(b.profile);
+    await initial.changeDurable('knowledge', b.root, newStorage);
+    const moved = await createArsenalStorage(b.profile);
+    movedShelf = createArsenalShelf(moved.knowledgeDirectory, async s => Buffer.from(s, 'base64'), undefined, undefined, moved.assertKnowledgeDirectory);
+    await moved.bindKnowledgeDatabase(movedShelf.openDatabase);
+    const restore = { type: 'restore', file: backup, includeKnowledge: true, knowledgeOnly: true } as const;
+    const discovered = await movedShelf.transfer(b.destination, restore);
+    const selected = { ...restore, knowledgeDossierIds: [discovered.knowledgeDossiers!.samples[0]!.id] };
+    const preview = await movedShelf.transfer(b.destination, selected);
+    const apply = { ...selected, apply: true, expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion };
+    const databasePath = path.join(moved.knowledgeDirectory, 'arsenal-choices-v1.sqlite');
+    const victim = invalidation === 'marker' ? path.join(moved.knowledgeDirectory, '.panda-arsenal-data.json')
+      : invalidation === 'settings' ? path.join(b.profile, 'arsenal-cache-settings-v1.json') : databasePath;
+    const held = victim + '.held';
+    const oldBytes = await readFile(victim);
+    let triggered = false;
+    probe.mockImplementation(async (file, signal) => {
+      if (!triggered && path.resolve(file) === target) {
+        triggered = true;
+        if (invalidation === 'database-truncate') await writeFile(victim, '');
+        else {
+          await rename(victim, held);
+          // Same real path and exact bytes, but different native SQLite
+          // identity. POSIX permits renaming an already-open database.
+          if (invalidation === 'database-replace') await writeFile(victim, oldBytes);
+        }
+      }
+      return normalProbe(file, signal);
+    });
+    try {
+      await expect(movedShelf.transfer(b.destination, apply, undefined, 'director')).rejects.toThrow('本机知识资料位置或文件已变化');
+      expect(triggered).toBe(true);
+      if (invalidation === 'database-truncate') expect((await lstat(victim)).size).toBe(0);
+      else expect(await readFile(held)).toEqual(oldBytes);
+    } finally {
+      probe.mockImplementation(normalProbe);
+      if (triggered) {
+        if (invalidation === 'database-truncate') {
+          // Reconstitute the original disposable fixture, then close the
+          // native handle. No recovery mutates the user's actual library.
+          await writeFile(victim, oldBytes);
+        } else {
+          if (invalidation === 'database-replace') await rm(victim);
+          await rename(held, victim);
+        }
+      }
+      movedShelf.close(); movedShelf = undefined;
+    }
+    const reopened = await createArsenalStorage(b.profile);
+    movedShelf = createArsenalShelf(reopened.knowledgeDirectory, async s => Buffer.from(s, 'base64'), undefined, undefined, reopened.assertKnowledgeDirectory);
+    await reopened.bindKnowledgeDatabase(movedShelf.openDatabase);
+    const unchanged = await movedShelf.run(b.destination, { type: 'material-dossier', anchor: destinationAnchor, category: 'prop' }, 'director');
+    expect(unchanged).toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ field: 'usage', history: [] })]) });
+    const next = await movedShelf.transfer(b.destination, selected);
+    expect((await movedShelf.transfer(b.destination, { ...selected, apply: true, expectedSourceVersion: next.sourceVersion,
+      expectedDestinationVersion: next.destinationVersion })).knowledge).toMatchObject({ added: 2 });
+  } finally { probe.mockImplementation(normalProbe); movedShelf?.close(); await b.close(); await a.close(); }
 });

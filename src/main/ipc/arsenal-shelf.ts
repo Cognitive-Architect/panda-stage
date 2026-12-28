@@ -53,6 +53,15 @@ async function reduce(pngBase64: string) {
 export function createArsenalShelf(userData: string, thumbnail = reduce,
   relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier, assertDirectory: () => void = () => undefined) {
   let handle: DatabaseSync | undefined;
+  // Capture the actual SQLite file after initialization. Directory/marker
+  // ownership alone cannot authorize a detached or replaced native handle.
+  let handleFileIdentity: string | undefined;
+  const databaseFile = path.join(userData, 'arsenal-choices-v1.sqlite');
+  const databaseWitness = () => {
+    const info = lstatSync(databaseFile, { bigint: true, throwIfNoEntry: false });
+    if (!info?.isFile() || info.nlink !== 1n || info.size < 100n) throw Error('本机知识资料不完整。');
+    return { identity: [info.dev, info.ino, info.birthtimeNs].join(':'), size: info.size };
+  };
   // The existing single-step shelf Undo needs only a short-lived Main-owned
   // receipt of the exact peer labels. Never accept caller-supplied old labels.
   // Actor history remains the durable record of every forward/reverse change.
@@ -153,6 +162,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       // shelf with thousands of cards. Browsing still works without the index.
       try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor')); CREATE INDEX IF NOT EXISTS choices_actor_source ON choices(root, ${actorTargetExpression}, ${actorIdentity});`); }
       catch { /* Fall back to scanning existing records. */ }
+      handleFileIdentity = databaseWitness().identity;
       handle = db;
       return db;
     } catch (e) { db.close(); throw e; }
@@ -649,20 +659,33 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
     return Buffer.from(row.image).toString('base64');
   }
-  const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal,
-    source: 'agent' | 'director' = 'director') =>
-    transferShelf(database(), root, action, signal, source === 'agent' && (action.apply || action.includeKnowledge)
+  const transfer = async (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal,
+    source: 'agent' | 'director' = 'director') => {
+    const db = database();
+    let minimumBytes = 0n;
+    const assertStore = () => {
+      try {
+        assertDirectory();
+        const current = databaseWitness();
+        if (handle !== db || handleFileIdentity !== current.identity || current.size < minimumBytes)
+          throw Error('本机知识资料已变化。');
+        minimumBytes = current.size;
+      } catch { throw new ShelfNotice('本机知识资料位置或文件已变化，操作停止；请找回原资料后重新核对。'); }
+    };
+    assertStore();
+    return transferShelf(db, root, action, signal, source === 'agent' && (action.apply || action.includeKnowledge)
       ? (file, covers, subtree) => {
         // Check the lexical and separately resolved canonical names supplied
         // by the transfer owner; never resolve a cloud leaf just for permission.
         if (!access.canOperateLexical(file, 5, undefined, subtree) ||
             covers && !mayPreviewPath(file, subtree, true))
           throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
-      } : undefined);
+      } : undefined, assertStore);
+  };
   return { ...access, openDatabase: () => { database(); }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
       materialDetached(database(), await openLibraryRoot(directory), source, companion),
-    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { actorUndo.clear(); handle?.close(); handle = undefined; } };
+    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { actorUndo.clear(); handle?.close(); handle = undefined; handleFileIdentity = undefined; } };
 }

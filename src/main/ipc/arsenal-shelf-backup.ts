@@ -65,7 +65,8 @@ export function shelfSnapshotVersion(records: ShelfRecords, signal: AbortSignal,
 // A line holds one independent choice and its small PNG. A partial write
 // leaves every preceding complete record readable. No database or source paths.
 export async function backupShelf(records: ShelfRecords, knowledge: readonly PortableKnowledge[], action: Extract<ArsenalTransfer, { type: 'backup' }>,
-  report: ArsenalTransferReport, signal: AbortSignal, authorize?: ShelfTransferAuthorization): Promise<ArsenalTransferReport> {
+  report: ArsenalTransferReport, signal: AbortSignal, authorize?: ShelfTransferAuthorization, assertStore?: () => void): Promise<ArsenalTransferReport> {
+  assertStore?.();
   checkFile(action.file);
   authorize?.(action.file);
   // Resolve only the containing directory of a new backup; the exclusive
@@ -73,7 +74,7 @@ export async function backupShelf(records: ShelfRecords, knowledge: readonly Por
   const parent = authorize ? await realpath(path.dirname(action.file)) : undefined;
   const outputPath = parent ? path.join(parent, path.basename(action.file)) : action.file;
   const check = () => {
-    signal.throwIfAborted(); authorize?.(action.file); authorize?.(outputPath);
+    signal.throwIfAborted(); assertStore?.(); authorize?.(action.file); authorize?.(outputPath);
     if (parent && realpathSync.native(path.dirname(action.file)) !== parent)
       throw new ShelfNotice('保存位置已变化，停止备份；已完成记录可保留。');
   };
@@ -185,7 +186,8 @@ function parseRecord(raw: object, includeHistory: boolean, report?: NonNullable<
 
 export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'restore' }>, report: ArsenalTransferReport,
   signal: AbortSignal, copy: (items: AsyncIterable<ShelfRecord>, filters: ShelfRecords['filters'], checkSource: () => void, knowledge: PortableKnowledge[], actors: TransferActorPlan) => Promise<void>,
-  authorize?: ShelfTransferAuthorization) {
+  authorize?: ShelfTransferAuthorization, assertStore?: () => void) {
+  assertStore?.();
   checkFile(action.file);
   authorize?.(action.file, true);
   // Reading a backup may hydrate a cloud placeholder even in read-only
@@ -194,7 +196,7 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     throw new ShelfNotice('备份文件尚未确认本地可用，请先手动取回。');
   authorize?.(action.file, true);
   const canonical = await realpath(action.file);
-  const check = () => { signal.throwIfAborted(); authorize?.(action.file, true); authorize?.(canonical, true); };
+  const check = () => { signal.throwIfAborted(); assertStore?.(); authorize?.(action.file, true); authorize?.(canonical, true); };
   check();
   if (await queryWindowsFileAvailability(canonical, signal) !== 'local')
     throw new ShelfNotice('备份文件尚未确认本地可用，请先手动取回。');

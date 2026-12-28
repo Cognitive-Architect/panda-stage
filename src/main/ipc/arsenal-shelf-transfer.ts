@@ -75,7 +75,7 @@ async function locate(root: string, candidate: ArsenalCard['candidate'], hashes:
 // Each inserted row is independent and idempotent. A stopped copy can be
 // retried without deleting either shelf or overriding destination decisions.
 export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer,
-  signal = new AbortController().signal, authorize?: ShelfTransferAuthorization) {
+  signal = new AbortController().signal, authorize?: ShelfTransferAuthorization, assertStore?: () => void) {
   if (action.knowledgeOnly && (!action.includeKnowledge || action.ids))
     throw new ShelfNotice('仅辅助知识不能与所选卡片混合。');
   if (action.type === 'restore' && action.knowledgeDossierIds &&
@@ -95,7 +95,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   let canonical = directory, destCanonical = action.type === 'relocate' ? action.destination : directory;
   let checkDestination: (() => void) | undefined;
   const check = () => {
-    signal.throwIfAborted();
+    signal.throwIfAborted(); assertStore?.();
     authorize?.(directory, sourceCovers, true);
     authorize?.(canonical, sourceCovers, true);
     if (action.type === 'relocate') {
@@ -119,17 +119,21 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   }
   if (action.type === 'restore') {
     const dest = destCanonical;
-    return restoreShelf(action, report, signal, (items, filters, checkSource, knowledge, actors) => copyShelf(db, dest, items, filters, knowledge, actors, action, signal, report, () => { check(); checkSource(); }, authorize),
-      authorize && ((file, covers) => { check(); authorize(file, covers); }));
+    const restored = await restoreShelf(action, report, signal, (items, filters, checkSource, knowledge, actors) => copyShelf(db, dest, items, filters, knowledge, actors, action, signal, report, () => { check(); checkSource(); }, authorize),
+      authorize && ((file, covers) => { check(); authorize(file, covers); }), assertStore);
+    check();
+    return restored;
   }
-  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }), action.includeKnowledge, action.knowledgeOnly);
+  const records = await savedShelf(db, directory, action.ids, (authorize || assertStore) ? (root => { canonical = root; check(); }) : undefined, action.includeKnowledge, action.knowledgeOnly);
   const knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
   if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
   if (action.type === 'backup') {
     if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset);
-    return backupShelf(records, knowledge, action, report, signal,
-      authorize && ((file, covers) => { check(); authorize(file, covers); }));
+    const backedUp = await backupShelf(records, knowledge, action, report, signal,
+      authorize && ((file, covers) => { check(); authorize(file, covers); }), assertStore);
+    check();
+    return backedUp;
   }
   report.sourceVersion = shelfSnapshotVersion(records, signal, knowledge);
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
@@ -138,12 +142,14 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   const actors = createTransferActorPlan();
   for (const item of records.items) { signal.throwIfAborted(); actors.add(item); }
   await copyShelf(db, destCanonical, records.items, records.filters, knowledge, actors, action, signal, report, check, authorize);
+  check();
   return report;
 }
 
 async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
   filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], actors: TransferActorPlan, action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
   check: () => void, authorize?: ShelfTransferAuthorization) {
+  check();
   const offset = action.issueOffset ?? 0;
   let problems = 0;
   type Problem = ArsenalTransferReport['issues'][number];
