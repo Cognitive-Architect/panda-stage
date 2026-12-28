@@ -341,6 +341,35 @@ it('assembles a pair from the formal ranged schedule, and leaves no output when 
   }
 });
 
+it('passes both occurrence clocks to the PNG worker only for supported editorial cuts', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-png-cuts-'));
+  try {
+    const base = buildProject(), id = crypto.randomUUID();
+    const shot = { ...base.shots[0]!, durationMs: 3000, dialogues: [], audioClips: [], timelineEvents: [] };
+    const samples = [958, 1000, 1042];
+    for (const mode of ['cuts', 'suppressed', 'dissolve'] as const) {
+      const occurrences = [0, 500].map((sourceInMs, i) => ({ id: crypto.randomUUID(), shotId: shot.id,
+        sourceInMs, sourceOutMs: sourceInMs + 1000,
+        ...(i && mode === 'dissolve' ? { transitionIn: { kind: 'dissolve', durationMs: 100 } } : {}) }));
+      const project = { ...base, shots: [shot], activeEditorialSequenceId: id,
+        editorialSequences: [{ id, name: '重复出场', occurrences, ...(mode === 'suppressed' ? { subtitleCues: [] } : {}) }] };
+      const renderer = new MemoryRenderer();
+      const clocks: number[][] = [];
+      const encodeDirectPngBatch: NonNullable<FrameRenderer['encodeDirectPngBatch']> = async args => {
+        clocks.push(...args.frames.map(frame => [frame.timeMs, frame.shotLocalTimeMs]));
+        return { requestId: crypto.randomUUID(), jobId: args.jobId, ok: false, error: 'exercise fallback' };
+      };
+      const service = new ExportService(Object.assign(renderer, { encodeDirectPngBatch }), new MemoryFileSystem());
+      const input = { candidate: { project, scope: { kind: 'range', startMs: 900, endMs: 1100 },
+        pngSequence: { shotId: shot.id, transparent: false }, renderSettings: { fps: 24, width: 1920, height: 1080, fit: 'fit' },
+        outputIntent: { targetPath: path.join(root, mode) }, cameraMode: 'static' }, media: [] } as unknown as FrozenExportInput;
+      await service.startPngSequenceExport(input, async () => {}, samples).completion;
+      expect(clocks).toEqual(mode === 'cuts' ? [[958, 958], [1000, 500], [1042, 542]] : []);
+      expect(renderer.requests.map(row => row.timeMs)).toEqual(samples);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('keeps the local PNG clock and a valid hidden snapshot when an edit sequence uses other shots', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-local-png-'));
   try {

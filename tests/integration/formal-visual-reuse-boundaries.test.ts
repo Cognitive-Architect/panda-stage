@@ -174,8 +174,12 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     const resized = await deliver('sized', { settings: { width: 8, height: 4 } });
     expect(await resized(0, 7, 1)).toEqual(yellow);
     const region = await deliver('region', { region: { x: 2, y: 1, width: 2, height: 2 } });
-    expect(captures).toEqual(times);
+    // The crop owns its first raster for each distinct state. Held frames
+    // may use only this job's cropped pixels, including the two edge times.
+    expect(captures).toEqual([0, 42, 84]);
     expect(await region(0, 0, 0)).toEqual(blue);
+    expect(await region(1, 0, 0)).toEqual(await region(0, 0, 0));
+    expect(await region(3, 0, 0)).toEqual(await region(2, 0, 0));
     const isolated = await deliver('isolated', { isolated: true });
     expect(captures).toHaveLength(3);
     expect(await isolated(0, 0, 1)).toEqual(green);

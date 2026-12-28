@@ -4,7 +4,7 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
 import { trackDrawingProgress } from './drawing-progress';
-import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
+import { hasSimpleEditorialCuts, resolveDirectExportViewport, supportsBitmapProjection } from '../../shared/stage/direct-export-viewport';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -925,13 +925,14 @@ export class ExportService {
       ? this.executePackedSpriteSheet(active, input, schedule, atlasOptions, assertOutputTargetUnchanged)
       : spriteSheetPlan
         ? this.executeSpriteSheet(active, input, schedule, spriteSheetPlan, assertOutputTargetUnchanged)
-        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion);
+        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion, Boolean(observationTimesMs));
     active.completion = completion;
     return { jobId: active.jobId, completion };
   }
 
   private async executePngSequence(active: ActiveJob, input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>,
-    assertOutputTargetUnchanged: () => Promise<void>, observationRegion?: ExportObservationRegion): Promise<{ outputPath: string }> {
+    assertOutputTargetUnchanged: () => Promise<void>, observationRegion: ExportObservationRegion | undefined,
+    observation: boolean): Promise<{ outputPath: string }> {
     const record = this.requireJob(active.jobId);
     const outputPath = input.candidate.outputIntent.targetPath;
     let staging: string | null = null;
@@ -952,6 +953,19 @@ export class ExportService {
       const pngEditorialScope =
         input.candidate.scope?.kind === 'sequence' ||
         Boolean(input.candidate.project.activeEditorialSequenceId);
+      // The worker maps each absolute sample to its occurrence and local
+      // authoring time. Sequence text (including explicit suppression),
+      // custom placement and blends still require formal composition.
+      const { project, renderSettings, cameraMode } = input.candidate;
+      const sequence = editorialSequence(project);
+      const simpleCuts = observation && input.candidate.scope?.kind === 'range' && sequence &&
+        process.env.PANDA_STAGE_EXPORT_DIRECT_PAINTER !== '0' && hasSimpleEditorialCuts(project) &&
+        sequence.subtitleCues === undefined && !sequence.subtitleViewport &&
+        schedule.shots.every(shot => renderSettings.width === project.width && renderSettings.height === project.height
+          ? supportsBitmapProjection(project, shot)
+          : Boolean(resolveDirectExportViewport({ jobId: active.jobId, project, cameraMode, renderSettings,
+            initialSourceTimeMs: this.firstPngSourceTime(schedule), media: ExportService.formalImageMedia(input.media) },
+          shot, 'explicit-sync')));
       const canUseDirectPngBatch = Boolean(
         process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH !== '0' &&
         typeof this.renderer.encodeDirectPngBatch === 'function' &&
@@ -959,7 +973,7 @@ export class ExportService {
         !observationRegion &&
         !schedule.selectedLayer &&
         !input.candidate.stageSize &&
-        !pngEditorialScope &&
+        (!pngEditorialScope || simpleCuts) &&
         !this.renderer.directTargetOutput,
       );
 
@@ -1161,7 +1175,15 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    const visualReuse = observationRegion ? undefined : this.pngVisualReuse(input, schedule, solidClear);
+    // The formal renderer still composes and crops the original stage. An
+    // unchanged hold on this grid may repeat within the job only. Never
+    // read or publish it as an ordinary full-size raster.
+    const privateStage = observationRegion || input.candidate.stageSize;
+    const visualReuse = !privateStage ? this.pngVisualReuse(input, schedule, solidClear)
+      : !input.candidate.project.activeEditorialSequenceId && !schedule.selectedLayer &&
+        !this.renderer.directTargetOutput && !videoSupply
+        ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, new ExportVisualCache(0))
+        : undefined;
     const sourceProject = this.pngSourceProject(input, project);
     const render = await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -1177,6 +1199,14 @@ export class ExportService {
         media: ExportService.formalImageMedia(input.media),
       }), project, {
         frames: schedule.frames(), totalFrames: schedule.totalFrames, maxPendingWrites: 1, write,
+        // Only a crop made by this same formal path may fill a cropped slot.
+        skipFrame: observationRegion && input.observationBatch?.pngs.size ? async index => {
+          const bytes = input.observationBatch?.pngs.get(index);
+          if (!bytes) return false;
+          assertExportPngSize(bytes, observationRegion.width, observationRegion.height);
+          await write(formatFrameFileName(index), bytes);
+          return true;
+        } : undefined,
         videoSupply,
         visualReuse,
         outputLayerId: schedule.selectedLayer?.id,

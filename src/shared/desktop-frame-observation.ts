@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const DEFAULT_OBSERVATION_OUTPUT_SIZE = { width: 640, height: 360 } as const;
 export const MAX_OBSERVATION_SAMPLES = 12;
+export const MAX_OBSERVATION_SEQUENCE_FRAMES = 120;
 export const MAX_SILHOUETTE_WINDOW_FRAMES = 16;
 export const MAX_PROJECT_REHEARSAL_FRAMES = 120;
 export const MAX_OBSERVATION_FRAME_CHUNK_BYTES = 48 * 1024;
@@ -22,6 +23,13 @@ export function observationRegionFits(region: ExportObservationRegion, width: nu
 
 const ObservationPixels = z.number().int().min(2).max(8192);
 const ObservationTime = z.number().int().nonnegative();
+// The longer sequence belongs only to live PNG observations. Rehearsal,
+// geometry and silhouette commands keep their existing per-request limits.
+export const ObservationSequenceSchema = z.strictObject({
+  kind: z.literal('sequence'), startFrame: ObservationTime,
+  count: z.number().int().min(1).max(MAX_OBSERVATION_SEQUENCE_FRAMES),
+  step: z.number().int().min(1).optional(),
+});
 export const ObservationSamplesSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(MAX_OBSERVATION_SAMPLES).optional() }),
   z.strictObject({ kind: z.literal('times'), timesMs: z.array(ObservationTime).min(1).max(MAX_OBSERVATION_SAMPLES) }),
@@ -32,8 +40,7 @@ export const ObservationSamplesSchema = z.discriminatedUnion('kind', [
       endFrame >= startFrame && endFrame - startFrame < 24 && new Set(omitFrames).size === omitFrames.length &&
       omitFrames.length < endFrame - startFrame + 1 && omitFrames.every(frame => frame >= startFrame && frame <= endFrame),
     'Select up to 24 native frames and at least one measured frame.'),
-  z.strictObject({ kind: z.literal('sequence'), startFrame: ObservationTime, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
-    step: z.number().int().min(1).optional() }),
+  ObservationSequenceSchema.extend({ count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES) }),
 ]);
 // A silhouette-only native window avoids silently widening regular PNG or
 // rehearsal sample budgets. The entire requested window stays in the receipt.

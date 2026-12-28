@@ -642,11 +642,80 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, undefined, 3);
   });
 
+  it('reuses only matching composed crop pixels and recomputes the layer metadata for each request', async () => {
+    await fixture(async ({ request, root, observation, renders, result }) => {
+      const region = { x: 11, y: 7, width: 26, height: 13 };
+      const capture = async (x: number, timesMs: number[], layerIds?: string[]) => {
+        const cmd = { ...request, jobId: randomUUID(), region: { ...region, x }, layerIds,
+          samples: { kind: 'times' as const, timesMs } };
+        expect(observation.request(cmd, root).ok).toBe(true);
+        const final = await result(cmd.jobId);
+        expect(final.status).toBe('completed');
+        return final.frames as { path: string; width: number; height: number; state: { layers: unknown[] } }[];
+      };
+      const first = await capture(11, [42, 1251], [controlId]);
+      const again = await capture(11, [42, 1251]);
+      expect(again[0]).toMatchObject({ width: 26, height: 13 });
+      expect(again[0]!.path).not.toEqual(first[0]!.path);
+      expect(await readFile(again[0]!.path)).toEqual(await readFile(first[0]!.path));
+      expect(renders).toHaveLength(2);
+      await capture(11, [42, 900]);
+      expect(renders.map(render => render.shotLocalTimeMs)).toEqual([42, 1251, 900]);
+      await capture(12, [42, 900]);
+      expect(renders).toHaveLength(5);
+    }, false, false, undefined, undefined, undefined, false, () => 'renderer');
+  });
+
+  it.each([13, 25])('publishes a single ordered %i-frame sequence in short native turns', async count => {
+    await fixture(async ({ request, root, observation, result, nativeStarts, renders }) => {
+      const command = { ...request, samples: { kind: 'sequence' as const, startFrame: 1, count, step: 2 } };
+      expect(DesktopAutomationSocketCommandSchema.parse(command)).toEqual(command);
+      expect(observation.request(command, root).ok).toBe(true);
+      const done = await result();
+      expect(done, String(done.error)).toMatchObject({ status: 'completed', completedFrames: count });
+      const frames = done.frames as { path: string; frameIndex: number }[];
+      expect(nativeStarts.mock.calls.map(call => call[2]!.length)).toEqual(count === 13 ? [12, 1] : [12, 12, 1]);
+      expect(frames.map(row => row.frameIndex)).toEqual(Array.from({ length: count }, (_, i) => 1 + i * 2));
+      expect(renders).toHaveLength(count);
+      expect((await readdir(String(done.outputPath))).sort()).toEqual(frames.map(row => path.basename(row.path)));
+      expect(path.basename(frames.at(-1)!.path)).toBe('frame_' + String(count - 1).padStart(6, '0') + '.png');
+      expect(new Set(nativeStarts.mock.calls.map(call => call[0].candidate.snapshotId)).size).toBe(1);
+    }, false, false, undefined, undefined, undefined, false, () => 'same-renderer');
+  });
+
+  it.each(['cancel', 'edit', 'foreground'])('settles a long observation safely at a batch boundary: %s', async mode => {
+    await fixture(async ({ request, root, observation, result, renderer, moveControl, renders }) => {
+      const original = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async arg => {
+        const frame = await original(arg);
+        if (renders.length === 12) {
+          if (mode === 'cancel') observation.inspect({ name: 'job.cancel', jobId });
+          if (mode === 'edit') moveControl(70);
+          if (mode === 'foreground') expect(observation.request({ ...request, jobId: secondJobId,
+            samples: { kind: 'times', timesMs: [1777] } }, root).ok).toBe(true);
+        }
+        return frame;
+      };
+      expect(observation.request({ ...request, samples: { kind: 'sequence', startFrame: 0, count: 25 } }, root).ok).toBe(true);
+      const done = await result();
+      if (mode === 'foreground') {
+        expect(done.status, String(done.error)).toBe('completed');
+        expect((await result(secondJobId)).status).toBe('completed');
+        expect(renders[12]!.shotLocalTimeMs).toBe(1777);
+      } else {
+        expect(done.status).toBe(mode === 'edit' ? 'failed' : 'cancelled');
+        expect(done.outputPath).toBeFalsy();
+        expect(renders.length).toBeLessThanOrEqual(12);
+        expect((await readdir(root)).filter(name => name.startsWith('panda-observe-'))).toEqual([]);
+      }
+    });
+  });
+
   it('captures twelve requested frames with a pixel crop after the whole formal scene is composed', async () => {
     await fixture(async ({ request, root, observation, renders, loads, result }) => {
       const region = { x: 11, y: 7, width: 26, height: 13 };
       const sample = { ...request, samples: { kind: 'sequence' as const, startFrame: 1, count: 12 }, region };
-      expect(observation.request({ ...sample, samples: { ...sample.samples, count: 13 } }, root))
+      expect(observation.request({ ...sample, samples: { ...sample.samples, count: 121 } }, root))
         .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
       expect(observation.request({ ...sample, region: { ...region, x: 90 } }, root))
         .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });

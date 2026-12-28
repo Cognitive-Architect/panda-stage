@@ -11,7 +11,7 @@
 ## 0. 实时施工进度与接手清单（Handoff Tracker）
 
 > **致接手 Agent（无缝续接指南）**
-> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1、C2 从该合并提交继续开发，尚未合并。
+> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1 至 C3 从该合并提交继续开发，尚未合并。
 > - **工作树路径**：`C:\Users\admin\.gemini\antigravity\worktrees\panda-stage-main\export_performance_first_principles`
 > - **重要纪律**：每完成一个 Phase（或独立验证通过的切片）立即 `git commit` + `git push origin app_performance_first_principles` 并同步更新本节；绝不 force-push，未经 Owner 授权不将 PR #2398 改为 Ready 或 Merge；运行 `pnpm typecheck` 务必设置 `$env:NODE_OPTIONS='--max-old-space-size=8192'`；编译 Electron 务必运行 `pnpm build:electron`（确保全部 5 个 preload 同步打包）；Shell 为 Windows PowerShell 5.1（用 `;` 与 `$LASTEXITCODE`，不用 `&&`/`||`）。
 > - **复测基准脚本（本机现成可重跑）**：
@@ -23,7 +23,7 @@
 | **Slice 0**：调研报告落库与专用 Draft PR | 已完成 | `8f77b019` | 同步 `origin/main` (`a981915a`)，固化基线数据、架构决策与接手契约，已创建 Draft PR #2398 |
 | **Phase A**：止血零风险性能悬崖 | **实现已合入开发分支** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
 | **Phase B**：状态、校验、历史与合并刷新 | **已合入 main，本机达标** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
-| **Phase C** · 观察、事件通知和图片传输 | **C1、C2 已在开发分支完成** | 见下方取图实测 | 待办为 C3 裁切、舞台尺寸、剪辑与长序列，C4 读图和命令行，C5 图片协议和可选客户端。 |
+| **Phase C** · 观察、事件通知和图片传输 | **C1 至 C3 已在开发分支落地** | 见下方取图实测 | 编辑后立即取图仍需提速。后续为 C4 读图和命令行，C5 图片协议和可选客户端。 |
 | **Phase D**：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点 | 待开始 | — | `ProductPreviewOverlay` 与编辑器回放态接入 `DirectStagePainter`（SSIM ≥ 0.9990）、领域 WeakMap/LRU 索引与纯内存 WAV 静默/口型分析 |
 | **Phase E**：冷启动极致瘦身 + 异步 FLA/AutoRig + 双轴独立复审 | 待开始 | — | Preload 瘦身（2.62 MB → ~25 KB）、Main 单文件打包与首屏置顶、Renderer `React.lazy` 与隐藏窗口去 CSS、FLA 会话常驻 ZIP 与 AutoRig/PSD Worker 化、并行双轴 `code-review`（Standards + Spec）与全量验收 |
 
@@ -70,13 +70,18 @@
 
 - **C1 完成通知**（`101f13fa`）。普通取图后用 `watch` 订阅同一个 `job.status`，状态已结束立即回执，运行中复用原任务的完成信号，终态仍经授权检查。分镜板自动采用该方式。旧端保留轮询。外层传 `timings:true` 可以读取分段时间。
 - **C2 图片复用**。同一打开实例、版本、工程快照、绘制环境与出图配置下，沿用核验过的静态素材与独立 PNG，重算状态并写入新任务目录。直接批量绘制可只补缺帧。文件替换、版本或渲染器改变时失效。不同绘制路径不拼图，裁切继续沿用原路径。
-- **C1、C2 实测**。可见 Windows Electron，15 镜 65 素材，首镜 10 层含特效，常驻命令行按 24 fps 取 0、12、24 帧，输出 640×360。从发出请求计时至收到已完成回执，每组前停 2.6 秒。测试时后台有类型检查在运行。三轮同版本复取为 **13.2 / 12.6 / 10.6 ms**，目标为 ≤25 ms。首次为 543.8 ms，替换第 3 帧为 118.8 ms，编辑关键帧后立即取图为 246.8–272.7 ms。后三类仍超过 25 ms。普通取图、局部裁切和连续编辑 36 张与 C1 输出逐像素相同，分镜板 3 张与当前版本相同。下一步按 C3 先对齐区域画面。
+- **C1、C2 实测**。可见 Windows Electron，15 镜 65 素材，首镜 10 层含特效，常驻命令行按 24 fps 取 0、12、24 帧，输出 640×360。从发出请求计时至收到已完成回执，每组前停 2.6 秒。测试时后台有类型检查在运行。三轮同版本复取为 **13.2 / 12.6 / 10.6 ms**，目标为 ≤25 ms。首次为 543.8 ms，替换第 3 帧为 118.8 ms，编辑关键帧后立即取图为 246.8–272.7 ms。后三类仍超过 25 ms。普通取图、局部裁切和连续编辑 36 张与 C1 输出逐像素相同，分镜板 3 张与当前版本相同。后续结果见下方。
 
 - **C2 编辑后立即取图**（`0027a324`，2026-12-28）。内部快照同步保留最新修订，允许工作台按原节奏呈现。静态相机下只有现有图层位移关键帧数值改变时，逐个采样时刻核对完整姿态。原始静帧素材与绘制环境仍需一致。复用局部特效和未变帧，为新任务单独发布。上面同一工程的三次位移编辑只重画 1 帧，含后台类型检查的一轮为 **55.1 / 51.1 / 89.3 ms**。未达到 25 ms。36 张图逐像素与 C1 相同，分镜板 3 张与最新编辑相同。其他类型改动仍完整准备。
 
-- **C2 连续编辑复测**。同步期间将待刷新视图留给下一次空闲绘制，保留原有的 80 ms 截止时间和交互触发的立即刷新。相同 12 次位移改值与立即取图，编辑加取图中位数由 79.0 降至 60.9 ms。单计取图中位数 40.5 ms，范围 30.2–102.9 ms，仍未达到 25 ms。画面变化和旧帧对照通过。
+- **C2 连续编辑复测**（`2dfbda78`）。同步期间将待刷新视图留给下一次空闲绘制，保留原有的 80 ms 截止时间和交互触发的立即刷新。相同 12 次位移改值与立即取图，编辑加取图中位数由 79.0 降至 60.9 ms。单计取图中位数 40.5 ms，范围 30.2–102.9 ms，仍未达到 25 ms。画面变化和旧帧对照通过。
 
-### 0.1 接手施工指引与已踩坑避雷（后续从 C3 开始）
+- **C3 画面和剪辑**。区域继续从原舞台完整合成后裁切，按输出区域隔开，换一帧只补一帧。特殊尺寸舞台的静止帧仅在本次任务内复用。支持普通剪辑硬切和同镜头重复，按成片时间确定出场并使用对应镜头时间。叠化、单独编排的字幕和不支持的缩放仍走原路径。
+- **C3 长序列**。打开工程的普通 PNG `sequence` 支持 1–120 帧，沿用像素预算和回执上限。每批最多 12 帧，批间可让行给单帧请求，改版和取消会清理整单。显式时间、帧列表和对照仍限 12 个。
+- **C3 验收**。可见桌面正式构建，沿用 15 镜与特效配置。首次三帧 481.9 ms，停顿 2.6 秒复取 10.1 / 9.4 / 8.8 ms，换一帧 74.0 ms。编辑位移后立即取图 45.0 / 47.5 / 59.4 ms，均补画 1 帧、复用 2 帧，仍超 25 ms。最近版本同图通知为 11.9 / 10.1 / 13.7 ms，旧 50 ms 轮询为 54.9 ms。首裁 297.9 ms，重复裁切 9.6 ms。36 张图与 C1 逐像素相同，分镜板对上最后一次改动。裁切框平移 1 px 前后均与全幅裁切一致。切点三帧与原路径一致，透明扩展舞台静止三帧只画 1 次。连续 25 帧用 600.0 ms，隔帧取 13 帧用 242.8 ms，顺序及像素与独立分批结果相同。
+- **已有问题**。开启 `PANDA_STAGE_REAL_MIX=1` 的排练集成用例在主动删除已打开试听页的 WAV 后拿不到后续画格。修改前 `e49ac15c` 和本次版本均在 `desktop-automation-rehearsal-observation.test.ts` 的同一检查失败，常规模式通过。保留原文件校验。
+
+### 0.1 接手施工指引与已踩坑避雷（后续从 C4 开始）
 
 #### 已确认必须遵守的工程避雷点（Phase A 实测验证）
 1. **`SelectableLayer` 必须保持纯函数无 Hook**：`tests/unit/canvas-composite-character.test.ts:348` 直接以普通函数 `SelectableLayer({...})` 调用它而非通过 React 渲染；任何缓存状态必须通过模块级 `WeakMap<Konva.Group, ...>` 或外层 `InteractiveSelectableLayer` 持有。
