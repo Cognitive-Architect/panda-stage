@@ -1,4 +1,4 @@
-import path from 'node:path';
+import { autoRigWorkerScript } from '../../runtime-paths';
 import { compute } from './AutoRigCompute';
 import { Worker } from 'node:worker_threads';
 
@@ -41,7 +41,7 @@ function acquireWorker() {
     clearTimeout(timer);
     return worker;
   }
-  const worker = new Worker(path.join(__dirname, 'AutoRigComputeWorker.js'));
+  const worker = new Worker(autoRigWorkerScript);
   const discard = () => {
     if (idle?.worker === worker) {
       clearTimeout(idle.timer);
@@ -60,7 +60,7 @@ export async function runAutoRigTask<K extends keyof Tasks>(
   options: { signal?: AbortSignal; disabled?: boolean; transferList?: ArrayBuffer[] } = {},
 ): Promise<Awaited<ReturnType<Tasks[K]>>> {
   options.signal?.throwIfAborted();
-  // Vitest runs TS sources. Electron emits an independent worker next to this module.
+  // Vitest runs TS sources. Both compiled layouts emit a standalone worker.
   if (options.disabled || !__filename.endsWith('.js')) return Reflect.apply(compute[kind], undefined, args);
   let worker: Worker | undefined;
   try {

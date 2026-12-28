@@ -4,6 +4,7 @@ import type { BigIntStats } from 'node:fs';
 import { access, readFile, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { appRoot } from '../runtime-paths';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 
@@ -101,7 +102,7 @@ class PersistentWindowsNativeHelper {
         return packaged;
       } catch { /* fall through to cached dev/unpackaged helper */ }
     }
-    const sourcePath = path.resolve(__dirname, '../../../scripts/windows-volume.cs');
+    const sourcePath = path.join(appRoot, 'scripts/windows-volume.cs');
     const source = await readFile(sourcePath, 'utf8').catch(() => '');
     if (!source) return undefined;
     const digest = createHash('sha256').update(source).digest('hex').slice(0, 16);
@@ -360,7 +361,7 @@ export async function inspectWindowsVolume(
       return volumeDetails(await execute(path.join(resources, 'volume-probe.exe'), [], directory));
     } catch { /* Missing helper, runtime or mount information. Try the system tools below. */ }
   }
-  const source = await readFile(path.resolve(__dirname, '../../../scripts/windows-volume.cs'), 'utf8').catch(() => '');
+  const source = await readFile(path.join(appRoot, 'scripts/windows-volume.cs'), 'utf8').catch(() => '');
   const script = `
 $ErrorActionPreference = 'Stop'
 $folder = $env:PANDA_STAGE_EXPORT_VOLUME_PATH

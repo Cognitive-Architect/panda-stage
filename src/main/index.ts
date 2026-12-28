@@ -24,6 +24,7 @@ import {
 } from 'electron';
 import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { rendererDir } from './runtime-paths';
 import { pathToFileURL } from 'node:url';
 import { installAssetDisplay, type AssetDisplayProtocol } from './services/AssetDisplayProtocol';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
@@ -1108,7 +1109,7 @@ async function initialize(): Promise<void> {
     })),
   });
   const editorUrl = process.env.VITE_DEV_SERVER_URL ? new URL(process.env.VITE_DEV_SERVER_URL)
-    : pathToFileURL(path.join(__dirname, '../../dist/renderer/index.html'));
+    : pathToFileURL(path.join(rendererDir, 'index.html'));
   displayImage = installAssetDisplay(session.defaultSession, () => mainWindow, editorUrl, {
     borrow: root => autosaveService?.borrowProjectForCanvas(root)
       ? autosaveService.borrowValidatedSnapshot(root) : null,

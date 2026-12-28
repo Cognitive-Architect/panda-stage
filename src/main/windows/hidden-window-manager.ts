@@ -4,6 +4,7 @@ import { RgbParts } from '../services/export-encoder-write';
 import { randomUUID } from 'node:crypto';
 import { endianness } from 'node:os';
 import path from 'node:path';
+import { preloadDir, rendererDir } from '../runtime-paths';
 import {
   ExportEncodeAacRequestSchema,
   ExportEncodeAacResultSchema,
@@ -327,7 +328,7 @@ export class HiddenWindowManager {
       show: false,
       skipTaskbar: true,
       webPreferences: {
-        preload: path.join(__dirname, '../../preload/hidden.js'),
+        preload: path.join(preloadDir, 'hidden.js'),
         // This window exists to produce frames while hidden. Chromium's
         // background clock can otherwise delay every canvas blob by a second.
         backgroundThrottling: false,
@@ -387,7 +388,7 @@ export class HiddenWindowManager {
             : {}),
         };
         await window.loadFile(
-          path.join(__dirname, '../../../dist/renderer/hidden.html'),
+          path.join(rendererDir, 'hidden.html'),
           { query },
         );
       }

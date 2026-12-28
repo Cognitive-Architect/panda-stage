@@ -6,7 +6,9 @@ directories:
   output: release
 files:
   - dist/**/*
-  - dist-electron/**/*
+  - dist-electron/main/bundle.js
+  - dist-electron/main/autorig-worker.js
+  - dist-electron/preload/*.js
   - package.json
   - scripts/panda-stage-bootstrap.cjs
   - scripts/windows-volume.cs
@@ -16,6 +18,7 @@ files:
   - '!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/DirectML.dll'
   - '!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/dxcompiler.dll'
 asarUnpack:
+  - dist-electron/main/autorig-worker.js
   - node_modules/onnxruntime-node/**/*
 extraResources:
   - from: node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe

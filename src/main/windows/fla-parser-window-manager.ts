@@ -1,5 +1,6 @@
 import { BrowserWindow, type BrowserWindowConstructorOptions } from 'electron';
 import path from 'node:path';
+import { preloadDir, rendererDir } from '../runtime-paths';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
@@ -299,7 +300,7 @@ export class FlaParserWindowManager {
       show: false,
       skipTaskbar: true,
       webPreferences: {
-        preload: path.join(__dirname, '../../preload/fla-parser.js'),
+        preload: path.join(preloadDir, 'fla-parser.js'),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -314,7 +315,7 @@ export class FlaParserWindowManager {
       ? new URL(developmentUrl).origin
       : null;
     const allowedFileRoot = pathToFileURL(
-      path.join(__dirname, '../../../dist/renderer'),
+      rendererDir,
     ).toString();
     window.webContents.session.webRequest.onBeforeRequest(
       { urls: ['*://*/*', 'file://*/*'] },
@@ -366,7 +367,7 @@ export class FlaParserWindowManager {
     try {
       const load = developmentUrl
         ? window.loadURL(new URL('fla-parser.html', developmentUrl).toString())
-        : window.loadFile(path.join(__dirname, '../../../dist/renderer/fla-parser.html'));
+        : window.loadFile(path.join(rendererDir, 'fla-parser.html'));
       await Promise.all([load, readyPromise]);
       return window;
     } catch {

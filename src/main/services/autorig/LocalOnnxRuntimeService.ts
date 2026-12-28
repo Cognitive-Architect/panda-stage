@@ -1,6 +1,7 @@
 import { access } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { appRoot } from '../../runtime-paths';
 import type { RgbaImageLike } from '../../../domain/autorig-image-analysis';
 
 /**
@@ -72,20 +73,8 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 function resolveDefaultModelsDir(): string {
-  const candidates: string[] = [];
-  const resourceBase = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  if (resourceBase) {
-    candidates.push(path.join(resourceBase, 'models'));
-  }
-  candidates.push(path.resolve(process.cwd(), 'resources', 'models'));
-  candidates.push(path.resolve(__dirname, '..', '..', '..', '..', 'resources', 'models'));
-
-  for (const dir of candidates) {
-    if (existsSync(path.join(dir, 'pose-lite.onnx')) || existsSync(dir)) {
-      return dir;
-    }
-  }
-  return candidates[0] ?? path.resolve(process.cwd(), 'resources', 'models');
+  const installed = process.resourcesPath && path.join(process.resourcesPath, 'models');
+  return installed && existsSync(installed) ? installed : path.join(appRoot, 'resources/models');
 }
 
 function sampleRgbaOnNeutralBg(
