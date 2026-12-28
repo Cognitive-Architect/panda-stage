@@ -309,11 +309,19 @@ it('offers selective supplemental parts on the chosen occurrence and applies exa
     expect(strictMode.checked).toBe(false);
     act(() => strictMode.click());
     expect(dialog.textContent).toContain('完整迁移的工程合同通过');
-    expect(dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')!.disabled).toBe(false);
+    expect(dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')!.disabled).toBe(true);
+    expect(dialog.textContent).toContain('等待当前前后画面完整绘制');
     expect(apply).not.toHaveBeenCalled();
     act(() => strictMode.click());
     act(() => option('保留原骨骼，只补所选部件')?.click());
     act(() => option('补手')?.click());
+    const assemblyPicture = option('核对本次局部装配的正式画面后采用')!;
+    act(() => assemblyPicture.click());
+    expect(dialog.textContent).toContain('等待当前前后画面完整绘制');
+    expect(dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')!.disabled).toBe(true);
+    expect(apply).not.toHaveBeenCalled();
+    // The existing independent supplement operation remains legal.
+    act(() => assemblyPicture.click());
     expect(store.getSnapshot()!.project).toEqual(project);
     expect(store.history.getSnapshot().undoCount).toBe(0);
     await act(async () => dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')?.click());

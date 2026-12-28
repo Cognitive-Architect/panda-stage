@@ -527,3 +527,14 @@
   height: 76px;
   object-fit: contain;
 }
+
+.character-appearance-formal-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.character-appearance-formal-compare figure {
+  min-width: 0;
+  margin: 0;
+}

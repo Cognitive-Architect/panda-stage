@@ -974,6 +974,36 @@ it('strictly adopts one complete cross-project performance and undoes the entire
   expect(transfer.planExternalAppearance(request)).toMatchObject({ ok: true, completePerformanceProblems: [], performance: {
     pausedTracks: expect.any(Number), restoredTracks: expect.any(Number), pausedActions: 1, restoredActions: 1,
   } });
+  // Materialize precisely the candidate seen by the GUI, with source-session
+  // preview IDs. The formal draw evaluator must select the new donor art
+  // before any native adoption, without changing the saved target.
+  const previewRig = chosen.appearanceRoles?.find(row => row.id === sourceRig.id)?.rig;
+  expect(previewRig).toBeDefined();
+  const candidate = planCharacterAppearance({ ...before, assets: [...before.assets, ...(chosen.appearanceImages ?? [])] },
+    request.input, undefined, previewRig).project;
+  const previewTorso = chosen.appearanceImages?.find(row => row.sha256 === donor.newTorso.sha256);
+  if (!previewTorso?.sha256) throw Error('Missing pinned donor preview art');
+  const displayed = await transfer.readAppearanceImage({ projectRoot: target.root, sourceToken: chosen.sourceToken,
+    assetId: previewTorso.id, sha256: previewTorso.sha256! });
+  expect(displayed).toMatchObject({ ok: true, status: 'ready', assetId: previewTorso.id });
+  if (!displayed.ok) throw Error('Formal candidate source read failed');
+  expect(createHash('sha256').update(displayed.bytes).digest('hex')).toBe(donor.newTorso.sha256);
+  const evaluatedActor = (project: Project, t: number) => {
+    const shot = project.shots[0]!;
+    return resolveShotVisualParts(project, shot, evaluateExportShotAtTime(project, shot, t))
+      .find(row => row.ownerLayerId === target.r1)!;
+  };
+  for (const time of [250, 750]) {
+    const old = evaluatedActor(before, time), next = evaluatedActor(candidate, time);
+    expect(old.parts.some(part => part.assetId === target.torso.assetId)).toBe(true);
+    expect(old.parts.some(part => part.assetId === previewTorso.id)).toBe(false);
+    expect(next.parts.some(part => part.assetId === previewTorso.id)).toBe(true);
+    expect(next.activeFace).toMatchObject({ source: old.activeFace?.source, assetId: old.activeFace?.assetId });
+  }
+  expect(candidate.shots[0]?.camera).toEqual(before.shots[0]?.camera);
+  expect(candidate.shots[0]?.dialogues).toEqual(before.shots[0]?.dialogues);
+  expect(candidate.shots[0]?.layers.filter(row => row.id !== target.r1)).toEqual(before.shots[0]?.layers.filter(row => row.id !== target.r1));
+  expect(candidate.shots[1]).toEqual(before.shots[1]);
   expect(editor.history.getSnapshot().undoCount).toBe(0);
   expect((await target.service.openReadOnly(target.root)).project).toEqual(before);
   const result = await controller.startAppearance({ ...request, operationId: randomUUID() }, async () => {},
@@ -1009,6 +1039,8 @@ it('strictly adopts one complete cross-project performance and undoes the entire
   expect(editor.getSnapshot()?.project).toEqual(before);
   expect(editor.redo()).toBe(true);
   expect(editor.getSnapshot()?.project).toEqual(saved);
+  await target.service.save(target.root, editor.getSnapshot()!.project);
+  expect((await target.service.openReadOnly(target.root)).project).toEqual(saved);
   expect((await donor.service.openReadOnly(donor.root)).project).toEqual(source);
 }, 20_000);
 
