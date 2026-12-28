@@ -127,3 +127,85 @@ it('compares a new unsaved opening against story-ordered native history and appl
     await rm(folder, { recursive: true, force: true });
   }
 }, 10_000);
+
+it('checks a saved pair at two story times and flashback, without carrying later or other-work declarations', async () => {
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-pair-continuity-')));
+  try {
+    const service = new ProjectService();
+    const root = path.join(folder, 'pair.pandastage');
+    const initial = await service.create(root, { name: '同名作品' });
+    const assetId = randomUUID();
+    await writeFile(path.join(root, 'assets', 'figure.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"/>');
+    const base: Project = { ...initial.project, assets: [{ id: assetId, name: 'Figure', kind: 'image',
+      relativePath: 'assets/figure.svg', mimeType: 'image/svg+xml', width: 10, height: 20, usage: 'character', keywords: [] }] };
+    const characters = new CharacterService(), shots = new ShotService(), layers = new LayerService();
+    const a = characters.create(base, { name: '甲', expressions: [{ name: '默认', assetId }] });
+    let project = characters.create(a, { name: '乙', expressions: [{ name: '默认', assetId }] });
+    const [actor, peer] = project.characters;
+    if (actor?.mode !== 'single-image' || peer?.mode !== 'single-image') throw Error('Expected single-image actors');
+    function addShot(name: string, ax: number, bx: number) {
+      project = shots.create(project, { name, durationMs: 1000 });
+      const shotId = project.shots.at(-1)!.id;
+      const first = layers.createFromAsset(project, shotId, { version: 2, type: 'character-expression',
+        characterId: actor!.id, expressionId: actor!.defaultExpressionId, assetId, position: { x: ax, y: 180 } });
+      const second = layers.createFromAsset(first.project, shotId, { version: 2, type: 'character-expression',
+        characterId: peer!.id, expressionId: peer!.defaultExpressionId, assetId, position: { x: bx, y: 180 } });
+      project = second.project;
+      return shotId;
+    }
+    const earlier = addShot('此前', 100, 300), later = addShot('此后', 400, 200), flashback = addShot('闪回', 100, 300);
+    const saved = await service.save(root, project);
+    const otherRoot = path.join(folder, 'other.pandastage');
+    const other = await service.create(otherRoot, { name: '同名作品' });
+    await writeFile(path.join(otherRoot, 'assets', 'figure.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"/>');
+    await service.save(otherRoot, { ...other.project, assets: project.assets, characters: project.characters, voiceProfiles: project.voiceProfiles });
+    const bytes = await readFile(path.join(root, 'project.json'));
+    const run = createDesktopAutomationSeries({ userData: path.join(folder, 'data'), projectService: service });
+    type Action = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
+    const send = async (action: Action) => {
+      const response = await run({ ...action, name: 'series.continuity', seriesId: 'pair' });
+      if (!response.ok) throw Error(response.message);
+      return response.data;
+    };
+    await send({ action: 'link-episode', episode: { episodeId: 'work', projectRoot: root,
+      projectId: saved.project.id, label: '同名作品', productionOrder: 1, story: { start: 0, end: 100 } } });
+    await send({ action: 'link-episode', episode: { episodeId: 'other', projectRoot: otherRoot,
+      projectId: other.project.id, label: '同名作品', productionOrder: 2, story: { start: 0, end: 100 } } });
+    for (const [identityId, objectId] of [['a', actor.id], ['b', peer.id]])
+      await send({ action: 'bind', binding: { kind: 'character', episodeId: 'work', label: identityId!, identityId: identityId!, objectId: objectId! } });
+    for (const [factId, topic, value, start, end] of [
+      ['former', 'relationship', '陌生人', 0, 50], ['later', 'relationship', '搭档', 50, 100],
+      ['later-conflict', 'relationship', '敌人', 50, 100], ['secret', 'knowledge', '已知秘密', 50, 100],
+    ] as const) await send({ action: 'record', factId, kind: 'story-declaration', declaredBy: '导演', value,
+      context: { episodeId: 'work', identityId: 'a', topic, story: { start, end } } });
+    // A separate episode may use the same identity but is not a source
+    // of declarations in the selected work's pair query.
+    await send({ action: 'bind', binding: { kind: 'character', episodeId: 'other', identityId: 'a', label: 'a', objectId: actor.id } });
+    await send({ action: 'record', factId: 'other-secret', kind: 'story-declaration', declaredBy: '导演', value: '别作秘密',
+      context: { episodeId: 'other', identityId: 'a', topic: 'knowledge', story: { start: 0, end: 100 } } });
+    const request = { action: 'query' as const, episodeId: 'work', identityIds: ['a', 'b'], storyEvidencePin: true as const,
+      pairContinuity: { timeMs: 0 } };
+    const early = await send({ ...request, storyTime: 20, openingShotId: earlier });
+    const late = await send({ ...request, storyTime: 80, openingShotId: later });
+    const back = await send({ ...request, storyTime: 20, openingShotId: flashback });
+    expect(early).toMatchObject({ storyFactScope: 'selected-episode-and-story-time',
+      facts: [{ id: 'former', evidenceStatus: 'declared' }],
+      pairContinuity: { status: 'observed', storyTime: 20, geometry: { status: 'measured', centerDeltaX: 200,
+        firstToSecondHeightRatio: 1, bottomDeltaY: 0 }, gaze: [{ identityId: 'a', status: 'unknown' }, { identityId: 'b', status: 'unknown' }],
+      interaction: { contact: 'unknown', comicEffect: 'unknown' } } });
+    expect(late).toMatchObject({ pairContinuity: { geometry: { centerDeltaX: -200 } },
+      facts: expect.arrayContaining([expect.objectContaining({ id: 'later', conflicts: ['later-conflict'] }),
+        expect.objectContaining({ id: 'secret', evidenceStatus: 'declared' })]) });
+    expect(back).toMatchObject({ facts: [{ id: 'former' }], pairContinuity: { geometry: { centerDeltaX: 200 }, storyTime: 20 } });
+    expect((late.facts as {id:string}[]).map(row => row.id)).not.toContain('other-secret');
+    expect(back.storyEvidenceToken).toBe(early.storyEvidenceToken);
+    expect(back).not.toHaveProperty('opening');
+    expect(await run({ ...request, name: 'series.continuity', seriesId: 'pair', storyTime: 20, openingShotId: earlier,
+      identityIds: ['a', 'a'] })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect((await send({ ...request, openingShotId: earlier, storyTime: 20, pairContinuity: { timeMs: 1000 } })).pairContinuity)
+      .toMatchObject({ status: 'shot-time-unavailable' });
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(bytes);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 10_000);

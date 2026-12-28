@@ -676,6 +676,13 @@ it('moves only an explicitly proven listener gaze to the selected native target 
   const shot = source.shots[0]!;
   const provenance = currentComicGazeOwnership(source, shot, fixture.layerId)!;
   expect(provenance.input.mode).toBe('pause-two');
+  const { observePairContinuity } = await import('../../src/main/ipc/desktop-automation-series-opening');
+  const pair = [{ identityId: 'listener', layerId: fixture.layerId }, { identityId: 'peer', layerId: IDS.layerChar }];
+  expect(observePairContinuity(source, shot, 500, pair).gaze[0]).toMatchObject({ status: 'unknown' });
+  expect(observePairContinuity(source, shot, 625, pair).gaze[0]).toMatchObject({
+    status: 'authored-gaze-receipt', target: 'other', dialogueId, basis: 'verified-authored-keys-not-perceived-line-of-sight',
+  });
+  expect(observePairContinuity(source, shot, 850, pair).gaze[0]).toMatchObject({ status: 'unknown' });
   const input = { shotId: IDS.shot, name: '听懂笑点', layerIds: [IDS.layerChar, fixture.layerId, IDS.layerAsset], startMs: 0, endMs: 1000,
     kinds: ['dialogue'] as const,
     comic: { occurrence: { kind: 'dialogue' as const, id: dialogueId, edge: 'start' as const }, trigger: '听到提示', purpose: '停顿后看道具',
@@ -689,6 +696,7 @@ it('moves only an explicitly proven listener gaze to the selected native target 
   expect(planEnsembleExtraction(outdated, input).ensemble.steps.some(step => step.kind === 'comic-gaze')).toBe(false);
   const replacedBytes = ProjectSchema.parse({ ...source, assets: source.assets.map(asset => asset.id === IDS.assetChar ? { ...asset, sha256: 'b'.repeat(64) } : asset) });
   expect(currentComicGazeOwnership(replacedBytes, replacedBytes.shots[0]!, fixture.layerId)).toBeUndefined();
+  expect(observePairContinuity(replacedBytes, replacedBytes.shots[0]!, 625, pair).gaze[0]).toMatchObject({ status: 'unknown' });
   expect(planEnsembleExtraction(replacedBytes, input).ensemble.steps.some(step => step.kind === 'comic-gaze')).toBe(false);
   const duplicate = new ShotService().duplicate(saved.project, IDS.shot);
   const copy = duplicate.shots.at(-1)!;

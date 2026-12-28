@@ -35,7 +35,7 @@ import { inspectGenesisAsset, type GenesisAssetHealth } from '../services/genesi
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
 import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
-import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
+import { openingShotFacts, observePairContinuity, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
 import { assemblyHash, compareAssembly, inspectSavedAssembly, locateSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
@@ -2287,7 +2287,7 @@ export function createDesktopAutomationSeries(options: {
         ...(values.length === 1 && { value: values[0], factIds: applicable.map(row => row.id).sort() }) };
     }) : [];
     const relevant = series.facts.filter(({ context, identityReview }) =>
-      !identityReview && ((!current && !command.identityIds) || identities.has(context.identityId)) &&
+      !identityReview && (!command.pairContinuity || context.episodeId === current?.episodeId) && ((!current && !command.identityIds) || identities.has(context.identityId)) &&
       (!topic || canonicalTopic(context.topic) === topic) &&
       (storyTime === undefined || (context.story.start <= storyTime && storyTime < context.story.end))
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
@@ -2973,7 +2973,9 @@ export function createDesktopAutomationSeries(options: {
       // than relying on the older presentation barrier. No new media is read.
       const habitRoot = habitContextCurrent && current ? openingResult?.habitOpeningRoot : undefined;
       const styleRoot = castStyleSource?.status === 'verified' ? castStyleSource.root : undefined;
-      const final = await currentPresentationSnapshot(presentationProofs, [...new Set([habitRoot, styleRoot].filter((root): root is string => !!root))]);
+      const pairSource = openingResult?.pairSource;
+      const pairRoot = pairSource?.status === 'verified' ? pairSource.root : undefined;
+      const final = await currentPresentationSnapshot(presentationProofs, [...new Set([habitRoot, styleRoot, pairRoot].filter((root): root is string => !!root))]);
       const latest = final?.latest.series.find(row => row.id === series.id);
       const lostProof = [...(valid ?? []), ...(finalRecommendationSources ?? [])].some(row => !final?.valid.has(row));
       const liveOpening = habitRoot && command.openingSession;
@@ -2983,7 +2985,8 @@ export function createDesktopAutomationSeries(options: {
         (liveOpening && (!editor || editor.project.id !== liveOpening.projectId || editor.revision !== liveOpening.expectedRevision ||
           editor.openInstanceId !== liveOpening.instanceId)));
       const staleCastStyle = castStyleSource?.status === 'verified' && final?.versions.get(castStyleSource.root) !== castStyleSource.version;
-      if (!latest || proof(latest) !== captured || lostProof || staleHabit || staleCastStyle || (habitContextCurrent &&
+      const stalePair = pairSource?.status === 'verified' && final?.versions.get(pairSource.root) !== pairSource.version;
+      if (!latest || proof(latest) !== captured || lostProof || staleHabit || staleCastStyle || stalePair || (habitContextCurrent &&
           (fingerprint(latest.bindings) !== fingerprint(series.bindings) || fingerprint(latest.resources) !== fingerprint(series.resources))) ||
           (style && (fingerprint(latest.styleDecisions ?? []) !== fingerprint(series.styleDecisions ?? []) ||
             fingerprint(latest.styleRejections ?? []) !== fingerprint(series.styleRejections ?? []))))
@@ -3000,6 +3003,8 @@ export function createDesktopAutomationSeries(options: {
       ...(habit && { habit: { key: command.habitKey, status: habitContextCurrent ? habit.status : 'opening-unverified',
         candidates: habit.candidates.map(row => row.recommendation),
         yielded: habit.lower.map(row => ({ recommendation: row.recommendation, reason: 'higher-scope' })) } }),
+      ...(command.pairContinuity && { pairContinuity: openingResult?.report,
+        storyFactScope: 'selected-episode-and-story-time', storyFactsSeparateFromShotObservation: true }),
       facts, resources: visibleResources, ...(command.recommendResources ? {
         recommendations: intent ? rankedPage : visibleRecommendations, counterexamples: counterexamples.filter(live),
         ...(intent && { recommendationIntent: intent, recommendationEvidenceStatus: recommendationIncomplete ? 'incomplete' : 'checked-scope',
@@ -3007,7 +3012,7 @@ export function createDesktopAutomationSeries(options: {
         excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
       } : {}),
       ...(style ? { styleSuggestions, styleDecisions: historicalStyleDecisions.map(row => ({ ...historicalDecisionView(row, styleSuggestions.find(item => item.disposition?.key === row.key)?.reviewToken),
-        dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })), ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+        dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })), ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), ...(!command.pairContinuity && { opening }), resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 
@@ -3017,8 +3022,9 @@ export function createDesktopAutomationSeries(options: {
     let habitCastVerified = false;
     let habitOpeningRoot: string | undefined;
     const styleSource = command.castStyleScope ? await pinnedPerformanceEpisode(current) : undefined;
-    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds, habitIdentityIds, habitCastVerified, habitOpeningRoot, castStyleSource: styleSource });
-    const saved = styleSource ?? (command.habitKey ? await pinnedPerformanceEpisode(current) : await verify(current));
+    const pairSource = command.pairContinuity ? await pinnedPerformanceEpisode(current) : undefined;
+    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds, habitIdentityIds, habitCastVerified, habitOpeningRoot, castStyleSource: styleSource, pairSource });
+    const saved = pairSource ?? styleSource ?? (command.habitKey ? await pinnedPerformanceEpisode(current) : await verify(current));
     if (saved.status !== 'verified') return wrap({ status: saved.status });
     if (command.habitKey) habitOpeningRoot = saved.root;
     const live = command.openingSession;
@@ -3034,6 +3040,26 @@ export function createDesktopAutomationSeries(options: {
     const index = targetProject.shots.findIndex(item => item.id === shotId);
     if (index < 0) return wrap({ status: 'shot-unavailable', currentSource });
     const shot = targetProject.shots[index]!;
+    if (command.pairContinuity) {
+      const { timeMs } = command.pairContinuity;
+      const requested = command.identityIds!;
+      if (timeMs >= shot.durationMs) return wrap({ status: 'shot-time-unavailable', shotId, timeMs });
+      const pair = requested.map(identityId => {
+        const layers = shot.layers.filter(layer => layer.source.kind === 'character' &&
+          matchingLayerBindings(targetProject, series.bindings, current.episodeId, shot, layer)
+            .some(binding => binding.identityId === identityId));
+        const layer = layers.length === 1 ? layers[0] : undefined;
+        // Both identity and occurrence must be unambiguous.
+        const confirmed = layer && exactHabitActor(targetProject, series.bindings, current.episodeId,
+          identityId, { shotId, layerId: layer.id });
+        return { identityId, layerId: confirmed ? layer.id : undefined };
+      });
+      const report = { shotId, timeMs, storyTime: command.storyTime, currentSource };
+      if (pair.some(row => !row.layerId) || pair[0]!.layerId === pair[1]!.layerId)
+        return wrap({ ...report, status: 'missing-or-ambiguous-appearance', identities: requested });
+      return wrap({ ...report, ...observePairContinuity(targetProject, shot, timeMs,
+        pair.map(row => ({ identityId: row.identityId, layerId: row.layerId! }))) }, requested);
+    }
     if (command.habitKey) {
       const actorBindings = shot.layers.filter(layer => layer.source.kind === 'character')
         .map(layer => [...new Set(matchingLayerBindings(targetProject, series.bindings, current.episodeId, shot, layer)
