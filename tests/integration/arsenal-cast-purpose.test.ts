@@ -141,9 +141,10 @@ it('uses real saved series story declarations and explicit prior time for weak n
       storyContext: { status: 'declared', current: expect.arrayContaining([expect.objectContaining({ id: '服装-new' })]),
         prior: expect.arrayContaining([expect.objectContaining({ id: '伤势-old' })]) },
       roles: [{ groups: [
-        { continuity: 'unverified', choices: [{ libraryItemName: '剑客 蓝衣 受伤 空手', storyNameHint: { status: 'name-support', matched: [
-          expect.objectContaining({ id: '伤势-new' }), expect.any(Object), expect.any(Object),
-        ] } }] },
+        { continuity: 'unverified', choices: [{ libraryItemName: '剑客 蓝衣 受伤 空手', storyNameHint: { status: 'name-support', matched: expect.arrayContaining([
+          expect.objectContaining({ id: '服装-new' }), expect.objectContaining({ id: '伤势-new' }),
+          expect.objectContaining({ id: '道具-new' }),
+        ]) } }] },
         { choices: [{ libraryItemName: '剑客 未知造型', storyNameHint: { status: 'unknown' } }] },
         { choices: [{ libraryItemName: '剑客 黄金衣', storyNameHint: { status: 'unknown' } }] },
         { choices: [{ libraryItemName: '剑客 红衣 健康 持剑', nextCommand: { name: 'library.inspect' },
@@ -152,6 +153,10 @@ it('uses real saved series story declarations and explicit prior time for weak n
             { expected: expect.objectContaining({ id: '伤势-new' }), prior: expect.objectContaining({ id: '伤势-old' }) },
           ]) } }] },
       ] }] } });
+    if (!result.ok) throw Error('Missing declared report');
+    const declaredRoles = result.data.roles as Array<{ groups: Array<{ choices: Array<{ storyNameHint: { matched: { id: string }[] } }> }> }>;
+    expect(declaredRoles[0]!.groups[0]!.choices[0]!.storyNameHint.matched.map(fact => fact.id).sort())
+      .toEqual(['服装-new', '伤势-new', '道具-new'].sort());
     // An overlapping contradictory story declaration disqualifies that topic
     // from weak name ranking, regardless of candidate file names.
     await send({ action: 'record', factId: '另一衣着', kind: 'story-declaration', declaredBy: '导演', value: '黄衣',
