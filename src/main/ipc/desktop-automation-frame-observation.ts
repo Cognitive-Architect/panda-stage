@@ -1777,13 +1777,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const writes = await Promise.allSettled(frames.map(async (_, index) => {
         const shotTimeMs = times[index]!;
         const sample = evaluateSample(snapshot.project, shot, shotTimeMs, camera, layers);
-        if (index === missing) await paint;
-        const bytes = frames[index];
+        // Reserve the missing frame alongside its neighbours while the worker
+        // encodes it. Even an empty reservation is owned and cleaned on fallback.
         if (job.cancelling) throw Error('Observation cancelled.');
-        if (!bytes) return;
         const file = path.join(output, formatFrameFileName(index));
         const handle = await open(file, 'wx');
         try {
+          if (index === missing) await paint;
+          if (job.cancelling) throw Error('Observation cancelled.');
+          const bytes = frames[index];
+          if (!bytes) return;
           await handle.writeFile(bytes);
         } finally {
           try { owned.files.set(file, await handle.stat({ bigint: true })); }

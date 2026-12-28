@@ -31,6 +31,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type Konva from 'konva';
+import { attachProductPreviewDirtyCanvas } from '../../stage/product-preview-dirty-canvas';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { CharacterMotionGesture, selectedPartActionTarget } from './characterMotionGesture';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
@@ -488,6 +489,14 @@ export function CanvasStage({
       if (layer.hasName?.('project-artwork')) layer.getNativeCanvasElement().dataset.stageContent = 'true';
     }
   }, []);
+  const detachArtwork = useRef<(() => void) | undefined>(undefined);
+  const configureArtwork = useCallback((layer: Konva.Layer | null) => {
+    detachArtwork.current?.();
+    configureEditorLayer(layer);
+    detachArtwork.current = layer
+      ? attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined)
+      : undefined;
+  }, [configureEditorLayer]);
   const snapshot = useSyncExternalStore(
     panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
     editorProjectStore.getEditingSnapshot,
@@ -3327,7 +3336,7 @@ export function CanvasStage({
                 ref={konvaStageRef}
                 width={stageWidth}
               >
-                <KonvaLayer listening name="project-artwork" ref={configureEditorLayer}>
+                <KonvaLayer listening name="project-artwork" ref={configureArtwork}>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
                     height={stageHeight}
@@ -3373,7 +3382,7 @@ export function CanvasStage({
                     onTap={clearCanvasSelection}
                     width={stageWidth}
                   />
-                  <Group listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
+                  <Group name="camera-world" listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
                   {stageModel
                     ? (() => {
                         const sortedStageLayers = [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated));

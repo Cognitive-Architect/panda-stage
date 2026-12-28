@@ -1,7 +1,7 @@
 import type Konva from 'konva';
 
 type Rect = { x: number; y: number; width: number; height: number };
-type Value = string | number | boolean | null | undefined | HTMLImageElement | HTMLCanvasElement | readonly number[];
+type Value = string | number | boolean | null | undefined | HTMLImageElement | HTMLCanvasElement | readonly unknown[];
 type Props = ReadonlyMap<string, Value>;
 type SceneNode = Konva.Node & { getChildren?(): readonly SceneNode[] };
 type CachedRaster = { x: number; y: number; scene: { width: number; height: number; pixelRatio: number } };
@@ -16,16 +16,23 @@ type Scene = {
 };
 export type StageDirtyDraw = { mode: 'full' | 'partial' | 'reused'; pixelUpperBound: number | null };
 
-function readProps(node: SceneNode): Props | null {
+function readProps(node: SceneNode, editor = false): Props | null {
   const props = new Map<string, Value>();
   for (const [name, value] of Object.entries(node.getAttrs())) {
+    // Only a settled, local Konva filter is independent of the pixels behind
+    // it. Keep both the bitmap and the filter functions in the signature.
+    if (editor && name === 'filters' && node.isCached() && node._filterUpToDate &&
+        Array.isArray(value) && value.every(item => typeof item === 'function')) {
+      props.set(name, [...value]);
+      continue;
+    }
     if (name === 'globalCompositeOperation' && value !== undefined && value !== 'source-over') return null;
     if (name === 'clipFunc' && value !== null && value !== undefined) return null;
     if (value == null || typeof value === 'string' || typeof value === 'boolean' ||
       (typeof value === 'number' && Number.isFinite(value))) props.set(name, value);
     else if (name === 'image' &&
       ((typeof HTMLImageElement !== 'undefined' && value instanceof HTMLImageElement) ||
-       (typeof HTMLCanvasElement !== 'undefined' && value instanceof HTMLCanvasElement))) {
+       (!editor && typeof HTMLCanvasElement !== 'undefined' && value instanceof HTMLCanvasElement))) {
       // Formal image resources and FLA raster results never mutate in place;
       // a fresh decoded image or FLA render takes a different identity.
       props.set(name, value);
@@ -48,16 +55,18 @@ function sameProps(a: Props, b: Props): boolean {
   return true;
 }
 
-function readSignature(node: SceneNode): NodeSignature | null {
+function readSignature(node: SceneNode, editor: boolean): NodeSignature | null {
   // The current Stage only brings its built-in shape/transform primitives
   // into this path. Unknown custom scene functions always use the full draw.
   if (!['Group', 'Image', 'Rect'].includes(node.getClassName())) return null;
-  const props = readProps(node);
+  // Backdrop effects replace the cached draw to sample neighbouring pixels.
+  if (editor && Object.hasOwn(node, '_drawCachedSceneCanvas')) return null;
+  const props = readProps(node, editor);
   if (!props) return null;
   const children: NodeSignature[] = [];
   for (const child of node.getChildren?.() ?? []) {
     if (!child.isVisible()) continue;
-    const signature = readSignature(child);
+    const signature = readSignature(child, editor);
     if (!signature) return null;
     children.push(signature);
   }
@@ -135,11 +144,12 @@ function readScene(layer: Konva.Layer, scope: string, previous: Scene | null, al
   const scene = { scope, layer, canvas, ratio, world, layerProps, worldProps, width: canvas.width, height: canvas.height, staticLabel };
   const prior = sameSurface(scene, previous) ? previous.order : null;
   const order = new Map<SceneNode, Item>();
+  const editor = allowStaticLabel && layer.name() === 'project-artwork';
   // Global order matches Layer → camera scope → the actual ordered visual
   // children. Coverage masks and special blend groups use the old draw.
   for (const node of children.flatMap(node => node === world ? node.getChildren?.() ?? [] : [node])) {
     if (!node.isVisible() || node === label) continue;
-    const signature = readSignature(node);
+    const signature = readSignature(node, editor);
     if (!signature) return null;
     const old = prior?.get(node);
     if (old && sameSignature(old.signature, signature)) {
