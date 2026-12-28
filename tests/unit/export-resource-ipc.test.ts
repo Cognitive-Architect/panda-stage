@@ -18,6 +18,30 @@ vi.mock('electron', () => ({
   },
 }));
 
+it('waits for queue recovery and rejects a window replaced before recovery finished', async () => {
+  let finish!: () => void;
+  const queueReady = new Promise<void>(resolve => { finish = resolve; });
+  let id = 5;
+  const service = new ExportPreparationService({ getCurrentProjectSnapshot: () => null });
+  const remove = registerExportPreparationIpcHandlers({
+    service, getMainWindow: () => ({ isDestroyed: () => false, webContents: { id } }) as unknown as BrowserWindow,
+    selectOutputPath: async () => null, queueReady,
+  });
+  try {
+    const invoke = handlers.get(IPC_CHANNELS.EXPORT_QUEUE_CONTROL)!;
+    const event = { sender: { id } } as IpcMainInvokeEvent;
+    const action = { kind: 'list' };
+    await expect(invoke({ sender: { id: 9 } } as IpcMainInvokeEvent, action)).rejects.toThrow(/untrusted/u);
+    await expect(invoke(event, { kind: 'invalid' })).rejects.toThrow();
+    const pending = invoke(event, action);
+    id = 6;
+    finish();
+    await expect(pending).rejects.toThrow(/untrusted/u);
+    await expect(invoke({ sender: { id } } as IpcMainInvokeEvent, action))
+      .resolves.toEqual({ ok: false, problem: 'QUEUE_UNAVAILABLE' });
+  } finally { remove(); await service.dispose(); }
+});
+
 it('controls the same idle job from both clients and rejects stale, untrusted or unconfirmed cache clears', async () => {
   const project = migrateProject(example);
   const context = { projectRoot: 'D:/movies', projectId: project.id, openInstanceId: 5, revision: 3 };
@@ -76,7 +100,7 @@ it('shares one dirty-aware series delivery service between the desktop workbench
   expect(main.match(/new SeriesDeliveryService\(/gu)).toHaveLength(1);
   expect(main).toMatch(/seriesDelivery = new SeriesDeliveryService\(projectService, queue, root =>\s*autosaveService\?\.getProjectSnapshotIdentity\(root\)\?\.dirty === true\)/u);
   expect(main).toMatch(/registerExportPreparationIpcHandlers\(\{\s*getSeriesDelivery: \(\) => seriesDelivery,/u);
-  expect(main).toMatch(/startDesktopAutomation\(\{[\s\S]*?\n\s*seriesDelivery,/u);
+  expect(main).toMatch(/startDesktopAutomation\(\{[\s\S]*?\n\s*queueReady,\s*get seriesDelivery\(\) \{ return seriesDelivery; \},/u);
 });
 
 it('forwards trusted playback holds to the Arsenal queue even when idle rendering is unsupported', async () => {

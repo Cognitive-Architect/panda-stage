@@ -159,6 +159,16 @@ async function withSource<T>(bytes: Uint8Array, action: (sourcePath: string) => 
 }
 
 describe('FLA C3 production recovery entry path', () => {
+  it('does not launch the parser if a hover ends during preflight', async () => {
+    const { service, inspect } = makeHarness();
+    const controller = new AbortController();
+    const source = makeZip('<doc>' + '<layer/>'.repeat(10_000) + '</doc>');
+    const result = service.readPreviewMedia(source, 'sample.fla', controller.signal);
+    setImmediate(() => controller.abort());
+    await expect(result).rejects.toMatchObject({ code: 'USER_CANCELLED' });
+    expect(inspect).not.toHaveBeenCalled();
+  });
+
   it('decodes hover media in the existing sandbox only after preflight, without reserving a session', async () => {
     const { service, inspect } = makeHarness();
     const signal = new AbortController().signal;
@@ -413,6 +423,9 @@ describe('FLA selected bitmap loading', () => {
       expect(hydrate.mock.calls[0]?.[0]).toMatchObject({
         mode: 'hydrate-raster', bitmap: left, allowHrefLeafFallback: false,
       });
+      expect(hydrate).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: expect.not.stringMatching(sessionId),
+      }), sessionId);
       expect(preview).toMatchObject({ ok: true, payload: commit?.payload });
       await expect(service.previewRaster(sessionId, broken!.id)).resolves.toMatchObject({ ok: false });
       expect(hydrate).toHaveBeenCalledTimes(2);

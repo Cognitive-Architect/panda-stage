@@ -16,6 +16,7 @@ import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
 interface ExportPreparationIpcDependencies {
+  queueReady?: Promise<void>;
   getSeriesDelivery?: () => import('../services/SeriesDeliveryService').SeriesDeliveryService | undefined;
   getMainWindow: () => BrowserWindow | null;
   service: ExportPreparationService;
@@ -83,9 +84,12 @@ export function registerExportPreparationIpcHandlers(
     assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.seriesDelivery.channel);
     const contract = exportPreparationInvoke.seriesDelivery;
     try {
+      const request = contract.request.parse(raw);
+      await dependencies.queueReady;
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
       const service = dependencies.getSeriesDelivery?.();
       if (!service) throw new Error('当前没有系列交付队列。');
-      const value = await service.command(contract.request.parse(raw));
+      const value = await service.command(request);
       return contract.response.parse({ ok: true, value });
     } catch (error) {
       return contract.response.parse({ ok: false, message: (error instanceof Error ? error.message : String(error)).slice(0, 1200) });
@@ -93,10 +97,12 @@ export function registerExportPreparationIpcHandlers(
   });
 
   ipc.handle(exportPreparationInvoke.queue, async (event, raw: unknown) => {
-    const { queue, service } = dependencies;
     const contract = exportPreparationInvoke.queue;
-    const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
     const action = contract.request.parse(raw);
+    await dependencies.queueReady;
+    const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    const { queue, service } = dependencies;
     if (!queue) return contract.response.parse({ ok: false, problem: 'QUEUE_UNAVAILABLE' });
     try {
       if (action.kind === 'provenance') {

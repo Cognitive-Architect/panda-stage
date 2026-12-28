@@ -8,6 +8,7 @@ import {
   disposeWindowsNativeHelper,
   inspectWindowsVolume,
   queryWindowsInstalledFontFamilies,
+  queryWindowsSubtitleRegistry,
   resetWindowsFontCacheForTests,
 } from '../../src/main/services/windows-volume';
 
@@ -63,6 +64,14 @@ it.runIf(process.platform === 'win32')('inspects live Windows volume and install
   expect(fontCachedMs).toBeLessThan(5);
 });
 
+
+it.runIf(process.platform === 'win32')('reads live font files, substitutions and multi-string font links in one helper request', async () => {
+  const registry = await queryWindowsSubtitleRegistry();
+  expect(registry?.files.some(file => /\.(?:ttf|ttc|otf)$/iu.test(file))).toBe(true);
+  expect(registry?.configuration).toContain('FontSubstitutes');
+  expect(registry?.configuration).toContain('SystemLink');
+  expect(registry?.configuration).toContain('MultiString');
+});
 
 it('distinguishes offline/recall metadata from an unpinned local file', () => {
   expect(classifyWindowsFileAttributes(0x20)).toBe('local');

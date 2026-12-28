@@ -1,11 +1,11 @@
 import {
   FlaAdapterError,
-  adaptFlaDocument,
-  hydrateFlaBitmap,
+  createFlaParserSession,
 } from './fla-viewer-adapter';
 import type { FlaWorkerStartRequest } from '../../shared/fla-import-api';
 
 const cancelledSessions = new Set<string>();
+const parse = createFlaParserSession();
 
 function safeMessage(error: unknown): string {
   if (error instanceof FlaAdapterError) return error.message;
@@ -26,13 +26,11 @@ function errorCode(error: unknown): FlaAdapterError['code'] {
 }
 
 async function inspect(request: FlaWorkerStartRequest): Promise<void> {
-  const { sessionId, source } = request;
+  const { sessionId } = request;
   try {
     const progress = (message: string) => window.pandaStageFlaParser.progress({ sessionId, message });
     const isCancelled = () => cancelledSessions.has(sessionId);
-    const result = request.mode === 'hydrate-raster'
-      ? { sessionId, media: await hydrateFlaBitmap(request, progress, isCancelled) }
-      : { sessionId, ir: await adaptFlaDocument(source, progress, isCancelled, request.mode) };
+    const result = await parse(request, progress, isCancelled);
     if (cancelledSessions.has(sessionId)) {
       window.pandaStageFlaParser.error({
         sessionId,

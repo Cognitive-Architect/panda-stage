@@ -46,7 +46,7 @@ export class FLAParser {
     }
   }
 
-  async parse(file: File, onProgress?: ProgressCallback, isSkipImagesFix?: SkipCheckCallback, options: ParseOptions = {}): Promise<FLADocument> {
+  async parse(file: File | JSZip, onProgress?: ProgressCallback, isSkipImagesFix?: SkipCheckCallback, options: ParseOptions = {}): Promise<FLADocument> {
     const progress = onProgress || (() => {});
     const shouldSkipImagesFix = isSkipImagesFix || (() => false);
 
@@ -107,13 +107,17 @@ export class FLAParser {
     };
   }
 
-  private async openZip(file: File, progress: ProgressCallback): Promise<void> {
+  private async openZip(file: File | JSZip, progress: ProgressCallback): Promise<void> {
+    if (file instanceof JSZip) {
+      this.zip = file;
+      return;
+    }
     progress('Extracting archive...');
     this.zip = await JSZip.loadAsync(file);
   }
 
   async hydrateBitmap(
-    file: File,
+    file: File | JSZip,
     bitmap: BitmapItem,
     progress: ProgressCallback,
     isCancelled: SkipCheckCallback,

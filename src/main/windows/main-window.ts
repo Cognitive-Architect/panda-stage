@@ -6,6 +6,7 @@ export interface MainWindowOptions {
   gateA?: boolean;
   issue816Acceptance?: boolean;
   show?: boolean;
+  onCreated?: (window: BrowserWindow) => void;
 }
 
 export async function createMainWindow(
@@ -30,6 +31,7 @@ export async function createMainWindow(
     window.once('ready-to-show', () => window.show());
   }
 
+  options.onCreated?.(window);
   const displayThumbnails = process.env.PANDA_STAGE_PROTOCOL_THUMBNAILS === '1';
   const previewDirtyRects = process.env.PANDA_STAGE_PREVIEW_DIRTY_RECTS === '1';
   const developmentUrl = process.env.VITE_DEV_SERVER_URL;
