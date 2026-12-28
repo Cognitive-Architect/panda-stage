@@ -104,6 +104,8 @@ export class EditorProjectStore {
   private presentationTimer?: number;
   private presentationFrame?: number;
   private wroteThisFrame = false;
+  private editFinishedAt = 0;
+  private snapshotSync?: Promise<void>;
   private readonly changeListeners = new Set<ChangeListener>();
   private publishedSnapshot: EditorProjectSnapshot | null = null;
   private publishedInstanceId: number | null = null;
@@ -217,7 +219,17 @@ export class EditorProjectStore {
       return edit();
     } finally {
       this.coalesceViews = previous;
+      if (this.presentationTimer !== undefined) this.editFinishedAt = performance.now();
     }
+  }
+
+  /** Keep a pending automation read ahead of a quiet-frame repaint. Input
+   * and the original 80 ms deadline can still flush the view immediately. */
+  trackSnapshotSync(update: Promise<void>): void {
+    if (this.presentationTimer === undefined) return;
+    this.snapshotSync = update;
+    const settled = () => { if (this.snapshotSync === update) this.snapshotSync = undefined; };
+    void update.then(settled, settled);
   }
 
   private notifyListeners(): void {
@@ -236,7 +248,8 @@ export class EditorProjectStore {
 
   private readonly afterFrame = (): void => {
     this.presentationFrame = undefined;
-    if (!this.wroteThisFrame) {
+    // A delayed pair of animation callbacks can run almost back-to-back.
+    if (!this.wroteThisFrame && !this.snapshotSync && performance.now() - this.editFinishedAt >= 16) {
       this.flushPresentation();
       return;
     }
@@ -251,6 +264,7 @@ export class EditorProjectStore {
   };
 
   private present(): void {
+    this.snapshotSync = undefined;
     if (this.presentationFrame !== undefined) {
       window.cancelAnimationFrame(this.presentationFrame);
       this.presentationFrame = undefined;

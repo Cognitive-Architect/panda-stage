@@ -329,7 +329,9 @@ export function useDesktopAutomation(state: EditorState): void {
           // to Main before acknowledging the scope query. This does not save it.
           if (request.captureProductionBaseline && snapshot && state.syncAssetImport &&
               !desktopAvailability.busy && !desktopAvailability.paused) {
-            void state.syncAssetImport(snapshot).then(respond, respond);
+            const update = state.syncAssetImport(snapshot);
+            editorProjectStore.trackSnapshotSync(update);
+            void update.then(respond, respond);
           } else respond();
         } else {
           bridge.respond({ requestId: request.requestId, result });

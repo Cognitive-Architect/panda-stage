@@ -87,9 +87,11 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
   } } });
   const root = createRoot(document.createElement('div'));
   const synced: number[] = [];
+  let finishSync!: () => void;
+  const sync = new Promise<void>(resolve => { finishSync = resolve; });
   function Harness() {
     useDesktopAutomation({ isBusy: () => false, previewDraft: () => false,
-      syncAssetImport: async snapshot => { synced.push(snapshot.revision); } });
+      syncAssetImport: snapshot => { synced.push(snapshot.revision); return sync; } });
     return null;
   }
   const dialogueId = crypto.randomUUID();
@@ -123,6 +125,9 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
     const captureId = crypto.randomUUID();
     receive({ appVersion: '0.1.0', requestId: captureId, sessionId, deadlineMs: Date.now() + 5000,
       command: { name: 'query', target: { kind: 'project' } }, captureProductionBaseline: true });
+    vi.advanceTimersByTime(48);
+    expect(displayed).toEqual([]);
+    finishSync();
     await Promise.resolve();
     expect(synced).toEqual([2]);
     expect(respond.mock.lastCall?.[0]).toMatchObject({ requestId: captureId, result: { ok: true, data: { revision: 2 } } });
