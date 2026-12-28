@@ -95,7 +95,7 @@ it('inspects carried creative records and separate shelf/grant boundaries in an 
     await sourceShelf.transfer(sourceLibrary, { ...backup, apply: true, expectedSourceVersion: reviewBackup.sourceVersion });
     const restore = { type: 'restore' as const, file: backupFile };
     const reviewRestore = await targetShelf.transfer(targetLibrary, restore);
-    expect(await targetShelf.transfer(targetLibrary, { ...restore, apply: true, expectedSourceVersion: reviewRestore.sourceVersion }))
+    expect(await targetShelf.transfer(targetLibrary, { ...restore, apply: true, expectedSourceVersion: reviewRestore.sourceVersion, expectedDestinationVersion: reviewRestore.destinationVersion }))
       .toMatchObject({ added: 1, detached: 1 });
     expect(await targetShelf.run(targetLibrary, { type: 'list' }, 'director')).toMatchObject({ kind: 'shelf', items: [{
       candidate: { libraryItemName: '夜戏参考', sourceVersion: expect.stringMatching(/^shelf:/u) },

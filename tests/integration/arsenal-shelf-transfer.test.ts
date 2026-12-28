@@ -207,6 +207,41 @@ it('previews a portable knowledge backup offline, then restores selected frames 
   } finally { await next.close(); await source.close(); }
 });
 
+it('requires both preview tokens for Agent confirmation and refuses a same-path substitute', async () => {
+  const { root, destination, profile, shelf, keep, list, close } = await fixture();
+  const alternate = path.join(profile, 'replacement'), moved = destination + '-original';
+  try {
+    await mkdir(alternate);
+    await keep('A.fla', 'same A');
+    for (const directory of [destination, alternate]) await writeFile(path.join(directory, 'A.fla'), 'same A');
+    const action = { type: 'relocate', destination } as const;
+    const selected = await shelf.transfer(root, action, undefined, 'agent');
+    const backup = path.join(profile, 'original.arsenal');
+    await shelf.transfer(root, { type: 'backup', file: backup, apply: true }, undefined, 'agent');
+    const restore = { type: 'restore', file: backup } as const;
+    const received = await shelf.transfer(destination, restore, undefined, 'agent');
+    await rename(destination, moved);
+    await symlink(alternate, destination, 'junction');
+    for (const versions of [
+      { expectedSourceVersion: selected.sourceVersion },
+      { expectedDestinationVersion: selected.destinationVersion },
+      { expectedSourceVersion: selected.sourceVersion, expectedDestinationVersion: selected.destinationVersion },
+    ]) await expect(shelf.transfer(root, { ...action, apply: true, ...versions }, undefined, 'agent')).rejects.toThrow(/重新预览/u);
+    for (const versions of [
+      { expectedSourceVersion: received.sourceVersion },
+      { expectedDestinationVersion: received.destinationVersion },
+      { expectedSourceVersion: received.sourceVersion, expectedDestinationVersion: received.destinationVersion },
+    ]) await expect(shelf.transfer(destination, { ...restore, apply: true, ...versions }, undefined, 'agent')).rejects.toThrow(/重新预览/u);
+    expect((await list(alternate)).items).toHaveLength(0);
+    await rm(destination, { force: true });
+    await rename(moved, destination);
+    expect(await shelf.transfer(root, { ...action, apply: true, expectedSourceVersion: selected.sourceVersion,
+      expectedDestinationVersion: selected.destinationVersion }, undefined, 'agent')).toMatchObject({ added: 1 });
+    expect(await shelf.transfer(destination, { ...restore, apply: true, expectedSourceVersion: received.sourceVersion,
+      expectedDestinationVersion: received.destinationVersion }, undefined, 'agent')).toMatchObject({ existing: 1, added: 0 });
+  } finally { await close(); }
+});
+
 it('rejects unpreviewed relocation source changes before writing and preserves destination corrections', async () => {
   const { root, destination, shelf, keep, list, close } = await fixture();
   try {
@@ -217,17 +252,17 @@ it('rejects unpreviewed relocation source changes before writing and preserves d
     expect(all).toMatchObject({ total: 1, sourceVersion: expect.stringMatching(/^sha256:/u) });
     await keep('two.fla', 'two');
     await writeFile(path.join(destination, 'two.fla'), 'two');
-    await expect(shelf.transfer(root, { ...relocation, apply: true, expectedSourceVersion: all.sourceVersion }))
+    await expect(shelf.transfer(root, { ...relocation, apply: true, expectedSourceVersion: all.sourceVersion, expectedDestinationVersion: all.destinationVersion }))
       .rejects.toThrow(/重新预览/u);
     expect((await list()).items).toHaveLength(0);
     const selected = { ...relocation, ids: [first] };
     const initial = await shelf.transfer(root, selected);
     await shelf.run(root, { type: 'edit', id: first, change: { note: 'new source decision' } }, 'director');
-    await expect(shelf.transfer(root, { ...selected, apply: true, expectedSourceVersion: initial.sourceVersion }))
+    await expect(shelf.transfer(root, { ...selected, apply: true, expectedSourceVersion: initial.sourceVersion, expectedDestinationVersion: initial.destinationVersion }))
       .rejects.toThrow(/重新预览/u);
     expect((await list()).items).toHaveLength(0);
     const repinned = await shelf.transfer(root, selected);
-    const apply = { ...selected, apply: true, expectedSourceVersion: repinned.sourceVersion };
+    const apply = { ...selected, apply: true, expectedSourceVersion: repinned.sourceVersion, expectedDestinationVersion: repinned.destinationVersion };
     expect(await shelf.transfer(root, apply)).toMatchObject({ total: 1, added: 1, sourceVersion: repinned.sourceVersion });
     const [destinationCard] = (await list()).items;
     await shelf.run(destination, { type: 'edit', id: destinationCard!.id, change: { note: 'director after copy' } }, 'director');
@@ -263,16 +298,16 @@ it('pins exact selected package size and source bytes, preserving edited destina
     // Even identical physical metadata without the correct digest is not the
     // preview. A substituted backup is separately rejected.
     await expect(next.shelf.transfer(next.destination, { ...restore, apply: true,
-      expectedSourceVersion: received.sourceVersion!.replace(/[0-9a-f]{64}$/u, '0'.repeat(64)) }))
+      expectedSourceVersion: received.sourceVersion!.replace(/[0-9a-f]{64}$/u, '0'.repeat(64)), expectedDestinationVersion: received.destinationVersion }))
       .rejects.toThrow(/重新预览/u);
     expect((await next.list()).items).toHaveLength(0);
     await writeFile(file, Buffer.concat([bytes, Buffer.from('\n')]));
-    await expect(next.shelf.transfer(next.destination, { ...restore, apply: true, expectedSourceVersion: received.sourceVersion }))
+    await expect(next.shelf.transfer(next.destination, { ...restore, apply: true, expectedSourceVersion: received.sourceVersion, expectedDestinationVersion: received.destinationVersion }))
       .rejects.toThrow(/重新预览/u);
     expect((await next.list()).items).toHaveLength(0);
     await writeFile(file, bytes);
     const repinned = await next.shelf.transfer(next.destination, restore);
-    const apply = { ...restore, apply: true, expectedSourceVersion: repinned.sourceVersion };
+    const apply = { ...restore, apply: true, expectedSourceVersion: repinned.sourceVersion, expectedDestinationVersion: repinned.destinationVersion };
     expect(await next.shelf.transfer(next.destination, apply)).toMatchObject({ total: 1, added: 1, bytes: repinned.bytes });
     const card = (await next.list()).items[0]!;
     await next.shelf.run(next.destination, { type: 'edit', id: card.id, change: { note: 'today' } }, 'director');

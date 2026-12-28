@@ -73,6 +73,12 @@ async function locate(root: string, candidate: ArsenalCard['candidate'], hashes:
 // retried without deleting either shelf or overriding destination decisions.
 export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer,
   signal = new AbortController().signal, authorize?: ShelfTransferAuthorization) {
+  // An explicit fresh transfer may revalidate from scratch. A confirmation
+  // of an earlier preview must carry both pins; a legacy source-only request
+  // cannot silently adopt a different directory under the selected pathname.
+  if (action.type !== 'backup' && action.apply &&
+      (Boolean(action.expectedSourceVersion) !== Boolean(action.expectedDestinationVersion)))
+    throw new ShelfNotice('迁移或恢复须同时核对来源和目标版本，请重新预览。');
   const report: ArsenalTransferReport = { total: 0, matched: 0, added: 0, existing: 0, missing: 0, changed: 0,
     conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 0, samples: [], detached: 0, damaged: 0 };
   const sourceCovers = action.type !== 'restore';
