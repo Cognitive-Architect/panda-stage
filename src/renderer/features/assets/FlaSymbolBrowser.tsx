@@ -821,6 +821,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
       }}>
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
+          workScope={!snapshot.dirty && editorProjectStore.getProjectInstanceId() !== null ? { projectRoot: snapshot.projectRoot,
+            projectId: snapshot.project.id, openInstanceId: editorProjectStore.getProjectInstanceId()!, revision: snapshot.revision } : undefined}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
         {viewingShelf && <ArsenalShelf project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}

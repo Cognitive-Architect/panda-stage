@@ -168,6 +168,17 @@ const AuthorDocument = MaterialCompanion.extend({ sha256: AuthorDigest, text: z.
 export const ArsenalRelatedScopeSchema = z.strictObject({ projectRoot: z.string().min(1).max(32_767), projectId: z.uuid(),
   openInstanceId: z.int().nonnegative(), revision: z.int().nonnegative(), shotId: z.uuid() });
 export type ArsenalRelatedScope = z.infer<typeof ArsenalRelatedScopeSchema>;
+export const ArsenalActorWorkScopeSchema = ArsenalRelatedScopeSchema.omit({ shotId: true });
+export type ArsenalActorWorkScope = z.infer<typeof ArsenalActorWorkScopeSchema>;
+const ActorWorkRole = z.strictObject({ id: z.uuid(), name: z.string(), voiceCount: z.int().nonnegative(), voices: z.array(z.strictObject({
+  id: z.uuid(), name: z.string(),
+})).max(24) });
+const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
+  roles: z.array(ActorWorkRole).max(48), next: z.int().nonnegative().nullable(),
+  mapping: z.strictObject({ id: z.uuid(), characterId: z.uuid(), role: ActorWorkRole.optional(), sourceVersion: FileIdentity.sourceVersion, sourceDigest: z.hash('sha256'),
+    status: z.enum(['current','needs-recheck','missing-role']) }).optional(),
+});
+
 const RelatedOrigin = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('author'), document: MaterialCompanion, documentDigest: AuthorDigest, quote: AuthorValue }),
   z.strictObject({ kind: z.literal('suggestion'), reason: AuthorValue }),
@@ -260,6 +271,9 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('taxonomy-remove'), id: z.uuid() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('actor-work'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('actor-work-bind'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, characterId: z.uuid(), ...Selection }),
+  z.strictObject({ type: z.literal('actor-work-detach'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, id: z.uuid() }),
   z.strictObject({ type: z.literal('actor-trials'), anchor: ActorTrialIdentity, offset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('actor-trial-feedback'), anchor: ActorTrialIdentity, id: z.uuid(), note: z.string().trim().min(1).max(400) }),
   z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48), includeHistory: z.boolean().optional() }),
@@ -394,7 +408,7 @@ const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
-  ArsenalProfileSchema, Rehearsal, ActorTrials, ...ArsenalMaterialResultSchema.options,
+  ArsenalProfileSchema, Rehearsal, ActorTrials, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),

@@ -1,16 +1,16 @@
 import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
-import { lstatSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { ProjectService } from '../services/ProjectService';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { HashService } from '../services/HashService';
 import { isInsideDirectory, resolveProjectAssetPath } from '../services/project-asset-path';
-import { selectedSourceVersion } from '../services/selected-source-version';
+import { matchesSelectedSourceSync, selectedSourceVersion } from '../services/selected-source-version';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 
 import type { Project } from '../../domain/models/project';
-import type { ArsenalRelatedScope, ArsenalRelatedUse } from '../../shared/fla-library-api';
+import type { ArsenalActorWorkScope, ArsenalRelatedScope, ArsenalRelatedUse } from '../../shared/fla-library-api';
 
 /** Saved-project co-occurrence only. No inferred matching by name, generated
  * derivative, or claim that the director actually watched/listened. */
@@ -39,11 +39,12 @@ type Tracked = { project: Project; revision: number; openInstanceId?: number; di
 export type ArsenalRelatedUseProof = { receipt: ArsenalRelatedUse; localNow(): Promise<boolean>; stillCurrent(): boolean };
 const projectDigest = (project: Project) => createHash('sha256').update(stableReceiptJson(project)).digest('hex');
 
-/** Bind the actual saved document and the two exact managed media files. Never
- * scan the entire project or trust an editor-supplied same-ID catalog. */
-export function createVerifiedRelatedUse(projects: Pick<ProjectService, 'openReadOnly'>,
+/** Shared authority for an exact currently open saved Project. A same-ID
+ * editor-supplied catalog is not sufficient. Callers add only selected media
+ * pins as necessary and recheck before publishing a receipt. */
+export function createVerifiedSavedProject(projects: Pick<ProjectService, 'openReadOnly'>,
   tracked: (root: string) => Tracked | null) {
-  return async (scope: ArsenalRelatedScope, first: string, second: string): Promise<ArsenalRelatedUseProof | undefined> => {
+  return async (scope: ArsenalActorWorkScope) => {
     if (!path.isAbsolute(scope.projectRoot)) return;
     const current = () => {
       const live = tracked(scope.projectRoot);
@@ -61,11 +62,38 @@ export function createVerifiedRelatedUse(projects: Pick<ProjectService, 'openRea
       const documentStat = await lstat(documentFile, { bigint: true });
       if (!documentStat.isFile() || await realpath(documentFile) !== documentFile) return;
       const documentVersion = selectedSourceVersion(documentStat);
-      const saved = (await projects.openReadOnly(root)).project;
-      if (projectDigest(saved) !== expectedProject) return;
+      const project = (await projects.openReadOnly(root)).project;
+      if (projectDigest(project) !== expectedProject) return;
+      const pins = [{ file: documentFile, version: documentVersion }];
+      const localNow = async () => (await Promise.all(pins.map(pin => queryWindowsFileAvailability(pin.file))))
+        .every(value => value === 'local');
+      const stillCurrent = () => {
+        try {
+          const live = current();
+          return !!live && projectDigest(live) === expectedProject && realpathSync(root) === root &&
+            pins.every(pin => matchesSelectedSourceSync(pin.file, pin.version, pin.file));
+        } catch { return false; }
+      };
+      return await localNow() && stillCurrent() ? { project, root, localNow, stillCurrent,
+        retainPin: (file: string, version: string) => pins.push({ file, version }) } : undefined;
+    } catch { return; }
+  };
+}
+export type ArsenalVerifiedProject = NonNullable<Awaited<ReturnType<ReturnType<typeof createVerifiedSavedProject>>>>;
+export type ArsenalProjectVerifier = ReturnType<typeof createVerifiedSavedProject>;
+
+/** Bind the actual saved document and the two exact managed media files. Never
+ * scan the entire project or trust an editor-supplied same-ID catalog. */
+export function createVerifiedRelatedUse(projects: Pick<ProjectService, 'openReadOnly'>,
+  tracked: (root: string) => Tracked | null) {
+  const verify = createVerifiedSavedProject(projects, tracked);
+  return async (scope: ArsenalRelatedScope, first: string, second: string): Promise<ArsenalRelatedUseProof | undefined> => {
+    const pinned = await verify(scope);
+    if (!pinned) return;
+    try {
+      const { project: saved, root, localNow, stillCurrent, retainPin } = pinned;
       const receipt = relatedUseInSavedShot(saved, scope, first, second);
       if (!receipt) return;
-      const pins = [{ file: documentFile, version: documentVersion }];
       for (const [assetId, digest] of [[receipt.sourceAssetId, first], [receipt.targetAssetId, second]] as const) {
         const asset = saved.assets.find(row => row.id === assetId);
         if (!asset || asset.sha256 !== digest) return;
@@ -78,19 +106,9 @@ export function createVerifiedRelatedUse(projects: Pick<ProjectService, 'openRea
         if (!info.isFile() || info.size <= 0n) return;
         const version = selectedSourceVersion(info);
         if ((await new HashService().hashFile(resolved, undefined, version)).hex !== digest) return;
-        pins.push({ file: resolved, version });
+        retainPin(resolved, version);
       }
-      const localNow = async () => (await Promise.all(pins.map(pin => queryWindowsFileAvailability(pin.file))))
-        .every(value => value === 'local');
       if (!await localNow()) return;
-      const stillCurrent = () => {
-        try {
-          const live = current();
-          return !!live && projectDigest(live) === expectedProject && realpathSync(root) === root &&
-            pins.every(pin => realpathSync(pin.file) === pin.file &&
-              selectedSourceVersion(lstatSync(pin.file, { bigint: true })) === pin.version);
-        } catch { return false; }
-      };
       return stillCurrent() ? { receipt, localNow, stillCurrent } : undefined;
     } catch { return; }
   };

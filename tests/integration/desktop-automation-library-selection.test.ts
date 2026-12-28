@@ -14,6 +14,9 @@ import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-se
 import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { createVerifiedSavedProject, type ArsenalProjectVerifier } from '../../src/main/ipc/arsenal-related-use';
+import { CharacterService } from '../../src/domain/services/CharacterService';
+import type { Project } from '../../src/domain/models/project';
 import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
 import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import * as windowsVolume from '../../src/main/services/windows-volume';
@@ -27,6 +30,7 @@ import { FlaImportService } from '../../src/main/services/FlaImportService';
 import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
 import { FlaStaticSnapshotCommitService } from '../../src/main/services/FlaStaticSnapshotCommitService';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { HashService } from '../../src/main/services/HashService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { executeDesktopFlaSnapshot } from '../../src/renderer/shell/desktopAutomationFlaRaster';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
@@ -1240,7 +1244,7 @@ it('carries the full library path from stage search through inspection to an ind
   }
 });
 
-async function rehearsalFixture(duration: number) {
+async function rehearsalFixture(duration: number, verifyProject?: ArsenalProjectVerifier) {
   const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-play-'));
   const zip = await JSZip.loadAsync(await twoActors());
   const tile = 'LIBRARY/甲/背面.xml';
@@ -1265,7 +1269,7 @@ async function rehearsalFixture(duration: number) {
     store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
   });
   const start = vi.spyOn(jobs, 'startSequence');
-  const shelf = createArsenalShelf(dir);
+  const shelf = createArsenalShelf(dir, undefined, undefined, verifyProject);
   const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
   return { dir, jobs, browser, shelf, start, pngBytes, fail: (value: boolean) => { fail = value; },
     pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
@@ -1347,6 +1351,123 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     const adoption = await browser.read(dir, { kind: 'prepare', ...selection, mode: 'sequence' });
     expect(adoption).toMatchObject({ kind: 'ready', prepared: { manifest: { sequence: { requestId: run.sequenceId } } } });
     expect(start).toHaveBeenCalledTimes(2);
+  } finally { await close(); }
+});
+
+it('binds one inspected actor explicitly to two distinct saved works, resolves native voice profiles and detaches only one mapping', async () => {
+  const service = new ProjectService();
+  let active: { root: string; project: Project; openInstanceId: number; revision: number; dirty: boolean } | undefined;
+  const verifier = createVerifiedSavedProject(service, root => active?.root === root ? active : null);
+  const { dir, browser, shelf, close } = await rehearsalFixture(3, verifier);
+  try {
+    async function setup(name: string, role: string, voice: string, color: string) {
+      const folder = path.join(dir, name + '.pandastage');
+      let project = (await service.create(folder, { name })).project;
+      const projectRoot = await realpath(folder), assetId = randomUUID();
+      await writeFile(path.join(projectRoot, 'assets', 'actor.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
+      project = { ...project, assets: [...project.assets, { id: assetId, name: '演员造型', kind: 'image', relativePath: 'assets/actor.svg',
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'character', keywords: [] }] };
+      project = new CharacterService().create(project, { name: role, expressions: [{ name: '本作造型', assetId }] });
+      project = { ...project, voiceProfiles: project.voiceProfiles.map(profile => ({ ...profile, name: voice })) };
+      await service.save(projectRoot, project, 1);
+      const saved = (await service.openReadOnly(projectRoot)).project;
+      return { root: projectRoot, project: saved, revision: 1, openInstanceId: 1, dirty: false,
+        original: await readFile(path.join(projectRoot, 'project.json')), art: await readFile(path.join(projectRoot, 'assets', 'actor.svg')) };
+    }
+    const a = await setup('甲作品', '受伤角色', '甲剧声线', 'red');
+    const b = await setup('乙作品', '原貌角色', '乙剧声线', 'blue');
+    const page = await browser.read(dir, { kind: 'search', search: '甲', file: 'trial.fla' });
+    if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing source');
+    const { relativePath, sourceVersion, libraryItemName, archiveEntry } = page.items[0];
+    const anchor = { relativePath, sourceVersion, libraryItemName, archiveEntry };
+    const preview = await browser.read(dir, { kind: 'inspect', ...anchor });
+    if (preview?.kind !== 'preview') throw Error('Missing inspection');
+    const selection = { jobId: preview.jobId, previewId: preview.previewId };
+    const scope = () => ({ projectRoot: active!.root, projectId: active!.project.id, revision: active!.revision, openInstanceId: active!.openInstanceId });
+    const read = async () => FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work', anchor, scope: scope() } }));
+    const bind = async (characterId: string) => browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope: scope(), characterId, ...selection } });
+    active = a;
+    expect(await read()).toMatchObject({ kind: 'actor-work', projectName: '甲作品', roles: [{ name: '受伤角色', voices: [{ name: '甲剧声线' }] }] });
+    await expect(bind(b.project.characters[0]!.id)).rejects.toThrow();
+    active = { ...a, project: { ...a.project, name: 'same-ID unsaved substitute' } };
+    await expect(bind(a.project.characters[0]!.id)).rejects.toThrow();
+    active = a;
+    await expect(browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope: scope(),
+      characterId: a.project.characters[0]!.id, jobId: selection.jobId, previewId: randomUUID() } })).rejects.toThrow();
+    const hashFile = HashService.prototype.hashFile;
+    const late = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, signal, expected) {
+      const value = await hashFile.call(this, file, signal, expected);
+      if (path.basename(file) === relativePath) active = { ...a, dirty: true };
+      return value;
+    });
+    try { await expect(bind(a.project.characters[0]!.id)).rejects.toThrow(); }
+    finally { late.mockRestore(); active = a; }
+    expect(await read()).not.toHaveProperty('mapping');
+    expect(await bind(a.project.characters[0]!.id)).toMatchObject({ mapping: { status: 'current', role: { name: '受伤角色' } } });
+    active = b;
+    expect(await read()).toMatchObject({ projectName: '乙作品', roles: [{ name: '原貌角色', voices: [{ name: '乙剧声线' }] }] });
+    expect(await read()).not.toHaveProperty('mapping');
+    await bind(b.project.characters[0]!.id);
+    shelf.close();
+    active = { ...b, openInstanceId: 2 };
+    const reopened = await read();
+    expect(reopened).toMatchObject({ mapping: { status: 'current', role: { name: '原貌角色', voices: [{ name: '乙剧声线' }] } } });
+    if (reopened.kind !== 'actor-work' || !reopened.mapping) throw Error('Missing persisted mapping');
+    await shelf.setAgentAccess(dir, { level: 4, projectId: a.project.id });
+    await expect(shelf.run(dir, { type: 'actor-work', anchor, scope: scope() }, 'agent')).rejects.toThrow();
+    await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-detach', anchor, scope: scope(), id: reopened.mapping.id } });
+    expect(await read()).not.toHaveProperty('mapping');
+    active = { ...a, openInstanceId: 3 };
+    expect(await read()).toMatchObject({ mapping: { status: 'current', role: { name: '受伤角色', voices: [{ name: '甲剧声线' }] } } });
+    expect(await shelf.run(dir, { type: 'actor-work', anchor, scope: scope() }, 'agent')).toMatchObject({ mapping: { status: 'current' } });
+    await writeFile(path.join(dir, relativePath), await twoActors());
+    expect(await read()).toMatchObject({ mapping: { status: 'needs-recheck' } });
+    // A packaged FLA member is a single pinned archive container, unlike
+    // expanded XFL. Explicit selection pins the member, not a filename guess.
+    const packed = new JSZip().file('member.fla', await twoActors());
+    await writeFile(path.join(dir, 'packed.zip'), await packed.generateAsync({ type: 'nodebuffer' }));
+    const packedPage = await browser.read(dir, { kind: 'search', search: '甲', file: 'packed.zip' });
+    if (packedPage?.kind !== 'page' || !packedPage.items[0]) throw Error('Missing packed source');
+    const packedItem = packedPage.items[0];
+    expect(packedItem.archiveEntry).toBe('member.fla');
+    const packedAnchor = { relativePath: packedItem.relativePath, sourceVersion: packedItem.sourceVersion,
+      libraryItemName: packedItem.libraryItemName, archiveEntry: packedItem.archiveEntry };
+    const packedPreview = await browser.read(dir, { kind: 'inspect', ...packedAnchor });
+    if (packedPreview?.kind !== 'preview') throw Error('Missing packed native preview');
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: packedAnchor,
+      scope: scope(), characterId: a.project.characters[0]!.id, jobId: packedPreview.jobId, previewId: packedPreview.previewId } }))
+      .toMatchObject({ supportsBinding: true, mapping: { status: 'current' } });
+    // A real expanded XFL can be inspected with the existing loader, but
+    // actor mapping cannot pretend that its independent members are one pin.
+    const expanded = path.join(dir, 'expanded');
+    const archive = await JSZip.loadAsync(await twoActors());
+    for (const member of Object.values(archive.files)) {
+      if (member.dir) continue;
+      const file = path.join(expanded, member.name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, await member.async('nodebuffer'));
+    }
+    const xflPage = await browser.read(dir, { kind: 'search', search: '甲', file: 'expanded/DOMDocument.xml' });
+    if (xflPage?.kind !== 'page' || !xflPage.items[0]) throw Error('Missing expanded source');
+    const xflItem = xflPage.items[0];
+    expect(xflItem.sourceVersion).toMatch(/^xfl:/u);
+    const xflAnchor = { relativePath: xflItem.relativePath, sourceVersion: xflItem.sourceVersion,
+      libraryItemName: xflItem.libraryItemName, archiveEntry: xflItem.archiveEntry };
+    const xflPreview = await browser.read(dir, { kind: 'inspect', ...xflAnchor });
+    if (xflPreview?.kind !== 'preview') throw Error('Missing native expanded preview');
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      const xflQuery = { type: 'actor-work', anchor: xflAnchor, scope: scope() } as const;
+      expect(await shelf.run(dir, xflQuery, 'director')).toMatchObject({ supportsBinding: false });
+      await expect(browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: xflAnchor,
+        scope: scope(), characterId: a.project.characters[0]!.id, jobId: xflPreview.jobId, previewId: xflPreview.previewId } })).rejects.toThrow(/XFL/u);
+      expect(probe.mock.calls.some(([file]) => file === path.join(expanded, 'DOMDocument.xml') || file.startsWith(expanded + path.sep))).toBe(false);
+      expect(await shelf.run(dir, xflQuery, 'director')).not.toHaveProperty('mapping');
+    } finally { probe.mockRestore(); }
+    for (const work of [a,b]) {
+      expect(await readFile(path.join(work.root, 'project.json'))).toEqual(work.original);
+      expect(await readFile(path.join(work.root, 'assets', 'actor.svg'))).toEqual(work.art);
+    }
   } finally { await close(); }
 });
 

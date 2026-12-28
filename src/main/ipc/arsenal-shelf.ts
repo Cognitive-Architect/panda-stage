@@ -13,13 +13,14 @@ import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actor
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
-import type { ArsenalRelatedUseProof } from './arsenal-related-use';
+import type { ArsenalProjectVerifier, ArsenalRelatedUseProof } from './arsenal-related-use';
+import { runActorWork } from './arsenal-actor-work';
 import { recordActorTrial, runActorTrials } from './arsenal-actor-trials';
 import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' | 'actor-work' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
   all: '',
@@ -59,7 +60,7 @@ async function reduce(pngBase64: string) {
 // Unlike the search indexes these records are user choices. Keep them in a
 // separate, durable database. No directory is created alongside source files.
 export function createArsenalShelf(userData: string, thumbnail = reduce,
-  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>) {
+  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier) {
   let handle: DatabaseSync | undefined;
   function database() {
     if (handle) return handle;
@@ -105,6 +106,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, source TEXT NOT NULL, source_digest TEXT NOT NULL,
           category TEXT NOT NULL, field TEXT NOT NULL, record TEXT NOT NULL,
           related_use_id TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS actor_work_roles (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, project_root TEXT NOT NULL,
+          project_id TEXT NOT NULL, character_id TEXT NOT NULL, source_version TEXT NOT NULL, source_digest TEXT NOT NULL,
+          UNIQUE(root,source_key,project_root,project_id)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS actor_trials (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, record TEXT NOT NULL
@@ -189,6 +195,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     select?: Selector): Promise<Response> {
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
+    if (action.type === 'actor-work' || action.type === 'actor-work-bind' || action.type === 'actor-work-detach')
+      return runActorWork(db, directory, action, file => source === 'director' ||
+        (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select);
     if (action.type === 'actor-trials' || action.type === 'actor-trial-feedback') return runActorTrials(db, directory, action, source,
       file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
