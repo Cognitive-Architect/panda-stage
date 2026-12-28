@@ -910,3 +910,109 @@ it('deduplicates only a trial lineage with matching native evidence across repea
     expect(await shelf.run(root, { type: 'actor-trials', anchor }, 'director')).toEqual(original);
   } finally { await close(); }
 });
+
+it('reports contradictory companion histories independently of package order and preserves local decisions', async () => {
+  const { root, destination, profile, shelf, keep, close } = await fixture();
+  const name = '演员.fla', image = '演员.png', bytes = 'actor', illustration = 'reference';
+  const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+  const identity = async (dir: string, relativePath: string) => ({
+    relativePath, sourceVersion: selectedSourceVersion(await lstat(path.join(dir, relativePath), { bigint: true })),
+  });
+  async function note(dir: string, text: string) {
+    const source = await identity(dir, name), companion = await identity(dir, image);
+    await shelf.run(dir, { type: 'material-note', source, companion, jobId: randomUUID(), previewId: randomUUID(),
+      companionDigest: sha(illustration), text }, 'director', () => ({
+      sourcePath: path.join(dir, name), sourceVersion: source.sourceVersion, sourceDigest: sha(bytes),
+      libraryItemName: '过客/问路', archiveEntry: undefined, frameIndex: 0, frameCount: 3,
+      code: '11112222', originalSize: { width: 1, height: 1 }, pngBase64: png }));
+  }
+  try {
+    await keep(name, bytes);
+    await writeFile(path.join(root, image), illustration);
+    await note(root, '旧备注');
+    await utimes(path.join(root, image), new Date(0), new Date(0));
+    const source = await identity(root, name), companion = await identity(root, image);
+    await shelf.run(root, { type: 'material-detach', source, companion }, 'director');
+    // A second pair has two identical explicit detach decisions. It can be
+    // safely imported once, unlike the contradictory pair.
+    await keep('同版.fla', bytes);
+    await writeFile(path.join(root, '同版.png'), illustration);
+    const detach = async () => shelf.run(root, { type: 'material-detach', source: await identity(root, '同版.fla'),
+      companion: await identity(root, '同版.png') }, 'director');
+    await detach();
+    await utimes(path.join(root, '同版.png'), new Date(0), new Date(0));
+    await detach();
+
+    const reversed = path.join(profile, 'reversed');
+    await mkdir(reversed);
+    for (const directory of [destination, reversed]) {
+      await writeFile(path.join(directory, name), bytes);
+      await writeFile(path.join(directory, image), illustration);
+      await writeFile(path.join(directory, '同版.fla'), bytes);
+      await writeFile(path.join(directory, '同版.png'), illustration);
+    }
+    for (const [index, directory] of [destination, reversed].entries()) {
+      const file = path.join(profile, 'history-' + index + '.arsenal');
+      const backup = { type: 'backup', file, includeKnowledge: true } as const;
+      const previewBackup = await shelf.transfer(root, backup);
+      await shelf.transfer(root, { ...backup, apply: true, expectedSourceVersion: previewBackup.sourceVersion });
+      const restore = { type: 'restore', file, includeKnowledge: true } as const;
+      const hashFile = HashService.prototype.hashFile;
+      let ambiguousReads = 0, equivalentReads = 0, equivalentUnavailable = true;
+      const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, ...args) {
+        if (file === path.join(directory, image)) {
+          ambiguousReads++;
+          // An unstable target pin must never hide one half of the
+          // contradictory decision. Exercise both failure and metadata drift.
+          if (index === 0) throw Error('temporary unavailable pin');
+          const hashed = await hashFile.call(this, file, ...args);
+          await utimes(file, new Date(0), new Date(0));
+          return hashed;
+        }
+        if (file === path.join(directory, '同版.png')) {
+          equivalentReads++;
+          if (equivalentUnavailable) throw Error('temporary unavailable pin');
+        }
+        return hashFile.call(this, file, ...args);
+      });
+      try {
+        const blocked = await shelf.transfer(directory, restore);
+        expect(blocked.knowledge).toMatchObject({ links: 4, conflicts: 2, pending: 2, existing: 0 });
+        const stillBlocked = await shelf.transfer(directory, { ...restore, apply: true,
+          expectedSourceVersion: blocked.sourceVersion, expectedDestinationVersion: blocked.destinationVersion });
+        expect(stillBlocked.knowledge).toMatchObject({ actorHistory: 2, links: 4, added: 2, conflicts: 2, pending: 2, existing: 0 });
+        expect(ambiguousReads).toBe(0);
+        expect(equivalentReads).toBe(2); // one attempt per whole group
+        equivalentUnavailable = false;
+        const preview = await shelf.transfer(directory, restore);
+        expect(preview.knowledge).toMatchObject({ links: 4, conflicts: 2, pending: 0, existing: 3 });
+        const applied = await shelf.transfer(directory, { ...restore, apply: true,
+          expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+        expect(applied.knowledge).toMatchObject({ links: 4, added: 1, conflicts: 2, pending: 0, existing: 3 });
+        expect(ambiguousReads).toBe(0);
+        expect(equivalentReads).toBe(4);
+      } finally { hash.mockRestore(); }
+      expect(await shelf.run(directory, { type: 'material-links', anchor: await identity(directory, name) }, 'director'))
+        .toMatchObject({ materials: [{ comparisons: [] }] });
+      expect(await shelf.run(directory, { type: 'material-links', anchor: await identity(directory, '同版.fla') }, 'director'))
+        .toMatchObject({ materials: [{ detached: true }] });
+
+      await note(directory, '本机新备注');
+      await shelf.run(directory, { type: 'material-detach', source: await identity(directory, name),
+        companion: await identity(directory, image) }, 'director');
+      const repeat = await shelf.transfer(directory, restore);
+      expect((await shelf.transfer(directory, { ...restore, apply: true, expectedSourceVersion: repeat.sourceVersion,
+        expectedDestinationVersion: repeat.destinationVersion })).knowledge).toMatchObject({ added: 0, conflicts: 2 });
+      expect(await shelf.run(directory, { type: 'material-links', anchor: await identity(directory, name) }, 'director'))
+        .toMatchObject({ materials: [{ detached: true, comparisons: [{ text: '本机新备注' }] }] });
+      if (index === 0) {
+        // Reverse the two historical decisions in the exported records. The
+        // order of the package is not evidence of a last manual decision.
+        const db = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+        try {
+          db.prepare("UPDATE material_links SET rowid=rowid+1000 WHERE root=? AND detached=0").run(root);
+        } finally { db.close(); }
+      }
+    }
+  } finally { await close(); }
+});

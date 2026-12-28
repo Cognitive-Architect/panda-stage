@@ -112,6 +112,8 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
       return;
     }
   }
+  type Link = Extract<PortableKnowledge, { kind: 'links' }>;
+  const linkGroups = new Map<string, Link[]>();
   const fold = (s: string) => s.trim().replace(/[A-Z]/gu, c => c.toLowerCase());
   let taxonomy = taxonomyMappings(db, dest);
   const plannedTrials = new Map<string, ActorTrialRecord>();
@@ -162,43 +164,83 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
         !identifyLibrarySource(record.target.relativePath).kind) {
       report.conflicts++; continue;
     }
+    if (record.kind === 'links') {
+      // The logical pair and content digests survive historical metadata
+      // changes. Group before any asynchronous pin: otherwise a transient
+      // unavailable source or a changed destination timestamp could hide
+      // one side of a contradictory decision.
+      allowed?.(path.join(dest, record.source.relativePath));
+      allowed?.(path.join(dest, record.target.relativePath));
+      const key = JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null, record.sourceDigest,
+        record.target.relativePath, record.target.archiveEntry ?? null, record.targetDigest]);
+      const group = linkGroups.get(key);
+      if (group) group.push(record);
+      else linkGroups.set(key, [record]);
+      continue;
+    }
     const a = await pin(record.source, record.sourceDigest);
     const b = await pin(record.target, record.targetDigest);
     check();
     if (!a || !b || ![a, b].every(pin => matchesSelectedSourceSync(pin.file, pin.pin))) { report.pending++; continue; }
     allowed?.(a.file); allowed?.(b.file);
     const source = materialIdentityKey(a.item), target = materialIdentityKey(b.item);
-    if (record.kind === 'links') {
-      // Even an identical pair can have a new metadata version after a move.
-      // Preserve any prior destination decision; do not silently resurrect
-      // earlier imported notes as the new active record.
-      const args = [dest, source, target, record.sourceDigest, record.targetDigest] as const;
-      if (db.prepare('SELECT 1 FROM material_links WHERE root=? AND source=? AND companion=? AND source_digest=? AND companion_digest=?').get(...args)) { report.existing++; continue; }
-      if (db.prepare("SELECT 1 FROM material_links WHERE root=? AND source_digest=? AND companion_digest=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(companion,'$[0]')=? AND json_extract(companion,'$[2]') IS ?")
-        .get(dest, record.sourceDigest, record.targetDigest, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
-        report.conflicts++; continue;
-      }
-      if (apply) {
-        db.prepare('INSERT OR IGNORE INTO material_links(root,source,companion,source_digest,companion_digest,detached,notes) VALUES(?,?,?,?,?,?,?)')
-          .run(...args, record.detached ? 1 : 0, JSON.stringify(record.notes));
-        report.added++;
-      }
-    } else {
-      const evidence = JSON.stringify({ reason: record.reason });
-      const args = [dest, source, record.sourceDigest, target, record.targetDigest, 'suggestion', evidence] as const;
-      if (db.prepare('SELECT 1 FROM material_related WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin=? AND evidence=?').get(...args)) { report.existing++; continue; }
-      if (db.prepare("SELECT 1 FROM material_related WHERE root=? AND source_digest=? AND target_digest=? AND origin='suggestion' AND json_extract(evidence,'$.reason')=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(target,'$[0]')=? AND json_extract(target,'$[2]') IS ?")
-        .get(dest, record.sourceDigest, record.targetDigest, record.reason, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
-        // A metadata-only change must not resurrect a previously rejected
-        // suggestion. Preserve the older local decision and request review.
-        report.conflicts++; continue;
-      }
-      if (Number(db.prepare('SELECT count(*) AS n FROM material_related WHERE root=? AND source=? AND source_digest=?').get(dest, source, record.sourceDigest)?.n) >= 48) { report.conflicts++; continue; }
-      if (apply) {
-        db.prepare('INSERT OR IGNORE INTO material_related(id,root,source,source_digest,target,target_digest,origin,evidence,rejected) VALUES(?,?,?,?,?,?,?,?,?)')
-          .run(randomUUID(), ...args, record.rejected ? 1 : 0);
-        report.added++;
-      }
+    const evidence = JSON.stringify({ reason: record.reason });
+    const args = [dest, source, record.sourceDigest, target, record.targetDigest, 'suggestion', evidence] as const;
+    if (db.prepare('SELECT 1 FROM material_related WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin=? AND evidence=?').get(...args)) { report.existing++; continue; }
+    if (db.prepare("SELECT 1 FROM material_related WHERE root=? AND source_digest=? AND target_digest=? AND origin='suggestion' AND json_extract(evidence,'$.reason')=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(target,'$[0]')=? AND json_extract(target,'$[2]') IS ?")
+      .get(dest, record.sourceDigest, record.targetDigest, record.reason, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
+      // A metadata-only change must not resurrect a previously rejected
+      // suggestion. Preserve the older local decision and request review.
+      report.conflicts++; continue;
+    }
+    if (Number(db.prepare('SELECT count(*) AS n FROM material_related WHERE root=? AND source=? AND source_digest=?').get(dest, source, record.sourceDigest)?.n) >= 48) { report.conflicts++; continue; }
+    if (apply) {
+      db.prepare('INSERT OR IGNORE INTO material_related(id,root,source,source_digest,target,target_digest,origin,evidence,rejected) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(randomUUID(), ...args, record.rejected ? 1 : 0);
+      report.added++;
     }
   }
+  for (const group of linkGroups.values()) {
+    check();
+    const record = group[0]!;
+    const decision = JSON.stringify([record.detached, record.notes]);
+    if (group.some(row => JSON.stringify([row.detached, row.notes]) !== decision)) {
+      // The package carries no trusted decision chronology. Preview and
+      // apply both leave contradictory historical decisions untouched.
+      report.conflicts += group.length;
+      continue;
+    }
+    if (group.some(row => row.source.sourceVersion.startsWith('xfl:') || row.target.sourceVersion.startsWith('xfl:'))) {
+      report.pending += group.length;
+      continue;
+    }
+    // Equivalent decisions need only one coherent destination proof.
+    const a = await pin(record.source, record.sourceDigest);
+    const b = await pin(record.target, record.targetDigest);
+    check();
+    if (!a || !b || ![a, b].every(pin => matchesSelectedSourceSync(pin.file, pin.pin))) {
+      report.pending += group.length;
+      continue;
+    }
+    allowed?.(a.file); allowed?.(b.file);
+    const source = materialIdentityKey(a.item), target = materialIdentityKey(b.item);
+    const args = [dest, source, target, record.sourceDigest, record.targetDigest] as const;
+    if (db.prepare('SELECT 1 FROM material_links WHERE root=? AND source=? AND companion=? AND source_digest=? AND companion_digest=?').get(...args)) {
+      // Always keep the destination's current manual notes and detach state.
+      report.existing += group.length;
+      continue;
+    }
+    if (db.prepare("SELECT 1 FROM material_links WHERE root=? AND source_digest=? AND companion_digest=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(companion,'$[0]')=? AND json_extract(companion,'$[2]') IS ?")
+      .get(dest, record.sourceDigest, record.targetDigest, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
+      report.conflicts += group.length;
+      continue;
+    }
+    if (apply) {
+      const inserted = db.prepare('INSERT OR IGNORE INTO material_links(root,source,companion,source_digest,companion_digest,detached,notes) VALUES(?,?,?,?,?,?,?)')
+        .run(...args, record.detached ? 1 : 0, JSON.stringify(record.notes));
+      report.added += Number(inserted.changes);
+      report.existing += group.length - Number(inserted.changes);
+    } else report.existing += group.length - 1; // equivalent incoming duplicates
+  }
+
 }
