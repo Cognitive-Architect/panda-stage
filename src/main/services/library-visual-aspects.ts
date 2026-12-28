@@ -37,6 +37,19 @@ export function aspectSimilarity(aspect: LibraryAspect, base: number, a: Float32
     for (let i = 0; i < a.length; i++) difference += (a[i]! - b[i]!) ** 2;
     return 1 - Math.sqrt(difference / a.length);
   }
+  // A selected identity detail is a visual hypothesis, not a face
+  // recognition or actor assignment. Use spatial luminance differences
+  // instead of palette similarity, which would conflate different people
+  // wearing the same colors.
+  if (aspect === 'identity') {
+    let difference = 0;
+    for (let i = 0; i < pixels; i++) {
+      const delta = .2126 * (a[i]! - b[i]!) + .7152 * (a[i + pixels]! - b[i + pixels]!) +
+        .0722 * (a[i + pixels * 2]! - b[i + pixels * 2]!);
+      difference += delta * delta;
+    }
+    return 1 - Math.sqrt(difference / pixels);
+  }
   const left = describe(a), right = describe(b);
   if (aspect === 'pose') {
     // A flat patch has no pose evidence.
@@ -47,6 +60,12 @@ export function aspectSimilarity(aspect: LibraryAspect, base: number, a: Float32
   }
   const color = intersection(left.colors, right.colors);
   if (aspect === 'color') return color;
+  // Mood remains subjective. Compare only concrete visual cues (texture,
+  // palette and spatial composition), never assert the actor's emotion.
+  if (aspect === 'mood') {
+    const spatial = aspectSimilarity('composition', base, a, b);
+    return (intersection(left.texture, right.texture) + color + spatial) / 3;
+  }
   if (aspect === 'outfit') return (base + color) / 2;
   if (aspect === 'style') return (base + color + intersection(left.texture, right.texture)) / 3;
   return base;

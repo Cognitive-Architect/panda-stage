@@ -35,6 +35,25 @@ it('keeps negative examples separate and explains the contribution of each query
   expect(rankVisualMatch('color-layout', red, terms).score).toBeGreaterThan(rankVisualMatch('color-layout', blue, terms).score);
 });
 
+it('keeps identity detail and subjective mood visual cues distinct from outfit/pose scores', () => {
+  const vector = (a: number, b: number, flip: boolean) => {
+    const result = new Float32Array(768);
+    for (let i = 0; i < 256; i++) {
+      const right = (i % 16 >= 8) !== flip;
+      for (let channel = 0; channel < 3; channel++) result[channel * 256 + i] = right ? a : b;
+    }
+    return result;
+  };
+  const reference = vector(.2, .8, false), same = vector(.2, .8, false), different = vector(.2, .8, true);
+  const compare = (candidate: Float32Array, aspect: 'identity' | 'mood' | 'color') =>
+    rankVisualMatch('color-layout', candidate, [{ feature: reference, weight: 1, aspect }]).score;
+  expect(compare(same, 'identity')).toBeCloseTo(1);
+  expect(compare(different, 'identity')).toBeLessThan(.5);
+  expect(compare(different, 'color')).toBeCloseTo(1);
+  expect(compare(different, 'mood')).toBeGreaterThan(compare(different, 'identity'));
+  expect(compare(different, 'mood')).toBeLessThan(compare(different, 'color'));
+});
+
 it('works locally without the optional model and needs no network to encode an image', async () => {
   const encoder = createLibraryEncoder();
   const basic = await encoder.acquire(true);
@@ -221,6 +240,28 @@ function localFixtureProbe(root: string) {
   localityFixtures.set(root, probe);
   return Object.assign(probe, { dispose: () => localityFixtures.delete(root) });
 }
+
+it('does not load the installed optional model for pure identity or mood visual hypotheses', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-layout-dimensions-')));
+  const models = path.join(profile, 'models', 'chinese-clip-vit-b-16'), root = path.join(profile, 'library');
+  const fakeOrt = fakeModelRuntime(models), availability = localFixtureProbe(root);
+  const index = createDesktopLibraryDirectoryIndex(profile);
+  const engine = createLibraryVisualSearch(profile, index, async (_file, side) => Buffer.alloc(side * side * 4, 255));
+  try {
+    await Promise.all([mkdir(models, { recursive: true }), mkdir(root)]);
+    await writeFile(path.join(models, 'visual.onnx'), 'installed');
+    await copyFile('tests/fixtures/fla-object-motion/animate-5.png', path.join(root, 'actor.png'));
+    for (const aspect of ['identity', 'mood'] as const) {
+      const query = { name: 'library.visual' as const, roots: [root], references: [{ root, relativePath: 'actor.png', aspect }] };
+      expect(await engine.search(query, new AbortController().signal)).toMatchObject({ ok: true, data: { method: 'color-layout' } });
+    }
+    expect(fakeOrt.create).not.toHaveBeenCalled();
+    expect(await engine.status()).toMatchObject({ image: 'files-present' });
+  } finally {
+    try { await engine.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { availability.dispose(); fakeOrt.dispose(); }
+  }
+});
 
 it('reuses visual features only for the active model version and keeps basic search usable after uninstall', async () => {
   const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-features-')));

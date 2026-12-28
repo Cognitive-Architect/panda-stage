@@ -9,10 +9,10 @@ export const MAX_LIBRARY_COVER_BYTES = 2 * 1024 * 1024;
 const FileIdentity = {
   relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
 };
-export const LibraryAspectSchema = z.enum(['appearance', 'outfit', 'pose', 'style', 'color', 'composition']);
+export const LibraryAspectSchema = z.enum(['appearance', 'outfit', 'pose', 'style', 'color', 'composition', 'identity', 'mood']);
 export type LibraryAspect = z.infer<typeof LibraryAspectSchema>;
 export const prefersSubject = (aspect?: LibraryAspect) =>
-  aspect === 'color' || aspect === 'outfit' || aspect === 'style' || aspect === 'pose';
+  aspect === 'color' || aspect === 'outfit' || aspect === 'style' || aspect === 'pose' || aspect === 'identity';
 export const LIBRARY_FRAME_SIDE = 224;
 export const LibraryFrameRegion = z.strictObject({
   x: z.number().min(0).lt(1), y: z.number().min(0).lt(1),
@@ -30,7 +30,8 @@ export const LibraryVisualComparisonSchema = z.strictObject({
   referenceIndex: z.int().nonnegative().optional(), region: LibraryFrameRegion.optional(),
   candidateRegion: LibraryFrameRegion.optional(), avoid: z.boolean(), weight: z.number().positive(),
   similarity: z.number().min(-1).max(1), basis: z.enum(['whole-appearance', 'local-color-appearance',
-    'outline-or-appearance', 'palette', 'palette-texture-appearance', 'spatial-color', 'text-model']),
+    'outline-or-appearance', 'palette', 'palette-texture-appearance', 'spatial-color', 'text-model',
+    'identity-luminance-hypothesis', 'mood-visual-hypothesis']),
 });
 export type LibraryVisualComparison = z.infer<typeof LibraryVisualComparisonSchema>;
 export const LibraryPictureReferenceSchema = z.strictObject({ ...FileIdentity,

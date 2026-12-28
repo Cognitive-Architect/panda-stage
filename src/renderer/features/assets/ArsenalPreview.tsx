@@ -39,6 +39,8 @@ export function zoomAround(current: Camera, factor: number, center: Point): Came
 
 const aspects = [
   ['appearance', '外观', '比较选区的整体画面'],
+  ['identity', '身份线索（推测）', '圈住脸部或身份特征，仅比较明暗结构，不确认同一演员'],
+  ['mood', '气质线索（推测）', '比较纹理、配色与构图，不判断真实情绪'],
   ['style', '画风', '参考配色、线条对比和整体画面'],
   ['pose', '姿势', '比较选区内的轮廓和方向'],
   ['outfit', '服装', '圈住衣服，比较配色与外观'],

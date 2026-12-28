@@ -16,10 +16,11 @@ export function fileCaption(name: string) {
 export const pictureKey = (item: Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>) => JSON.stringify([item.relativePath, item.sourceVersion]);
 type PictureFile = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
 export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ relativePath, sourceVersion });
-export const focusNames = { appearance: '按外观', color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
+export const focusNames = { appearance: '按外观', color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图', identity: '按身份线索（推测）', mood: '按气质线索（推测）' };
 const comparisonBasis = { 'whole-appearance': '外观相似', 'local-color-appearance': '局部配色和外观',
   'outline-or-appearance': '轮廓（无有效轮廓时为外观）', palette: '配色',
-  'palette-texture-appearance': '配色、纹理和外观', 'spatial-color': '空间色彩', 'text-model': '文本模型' };
+  'palette-texture-appearance': '配色、纹理和外观', 'spatial-color': '空间色彩', 'text-model': '文本模型',
+  'identity-luminance-hypothesis': '选区明暗结构相似（身份未确认）', 'mood-visual-hypothesis': '纹理、配色与构图（气质推测）' };
 const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
 const methodLimits = { IMAGE_MODEL_FAILED: '图像模型推理失败，已回退',
   TEXT_MODEL_FAILED: '文本模型推理失败', TEXT_MODEL_UNAVAILABLE: '未使用文本模型',
@@ -156,7 +157,7 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, onRetriev
         const key = pictureKey(item), url = cache.get(key);
         return <button key={key} type="button" data-cover-index={i} aria-label={leaf(item.relativePath)}
           title={[item.relativePath, ...(item.comparisons ?? []).map(row =>
-            (row.avoid ? '变化' : '保留') + ' · ' + comparisonBasis[row.basis] + ' · ' + row.similarity.toFixed(2)),
+            (row.avoid ? '变化' : '保留') + ' · ' + comparisonBasis[row.basis] + ' · ' + row.similarity.toFixed(2) + ' · 权重 ' + row.weight),
             ...(item.comparisons?.length ? ['仅相似依据，不确认演员身份或气质'] : [])].join('\n')} aria-pressed={!!selected && pictureKey(selected) === key}
           onClick={() => select(item)} disabled={locked}>
           <span className="arsenal-cover">

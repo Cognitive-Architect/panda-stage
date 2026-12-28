@@ -33,6 +33,8 @@ const comparisonBasis = (aspect?: LibraryAspect): LibraryVisualComparison['basis
     case 'color': return 'palette';
     case 'style': return 'palette-texture-appearance';
     case 'composition': return 'spatial-color';
+    case 'identity': return 'identity-luminance-hypothesis';
+    case 'mood': return 'mood-visual-hypothesis';
     default: return 'whole-appearance';
   }
 };
@@ -184,7 +186,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const aspects = references.map(r => r.aspect);
     if (pixels) aspects.push(frameAspect);
     const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
-    const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose');
+    const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose' || a === 'identity' || a === 'mood');
     // Exact FLA frames use the same bounded local layout encoder. No silent
     // whole-library image scan or semantic claim when no frame is renderable.
     if (explicitFla && references.some(ref => ref.candidateRegion)) return structureOnly('FLA_CANDIDATE_REGION_UNAVAILABLE');

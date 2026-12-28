@@ -100,6 +100,15 @@ it('restores early pinned positive/negative refs and temporary choices after mor
       { relativePath: 'face.png', sourceVersion: 'v0', aspect: 'appearance', region: { x: 0, y: 0, width: 1, height: 0.25 } },
       { relativePath: 'new-coat.png', sourceVersion: 'v2', aspect: 'outfit', avoid: true },
     ] });
+    await crop('face.png', 'identity', 0);
+    await crop('coat.png', 'mood', 25, true);
+    expect(host.querySelector('[aria-label="多图参考组"]')?.textContent).toContain('身份线索（推测）');
+    expect(host.querySelector('[aria-label="多图参考组"]')?.textContent).toContain('气质线索（推测）');
+    await act(async () => button('按参考组查找').click());
+    expect(groupQueries().at(-1)).toMatchObject({ references: expect.arrayContaining([
+      expect.objectContaining({ relativePath: 'face.png', aspect: 'identity', region: { x: 0, y: 0, width: 1, height: .25 } }),
+      expect.objectContaining({ relativePath: 'coat.png', aspect: 'mood', avoid: true }),
+    ]) });
     expect(library.mock.calls.some(([req]) => req.kind === 'fla-symbols' && req.operation.kind === 'shelf')).toBe(false);
   } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
