@@ -3,13 +3,13 @@ import type { ArsenalCard, FlaLibraryResult } from '../../../shared/fla-library-
 import type { Invoke } from './FlaPictureGrid';
 
 type Frame = Extract<FlaLibraryResult, { kind: 'motion' }>;
-type MotionItem = ArsenalCard | Pick<ArsenalCard, 'candidate' | 'id' | 'frameCount'>;
+type MotionItem = (ArsenalCard | Pick<ArsenalCard, 'candidate' | 'id' | 'frameCount'>) & { expectedDigest?: string };
 type Samples = Map<string, Frame>;
 const last = 7;
 
 // Only ever sample the hovered row. Pair members share the same relative time
 // even when their authored frame counts differ. Never replace the saved cover.
-export function useArsenalMotion(invoke: Invoke, locked: boolean) {
+export function useArsenalMotion(invoke: Invoke, locked: boolean, onGuardRejected?: () => void) {
   const [enabled, setEnabled] = useState(true);
   const [samples, setSamples] = useState<Samples>();
   const hover = useRef<{ stop(): void; seek(value: number): void } | undefined>(undefined);
@@ -27,6 +27,7 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
     let index = 0, desired: number | undefined;
     const current = new Map<string, ArsenalCard['candidate']>();
     const cache = new Map<number, Samples>();
+    const guarded = cards.some(card => !!card.expectedDigest);
     let timer = window.setTimeout(() => void play(), 340);
 
     async function play() {
@@ -34,13 +35,13 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
       pending = started = true;
       const slot = desired ?? index;
       desired = undefined;
-      const frames = cache.get(slot) ?? new Map<string, Frame>();
-      if (!cache.has(slot)) {
+      const frames = guarded ? new Map<string, Frame>() : cache.get(slot) ?? new Map<string, Frame>();
+      if (guarded || !cache.has(slot)) {
         for (const card of cards) {
           const { id, frameCount } = card;
           if (cancelled) return;
           if (frameCount <= 1) continue;
-          if (!('source' in card)) current.set(id, card.candidate);
+          if (card.expectedDigest || !('source' in card)) current.set(id, card.candidate);
           if (!current.has(id)) {
             const saved = await invoke({ kind: 'shelf', action: { type: 'reconnect', id } }).catch(() => null);
             if (cancelled) return;
@@ -51,15 +52,17 @@ export function useArsenalMotion(invoke: Invoke, locked: boolean) {
           const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex } = candidate;
           const sample = await invoke({ kind: 'motion', relativePath, sourceVersion,
             ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
-            ...(archiveEntry ? { archiveEntry } : {}), position: slot / last }).catch(() => null);
+            ...(archiveEntry ? { archiveEntry } : {}), position: slot / last, ...(card.expectedDigest && { expectedDigest: card.expectedDigest }) }).catch(() => null);
           if (sample?.kind === 'motion') frames.set(id, sample);
         }
-        if (frames.size) cache.set(slot, frames);
+        if (frames.size && !guarded) cache.set(slot, frames);
       }
       if (cancelled) return;
       pending = false;
       if (desired !== undefined && desired !== slot) { void play(); return; }
-      if (!frames.size) { stop(); return; }
+      if (!frames.size || guarded && frames.size !== cards.filter(card => card.frameCount > 1).length) {
+        stop(); if (guarded) onGuardRejected?.(); return;
+      }
       setSamples(frames);
       index = (slot + 1) % (last + 1);
       timer = window.setTimeout(() => void play(), 190);

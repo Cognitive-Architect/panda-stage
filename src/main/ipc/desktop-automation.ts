@@ -26,7 +26,7 @@ import { portableTargetOperationId } from '../services/portable-production-conti
 import { capturePortableProductionProgress, claimPortableProductionUnit, verifyPortableClaimResume, createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
-import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
+import { ApprovedCameraEvidenceSchema, type CameraBorrowReference } from '../../domain/models/cameraBorrow';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
@@ -55,6 +55,7 @@ import { writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
@@ -74,6 +75,7 @@ import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDes
 import { castDesktopLibrary } from './desktop-library-casting';
 import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
+import { createDesktopLibraryInspectionQueue } from './desktop-library-inspection-queue';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
 import { authorizeDesktopHistoricalSource } from './desktop-automation-historical-source';
@@ -301,6 +303,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   }
   if (name === 'production.submit' || name === 'edit.submit') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
+  if (name === 'script.compare') return { status: 'conditional', reason: 'RETAINED_PLAN_TOKENS_AND_REVISION_REQUIRED' };
   if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_PART_PREVIEW_UNAVAILABLE' };
@@ -328,7 +331,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
   if (name === 'series.continuity' || name === 'library.shelf') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.palette.plan' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'script.compare' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.palette.plan' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -360,6 +363,9 @@ function commandExamples(name: string, schema: z.ZodType) {
       { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
       { id: '道具', must: ['碗'], prefer: ['破旧'] },
     ] }, note: 'Scan once for multiple needs. Name evidence cannot establish appearance or movement. Inspect before use.' },
+    { parameters: { roots: ['C:/素材库'], roles: [{ id: '连续表演', performanceBeats: [
+      { phrase: '起步', orientation: 'front' }, { phrase: '落脚', orientation: 'front' }, { phrase: '坐下', orientation: 'front' },
+    ] }] }, note: 'Compare name-declared orientation per step; missing name, contradictory or unknown orientation remain distinct. Inspect exact candidates. Continuity, missing frames and repair cost are still unverified.' },
   ] : name === 'library.visual' ? [
     { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
       note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },
@@ -388,6 +394,11 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
     expectedRevision: 0, script: { version: 1, shots: [{ name: '开场', durationMs: 3000 }] } },
     note: 'Replace session and expectedRevision with current state. Plan is read-only; apply the same script and planToken to commit.' },
+  ] : name === 'script.compare' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
+      expectedRevision: 0, tokenA: '550e8400-e29b-41d4-a716-446655440002', tokenB: '550e8400-e29b-41d4-a716-446655440003', blockIndex: 1 },
+      note: 'Compare two live retained script.plan tokens from the same Project revision and exact script; no rerender, apply or physical risk inference.' },
   ] : name === 'job.result.read' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
@@ -713,6 +724,9 @@ export async function startDesktopAutomation(options: {
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
+  const inspectionQueue = options.flaInspection?.hasSnapshotPreview && typeof options.flaInspection.attachInspectionQueue === 'function'
+    ? createDesktopLibraryInspectionQueue(options.userData, options.flaInspection, libraryShelf) : undefined;
+  const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked, inspectionQueue.reviewHandoff);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
   const oversizedImage = () => failure('UNAVAILABLE',
@@ -2012,6 +2026,22 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      // Direct inspection has no library-relative resolver. Check the lexical
+      // permission before asking Windows for metadata, and never resolve a
+      // cloud-only leaf with realpathSync/native before explicit retrieval.
+      // The existing canonical path check below still applies to local files.
+      if (command.name === 'fla.inspect.start') {
+        if (!libraryShelf.mayPreview(path.resolve(command.sourcePath))) {
+          reply(previewDisabled());
+          return;
+        }
+        const availability = await queryWindowsFileAvailability(command.sourcePath);
+        if (socket.destroyed) return;
+        if (availability !== 'local') {
+          reply(failure('UNAVAILABLE', availability === 'cloud-only' ? 'CLOUD_SOURCE_PENDING' : 'SOURCE_AVAILABILITY_UNKNOWN'));
+          return;
+        }
+      }
       const trial = /^fla\.inspect\.(?:parts|sequence|video)(?:\.|$)/u.test(command.name);
       if (inspectSource && trial && !libraryShelf.canOperate(inspectSource, 3)) {
         reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L3'));
@@ -2102,7 +2132,7 @@ export async function startDesktopAutomation(options: {
           socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
           socket.once('close', stop);
         }
-        const operation = transfer ? libraryShelf.transfer(command.root, action, control.signal)
+        const operation = transfer ? libraryShelf.transfer(command.root, action, control.signal, 'agent')
           : libraryShelf.run(command.root, action, 'agent', jobs?.shelfSelection.bind(jobs));
         void operation
           .then(result => reply({ ok: true, data: result }), error =>
@@ -2116,13 +2146,18 @@ export async function startDesktopAutomation(options: {
           });
         return;
       }
+      if (command.name === 'library.inspect.queue') {
+        if (!inspectionQueue) reply(failure('UNAVAILABLE', 'The formal FLA inspection queue is unavailable.'));
+        else void inspectionQueue.command(command.action).then(reply, () => reply(failure('COMMAND_FAILED', 'The inspection queue is unavailable.')));
+        return;
+      }
       if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {
         const jobs = options.flaInspection;
         if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
         else if (command.name === 'library.inspect.frame') {
           reply(jobs.changeSymbolFrame(command.jobId, command.previewId, command.frameIndex));
         } else {
-          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit)
+          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit, command.motionRange, source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2))
             .then(reply, () => reply(failure('COMMAND_FAILED', 'Cannot read the selected timeline.')));
         }
         return;
@@ -2130,7 +2165,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.inspect.status' || command.name === 'library.inspect.cancel') {
         const jobs = options.flaInspection;
         if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
-        else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId));
+        else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId, command.board));
         return;
       }
       if (command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
@@ -2143,11 +2178,26 @@ export async function startDesktopAutomation(options: {
         const cancel = () => controller.abort();
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
-        const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
-          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
-          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf)
+        const result = command.name === 'library.search' ? (async (): Promise<DesktopAutomationResult> => {
+          if (!command.semantic) return searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex);
+          const { semantic, ...original } = command;
+          const exact = original.search?.trim()
+            ? await searchDesktopLibrary({ ...original, exactName: true }, controller.signal, libraryDirectoryIndex)
+            : { ok: true as const, data: { candidates: [], nextOffset: null, diagnosticCount: 0, diagnostics: [],
+              scan: { fileOffset: 0, filesScanned: 0, reusedFiles: 0, nextFileOffset: null } } };
+          if (!exact.ok) return exact;
+          // Do not mix the symbol identity receipt with image-ranking scores.
+          // The existing visual owner performs every permission and budget check.
+          const similar = await visualSearch.search({ name: 'library.visual', roots: original.roots,
+            search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
+            .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
+          return { ok: true, data: { ...exact.data, exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
+        })()
+          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity)
+          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf, jobs)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview);
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview,
+            source => libraryShelf.canOperateLexical(source, 2));
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -4379,7 +4429,7 @@ export async function startDesktopAutomation(options: {
             // proof, including a fully-ready registration or a preserved row
             // after isolated invalidation. Unknown alternative media is only
             // permissible when absent from the baseline and selected rows.
-            const casting = proof.grid.axes.some(axis => axis.kind === 'casting-role');
+            const casting = proof.grid.axes.some(axis => axis.kind === 'casting-role' || axis.kind === 'casting-skin');
             const castingConfirmation = casting && action.kind === 'confirm';
             const initiallyIncomplete = !gridMediaReady(proof.media);
             let independent = false;
@@ -5452,22 +5502,45 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'editorial.camera-borrow' && command.action.kind !== 'inspect') {
         const read = options.readSavedCameraBorrowSource;
-        if (!read || command.session.sessionId !== sessionId) {
+        const action = command.action;
+        const approved = action.kind === 'source' ? action.approvedHistory :
+          action.source.kind === 'saved-camera' ? action.source.approvedHistory : undefined;
+        if ((!read && !approved) || command.session.sessionId !== sessionId) {
           reply(failure('UNAVAILABLE', '摄影来源或项目会话不可用。')); return;
         }
-        const action = command.action;
         readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           const token = action.kind === 'source' ? action.sourceToken
             : action.source.kind === 'saved-camera' ? action.source.sourceToken : undefined;
           const videoAssetId = action.kind !== 'source' && action.source.kind === 'manual-video' ? action.source.assetId : undefined;
-          void read(scope.root, token, videoAssetId).then(saved => {
-            if (!token && saved.id !== command.session.projectId) throw new Error('当前工程的保存身份已变更。');
+          const load = async () => {
+            if (!approved) return { saved: await read!(scope.root, token, videoAssetId), evidence: undefined };
+            const live = () => {
+              const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+              return snapshot?.project.id === command.session.projectId && snapshot.openInstanceId === command.session.instanceId &&
+                snapshot.revision === command.expectedRevision && snapshot.dirty === scope.dirty ? snapshot.project : undefined;
+            };
+            const current = live();
+            if (!current) throw new Error('当前工程会话已变更。');
+            const { seriesId, resourceRecordId, shotId, layerId, eventId, startMs, endMs } = approved;
+            const checked = await seriesContinuity.searchApprovedRange({ seriesId, resourceRecordId, shotId, layerId, eventId, startMs, endMs },
+              current, scope.root, true, 'example', true);
+            const occurrence = checked?.occurrence;
+            if (!checked?.approvedScene || !occurrence || occurrence.token !== approved.token ||
+                occurrence.sourceEpisodeId !== approved.sourceEpisodeId || occurrence.resourceRecordId !== resourceRecordId ||
+                occurrence.shotId !== shotId || occurrence.layerId !== layerId || occurrence.eventId !== eventId ||
+                occurrence.startMs !== startMs || occurrence.endMs !== endMs || !isDeepStrictEqual(live(), current)) {
+              throw new Error('整段认可、来源版本或当前作品权限已变更；请重新选择。');
+            }
+            return { saved: checked.project, evidence: ApprovedCameraEvidenceSchema.parse({ selection: approved, ...checked.approvedScene }) };
+          };
+          void load().then(({ saved, evidence }) => {
+            if (!token && !approved && saved.id !== command.session.projectId) throw new Error('当前工程的保存身份已变更。');
             if (socket.destroyed) return;
             if (action.kind === 'source') {
-              reply({ ok: true, data: cameraBorrowCatalog(saved) }); return;
+              reply({ ok: true, data: cameraBorrowCatalog(saved, evidence) }); return;
             }
-            const reference = cameraBorrowReference(saved, action.source);
+            const reference = cameraBorrowReference(saved, action.source, evidence);
             if (action.kind === 'apply' && action.expectedPlanDigest !==
                 cameraBorrowPlanDigest(reference, action.target, command.expectedRevision, command.session)) {
               reply(failure('REVISION_CONFLICT', '来源、目标或画幅已变更；请重新检查同一摄影方案。')); return;
@@ -6305,6 +6378,8 @@ export async function startDesktopAutomation(options: {
     videoImports.clear();
     production.clear();
     stagedProduction.clear();
+    detachInspectionQueue?.();
+    inspectionQueue?.close();
     options.flaInspection?.close();
     libraryShelf.close();
     void visualSearch.close();

@@ -4,6 +4,21 @@ import { READABLE_PROJECT_SCHEMA_VERSIONS, ProjectSchema } from '../domain';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 
+// A local inspected package reports bounded counts only, never note text or
+// authority from an independent shelf/series store.
+export const PortableCreativeKnowledgeSchema = z.strictObject({
+  notes: z.strictObject({
+    sealed: z.int().nonnegative(), exactRetained: z.int().nonnegative(), changedLocally: z.int().nonnegative(),
+    missingLocally: z.int().nonnegative(), localOnly: z.int().nonnegative(), current: z.int().nonnegative(),
+    review: z.int().nonnegative(), unavailableLocation: z.int().nonnegative(),
+  }),
+  noteProof: z.literal('authored-inputs-only'),
+  shelf: z.literal('separate-package-required'),
+  crossWorkExperience: z.literal('separate-local-grant-required'),
+  secondPhysicalMachine: z.literal('not-verified'),
+});
+export type PortableCreativeKnowledge = z.infer<typeof PortableCreativeKnowledgeSchema>;
+
 export const ProjectErrorCodeSchema = z.enum([
   'INVALID_PROJECT_ROOT',
   'PROJECT_ALREADY_EXISTS',

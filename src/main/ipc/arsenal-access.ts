@@ -80,13 +80,15 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
     return read(root);
   }
 
-  function canOperate(input: string, level: number, projectId?: string, subtree = false) {
+  function canOperate(input: string, level: number, projectId?: string, subtree = false, lexicalOnly = false) {
     try {
       const entries = rules();
       if (!entries.length) return true;
       const file = path.resolve(input);
       let actual = file;
-      try { actual = realpathSync.native(file); } catch { /* Offline shelf identities still apply. */ }
+      if (!lexicalOnly) {
+        try { actual = realpathSync.native(file); } catch { /* Offline shelf identities still apply. */ }
+      }
       return entries.every(rule => {
         if (level <= rule.level && (level !== 4 || !rule.projectId || rule.projectId === projectId)) return true;
         return ![file, actual].some(target => !path.relative(rule.root, target) || isLibraryDescendant(rule.root, target)
@@ -94,5 +96,5 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       });
     } catch { return false; }
   }
-  return { takeVisual, setAgentAccess: set, agentAccess: read, canOperate };
+  return { takeVisual, setAgentAccess: set, agentAccess: read, canOperate, canOperateLexical: (file: string, level: number, projectId?: string, subtree = false) => canOperate(file, level, projectId, subtree, true) };
 }

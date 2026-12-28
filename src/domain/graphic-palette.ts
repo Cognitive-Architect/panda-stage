@@ -10,6 +10,8 @@ export const GraphicPaletteRecipeSchema = z.strictObject({
 }).refine(step => step.colors.length > 0 || Boolean(step.visibility?.length));
 export type PalettePair = z.infer<typeof Pair>;
 export type GraphicPaletteRecipe = z.infer<typeof GraphicPaletteRecipeSchema>;
+export const GraphicPaletteChainSchema = z.array(GraphicPaletteRecipeSchema).min(1).max(16);
+
 
 export function hueOf(r: number, g: number, b: number) {
   const max = Math.max(r, g, b), min = Math.min(r, g, b), delta = max - min;
@@ -41,26 +43,29 @@ function remap(value: number, from: number, to: number) {
   return value < from ? value / from * to : 1 - (1 - value) / (1 - from) * (1 - to);
 }
 
-export function paletteReplacement(rows: readonly PalettePair[]) {
-  const exact = new Map<string, string>();
-  const ranges: { source: ReturnType<typeof tone>; target: ReturnType<typeof tone>; tolerance: number }[] = [];
-  for (const pair of rows) {
+/** Resolve once with the existing exact-first and closest-range policy.
+ * Ownership is the winning original pair, including explicit identity protection. */
+export function paletteReplacementMatch(rows: readonly PalettePair[], memoLimit = Infinity) {
+  type Match = { color: string; pairIndex?: number };
+  const exact = new Map<string, Match>();
+  const ranges: { source: ReturnType<typeof tone>; target: ReturnType<typeof tone>; tolerance: number; pairIndex: number }[] = [];
+  for (const [pairIndex, pair] of rows.entries()) {
     const from = pair.from.toUpperCase(), to = pair.to.toUpperCase();
     if (!/^#[\dA-F]{6}$/u.test(from) || !/^#[\dA-F]{6}$/u.test(to)) throw Error('请选择有效的原色和新色。');
     if (exact.has(from)) throw Error('同一种原色只能指定一个新色。');
-    exact.set(from, to);
+    exact.set(from, { color: to, pairIndex });
     if (pair.tolerance && from !== to) {
       const source = tone(from), target = tone(to);
-      if (source.hue !== undefined) ranges.push({ source, target, tolerance: pair.tolerance });
+      if (source.hue !== undefined) ranges.push({ source, target, tolerance: pair.tolerance, pairIndex });
     }
   }
-  return (color: string) => {
+  return (color: string): Match => {
     const direct = exact.get(color);
-    if (direct || !ranges.length) return direct ?? color;
+    if (direct || !ranges.length) return direct ?? { color };
     const sample = tone(color);
-    if (sample.hue === undefined || sample.chroma < .04) return color;
-    let best = Infinity, result = color;
-    for (const { source, target, tolerance } of ranges) {
+    if (sample.hue === undefined || sample.chroma < .04) return { color };
+    let best = Infinity, result: Match = { color };
+    for (const { source, target, tolerance, pairIndex } of ranges) {
       // A washed-out brown trim can share red cloth's hue. Include saturation
       // in the radius but keep lightness free so deep folds still follow.
       const angle = (sample.hue - source.hue! + 540) % 360 - 180;
@@ -72,9 +77,15 @@ export function paletteReplacement(rows: readonly PalettePair[]) {
       const saturation = target.saturation ? Math.min(1, sample.saturation * target.saturation / source.saturation) : 0;
       const chroma = (1 - Math.abs(2 * light - 1)) * saturation;
       const channels = shiftedHue(sample.hue + (target.hue ?? 0) - source.hue!, (light - chroma / 2) * 255, chroma * 255);
-      result = '#' + channels.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase();
+      result = { color: '#' + channels.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase(), pairIndex };
     }
-    exact.set(color, result);
+    if (exact.size < memoLimit) exact.set(color, result);
     return result;
   };
+}
+
+/** Existing callers need only the actual replacement color. */
+export function paletteReplacement(rows: readonly PalettePair[], memoLimit = Infinity) {
+  const match = paletteReplacementMatch(rows, memoLimit);
+  return (color: string) => match(color).color;
 }

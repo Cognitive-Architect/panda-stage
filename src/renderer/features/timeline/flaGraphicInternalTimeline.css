@@ -195,3 +195,7 @@
   font-size: 11px;
   color: var(--ui-color-error-text, #ffd4d0);
 }
+
+.graphic-source-evidence { padding: 4px 8px; font-size: 12px; }
+.graphic-source-evidence-rows { max-height: 112px; overflow: auto; }
+.graphic-source-evidence-rows > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 4px; }

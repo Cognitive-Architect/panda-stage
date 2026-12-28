@@ -5,6 +5,7 @@ import type { Asset, ImageAsset } from '../models/asset';
 import type { CharacterPartVisualSource } from '../models/character';
 import { imageSourceIdentity, PartSourceEvidenceInputSchema, type PartSourceEvidenceInput, type PartSourceUse } from '../models/partSourceEvidence';
 import type { Project } from '../models/project';
+import { indexProjectAssetReferences } from '../validators/referenceScanner';
 
 function imageSourceEvidence(project: Project, asset: ImageAsset, use: PartSourceUse) {
   const notes = (project.partSourceEvidence ?? []).filter(row =>
@@ -23,6 +24,51 @@ export function readImageSourceEvidence(project: Project, assetId: string, use: 
   const asset = project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.id === assetId);
   if (!asset) throw new Error('找不到原始图片。');
   return imageSourceEvidence(project, asset, use);
+}
+
+/** Read recorded lineage, not a content comparison or a new permission grant.
+ * Older derivations often retain a source asset ID but not its old byte digest. */
+export function traceImageDerivation(project: Project, assetId: string, use: PartSourceUse) {
+  const images = new Map(project.assets.flatMap(asset => asset.kind === 'image' ? [[asset.id, asset] as const] : []));
+  const selected = images.get(assetId);
+  if (!selected) throw new Error('找不到派生图片。');
+  const references = indexProjectAssetReferences(project);
+  function row(asset: ImageAsset) {
+    const refs = (references.get(asset.id) ?? []).filter(ref => ref.kind !== 'expression-tone-source');
+    const evidence = imageSourceEvidence(project, asset, use);
+    return { assetId: asset.id, name: asset.name, version: asset.sha256, derivedSource: asset.derivedSource,
+      catalogDecision: evidence.status, catalogEvidence: evidence.evidence?.declaration,
+      references: refs.slice(0, 8), omittedReferences: Math.max(0, refs.length - 8) };
+  }
+  type Edge = 'recorded-version-matches' | 'recorded-version-changed' | 'historical-version-unknown';
+  type Terminal = 'no-further-recorded-parent' | 'parent-missing' | 'recorded-parent-version-changed' | 'cycle' | 'limit';
+  const chain: Array<ReturnType<typeof row> & { parentLink?: Edge }> = [];
+  const seen = new Set<string>();
+  let current = selected, terminal: Terminal = 'no-further-recorded-parent';
+  for (;;) {
+    const record: typeof chain[number] = row(current);
+    chain.push(record);
+    seen.add(current.id);
+    const parentId = current.derivedSource?.sourceAssetId;
+    if (!parentId) break;
+    if (seen.has(parentId)) { terminal = 'cycle'; break; }
+    if (chain.length >= 16) { terminal = 'limit'; break; }
+    const parent = images.get(parentId);
+    if (!parent) { terminal = 'parent-missing'; break; }
+    const pinned = current.derivedSource?.expressionTone?.sourceSha256 ?? current.derivedSource?.gapPatch?.sourceSha256;
+    if (pinned && parent.sha256 !== pinned) {
+      record.parentLink = 'recorded-version-changed';
+      terminal = 'recorded-parent-version-changed';
+      break;
+    }
+    record.parentLink = pinned ? 'recorded-version-matches' : 'historical-version-unknown';
+    current = parent;
+  }
+  // List other current records sharing this same explicit parent ID; do not
+  // merge them or infer common original bytes from a name or a visual match.
+  const parentId = selected.derivedSource?.sourceAssetId;
+  const siblings = parentId ? [...images.values()].filter(asset => asset.id !== selected.id && asset.derivedSource?.sourceAssetId === parentId) : [];
+  return { chain, terminal, siblingVersions: siblings.slice(0, 32).map(row), omittedSiblings: Math.max(0, siblings.length - 32) };
 }
 
 export function assertRecolorSource(project: Project, image: ImageAsset): void {

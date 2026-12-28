@@ -2,7 +2,7 @@ import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import { useContext, useState } from 'react';
 import type { EditorialReveal, EditorialRevealOrderSelection, RevealPoint } from '../../../domain/models/editorialReveal';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
+import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialKnowledgeAt, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
@@ -88,9 +88,15 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
   const [note, setNote] = useState('');
   const [intentional, setIntentional] = useState(false);
   const [message, setMessage] = useState('');
+  const [knowledgeMode, setKnowledgeMode] = useState(false);
+  const [trialActor, setTrialActor] = useState('');
+  const [trialOccurrence, setTrialOccurrence] = useState('');
+  const [asOf, setAsOf] = useState('');
+  const [knowledgeReview, setKnowledgeReview] = useState<{ snapshot: EditorProjectSnapshot; key: string;
+    result: ReturnType<typeof inspectEditorialKnowledgeAt> }>();
   const span = clock.spans.find(row => row.occurrence?.id === occurrenceId && !row.occurrence.exchange?.gap);
   const clue = sequence?.reveals?.find(row => row.id === selected);
-  const report = clue ? inspectEditorialReveal(project, sequenceId, clue.id) : undefined;
+  const report = !knowledgeMode && clue ? inspectEditorialReveal(project, sequenceId, clue.id) : undefined;
   const inputInteger = (value: string) => value.trim() ? Number(value) : NaN;
   const point = (): RevealPoint => {
     const [kind, id] = source.split(':');
@@ -124,8 +130,47 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     resolution.status === 'located' ? <button type="button" disabled={!preview} onClick={() => play(resolution.location, 0)}>
       跳到作品 {resolution.location.atMs}ms
     </button> : <span>无法核对：{resolution.reason}</span>;
+  const knowledgeKey = JSON.stringify([sequenceId, clue?.id, trialActor, trialOccurrence, asOf]);
+  const knowledge = knowledgeReview?.snapshot === snapshot && knowledgeReview.key === knowledgeKey ? knowledgeReview.result : undefined;
+  if (knowledgeMode) return <details open>
+    <summary>试演时点：只看人物已登记知情</summary>
+    <button type="button" onClick={() => { setKnowledgeMode(false); setKnowledgeReview(undefined); }}>返回导演完整线索</button>
+    <p>当前指定线索：{clue ? '已选择' : '请返回选择'}。这里只提供同一作品、精确镜头引用内、截至试演时点的明确人物记录。不见其他角色、未到时点、叙述者或全文线索。跨切、倒叙及未知情节不自动继承。</p>
+    <label>试演人物<select aria-label="试演人物" value={trialActor} onChange={event => setTrialActor(event.target.value)}>
+      <option value="">选择人物</option>{project.characters.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+    </select></label>
+    <label>试演镜头引用<select aria-label="试演镜头引用" value={trialOccurrence} onChange={event => setTrialOccurrence(event.target.value)}>
+      <option value="">选择引用</option>{clock.spans.map((row, i) => row.occurrence && !row.occurrence.exchange?.gap &&
+        <option key={row.occurrence.id} value={row.occurrence.id}>第 {i + 1} 段 · {row.startMs}ms</option>)}
+    </select></label>
+    <label>试演时点（作品毫秒）<input aria-label="试演时点" type="number" min={0} max={clock.durationMs - 1} value={asOf}
+      onChange={event => setAsOf(event.target.value)} /></label>
+    <button type="button" disabled={!clue || !trialActor || !trialOccurrence || !Number.isSafeInteger(inputInteger(asOf)) ||
+      inputInteger(asOf) < 0 || inputInteger(asOf) >= clock.durationMs}
+      onClick={() => {
+        if (!clue || editorProjectStore.getSnapshot() !== snapshot) { setKnowledgeReview(undefined); return; }
+        setKnowledgeReview({ snapshot, key: knowledgeKey, result: inspectEditorialKnowledgeAt(project, sequenceId,
+          { clueId: clue.id, characterId: trialActor, occurrenceId: trialOccurrence, atMs: inputInteger(asOf) }) });
+      }}>核对该时点知情</button>
+    {knowledge && <section aria-label="时点知情结果" role="status">
+      {knowledge.status === 'recorded' ? <><p>已登记：{KNOWLEDGE[knowledge.state]}（非实际看片证明）</p>
+        <p>同一引用内依据：作品 {knowledge.evidence.location.atMs}ms / 源 {knowledge.evidence.location.sourceTimeMs}ms</p>
+        <button type="button" disabled={!preview} onClick={() => {
+          const point = knowledge.evidence.location;
+          if (editorProjectStore.getSnapshot() !== snapshot || !preview?.preview(view, point.shotId, 'project',
+            { width: project.width, height: project.height, fit: 'contain', startTimeMs: point.atMs, startPaused: true })) {
+            setKnowledgeReview(undefined);
+          }
+        }}>导演停在已登记依据</button></>
+        : <p>未知 · 此时点没有唯一可核实的人物知情依据。</p>}
+      <p>保持已保存的站位、视线与反应，不自动修改演法；需要调整时请用既有单镜头编辑。</p>
+    </section>}
+  </details>;
   return <details>
     <summary>线索：人物知情与观众揭晓</summary>
+    <button type="button" disabled={!clue} onClick={() => {
+      setKnowledgeReview(undefined); setTrialActor(actor); setTrialOccurrence(occurrenceId); setAsOf(''); setKnowledgeMode(true);
+    }}>进入试演时点知情</button>
     <RevealOrderControls snapshot={snapshot} sequenceId={sequenceId} />
     <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。移动计划不会改动画面。独立显示可另行试演；显示开关不证明观众能看见，请看片核对。</p>
     <label>线索<select value={clue?.id ?? ''} onChange={event => {

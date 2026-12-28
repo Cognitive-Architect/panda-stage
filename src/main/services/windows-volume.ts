@@ -301,6 +301,30 @@ export async function queryWindowsInstalledFontFamilies(
   }
 }
 
+/** File availability is a per-file, live metadata observation, not a content read.
+ * UNPINNED alone can still mean local bytes; OFFLINE / RECALL flags indicate
+ * that opening or reading could request remote content. */
+export type WindowsFileAvailability = 'local' | 'cloud-only' | 'unknown';
+
+export function classifyWindowsFileAttributes(attributes: number): WindowsFileAvailability {
+  if (!Number.isInteger(attributes) || attributes <= 0 || attributes >= 0xffffffff) return 'unknown';
+  // FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+  return attributes & (0x1000 | 0x40000 | 0x400000) ? 'cloud-only' : 'local';
+}
+
+export async function queryWindowsFileAvailability(file: string, signal?: AbortSignal,
+  resources = process.resourcesPath): Promise<WindowsFileAvailability> {
+  if (process.platform !== 'win32') return 'local';
+  try {
+    const encoded = Buffer.from(file, 'utf8').toString('base64');
+    const reply = await nativeHelper.request(`ATTR ${encoded}`, resources, signal);
+    return /^\d+$/u.test(reply) ? classifyWindowsFileAttributes(Number(reply)) : 'unknown';
+  } catch {
+    signal?.throwIfAborted();
+    return 'unknown';
+  }
+}
+
 /** Inspect the current mount on every call, including immediately before committing the file. */
 export async function inspectWindowsVolume(
   directory: string,

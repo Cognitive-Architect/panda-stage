@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import JSZip from 'jszip';
+import { queryWindowsFileAvailability } from './windows-volume';
 import { readZipFla } from './fla-library-zip';
 import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion } from './selected-source-version';
 import { promisify } from 'node:util';
@@ -571,6 +572,9 @@ function verifyXflEntry(before: BigIntStats, after: BigIntStats): void {
 
 async function readXflEntry(entry: XflFolderEntry, root: string, signal?: AbortSignal): Promise<Buffer> {
   signal?.throwIfAborted();
+  if (await queryWindowsFileAvailability(entry.diskPath, signal) !== 'local') {
+    fail('SOURCE_CHANGED', 'An expanded source entry is not confirmed local. Retrieve that file before inspection.');
+  }
   const canonicalPath = await fs.realpath(entry.diskPath);
   const inside = relative(root, canonicalPath);
   if (!inside || inside === '..' || inside.startsWith('..' + sep) || isAbsolute(inside) ||
@@ -698,14 +702,26 @@ function folderVersion(entries: readonly XflFolderEntry[]) {
   return 'xfl:' + metadata.digest('hex');
 }
 
-export async function expandedXflVersion(document: string, signal?: AbortSignal) {
-  return folderVersion((await indexXflFolder(dirname(document), false, signal)).entries);
+export async function expandedXflVersion(document: string, signal?: AbortSignal, requireLocal = false) {
+  const { entries } = await indexXflFolder(dirname(document), false, signal);
+  if (requireLocal) {
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      if (await queryWindowsFileAvailability(entry.diskPath, signal) !== 'local') {
+        fail('SOURCE_CHANGED', 'An expanded source file is not confirmed local. Retrieve the needed original before inspecting the folder.');
+      }
+    }
+  }
+  return folderVersion(entries);
 }
 
 export async function* expandedXflLibraryEntries(document: string, signal: AbortSignal) {
   const { root, entries } = await indexXflFolder(dirname(document), false, signal);
   for (const entry of entries) {
     if (/^LIBRARY\/.*\.xml$/iu.test(entry.name)) {
+      if (await queryWindowsFileAvailability(entry.diskPath, signal) !== 'local') {
+        fail('SOURCE_CHANGED', 'An expanded source library entry is not confirmed local.');
+      }
       yield { name: entry.name, bytes: await readXflEntry(entry, root, signal) };
     }
   }
@@ -759,6 +775,20 @@ export async function readFlaSourceBytes(
   signal?: AbortSignal,
   expectedSourceVersion?: string,
 ): Promise<FlaSourceBytes> {
+  // The native Windows attribute probe can reject with AbortError. Keep
+  // cancellation in the existing FLA preflight error contract on every OS.
+  const checkCancellation = () => {
+    if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
+  };
+  checkCancellation();
+  const availability = await queryWindowsFileAvailability(sourcePath, signal).catch(error => {
+    checkCancellation();
+    throw error;
+  });
+  checkCancellation();
+  if (availability !== 'local') {
+    fail('SOURCE_CHANGED', 'The selected FLA source is not confirmed local. Retrieve that original before inspection.');
+  }
   if (expectedSourceVersion) {
     // Pin the selected regular file with a handle. Every later FLA operation
     // uses the existing inspector's retained bytes and hashes, not this path.

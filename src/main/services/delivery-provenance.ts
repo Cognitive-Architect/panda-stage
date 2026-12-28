@@ -38,10 +38,42 @@ export function freezeDeliveryProvenance(jobId: string, candidate: ExportPrepara
       ...(row.selectionReason && (!row.selectionReasonTakeId || row.selectionReasonTakeId === row.takeId)
         ? { selectionReason: row.selectionReason, reasonScope: row.selectionReasonTakeId ? 'take' as const : 'occurrence' as const } : {}) };
   }
+  // Freeze only compact, recorded direct-layer FLA identities. No rendering,
+  // original file scans or per-frame evaluation on the export hot path.
+  const librarySources: NonNullable<DeliveryProvenanceArchive['librarySources']> = { rows: [], omitted: [] };
+  const assets = new Map(project.assets.map(asset => [asset.id, asset]));
+  const animations = new Map(project.animations.map(animation => [animation.id, animation]));
+  function recordLibrarySources(span: EditorialSpan, occurrenceId: string) {
+    let count = 0, omitted = 0;
+    for (const layer of span.shot.layers) {
+      const { source } = layer;
+      const base = { layerId: layer.id, layerName: layer.name.slice(0, 200) };
+      let reference: NonNullable<DeliveryProvenanceArchive['librarySources']>['rows'][number]['reference'] | undefined;
+      if (source.kind === 'asset') {
+        const asset = assets.get(source.assetId);
+        const info = asset?.kind === 'image' ? asset.flaSnapshot : undefined;
+        if (info?.sourceLibraryItemName) reference = { kind: 'still', ...base, assetId: source.assetId,
+          sourceBasename: info.sourceBasename, sourceSha256: info.sourceSha256, symbolName: info.sourceLibraryItemName,
+          selectedFrameIndex: info.selectedFrameIndex };
+      } else if (source.kind === 'animation') {
+        const info = animations.get(source.animationId)?.source;
+        if (info?.targetKind === 'graphic-symbol' && info.sha256 && info.basename && info.renderTargetId) reference = { kind: 'animation', ...base,
+          animationId: source.animationId, sourceBasename: info.basename, sourceSha256: info.sha256,
+          ...(info.sourceLibraryItemName ? { symbolName: info.sourceLibraryItemName } : {}),
+          displayName: info.targetName, renderTargetId: info.renderTargetId, startFrameIndex: info.startFrameIndex, endFrameIndex: info.endFrameIndex };
+      }
+      if (!reference) continue;
+      if (count >= 32 || librarySources.rows.length >= 1024) { omitted++; continue; }
+      librarySources.rows.push({ occurrenceId, reference });
+      count++;
+    }
+    if (omitted) librarySources.omitted.push({ occurrenceId, count: omitted });
+  }
   const spans = range.spans.flatMap(span => {
     const occurrence = frozenOccurrence(span);
     const row = span.occurrence;
     if (!occurrence || !row) return [];
+    recordLibrarySources(span, occurrence.occurrenceId);
     return [{ ...occurrence, contentSha256: impactShotDigest(span.shot),
       // Active take fallback shifts independently. Never recast an unpinned
       // draft as evidence for whichever take happens to be active at export.
@@ -80,7 +112,7 @@ export function freezeDeliveryProvenance(jobId: string, candidate: ExportPrepara
   return DeliveryProvenanceArchiveSchema.parse({
     version: 1, jobId, projectId: candidate.projectId, revision: candidate.revision, capturedAt: candidate.capturedAt,
     projectRoot: candidate.projectRoot, sequenceId: sequence.id, sequenceName: sequence.name, startMs: range.startMs, endMs: range.endMs, fps: candidate.renderSettings.fps,
-    audioEvidence: hasAudio === undefined ? 'unverified' : hasAudio ? 'stream-present' : 'stream-absent', picture: spans, sound,
+    audioEvidence: hasAudio === undefined ? 'unverified' : hasAudio ? 'stream-present' : 'stream-absent', picture: spans, sound, ...(librarySources.rows.length ? { librarySources } : {}),
   });
 }
 
@@ -101,7 +133,10 @@ export function locateDeliveryProvenance(archive: DeliveryProvenanceArchive, tim
   const picture = (transition ? at : [incoming]).map(({ transition: authored, transitionMs, ...span }, index) => {
     void authored;
     void transitionMs;
-    return { ...span, sourceTimeMs: editorialSourceTime(span, sequenceTimeMs),
+    const librarySources = archive.librarySources?.rows.filter(row => row.occurrenceId === span.occurrenceId).map(row => row.reference) ?? [];
+    const omittedLibrarySources = archive.librarySources?.omitted.find(row => row.occurrenceId === span.occurrenceId)?.count ?? 0;
+    return { ...span, ...(librarySources.length || omittedLibrarySources ? { librarySources, omittedLibrarySources } : {}),
+      sourceTimeMs: editorialSourceTime(span, sequenceTimeMs),
       role: transition ? index === 0 ? 'outgoing' as const : 'incoming' as const : 'single' as const };
   });
   const audioTime = startMs + timeMs;
@@ -187,7 +222,7 @@ function subtractFrames(expected: Frames[], checked: Frames[]): Frames[] {
 export function locateDeclaredDeliveryRanges(archive: DeliveryProvenanceArchive, declarations: Range[], media?: DeliveryMedia, recordVersion = 0): RangeCoverage {
   const { fps, startMs, endMs } = archive;
   // Range declarations use probe extent, not the per-frame mixed-clip list.
-  const pictureArchive = { ...archive, sound: [] };
+  const pictureArchive = { ...archive, sound: [], librarySources: undefined };
   const expectedFrames = exportFrameIndexAtOrAfter(endMs - startMs, fps);
   const boundary = (ms: number) => Math.min(expectedFrames, exportFrameIndexAtOrAfter(Math.max(0, ms - startMs), fps));
   const cuts = [...new Set([0, expectedFrames, ...archive.picture.flatMap(span => [
@@ -265,8 +300,8 @@ export function locateDeclaredDeliveryRanges(archive: DeliveryProvenanceArchive,
  * Compare full frozen scope, including transitions and all audio origins, without
  * treating labels, per-shot digests or a probe as a pixel/audio proof. */
 export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive, ignorePictureContent = false): boolean {
-  const scope = ({ jobId, revision, capturedAt, ...rest }: DeliveryProvenanceArchive) => {
-    void jobId; void revision; void capturedAt;
+  const scope = ({ jobId, revision, capturedAt, librarySources, ...rest }: DeliveryProvenanceArchive) => {
+    void jobId; void revision; void capturedAt; void librarySources;
     return ignorePictureContent ? { ...rest, picture: rest.picture.map(({ contentSha256, ...span }) => { void contentSha256; return span; }) } : rest;
   };
   return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
@@ -326,7 +361,7 @@ export function equivalentDeliveryFrameClocks(a: DeliveryProvenanceArchive, b: D
       markInterval(next.startMs, next.startMs + next.transitionMs);
     }
   }
-  const before = { ...a, sound: [] }, after = { ...b, sound: [] };
+  const before = { ...a, sound: [], librarySources: undefined }, after = { ...b, sound: [], librarySources: undefined };
   const sourceKey = (trace: Extract<DeliveryProvenanceResult, { status: 'frozen' }>) => JSON.stringify(trace.picture.map(row =>
     [row.occurrenceId, row.shotId, row.index, row.sourceTimeMs, row.role, row.rate, row.reverse]));
   const transitionKey = (trace: Extract<DeliveryProvenanceResult, { status: 'frozen' }>) => {

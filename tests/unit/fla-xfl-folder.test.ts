@@ -2,9 +2,10 @@ import { mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import JSZip from 'jszip';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { preflightFlaSource, readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
 import { buildRenderableTargetCatalog, buildSvgForRenderTarget } from '../../src/main/services/fla-static-snapshot-svg-builder';
+import * as windowsVolume from '../../src/main/services/windows-volume';
 import { FLA_IMPORT_LIMITS } from '../../src/shared/fla-import-api';
 
 const folders: string[] = [];
@@ -87,6 +88,34 @@ describe('uncompressed Animate XFL input', () => {
     await expect(readFlaSourceBytes(root)).rejects.toMatchObject({
       code: 'MALFORMED_XFL', message: expect.stringContaining('conflicting filenames'),
     });
+  });
+
+  it('reports user cancellation consistently before and during the native locality probe', async () => {
+    const { root } = await project();
+    const cancel = new AbortController();
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async (_file, signal) => {
+      signal?.throwIfAborted();
+      return 'local';
+    });
+    try {
+      cancel.abort();
+      await expect(readFlaSourceBytes(root, cancel.signal)).rejects.toMatchObject({ code: 'USER_CANCELLED' });
+      expect(probe).not.toHaveBeenCalled();
+
+      const pending = new AbortController();
+      probe.mockImplementationOnce(async (_file, signal) => {
+        pending.abort();
+        signal?.throwIfAborted();
+        return 'local';
+      });
+      await expect(readFlaSourceBytes(root, pending.signal)).rejects.toMatchObject({ code: 'USER_CANCELLED' });
+
+      const late = new AbortController();
+      probe.mockImplementationOnce(async () => { late.abort(); return 'unknown'; });
+      await expect(readFlaSourceBytes(root, late.signal)).rejects.toMatchObject({ code: 'USER_CANCELLED' });
+      probe.mockResolvedValueOnce('cloud-only');
+      await expect(readFlaSourceBytes(root)).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    } finally { probe.mockRestore(); }
   });
 
   it('rejects redirected directories and bounded files, and honours cancellation', async () => {

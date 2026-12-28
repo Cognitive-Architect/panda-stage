@@ -24,6 +24,8 @@ import {
   planPartAutoRig,
   pointInTriangleBarycentric,
   semanticSlotLabel,
+  setCharacterSemanticSlotRoles,
+  semanticSlotFromC02Role,
   verifyAutoRigAlreadyCommittedOnLiveProject,
   type AdaptivePartsCharacter,
   type AutoRigApplyMode,
@@ -263,6 +265,7 @@ export function CharacterAutoRigControl({
 
   const [template, setTemplate] = useState<AutoRigTemplateId>('standard-humanoid');
   const [applyMode, setApplyMode] = useState<AutoRigApplyMode>('supplement');
+  const [selectedRolePartId, setSelectedRolePartId] = useState('');
   const [selectedSourceAssetId, setSelectedSourceAssetId] = useState<string>('');
   const [personIndex, setPersonIndex] = useState(0);
   const [attachSkin, setAttachSkin] = useState(true);
@@ -375,6 +378,22 @@ export function CharacterAutoRigControl({
   if (!character || character.mode === 'composite') return null;
 
   const isMultiPart = character.mode === 'adaptive-parts' && character.parts.length >= 2;
+  const rolePart = character.mode === 'adaptive-parts' ? character.parts.find(row => row.partId === selectedRolePartId) ?? character.parts[0] : undefined;
+  const savedRole = character.mode === 'adaptive-parts' && rolePart ? character.semanticSlotRoles?.[rolePart.partId] : undefined;
+  const roleSuggestion = partPlan?.parts.find(row => row.partId === rolePart?.partId);
+  const roleInstance = editorProjectStore.getProjectInstanceId();
+  const setRole = (role: CharacterSemanticSlot | null) => {
+    if (!rolePart || busy || layer.locked) return;
+    const live = editorProjectStore.getSnapshot();
+    const liveLayer = live?.project.shots.find(row => row.id === shot.id)?.layers.find(row => row.id === layer.id);
+    if (!live || live.revision !== snapshot.revision || editorProjectStore.getProjectInstanceId() !== roleInstance ||
+        liveLayer?.locked || liveLayer?.source.kind !== 'character' || liveLayer.source.characterId !== character.id) return;
+    try {
+      editorProjectStore.editProjectWithResult(project => ({ project: setCharacterSemanticSlotRoles(project, character.id, { [rolePart.partId]: role }),
+        label: '更正拆件用途', value: undefined }));
+      setError(null);
+    } catch (e) { setError(e instanceof Error ? e.message : '无法更正拆件用途'); }
+  };
   const defaultSourceAssetId = character.mode === 'single-image'
     ? character.baseAssetId
     : character.parts[0]?.visualSource?.kind === 'image'
@@ -1177,6 +1196,23 @@ export function CharacterAutoRigControl({
         ) : null}
       </div>
 
+      {rolePart && character.mode === 'adaptive-parts' && <div className="autorig-part-role">
+        <label>拆件用途 <select aria-label="选择待更正部件" value={rolePart.partId} disabled={busy || layer.locked}
+          onChange={event => setSelectedRolePartId(event.target.value)}>
+          {character.parts.map(row => <option key={row.partId} value={row.partId}>{row.displayName ?? '未命名部件'}</option>)}
+        </select></label>
+        {roleSuggestion && <small>建议：{roleSuggestion.slot ? semanticSlotLabel(roleSuggestion.slot) : '待确认'}
+          {roleSuggestion.candidates[0] ? ` · ${roleSuggestion.candidates[0].reason}` : ''}</small>}
+        {rolePart.source.kind === 'source-instance' && rolePart.source.semanticBounds && <small>
+          原画格 {rolePart.source.sourcePoseFrame + 1} · 可见原画位置 {rolePart.source.semanticBounds.x}, {rolePart.source.semanticBounds.y}
+        </small>}
+        <label>人工确认 <select aria-label="更正拆件用途" value={semanticSlotFromC02Role(savedRole) ?? ''} disabled={busy || layer.locked}
+          onChange={event => setRole(event.target.value ? event.target.value as CharacterSemanticSlot : null)}>
+          <option value="">未确认（保留原名）</option>
+          {CHARACTER_SEMANTIC_SLOTS.map(slot => <option key={slot} value={slot}>{semanticSlotLabel(slot)}</option>)}
+        </select></label>
+        <small>仅记录用途，不自动改名、改图或重绑骨骼。</small>
+      </div>}
       {isMultiPart && partPlan ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ fontSize: 12, color: 'var(--ui-color-text-secondary)' }}>

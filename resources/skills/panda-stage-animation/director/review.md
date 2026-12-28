@@ -41,7 +41,9 @@
 
 **工程也可能存了偏好。** 私人笔记和工程设置分别管理。只在作者授权的工程内用 `script.style.list` 查 `preferences` 的个人、系列和单集设置（`personal`、`series`、`episode`）。若仅有文字意见就只改笔记。不要把“少切脸”硬套成某个缩放值。
 
-若作者明确要改工程中已保存的设置，按最新修订用 `script.style.preferences.save`，带 `expectedRevision` 和原 `scope`。它会替换该范围整组设置。比如只撤个人表演强度，`values` 中保留个人节奏等其余项，仅去掉 `performance`。只有整组都要清空才传 `null`。重新列出设置，保存工程，再用不指定风格的 `script.plan` 试下一镜，在 `blocks` 中核对 `directorPreferences.source`。若刚清空了最后一组偏好，列表里的 `preferences` 和试排中的偏好记录都可能省略。若仍有相同效果，先查是否另有系列或单集要求，不连带删除。
+若作者明确要改工程中已保存的单项设置，按最新修订用 `script.style.preferences.manage`，带 `session/expectedRevision` 和 `action:{kind,scope,family,...}`。按原意区分：纠正用 `correct`（只传该项 `values`），停荐/恢复用 `stop/resume`，撤认/重新认可用 `withdraw/recognize`，缩小范围用 `narrow` 并传更具体的 `to`；只有明确要求删除该项时才用 `delete`。撤认、停荐保留原值作为历史依据，不能因此重新推荐。旧工程的整组替换入口 `script.style.preferences.save` 仅用于明确的整组设置改动，整组清空才传 `null`，不会恢复已停荐或撤认的保留项。
+
+单项备份可先用 `script.style.list {session,backup:{scope,family}}` 查得完整 JSON，按作者授权保存在本机，之后用 `restore` action 携带原 `backup` 恢复同工程同范围同类别的缺失记录，不覆盖已有项。已采用镜头的历史决策可传 `receiptShotId` 只读查询，不用新偏好改写；这不是历史决策备份恢复入口。重新列出设置，保存工程，再用不指定风格的 `script.plan` 试下一镜，在 `blocks` 中核对 `directorPreferences.source`。如果已没有活动偏好，试排可能省略偏好记录；若仍有相同效果，先查是否另有有效系列或单集要求，不连带删除。
 
 经验按[学习与修订](learn.md)处理。知识不足、素材差额、工具需求、实验建议分别放进已有反馈草稿，留在本地，由用户决定是否立项。公共包只放获准案例。
 

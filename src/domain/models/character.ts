@@ -168,6 +168,10 @@ const CharacterPartSourceV22Schema = z.discriminatedUnion('kind', [
       sourceId: NonEmptySourceIdSchema,
       sourcePoseFrame: z.number().int().nonnegative(),
       effectiveFrame: z.number().int().nonnegative(),
+      /** Exact same-source authored occurrence span, never a display-name match. */
+      semanticReuseKey: z.hash('sha256').optional(),
+      /** Actual isolated raster alpha bounds, not the full transparent stage. */
+      semanticBounds: z.strictObject({ x: z.int().nonnegative(), y: z.int().nonnegative(), width: z.int().positive(), height: z.int().positive(), imageSha256: z.hash('sha256') }).optional(),
     })
     .strict(),
   z

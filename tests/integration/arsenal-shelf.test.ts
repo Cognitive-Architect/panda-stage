@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -289,4 +289,221 @@ it('keeps the original picker distinct from both voters, including reopen and un
     await db.run(root, { type: 'edit', id, change: { preference: null } }, 'director');
     expect(await db.run(root, { type: 'list', group: 'avoided' }, 'agent')).toMatchObject({ items: [] });
   } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('keeps explicit same-word and near-word classification lookups separate and reversible after reopen', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-taxonomy-'));
+  const root = await realpath(profile);
+  const other = path.join(root, 'other');
+  await mkdir(other);
+  let shelf = createArsenalShelf(profile, async s => Buffer.from(s, 'base64'));
+  const labels = ['机甲', '机器人', '星舰', '机动装甲'];
+  const list = async (query: string, lookup: 'literal' | 'synonym' | 'related' = 'literal', directory = root) => {
+    const action = { type: 'list', query, lookup } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root: directory, action }).success).toBe(true);
+    const result = await shelf.run(directory, action, 'agent');
+    if (result.kind !== 'shelf') throw Error('Missing shelf result');
+    return { labels: result.items.map(c => c.tags[0]), expansions: result.expansions, taxonomy: result.taxonomy };
+  };
+  try {
+    for (const [index, label] of labels.entries()) {
+      const file = path.join(root, `sample-${index}.fla`);
+      await writeFile(file, `original-${index}`);
+      const selection = () => ({ sourcePath: file, sourceVersion: 'v1', archiveEntry: undefined, code: `0000000${index}`,
+        libraryItemName: label, frameIndex: 0, frameCount: 1, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' });
+      const saved = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', selection);
+      if (saved.kind !== 'shelf') throw Error('Missing kept card');
+      await shelf.run(root, { type: 'edit', id: saved.items[0]!.id, change: { tags: [label] } }, 'director');
+    }
+    const add = async (category: string, term: string, relation: 'synonym' | 'related') => {
+      const action = { type: 'taxonomy-add', mapping: { category, term, relation } } as const;
+      expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action }).success).toBe(true);
+      return shelf.run(root, action, 'agent');
+    };
+    await shelf.setAgentAccess(root, { level: 2 });
+    await expect(add('机甲', '机器人', 'related')).rejects.toThrow('L5');
+    await shelf.setAgentAccess(root, { level: 5 });
+    await add('机甲', '机器人', 'related');
+    await add('机甲', '机动装甲', 'synonym');
+    await add('机器人', '星舰', 'related');
+    await expect(add('机器人', '机甲', 'synonym')).rejects.toThrow('词义');
+    shelf.close();
+    shelf = createArsenalShelf(profile, async s => Buffer.from(s, 'base64'));
+    expect(await list('机甲')).toMatchObject({ labels: ['机甲'] });
+    expect(await list('机甲', 'synonym')).toMatchObject({ labels: ['机动装甲'], expansions: ['机动装甲'] });
+    const near = await list('机甲', 'related');
+    expect(near).toMatchObject({ labels: ['机器人'], expansions: ['机器人'] });
+    expect(await list('机甲', 'related', other)).toMatchObject({ labels: [], expansions: [] });
+    expect(await list('机动装甲', 'synonym')).toMatchObject({ labels: ['机甲'] });
+    expect(await list('机动装甲', 'related')).toMatchObject({ labels: [], expansions: [] });
+    const mapping = near.taxonomy!.find(row => row.category === '机甲' && row.relation === 'related')!;
+    await shelf.run(root, { type: 'taxonomy-remove', id: mapping.id }, 'director');
+    expect(await list('机甲', 'related')).toMatchObject({ labels: [], expansions: [] });
+    expect(await list('机器人')).toMatchObject({ labels: ['机器人'] });
+    expect(await list('星舰')).toMatchObject({ labels: ['星舰'] });
+    expect(await list('机甲')).toMatchObject({ labels: ['机甲'] });
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('groups only recorded equal-source bytes and exact target frames without merging independent saved originals', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-exact-variants-')));
+  const root = path.join(dir, 'source');
+  const shelf = createArsenalShelf(dir, async () => Buffer.from([1, 2, 3]));
+  try {
+    await mkdir(path.join(root, 'private'), { recursive: true });
+    const names = ['one.fla', 'copy.fla', 'same-name-other.fla', 'other-frame.fla', 'legacy.fla', 'private/hidden.fla'];
+    const ids: string[] = [];
+    const exactBytes = Buffer.from('fixture exact drawing');
+    for (let index = 0; index < names.length; index++) {
+      const relativePath = names[index]!;
+      const bytes = index === 2 ? Buffer.from('fixture changed drawing') : exactBytes;
+      const sourcePath = path.join(root, relativePath);
+      await writeFile(sourcePath, bytes);
+      const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath, sourceVersion: 'v' + index, code: 'ABCDEF0' + index, libraryItemName: '同名/演员', archiveEntry: undefined,
+        sourceDigest: index === 4 ? undefined : createHash('sha256').update(bytes).digest('hex'), frameIndex: index === 3 ? 1 : 0,
+        frameCount: 10, originalSize: { width: index === 1 ? 200 : 100, height: index === 1 ? 300 : 150 }, pngBase64: 'AAAA',
+      }));
+      if (kept.kind !== 'shelf') throw Error('Expected shelf');
+      ids.push(kept.items[0]!.id);
+    }
+    const command = DesktopLibraryCommandSchema.parse({ name: 'library.shelf', root,
+      action: { type: 'variant-groups', ids, purpose: 'cover' } });
+    if (command.name !== 'library.shelf' || command.action.type !== 'variant-groups') throw Error('Expected grouping');
+    const results = await shelf.run(root, command.action, 'director');
+    expect(results).toMatchObject({ kind: 'shelf', variants: { purpose: 'cover', groups: [
+      { basis: 'same-recorded-frame', members: [{ id: ids[0] }, { id: ids[1] }, { id: ids[5] }],
+        reason: 'recorded-size', preferredIds: [ids[1]] },
+      { basis: 'recorded-frame', members: [{ id: ids[2] }] },
+      { basis: 'recorded-frame', members: [{ id: ids[3] }] },
+      { basis: 'unverified', members: [{ id: ids[4] }], reason: 'source-identity-unverified' },
+    ] } });
+    const editing = await shelf.run(root, { ...command.action, purpose: 'edit' }, 'director');
+    expect(editing).toMatchObject({ variants: { purpose: 'edit', groups: expect.arrayContaining([expect.objectContaining({ reason: 'editable-parts-unverified', preferredIds: [] })]) } });
+    await shelf.setAgentPreview(path.join(root, 'private'), false);
+    const denied = await shelf.run(root, command.action, 'agent');
+    expect(denied).toMatchObject({ variants: { groups: expect.arrayContaining([expect.objectContaining({ basis: 'same-recorded-frame', members: [expect.objectContaining({ id: ids[0] }), expect.objectContaining({ id: ids[1] })] })]) }, skipped: [ids[5]] });
+    expect(JSON.stringify(denied)).not.toContain('hidden.fla');
+    const kept = await shelf.run(root, { type: 'list', group: 'all' }, 'director');
+    expect(kept).toMatchObject({ items: expect.arrayContaining(ids.map(id => expect.objectContaining({ id }))) });
+    expect(await readdir(root)).toEqual(expect.arrayContaining(names.filter(n => !n.includes('/'))));
+  } finally { shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('retains manual actor corrections across reopen and keeps colliding source metadata independent', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-history-')));
+  const root = path.join(profile, 'library'); await mkdir(root);
+  // Simulate the pre-history database schema before opening the real owner.
+  const old = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+  old.exec('CREATE TABLE choices (id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL, image BLOB NOT NULL, UNIQUE(root,identity)) STRICT');
+  old.close();
+  const front = path.join(root, 'front.fla'), back = path.join(root, 'back.fla');
+  const a = Buffer.from('old front drawing'), b = Buffer.from('back view drawing'), c = Buffer.from('new different actor');
+  const sha = (value: Buffer) => createHash('sha256').update(value).digest('hex');
+  let shelf = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  try {
+    const keep = async (file: string, bytes: Buffer, frameIndex: number, sourceVersion = 'metadata-collision') => {
+      await writeFile(file, bytes);
+      const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath: file, sourceVersion, sourceDigest: sha(bytes), code: 'ABCDEF01',
+        libraryItemName: '同名/演员', archiveEntry: undefined, frameIndex, frameCount: 6, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
+      if (kept.kind !== 'shelf') throw Error('Missing actor card');
+      return kept.items[0]!;
+    };
+    const first = await keep(front, a, 0), second = await keep(back, b, 0);
+    const edit = (id: string, before: string | null, after: string | null, actorReason: string) =>
+      DesktopLibraryCommandSchema.parse({ name: 'library.shelf', root,
+        action: { type: 'edit', id, expected: { actor: before }, change: { actor: after }, actorReason } });
+    const correct = async (id: string, before: string | null, after: string | null, reason: string) => {
+      const cmd = edit(id, before, after, reason); if (cmd.name !== 'library.shelf' || cmd.action.type !== 'edit') throw Error('Invalid shelf');
+      return shelf.run(root, cmd.action, 'director');
+    };
+    await correct(first.id, null, '小陆', '正面手工确认');
+    await correct(second.id, null, '小陆', '背面相似，暂归入');
+    const repeat = await keep(front, a, 1);
+    expect(repeat.actor).toBe('小陆');
+    const replacement = await keep(front, c, 0);
+    expect(replacement.actor).toBeUndefined();
+    expect(shelf.actors(root).size).toBe(1); // ambiguous metadata front excluded from lookups
+    await correct(second.id, '小陆', '另一演员', '导演核对后确认并非同一人');
+    await correct(replacement.id, null, '新演员', '同名新原件单独归组');
+    shelf.close(); shelf = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+    const itemList = await shelf.run(root, { type: 'list', group: 'all' }, 'director');
+    expect(itemList).toMatchObject({ items: expect.arrayContaining([
+      expect.objectContaining({ id: first.id, actor: '小陆' }), expect.objectContaining({ id: repeat.id, actor: '小陆' }),
+      expect.objectContaining({ id: second.id, actor: '另一演员' }), expect.objectContaining({ id: replacement.id, actor: '新演员' }),
+    ]) });
+    expect(JSON.stringify(itemList)).not.toContain(sha(a));
+    const impact = { type: 'actor-impact' as const, ids: [first.id, second.id, replacement.id], includeHistory: true };
+    const history = await shelf.run(root, impact, 'director');
+    expect(history).toMatchObject({ impact: [
+      { id: first.id, cards: 2, sourceSha256: sha(a), identityConflict: true, actorHistory: [
+        { before: null, after: '小陆', source: 'director', reason: '正面手工确认', sourceSha256: sha(a) }] },
+      { id: second.id, cards: 1, actorHistory: [
+        { before: null, after: '小陆', reason: '背面相似，暂归入' },
+        { before: '小陆', after: '另一演员', reason: '导演核对后确认并非同一人', sourceSha256: sha(b) }] },
+      { id: replacement.id, cards: 1, sourceSha256: sha(c), identityConflict: true, actorHistory: [
+        { before: null, after: '新演员', sourceSha256: sha(c), candidate: { relativePath: 'front.fla', sourceVersion: 'metadata-collision' } }] },
+    ] });
+    expect(itemList).toMatchObject({ actors: expect.arrayContaining([
+      { label: '小陆', count: 1 }, { label: '另一演员', count: 1 }, { label: '新演员', count: 1 },
+    ]) });
+    const refreshed = await keep(front, a, 0, 'metadata-refreshed');
+    const addedFrame = await keep(front, a, 2, 'metadata-refreshed');
+    expect(refreshed).toMatchObject({ id: first.id, actor: '小陆' });
+    expect(addedFrame.actor).toBe('小陆');
+    expect(await shelf.run(root, { type: 'actor-impact', ids: [refreshed.id, repeat.id, addedFrame.id], includeHistory: true }, 'director'))
+      .toMatchObject({ impact: [{ cards: 3, sourceSha256: sha(a), actorHistory: [{ reason: '正面手工确认' }] }] });
+    await writeFile(front, c);
+    await shelf.setAgentAccess(root, { level: 1 });
+    const denied = await shelf.run(root, impact, 'agent');
+    expect(JSON.stringify(denied)).not.toContain(sha(a));
+    expect(JSON.stringify(denied)).not.toContain('正面手工确认');
+    expect(await readFile(front)).toEqual(c);
+    expect(await readFile(back)).toEqual(b);
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('undoes exact mixed-frame actor corrections without overwriting later notes or assignments', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-undo-')));
+  const root = path.join(profile, 'library'), file = path.join(root, 'same.fla');
+  const digest = createHash('sha256').update('same actor').digest('hex');
+  await mkdir(root); await writeFile(file, 'same actor');
+  let shelf = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  try {
+    const ids: string[] = [];
+    for (const frameIndex of [0, 1]) {
+      const result = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath: file, sourceVersion: 'v1', sourceDigest: digest, code: 'ABCD1234', libraryItemName: '同一个演员', archiveEntry: undefined,
+        pngBase64: 'AQID', frameIndex, frameCount: 2, originalSize: { width: 1, height: 1 },
+      }));
+      if (result.kind !== 'shelf') throw Error('missing frame');
+      ids.push(result.items[0]!.id);
+    }
+    shelf.close();
+    // A legacy migration could retain contradictory labels for frames with
+    // the same digest. Seed that pre-existing data, not the new edit path.
+    const legacy = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+    const update = legacy.prepare("UPDATE choices SET card=json_set(card,'$.actor',?) WHERE id=?");
+    update.run('甲', ids[0]!); update.run('乙', ids[1]!); legacy.close();
+    shelf = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+    const edited = await shelf.run(root, { type: 'batch', edits: [{ id: ids[0]!, change: { actor: '丙' }, expected: { actor: '甲' } }] }, 'director');
+    expect(edited).toMatchObject({ actorUndo: expect.any(String) });
+    if (edited.kind !== 'shelf' || !edited.actorUndo) throw Error('missing undo receipt');
+    const undo = { type: 'actor-undo', receipt: edited.actorUndo } as const;
+    await expect(shelf.run(root, undo, 'agent')).rejects.toThrow();
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { note: '导演后来批注' } }, 'director');
+    await shelf.run(root, undo, 'director');
+    const list = { type: 'list', group: 'all' } as const;
+    expect(await shelf.run(root, list, 'director')).toMatchObject({ items: [
+      { id: ids[1], actor: '乙', note: '导演后来批注' }, { id: ids[0], actor: '甲' },
+    ] });
+    await expect(shelf.run(root, undo, 'director')).rejects.toThrow();
+    const later = await shelf.run(root, { type: 'edit', id: ids[0]!, change: { actor: '丁' } }, 'director');
+    if (later.kind !== 'shelf' || !later.actorUndo) throw Error('missing later receipt');
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '戊' } }, 'director');
+    await expect(shelf.run(root, { type: 'actor-undo', receipt: later.actorUndo }, 'director')).rejects.toThrow(/变化/u);
+    expect(await shelf.run(root, list, 'director')).toMatchObject({ items: [{ actor: '戊' }, { actor: '戊' }] });
+    expect(await readFile(file, 'utf8')).toBe('same actor');
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
 });

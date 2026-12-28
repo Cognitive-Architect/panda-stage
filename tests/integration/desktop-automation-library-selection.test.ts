@@ -1,11 +1,12 @@
 import { EventEmitter } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type { IpcMain } from 'electron';
+import type { BrowserWindow, IpcMain } from 'electron';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -13,6 +14,14 @@ import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-se
 import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { createVerifiedSavedProject, type ArsenalProjectVerifier } from '../../src/main/ipc/arsenal-related-use';
+import { CharacterService } from '../../src/domain/services/CharacterService';
+import type { Project } from '../../src/domain/models/project';
+import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
+import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
+import * as windowsVolume from '../../src/main/services/windows-volume';
+import * as selectedVersions from '../../src/main/services/selected-source-version';
+import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
@@ -21,6 +30,14 @@ import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-autom
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
 import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { FlaStaticSnapshotCommitService } from '../../src/main/services/FlaStaticSnapshotCommitService';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { HashService } from '../../src/main/services/HashService';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { executeDesktopFlaSnapshot } from '../../src/renderer/shell/desktopAutomationFlaRaster';
+import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
 import type { FlaInspectionIR, FlaWorkerStartRequest } from '../../src/shared/fla-import-api';
@@ -53,12 +70,20 @@ async function twoActors() {
 }
 
 it('connects real covers to a single source, keeps unrelated pictures separate and verifies thumbnail versions', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cover-'));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cover-')));
   const index = createDesktopLibraryDirectoryIndex();
   const visual = createLibraryVisualSearch(dir, index, async (_, side) => Buffer.alloc(side * side * 4, 255));
   const png = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
   const thumbnail = { generate: vi.fn(async (_: string, output: string) => { await writeFile(output, png); }) };
   const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual, thumbnail });
+  // These four files are created by the fixture. Keep the actual cover,
+  // search, source-version and thumbnail paths, not a cold Windows helper
+  // compiler/process startup, within the normal 5s test deadline.
+  const localFiles = new Set(['甲.fla', '乙.fla', '甲.PNG', '甲-副本.png'].map(name => path.join(dir, name)));
+  const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async (file, signal) => {
+    signal?.throwIfAborted();
+    return localFiles.has(file) ? 'local' : 'unknown';
+  });
   try {
     await writeFile(path.join(dir, '甲.fla'), await twoActors());
     await writeFile(path.join(dir, '乙.fla'), await twoActors());
@@ -96,7 +121,12 @@ it('connects real covers to a single source, keeps unrelated pictures separate a
     await expect(read({ ...request, relativePath: '../甲.PNG' })).rejects.toThrow();
     await expect(read({ ...thumb, relativePath: '../甲.PNG' })).rejects.toThrow();
     expect(thumbnail.generate).toHaveBeenCalledTimes(1);
+    expect(availability.mock.calls.map(([file]) => file)).toEqual(expect.arrayContaining([
+      path.join(dir, '甲.PNG'), path.join(dir, '甲-副本.png'),
+    ]));
+    expect(availability.mock.calls.every(([file]) => localFiles.has(file))).toBe(true);
   } finally {
+    availability.mockRestore();
     browser.close();
     await visual.close();
     index.close();
@@ -136,16 +166,75 @@ it('finds matching still and moving previews in both directions without decoding
   } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-function inspector() {
+function inspector(frameRate = 30) {
   return new FlaImportService({
     inspect: async ({ source }: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
       source: { format: 'fla', basename: source.basename, byteLength: source.byteLength, sha256: source.sha256,
         parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
-      document: { width: 480, height: 320, frameRate: 30, backgroundColor: '#fff' },
+      document: { width: 480, height: 320, frameRate, backgroundColor: '#fff' },
       media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 2, libraryOnlyMediaCount: 0 },
     }), cancel: vi.fn(),
   } as unknown as FlaParserWindowManager);
 }
+
+it('records the inspected frame against a companion version on the shared shelf and detaches without deleting either file', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-material-preview-'));
+  const source = await twoActors();
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const service = inspector();
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined },
+  });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const generate = vi.fn(async (_input: string, output: string) => { await writeFile(output, pngBytes); });
+  const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }), undefined,
+    { thumbnail: { generate }, shelf });
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+    flaInspection: jobs, libraryShelf: shelf });
+  try {
+    await writeFile(path.join(dir, '灯影.fla'), source);
+    await writeFile(path.join(dir, '灯影.png'), pngBytes);
+    const found = await browser.read(dir, { kind: 'search', search: '乙 背面' });
+    if (found?.kind !== 'page') throw Error('Expected page.');
+    const { relativePath, sourceVersion, libraryItemName, companions } = found.items[0]!;
+    const item = await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName });
+    if (item?.kind !== 'preview') throw Error('Expected preview.');
+    const companion = companions![0]!;
+    const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
+    const paired = await browser.read(dir, compare);
+    expect(paired).toMatchObject({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    if (paired?.kind !== 'companion') throw Error('Expected companion.');
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const sourceFile = { relativePath, sourceVersion };
+    expect((await run('library.shelf', { root: dir, action: { type: 'material-note', source: sourceFile, companion,
+      jobId: item.jobId, previewId: item.previewId, companionDigest: paired.companionDigest, text: '元件与整图不同' } })).data).toMatchObject({
+      kind: 'material-links', materials: [{ comparisons: [{ target: { libraryItemName, frameIndex: 0, frameCount: item.target.frameCount },
+        text: '元件与整图不同' }] }],
+    });
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'material-links', anchor: companion } }))
+      .toMatchObject({ kind: 'material-links', materials: [{ relativePath, detached: false }] });
+    await browser.read(dir, { kind: 'shelf', action: { type: 'material-detach', source: sourceFile, companion } });
+    await expect(browser.read(dir, compare)).rejects.toThrow(/解除关联/u);
+    expect(await browser.read(dir, { kind: 'thumbnail', ...companion }))
+      .toMatchObject({ kind: 'thumbnail', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    expect(await readFile(path.join(dir, relativePath))).toEqual(source);
+    expect(await readFile(path.join(dir, companion.relativePath))).toEqual(Buffer.from(pngBytes));
+    expect(await browser.read(dir, { kind: 'prepare', jobId: item.jobId, previewId: item.previewId, mode: 'snapshot' }))
+      .toMatchObject({ kind: 'ready', prepared: { target: item.target } });
+  } finally {
+    browser.close(); await close(); snapshots.close(); shelf.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('isolates an oversized stage only for library selection and preserves the original source receipt', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-only-'));
@@ -227,6 +316,1115 @@ it('previews the second of two identically named scenes, follows the first visib
     expect(await jobs.symbolFrames(jobId, previewId)).toMatchObject({ ok: false });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translation across one authored span on the native socket (%s fps)', async frameRate => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-source-motion-'));
+  const source = path.join(dir, 'movement.fla');
+  const archive = await JSZip.loadAsync(await twoActors());
+  const document = (await archive.file('DOMDocument.xml')!.async('string')).replace('frameRate="30"', 'frameRate="' + frameRate + '"');
+  const occurrence = (x: number, y: number) => '<DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic" loop="single frame">' +
+    '<matrix><Matrix a="1" b="0" c="0" d="1" tx="' + x + '" ty="' + y + '"/></matrix></DOMSymbolInstance>';
+  const layer = (name: string, from: number, to: number) => '<DOMLayer name="' + name + '"><frames>' +
+    '<DOMFrame index="0" duration="8" tweenType="motion" motionTweenSnap="true" keyMode="22017"><elements>' + occurrence(from, 40) +
+    '</elements></DOMFrame><DOMFrame index="8" duration="1" keyMode="15872"><elements>' + occurrence(to, 40) +
+    '</elements></DOMFrame></frames></DOMLayer>';
+  archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+    '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) + '</layers>'));
+  const raw = await archive.generateAsync({ type: 'nodebuffer' });
+  await writeFile(source, raw);
+  const service = inspector(frameRate);
+  const sourceLookup = { getSource: (id: string) => {
+    const session = service.getSession(id);
+    return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+  } };
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const rasterizer = { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+    cancel: () => false, close: () => undefined };
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+  const sequences = new FlaFrameSequenceService({ rasterizer });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
+    store: sequences, render: request => renderFlaFrameSequence({ sequenceService: sequences, sourceLookup }, request),
+  });
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+    flaInspection: jobs, libraryShelf: shelf });
+  try {
+    await shelf.setAgentAccess(dir, { level: 5 });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const candidate = (await run('library.search', { roots: [dir], file: 'movement.fla', scope: 'fla-scenes' })).data.candidates[0];
+    const { data: { jobId } } = await run(candidate.nextCommand.name, candidate.nextCommand.params);
+    const previewId = await vi.waitFor(async () => {
+      const { data } = await run('library.inspect.status', { jobId });
+      expect(data.status).toBe('completed');
+      return data.previewId;
+    });
+    const motionRange = { occurrenceSymbol: '甲/背面', startFrameIndex: 0, endFrameIndex: 6 };
+    const inspect = async (extra: object) => (await run('library.inspect.frames', { jobId, previewId, motionRange: { ...motionRange, ...extra } })).data;
+    expect(await inspect({})).toMatchObject({ motion: { status: 'unknown', reason: 'OCCURRENCE_NOT_UNIQUE' } });
+    const measured = await inspect({ sourceLayerName: '向右' });
+    if (frameRate === Number.MIN_VALUE) {
+      expect(measured).toMatchObject({ motion: { status: 'unknown', reason: 'MOTION_UNSUPPORTED' } });
+      expect(measured).not.toHaveProperty('nextCommand');
+      return;
+    }
+    expect(measured).toMatchObject({ sourceDigest: createHash('sha256').update(raw).digest('hex'), sourceTimelineIndex: 0,
+      motion: { status: 'measured', basis: 'source-origin-translation', direction: 'right', occurrence: { layerName: '向右', authoredSpanStart: 0 },
+        delta: { x: 60, y: 0 }, pathLength: 60, elapsedMs: 200, speed: { mean: 300 },
+        facing: 'unknown', footContact: 'unknown', loop: 'unknown', sound: 'unknown' },
+      nextCommand: { name: 'fla.inspect.sequence', params: { jobId, range: { startFrameIndex: 0, endFrameIndex: 6 } } } });
+    expect(measured.motion.samples.map((sample: { frameIndex: number }) => sample.frameIndex)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(await inspect({ sourceLayerName: '向左' })).toMatchObject({ motion: { status: 'measured', direction: 'left', delta: { x: -60, y: 0 } } });
+    expect(await inspect({ sourceLayerName: '向右', endFrameIndex: 8 })).toMatchObject({ motion: { status: 'unknown', reason: 'AUTHORED_OCCURRENCE_CHANGED' } });
+    await expect(inspect({ endFrameIndex: 24 })).rejects.toThrow();
+    const { data: { sequenceId } } = await run(measured.nextCommand.name, measured.nextCommand.params);
+    await vi.waitFor(async () => expect((await run('fla.inspect.sequence.status', { jobId, sequenceId })).data)
+      .toMatchObject({ status: 'completed', completedFrameCount: 7 }));
+    await shelf.setAgentAccess(dir, { level: 1 });
+    await expect(inspect({ sourceLayerName: '向右' })).rejects.toThrow();
+    await shelf.setAgentAccess(dir, { level: 5 });
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      probe.mockImplementationOnce(async () => { await shelf.setAgentPreview(dir, false); return 'local'; });
+      await expect(inspect({ sourceLayerName: '向右' })).rejects.toThrow();
+      await shelf.setAgentPreview(dir, true);
+      probe.mockResolvedValueOnce('cloud-only');
+      expect(await inspect({ sourceLayerName: '向右' })).toMatchObject({ motion: { status: 'unknown', reason: 'SOURCE_UNAVAILABLE' } });
+    } finally { probe.mockRestore(); }
+    await writeFile(source, raw.subarray(0, raw.length - 1));
+    expect(await inspect({ sourceLayerName: '向右' })).toMatchObject({ motion: { status: 'unknown', reason: 'SOURCE_UNAVAILABLE_OR_CHANGED' } });
+  } finally {
+    await close(); shelf.close(); jobs.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
+async function consumerQueueFixture() {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-consumer-queue-'));
+  const materials = path.join(dir, 'materials');
+  await mkdir(materials);
+  await writeFile(path.join(materials, 'actor.fla'), await twoActors());
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  async function open() {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } }, rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined } });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async value => Buffer.from(value, 'base64'));
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+      cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+      flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const queue = async (action: object) => (await run('library.inspect.queue', { action })).data;
+    const status = async (batchId: string) => (await queue({ type: 'status', batchId })).batches[0];
+    const search = (await run('library.search', { roots: [materials], file: 'actor.fla', scope: 'fla-stage', search: '乙 背面' })).data.candidates[0].nextCommand.params;
+    const candidates = ['甲/背面', '乙/背面', '道具/空闲'].map(libraryItemName => ({ ...search, libraryItemName, frameIndex: 0 }));
+    return { service, jobs, shelf, queue, status, candidates, close() { stop(); jobs.close(); shelf.close(); } };
+  }
+  return { open, dir, materials, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+it('blocks queue native dispatch after a late L2 downgrade and denies lexical aliases before probing or hashing', async () => {
+  const fixture = await consumerQueueFixture();
+  const session = await fixture.open();
+  const inspect = vi.spyOn(session.service, 'inspectSource');
+  const availability = windowsVolume.queryWindowsFileAvailability;
+  const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+  try {
+    const candidate = session.candidates[0];
+    const first = randomUUID();
+    let reads = 0;
+    probe.mockImplementation(async (...args) => {
+      if (++reads === 2) await session.shelf.setAgentAccess(fixture.materials, { level: 1 });
+      return availability(...args);
+    });
+    await session.queue({ type: 'submit', batchId: first, retain: true, candidates: [candidate] });
+    await vi.waitFor(async () => expect(await session.status(first)).toMatchObject({
+      status: 'failed', items: [{ status: 'failed', reason: 'AGENT_PREVIEW_DISABLED' }],
+    }), { timeout: 10_000 });
+    expect(reads).toBe(2);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(await session.shelf.run(fixture.materials, { type: 'list' }, 'director')).toMatchObject({ items: [] });
+    await session.shelf.setAgentAccess(fixture.materials, { level: 5 });
+    probe.mockImplementation(availability);
+    const restricted = path.join(await realpath(fixture.dir), 'restricted');
+    await mkdir(restricted);
+    const alias = path.join(restricted, 'alias');
+    await symlink(fixture.materials, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await session.shelf.setAgentAccess(restricted, { level: 1 });
+    expect(session.shelf.canOperateLexical(path.join(alias, candidate.relativePath), 2)).toBe(false);
+    expect(session.shelf.canOperateLexical(path.join(await realpath(fixture.materials), candidate.relativePath), 2)).toBe(true);
+    const second = randomUUID();
+    probe.mockClear();
+    await session.queue({ type: 'submit', batchId: second, retain: true, candidates: [{ ...candidate, root: alias }] });
+    await vi.waitFor(async () => expect(await session.status(second)).toMatchObject({
+      status: 'failed', items: [{ status: 'failed', reason: 'AGENT_PREVIEW_DISABLED' }],
+    }), { timeout: 10_000 });
+    expect(probe).not.toHaveBeenCalled();
+    expect(inspect).not.toHaveBeenCalled();
+    const third = randomUUID();
+    await session.queue({ type: 'submit', batchId: third, retain: true, candidates: [candidate] });
+    await vi.waitFor(async () => expect(await session.status(third)).toMatchObject({
+      status: 'completed', items: [{ shelfId: expect.any(String), previewSha256: expect.any(String) }],
+    }), { timeout: 10_000 });
+    const retained = (await session.status(third)).items[0];
+    await session.shelf.setAgentAccess(fixture.materials, { level: 1 });
+    const redacted = (await session.status(third)).items[0];
+    expect(redacted).toMatchObject({ libraryItemName: candidate.libraryItemName, status: 'completed' });
+    expect(redacted).not.toHaveProperty('shelfId');
+    expect(redacted).not.toHaveProperty('previewSha256');
+    expect(JSON.stringify(redacted)).not.toContain(retained.shelfId);
+    await session.shelf.setAgentAccess(fixture.materials, { level: 5 });
+    expect((await session.status(third)).items[0]).toMatchObject({ shelfId: retained.shelfId, previewSha256: retained.previewSha256 });
+  } finally { probe.mockRestore(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it.each(['move', 'cancel', 'resume', 'submit'] as const)('redacts the original %s receipt when preview access is revoked during durable save', async type => {
+  const fixture = await consumerQueueFixture();
+  const session = await fixture.open();
+  const batchId = randomUUID();
+  const submit = { type: 'submit', batchId, retain: true, candidates: session.candidates.slice(0, 2),
+    budgets: [{ root: fixture.materials, limit: 1 }] };
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let saving = false;
+  const write = durableWrites.writeDurableJsonFile;
+  const save = vi.spyOn(durableWrites, 'writeDurableJsonFile');
+  let mutation: ReturnType<typeof session.queue> | undefined;
+  try {
+    await session.queue(submit);
+    const before = await vi.waitFor(async () => {
+      const batch = await session.status(batchId);
+      expect(batch).toMatchObject({ status: 'budget-paused', completed: 1, items: [
+        { status: 'completed', shelfId: expect.any(String), previewSha256: expect.any(String) }, { status: 'pending' },
+      ] });
+      return batch;
+    }, { timeout: 10_000 });
+    session.jobs.setQueueForegroundBlocked(true);
+    const retained = before.items[0];
+    save.mockImplementation(async (value, options) => write(value, {
+      ...options, afterSync: async snapshot => {
+        await options.afterSync?.(snapshot);
+        if (path.basename(options.targetPath) === 'arsenal-inspection-queue-v1.json') {
+          saving = true;
+          await held;
+        }
+      },
+    }));
+    mutation = session.queue(type === 'submit' ? submit : type === 'move'
+      ? { type, batchId, beforeId: null } : { type, batchId });
+    await vi.waitFor(() => expect(saving).toBe(true));
+    await session.shelf.setAgentPreview(fixture.materials, false);
+    release();
+    const { batch } = await mutation;
+    expect(batch).toMatchObject({ completed: 1, items: [{ status: 'completed', reason: 'AGENT_PREVIEW_DISABLED' }, { status: 'pending' }] });
+    expect(batch.budgets[0]).not.toHaveProperty('root');
+    for (const field of ['relativePath', 'libraryItemName', 'sourceTimelineIndex', 'frameIndex', 'shelfId', 'previewSha256']) {
+      expect(batch.items[0]).not.toHaveProperty(field);
+    }
+    expect(JSON.stringify(batch)).not.toContain(retained.shelfId);
+    expect(JSON.stringify(batch)).not.toContain(retained.previewSha256);
+    expect((await session.status(batchId)).items[0]).toEqual(batch.items[0]);
+    await session.shelf.setAgentPreview(fixture.materials, true);
+    expect((await session.status(batchId)).items[0]).toMatchObject({ shelfId: retained.shelfId, previewSha256: retained.previewSha256 });
+  } finally {
+    release(); await mutation?.catch(() => undefined); save.mockRestore(); session.close(); await fixture.cleanup();
+  }
+}, 20_000);
+
+it('retires only orphaned explicit consumers, prioritizes the current shot under budget and never resurrects on restart', async () => {
+  const fixture = await consumerQueueFixture();
+  const [s1, s2, s3, batchId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  let session = await fixture.open();
+  try {
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    session.jobs.setQueueForegroundBlocked(true);
+    const submit = { type: 'submit', batchId, retain: true, candidates: session.candidates,
+      consumerIdsByCandidate: [[s2, s3], [s1], [s3]], currentConsumerId: s1, budgets: [{ root: fixture.materials, limit: 1 }] };
+    expect((await session.queue(submit)).batch).toMatchObject({ status: 'foreground-paused', consumerRevision: 0,
+      items: [{ consumerCount: 2, current: false }, { consumerCount: 1, current: true }, { consumerCount: 1 }] });
+    expect(inspect).not.toHaveBeenCalled();
+    session.jobs.setQueueForegroundBlocked(false);
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ status: 'budget-paused', completed: 1,
+      budgets: [{ admitted: 1 }], items: [{ status: 'pending' }, { status: 'completed' }, { status: 'pending' }] }), { timeout: 10_000 });
+    const update = { type: 'update-consumers', batchId, expectedConsumerRevision: 0, removeConsumerIds: [s3] };
+    expect((await session.queue(update)).batch).toMatchObject({ consumerRevision: 1, retired: 1, completed: 1, pending: 1,
+      budgets: [{ admitted: 1 }], items: [{ status: 'pending', consumerCount: 1 }, { status: 'completed' }, { status: 'retired', needed: false }] });
+    expect((await session.queue(update)).batch.consumerRevision).toBe(1);
+    await expect(session.queue({ ...update, removeConsumerIds: [s2] })).rejects.toThrow('Consumer revision changed');
+    await expect(session.queue({ type: 'update-consumers', batchId, expectedConsumerRevision: 1, currentConsumerId: s3 })).rejects.toThrow('no longer needed');
+    expect((await session.queue({ type: 'update-consumers', batchId, expectedConsumerRevision: 1, currentConsumerId: s2 })).batch)
+      .toMatchObject({ consumerRevision: 2, items: [{ current: true }, { current: false }, { current: false }] });
+    await session.queue({ type: 'set-budget', batchId, root: fixture.materials, limit: 2 });
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ status: 'partial', completed: 2, retired: 1, pending: 0,
+      budgets: [{ admitted: 2 }], items: [{ status: 'completed', consumerIds: [s2] }, { status: 'completed', consumerIds: [s1] }, { status: 'retired' }] }), { timeout: 10_000 });
+    expect(inspect).toHaveBeenCalledTimes(2);
+    session.close(); session = await fixture.open();
+    const restoredInspect = vi.spyOn(session.service, 'inspectSource');
+    expect((await session.queue(submit)).batch).toMatchObject({ consumerRevision: 2, retired: 1, completed: 2 });
+    await session.queue({ type: 'resume', batchId });
+    expect(await session.status(batchId)).toMatchObject({ status: 'partial', retired: 1, completed: 2, pending: 0 });
+    expect(restoredInspect).not.toHaveBeenCalled();
+  } finally { session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it.each([
+  { mode: 'automatic', budget: 1, currentFirst: true },
+  { mode: 'manually moved', budget: 1, currentFirst: false },
+  { mode: 'budget exhausted', budget: 0, currentFirst: false },
+])('dispatches the applicable batch first across queued shots ($mode)', async ({ mode, budget, currentFirst }) => {
+  const fixture = await consumerQueueFixture();
+  const session = await fixture.open();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const distant = randomUUID(), current = randomUUID();
+    const A = randomUUID(), B = randomUUID();
+    const original = session.service.inspectSource.bind(session.service);
+    const inspect = vi.spyOn(session.service, 'inspectSource').mockImplementationOnce(async (...args) => {
+      await held; return original(...args);
+    });
+    const submitA = { type: 'submit', batchId: A, retain: true, candidates: [session.candidates[0]],
+      consumerIdsByCandidate: [[distant]], budgets: [{ root: fixture.materials, limit: 1 }] };
+    const submitB = { type: 'submit', batchId: B, retain: true, candidates: [session.candidates[1]],
+      consumerIdsByCandidate: [[current]], currentConsumerId: current, budgets: [{ root: fixture.materials, limit: budget }] };
+    session.jobs.setQueueForegroundBlocked(true);
+    if (mode === 'manually moved') {
+      await session.queue(submitB);
+      await session.queue(submitA);
+      await session.queue({ type: 'move', batchId: A, beforeId: B });
+    } else {
+      await session.queue(submitA);
+      await session.queue(submitB);
+    }
+    expect((await session.queue({ type: 'status' })).batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([A, B]);
+    expect(inspect).not.toHaveBeenCalled();
+    const expected = currentFirst ? B : A;
+    const other = currentFirst ? A : B;
+    session.jobs.setQueueForegroundBlocked(false);
+    await vi.waitFor(async () => {
+      expect(inspect).toHaveBeenCalledOnce();
+      expect(await session.status(expected)).toMatchObject({ items: [{ status: 'checking' }], budgets: [{ admitted: 1 }] });
+      expect(await session.status(other)).toMatchObject({ items: [{ status: 'pending' }], budgets: [{ admitted: 0 }] });
+    });
+    session.jobs.setQueueForegroundBlocked(true);
+    release();
+    await vi.waitFor(async () => expect(await session.status(expected)).toMatchObject({ status: 'completed', completed: 1 }), { timeout: 10_000 });
+    expect(await session.status(other)).toMatchObject({ pending: 1, budgets: [{ admitted: 0 }] });
+    expect(inspect).toHaveBeenCalledOnce();
+    await session.queue({ type: 'cancel', batchId: other });
+    session.jobs.setQueueForegroundBlocked(false);
+    expect(await session.status(other)).toMatchObject({ status: 'cancelled', pending: 1 });
+    expect(inspect).toHaveBeenCalledOnce();
+  } finally { release(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it('drains an orphaned active parser without retaining it and preserves an already-dispatched unknown retain', async () => {
+  const fixture = await consumerQueueFixture();
+  let session = await fixture.open();
+  let release!: () => void, releaseKeep!: () => void, keepEntered = false, lostId: string | undefined;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const heldKeep = new Promise<void>(resolve => { releaseKeep = resolve; });
+  try {
+    const [a, b, c, batchId, uncertainId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const inspectSource = session.service.inspectSource.bind(session.service);
+    const inspect = vi.spyOn(session.service, 'inspectSource').mockImplementationOnce(async (...args) => { await held; return inspectSource(...args); });
+    await session.queue({ type: 'submit', batchId, retain: true, candidates: session.candidates.slice(0, 2),
+      consumerIdsByCandidate: [[a], [a,b]], currentConsumerId: a, budgets: [{ root: fixture.materials, limit: 2 }] });
+    await vi.waitFor(async () => {
+      expect(inspect).toHaveBeenCalledOnce();
+      expect(await session.status(batchId)).toMatchObject({ items: [{ status: 'checking' }, { status: 'pending' }] });
+    });
+    expect((await session.queue({ type: 'update-consumers', batchId, expectedConsumerRevision: 0, removeConsumerIds: [a] })).batch)
+      .toMatchObject({ items: [{ status: 'checking', needed: false }, { status: 'pending', consumerCount: 1 }] });
+    release();
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ status: 'partial', completed: 1, retired: 1,
+      budgets: [{ admitted: 2 }], items: [{ status: 'retired' }, { status: 'completed', consumerIds: [b] }] }), { timeout: 10_000 });
+    expect(await session.shelf.run(fixture.materials, { type: 'list' }, 'director')).toMatchObject({ items: [{ candidate: { libraryItemName: '乙/背面' } }] });
+    const browser = createFlaSymbolBrowser(() => session.jobs, undefined, undefined, { shelf: session.shelf });
+    try { expect(await browser.read(fixture.materials, { kind: 'inspection-handoff', batchId })).toMatchObject({ rows: [
+      { status: 'unavailable', reason: 'no-consumers' }, { status: 'retained', card: { candidate: { libraryItemName: '乙/背面' } } },
+    ] }); } finally { browser.close(); }
+    expect(inspect).toHaveBeenCalledTimes(2);
+    const originalRun = session.shelf.run.bind(session.shelf);
+    const keep = vi.spyOn(session.shelf, 'run').mockImplementation(async (...args) => {
+      const result = await originalRun(...args);
+      if (args[1].type === 'keep' && result.kind === 'shelf') {
+        lostId = result.items[0]?.id; keepEntered = true;
+        await heldKeep;
+        throw Error('lost retain acknowledgement');
+      }
+      return result;
+    });
+    await session.queue({ type: 'submit', batchId: uncertainId, retain: true, candidates: [session.candidates[2]],
+      consumerIdsByCandidate: [[c]], budgets: [{ root: fixture.materials, limit: 1 }] });
+    await vi.waitFor(() => expect(keepEntered).toBe(true), { timeout: 10_000 });
+    expect((await session.queue({ type: 'update-consumers', batchId: uncertainId, expectedConsumerRevision: 0, removeConsumerIds: [c] })).batch)
+      .toMatchObject({ items: [{ status: 'checking', phase: 'retaining', needed: false }] });
+    await session.shelf.setAgentPreview(fixture.materials, false);
+    releaseKeep();
+    await vi.waitFor(async () => expect(await session.status(uncertainId)).toMatchObject({ status: 'cancelled', retired: 1, pending: 0,
+      budgets: [{ admitted: 1 }], items: [{ status: 'retired', phase: 'retaining', needed: false }] }), { timeout: 10_000 });
+    await session.shelf.setAgentPreview(fixture.materials, true);
+    expect(await session.status(uncertainId)).toMatchObject({ items: [{ reason: 'RETAIN_RESULT_UNKNOWN', continuation: 'retired-unknown' }] });
+    await session.queue({ type: 'resume', batchId: uncertainId });
+    expect(await session.status(uncertainId)).toMatchObject({ status: 'cancelled', retired: 1, pending: 0 });
+    expect(inspect).toHaveBeenCalledTimes(3);
+    expect(keep.mock.calls.filter(args => args[1].type === 'keep')).toHaveLength(1);
+    expect(await originalRun(fixture.materials, { type: 'list' }, 'director')).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: lostId })]) });
+    session.close(); session = await fixture.open();
+    const reopenedInspect = vi.spyOn(session.service, 'inspectSource');
+    const reopenedKeep = vi.spyOn(session.shelf, 'run');
+    await session.queue({ type: 'resume', batchId: uncertainId });
+    expect(await session.status(uncertainId)).toMatchObject({ retired: 1, pending: 0, items: [{ reason: 'RETAIN_RESULT_UNKNOWN', continuation: 'retired-unknown' }] });
+    expect(reopenedInspect).not.toHaveBeenCalled();
+    expect(reopenedKeep).not.toHaveBeenCalled();
+  } finally { release(); releaseKeep(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it('retires a failed candidate with no remaining consumers and preserves native failure evidence across restart', async () => {
+  const fixture = await consumerQueueFixture();
+  let session = await fixture.open();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const consumer = randomUUID(), firstId = randomUUID(), secondId = randomUUID();
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    const absent = { ...session.candidates[0], libraryItemName: '不存在的演员' };
+    const action = (batchId: string) => ({ type: 'submit', batchId, retain: true, candidates: [absent],
+      consumerIdsByCandidate: [[consumer]], budgets: [{ root: fixture.materials, limit: 1 }] });
+    await session.queue(action(firstId));
+    const failed = await vi.waitFor(async () => {
+      const state = await session.status(firstId);
+      expect(state).toMatchObject({ status: 'failed', failed: 1, pending: 0, items: [{ status: 'failed', reason: expect.any(String) }] });
+      return state.items[0].reason;
+    }, { timeout: 10_000 });
+    const remove = (batchId: string) => ({ type: 'update-consumers', batchId, expectedConsumerRevision: 0, removeConsumerIds: [consumer] });
+    expect((await session.queue(remove(firstId))).batch).toMatchObject({ status: 'cancelled', retired: 1, failed: 0,
+      budgets: [{ admitted: 1 }], items: [{ status: 'retired', needed: false, reason: failed }] });
+    const original = session.service.inspectSource.bind(session.service);
+    inspect.mockImplementationOnce(async (...args) => { await held; return original(...args); });
+    await session.queue(action(secondId));
+    await vi.waitFor(async () => {
+      expect(inspect).toHaveBeenCalledTimes(2);
+      expect(await session.status(secondId)).toMatchObject({ items: [{ status: 'checking' }] });
+    }, { timeout: 10_000 });
+    expect((await session.queue(remove(secondId))).batch).toMatchObject({ items: [{ status: 'checking', needed: false }] });
+    release();
+    await vi.waitFor(async () => expect(await session.status(secondId)).toMatchObject({ retired: 1, failed: 0, pending: 0,
+      items: [{ status: 'retired', reason: failed }] }), { timeout: 10_000 });
+    session.close(); session = await fixture.open();
+    const reopened = vi.spyOn(session.service, 'inspectSource');
+    for (const id of [firstId, secondId]) {
+      await session.queue({ type: 'resume', batchId: id });
+      expect(await session.status(id)).toMatchObject({ retired: 1, pending: 0, failed: 0, items: [{ status: 'retired', reason: failed }] });
+    }
+    expect(reopened).not.toHaveBeenCalled();
+  } finally { release(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it('queues two native inspection batches, drains one item, reorders and resumes only unfinished retained cards', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-inspection-queue-'));
+  const materials = path.join(dir, 'real'), alias = path.join(dir, 'alias');
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const open = async () => {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: id => {
+        const session = service.getSession(id);
+        return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+      } },
+      rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }),
+        cancel: () => false, close: () => undefined },
+    });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+      cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+      flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    return { service, jobs, shelf, close, run, descriptor: path.join(dir, descriptor) };
+  };
+  const foreground = new ArsenalForegroundActivity();
+  let watcher: ReturnType<typeof spawn> | undefined;
+  let session: Awaited<ReturnType<typeof open>> | undefined;
+  let release!: () => void, releaseUrgent!: () => void, releaseRetain!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const blockedRetain = new Promise<void>(resolve => { releaseRetain = resolve; });
+  const blockedUrgent = new Promise<void>(resolve => { releaseUrgent = resolve; });
+  try {
+    await mkdir(materials);
+    await symlink(materials, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await writeFile(path.join(materials, 'slow.fla'), await twoActors());
+    await writeFile(path.join(materials, 'urgent.fla'), await twoActors());
+    session = await open();
+    const search = async (file: string) => (await session!.run('library.search', { roots: [materials], file,
+      scope: 'fla-stage', search: '乙 背面' })).data.candidates[0].nextCommand.params;
+    const slow = await search('slow.fla'), urgent = { ...await search('urgent.fla'), root: alias };
+    const A = randomUUID(), B = randomUUID(), C = randomUUID(), D = randomUUID(), E = randomUUID();
+    const queue = (action: object) => session!.run('library.inspect.queue', { action });
+    const status = async (batchId: string) => (await queue({ type: 'status', batchId })).data.batches[0];
+    const inspect = session.service.inspectSource.bind(session.service);
+    const checking = vi.spyOn(session.service, 'inspectSource').mockImplementationOnce(inspect).mockImplementationOnce(async (...args) => {
+      await blocked;
+      return inspect(...args);
+    }).mockImplementationOnce(async (...args) => {
+      await blockedUrgent;
+      return inspect(...args);
+    });
+    expect((await queue({ type: 'submit', batchId: A, retain: true, candidates: [
+      slow, { ...slow, libraryItemName: '甲/背面' }, { ...slow, libraryItemName: '道具/空闲' },
+    ] })).data.batch).toMatchObject({ completed: 0, pending: 3 });
+    const first = await vi.waitFor(async () => {
+      expect(checking).toHaveBeenCalledTimes(2);
+      const result = await status(A);
+      expect(result).toMatchObject({ completed: 1, pending: 2,
+        items: [{ status: 'completed', shelfId: expect.any(String) }, { status: 'checking' }, { status: 'pending' }] });
+      return result.items[0].shelfId;
+    }, { timeout: 10_000 });
+    expect((await session.run('library.shelf', { root: materials, action: { type: 'list' } })).data.items)
+      .toContainEqual(expect.objectContaining({ id: first }));
+    // Director intake uses the same actual queue and shelf, never re-searches
+    // or starts another parser. Pending unpinned rows stay anonymous.
+    const handoffBrowser = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const handoff = FlaLibraryResultSchema.parse(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A }));
+      expect(handoff).toMatchObject({ kind: 'inspection-handoff', batchId: A, rows: [
+        { status: 'retained', card: { id: first }, sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+        { status: 'pending', candidate: { libraryItemName: '甲/背面' }, frameIndex: 0 },
+        { status: 'unavailable', reason: 'source-unverified' },
+      ] });
+      expect(checking).toHaveBeenCalledTimes(2);
+      expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: first }))
+        .toMatchObject({ cover: { cardId: first, pngBase64: expect.any(String) } });
+      expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: randomUUID() }))
+        .not.toHaveProperty('cover');
+      const unrelated = await handoffBrowser.read(dir, { kind: 'inspection-handoff', batchId: A });
+      expect(unrelated).toMatchObject({ kind: 'inspection-handoff', rows: [
+        { status: 'unavailable' }, { status: 'unavailable' }, { status: 'unavailable' },
+      ] });
+      expect(JSON.stringify(unrelated)).not.toContain('甲/背面');
+    } finally { handoffBrowser.close(); }
+
+    await queue({ type: 'submit', batchId: B, retain: true, candidates: [urgent] });
+    await queue({ type: 'move', batchId: B, beforeId: A });
+    expect((await queue({ type: 'status' })).data.batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([B, A]);
+    // Bind the same Main foreground bridge as the installed application.
+    // Separate playback and export preparation holds must not release each other.
+    foreground.connect(blocked => session!.jobs.setQueueForegroundBlocked(blocked));
+    foreground.setWindowOpen(true);
+    const editor = { root: 'D:/foreground-project', projectId: randomUUID(), instanceId: 1 };
+    foreground.setPlayback(editor, true);
+    const releasePreparation = foreground.holdExportPreparation();
+    release();
+    const drained = await vi.waitFor(async () => {
+      const result = await status(A);
+      expect(result).toMatchObject({ status: 'foreground-paused', completed: 2, pending: 1 });
+      return result;
+    });
+    expect(await status(B)).toMatchObject({ status: 'foreground-paused', completed: 0, pending: 1 });
+    expect(checking).toHaveBeenCalledTimes(2);
+    watcher = spawn(process.execPath, ['scripts/panda-live.cjs', '--session-file', session.descriptor, 'stream']);
+    const lines = createInterface({ input: watcher.stdout! })[Symbol.asyncIterator]();
+    const watchId = randomUUID();
+    const readLine = async () => JSON.parse(String((await lines.next()).value));
+    watcher.stdin!.write(JSON.stringify({ id: watchId, command: { name: 'watch', status: {
+      name: 'library.inspect.queue', action: { type: 'status', batchId: B } }, intervalMs: 250, timeoutMs: 10_000 } }) + '\n');
+    expect(await readLine()).toMatchObject({ id: watchId, result: { data: { watching: watchId } } });
+    expect(await readLine()).toMatchObject({ id: watchId, event: 'receipt', state: 'progress',
+      result: { data: { status: 'foreground-paused' } } });
+    foreground.setPlayback(editor, false);
+    expect(await status(B)).toMatchObject({ status: 'foreground-paused', completed: 0, pending: 1 });
+    expect(checking).toHaveBeenCalledTimes(2);
+    releasePreparation();
+    // Both batches are still enabled: the actual next native parser must
+    // belong to moved batch B, rather than slow A's remaining candidate.
+    await vi.waitFor(() => expect(checking).toHaveBeenCalledTimes(3), { timeout: 10_000 });
+    expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
+    expect(await status(A)).toMatchObject({ status: 'queued', completed: 2, pending: 1 });
+    const cancelled = (await queue({ type: 'cancel', batchId: A })).data.batch;
+    expect(cancelled).toMatchObject({ status: 'cancelled', completed: 2, pending: 1,
+      notification: { status: 'cancelled', completed: 2, pending: 1 } });
+    releaseUrgent();
+    let event;
+    do { event = await readLine(); } while (event.state === 'progress');
+    expect(event).toMatchObject({ id: watchId, event: 'receipt', state: 'settled',
+      result: { data: { status: 'completed', notification: { status: 'completed', completed: 1 } } } });
+    watcher.stdin!.end();
+    const urgentDone = await vi.waitFor(async () => {
+      const result = await status(B);
+      expect(result).toMatchObject({ status: 'completed', completed: 1, pending: 0,
+        notification: { status: 'completed', completed: 1 } });
+      return result;
+    }, { timeout: 10_000 });
+    expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
+    expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2, pending: 1 });
+    const pinnedBrowser = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const result = await pinnedBrowser.read(materials, { kind: 'inspection-handoff', batchId: B });
+      if (result?.kind !== 'inspection-handoff' || !result.rows[0]?.candidate) throw Error('Missing exact retained row');
+      const { relativePath, sourceVersion, libraryItemName } = result.rows[0].candidate;
+      await expect(pinnedBrowser.read(materials, { kind: 'inspect', relativePath, sourceVersion, libraryItemName,
+        frameIndex: result.rows[0].frameIndex, expectedDigest: '0'.repeat(64) })).rejects.toThrow('来源已更新');
+      expect(checking).toHaveBeenCalledTimes(3);
+    } finally { pinnedBrowser.close(); }
+
+    // The granted alias remains lexically outside the now-revoked canonical
+    // directory. Status must not leak the historical preview or shelf card.
+    await session.shelf.setAgentPreview(materials, false);
+    expect(session.shelf.mayPreview(alias)).toBe(true);
+    const rejectedHandoff = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const redacted = await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B });
+      expect(redacted).toMatchObject({ kind: 'inspection-handoff', rows: [{ status: 'unavailable', reason: 'restricted-or-outside' }] });
+      expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].shelfId);
+      expect(await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B, coverId: urgentDone.items[0].shelfId }))
+        .not.toHaveProperty('cover');
+    } finally { rejectedHandoff.close(); }
+
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      const redacted = await status(B);
+      expect(redacted).toMatchObject({ completed: 1, items: [{ reason: 'AGENT_PREVIEW_DISABLED' }] });
+      expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].shelfId);
+      expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].previewSha256);
+      expect(redacted.items[0]).not.toHaveProperty('libraryItemName');
+      expect(probe).not.toHaveBeenCalled();
+    } finally { probe.mockRestore(); }
+    await session.shelf.setAgentPreview(materials, true);
+    foreground.stop();
+    session.close(); session = await open();
+    const freshChecking = vi.spyOn(session.service, 'inspectSource');
+    expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2 });
+    expect(await status(B)).toMatchObject({ status: 'completed', completed: 1, items: [{ shelfId: urgentDone.items[0].shelfId }] });
+    expect(freshChecking).not.toHaveBeenCalled();
+    await queue({ type: 'resume', batchId: A });
+    await vi.waitFor(async () => expect(await status(A)).toMatchObject({ status: 'completed', completed: 3,
+      items: [{ shelfId: first }, { shelfId: drained.items[1].shelfId }, { status: 'completed' }] }), { timeout: 10_000 });
+    expect(freshChecking).toHaveBeenCalledTimes(1);
+
+    // A native shelf keep has already committed; simulate the Main shutdown
+    // before the queue could record that successful per-item receipt.
+    const storeKeep = session.shelf.run.bind(session.shelf);
+    let kept: string | undefined;
+    const keep = vi.spyOn(session.shelf, 'run').mockImplementation(async (...args) => {
+      const result = await storeKeep(...args);
+      if (args[1].type === 'keep' && result.kind === 'shelf') {
+        kept = result.items[0]?.id;
+        await blockedRetain;
+      }
+      return result;
+    });
+    await queue({ type: 'submit', batchId: C, retain: true, candidates: [{ ...urgent, libraryItemName: '甲/背面' }] });
+    await vi.waitFor(async () => {
+      expect(kept).toBeDefined();
+      expect(await status(C)).toMatchObject({ status: 'running', items: [{ phase: 'retaining', status: 'checking' }] });
+    }, { timeout: 10_000 });
+    expect((await queue({ type: 'cancel', batchId: C })).data.batch.status).toBe('cancelling');
+    session.close(); releaseRetain(); keep.mockRestore(); session = await open();
+    const afterCrash = vi.spyOn(session.service, 'inspectSource');
+    expect(await status(C)).toMatchObject({ status: 'cancelled',
+      notification: { status: 'cancelled', completed: 0, failed: 0, pending: 1, finishedAt: expect.any(Number) },
+      items: [{ status: 'pending', continuation: 'resume-exact' }] });
+    await queue({ type: 'resume', batchId: C });
+    await vi.waitFor(async () => expect(await status(C)).toMatchObject({ status: 'completed',
+      items: [{ shelfId: kept, continuation: 'retained' }] }), { timeout: 10_000 });
+    expect(afterCrash).not.toHaveBeenCalled();
+
+    // Actual retain commit followed by a lost receipt while Main stays alive:
+    // reconcile the saved card rather than reporting a failed write.
+    const realKeep = session.shelf.run.bind(session.shelf);
+    let lostId: string | undefined, revokeOnKeep = false;
+    const lost = vi.spyOn(session.shelf, 'run').mockImplementation(async (...args) => {
+      const result = await realKeep(...args);
+      if (args[1].type === 'keep' && result.kind === 'shelf') {
+        lostId = result.items[0]?.id;
+        if (revokeOnKeep) await session!.shelf.setAgentPreview(materials, false);
+        throw Error('lost acknowledgement after shelf commit');
+      }
+      return result;
+    });
+    await queue({ type: 'submit', batchId: D, retain: true, candidates: [{ ...urgent, libraryItemName: '道具/空闲' }] });
+    await vi.waitFor(async () => {
+      expect(lostId).toBeDefined();
+      expect(await status(D)).toMatchObject({ status: 'completed', completed: 1, failed: 0,
+        items: [{ shelfId: lostId, continuation: 'retained' }] });
+    }, { timeout: 10_000 });
+    expect(afterCrash).toHaveBeenCalledTimes(1);
+    // If that exact reconciliation itself is unavailable, retain uncertainty
+    // durably. A permission denial is not proof the already saved card is absent.
+    revokeOnKeep = true;
+    lostId = undefined;
+    await queue({ type: 'submit', batchId: E, retain: true, candidates: [urgent] });
+    await vi.waitFor(async () => {
+      expect(lostId).toBeDefined();
+      expect(await status(E)).toMatchObject({ status: 'stopped', completed: 0, failed: 0,
+        items: [{ status: 'pending', phase: 'retaining', continuation: 'resume-exact', reason: 'AGENT_PREVIEW_DISABLED' }] });
+    }, { timeout: 10_000 });
+    lost.mockRestore();
+    expect(afterCrash).toHaveBeenCalledTimes(2);
+    // Restore the grant and then revoke during the new exact native shelf
+    // lookup. This second interruption must not erase the retain boundary.
+    await session.shelf.setAgentPreview(materials, true);
+    const realLookup = session.shelf.retainedInspection.bind(session.shelf);
+    const unavailable = vi.spyOn(session.shelf, 'retainedInspection').mockImplementationOnce(async (...args) => {
+      await session!.shelf.setAgentPreview(materials, false);
+      return realLookup(...args);
+    });
+    await queue({ type: 'resume', batchId: E });
+    await vi.waitFor(async () => expect(await status(E)).toMatchObject({ status: 'stopped', completed: 0, failed: 0,
+      items: [{ status: 'pending', phase: 'retaining', continuation: 'resume-exact', reason: 'AGENT_PREVIEW_DISABLED' }] }),
+    { timeout: 10_000 });
+    expect(afterCrash).toHaveBeenCalledTimes(2);
+    unavailable.mockRestore();
+    await session.shelf.setAgentPreview(materials, true);
+    expect(await status(E)).toMatchObject({ items: [{ reason: 'RETAIN_RESULT_UNKNOWN' }] });
+    await queue({ type: 'resume', batchId: E });
+    await vi.waitFor(async () => expect(await status(E)).toMatchObject({ status: 'completed',
+      items: [{ shelfId: lostId, continuation: 'retained' }] }), { timeout: 10_000 });
+    expect(afterCrash).toHaveBeenCalledTimes(2);
+  } finally {
+    foreground.stop(); release(); releaseUrgent(); releaseRetain(); watcher?.kill(); session?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it('keeps legacy inspection checkpoint details unavailable when canonical source was never pinned', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-queue-unpinned-'));
+  const shelf = createArsenalShelf(dir);
+  const id = randomUUID(), shelfId = randomUUID(), digest = 'a'.repeat(64);
+  const jobs = {} as ReturnType<typeof createDesktopFlaInspectionJobs>;
+  const queue = createDesktopLibraryInspectionQueue(dir, jobs, shelf);
+  try {
+    await writeFile(path.join(dir, 'arsenal-inspection-queue-v1.json'), JSON.stringify({ version: 1,
+      batches: [{ id, mode: 'queued', items: [{ id: randomUUID(), state: 'completed', phase: 'retaining',
+        candidate: { root: dir, relativePath: 'old.fla', expectedSource: 'v1', libraryItemName: 'old' },
+        sourceVersion: 'v1:sha256:' + digest, previewSha256: digest, shelfId }],
+      finishedAt: 1000 }] }));
+    const result = await queue.command({ type: 'status', batchId: id });
+    expect(result).toMatchObject({ ok: true, data: { batches: [{ completed: 1,
+      items: [{ reason: 'SOURCE_IDENTITY_UNVERIFIED' }] }] } });
+    expect(JSON.stringify(result)).not.toContain(shelfId);
+    expect(JSON.stringify(result)).not.toContain(digest);
+  } finally { queue.close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('retries a failed or evicted exact resume without releasing a live changed frame', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-board-resume-status-'));
+  const service = inspector();
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const rasterize = vi.fn(async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }))
+    .mockRejectedValueOnce(Error('Temporary rasterizer failure'));
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize, cancel: () => false, close: () => undefined },
+  });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const close = await startDesktopAutomation({
+    ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0',
+    getWindow: () => null, flaInspection: jobs,
+  });
+  try {
+    const raw = await JSZip.loadAsync(await twoActors());
+    const tile = await raw.file('LIBRARY/乙/背面.xml')!.async('string');
+    raw.file('LIBRARY/乙/背面.xml', tile.replaceAll('<DOMFrame index="0"', '<DOMFrame index="0" duration="3"'));
+    await writeFile(path.join(dir, 'actors.fla'), await raw.generateAsync({ type: 'nodebuffer' }));
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const search = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
+    const params = search.data.candidates[0].nextCommand.params;
+    const resume = { id: randomUUID() };
+    const start = () => run('library.inspect', { ...params, resume });
+    const first = await start();
+    const jobId = first.data.jobId;
+    const waitFor = (status: string) => vi.waitFor(async () => {
+      const current = await run('library.inspect.status', { jobId });
+      expect(current.data).toMatchObject({ status });
+      return current.data;
+    });
+    await waitFor('failed');
+    // The first parser session stays alive: only its exact failed preview is retried.
+    expect((await start()).data).toMatchObject({ jobId, status: 'running' });
+    const completed = await waitFor('completed');
+    snapshots.releasePreview(completed.previewId);
+    expect((await start()).data).toMatchObject({ jobId, status: 'running' });
+    const restored = await waitFor('completed');
+    expect(restored.previewId).not.toBe(completed.previewId);
+    const next = await run('library.inspect.frame', { jobId, previewId: restored.previewId, frameIndex: 1 });
+    await expect(start()).rejects.toThrow('live candidate frame changed');
+    const current = await waitFor('completed');
+    expect(current).toMatchObject({ previewId: next.data.previewId, snapshot: { target: { selectedFrameIndex: 1 } } });
+    expect(rasterize).toHaveBeenCalledTimes(4);
+
+    // The display of the old board candidate can arrive immediately before a
+    // newer user frame is chosen on that same native job. CLI cleanup must
+    // not cancel the newly selected preview.
+    const status = jobs.symbolStatus.bind(jobs);
+    let changed: { jobId: string; previewId: string } | undefined;
+    const duringPolling = vi.spyOn(jobs, 'symbolStatus').mockImplementation(id => {
+      const result = status(id);
+      if (!changed && id !== jobId && result.ok && result.data.status === 'completed') {
+        const next = jobs.changeSymbolFrame(id, String(result.data.previewId), 1);
+        if (next.ok) changed = { jobId: id, previewId: String(next.data.previewId) };
+      }
+      return result;
+    });
+    const base = ['scripts/panda-live.cjs', '--session-file', path.join(dir, descriptor), '--image-dir', dir, 'library.board'];
+    const board = await promisify(execFile)(process.execPath, [...base, JSON.stringify({ progress: true, candidates: [params] })]);
+    expect(JSON.parse(board.stdout).data.allSucceeded).toBe(true);
+    duringPolling.mockRestore();
+    expect(changed).toBeDefined();
+    await vi.waitFor(async () => expect((await run('library.inspect.status', { jobId: changed!.jobId })).data)
+      .toMatchObject({ status: 'completed', previewId: changed!.previewId, snapshot: { target: { selectedFrameIndex: 1 } } }));
+
+    // An originally legal file request can generate a checkpoint larger
+    // than the ordinary 64 KiB command limit. Resume must still parse it.
+    const input = path.join(dir, 'large-legal-board.json');
+    const large = { progress: true, candidates: [
+      { ...params, libraryItemName: 'a'.repeat(22000) }, { ...params, libraryItemName: 'b'.repeat(22000) },
+    ] };
+    await writeFile(input, JSON.stringify(large));
+    const runBoardFile = (file: string) => promisify(execFile)(process.execPath, [...base, '--params-file', file])
+      .catch((error: { stdout: string }) => error);
+    const largeResult = JSON.parse((await runBoardFile(input)).stdout).data;
+    expect(largeResult.items).toMatchObject([{ status: 'failed' }, { status: 'failed' }]);
+    expect((await readFile(largeResult.remainingPath)).byteLength).toBeGreaterThan(65536);
+    const largeRetry = JSON.parse((await runBoardFile(largeResult.remainingPath)).stdout).data;
+    expect(largeRetry.items).toMatchObject([{ status: 'failed' }, { status: 'failed' }]);
+    expect(largeRetry.items.map((item: { nextCommand: { params: unknown } }) => item.nextCommand.params)).toEqual(large.candidates);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it.each(['healthy', 'missing', 'changed', 'missing-pending'] as const)(
+  'resumes the exact in-flight board candidate after the CLI exits without redoing the first card (%s)', async imageState => {
+  const incomplete = imageState === 'healthy' || imageState === 'missing-pending';
+  const missing = imageState === 'missing' || imageState === 'missing-pending';
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-board-resume-'));
+  const service = inspector();
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const rendered = { pngBytes: bytes, width: 3, height: 3, pixelCount: 9 };
+  const rasterize = vi.fn(async () => rendered);
+  if (imageState === 'missing-pending') rasterize.mockResolvedValueOnce(rendered).mockResolvedValueOnce(rendered)
+    .mockRejectedValueOnce(Error('Temporary third candidate raster failure'));
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize,
+      cancel: () => false, close: () => undefined },
+  });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const starts = vi.spyOn(jobs, 'start');
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let window: BrowserWindow | null = null;
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => window,
+    flaInspection: jobs, libraryShelf: shelf });
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let child: ReturnType<typeof execFile> | undefined;
+  try {
+    await writeFile(path.join(dir, 'actors.fla'), await twoActors());
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const connection = path.join(dir, descriptor);
+    const run = await desktopAutomationSocket(connection);
+    const search = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
+    const first = search.data.candidates[0].nextCommand.params;
+    const candidates = [first, { ...first, libraryItemName: '甲/背面' }, { ...first, libraryItemName: imageState === 'healthy' ? '<missing>' : '道具/空闲' }];
+    const inspect = service.inspectSource.bind(service);
+    const checking = vi.spyOn(service, 'inspectSource').mockImplementationOnce(inspect).mockImplementationOnce(async (...args) => {
+      await blocked;
+      return inspect(...args);
+    });
+    const base = ['scripts/panda-live.cjs', '--session-file', connection, '--image-dir', dir, 'library.board'];
+    child = execFile(process.execPath, [...base, JSON.stringify({ candidates, progress: true, keep: true })], () => undefined);
+    const original = await vi.waitFor(async () => {
+      expect(checking).toHaveBeenCalledTimes(2);
+      const entry = (await readdir(dir)).find(name => name.startsWith('panda-board-'))!;
+      const folder = path.join(dir, entry);
+      const pending = path.join(folder, 'remaining.json');
+      const html = await readFile(path.join(folder, 'index.html'), 'utf8');
+      expect(html).toContain('src="01.png"');
+      const checkpointText = await readFile(pending, 'utf8');
+      const remaining = JSON.parse(checkpointText);
+      expect(remaining.candidates).toEqual(candidates.slice(1));
+      expect(remaining.resume[0]).toMatchObject({ id: expect.any(String), sourceVersion: expect.stringMatching(/:sha256:[0-9a-f]{64}$/u) });
+      return { pending, folder, html, checkpointText, resume: remaining.resume[0] };
+    }, { timeout: 10_000 });
+    const before = (await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items[0];
+    await shelf.run(dir, { type: 'edit', id: before.id, change: { decision: 'locked', approved: true, note: '原选片理由' } }, 'director');
+    const stopped = new Promise(resolve => child!.once('exit', resolve));
+    child.kill('SIGKILL');
+    await stopped;
+    child = undefined;
+    // A local resume ID is not authority to redirect a preview or bypass a
+    // permission change. The same pending source remains eligible afterwards.
+    await expect(run('library.inspect', { ...candidates[0], resume: original.resume })).rejects.toThrow('resume selection changed');
+    await shelf.setAgentPreview(dir, false);
+    await expect(run('library.inspect', { ...candidates[1], resume: original.resume })).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    await shelf.setAgentPreview(dir, true);
+    const beforeResume = starts.mock.calls.length;
+    // A crash after the checkpoint rename but before the HTML rename must
+    // restore completed cards without inspecting them again.
+    await writeFile(path.join(original.folder, 'index.html'), original.html.replace('src="01.png"', 'src="not-published.png"'));
+    const savedImagePath = path.join(original.folder, '01.png');
+    const changedImage = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 128) });
+    if (missing) await rm(savedImagePath);
+    if (imageState === 'changed') await writeFile(savedImagePath, changedImage);
+    const resumed = promisify(execFile)(process.execPath, [...base, '--params-file', original.pending])
+      .catch((error: { stdout: string }) => error);
+    await vi.waitFor(() => expect(starts.mock.calls.length).toBeGreaterThan(beforeResume), { timeout: 10_000 });
+    // Before a resumed native start can settle, the old path must already
+    // be repair-only and its continuation must own the exact durable IDs.
+    const repairCheckpoint = JSON.parse(await readFile(original.pending, 'utf8'));
+    expect(repairCheckpoint).toMatchObject({ candidates: [], resume: [],
+      checkpointItems: JSON.parse(original.checkpointText).checkpointItems,
+      repairOnly: { remainingPath: expect.any(String) } });
+    const supplement = JSON.parse(await readFile(repairCheckpoint.repairOnly.remainingPath, 'utf8'));
+    expect(supplement.candidates).toEqual(candidates.slice(1));
+    expect(supplement.resume[0]).toEqual(original.resume);
+    release();
+    const result = JSON.parse((await resumed).stdout).data;
+    expect(result.items).toMatchObject([{ status: 'completed', nextCommand: { params: candidates[1] } },
+      { status: incomplete ? 'failed' : 'completed', nextCommand: { params: candidates[2] } }]);
+    if (imageState === 'healthy') expect(checking).toHaveBeenCalledTimes(3);
+    const cards = (await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items;
+    expect(cards).toHaveLength(incomplete ? 2 : 3);
+    expect(cards.find((item: { id: string }) => item.id === before.id)).toMatchObject({ decision: 'locked', approved: true, approvedBy: 'director', note: '原选片理由' });
+    if (imageState === 'healthy') {
+      expect(await readFile(path.join(original.folder, 'index.html'), 'utf8')).toBe(original.html);
+      expect(await readFile(savedImagePath)).toEqual(Buffer.from(bytes));
+      expect(result).not.toHaveProperty('priorBoard');
+    } else {
+      expect(result).toMatchObject({ allSucceeded: false, priorBoard: {
+        boardPath: path.join(original.folder, 'index.html'), remainingPath: original.pending,
+        repairRequired: [{ number: '01', reason: expect.any(String) }],
+      } });
+      if (incomplete) expect(result.remainingPath).toEqual(expect.any(String));
+      else expect(result).not.toHaveProperty('remainingPath');
+      const priorHtml = await readFile(path.join(original.folder, 'index.html'), 'utf8');
+      expect(priorHtml).toContain('已保存图像待修');
+      expect(priorHtml).not.toContain('src="01.png"');
+      if (missing) await expect(readFile(savedImagePath)).rejects.toMatchObject({ code: 'ENOENT' });
+      else expect(await readFile(savedImagePath)).toEqual(Buffer.from(changedImage));
+      const repair = JSON.parse(await readFile(result.priorBoard.remainingPath, 'utf8'));
+      expect(repair).toMatchObject({ candidates: [], resume: [], repairOnly: { boardPath: result.boardPath },
+        checkpointItems: JSON.parse(original.checkpointText).checkpointItems });
+      if (incomplete) expect(repair.repairOnly.remainingPath).toBe(result.remainingPath);
+      else {
+        expect(repair.repairOnly.remainingPath).toBe(path.join(path.dirname(result.boardPath), 'remaining.json'));
+        expect(JSON.parse(await readFile(repair.repairOnly.remainingPath, 'utf8'))).toMatchObject({
+          supplemental: true, settled: true, candidates: [], resume: [],
+          checkpointItems: [
+            { number: '01', status: 'completed', imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+            { number: '02', status: 'completed', imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+          ],
+        });
+      }
+      // The exact recovery path returned to the director, after B and C
+      // succeeded and the native job was released, repairs A only.
+      const nativeStarts = starts.mock.calls.length, parserStarts = checking.mock.calls.length;
+      await writeFile(savedImagePath, bytes);
+      const healed = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+        .catch((error: { stdout: string }) => error);
+      expect(JSON.parse(healed.stdout).data).toMatchObject({ repairOnly: true, allSucceeded: !incomplete,
+        boardPath: path.join(original.folder, 'index.html'), continuation: { boardPath: result.boardPath,
+          status: incomplete ? 'pending' : 'complete', ...(incomplete ? { remainingPath: result.remainingPath } : {}) } });
+      expect(starts.mock.calls).toHaveLength(nativeStarts);
+      expect(checking.mock.calls).toHaveLength(parserStarts);
+      expect((await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items).toEqual(cards);
+      expect(await readFile(path.join(original.folder, 'index.html'), 'utf8')).toBe(original.html);
+      if (incomplete) {
+        expect(JSON.parse(healed.stdout).data.remainingPath).toBe(result.remainingPath);
+        // The continued board's exact directory, not merely a reused name,
+        // owns its still-failed candidate. Substituting a look-alike must
+        // not produce a runnable continuation or a successful receipt.
+        const directory = path.dirname(result.remainingPath), moved = directory + '-displaced';
+        const content = await readFile(result.remainingPath);
+        await rename(directory, moved);
+        try {
+          await mkdir(directory);
+          await writeFile(result.remainingPath, content);
+          const stale = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+            .catch((error: { stdout: string }) => error);
+          const unavailable = JSON.parse(stale.stdout).data;
+          expect(unavailable).toMatchObject({ repairOnly: true, allSucceeded: false,
+            continuation: { boardPath: result.boardPath, status: 'unavailable' } });
+          expect(unavailable).not.toHaveProperty('remainingPath');
+          expect(starts.mock.calls).toHaveLength(nativeStarts);
+        } finally { await rm(directory, { recursive: true, force: true }); await rename(moved, directory); }
+        const restored = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+          .catch((error: { stdout: string }) => error);
+        expect(JSON.parse(restored.stdout).data).toMatchObject({ allSucceeded: false, remainingPath: result.remainingPath,
+          continuation: { status: 'pending' } });
+        expect(starts.mock.calls).toHaveLength(nativeStarts);
+        // The failed third candidate now succeeds via B's executable todo,
+        // creating C. Reopening B and then A must follow that completed
+        // locator chain without dispatching or losing the earlier link.
+        const continued = await promisify(execFile)(process.execPath, [...base, '--params-file', result.remainingPath]);
+        const finalBoard = JSON.parse(continued.stdout).data;
+        expect(finalBoard).toMatchObject({ allSucceeded: true,
+          items: [{ status: 'completed', nextCommand: { params: candidates[2] } }] });
+        const afterContinuationStarts = starts.mock.calls.length;
+        const reopenedB = await promisify(execFile)(process.execPath, [...base, '--params-file', result.remainingPath]);
+        expect(JSON.parse(reopenedB.stdout).data).toMatchObject({ repairOnly: true, allSucceeded: true,
+          continuation: { status: 'complete', boardPath: finalBoard.boardPath } });
+        const reopenedA = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath]);
+        expect(JSON.parse(reopenedA.stdout).data).toMatchObject({ repairOnly: true, allSucceeded: true,
+          continuation: { status: 'complete', boardPath: finalBoard.boardPath } });
+        expect(starts.mock.calls).toHaveLength(afterContinuationStarts);
+        const finalCards = (await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items;
+        expect(finalCards).toHaveLength(3);
+        expect(finalCards.find((item: { id: string }) => item.id === before.id)).toMatchObject({ decision: 'locked', approved: true, approvedBy: 'director', note: '原选片理由' });
+      }
+      if (!incomplete) {
+        // A formerly complete supplement can lose an old PNG later. Its
+        // retained terminal receipt is still a hash-checked repair path,
+        // not an unconditional success and never a native request.
+        const finalImage = path.join(path.dirname(result.boardPath), '01.png');
+        const originalBytes = await readFile(finalImage);
+        if (missing) await rm(finalImage);
+        else await writeFile(finalImage, changedImage);
+        const broken = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+          .catch((error: { stdout: string }) => error);
+        expect(JSON.parse(broken.stdout).data).toMatchObject({ allSucceeded: false,
+          remainingPath: repair.repairOnly.remainingPath,
+          continuation: { boardPath: result.boardPath, remainingPath: repair.repairOnly.remainingPath, status: 'repair-required' } });
+        const brokenSupplement = await promisify(execFile)(process.execPath, [...base, '--params-file', repair.repairOnly.remainingPath])
+          .catch((error: { stdout: string }) => error);
+        expect(JSON.parse(brokenSupplement.stdout).data).toMatchObject({ allSucceeded: false,
+          repairRequired: [{ number: '01', reason: expect.any(String) }] });
+        expect(await readFile(result.boardPath, 'utf8')).not.toContain('src="01.png"');
+        await writeFile(finalImage, originalBytes);
+        const restoredSupplement = await promisify(execFile)(process.execPath, [...base, '--params-file', repair.repairOnly.remainingPath]);
+        expect(JSON.parse(restoredSupplement.stdout).data).toMatchObject({ allSucceeded: true });
+        expect(await readFile(result.boardPath, 'utf8')).toContain('src="01.png"');
+        const restoredPrior = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath]);
+        expect(JSON.parse(restoredPrior.stdout).data).toMatchObject({ allSucceeded: true, continuation: { status: 'complete' } });
+        expect(starts.mock.calls).toHaveLength(nativeStarts);
+        expect(checking.mock.calls).toHaveLength(parserStarts);
+        expect((await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items).toEqual(cards);
+      }
+      expect(JSON.parse(await readFile(original.pending, 'utf8'))).toMatchObject({ candidates: [], resume: [] });
+    }
+    if (imageState === 'healthy') expect(JSON.parse(await readFile(original.pending, 'utf8'))).toMatchObject({
+      candidates: [], resume: [], checkpointItems: JSON.parse(original.checkpointText).checkpointItems,
+      repairOnly: { boardPath: result.boardPath, remainingPath: result.remainingPath },
+    });
+    // Simulate the final publication window: no candidates remain, but the
+    // previous page has not yet published the saved last card.
+    const lastFolder = await mkdtemp(path.join(dir, 'panda-board-'));
+    const lastPending = path.join(lastFolder, 'remaining.json');
+    const savedCheckpoint = JSON.parse(original.checkpointText);
+    const startsBeforeFinalRepair = checking.mock.calls.length;
+    const finalImage = path.join(lastFolder, '01.png');
+    if (imageState === 'healthy') await writeFile(finalImage, bytes);
+    if (imageState === 'changed') await writeFile(finalImage, changedImage);
+    await writeFile(lastPending, JSON.stringify({ progress: true, candidates: [], resume: [],
+      checkpointItems: [savedCheckpoint.checkpointItems[0]] }));
+    if (imageState !== 'healthy') {
+      const damagedLast = await promisify(execFile)(process.execPath, [...base, '--params-file', lastPending])
+        .catch((error: { stdout: string }) => error);
+      expect(JSON.parse(damagedLast.stdout).data).toMatchObject({
+        boardPath: path.join(lastFolder, 'index.html'), remainingPath: lastPending, allSucceeded: false,
+        items: [{ number: '01', status: 'failed', repairRequired: true }],
+      });
+      expect(await readdir(lastFolder)).toContain('remaining.json');
+      expect(await readFile(path.join(lastFolder, 'index.html'), 'utf8')).not.toContain('src="01.png"');
+      // Only the exact retained image can restore that saved result. The
+      // failed publication never silently reselects or re-inspects the actor.
+      await writeFile(finalImage, bytes);
+    }
+    const last = await promisify(execFile)(process.execPath, [...base, '--params-file', lastPending]);
+    expect(JSON.parse(last.stdout).data).toMatchObject({ boardPath: path.join(lastFolder, 'index.html'), allSucceeded: true });
+    expect(await readFile(path.join(lastFolder, 'index.html'), 'utf8')).toContain('src="01.png"');
+    expect(await readdir(lastFolder)).not.toContain('remaining.json');
+    expect(checking.mock.calls).toHaveLength(startsBeforeFinalRepair);
+    // Adopt one actual candidate, then lose the CLI receipt after the formal
+    // save. Reopen the project and recover its exact, caller-reserved layer.
+    const inspectCandidate = async () => {
+      const started = await run('library.inspect', candidates[1]);
+      const jobId = started.data.jobId;
+      const preview = await vi.waitFor(async () => {
+        const current = await run('library.inspect.status', { jobId });
+        expect(current.data.status).toBe('completed');
+        return current.data;
+      });
+      return { jobId, previewId: preview.previewId };
+    };
+    const projects = new ProjectService();
+    const project = await projects.createAt(dir, '采用目标', { name: '采用目标' });
+    const prepared = new ShotService().create(project.project, { name: '镜头', durationMs: 3000 });
+    await projects.save(project.projectRoot, prepared);
+    store.open(project.projectRoot, prepared);
+    const shotId = prepared.shots[0]!.id, placementLayerId = randomUUID();
+    const commit = new FlaStaticSnapshotCommitService({ projectService: projects, previewStore: snapshots,
+      getCurrentProjectSnapshot: () => store.getSnapshot() });
+    const info = await run('session.info', {});
+    const session = () => ({ sessionId: info.data.sessionId, projectId: prepared.id, instanceId: store.getProjectInstanceId() });
+    let lost!: (result: DesktopAutomationResult) => void;
+    let fail!: (error: Error) => void;
+    const completed = new Promise<DesktopAutomationResult>((resolve, reject) => { lost = resolve; fail = reject; });
+    let dropReply = true, dispatched = 0;
+    const senderFrame = { routingId: 2 };
+    const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: async (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name !== 'fla.snapshot.import') throw Error('Unexpected command');
+      dispatched++;
+      const result = await executeDesktopFlaSnapshot(request, request.command,
+        { staticSnapshotCommit: value => commit.commit(value) }, async () => undefined, () => true);
+      if (dropReply) lost(result);
+      else ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    } };
+    window = { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow;
+    const params = async () => ({ ...(await inspectCandidate()), mode: 'snapshot', placementLayerId, shotId,
+      session: session(), expectedRevision: store.getSnapshot()!.revision });
+    const place = ['scripts/panda-live.cjs', '--session-file', connection, 'library.place'];
+    child = execFile(process.execPath, [...place, JSON.stringify(await params())], (error, stdout, stderr) => {
+      if (error && !child?.killed) fail(Error(stdout + stderr));
+    });
+    expect(await completed).toMatchObject({ ok: true, data: { layerId: placementLayerId, shotId } });
+    const interruptedWrite = new Promise(resolve => child!.once('exit', resolve));
+    child.kill('SIGKILL'); await interruptedWrite; child = undefined;
+    const saved = await projects.open(project.projectRoot);
+    const layer = saved.project.shots[0]!.layers.find(row => row.id === placementLayerId)!;
+    expect(layer.source.kind).toBe('asset');
+    if (layer.source.kind !== 'asset') throw Error('Missing chosen image.');
+    const assetId = layer.source.assetId;
+    const asset = saved.project.assets.find(row => row.id === assetId)!;
+    expect(await readFile(path.join(project.projectRoot, asset.relativePath))).toEqual(Buffer.from(bytes));
+    store.open(project.projectRoot, saved.project);
+    dropReply = false;
+    const retry = await promisify(execFile)(process.execPath, [...place, JSON.stringify(await params())])
+      .catch((error: { stdout: string }) => error);
+    expect(JSON.parse(retry.stdout)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: 'The snapshot could not be committed.' });
+    expect(dispatched).toBe(2);
+    expect((await projects.open(project.projectRoot)).project).toEqual(saved.project);
+    await writeFile(path.join(dir, 'actors.fla'), 'changed edition');
+    await expect(run('library.inspect', { ...candidates[1], resume: original.resume })).rejects.toThrow('SOURCE_CHANGED');
+  } finally {
+    release(); child?.kill('SIGKILL'); store.clear(); close(); shelf.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
@@ -453,7 +1651,7 @@ it('carries the full library path from stage search through inspection to an ind
     const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
     await expect(browser.read(dir, { ...compare, relativePath: 'batch-id-1.png' })).rejects.toThrow();
     const pairedResult = FlaLibraryResultSchema.parse(await browser.read(dir, compare));
-    expect(pairedResult).toEqual({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    expect(pairedResult).toEqual({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64'), companionDigest: expect.stringMatching(/^[0-9a-f]{64}$/u) });
     await writeFile(paired, 'updated');
     await expect(browser.read(dir, compare)).rejects.toThrow();
     expect(generate).toHaveBeenCalledTimes(1);
@@ -586,7 +1784,7 @@ it('carries the full library path from stage search through inspection to an ind
   }
 });
 
-async function rehearsalFixture(duration: number) {
+async function rehearsalFixture(duration: number, verifyProject?: ArsenalProjectVerifier) {
   const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-play-'));
   const zip = await JSZip.loadAsync(await twoActors());
   const tile = 'LIBRARY/甲/背面.xml';
@@ -599,9 +1797,10 @@ async function rehearsalFixture(duration: number) {
   } };
   const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
   let complete: (() => void) | undefined;
-  let hold = false;
+  let hold = false, fail = false;
   const rasterizer = { async rasterize() {
     if (hold) await new Promise<void>(resolve => { complete = resolve; });
+    if (fail) throw Error('fixture render failed');
     return { pngBytes, width: 3, height: 3, pixelCount: 9 };
   }, cancel: () => { complete?.(); return true; }, close: () => undefined };
   const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
@@ -610,13 +1809,16 @@ async function rehearsalFixture(duration: number) {
     store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
   });
   const start = vi.spyOn(jobs, 'startSequence');
-  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shrink: bytes => Buffer.from(bytes).toString('base64') });
-  return { dir, jobs, browser, start, pngBytes,
+  const shelf = createArsenalShelf(dir, undefined, undefined, verifyProject);
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
+  return { dir, jobs, browser, shelf, start, pngBytes, fail: (value: boolean) => { fail = value; },
     pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
+    resume: () => { hold = false; complete?.(); complete = undefined; },
     async close() {
       complete?.();
       browser.close();
       jobs.close();
+      shelf.close();
       await rm(dir, { recursive: true, force: true });
     } };
 }
@@ -678,6 +1880,8 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     pause(false);
     await browser.read(dir, { kind: 'rehearsal-stop', ...selection });
     await expect(pending).resolves.toBeNull();
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-trials',
+      anchor: { relativePath, sourceVersion, libraryItemName } } })).toMatchObject({ items: [] });
     expect(await browser.read(dir, { kind: 'prepare', ...selection, mode: 'snapshot' })).toMatchObject({ kind: 'ready' });
     await expect(browser.read(dir, { ...play, previewId: randomUUID() })).rejects.toThrow();
     const run = FlaLibraryResultSchema.parse(await browser.read(dir, play));
@@ -690,6 +1894,220 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     expect(start).toHaveBeenCalledTimes(2);
   } finally { await close(); }
 });
+
+it('binds one inspected actor explicitly to two distinct saved works, resolves native voice profiles and detaches only one mapping', async () => {
+  const service = new ProjectService();
+  let active: { root: string; project: Project; openInstanceId: number; revision: number; dirty: boolean } | undefined;
+  const verifier = createVerifiedSavedProject(service, root => active?.root === root ? active : null);
+  const { dir, browser, shelf, close } = await rehearsalFixture(3, verifier);
+  try {
+    async function setup(name: string, role: string, voice: string, color: string) {
+      const folder = path.join(dir, name + '.pandastage');
+      let project = (await service.create(folder, { name })).project;
+      const projectRoot = await realpath(folder), assetId = randomUUID();
+      await writeFile(path.join(projectRoot, 'assets', 'actor.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
+      project = { ...project, assets: [...project.assets, { id: assetId, name: '演员造型', kind: 'image', relativePath: 'assets/actor.svg',
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'character', keywords: [] }] };
+      project = new CharacterService().create(project, { name: role, expressions: [{ name: '本作造型', assetId }] });
+      project = { ...project, voiceProfiles: project.voiceProfiles.map(profile => ({ ...profile, name: voice })) };
+      await service.save(projectRoot, project, 1);
+      const saved = (await service.openReadOnly(projectRoot)).project;
+      return { root: projectRoot, project: saved, revision: 1, openInstanceId: 1, dirty: false,
+        original: await readFile(path.join(projectRoot, 'project.json')), art: await readFile(path.join(projectRoot, 'assets', 'actor.svg')) };
+    }
+    const a = await setup('甲作品', '受伤角色', '甲剧声线', 'red');
+    const b = await setup('乙作品', '原貌角色', '乙剧声线', 'blue');
+    const page = await browser.read(dir, { kind: 'search', search: '甲', file: 'trial.fla' });
+    if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing source');
+    const { relativePath, sourceVersion, libraryItemName, archiveEntry } = page.items[0];
+    const anchor = { relativePath, sourceVersion, libraryItemName, archiveEntry };
+    const preview = await browser.read(dir, { kind: 'inspect', ...anchor });
+    if (preview?.kind !== 'preview') throw Error('Missing inspection');
+    const selection = { jobId: preview.jobId, previewId: preview.previewId };
+    const scope = () => ({ projectRoot: active!.root, projectId: active!.project.id, revision: active!.revision, openInstanceId: active!.openInstanceId });
+    const read = async () => FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work', anchor, scope: scope() } }));
+    const bind = async (characterId: string) => browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope: scope(), characterId, ...selection } });
+    active = a;
+    expect(await read()).toMatchObject({ kind: 'actor-work', projectName: '甲作品', roles: [{ name: '受伤角色', voices: [{ name: '甲剧声线' }] }] });
+    await expect(bind(b.project.characters[0]!.id)).rejects.toThrow();
+    active = { ...a, project: { ...a.project, name: 'same-ID unsaved substitute' } };
+    await expect(bind(a.project.characters[0]!.id)).rejects.toThrow();
+    active = a;
+    await expect(browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope: scope(),
+      characterId: a.project.characters[0]!.id, jobId: selection.jobId, previewId: randomUUID() } })).rejects.toThrow();
+    const hashFile = HashService.prototype.hashFile;
+    const late = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, signal, expected) {
+      const value = await hashFile.call(this, file, signal, expected);
+      if (path.basename(file) === relativePath) active = { ...a, dirty: true };
+      return value;
+    });
+    try { await expect(bind(a.project.characters[0]!.id)).rejects.toThrow(); }
+    finally { late.mockRestore(); active = a; }
+    expect(await read()).not.toHaveProperty('mapping');
+    expect(await bind(a.project.characters[0]!.id)).toMatchObject({ mapping: { status: 'current', role: { name: '受伤角色' } } });
+    active = b;
+    expect(await read()).toMatchObject({ projectName: '乙作品', roles: [{ name: '原貌角色', voices: [{ name: '乙剧声线' }] }] });
+    expect(await read()).not.toHaveProperty('mapping');
+    await bind(b.project.characters[0]!.id);
+    shelf.close();
+    active = { ...b, openInstanceId: 2 };
+    const reopened = await read();
+    expect(reopened).toMatchObject({ mapping: { status: 'current', role: { name: '原貌角色', voices: [{ name: '乙剧声线' }] } } });
+    if (reopened.kind !== 'actor-work' || !reopened.mapping) throw Error('Missing persisted mapping');
+    await shelf.setAgentAccess(dir, { level: 4, projectId: a.project.id });
+    await expect(shelf.run(dir, { type: 'actor-work', anchor, scope: scope() }, 'agent')).rejects.toThrow();
+    await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-detach', anchor, scope: scope(), id: reopened.mapping.id } });
+    expect(await read()).not.toHaveProperty('mapping');
+    active = { ...a, openInstanceId: 3 };
+    expect(await read()).toMatchObject({ mapping: { status: 'current', role: { name: '受伤角色', voices: [{ name: '甲剧声线' }] } } });
+    expect(await shelf.run(dir, { type: 'actor-work', anchor, scope: scope() }, 'agent')).toMatchObject({ mapping: { status: 'current' } });
+    await writeFile(path.join(dir, relativePath), await twoActors());
+    expect(await read()).toMatchObject({ mapping: { status: 'needs-recheck' } });
+    // A packaged FLA member is a single pinned archive container, unlike
+    // expanded XFL. Explicit selection pins the member, not a filename guess.
+    const packed = new JSZip().file('member.fla', await twoActors());
+    await writeFile(path.join(dir, 'packed.zip'), await packed.generateAsync({ type: 'nodebuffer' }));
+    const packedPage = await browser.read(dir, { kind: 'search', search: '甲', file: 'packed.zip' });
+    if (packedPage?.kind !== 'page' || !packedPage.items[0]) throw Error('Missing packed source');
+    const packedItem = packedPage.items[0];
+    expect(packedItem.archiveEntry).toBe('member.fla');
+    const packedAnchor = { relativePath: packedItem.relativePath, sourceVersion: packedItem.sourceVersion,
+      libraryItemName: packedItem.libraryItemName, archiveEntry: packedItem.archiveEntry };
+    const packedPreview = await browser.read(dir, { kind: 'inspect', ...packedAnchor });
+    if (packedPreview?.kind !== 'preview') throw Error('Missing packed native preview');
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: packedAnchor,
+      scope: scope(), characterId: a.project.characters[0]!.id, jobId: packedPreview.jobId, previewId: packedPreview.previewId } }))
+      .toMatchObject({ supportsBinding: true, mapping: { status: 'current' } });
+    // A real expanded XFL can be inspected with the existing loader, but
+    // actor mapping cannot pretend that its independent members are one pin.
+    const expanded = path.join(dir, 'expanded');
+    const archive = await JSZip.loadAsync(await twoActors());
+    for (const member of Object.values(archive.files)) {
+      if (member.dir) continue;
+      const file = path.join(expanded, member.name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, await member.async('nodebuffer'));
+    }
+    const xflPage = await browser.read(dir, { kind: 'search', search: '甲', file: 'expanded/DOMDocument.xml' });
+    if (xflPage?.kind !== 'page' || !xflPage.items[0]) throw Error('Missing expanded source');
+    const xflItem = xflPage.items[0];
+    expect(xflItem.sourceVersion).toMatch(/^xfl:/u);
+    const xflAnchor = { relativePath: xflItem.relativePath, sourceVersion: xflItem.sourceVersion,
+      libraryItemName: xflItem.libraryItemName, archiveEntry: xflItem.archiveEntry };
+    const xflPreview = await browser.read(dir, { kind: 'inspect', ...xflAnchor });
+    if (xflPreview?.kind !== 'preview') throw Error('Missing native expanded preview');
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      const xflQuery = { type: 'actor-work', anchor: xflAnchor, scope: scope() } as const;
+      expect(await shelf.run(dir, xflQuery, 'director')).toMatchObject({ supportsBinding: false });
+      await expect(browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: xflAnchor,
+        scope: scope(), characterId: a.project.characters[0]!.id, jobId: xflPreview.jobId, previewId: xflPreview.previewId } })).rejects.toThrow(/XFL/u);
+      expect(probe.mock.calls.some(([file]) => file === path.join(expanded, 'DOMDocument.xml') || file.startsWith(expanded + path.sep))).toBe(false);
+      expect(await shelf.run(dir, xflQuery, 'director')).not.toHaveProperty('mapping');
+    } finally { probe.mockRestore(); }
+    for (const work of [a,b]) {
+      expect(await readFile(path.join(work.root, 'project.json'))).toEqual(work.original);
+      expect(await readFile(path.join(work.root, 'assets', 'actor.svg'))).toEqual(work.art);
+    }
+  } finally { await close(); }
+});
+
+it('records native actor trial success and failure and preserves the old evidence without inheriting it', async () => {
+  const { dir, browser, shelf, fail, close } = await rehearsalFixture(3);
+  try {
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing candidate');
+    const { relativePath, libraryItemName, sourceVersion, archiveEntry } = search.items[0];
+    const anchor = { relativePath, libraryItemName, sourceVersion, archiveEntry };
+    const item = await browser.read(dir, { kind: 'inspect', ...anchor });
+    if (item?.kind !== 'preview') throw Error('Missing still');
+    const selection = { jobId: item.jobId, previewId: item.previewId };
+    const play = { kind: 'rehearse', ...selection } as const;
+    const report = async (identity = anchor) => FlaLibraryResultSchema.parse(await browser.read(dir, {
+      kind: 'shelf', action: { type: 'actor-trials', anchor: identity },
+    }));
+    expect(await report()).toMatchObject({ kind: 'actor-trials', items: [] });
+    expect(await browser.read(dir, { ...play, clip: { startFrameIndex: 0, endFrameIndex: 1 } })).toMatchObject({
+      kind: 'rehearsal', receipt: 'recorded' });
+    fail(true);
+    await expect(browser.read(dir, { ...play, clip: { startFrameIndex: 1, endFrameIndex: 2 } })).rejects.toThrow();
+    const saved = await report();
+    expect(saved).toMatchObject({ kind: 'actor-trials', items: [
+      { outcome: 'render-failed', version: 'current', range: { startFrameIndex: 1, endFrameIndex: 2 } },
+      { outcome: 'rendered', version: 'current', range: { startFrameIndex: 0, endFrameIndex: 1 }, fps: 30 },
+    ] });
+    if (saved.kind !== 'actor-trials') throw Error('Missing trial history');
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-trial-feedback', anchor,
+      id: saved.items[1]!.id, note: '需导演实际看片核对' } })).toMatchObject({ items: [
+      expect.anything(), { feedback: [{ note: '需导演实际看片核对', enteredBy: 'director' }] },
+    ] });
+    shelf.close();
+    const reopened = createArsenalShelf(dir);
+    try { expect(await reopened.run(dir, { type: 'actor-trials', anchor }, 'director')).toMatchObject({ items: [
+      { outcome: 'render-failed' }, { outcome: 'rendered', feedback: [{ note: '需导演实际看片核对' }] },
+    ] }); } finally { reopened.close(); }
+    await writeFile(path.join(dir, relativePath), await twoActors());
+    const refreshed = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (refreshed?.kind !== 'page' || !refreshed.items[0]) throw Error('Missing new candidate');
+    expect(await report({ ...anchor, sourceVersion: refreshed.items[0].sourceVersion })).toMatchObject({ items: [
+      { version: 'needs-recheck', outcome: 'render-failed' }, { version: 'needs-recheck', outcome: 'rendered' },
+    ] });
+    await expect(shelf.run(dir, { type: 'actor-trial-feedback', anchor, id: saved.items[0]!.id, note: '未经复验' }, 'director')).rejects.toThrow();
+    await rm(path.join(dir, relativePath));
+    expect(await report()).toMatchObject({ items: [
+      { version: 'needs-recheck', outcome: 'render-failed' }, { version: 'needs-recheck', outcome: 'rendered' },
+    ] });
+    await expect(shelf.run(dir, { type: 'actor-trial-feedback', anchor, id: saved.items[0]!.id, note: '来源缺失' }, 'director')).rejects.toThrow();
+    // A missing source can expose only the permitted historical receipt;
+    // a symlink must never be treated as merely absent.
+    if (process.platform !== 'win32') {
+      await writeFile(path.join(dir, 'other.fla'), await twoActors());
+      await symlink(path.join(dir, 'other.fla'), path.join(dir, relativePath));
+      await expect(report()).rejects.toThrow();
+      await rm(path.join(dir, relativePath));
+    }
+    await shelf.setAgentPreview(dir, false);
+    await expect(shelf.run(dir, { type: 'actor-trials', anchor }, 'agent')).rejects.toThrow();
+  } finally { await close(); }
+});
+
+it('withholds an exact handoff rehearsal when its grant is revoked during native frame rendering', async () => {
+  const { dir, jobs, shelf, pause, pending, resume, close } = await rehearsalFixture(3);
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
+  try {
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing exact source');
+    const { relativePath, libraryItemName, sourceVersion } = search.items[0];
+    const expectedDigest = createHash('sha256').update(await readFile(path.join(dir, relativePath))).digest('hex');
+    const item = await browser.read(dir, { kind: 'inspect', relativePath, libraryItemName, sourceVersion, expectedDigest });
+    if (item?.kind !== 'preview') throw Error('Missing exact preview');
+    pause(true);
+    const running = browser.read(dir, { kind: 'rehearse', jobId: item.jobId, previewId: item.previewId })
+      .then(value => ({ value }), error => ({ error: String(error) }));
+    await vi.waitFor(() => expect(pending()).toBe(true));
+    await shelf.setAgentPreview(dir, false);
+    resume();
+    expect(await running).toEqual({ error: expect.stringContaining('SOURCE_CHANGED_OR_RESTRICTED') });
+    await shelf.setAgentPreview(dir, true);
+    expect(await shelf.run(dir, { type: 'actor-trials', anchor: { relativePath, sourceVersion, libraryItemName } }, 'director')).toMatchObject({ items: [] });
+    // A stable-metadata in-place rewrite still must fail before a new native
+    // frame operation can use the old cached inspection source.
+    const file = path.join(dir, relativePath), bytes = await readFile(file), changed = Buffer.from(bytes);
+    changed[changed.length - 1] = changed[changed.length - 1]! ^ 1;
+    expect(createHash('sha256').update(changed).digest('hex')).not.toBe(expectedDigest);
+    const metadata = vi.spyOn(selectedVersions, 'selectedSourceVersion').mockReturnValue(sourceVersion);
+    const asyncPin = vi.spyOn(selectedVersions, 'matchesSelectedSource').mockResolvedValue(true);
+    const syncPin = vi.spyOn(selectedVersions, 'matchesSelectedSourceSync').mockReturnValue(true);
+    const changeFrame = vi.spyOn(jobs, 'changeSymbolFrame');
+    try {
+      await writeFile(file, changed);
+      await expect(browser.read(dir, { kind: 'frame', jobId: item.jobId, previewId: item.previewId, frameIndex: 1 }))
+        .rejects.toThrow('SOURCE_CHANGED_OR_RESTRICTED');
+      expect(changeFrame).not.toHaveBeenCalled();
+    } finally { metadata.mockRestore(); asyncPin.mockRestore(); syncPin.mockRestore(); changeFrame.mockRestore(); }
+  } finally { resume(); browser.close(); await close(); }
+}, 15_000);
+
 
 it('lists and auditions loose media in the chosen folder without returning a root or desktop commands', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'arsenal-loose-media-'));
@@ -716,3 +2134,609 @@ it('lists and auditions loose media in the chosen folder without returning a roo
     await expect(browser.read(root, listen)).rejects.toThrow(/变化|重新/);
   } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+it('reuses one guarded inspection for repeated board frames, keeps order and publishes before the slow frame', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-board-repeat-'));
+  const source = path.join(dir, 'actors.fla');
+  const service = inspector();
+  const parses = vi.spyOn(service, 'inspectSource');
+  const firstBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const secondBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 128) });
+  let visibleBeforeSlow: string | undefined;
+  const rasterize = vi.fn(async () => ({ pngBytes: firstBytes, width: 3, height: 3, pixelCount: 9 }))
+    .mockResolvedValueOnce({ pngBytes: firstBytes, width: 3, height: 3, pixelCount: 9 })
+    .mockImplementationOnce(async () => {
+      const board = (await readdir(dir)).find(name => name.startsWith('panda-board-'))!;
+      visibleBeforeSlow = await readFile(path.join(dir, board, 'index.html'), 'utf8');
+      return { pngBytes: secondBytes, width: 3, height: 3, pixelCount: 9 };
+    });
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize, cancel: () => false, close: () => undefined },
+  });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const close = await startDesktopAutomation({
+    ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0',
+    getWindow: () => null, flaInspection: jobs, libraryShelf: shelf,
+  });
+  try {
+    const raw = await JSZip.loadAsync(await twoActors());
+    const tile = await raw.file('LIBRARY/乙/背面.xml')!.async('string');
+    raw.file('LIBRARY/乙/背面.xml', tile.replaceAll('<DOMFrame index="0"', '<DOMFrame index="0" duration="3"'));
+    await writeFile(source, await raw.generateAsync({ type: 'nodebuffer' }));
+    const descriptor = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+    const run = await desktopAutomationSocket(descriptor);
+    const search = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
+    const params = search.data.candidates[0].nextCommand.params;
+    const base = ['scripts/panda-live.cjs', '--session-file', descriptor, '--image-dir', dir, 'library.board'];
+    const input = { progress: true, keep: true, candidates: [params, params, { ...params, frameIndex: 1 },
+      { ...params, frameIndex: 1 }, { ...params, frameIndex: 99 }] };
+    // Reproduce a Windows reader temporarily holding the existing page even
+    // on hosts where reading an open file normally permits atomic replacement.
+    const probe = path.join(dir, 'board-reader-lock.cjs');
+    const lockLog = path.join(dir, 'board-reader-lock.log');
+    await writeFile(probe, `
+      const fs = require('node:fs/promises');
+      const rename = fs.rename;
+      let blocked = 0;
+      fs.rename = async (source, destination) => {
+        if (destination.endsWith('index.html') &&
+            (await fs.readFile(source, 'utf8')).includes('src="01.png"') &&
+            (blocked < 3 || process.env.PANDA_TEST_PERSISTENT_BOARD_LOCK === '1')) {
+          blocked++;
+          await fs.appendFile(${JSON.stringify(lockLog)}, 'EPERM\\n');
+          throw Object.assign(Error('Reader temporarily holds the previous page'), { code: 'EPERM' });
+        }
+        return rename(source, destination);
+      };
+    `);
+    const startedAt = performance.now();
+    const running = promisify(execFile)(process.execPath, ['--require', probe, ...base, JSON.stringify(input)]).catch((error: { stdout: string }) => error);
+    const firstPublishedMs = await vi.waitFor(async () => {
+      const folder = (await readdir(dir)).find(name => name.startsWith('panda-board-'));
+      expect(folder).toBeTruthy();
+      expect(await readFile(path.join(dir, folder!, 'index.html'), 'utf8')).toContain('src="01.png"');
+      return Math.round(performance.now() - startedAt);
+    }, { interval: 10, timeout: 10000 });
+    const cli = await running;
+    if (process.env.PANDA_A07_PROFILE === '1') console.info('A07 fixture first visible card ms:', firstPublishedMs, 'parses:', parses.mock.calls.length);
+    const result = JSON.parse(cli.stdout).data;
+    expect(result.items).toMatchObject([
+      { number: '01', status: 'completed', selectedFrameIndex: 0 },
+      { number: '02', status: 'completed', selectedFrameIndex: 0 },
+      { number: '03', status: 'completed', selectedFrameIndex: 1 },
+      { number: '04', status: 'completed', selectedFrameIndex: 1 },
+      { number: '05', status: 'failed' },
+    ]);
+    expect(await readFile(lockLog, 'utf8')).toBe('EPERM\n'.repeat(3));
+    expect(parses).toHaveBeenCalledTimes(1);
+    expect(rasterize).toHaveBeenCalledTimes(2);
+    expect(visibleBeforeSlow).toContain('src="01.png"');
+    expect(visibleBeforeSlow).toContain('src="02.png"');
+    expect(visibleBeforeSlow).not.toContain('src="03.png"');
+    expect(result.items).toMatchObject([
+      {}, { reusedInspection: true, reusedPreview: true }, { reusedInspection: true, reusedPreview: false },
+      { reusedInspection: true, reusedPreview: true }, {},
+    ]);
+    expect(await readFile(result.items[0].imagePath)).toEqual(Buffer.from(firstBytes));
+    expect(await readFile(result.items[1].imagePath)).toEqual(Buffer.from(firstBytes));
+    expect(await readFile(result.items[2].imagePath)).toEqual(Buffer.from(secondBytes));
+    expect(await readFile(result.items[3].imagePath)).toEqual(Buffer.from(secondBytes));
+    expect(result.items[0].shelfId).toBe(result.items[1].shelfId);
+    expect(result.items[2].shelfId).toBe(result.items[3].shelfId);
+    expect(result.items[0].shelfId).not.toBe(result.items[2].shelfId);
+    expect(JSON.parse(await readFile(result.remainingPath, 'utf8')).candidates).toEqual([input.candidates[4]]);
+
+    // If the lock outlasts the retry budget, retain the previous complete
+    // page and the already-published recovery receipt, not a half-written file.
+    const lockedOutput = await mkdtemp(path.join(dir, 'held-output-'));
+    const locked = await promisify(execFile)(process.execPath, ['--require', probe, 'scripts/panda-live.cjs',
+      '--session-file', descriptor, '--image-dir', lockedOutput, 'library.board',
+      JSON.stringify({ progress: true, candidates: [params] })], {
+      env: { ...process.env, PANDA_TEST_PERSISTENT_BOARD_LOCK: '1' }, timeout: 10_000,
+    }).catch((error: { stdout: string }) => error);
+    expect(JSON.parse(locked.stdout)).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    const lockedBoard = path.join(lockedOutput, (await readdir(lockedOutput)).find(name => name.startsWith('panda-board-'))!);
+    const lockedHtml = await readFile(path.join(lockedBoard, 'index.html'), 'utf8');
+    expect(lockedHtml).toContain('待预览');
+    expect(lockedHtml).not.toContain('src="01.png"');
+    expect(lockedHtml).toContain('</main></html>');
+    expect(JSON.parse(await readFile(path.join(lockedBoard, 'remaining.json'), 'utf8'))).toMatchObject({
+      candidates: [], checkpointItems: [{ number: '01', status: 'completed', imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/u) }],
+    });
+    expect(await readdir(lockedBoard)).not.toEqual(expect.arrayContaining([expect.stringMatching(/\.tmp$/u)]));
+
+    // Revoke while the second frame is being rendered. Its bytes may be
+    // prepared internally, but Main must not return them to the board CLI.
+    rasterize.mockReset().mockResolvedValueOnce({ pngBytes: firstBytes, width: 3, height: 3, pixelCount: 9 })
+      .mockImplementationOnce(async () => {
+        await shelf.setAgentPreview(dir, false);
+        return { pngBytes: secondBytes, width: 3, height: 3, pixelCount: 9 };
+      });
+    const revoked = await promisify(execFile)(process.execPath, [...base, JSON.stringify({ candidates: [params, { ...params, frameIndex: 1 }] })])
+      .catch((error: { stdout: string }) => error);
+    const denied = JSON.parse(revoked.stdout).data;
+    expect(denied.items).toMatchObject([{ status: 'completed' }, { status: 'failed', reason: 'AGENT_PREVIEW_DISABLED' }]);
+    expect(denied.items[1]).not.toHaveProperty('imagePath');
+    await shelf.setAgentPreview(dir, true);
+
+    // Same pathname, different source bytes. A reused parser cannot satisfy
+    // a request pinned to the old metadata/digest.
+    rasterize.mockReset().mockImplementationOnce(async () => {
+      await writeFile(source, 'changed');
+      return { pngBytes: firstBytes, width: 3, height: 3, pixelCount: 9 };
+    });
+    const changed = await promisify(execFile)(process.execPath, [...base, JSON.stringify({ progress: true, candidates: [params, params] })])
+      .catch((error: { stdout: string }) => error);
+    const stale = JSON.parse(changed.stdout).data;
+    expect(stale.items[1]).toMatchObject({ status: 'failed' });
+    expect(stale.items[1]).not.toHaveProperty('imagePath');
+  } finally {
+    close(); shelf.close(); await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it('pins only the next independent board source while a native preview is still running', async () => {
+  const { HashService } = await import('../../src/main/services/HashService');
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-board-overlap-')));
+  const firstSource = path.join(dir, 'first.fla'), secondSource = path.join(dir, 'second.fla');
+  const service = inspector();
+  const parses = vi.spyOn(service, 'inspectSource');
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let firstComplete = false, attemptedSecondBeforeFirstComplete = false;
+  const hash = HashService.prototype.hashFile;
+  const hashes = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: InstanceType<typeof HashService>, file, ...args) {
+    const result = await hash.call(this, file, ...args);
+    if (file === secondSource && !firstComplete && parses.mock.calls.length === 1) {
+      attemptedSecondBeforeFirstComplete = true;
+      expect(parses).toHaveBeenCalledTimes(1);
+      release();
+    }
+    return result;
+  });
+  const rasterize = vi.fn(async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }))
+    .mockImplementationOnce(async () => {
+      await gate;
+      firstComplete = true;
+      return { pngBytes: bytes, width: 3, height: 3, pixelCount: 9 };
+    });
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize, cancel: () => false, close: () => undefined },
+  });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const close = await startDesktopAutomation({
+    ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0',
+    getWindow: () => null, flaInspection: jobs,
+  });
+  try {
+    const raw = await twoActors();
+    await Promise.all([writeFile(firstSource, raw), writeFile(secondSource, raw)]);
+    const descriptor = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+    const run = await desktopAutomationSocket(descriptor);
+    const search = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
+    const candidates = search.data.candidates.map((item: { nextCommand: { params: unknown } }) => item.nextCommand.params);
+    const cli = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file', descriptor,
+      '--image-dir', dir, 'library.board', JSON.stringify({ candidates, progress: true })], { timeout: 15000 });
+    const board = JSON.parse(cli.stdout).data;
+    expect(attemptedSecondBeforeFirstComplete).toBe(true);
+    expect(parses).toHaveBeenCalledTimes(2);
+    expect(board.items).toMatchObject([{ number: '01', status: 'completed' }, { number: '02', status: 'completed' }]);
+  } finally {
+    release(); hashes.mockRestore(); close(); await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it.each(['release', 'revoke', 'replace'] as const)(
+  'board retries only the native busy refusal with the same pinned candidate (%s)', async outcome => {
+    const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-board-native-busy-')));
+    const source = path.join(dir, 'actors.fla'), independentSource = path.join(dir, 'independent.fla');
+    const service = inspector();
+    const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+    const snapshots = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: id => {
+        const session = service.getSession(id);
+        return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+      } },
+      rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }),
+        cancel: () => false, close: () => undefined },
+    });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const close = await startDesktopAutomation({
+      ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+      userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0',
+      getWindow: () => null, flaInspection: jobs, libraryShelf: shelf,
+    });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const inspect = service.inspectSource.bind(service);
+    const parses = vi.spyOn(service, 'inspectSource').mockImplementation(async (...args) => {
+      if (args[0] === independentSource) await blocked;
+      return inspect(...args);
+    });
+    const start = jobs.start.bind(jobs);
+    let independentId: string | undefined;
+    let firstBusy: { version?: string; id?: string } | undefined;
+    let retried: { version?: string; id?: string } | undefined;
+    let handling: Promise<void> | undefined;
+    const starts = vi.spyOn(jobs, 'start').mockImplementation((...args) => {
+      const result = start(...args);
+      if (!result.ok && result.code === 'UNAVAILABLE' && result.message === 'Another desktop FLA inspection is running.' && independentId) {
+        firstBusy ??= { version: args[1], id: args[3] };
+        handling ??= (async () => {
+          if (outcome === 'revoke') await shelf.setAgentPreview(dir, false);
+          if (outcome === 'replace') await writeFile(source, 'changed edition');
+          release();
+        })();
+      } else if (firstBusy && result.ok && args[3]) retried = { version: args[1], id: args[3] };
+      return result;
+    });
+    const status = jobs.symbolStatus.bind(jobs);
+    vi.spyOn(jobs, 'symbolStatus').mockImplementation(id => {
+      const result = status(id);
+      if (!independentId && result.ok && result.data.status === 'completed') {
+        const independent = start(independentSource);
+        if (independent.ok) independentId = String(independent.data.jobId);
+      }
+      return result;
+    });
+    try {
+      const raw = await JSZip.loadAsync(await twoActors());
+      const tile = await raw.file('LIBRARY/乙/背面.xml')!.async('string');
+      raw.file('LIBRARY/乙/背面.xml', tile.replaceAll('<DOMFrame index="0"', '<DOMFrame index="0" duration="3"'));
+      await writeFile(source, await raw.generateAsync({ type: 'nodebuffer' }));
+      await writeFile(independentSource, await twoActors());
+      const descriptor = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+      const run = await desktopAutomationSocket(descriptor);
+      const search = await run('library.search', { roots: [dir], file: 'actors.fla', scope: 'fla-stage', search: '乙 背面' });
+      const params = search.data.candidates[0].nextCommand.params;
+      const input = { progress: true, candidates: [params, { ...params, frameIndex: 1 }] };
+      const result = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file', descriptor,
+        '--image-dir', dir, 'library.board', JSON.stringify(input)], { timeout: 20000 })
+        .catch((error: { stdout: string }) => error);
+      const board = JSON.parse(result.stdout).data;
+      await handling;
+      expect(independentId).toBeTruthy();
+      expect(firstBusy).toMatchObject({ version: expect.stringMatching(/:sha256:[0-9a-f]{64}$/u), id: expect.any(String) });
+      expect(board.items[0]).toMatchObject({ number: '01', status: 'completed', selectedFrameIndex: 0 });
+      expect(await readFile(board.items[0].imagePath)).toEqual(Buffer.from(bytes));
+      expect(jobs.status(independentId!, 0, 1)).toMatchObject({ ok: true, data: { status: 'completed' } });
+      if (outcome === 'release') {
+        expect(retried).toEqual(firstBusy);
+        expect(board.items[1]).toMatchObject({ number: '02', status: 'completed', selectedFrameIndex: 1, reusedInspection: true });
+        expect(parses.mock.calls.map(([file]) => path.basename(file))).toEqual(['actors.fla', 'independent.fla']);
+      } else {
+        expect(retried).toBeUndefined();
+        expect(board.items[1]).toMatchObject({ number: '02', status: 'failed',
+          reason: outcome === 'revoke' ? 'AGENT_PREVIEW_DISABLED' : 'SOURCE_CHANGED' });
+        expect(board.items[1]).not.toHaveProperty('imagePath');
+        expect(JSON.parse(await readFile(board.remainingPath, 'utf8')).resume[0])
+          .toMatchObject({ id: firstBusy!.id, sourceVersion: firstBusy!.version });
+        expect(starts.mock.calls.filter(args => args[3] === firstBusy!.id)).toHaveLength(1);
+      }
+    } finally {
+      release(); await handling; close(); shelf.close(); await rm(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+it('estimates explicit scoped census candidates, pauses only over-budget roots, and resumes exact remaining cards across Main reopen', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-scoped-census-')));
+  const a = path.join(dir, 'a'), b = path.join(dir, 'b'), alias = path.join(dir, 'alias');
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const open = async () => {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+      const entry = service.getSession(id);
+      return entry?.sourceBytes ? { bytes: entry.sourceBytes, ...entry.ir.source } : null;
+    } }, rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }), cancel: () => false, close: () => undefined } });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const close = await startDesktopAutomation({ ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+      userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    return { service, shelf, close, run: await desktopAutomationSocket(path.join(dir, descriptor)) };
+  };
+  let session: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    await mkdir(a); await mkdir(b);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const original = await twoActors();
+    await writeFile(path.join(a, 'one.fla'), original);
+    await writeFile(path.join(b, 'two.fla'), original);
+    session = await open();
+    const search = async (root: string, file: string) => (await session!.run('library.search', { roots: [root], file,
+      scope: 'fla-stage', search: '乙 背面' })).data.candidates[0].nextCommand.params;
+    const first = await search(a, 'one.fla'), second = await search(b, 'two.fla');
+    const candidates = [first, { ...first, root: alias, libraryItemName: '甲/背面' }, second];
+    const budget = [{ root: a, limit: 1 }, { root: b, limit: 1 }];
+    const batchId = randomUUID();
+    const queue = (action: object) => session!.run('library.inspect.queue', { action });
+    const status = async () => (await queue({ type: 'status', batchId })).data.batches[0];
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    expect(await queue({ type: 'estimate', candidates })).toMatchObject({ data: { selected: 3, estimatedExternalFee: 0,
+      estimatedDurationMs: null, sources: [{ root: a, selected: 2 }, { root: b, selected: 1 }] } });
+    expect(inspect).not.toHaveBeenCalled();
+    await expect(queue({ type: 'submit', batchId, retain: true, candidates, budgets: [...budget, { root: alias, limit: 1 }] })).rejects.toThrow(/one budget/u);
+    const submit = { type: 'submit', batchId, retain: true, candidates, budgets: budget };
+    expect(await queue(submit)).toMatchObject({ ok: true });
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ status: 'budget-paused', completed: 2, pending: 1,
+      budgets: [{ root: a, limit: 1, admitted: 1, waiting: 1 }, { root: b, limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(inspect.mock.calls.map(([file]) => path.basename(file))).toEqual(['one.fla', 'two.fla']);
+    const before = await status();
+    session.close(); session = await open();
+    const reopened = vi.spyOn(session.service, 'inspectSource');
+    expect(await status()).toMatchObject({ status: 'stopped', completed: 2, pending: 1 });
+    expect(await queue({ type: 'set-budget', batchId, root: alias, limit: 2 })).toMatchObject({ ok: true, data: { batch: { status: 'stopped' } } });
+    expect(await queue({ type: 'set-budget', batchId, root: a, limit: 2 })).toMatchObject({ ok: true });
+    expect(await queue(submit)).toMatchObject({ ok: true });
+    expect(reopened).not.toHaveBeenCalled();
+    await queue({ type: 'resume', batchId });
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ status: 'completed', completed: 3, pending: 0,
+      budgets: [{ root: a, limit: 2, admitted: 2, waiting: 0 }, { root: b, limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(reopened.mock.calls.map(([file]) => path.basename(file))).toEqual(['one.fla']);
+    const after = await status();
+    expect(after.items[0].shelfId).toBe(before.items[0].shelfId);
+    expect(after.items[2].shelfId).toBe(before.items[2].shelfId);
+    // A retargeted alias must not top up another selected group's budget.
+    const crossId = randomUUID(), budgetAlias = path.join(dir, 'budget-alias');
+    await symlink(a, budgetAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    await queue({ type: 'submit', batchId: crossId, retain: true,
+      candidates: [{ ...first, root: alias }, second], budgets: [{ root: budgetAlias, limit: 0 }, { root: b, limit: 0 }] });
+    await rm(alias); await rm(budgetAlias);
+    await symlink(b, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await symlink(b, budgetAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const root of [alias, budgetAlias])
+      await expect(queue({ type: 'set-budget', batchId: crossId, root, limit: 1 })).rejects.toThrow(/existing selected source/u);
+    expect((await queue({ type: 'status', batchId: crossId })).data.batches[0]).toMatchObject({
+      status: 'budget-paused', completed: 0, pending: 2,
+      budgets: [{ limit: 0, admitted: 0 }, { limit: 0, admitted: 0 }] });
+    expect(reopened).toHaveBeenCalledTimes(1);
+    await rm(alias);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await queue({ type: 'cancel', batchId: crossId });
+    // The pinned source group must not follow an alias into a different
+    // source after estimate/submit, even when that alias is topped up.
+    const redirectedId = randomUUID();
+    await queue({ type: 'submit', batchId: redirectedId, retain: true,
+      candidates: [{ ...first, root: alias }], budgets: [{ root: alias, limit: 0 }] });
+    await rm(alias);
+    await symlink(b, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(queue({ type: 'set-budget', batchId: redirectedId, root: alias, limit: 1 })).rejects.toThrow(/existing selected source/u);
+    await queue({ type: 'set-budget', batchId: redirectedId, root: a, limit: 1 });
+    await vi.waitFor(async () => expect((await queue({ type: 'status', batchId: redirectedId })).data.batches[0]).toMatchObject({
+      status: 'failed', items: [{ reason: 'SOURCE_CHANGED' }] }), { timeout: 10_000 });
+    expect(reopened).toHaveBeenCalledTimes(1);
+    await rm(alias);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await queue({ type: 'resume', batchId: redirectedId });
+    await vi.waitFor(async () => expect((await queue({ type: 'status', batchId: redirectedId })).data.batches[0]).toMatchObject({
+      status: 'completed', budgets: [{ limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(reopened).toHaveBeenCalledTimes(2);
+    expect(await readFile(path.join(a, 'one.fla'))).toEqual(original);
+    expect(await readFile(path.join(b, 'two.fla'))).toEqual(original);
+  } finally { session?.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('ranks confirmed frames of same-named unknown FLA symbols without covers, preserving exact source and permission', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-fla-visual-')));
+  const library = path.join(dir, 'library'), restricted = path.join(dir, 'restricted');
+  await mkdir(library); await mkdir(restricted);
+  const image = (r: number, g: number, b: number) => encodeRgbaPng({ width: 8, height: 8,
+    data: Buffer.from(Array.from({ length: 64 }, () => [r,g,b,255]).flat()) });
+  await writeFile(path.join(dir, 'red.png'), image(255,0,0));
+  const makeFla = async (color: string) => {
+    const zip = await JSZip.loadAsync(await twoActors());
+    const doc = await zip.file('DOMDocument.xml')!.async('string');
+    zip.file('DOMDocument.xml', doc.replaceAll('乙/背面', '元件 23'));
+    const item = await zip.file('LIBRARY/乙/背面.xml')!.async('string');
+    zip.remove('LIBRARY/乙/背面.xml');
+    zip.file('LIBRARY/元件 23.xml', item.replaceAll('乙/背面', '元件 23').replaceAll('#0066CC', color).replaceAll('#E28B52', color));
+    return zip.generateAsync({ type: 'nodebuffer' });
+  };
+  const [red, blue, green] = await Promise.all([makeFla('#FF0000'), makeFla('#0000FF'), makeFla('#00FF00')]);
+  await writeFile(path.join(library, 'one.fla'), blue); await writeFile(path.join(library, 'two.fla'), red);
+  await writeFile(path.join(library, 'broken.fla'), green); await writeFile(path.join(restricted, 'hidden.fla'), red);
+  const service = inspector();
+  const { renderSvgPng } = await import('../../src/main/services/SafeImageConversionService');
+  const { decodeRgbaPng } = await import('../../src/main/services/sprite-sheet-atlas');
+  let heldRequestId: string | undefined, unblockRaster = () => {};
+  const cancelRaster = vi.fn((id: string) => {
+    if (id !== heldRequestId) return false;
+    unblockRaster(); return true;
+  });
+  const rasterize = vi.fn(async ({ svg }: { svg: string; requestId: string }) => {
+    if (/#00ff00/iu.test(svg)) throw Error('fixture native raster failure');
+    const file = path.join(dir, 'frame.svg'), output = path.join(dir, 'frame.png');
+    await writeFile(file, svg);
+    const { width, height } = await renderSvgPng(file, output, 224);
+    return { pngBytes: await readFile(output), width, height, pixelCount: width * height };
+  });
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+    const entry = service.getSession(id);
+    return entry?.sourceBytes ? { bytes: entry.sourceBytes, ...entry.ir.source } : null;
+  } }, rasterizer: { rasterize, cancel: cancelRaster, close: () => undefined } });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots), shelf = createArsenalShelf(dir);
+  const index = createDesktopLibraryDirectoryIndex(dir);
+  const decode = async (file: string, side: number) => {
+    const { width, height, data } = decodeRgbaPng(await readFile(file));
+    const result = Buffer.alloc(side * side * 4);
+    for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+      const i = (Math.floor(y * height / side) * width + Math.floor(x * width / side)) * 4, j = (y * side + x) * 4;
+      for (let k = 0; k < 3; k++) result[j + k] = Math.round(data[i + 2 - k]! * data[i + 3]! / 255);
+      result[j + 3] = data[i + 3]!;
+    }
+    return result;
+  };
+  const visual = createLibraryVisualSearch(dir, index, decode);
+  const close = await startDesktopAutomation({ ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, flaInspection: jobs, libraryShelf: shelf, libraryVisualSearch: visual });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const select = async (root: string, file: string) => (await run('library.search', { roots: [root], file, scope: 'fla-stage', search: '元件 23' })).data.candidates[0].nextCommand.params;
+    const selected = await Promise.all([select(library, 'one.fla'), select(library, 'two.fla'), select(library, 'broken.fla'), select(restricted, 'hidden.fla')]);
+    await shelf.setAgentPreview(restricted, false);
+    const result = await run('library.visual', { roots: [library, restricted], flaCandidates: selected, method: 'color-layout',
+      framing: 'full', references: [{ root: dir, relativePath: 'red.png' }] });
+    expect(result.data).toMatchObject({ method: 'color-layout', candidates: [
+      { relativePath: 'two.fla', libraryItemName: '元件 23', frameIndex: 0, sourceDigest: createHash('sha256').update(red).digest('hex') },
+      { relativePath: 'one.fla', libraryItemName: '元件 23', frameIndex: 0, sourceDigest: createHash('sha256').update(blue).digest('hex') },
+    ], unresolved: [ { candidate: { relativePath: 'broken.fla' } }, { candidate: { relativePath: 'hidden.fla' }, reason: 'AGENT_PREVIEW_OR_BUDGET_DISABLED' } ] });
+    expect(result.data.candidates[0].score).toBeGreaterThan(result.data.candidates[1].score);
+    expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(jobs.hasActiveInspection()).toBe(false);
+    const next = result.data.candidates[0].nextCommand;
+    const opened = await run(next.name, next.params);
+    const preview = await vi.waitFor(async () => {
+      const status = await run('library.inspect.status', { jobId: opened.data.jobId });
+      expect(status.data.status).toBe('completed'); return status.data;
+    }, { timeout: 10_000 });
+    expect(createHash('sha256').update(Buffer.from(preview.pngBase64, 'base64')).digest('hex')).toBe(result.data.candidates[0].previewSha256);
+    await run('library.inspect.cancel', { jobId: opened.data.jobId });
+    const render = rasterize.getMockImplementation()!;
+    const priorRasters = rasterize.mock.calls.length;
+    let reachedRaster = () => {};
+    const rasterEntered = new Promise<void>(resolve => { reachedRaster = resolve; });
+    const held = new Promise<void>(resolve => { unblockRaster = resolve; });
+    rasterize.mockImplementationOnce(async input => {
+      const result = await render(input);
+      heldRequestId = input.requestId; reachedRaster();
+      await held;
+      return result;
+    });
+    const startSpy = vi.spyOn(jobs, 'start');
+    const revokedPromise = run('library.visual', { roots: [library], flaCandidates: selected.slice(0, 2), method: 'color-layout',
+      framing: 'full', references: [{ root: dir, relativePath: 'red.png' }] });
+    try {
+      await rasterEntered;
+      const started = startSpy.mock.results.at(-1)!.value as DesktopAutomationResult;
+      const [sourcePath, sourceVersion, selection, resumeId] = startSpy.mock.calls.at(-1)!;
+      if (!started.ok || !sourceVersion || !selection || !resumeId) throw Error('Expected exact visual owner');
+      expect(jobs.cancelEphemeralSymbol(String(started.data.jobId), { sourcePath, sourceVersion, selection, resumeId: randomUUID() })).toMatchObject({
+        data: { accepted: false, status: 'retained' } });
+      expect(jobs.cancelEphemeralSymbol(String(started.data.jobId), { sourcePath, sourceVersion, resumeId, selection: { ...selection, frameIndex: 9 } })).toMatchObject({
+        data: { accepted: false, status: 'retained' } });
+      expect(cancelRaster).not.toHaveBeenCalledWith(heldRequestId);
+      await shelf.setAgentPreview(library, false);
+      const revoked = await revokedPromise;
+      expect(revoked.data.candidates).toEqual([]);
+      expect(revoked.data.unresolved).toHaveLength(2);
+      expect(JSON.stringify(revoked.data.unresolved)).not.toContain('previewSha256');
+      expect(rasterize).toHaveBeenCalledTimes(priorRasters + 1);
+      expect(cancelRaster).toHaveBeenCalledWith(heldRequestId);
+      await vi.waitFor(() => expect(jobs.hasActiveInspection()).toBe(false));
+    } finally { unblockRaster(); }
+    await shelf.setAgentPreview(library, true);
+    const unsupported = await run('library.visual', { roots: [library], flaCandidates: [selected[0]], method: 'color-layout',
+      references: [{ root: dir, relativePath: 'red.png', expectedSource: 'not-read', region: { x: 0, y: 0, width: 0.5, height: 0.5 },
+        candidateRegion: { x: 0, y: 0, width: 0.5, height: 0.5 } }] });
+    expect(unsupported.data).toMatchObject({ method: 'structure-only', candidates: [], unresolved: [{ reason: 'FLA_CANDIDATE_REGION_UNAVAILABLE' }] });
+    expect(rasterize).toHaveBeenCalledTimes(priorRasters + 1);
+  } finally { close(); index.close(); await rm(dir, { recursive: true, force: true }); }
+}, 20_000);
+
+it('keeps expanded XFL trial history read-only without probing bundle members and still records an exact ZIP member', async () => {
+  const { dir, browser, jobs, shelf, close } = await rehearsalFixture(3);
+  try {
+    const root = await realpath(dir);
+    const expanded = path.join(root, 'expanded');
+    const archive = await JSZip.loadAsync(await readFile(path.join(root, 'trial.fla')));
+    for (const member of Object.values(archive.files)) {
+      if (member.dir) continue;
+      const file = path.join(expanded, member.name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, await member.async('nodebuffer'));
+    }
+    const found = await browser.read(root, { kind: 'search', search: '甲', file: 'expanded/DOMDocument.xml' });
+    if (found?.kind !== 'page' || !found.items[0]) throw Error('Missing expanded actor');
+    const { relativePath, sourceVersion, libraryItemName, archiveEntry } = found.items[0];
+    const anchor = { relativePath, sourceVersion, libraryItemName, archiveEntry };
+    expect(sourceVersion).toMatch(/^xfl:/u);
+    const preview = await browser.read(root, { kind: 'inspect', ...anchor });
+    if (preview?.kind !== 'preview') throw Error('Missing native expanded preview');
+    const selected = jobs.shelfSelection(preview.jobId, preview.previewId);
+    if (!selected?.sourceDigest) throw Error('Missing actual inspected source digest');
+    const range = { startFrameIndex: 0, endFrameIndex: 1 };
+    const trial = await browser.read(root, { kind: 'rehearse', jobId: preview.jobId, previewId: preview.previewId, clip: range });
+    // Explicit rehearsal itself remains legal; we cannot establish the
+    // complete final version of its expanded multi-file source as a receipt.
+    expect(trial).toMatchObject({ kind: 'rehearsal', receipt: 'unavailable' });
+    if (trial?.kind !== 'rehearsal') throw Error('Missing actual expanded rehearsal');
+    expect(await shelf.run(root, { type: 'actor-trials', anchor }, 'director')).toMatchObject({ items: [] });
+    // Simulate a prior installed version's historic row using the actual
+    // inspection digest and real rehearsal receipt, not inferred success.
+    shelf.close();
+    const { DatabaseSync } = await import('node:sqlite');
+    const { ActorTrialRecordSchema } = await import('../../src/shared/fla-library-api');
+    const record = ActorTrialRecordSchema.parse({ id: randomUUID(), source: { relativePath, libraryItemName, sourceVersion }, sourceDigest: selected.sourceDigest,
+      jobId: preview.jobId, previewId: preview.previewId, sequenceId: trial.sequenceId, range, outcome: 'rendered',
+      fps: trial.fps, feedback: [{ note: '此前导演实际记录', enteredBy: 'director', recordedAt: Date.now() }], recordedAt: Date.now() });
+    const db = new DatabaseSync(path.join(root, 'arsenal-choices-v1.sqlite'));
+    try {
+      db.prepare('INSERT INTO actor_trials(id,root,source_key,record) VALUES(?,?,?,?)').run(record.id, root,
+        JSON.stringify([relativePath, archiveEntry ?? null, libraryItemName]), JSON.stringify(record));
+    } finally { db.close(); }
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    const hash = vi.spyOn(HashService.prototype, 'hashFile');
+    const report = () => shelf.run(root, { type: 'actor-trials', anchor }, 'director');
+    const feedback = () => shelf.run(root, { type: 'actor-trial-feedback', anchor, id: record.id, note: '不能继承当前反馈' }, 'director');
+    try {
+      expect(await report()).toMatchObject({ items: [{ ...record, version: 'needs-recheck' }] });
+      await expect(feedback()).rejects.toThrow();
+      // A late independently mutable member does not trigger an implicit
+      // bundle scan/read just to report the historical record.
+      const member = path.join(expanded, 'LIBRARY', '甲', '背面.xml');
+      const beforeMember = await readFile(member, 'utf8');
+      const changedMember = beforeMember.replace('duration="3"', 'duration="4"');
+      expect(changedMember).not.toBe(beforeMember);
+      await writeFile(member, changedMember);
+      expect(await report()).toMatchObject({ items: [{ ...record, version: 'needs-recheck' }] });
+      await expect(feedback()).rejects.toThrow();
+      expect(await shelf.recordActorTrial(root, selected, { jobId: preview.jobId, previewId: preview.previewId,
+        sequenceId: trial.sequenceId, range, outcome: 'rendered', fps: trial.fps }, new AbortController().signal)).toBe(false);
+      expect(probe.mock.calls.some(([file]) => file === expanded || file.startsWith(expanded + path.sep))).toBe(false);
+      expect(hash.mock.calls.some(([file]) => file === expanded || file.startsWith(expanded + path.sep))).toBe(false);
+      await rm(path.join(root, relativePath));
+      expect(await report()).toMatchObject({ items: [{ ...record, version: 'needs-recheck' }] });
+      if (process.platform !== 'win32') {
+        await symlink(member, path.join(root, relativePath));
+        await expect(report()).rejects.toThrow();
+        await rm(path.join(root, relativePath));
+      }
+      await shelf.setAgentPreview(root, false);
+      await expect(shelf.run(root, { type: 'actor-trials', anchor }, 'agent')).rejects.toThrow();
+      await shelf.setAgentPreview(root, true);
+    } finally { hash.mockRestore(); probe.mockRestore(); }
+
+    const zip = new JSZip();
+    zip.file('actor.fla', await readFile(path.join(root, 'trial.fla')));
+    await writeFile(path.join(root, 'packed.zip'), await zip.generateAsync({ type: 'nodebuffer' }));
+    const packed = await browser.read(root, { kind: 'search', search: '甲', file: 'packed.zip' });
+    if (packed?.kind !== 'page' || !packed.items[0]) throw Error('Missing exact ZIP member');
+    const item = packed.items[0];
+    const packedAnchor = { relativePath: item.relativePath, sourceVersion: item.sourceVersion,
+      archiveEntry: item.archiveEntry, libraryItemName: item.libraryItemName };
+    expect(packedAnchor.sourceVersion).toMatch(/^zip:/u);
+    const packedPreview = await browser.read(root, { kind: 'inspect', ...packedAnchor });
+    if (packedPreview?.kind !== 'preview') throw Error('Missing native ZIP preview');
+    expect(await browser.read(root, { kind: 'rehearse', jobId: packedPreview.jobId, previewId: packedPreview.previewId, clip: range }))
+      .toMatchObject({ kind: 'rehearsal', receipt: 'recorded' });
+    const packedReport = await shelf.run(root, { type: 'actor-trials', anchor: packedAnchor }, 'director');
+    if (packedReport.kind !== 'actor-trials') throw Error('Missing ZIP receipt');
+    expect(packedReport.items).toMatchObject([{ version: 'current', outcome: 'rendered' }]);
+    expect(await shelf.run(root, { type: 'actor-trial-feedback', anchor: packedAnchor, id: packedReport.items[0]!.id,
+      note: '确认当前 ZIP 试演记录' }, 'director')).toMatchObject({ items: [{ version: 'current', feedback: [{ note: '确认当前 ZIP 试演记录' }] }] });
+  } finally { await close(); }
+}, 20_000);

@@ -19,7 +19,42 @@ export const LibraryFrameRegion = z.strictObject({
   width: z.number().positive().max(1), height: z.number().positive().max(1),
 }).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
 
-const Picture = z.strictObject({ ...FileIdentity, score: z.number().optional(), related: z.array(FileIdentity.relativePath).max(8) });
+// Explicit areas on the same relative canvas, not automatic face/pose recognition.
+export const LibraryVisualContrastSchema = z.strictObject({
+  aspect: LibraryAspectSchema, region: LibraryFrameRegion, candidateRegion: LibraryFrameRegion,
+  avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
+});
+export type LibraryVisualContrast = z.infer<typeof LibraryVisualContrastSchema>;
+export const LibraryVisualComparisonSchema = z.strictObject({
+  kind: z.enum(['reference', 'frame', 'text']), aspect: LibraryAspectSchema.optional(),
+  referenceIndex: z.int().nonnegative().optional(), region: LibraryFrameRegion.optional(),
+  candidateRegion: LibraryFrameRegion.optional(), avoid: z.boolean(), weight: z.number().positive(),
+  similarity: z.number().min(-1).max(1), basis: z.enum(['whole-appearance', 'local-color-appearance',
+    'outline-or-appearance', 'palette', 'palette-texture-appearance', 'spatial-color', 'text-model']),
+});
+export type LibraryVisualComparison = z.infer<typeof LibraryVisualComparisonSchema>;
+export const LibraryPictureReferenceSchema = z.strictObject({ ...FileIdentity,
+  aspect: LibraryAspectSchema, region: LibraryFrameRegion.optional(), avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
+});
+export const LibraryHistorySourceSchema = z.strictObject(FileIdentity);
+export const LibraryHistoryStatusSchema = z.enum(['current', 'changed', 'restricted', 'cloud-only', 'unknown', 'unavailable']);
+export const LibraryHistoryCheckSchema = LibraryHistorySourceSchema.extend({ status: LibraryHistoryStatusSchema });
+export type LibraryHistorySource = z.infer<typeof LibraryHistorySourceSchema>;
+export type LibraryHistoryCheck = z.infer<typeof LibraryHistoryCheckSchema>;
+export const LibraryPartSuggestionSchema = z.strictObject({
+  referenceIndex: z.int().min(0).max(7),
+  reference: z.strictObject({ root: z.string(), ...FileIdentity, aspect: LibraryAspectSchema.optional(), region: LibraryFrameRegion.optional() }),
+  candidate: z.strictObject({ root: z.string(), ...FileIdentity, comparison: LibraryVisualComparisonSchema,
+    related: z.array(FileIdentity.relativePath).max(8),
+    nextCommand: z.strictObject({ name: z.literal('library.preview'), params: z.strictObject({
+      candidates: z.tuple([z.strictObject({ root: z.string(), relativePath: FileIdentity.relativePath, expectedSource: FileIdentity.sourceVersion })]),
+    }) }).optional() }).nullable(),
+});
+
+
+const SourceAvailability = z.enum(['cloud-only', 'unknown']);
+const CloudFile = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional() });
+const Picture = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional(), score: z.number().optional(), comparisons: z.array(LibraryVisualComparisonSchema).max(10).optional(), related: z.array(FileIdentity.relativePath).max(8) });
 const CandidateIdentity = {
   ...FileIdentity, archiveEntry: z.string().min(1).max(32_767).optional(), libraryItemName: z.string().min(1).max(32_767),
 };
@@ -44,6 +79,21 @@ const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
 });
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
+const ActorTrialIdentity = z.strictObject(CandidateIdentity);
+export const ActorTrialRecordSchema = z.strictObject({ id: z.uuid(), source: ActorTrialIdentity,
+  sourceDigest: z.hash('sha256'), jobId: z.uuid(), previewId: z.uuid(), sequenceId: z.uuid(),
+  range: FlaFrameIntervalSchema, recordedAt: z.int().nonnegative(),
+  outcome: z.enum(['rendered','render-failed','preview-failed']),
+  importedFrom: z.uuid().optional(), // A portable historical claim, never a new native trial proof.
+  fps: z.number().positive().optional(),
+  feedback: z.array(z.strictObject({ note: z.string().trim().min(1).max(400), enteredBy: z.enum(['director','agent']),
+    recordedAt: z.int().nonnegative() })).max(8),
+});
+export type ActorTrialRecord = z.infer<typeof ActorTrialRecordSchema>;
+const ActorTrials = z.strictObject({ kind: z.literal('actor-trials'), items: z.array(ActorTrialRecordSchema.extend({
+  version: z.enum(['current','needs-recheck']),
+})).max(24), next: z.int().nonnegative().nullable() });
+
 export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
@@ -59,32 +109,228 @@ export const ArsenalCardSchema = z.strictObject({
   legacyApproval: z.literal(true).optional(),
   frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
 });
+export const ArsenalInspectionHandoffSchema = z.strictObject({
+  kind: z.literal('inspection-handoff'), batchId: z.uuid(),
+  cover: z.strictObject({ cardId: z.uuid(), pngBase64: z.base64() }).optional(),
+  rows: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['retained','pending','failed','unavailable']),
+    reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside','no-consumers']).optional(),
+    candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(),
+  }).refine(row => Boolean(row.card) === (row.status === 'retained') &&
+    (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card))).max(12),
+});
+export type ArsenalInspectionHandoff = z.infer<typeof ArsenalInspectionHandoffSchema>;
 const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'preferred', 'avoided', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
 export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
 export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;
+const CollectionMembership = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('dynamic') }),
+  z.strictObject({ mode: z.literal('explicit'), ids: z.array(z.uuid()).min(1).max(48) }),
+]);
+export const ArsenalCollectionSchema = z.strictObject({ id: z.uuid(), name: z.string().trim().min(1).max(120),
+  group: ShelfGroup, query: FilterText });
+export const ArsenalCollectionActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('collections') }),
+  z.strictObject({ type: z.literal('collection-create'), ...ArsenalCollectionSchema.omit({ id: true }).shape, membership: CollectionMembership }),
+  z.strictObject({ type: z.literal('collection-add'), id: z.uuid(), membership: CollectionMembership }),
+  z.strictObject({ type: z.literal('collection-read'), id: z.uuid(), offset: z.int().nonnegative().optional() }),
+]);
+export type ArsenalCollectionAction = z.infer<typeof ArsenalCollectionActionSchema>;
+export const ArsenalCollectionResultSchema = z.strictObject({ kind: z.literal('collections'),
+  collections: z.array(ArsenalCollectionSchema).max(96), next: z.int().nonnegative().nullable(),
+  selected: ArsenalCollectionSchema.optional(), rows: z.array(z.strictObject({
+    root: z.string().min(1).max(4096), currentRoot: z.boolean(), card: ArsenalCardSchema,
+    explicit: z.boolean(), dynamic: z.boolean(),
+  })).max(48),
+});
+export type ArsenalCollectionResult = z.infer<typeof ArsenalCollectionResultSchema>;
+
+const TransferCardIssue = z.strictObject({
+  id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
+  archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
+  frameIndex: z.int().nonnegative().optional(),
+  conflict: z.enum(['incoming-actor', 'target-actor', 'existing-actor', 'duplicate-frame']).optional(),
+  incomingActor: ActorName.nullable().optional(), localActor: ActorName.nullable().optional(),
+});
+const TransferLinkIssue = z.strictObject({
+  reason: z.literal('conflicts'), conflict: z.enum(['link-state', 'link-notes', 'link-local']),
+  relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
+  companionPath: FileIdentity.relativePath, records: z.int().positive(),
+});
+export type ArsenalTransferLinkIssue = z.infer<typeof TransferLinkIssue>;
 export const ArsenalTransferReportSchema = z.strictObject({
   total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
   missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
   detached: z.int().nonnegative(), damaged: z.int().nonnegative(), filters: z.int().nonnegative(), bytes: z.int().nonnegative(),
-  issues: z.array(z.strictObject({
-    id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
-    archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
-  })).max(48),
+  sourceVersion: z.string().max(256).optional(),
+  destinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+  knowledge: z.strictObject({
+    actorHistory: z.int().nonnegative(), taxonomy: z.int().nonnegative(), links: z.int().nonnegative(),
+    trials: z.int().nonnegative(), suggestions: z.int().nonnegative(),
+    added: z.int().nonnegative(), existing: z.int().nonnegative(), pending: z.int().nonnegative(),
+    conflicts: z.int().nonnegative(), damaged: z.int().nonnegative(),
+    conflictingPairs: z.int().nonnegative().optional(),
+  }).optional(),
+  issues: z.array(z.union([TransferCardIssue, TransferLinkIssue])).max(48),
   samples: z.array(z.strictObject({ id: z.uuid(), relativePath: FileIdentity.relativePath,
     name: CandidateIdentity.libraryItemName, frameIndex: z.int().nonnegative() })).max(48),
   next: z.int().nonnegative().nullable(),
 });
 export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
-const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
+export const ArsenalTaxonomyMappingSchema = z.strictObject({ id: z.uuid(),
+  category: z.string().trim().min(1).max(80), term: z.string().trim().min(1).max(80),
+  relation: z.enum(['synonym', 'related']),
+});
+export type ArsenalTaxonomyMapping = z.infer<typeof ArsenalTaxonomyMappingSchema>;
+const TaxonomyLookup = z.enum(['literal', 'synonym', 'related']);
+const VariantPurpose = z.enum(['cover', 'edit']);
+const VariantMember = ArsenalCardSchema.pick({ id: true, candidate: true, frameIndex: true, frameCount: true, originalSize: true });
+export const ArsenalVariantComparisonSchema = z.strictObject({ purpose: VariantPurpose,
+  groups: z.array(z.strictObject({
+    basis: z.enum(['same-recorded-frame', 'recorded-frame', 'unverified']),
+    sourceSha256: z.hash('sha256').optional(),
+    members: z.array(VariantMember).min(1).max(48),
+    reason: z.enum(['recorded-size', 'size-unverified', 'editable-parts-unverified', 'source-identity-unverified']),
+    preferredIds: z.array(z.uuid()).max(48),
+  })).max(48),
+});
+export type ArsenalVariantComparison = z.infer<typeof ArsenalVariantComparisonSchema>;
+export const ArsenalActorCorrectionSchema = z.strictObject({
+  before: ActorName.nullable(), after: ActorName.nullable(), source: z.enum(['director', 'agent']),
+  reason: z.string().trim().min(1).max(400).optional(), at: z.iso.datetime(),
+  candidate: z.strictObject({ ...CandidateIdentity, sourceTimelineIndex: SceneIndex.optional() }),
+  sourceSha256: z.hash('sha256').optional(), frameIndex: z.int().nonnegative(),
+});
+export type ArsenalActorCorrection = z.infer<typeof ArsenalActorCorrectionSchema>;
+const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional(),
+  actorReason: ArsenalActorCorrectionSchema.shape.reason });
+// A companion is a suggested file relation, not proof of matching content.
+export const ArsenalMaterialIdentity = z.strictObject({ ...FileIdentity,
+  archiveEntry: CandidateIdentity.archiveEntry });
+const MaterialCompanion = z.strictObject(FileIdentity);
+export const ArsenalAuthorField = z.enum(['author','source','license','rights','classification','structure','catalog']);
+export type ArsenalAuthorField = z.infer<typeof ArsenalAuthorField>;
+const AuthorValue = z.string().trim().min(1).max(400);
+const AuthorDigest = z.hash('sha256');
+const AuthorClaim = z.strictObject({ field: ArsenalAuthorField, value: AuthorValue, manual: z.boolean() });
+const AuthorDocument = MaterialCompanion.extend({ sha256: AuthorDigest, text: z.string().max(65_536),
+  scope: z.enum(['same-stem','directory','confirmed']), claims: z.array(AuthorClaim).max(64) });
+
+export const ArsenalRelatedScopeSchema = z.strictObject({ projectRoot: z.string().min(1).max(32_767), projectId: z.uuid(),
+  openInstanceId: z.int().nonnegative(), revision: z.int().nonnegative(), shotId: z.uuid() });
+export type ArsenalRelatedScope = z.infer<typeof ArsenalRelatedScopeSchema>;
+export const ArsenalActorWorkScopeSchema = ArsenalRelatedScopeSchema.omit({ shotId: true });
+export type ArsenalActorWorkScope = z.infer<typeof ArsenalActorWorkScopeSchema>;
+const ActorWorkRole = z.strictObject({ id: z.uuid(), name: z.string(), voiceCount: z.int().nonnegative(), voices: z.array(z.strictObject({
+  id: z.uuid(), name: z.string(),
+})).max(24) });
+const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
+  roles: z.array(ActorWorkRole).max(48), next: z.int().nonnegative().nullable(),
+  mapping: z.strictObject({ id: z.uuid(), characterId: z.uuid(), role: ActorWorkRole.optional(), sourceVersion: FileIdentity.sourceVersion, sourceDigest: z.hash('sha256'),
+    status: z.enum(['current','needs-recheck','missing-role']) }).optional(),
+});
+
+const RelatedOrigin = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('author'), document: MaterialCompanion, documentDigest: AuthorDigest, quote: AuthorValue }),
+  z.strictObject({ kind: z.literal('suggestion'), reason: AuthorValue }),
+  z.strictObject({ kind: z.literal('used'), scope: ArsenalRelatedScopeSchema }),
+]);
+export const ArsenalRelatedUseSchema = z.strictObject({ projectId: z.uuid(), shotId: z.uuid(), revision: z.int().nonnegative(),
+  sourceAssetId: z.uuid(), targetAssetId: z.uuid(), sourceObjectId: z.uuid(), targetObjectId: z.uuid() });
+export type ArsenalRelatedUse = z.infer<typeof ArsenalRelatedUseSchema>;
+const RelatedRecord = z.strictObject({ id: z.uuid(), target: ArsenalMaterialIdentity,
+  origin: z.enum(['author','suggestion','used']), status: z.enum(['available','unavailable','rejected']),
+  author: z.strictObject({ ...FileIdentity, sha256: AuthorDigest, quote: AuthorValue }).optional(),
+  reason: AuthorValue.optional(), use: ArsenalRelatedUseSchema.optional() });
+
+export const ArsenalDossierCategory = z.enum(['scene','building','prop','mount','effect','audio','action']);
+export type ArsenalDossierCategory = z.infer<typeof ArsenalDossierCategory>;
+export const ArsenalDossierField = z.enum(['usage','space','entry','structure','seatHeightPx','support','actor','orientation',
+  'trigger','durationMs','conditions','startPose','endPose']);
+export type ArsenalDossierField = z.infer<typeof ArsenalDossierField>;
+export const arsenalDossierFields: Record<ArsenalDossierCategory, readonly ArsenalDossierField[]> = {
+  scene: ['usage','space','entry','orientation'], building: ['usage','entry','structure','orientation'],
+  prop: ['usage','seatHeightPx','support','actor','orientation'], mount: ['usage','seatHeightPx','orientation','actor','support'],
+  effect: ['usage','trigger','durationMs','conditions'], audio: ['usage','durationMs','conditions'],
+  action: ['usage','startPose','endPose','orientation','durationMs'],
+};
+const DossierEntry = z.strictObject({ field: ArsenalDossierField, value: z.union([AuthorValue, z.number().finite()]) }).superRefine((row, ctx) => {
+  const valid = row.field === 'seatHeightPx' ? typeof row.value === 'number' && row.value >= 0 && row.value <= 32767
+    : row.field === 'durationMs' ? typeof row.value === 'number' && Number.isSafeInteger(row.value) && row.value > 0 && row.value <= 86_400_000
+    : row.field === 'orientation' ? typeof row.value === 'string' && ['front','back','left','right','other'].includes(row.value)
+    : typeof row.value === 'string';
+  if (!valid) ctx.addIssue({ code: 'custom', message: 'Invalid dossier field value.' });
+});
+export type ArsenalDossierEntry = z.infer<typeof DossierEntry>;
+const DossierRecord = z.strictObject({ id: z.uuid(), entry: DossierEntry, basis: z.enum(['observed','trial-reported']),
+  note: AuthorValue, enteredBy: z.enum(['director','agent']), recordedAt: z.int().nonnegative(), priorId: z.uuid().optional(),
+  relatedUseId: z.uuid().optional(), useEvidence: z.enum(['saved-co-use','unavailable']).optional() });
+
+const ComparisonTarget = z.strictObject({ libraryItemName: CandidateIdentity.libraryItemName.optional(),
+  sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
+}).refine(t => oneTimeline(t) && t.frameIndex < t.frameCount);
+export const MaterialComparison = z.strictObject({ target: ComparisonTarget, companionTimeMs: z.number().nonnegative().optional(),
+  text: z.string().trim().min(1).max(400) });
+export const ArsenalMaterialActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('material-links'), anchor: ArsenalMaterialIdentity, offset: z.int().nonnegative().optional(),
+    comparisonOffset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('material-description'), file: MaterialCompanion }),
+  z.strictObject({ type: z.literal('material-dossier'), anchor: ArsenalMaterialIdentity, category: ArsenalDossierCategory }),
+  z.strictObject({ type: z.literal('material-dossier-record'), anchor: ArsenalMaterialIdentity, category: ArsenalDossierCategory,
+    entry: DossierEntry, basis: z.enum(['observed','trial-reported']), note: AuthorValue, priorId: z.uuid().optional(),
+    relatedUseId: z.uuid().optional() }).refine(row => arsenalDossierFields[row.category].includes(row.entry.field) &&
+      (!row.relatedUseId || row.basis === 'trial-reported')),
+  z.strictObject({ type: z.literal('material-related'), anchor: ArsenalMaterialIdentity }),
+  z.strictObject({ type: z.literal('material-related-target'), anchor: ArsenalMaterialIdentity, relativePath: FileIdentity.relativePath }),
+  z.strictObject({ type: z.literal('material-related-add'), anchor: ArsenalMaterialIdentity, target: ArsenalMaterialIdentity, origin: RelatedOrigin }),
+  z.strictObject({ type: z.literal('material-related-reject'), anchor: ArsenalMaterialIdentity, id: z.uuid(), rejected: z.boolean() }),
+  z.strictObject({ type: z.literal('material-author'), anchor: ArsenalMaterialIdentity }),
+  z.strictObject({ type: z.literal('material-author-record'), anchor: ArsenalMaterialIdentity, document: MaterialCompanion,
+    documentDigest: AuthorDigest, field: ArsenalAuthorField, value: AuthorValue }),
+  z.strictObject({ type: z.literal('material-note'), source: ArsenalMaterialIdentity, companion: MaterialCompanion,
+    ...Selection, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u), companionTimeMs: MaterialComparison.shape.companionTimeMs, text: MaterialComparison.shape.text }),
+  z.strictObject({ type: z.literal('material-detach'), source: ArsenalMaterialIdentity, companion: MaterialCompanion }),
+  z.strictObject({ type: z.literal('material-attach'), source: ArsenalMaterialIdentity, companion: MaterialCompanion }),
+]);
+export type ArsenalMaterialAction = z.infer<typeof ArsenalMaterialActionSchema>;
+export type ArsenalMaterialFile = z.infer<typeof ArsenalMaterialIdentity>;
+export const ArsenalMaterialResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('material-links'), materials: z.array(ArsenalMaterialIdentity.extend({
+    kind: z.enum(['source', 'preview', 'description']), detached: z.boolean(),
+    comparisons: z.array(MaterialComparison).max(8), nextComparisonOffset: z.int().nonnegative().optional(),
+  })).max(48), next: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('material-description'), text: z.string().max(65_536) }),
+  z.strictObject({ kind: z.literal('material-dossier-recorded') }),
+  z.strictObject({ kind: z.literal('material-dossier'), category: ArsenalDossierCategory, previousVersionRecords: z.int().nonnegative(),
+    previous: z.array(z.strictObject({ sourceVersion: FileIdentity.sourceVersion, sourceDigest: AuthorDigest, record: DossierRecord })).max(16),
+    fields: z.array(z.strictObject({ field: ArsenalDossierField, status: z.enum(['unknown','observed','trial-reported']),
+      current: DossierRecord.optional(), history: z.array(DossierRecord).max(64) })).max(5) }),
+  z.strictObject({ kind: z.literal('material-related'), items: z.array(RelatedRecord).max(48), incomplete: z.boolean() }),
+  z.strictObject({ kind: z.literal('material-related-target'), target: ArsenalMaterialIdentity }),
+  z.strictObject({ kind: z.literal('material-related-recorded') }),
+  z.strictObject({ kind: z.literal('material-author-recorded') }),
+  z.strictObject({ kind: z.literal('material-author'), documents: z.array(AuthorDocument).max(8), incomplete: z.boolean(),
+    fields: z.array(z.strictObject({ field: ArsenalAuthorField, status: z.enum(['reported','unknown']),
+      value: AuthorValue.optional(), reason: z.enum(['missing','conflict','incomplete']).optional() })).length(7) }),
+]);
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
+  ...ArsenalMaterialActionSchema.options, ...ArsenalCollectionActionSchema.options,
   z.strictObject({ type: z.literal('access') }),
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
-    offset: z.int().nonnegative().optional() }),
+    offset: z.int().nonnegative().optional(), lookup: TaxonomyLookup.optional() }),
+  z.strictObject({ type: z.literal('taxonomy-add'), mapping: ArsenalTaxonomyMappingSchema.omit({ id: true }) }),
+  z.strictObject({ type: z.literal('taxonomy-remove'), id: z.uuid() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
-  z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48) }),
+  z.strictObject({ type: z.literal('actor-work'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('actor-work-bind'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, characterId: z.uuid(), ...Selection }),
+  z.strictObject({ type: z.literal('actor-work-detach'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, id: z.uuid() }),
+  z.strictObject({ type: z.literal('actor-trials'), anchor: ActorTrialIdentity, offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('actor-trial-feedback'), anchor: ActorTrialIdentity, id: z.uuid(), note: z.string().trim().min(1).max(400) }),
+  z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48), includeHistory: z.boolean().optional() }),
+  z.strictObject({ type: z.literal('variant-groups'), ids: z.array(z.uuid()).min(1).max(48), purpose: VariantPurpose }),
   z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
+  z.strictObject({ type: z.literal('actor-undo'), receipt: z.uuid() }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
   z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
     relativePath: FileIdentity.relativePath.optional(), sourceVersion: FileIdentity.sourceVersion.optional() }),
@@ -103,14 +349,16 @@ export function shelfApproval(card: ArsenalCard, source: ArsenalCard['source']) 
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const ArsenalProfileSchema = z.strictObject({
-  kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), total: z.int().positive(),
+  kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), recordedAssignment: z.literal(true).optional(),
+  selectedAssignmentVerified: z.literal(true).optional(), total: z.int().positive(),
+  purpose: z.enum(['same','variant']).optional(), rankingBasis: z.enum(['exact-selected-first','different-author-name-first']).optional(),
   items: z.array(Candidate.extend({ variant: z.string(), parts: z.array(z.string()).optional() })).max(24),
   next: z.int().nonnegative().nullable(),
 });
 export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
 export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
 const LibraryMediaKind = z.enum(['video', 'audio', 'psd', 'sequence']);
-export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind,
+export const LibraryMediaItem = z.object({ ...FileIdentity, availability: SourceAvailability.optional(), kind: LibraryMediaKind,
   related: z.array(FileIdentity.relativePath).max(8).optional(), sequence: ImageSequenceSummary.optional() });
 const PsdPreview = z.object({
   layers: z.array(z.object({
@@ -125,7 +373,17 @@ const MediaPreviewFrame = z.union([
   z.strictObject({ webpBase64: z.base64(), durationMs: z.number().positive() }),
 ]);
 export type MediaPreviewFrame = z.infer<typeof MediaPreviewFrame>;
+export const LibraryVideoEvidenceSchema = z.strictObject({
+  range: z.strictObject({ startMs: z.number().nonnegative(), endMs: z.number().positive() })
+    .refine(range => range.endMs > range.startMs),
+  hasAudio: z.boolean(),
+  alphaTagged: z.boolean().optional(),
+  sample: z.strictObject({ pixels: z.int().positive(), transparent: z.int().nonnegative(), translucent: z.int().nonnegative(),
+    greenDominantOpaque: z.int().nonnegative() }).optional(),
+});
 export const LibraryMediaPreview = z.object({
+  audioSourceVersion: z.string().min(1).max(256).optional(),
+  videoSourceVersion: z.string().min(1).max(256).optional(), videoEvidence: LibraryVideoEvidenceSchema.optional(),
   animatedImage: z.enum(['apng', 'webp']).optional(),
   playCount: z.int().nonnegative().optional(),
   motionFrames: z.array(MediaPreviewFrame).min(1).max(120).optional(),
@@ -142,26 +400,33 @@ const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.
   visualRemaining: z.int().nonnegative().nullable().optional() });
 export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), verifyAudio: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
+  z.strictObject({ kind: z.literal('inspection-handoff'), batchId: z.uuid(), coverId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
-    includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
-  z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1) }).refine(oneTimeline),
+    includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional(), purpose: z.enum(['same','variant']).optional() }),
+  z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('motion-stop') }),
-  z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
+  z.strictObject({ kind: z.literal('visual'), pathFilter: z.string().trim().max(260).optional(), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
     aspect: LibraryAspectSchema.optional(),
+    contrast: z.array(LibraryVisualContrastSchema).min(2).max(8).optional(),
+    references: z.array(LibraryPictureReferenceSchema).min(1).max(8).optional(), historyGuard: z.literal(true).optional(),
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
-    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference)),
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && (op.reference || op.historyGuard)) && (!op.references || (!op.pixels && !op.reference && !op.aspect && !op.contrast &&
+      op.references.some(row => !row.avoid) && new Set(op.references.map(row => row.aspect + ':' + !!row.avoid)).size === op.references.length)) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
+      op.contrast.some(row => !row.avoid) && op.contrast.some(row => row.avoid)))),
   z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
-  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
-  z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(),
-    preservePreview: z.literal(true).optional(), scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && op.includeLibrary)),
-  z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
+  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional(), historyGuard: z.literal(true).optional() }),
+  z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistorySourceSchema).max(112) }),
+  z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), pathFilter: z.string().trim().max(260).optional(), exactName: z.literal(true).optional(), includeLibrary: z.boolean().optional(),
+    preservePreview: z.literal(true).optional(), scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && (op.includeLibrary || op.exactName)) && (!op.exactName || !!op.search.trim())),
+  z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional(), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: FlaFrameIntervalSchema.optional() }),
@@ -185,7 +450,7 @@ const Prepared = z.discriminatedUnion('mode', [
 ]);
 const extent = { width: z.number().positive(), height: z.number().positive() };
 const Rehearsal = z.strictObject({
-  kind: z.literal('rehearsal'), sequenceId: z.uuid(), fps: z.number().positive(), canvas: z.strictObject(extent),
+  kind: z.literal('rehearsal'), receipt: z.enum(['recorded','unavailable']).optional(), sequenceId: z.uuid(), fps: z.number().positive(), canvas: z.strictObject(extent),
   frames: z.array(z.strictObject({
     frameIndex: z.int().nonnegative(), x: z.number(), y: z.number(), ...extent, pngBase64: z.base64(),
   })).nonempty(),
@@ -194,30 +459,42 @@ export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
 const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape.frameCount,
   durationMs: LibraryMediaPreview.shape.durationMs, playCount: LibraryMediaPreview.shape.playCount,
   animatedImage: LibraryMediaPreview.shape.animatedImage };
+export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
+  'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
-  ArsenalProfileSchema, Rehearsal,
+  ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
+  z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
     agentAccess: AgentAccess.extend({ inherited: z.boolean() }).optional(),
     agentPreview: z.enum(['allowed', 'blocked', 'inherited']).optional(),
+    variants: ArsenalVariantComparisonSchema.optional(),
     impact: z.array(z.strictObject({ id: z.uuid(), cards: z.int().positive(), confirmed: z.int().nonnegative(),
-      sourceSha256: z.hash('sha256').optional() })).max(48).optional(),
+      sourceSha256: z.hash('sha256').optional(), identityConflict: z.literal(true).optional(),
+      actorHistory: z.array(ArsenalActorCorrectionSchema).max(16).optional(), actorHistoryOmitted: z.int().nonnegative().optional() })).max(48).optional(),
+    actorUndo: z.uuid().optional(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
-    filters: z.array(ArsenalFilterSchema).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
+    filters: z.array(ArsenalFilterSchema).optional(), taxonomy: z.array(ArsenalTaxonomyMappingSchema).max(128).optional(),
+    expansions: z.array(z.string().max(80)).max(128).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
+    modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
+    limitations: z.array(LibraryVisualLimitationSchema).optional(),
+    partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
   z.strictObject({ kind: z.literal('editable-svg'), svg: z.string().min(1).max(1_000_000), sourceVersion: FileIdentity.sourceVersion }),
   z.strictObject({ kind: z.literal('thumbnail'), ...CoverData }),
-  z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
+  ArsenalInspectionHandoffSchema,
+  z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistoryCheckSchema).max(112) }),
+  z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
-  z.strictObject({ kind: z.literal('companion'), ...CoverData }),
+  z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;

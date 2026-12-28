@@ -108,7 +108,8 @@ export class ExportQueue {
     private readonly onPriority?: () => void,
     private readonly processDelivery?: DeliveryProcessor,
     private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>,
-    private readonly readReviewMedia?: FFmpegAdapter['readDeliveryReviewMedia']) {}
+    private readonly readReviewMedia?: FFmpegAdapter['readDeliveryReviewMedia'],
+    private readonly onForegroundActivity?: (active: boolean) => void) {}
 
   async open() {
     const index = await this.store.load();
@@ -858,6 +859,7 @@ export class ExportQueue {
     const id = item.jobId;
     const current: Current = { id };
     this.current = current;
+    this.onForegroundActivity?.(true);
     let retry = false;
     try {
       const started = await this.change(index => {
@@ -988,7 +990,7 @@ export class ExportQueue {
       });
     } finally {
       await this.pending;
-      try { await this.release(id); } finally { this.current = undefined; }
+      try { await this.release(id); } finally { this.current = undefined; this.onForegroundActivity?.(false); }
       this.wake(retry ? 750 : 0);
     }
   }

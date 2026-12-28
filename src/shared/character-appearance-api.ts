@@ -5,6 +5,7 @@ export const CharacterAppearanceShape = {
   characterId: z.uuid(),
   rigAppearance: z.enum(['whole', 'restore']).optional(),
   rigDonorId: z.uuid().optional(),
+  requireCompletePerformance: z.boolean().optional(),
   rigSupplement: z.strictObject({ partIds: z.array(z.uuid()).max(128),
     hidePartIds: z.array(z.uuid()).max(128).optional(), jointIds: z.array(z.uuid()).min(1).max(128).optional() })
     .refine(input => input.jointIds ? !input.partIds.length && !input.hidePartIds?.length : input.partIds.length > 0).optional(),
@@ -55,6 +56,7 @@ export const ExternalAppearancePlanResponseSchema = z.union([failure, z.strictOb
   affectedLayers: z.number(), overriddenLayers: z.number(), retainedFrozenLayers: z.number(), templateCount: z.number(),
   legacyFaces: z.array(z.strictObject({ sourceAssetId: z.uuid(), labels: z.array(z.string()), selection: z.string().nullable() })),
   hasChanges: z.boolean(),
+  completePerformanceProblems: z.array(z.string()).optional(),
   skippedLayers: z.array(z.strictObject({ layerId: z.uuid(), name: z.string(), reason: z.string() })).optional(),
   performance: z.strictObject({ pausedTracks: z.number(), pausedActions: z.number(), restoredTracks: z.number(),
     restoredActions: z.number(), pausedAttachments: z.number(), retainedAttachments: z.number(),

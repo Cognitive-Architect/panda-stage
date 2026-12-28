@@ -68,9 +68,42 @@ export const DirectorPreferencePatchSchema = z.strictObject({
   editing: z.strictObject({ tailMs: DirectorStyleSchema.shape.tailMs }).optional(),
 });
 export type DirectorPreferencePatch = z.infer<typeof DirectorPreferencePatchSchema>;
+export const DirectorPreferenceScopeSchema = z.enum(['personal', 'series', 'episode']);
+export type DirectorPreferenceScope = z.infer<typeof DirectorPreferenceScopeSchema>;
+const InactivePreferenceStateSchema = z.enum(['stopped', 'withdrawn']);
+const inactivePreferences = z.partialRecord(DirectorPreferenceFamilySchema, InactivePreferenceStateSchema);
 export const DirectorSavedPreferencesSchema = z.strictObject({
   personal: DirectorPreferencePatchSchema.optional(), series: DirectorPreferencePatchSchema.optional(), episode: DirectorPreferencePatchSchema.optional(),
+  // Missing activity metadata is the original explicitly approved state.
+  inactive: z.partialRecord(DirectorPreferenceScopeSchema, inactivePreferences).optional(),
+}).superRefine((saved, context) => {
+  for (const scope of DirectorPreferenceScopeSchema.options) {
+    for (const family of DirectorPreferenceFamilySchema.options) {
+      if (saved.inactive?.[scope]?.[family] && !saved[scope]?.[family])
+        context.addIssue({ code: 'custom', path: ['inactive', scope, family], message: 'An inactive state needs its retained preference.' });
+    }
+  }
 });
+export type DirectorSavedPreferences = z.infer<typeof DirectorSavedPreferencesSchema>;
+export const DirectorPreferenceBackupSchema = z.strictObject({
+  format: z.literal('director-preference'), version: z.literal(1), projectId: z.uuid(),
+  scope: DirectorPreferenceScopeSchema, family: DirectorPreferenceFamilySchema,
+  values: DirectorPreferencePatchSchema, state: z.enum(['active', 'stopped', 'withdrawn']),
+}).refine(row => row.values[row.family] !== undefined &&
+  Object.values(row.values).filter(value => value !== undefined).length === 1, 'A backup contains exactly one family.');
+export type DirectorPreferenceBackup = z.infer<typeof DirectorPreferenceBackupSchema>;
+const preferenceTarget = { scope: DirectorPreferenceScopeSchema, family: DirectorPreferenceFamilySchema };
+export const DirectorPreferenceEditSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('correct'), ...preferenceTarget, values: DirectorPreferencePatchSchema }),
+  z.strictObject({ kind: z.literal('stop'), ...preferenceTarget }),
+  z.strictObject({ kind: z.literal('resume'), ...preferenceTarget }),
+  z.strictObject({ kind: z.literal('withdraw'), ...preferenceTarget }),
+  z.strictObject({ kind: z.literal('recognize'), ...preferenceTarget }),
+  z.strictObject({ kind: z.literal('delete'), ...preferenceTarget }),
+  z.strictObject({ kind: z.literal('narrow'), ...preferenceTarget, to: DirectorPreferenceScopeSchema }),
+  z.strictObject({ kind: z.literal('restore'), ...preferenceTarget, backup: DirectorPreferenceBackupSchema }),
+]);
+export type DirectorPreferenceEdit = z.infer<typeof DirectorPreferenceEditSchema>;
 export const ScopedDirectorPreferencesSchema = z.strictObject({
   baseStyle: z.enum(['selected', 'inherit']).optional(),
   current: DirectorPreferencePatchSchema.optional(),

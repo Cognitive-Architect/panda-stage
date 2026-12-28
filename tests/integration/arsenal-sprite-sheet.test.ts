@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import * as fsPromises from 'node:fs/promises';
+import * as windowsVolume from '../../src/main/services/windows-volume';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
 import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
@@ -13,6 +15,11 @@ import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-she
 import { executeDesktopAssetImport } from '../../src/renderer/shell/desktopAutomationAssetImport';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 
 const grid = { columns: 2, rows: 2, margin: 1, spacing: 1 };
 const relativePath = '灯花.png';
@@ -29,13 +36,13 @@ function sheet() {
   return encodeRgbaPng({ width, height, data });
 }
 
-async function cut(root: string, layout = grid, offset = 0, limit = 256) {
+async function cut(root: string, layout = grid, offset = 0, limit = 256, atlasAction?: string, mayPreview?: (source: string) => boolean) {
   const expectedSource = selectedSourceVersion(await lstat(path.join(root, relativePath), { bigint: true }));
   const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates: [
-    { root, relativePath, expectedSource, sequence: { sheet: layout, offset, limit } },
+    { root, relativePath, expectedSource, sequence: { sheet: layout, offset, limit, ...(atlasAction && { atlasAction }) } },
   ] });
   if (command.name !== 'library.preview') throw Error('Expected preview');
-  const response = await previewDesktopLibrary(command, undefined, new AbortController().signal);
+  const response = await previewDesktopLibrary(command, undefined, new AbortController().signal, undefined, undefined, undefined, mayPreview);
   if (!response.ok) throw Error(response.message);
   return (response.data.results as { status: string; nextCommand: { params: { paths: string[];
     imageSequence: { sheet: typeof grid; frames: { number: number; relativePath: string; sourceVersion: string }[] } } } }[])[0]!;
@@ -58,6 +65,112 @@ it('previews only the requested grid cells, excluding margins and gaps, without 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it('reads an adjacent Pixi action table against the exact grid, preserving repeated cells and explicit invalid actions', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-atlas-actions-')));
+  try {
+    await writeFile(path.join(root, relativePath), sheet());
+    const frame = (x: number, y: number) => ({ frame: { x, y, w: 8, h: 6 }, rotated: false, trimmed: false });
+    const table = { meta: { image: relativePath }, frames: { a: frame(1, 1), b: frame(10, 1), c: frame(1, 8), d: frame(10, 8) },
+      animations: { blink: ['d', 'b', 'd'], wrong: ['d', 'missing'] } };
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify(table));
+    expect(await cut(root)).toMatchObject({ sequence: { atlas: { actions: [
+      { name: 'blink', count: 3, missing: 0 }, { name: 'wrong', count: 2, missing: 1 },
+    ] } } });
+    const picked = await cut(root, grid, 0, 256, 'blink');
+    expect(picked).toMatchObject({ sequence: { atlas: { selected: 'blink' }, frames: [
+      { number: 4 }, { number: 2 }, { number: 4 },
+    ] }, nextCommand: { params: { imageSequence: { frames: [{ number: 4 }, { number: 2 }, { number: 4 }] } } } });
+    const wrong = await cut(root, grid, 0, 256, 'wrong');
+    expect(wrong).toMatchObject({ sequence: { atlas: { issue: 'invalid-action' },
+      frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] } });
+    expect(wrong.nextCommand).toBeUndefined();
+    const denied = await cut(root, grid, 0, 256, 'blink', source => !source.endsWith('.json'));
+    expect(denied).toMatchObject({ sequence: { atlas: { issue: 'table-unavailable', actions: [] } } });
+    expect(denied.nextCommand).toBeUndefined();
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify({ ...table, frames: {
+      ...table.frames, d: { ...table.frames.d, rotated: 'true' },
+    } }));
+    expect(await cut(root, grid, 0, 256, 'blink')).toMatchObject({ sequence: { atlas: { issue: 'invalid-action' } } });
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.preview', candidates: [
+      { root, relativePath, sequence: { atlasAction: 'blink' } },
+    ] }).success).toBe(false);
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify({ ...table, meta: { image: 'other.png' } }));
+    expect(await cut(root)).toMatchObject({ sequence: { atlas: { issue: 'unmatched-table' } } });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('does not open an atlas after availability revocation and does not publish a replaced action table', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-atlas-authority-')));
+  const source = path.join(root, relativePath), sidecar = path.join(root, '灯花.json');
+  await writeFile(source, sheet());
+  const frame = (x: number, y: number) => ({ frame: { x, y, w: 8, h: 6 }, rotated: false, trimmed: false });
+  const table = { meta: { image: relativePath }, frames: { a: frame(1, 1), d: frame(10, 8) }, animations: { blink: ['d', 'a', 'd'] } };
+  await writeFile(sidecar, JSON.stringify(table));
+  const actualAvailability = windowsVolume.queryWindowsFileAvailability;
+  const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+  const opened = vi.mocked(fsPromises.open);
+  opened.mockClear();
+  let allowed = true;
+  try {
+    // Revoke a table read while its genuine availability await is in flight.
+    // The PNG remains separately available; no table handle may be opened.
+    probe.mockImplementation(async (...args) => {
+      if (args[0] === sidecar) allowed = false;
+      return actualAvailability(...args);
+    });
+    const revoked = await cut(root, grid, 0, 256, 'blink', file => file !== sidecar || allowed);
+    expect(revoked).toMatchObject({ status: 'ready', sequence: { atlas: { actions: [], issue: 'table-unavailable' },
+      frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] } });
+    expect(revoked.nextCommand).toBeUndefined();
+    expect(opened.mock.calls.some(([file]) => file === sidecar)).toBe(false);
+    allowed = true;
+    const later = path.join(root, 'later.png');
+    await writeFile(later, sheet());
+    const expectedSource = selectedSourceVersion(await lstat(source, { bigint: true }));
+    const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates: [
+      { root, relativePath, expectedSource, sequence: { sheet: grid, atlasAction: 'blink' } },
+      { root, relativePath: 'later.png', expectedSource: selectedSourceVersion(await lstat(later, { bigint: true })), sequence: { sheet: grid } },
+    ] });
+    if (command.name !== 'library.preview') throw Error('Expected preview');
+    let replaced = false;
+    probe.mockImplementation(async (...args) => {
+      if (args[0] === later && !replaced) {
+        replaced = true;
+        await writeFile(sidecar, JSON.stringify({ ...table, animations: { blink: ['a'] } }));
+      }
+      return actualAvailability(...args);
+    });
+    const response = await previewDesktopLibrary(command, undefined, new AbortController().signal);
+    expect(replaced).toBe(true);
+    expect(response).toMatchObject({ ok: true, data: { results: [
+      { status: 'ready', sequence: { atlas: { actions: [], issue: 'table-unavailable' },
+        frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] } },
+      { status: 'ready', sequence: { frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] },
+        nextCommand: { name: 'asset.import' } },
+    ] } });
+    if (!response.ok) throw Error(response.message);
+    expect((response.data.results as object[])[0]).not.toHaveProperty('nextCommand');
+    probe.mockImplementation(actualAvailability);
+    expect(await cut(root, grid, 0, 256, 'blink')).toMatchObject({ sequence: { atlas: { selected: 'blink' }, frames: [{ number: 1 }] } });
+    // Agent L2 authorization can be revoked after the first row settles. A
+    // separately requested ordinary manual grid must still remain usable.
+    const ordinary = { ...command, candidates: [{ ...command.candidates[0]!, sequence: { sheet: grid } }, command.candidates[1]!] };
+    let levelTwo = true;
+    probe.mockImplementation(async (...args) => {
+      if (args[0] === later) levelTwo = false;
+      return actualAvailability(...args);
+    });
+    const downgraded = await previewDesktopLibrary(ordinary, undefined, new AbortController().signal, undefined, undefined, undefined,
+      () => true, () => levelTwo);
+    expect(downgraded).toMatchObject({ ok: true, data: { results: [
+      { status: 'ready', sequence: { atlas: { actions: [], issue: 'table-unavailable' },
+        frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] },
+        nextCommand: { name: 'asset.import', params: { imageSequence: { frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] } } } },
+      { status: 'ready', nextCommand: { name: 'asset.import' } },
+    ] } });
+  } finally { opened.mockClear(); probe.mockRestore(); await rm(root, { recursive: true, force: true }); }
+});
+
 it('places the selected cells in the requested order and keeps alpha and the crop after the source disappears', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-sheet-in-')));
   try {
@@ -71,7 +184,12 @@ it('places the selected cells in the requested order and keeps alpha and the cro
     }), snapshot);
     const file = path.join(root, relativePath);
     await writeFile(file, sheet());
+    const frame = (x: number, y: number) => ({ frame: { x, y, w: 8, h: 6 }, rotated: false, trimmed: false });
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify({ meta: { image: relativePath },
+      frames: { a: frame(1, 1), b: frame(10, 1), c: frame(1, 8), d: frame(10, 8) },
+      animations: { blink: ['d', 'b', 'd'] } }));
     const { imageSequence } = (await cut(root)).nextCommand.params;
+    const picked = (await cut(root, grid, 0, 256, 'blink')).nextCommand.params.imageSequence.frames;
     const frames = imageSequence.frames;
     const session = { sessionId: randomUUID(), projectId: project.id, instanceId: store.getProjectInstanceId() };
     const submit = async (order: typeof frames) => {
@@ -90,7 +208,7 @@ it('places the selected cells in the requested order and keeps alpha and the cro
     expect((await submit([first, { ...first, relativePath: '../灯花.png' }])).ok).toBe(false);
     expect((await submit([{ ...first, sourceVersion: 'stale' }])).ok).toBe(false);
     expect(store.getSnapshot()!.project).toEqual(project);
-    const added = await submit([frames[3]!, frames[1]!, frames[3]!]);
+    const added = await submit(picked);
     expect(added).toMatchObject({ ok: true, data: { editorSynced: true, allSucceeded: true,
       layerId: expect.any(String), results: [{ status: 'imported' }, { status: 'imported' }, { status: 'duplicate' }] } });
     const saved = store.getSnapshot()!.project;

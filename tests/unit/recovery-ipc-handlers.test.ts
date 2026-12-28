@@ -94,6 +94,7 @@ describe('recovery IPC handlers', () => {
       IPC_CHANNELS.AUTOSAVE_UPDATE,
       IPC_CHANNELS.AUTOSAVE_UPDATE_SHOTS,
       IPC_CHANNELS.AUTOSAVE_STOP,
+      IPC_CHANNELS.RECOVERY_HISTORICAL_NOTES,
       IPC_CHANNELS.RECOVERY_COPY_PROTECTED,
       IPC_CHANNELS.RECOVERY_DETECT,
       IPC_CHANNELS.RECOVERY_RESTORE,
@@ -103,6 +104,28 @@ describe('recovery IPC handlers', () => {
 
     remove();
     expect(electronMocks.handlers.size).toBe(0);
+  });
+
+  it('reads historical notes only through trusted, exact read-only recovery and excludes active snapshots', async () => {
+    const services = dependencies();
+    const request = { projectRoot, projectId: project.id, savedAtMs: 123,
+      recoveryFilePath: projectRoot + '/recovery/test.json', snapshotSha256: 'a'.repeat(64) };
+    const read = vi.fn().mockResolvedValue([]);
+    const active = vi.fn().mockReturnValue(new Set());
+    services.projectService.openReadOnly = vi.fn().mockResolvedValue({ project });
+    services.recoveryService.readHistoricalNotes = read;
+    services.autosaveService.getSessionWrittenRecoveryFileNames = active;
+    registerRecoveryIpcHandlers({ getMainWindow: () => mainWindow(), coordinator: new ProjectOperationCoordinator(), ...services });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_HISTORICAL_NOTES)!;
+    await expect(handler(event(43), request)).rejects.toThrow();
+    await expect(handler(event(), { ...request, snapshotSha256: 'bad' })).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+    await expect(handler(event(), request)).resolves.toEqual({ ok: true, notes: [] });
+    expect(read).toHaveBeenCalledExactlyOnceWith(request, project);
+    active.mockReturnValue(new Set(['test.json']));
+    await expect(handler(event(), request)).resolves.toMatchObject({ ok: false, error: { code: 'RECOVERY_CONTEXT_CHANGED' } });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(services.projectService.open).not.toHaveBeenCalled();
   });
 
   it.each([

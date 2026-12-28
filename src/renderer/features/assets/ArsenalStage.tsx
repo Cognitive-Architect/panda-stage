@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
+import type { TrialDestination } from './arsenalDrag';
+import { formatTimecode } from '../timeline/timeGeometry';
 import type { FlaLibraryClip } from '../../../shared/fla-library-api';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
 import type { CameraView } from '../../../domain/camera-projection';
@@ -18,10 +20,10 @@ export type ShotTrial = {
 
 type Mode = StagePreview['modes'][number];
 export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, message, modeOptions, onPlace, onClose, onStep,
-  invoke, preview, onSeek, mode, onMode, range, onRange }: {
+  invoke, preview, onSeek, mode, onMode, range, onRange, destination, incompatible = false }: {
   range?: FlaLibraryClip; onRange(value?: FlaLibraryClip): void;
   shot: ShotTrial; size: StageSize; label: string; invoke: Invoke; preview?: StagePreview; fullscreen?: boolean;
-  busy: boolean; locked: boolean; message?: string; modeOptions: ReactNode;
+  busy: boolean; locked: boolean; message?: string; modeOptions: ReactNode; destination?: TrialDestination; incompatible?: boolean;
   onSeek(index: number): void; mode: Mode; onMode(mode: Mode): void;
   onPlace(box: TrialBox): void; onClose?(): void; onStep(delta: number): void;
 }) {
@@ -46,7 +48,10 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
   const index = clip ? playback.position : preview?.target.selectedFrameIndex ?? 0;
   const seek = clip ? playback.seek : onSeek;
   const playLabel = pending ? '取消试播' : playing ? '暂停试播' : '试播逐帧动画';
-  const status = message || playback.message;
+  const part = destination?.kind === 'part' ? destination : undefined;
+  const timeline = destination?.kind === 'timeline' ? destination : undefined;
+  const operation = part ? (part.autoKey ? '部件换件点' : '替换实例部件') : timeline ? '插入片段' : '镜头试摆';
+  const status = message || playback.message || (incompatible && preview ? '此候选没有适合该目标的采用方式。' : '');
   useLayoutEffect(() => {
     dialog.current?.focus({ preventScroll: true });
     const el = viewport.current;
@@ -64,13 +69,13 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
   }
   function drag(event: PointerEvent<HTMLDivElement>) {
     const origin = offset.current;
-    if (origin?.pointer !== event.pointerId || locked) return;
+    if (origin?.pointer !== event.pointerId || locked || part || timeline) return;
     const at = pointer(event);
     setPosition({ x: Math.max(0, Math.min(size.width, at.x - origin.x)),
       y: Math.max(0, Math.min(size.height, at.y - origin.y)) });
   }
   const content = <div className="arsenal-preview arsenal-stage" ref={dialog} role="dialog" aria-modal="true" tabIndex={-1}
-    aria-label="镜头试摆" onKeyDown={event => {
+    aria-label={operation} onKeyDown={event => {
       event.stopPropagation();
       if (event.key === 'Tab') return trapDialogTabKey(dialog.current, event);
       if (event.key === 'Escape') { event.preventDefault(); onClose?.(); return; }
@@ -81,7 +86,7 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
       }
     }}>
     <div className="arsenal-preview-tools">
-      <strong title={shot.name}>{shot.name}</strong>
+      <strong title={shot.name}>{shot.name} · {operation}{timeline ? ` · ${formatTimecode(timeline.timeMs)}` : part ? ` · ${part.label}${part.autoKey ? " · " + formatTimecode(part.timeMs) : ""}` : ""}</strong>
       <IconButton aria-label="上一个候选" title="上一个候选 ←" variant="secondary" disabled={locked}
         icon={<ChevronLeft size={16} />} onClick={() => onStep(-1)} />
       <span className="arsenal-caption" title={label}>{label}</span>
@@ -92,7 +97,7 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
     <div className="arsenal-viewport" data-bg="dark" ref={viewport}>
       <div className="arsenal-stage-board" style={canvas}
         onPointerDown={event => {
-          if (locked || event.button !== 0 || !event.isPrimary) return;
+          if (locked || part || timeline || event.button !== 0 || !event.isPrimary) return;
           event.currentTarget.setPointerCapture(event.pointerId);
           const at = pointer(event);
           const hit = event.target !== event.currentTarget;
@@ -108,10 +113,11 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
         onLostPointerCapture={() => { offset.current = null; }}
         onWheel={event => {
           event.stopPropagation();
-          if (!locked) setPercent(value => Math.min(200, Math.max(5, value - 5 * Math.sign(event.deltaY))));
+          if (!locked && !part && !timeline) setPercent(value => Math.min(200, Math.max(5, value - 5 * Math.sign(event.deltaY))));
         }}>
-        <img alt="试摆背景" draggable={false} src={background} />
-        {png && <img alt="试摆候选" draggable={false} src={'data:image/png;base64,' + png}
+        {timeline ? <p className="arsenal-timeline-drop-time">时间轴落点 {formatTimecode(timeline.timeMs)} · 按原生默认位置入镜</p> : <img alt="试摆背景" draggable={false} src={background} />}
+        {part && <span className="arsenal-part-drop-marker" style={{ left: part.point.x / size.width * 100 + '%', top: part.point.y / size.height * 100 + '%' }}>换件目标</span>}
+        {png && !part && !timeline && <img alt="试摆候选" draggable={false} src={'data:image/png;base64,' + png}
           onLoad={event => {
             if (!sample) setExtent({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
           }}
@@ -121,11 +127,12 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
       </div>
     </div>
     <div className="arsenal-preview-tools">
+      {part || timeline ? png && <img className="arsenal-part-drop-candidate" alt={part ? '待换入的原生元件' : '待插入的动画片段'} src={'data:image/png;base64,' + png} /> : <>
       <input aria-label="试摆大小" type="range" min="5" max="200" value={percent} disabled={locked}
         onChange={event => setPercent(event.target.valueAsNumber)} />
       <output>{percent}%</output>
       <IconButton aria-label="重置试摆" title="重置试摆" variant="secondary" disabled={locked}
-        icon={<RotateCcw size={16} />} onClick={() => { setPosition(center); setPercent(65); }} />
+        icon={<RotateCcw size={16} />} onClick={() => { setPosition(center); setPercent(65); }} /></>}
       {status && <span role={busy || pending ? 'status' : 'alert'}>{status}</span>}
       {sequence && preview && preview.target.frameCount > 1 &&
         <ArsenalFrameClip preview={preview} value={range} onChange={onRange} onSeek={onSeek} disabled={busy || pending} />}
@@ -144,7 +151,7 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
         onMode(next);
         if (sample && next === 'snapshot') onSeek(sample.frameIndex);
       }}>{modeOptions}</select>}
-      <Button aria-label="采用试摆" disabled={busy || pending || !preview || invalid} onClick={() => onPlace({ position, fit })}>放入镜头</Button>
+      <Button aria-label="采用试摆" disabled={busy || pending || !preview || invalid || incompatible} onClick={() => onPlace({ position, fit })}>{part ? '确认换件' : timeline ? '插入片段' : '放入镜头'}</Button>
     </div>
   </div>;
   return fullscreen ? createPortal(<div className="arsenal-screen">{content}</div>, document.body) : content;

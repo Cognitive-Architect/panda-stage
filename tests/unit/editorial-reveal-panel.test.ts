@@ -73,3 +73,66 @@ it('maps two explicit old-sequence clues to new-scene slots and previews, cancel
     expect(editorProjectStore.undo()).toBe(true);expect(editorProjectStore.getSnapshot()!.project).toEqual(snapshot.project);
   }finally{await act(()=>root.unmount());host.remove();vi.unstubAllGlobals();editorProjectStore.clear();}
 });
+
+it('switches to an exact actor and occurrence as-of rehearsal context without showing future author notes', async () => {
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID(), otherOccurrence = crypto.randomUUID(),
+    clueId = crypto.randomUUID(), cueId = crypto.randomUUID(), otherRole = crypto.randomUUID(), otherVoice = crypto.randomUUID();
+  const point = (sourceTimeMs: number) => ({ kind: 'frame' as const, occurrenceId, shotId: IDS.shot, sourceTimeMs });
+  const source = buildProject();
+  const withOther = { ...source, characters: [...source.characters,
+    { ...source.characters[0]!, id: otherRole, name: '导演正在标记的人物', defaultVoiceProfileId: otherVoice }],
+    voiceProfiles: [...source.voiceProfiles, { ...source.voiceProfiles[0]!, id: otherVoice, characterId: otherRole }],
+  };
+  const project = saveEditorialReveal(saveEditorialSequence(withOther, { id: sequenceId, name: '正片', occurrences: [
+    { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 },
+    { id: otherOccurrence, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 },
+  ], subtitleCues: [{ id: cueId, text: '另段待编辑字幕', startMs: 1100, endMs: 1200 }] }), sequenceId, { id: clueId, name: '未来秘密名称', happens: point(100), audienceTargetMs: 700,
+    knowledge: [{ kind: 'character', characterId: IDS.character, state: 'unaware', at: point(200), note: '独白私密说明' },
+      { kind: 'character', characterId: IDS.character, state: 'saw', at: point(650), note: '未来秘密内容' }], evidence: [], reactions: [] });
+  editorProjectStore.open('knowledge.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const preview = vi.fn(() => true), actions = { preview } as unknown as GenesisScriptActions;
+  try {
+    await act(() => root.render(createElement(GenesisScriptContext.Provider, { value: actions },
+      createElement(EditorialRevealPanel, { snapshot, sequenceId }))));
+    const clueSelect = [...host.querySelectorAll('select')].find(row => [...row.options].some(option => option.value === clueId))!;
+    const change = (field: HTMLInputElement | HTMLSelectElement, value: string) => act(() => {
+      if (field instanceof HTMLInputElement) Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+      else field.value = value;
+      field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+    });
+    const click = (label: string) => act(() => [...host.querySelectorAll('button')].find(row => row.textContent === label)!.click());
+    await change(clueSelect, clueId);
+    const authorOccurrence = () => [...host.querySelectorAll('select')].find(row => [...row.options].some(option => option.value === otherOccurrence))!;
+    const authorSource = () => [...host.querySelectorAll('select')].find(row => [...row.options].some(option => option.value === 'sequence-subtitle:' + cueId))!;
+    const authorActor = () => [...host.querySelectorAll('select')].find(row => [...row.options].some(option => option.value === IDS.character))!;
+    await change(authorOccurrence(), otherOccurrence);
+    await change(authorSource(), 'sequence-subtitle:' + cueId);
+    await change(authorActor(), otherRole);
+    expect(authorActor().value).toBe(otherRole);
+    expect(host.textContent).toContain('未来秘密内容');
+    await click('进入试演时点知情');
+    await change(host.querySelector<HTMLSelectElement>('select[aria-label="试演人物"]')!, IDS.character);
+    await change(host.querySelector<HTMLSelectElement>('select[aria-label="试演镜头引用"]')!, occurrenceId);
+    const time = host.querySelector<HTMLInputElement>('input[aria-label="试演时点"]')!;
+    await change(time, '300');
+    await click('核对该时点知情');
+    expect(host.textContent).toContain('已登记：不知情（此处）');
+    expect(host.textContent).not.toMatch(/未来秘密名称|未来秘密内容|独白私密说明/u);
+    await click('导演停在已登记依据');
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ activeEditorialSequenceId: sequenceId }), IDS.shot,
+      'project', expect.objectContaining({ startTimeMs: 200, startPaused: true }));
+    await change(time, '800');
+    expect(host.textContent).not.toContain('已登记：不知情（此处）');
+    await click('核对该时点知情');
+    expect(host.textContent).toContain('已登记：看见');
+    expect(host.textContent).not.toContain('未来秘密内容');
+    await click('返回导演完整线索');
+    expect(authorActor().value).toBe(otherRole);
+    expect(authorOccurrence().value).toBe(otherOccurrence);
+    expect(authorSource().value).toBe('sequence-subtitle:' + cueId);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear(); }
+});

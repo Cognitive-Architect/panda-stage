@@ -104,3 +104,26 @@ it('captures the current frame on add, keeps the draft local and does not write 
     expect(editorProjectStore.getSnapshot()!.project.arsenalNotes).toBeUndefined();
   } finally { await dispose(); }
 });
+
+it('records a director-declared repair attempt against automatic before/after input fingerprints without overwriting the problem', async () => {
+  const { project } = editArsenalNote(buildProject(), IDS.shot, { kind: 'add', timeMs: 500, category: 'repair', text: '滑步出现' }, 'director');
+  editorProjectStore.open('D:/notes', project);
+  await act(async () => { editorProjectStore.editProject(p => ({ ...p, characters: p.characters.map(character => ({ ...character, name: '修后' })) })); });
+  const { click, dispose } = await mount();
+  try {
+    await click('记录修复尝试');
+    await act(async () => {
+      const input = document.querySelector<HTMLTextAreaElement>('[aria-label=修法说明]')!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '保留支撑再调整');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const result = document.querySelector<HTMLSelectElement>('[aria-label=修复结果]')!;
+      result.value = 'director-confirmed'; result.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click('保存修复尝试');
+    const notes = editorProjectStore.getSnapshot()!.project.arsenalNotes!;
+    expect(notes[0]).toMatchObject({ text: '滑步出现', repairHistory: [{ problem: '滑步出现', solution: '保留支撑再调整', outcome: 'director-confirmed', source: 'director' }] });
+    expect(document.querySelector('dialog')!.textContent).toContain('记录为人工结果，不代表实际画面已复测');
+    editorProjectStore.undo();
+    expect(editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!.repairHistory).toBeUndefined();
+  } finally { await dispose(); }
+});

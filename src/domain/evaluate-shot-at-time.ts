@@ -27,7 +27,7 @@ import type {
 } from './models';
 import type { CharacterPartAttachmentEvent, MouthCueEvent, MouthCueState } from './models/timeline-event';
 import { resolveCharacterPartAttachmentsAtTime } from './character-part-instance';
-import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from './models/animation';
+import { isFlaGraphicDefinition, supportsAnimationFrameSwitch, type ProjectAnimationDefinition } from './models/animation';
 import {
   evaluateFlaVideoClock,
   flaVideoFrameAssetKey,
@@ -482,7 +482,7 @@ function resolveAnimationFrame(
       animationVisible: false,
     };
   }
-  const selectedSample = selectedSourceFrameIndex !== undefined && isFlaGraphicDefinition(animation)
+  const selectedSample = selectedSourceFrameIndex !== undefined && supportsAnimationFrameSwitch(animation)
     ? resolveFlaGraphicPreviewTimeline(animation, true).sampleAtFrameIndex(selectedSourceFrameIndex - animation.source.startFrameIndex)
     : undefined;
   const state = range
@@ -725,7 +725,8 @@ export function evaluateLayerPreTrackState(
     ? findGraphicPlaybackAtTime(events, layer.id, animationSource.animationId, graphicTimeMs)
     : undefined;
   const frameSwitch = !playbackRange && animationSource && events.filter((event) =>
-    event.type === 'graphic-frame' && event.animationId === animationSource.animationId && event.startMs <= graphicTimeMs).at(-1);
+    event.type === 'graphic-frame' && event.animationId === animationSource.animationId &&
+    event.startMs <= (animation?.source.targetKind === 'image-sequence' ? switchTimeMs : graphicTimeMs)).at(-1);
   const initialVisual = animationSource && playbackRange
     ? resolveAnimationFrame(animation, playbackRange.playbackStartMs,
         playbackRange.firstFrame, playbackRange.playback, graphicTimeMs, undefined, playbackRange.range, playbackRange.firstFrame)

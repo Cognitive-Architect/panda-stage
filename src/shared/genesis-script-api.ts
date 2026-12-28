@@ -118,6 +118,57 @@ export const GenesisScriptCommitRequestSchema = AssetImportProjectRequestSchema.
 }).strict();
 
 const Failure = z.object({ ok: z.literal(false), message: z.string(), uncertain: z.boolean().optional() }).strict();
+
+export const GenesisScriptCompareRequestSchema = AssetImportProjectRequestSchema.extend({
+  openInstanceId: z.number().int().positive(), tokenA: Id, tokenB: Id,
+  blockIndex: z.number().int().min(1).max(4000),
+}).strict().refine(row => row.tokenA !== row.tokenB, 'Choose two distinct retained plans.');
+const CompareBinding = z.union([
+  z.strictObject({ kind: z.literal('empty') }),
+  z.strictObject({ kind: z.literal('image'), assetId: Id }),
+  z.strictObject({ kind: z.enum(['graphic', 'animation']), animationId: Id }),
+  z.strictObject({ characterId: Id, expressionId: Id.optional(), mode: z.string() }),
+]);
+const CompareSlot = z.strictObject({
+  kind: z.enum(['background', 'cast', 'prop']), index: z.number().int().nonnegative(),
+  name: z.string().nullable(), selectedName: z.string().nullable(), status: z.string(), selected: CompareBinding.nullable(),
+  provisional: z.boolean(), layerId: Id.nullable(),
+  basis: z.enum(['manual', 'planner']).optional(),
+  actualName: z.string().nullable().optional(), actualAppearanceName: z.string().optional(),
+  placed: z.boolean().optional(), unresolved: z.boolean().optional(), message: z.string().optional(),
+  layout: z.strictObject({ x: z.number().finite(), y: z.number().finite(), scaleX: z.number().finite(), scaleY: z.number().finite(),
+    rotationDeg: z.number().finite(), flipX: z.boolean(), zIndex: z.number().int().nonnegative() }).nullable(),
+  sourceSize: z.strictObject({ width: z.number().positive(), height: z.number().positive(), basis: z.literal('registered-image') }).nullable(),
+  alternatives: z.strictObject({ basis: z.literal('registered-candidates'),
+    message: z.string().optional(), candidateCount: z.number().int().nonnegative(),
+    candidates: z.array(z.strictObject({ name: z.string(), ref: CompareBinding })).max(6),
+    options: z.array(z.strictObject({ kind: z.enum(['borrow', 'adapt', 'supply']),
+      basis: z.string(), work: z.string(), risk: z.string() })).max(3),
+  }).optional(),
+});
+const CompareSide = z.strictObject({ shotName: z.string(), included: z.boolean(), applicable: z.boolean(),
+  templateId: Id.optional(), planHasIssues: z.boolean(),
+  parseIssues: z.array(z.strictObject({ code: z.string(), message: z.string(), blockIndex: z.number().int().optional() })),
+  durationMs: z.number().nonnegative(), slots: z.array(CompareSlot),
+  sceneIssues: z.array(z.strictObject({ severity: z.enum(['warning','error']), scope: z.string(), itemIndex: z.number().int().nonnegative().optional(), message: z.string() })),
+  dialogueIssues: z.array(z.strictObject({ ordinal: z.number().int().positive(), status: z.string(), issueCode: z.string().nullable() })),
+  performanceIssues: z.array(z.strictObject({ action: z.string().nullable(), status: z.string(), issueCode: z.string().nullable() })),
+  directorStyle: z.string().nullable(),
+  cameraKeys: z.array(z.strictObject({ timeMs: z.number().nonnegative(), zoom: z.number().finite(), centerX: z.number().finite(), centerY: z.number().finite() })),
+  trial: z.strictObject({ shotId: Id, timeMs: z.literal(0),
+    camera: z.strictObject({ centerX: z.number().finite(), centerY: z.number().finite(), zoom: z.literal(1), rotationDeg: z.literal(0) }),
+    overlaps: z.array(z.strictObject({ foreground: z.string(), behind: z.string() })).max(32),
+    geometryIncomplete: z.boolean(),
+  }).optional(),
+});
+export const GenesisScriptCompareResponseSchema = z.discriminatedUnion('ok', [
+  Failure, z.strictObject({ ok: z.literal(true), tokenA: Id, tokenB: Id, blockIndex: z.number().int().positive(),
+    a: CompareSide, b: CompareSide, risk: z.literal('unknown'), cost: z.literal('unknown'),
+    pixelsChecked: z.literal(false), mediaFilesChecked: z.literal(false), changed: z.literal(false) }),
+]);
+export type GenesisScriptCompareRequest = z.infer<typeof GenesisScriptCompareRequestSchema>;
+export type GenesisScriptCompareResponse = z.infer<typeof GenesisScriptCompareResponseSchema>;
+
 // The structured plan is produced exclusively by the trusted Main planner.
 // Only the outer envelope crosses back into Main for confirmation.
 const ReadonlyScriptPlan = z.custom<ScriptPerformancePlan>(value =>

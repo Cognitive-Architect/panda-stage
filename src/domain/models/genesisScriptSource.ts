@@ -42,6 +42,14 @@ const ScriptShotBaselineSchema = z.object({
   durationMs: TimeSchema,
   scriptDurationMs: TimeSchema.nullable().optional(),
   stagingIntent: z.string(),
+  // Historical planner receipt, not a live material assignment or approval.
+  creationMaterialSelection: z.array(z.strictObject({
+    kind: z.enum(['background', 'cast', 'prop']), index: z.number().int().nonnegative(),
+    requested: z.string(), selectedName: z.string().nullable(), basis: z.enum(['manual', 'planner']),
+    status: z.enum(['empty', 'matched', 'ambiguous', 'missing', 'unusable', 'skipped']),
+    placed: z.boolean(), unresolved: z.boolean(), actualName: z.string().nullable().optional(),
+    actualAppearanceName: z.string().optional(), message: z.string().optional(),
+  })).optional(),
   background: z.object({ layerId: IdSchema, snapshot: z.string() }).strict().optional(),
   layerIds: z.array(IdSchema),
   dialogues: z.array(ScriptDialogueBaselineSchema),

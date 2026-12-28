@@ -80,7 +80,7 @@ export function useArsenalRehearsal(invoke: Invoke, selection?: StagePreview, ra
       setClip(result);
       setPosition(at.current = 0);
       setPlaying(true);
-      setMessage('');
+      setMessage(result.receipt === 'unavailable' ? '试播已生成，试演档案未保存。' : '');
     } catch (e) {
       if (!disposed) setMessage(e instanceof Error ? e.message : '暂时无法连续试播。');
     } finally {

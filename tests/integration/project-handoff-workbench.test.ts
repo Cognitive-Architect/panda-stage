@@ -10,6 +10,8 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
 import { ProjectHandoffDialog, type ProjectHandoffRecovery } from '../../src/renderer/shell/ProjectHandoffDialog';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
@@ -33,7 +35,9 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     relativePath: 'assets/source-' + i + '.wav', mimeType: 'audio/wav', sha256: hash(bytes) }));
   await mkdir(path.join(created.projectRoot, 'assets'), { recursive: true });
   for (const [i, asset] of assets.entries()) await writeFile(path.join(created.projectRoot, asset.relativePath), media[i]!);
-  const saved = await projects.save(created.projectRoot, ProjectSchema.parse({ ...created.project, assets }));
+  const blank = new ShotService().create(ProjectSchema.parse({ ...created.project, assets }), { name: '续镜', durationMs: 1000 });
+  const withNote = editArsenalNote(blank, blank.shots[0]!.id, { kind: 'add', category: 'next', text: '内部场记', timeMs: 0 }, 'director').project;
+  const saved = await projects.save(created.projectRoot, withNote);
   const baseline = await readFile(path.join(saved.projectRoot, 'project.json'));
   const operationId = randomUUID();
   const plan = ProductionScriptSchema.parse({ units: [
@@ -129,6 +133,10 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     await click('核验封存及清单');
     await wait('缺件 2');
     expect(host.textContent).toContain('原生产进度（只读证据，不是续作授权）');
+    expect(host.textContent).toContain('封存场记 1 条 · 原样保留 1');
+    expect(host.textContent).toContain('此工程包不包含选集');
+    expect(host.textContent).toContain('跨作经验须单独取得本地授权');
+    expect(host.textContent).not.toContain('内部场记');
     expect(button('接收独立工程').disabled).toBe(true);
     const chooser = host.querySelector<HTMLSelectElement>('select')!;
     await act(async () => { chooser.value = assets[0]!.id; chooser.dispatchEvent(new Event('change', { bubbles: true })); });
@@ -166,6 +174,8 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     expect(received.project.id).not.toBe(saved.project.id);
     expect(host.textContent).toContain('缺失（仅此依赖待补证）');
     expect(host.textContent).toContain('本地明确受阻素材：' + assets[0]!.id);
+    expect(host.textContent).toContain('现有场记输入匹配 1');
+    expect(host.textContent).toContain('第二台实体机恢复未核验');
     expect(await transport({ kind: 'handoff', action: { kind: 'restore-dependency', projectRoot: receivedRoot,
       projectId: received.project.id, sha256: digest, assetId: assets[0]!.id,
       assetFile: path.join(saved.projectRoot, assets[0]!.relativePath) } })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });

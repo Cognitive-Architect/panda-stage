@@ -352,6 +352,33 @@ describe('FlaStaticSnapshotCommitService', () => {
     expect(result).toMatchObject({ ok: true, project: { shots: [{ layers: [{ scaleX: expected, scaleY: expected }] }] } });
   });
 
+  it('recovers a static placement by its reserved layer ID after a lost receipt without placing twice', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Close-up', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256);
+    const service = h.createService({ previewStore: previewStore(confirmed) });
+    const requestedLayerId = '27000000-0000-4000-8000-0000000000f1';
+    const placement = { shotId, requestedLayerId };
+    // The renderer/agent lost the return value, then reopens the same project.
+    await service.commit({ ...request(h, confirmed), placement });
+    const reopened = await h.projectService.open(h.projectRoot);
+    const shot = reopened.project.shots.find(row => row.id === shotId)!;
+    const layer = shot.layers.find(row => row.id === requestedLayerId)!;
+    expect(layer).toMatchObject({ id: requestedLayerId, source: { kind: 'asset' } });
+    if (layer.source.kind !== 'asset') throw Error('Expected the exact image layer.');
+    const assetId = layer.source.assetId;
+    const asset = reopened.project.assets.find(row => row.id === assetId)!;
+    expect(asset).toMatchObject({ sha256, flaSnapshot: { sourceSha256: SOURCE.sha256,
+      renderTargetId: confirmed.target.renderTargetId, selectedFrameIndex: 0 } });
+    expect(await readFile(path.join(h.projectRoot, asset.relativePath))).toEqual(Buffer.from(png));
+    const duplicate = await h.createService({ previewStore: previewStore(confirmed) })
+      .commit({ ...request(h, confirmed), placement });
+    expect(duplicate.ok).toBe(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(reopened.project);
+  });
+
   it('saves a selected image and its layer together, reusing the image across placements', async () => {
     const h = await harness();
     h.setCurrent(new ShotService().create(h.current.project, { name: 'Close-up', durationMs: 3000 }), 0);

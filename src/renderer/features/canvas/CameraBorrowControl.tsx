@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { z } from 'zod';
 import type { Shot } from '../../../domain';
-import type { CameraBorrowSource, CameraBorrowTarget } from '../../../domain/models/cameraBorrow';
+import { ApprovedCameraSelectionSchema, type CameraBorrowSource, type CameraBorrowTarget } from '../../../domain/models/cameraBorrow';
 import { readShotTake } from '../../../domain/services/RehearsalChanges';
 import type { cameraBorrowCatalog } from '../../../domain/services/CameraBorrowService';
 import type { DesktopCameraBorrowSchema } from '../../../shared/desktop-automation-api';
@@ -26,8 +26,9 @@ function Select({ label, value, options, set }: {
 export function CameraBorrowControl({ snapshot, shot, timeMs, suspended }: {
   snapshot: EditorProjectSnapshot; shot: Shot; timeMs: number; suspended: boolean;
 }) {
-  const [mode, setMode] = useState<'saved' | 'manual'>('saved');
-  const [catalog, setCatalog] = useState<{ data: Catalog; token?: string; revision: number }>();
+  const [mode, setMode] = useState<'saved' | 'approved' | 'manual'>('saved');
+  const [approvedText, setApprovedText] = useState('');
+  const [catalog, setCatalog] = useState<{ data: Catalog; token?: string; snapshot: EditorProjectSnapshot }>();
   const [sequenceId, setSequence] = useState('');
   const [sequenceChosen, setSequenceChosen] = useState(false);
   const [firstId, setFirst] = useState('');
@@ -43,17 +44,18 @@ export function CameraBorrowControl({ snapshot, shot, timeMs, suspended }: {
   const [consent, setConsent] = useState(false);
   const [clock, setClock] = useState({ startMs: 0, eventMs: 500, cutA: 1000, cutB: 2000, endMs: 3000 });
   const [framing, setFraming] = useState([{ size: 0, concern: 1 }, { size: 1, concern: 0 }, { size: 2, concern: 2 }]);
-  const [plan, setPlan] = useState<{ revision: number; digest: string; cuts: number[]; aspectChanged: boolean; skippedSamples: number; previewed: boolean }>();
+  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; digest: string; cuts: number[]; aspectChanged: boolean; skippedSamples: number; previewed: boolean }>();
   const instanceId = editorProjectStore.getProjectInstanceId();
-  const catalogLive = catalog?.revision === snapshot.revision ? catalog : undefined;
+  const catalogLive = catalog?.snapshot === snapshot && !!catalog.data.approvedHistory === (mode === 'approved') ? catalog : undefined;
   const sequence = sequenceChosen ? catalogLive?.data.sequences.find(item => item.sequenceId === (sequenceId || undefined)) : undefined;
   const entryIndex = sequence?.entries.findIndex(item => item.id === firstId) ?? -1;
   const trio = entryIndex < 0 ? [] : sequence?.entries.slice(entryIndex, entryIndex + 3) ?? [];
   const sourceMarkers = trio.flatMap(row => row.markers.map(marker => ({ id: row.id + ':' + marker.id, name: row.label + ' · ' + marker.name })));
   const reset = () => { setPlan(undefined); setSaved(''); setError(''); };
-  const source: CameraBorrowSource | undefined = mode === 'saved'
+  const source: CameraBorrowSource | undefined = mode !== 'manual'
     ? catalogLive && trio.length === 3 && anchor ? { kind: 'saved-camera', sourceToken: catalogLive.token, sequenceId: sequence?.sequenceId,
-      firstId, anchorEntryId: anchor.split(':')[0]!, markerId: anchor.split(':')[1]! } : undefined
+      firstId, anchorEntryId: anchor.split(':')[0]!, markerId: anchor.split(':')[1]!,
+      ...(catalogLive.data.approvedHistory && { approvedHistory: catalogLive.data.approvedHistory.selection }) } : undefined
     : assetId && consent ? { kind: 'manual-video', assetId, authorizedReference: true, startMs: clock.startMs, endMs: clock.endMs,
       eventMs: clock.eventMs, cuts: [clock.cutA, clock.cutB], labels: [
         concerns[framing[0]!.concern]!.name, concerns[framing[1]!.concern]!.name, concerns[framing[2]!.concern]!.name,
@@ -87,7 +89,10 @@ export function CameraBorrowControl({ snapshot, shot, timeMs, suspended }: {
   const task = (operation: () => Promise<void>) => {
     if (busy || suspended) return;
     setBusy(true); setError('');
-    void operation().catch(cause => setError(cause instanceof Error ? cause.message : '摄影方案未完成。')).finally(() => setBusy(false));
+    void operation().catch(cause => {
+      if (mode === 'approved') { setCatalog(undefined); setPlan(undefined); setSequenceChosen(false); setFirst(''); setAnchor(''); }
+      setError(cause instanceof Error ? cause.message : '摄影方案未完成。');
+    }).finally(() => setBusy(false));
   };
   const loadCatalog = (other: boolean) => task(async () => {
     let token: string | undefined;
@@ -101,16 +106,26 @@ export function CameraBorrowControl({ snapshot, shot, timeMs, suspended }: {
       token = chosen.sourceToken;
     }
     const data = await run({ kind: 'source', sourceToken: token });
-    setCatalog({ data: data as Catalog, token, revision: snapshot.revision });
+    setCatalog({ data: data as Catalog, token, snapshot });
     setSequence(''); setSequenceChosen(false); setFirst(''); setAnchor(''); reset();
   });
-  const currentPlan = plan?.revision === snapshot.revision ? plan : undefined;
+  const loadApprovedCatalog = () => task(async () => {
+    setCatalog(undefined); setPlan(undefined);
+    const approvedHistory = ApprovedCameraSelectionSchema.parse(JSON.parse(approvedText));
+    const data = await run({ kind: 'source', approvedHistory }) as Catalog;
+    if (!data.approvedHistory || data.approvedHistory.selection.token !== approvedHistory.token) throw new Error('没有同一来源的正式认可回执。');
+    setCatalog({ data, snapshot });
+    setSequence(''); setSequenceChosen(false); setFirst(''); setAnchor(''); reset();
+    if (!data.sequences.length) setError('获准区间没有可核对的真实保存连续三段；不能补造切点。');
+  });
+  const currentPlan = plan?.snapshot === snapshot ? plan : undefined;
   const borrowed = (snapshot.project.editorialSequences ?? []).filter(row => row.cameraBorrow?.targetShotId === shot.id);
   return <details><summary>只借取景与切点</summary>
     {borrowed.map(row => {
       const receipt = row.cameraBorrow!, old = receipt.source;
       return <details key={row.id}><summary>{row.name} · 借用来源</summary>
         <p>{old.kind === 'saved-camera' ? old.projectName + ' · 保存版' : old.assetName + ' · 人工手标'}</p>
+        {old.kind === 'saved-camera' && old.approvedHistory && <p>借用时的认可：{old.approvedHistory.purpose} · {old.approvedHistory.reason} · {old.approvedHistory.conditions}（历史回执，非当前授权）</p>}
         <p>{receipt.sourceLabels.join(' → ')} · 原切点 {receipt.sourceCuts.join(' / ')} ms</p>
         <p>借用时新切点 {receipt.targetCuts.join(' / ')} ms · {receipt.alignment === 'manual' ? '手调对齐' : '按标记对齐'}</p>
         <Button variant="secondary" disabled={busy || suspended} onClick={() => task(async () => {
@@ -120,18 +135,25 @@ export function CameraBorrowControl({ snapshot, shot, timeMs, suspended }: {
       </details>;
     })}
     <fieldset disabled={suspended || busy} className="animation-curve-fields">
-      <label>来源<select value={mode} onChange={event => { setMode(event.target.value as typeof mode); reset(); }}>
-        <option value="saved">保存的原工程</option><option value="manual">已授权外片 · 手标</option>
+      <label>来源<select value={mode} onChange={event => { setMode(event.target.value as typeof mode); setCatalog(undefined); setSequenceChosen(false); setFirst(''); setAnchor(''); reset(); }}>
+        <option value="saved">保存的原工程</option><option value="approved">系列已认可场景</option><option value="manual">已授权外片 · 手标</option>
       </select></label>
-      {mode === 'saved' ? <>
+      {mode !== 'manual' ? <>
+        {mode === 'saved' ? <>
         <Button variant="secondary" onClick={() => loadCatalog(false)}>读当前工程的保存版</Button>
-        <Button variant="secondary" onClick={() => loadCatalog(true)}>选另一保存工程</Button>
+        <Button variant="secondary" onClick={() => loadCatalog(true)}>选另一保存工程</Button></> : <>
+          <label>已认可场景引用（从系列表演检索复制）<textarea value={approvedText} maxLength={2048}
+            onChange={event => { setApprovedText(event.target.value); setCatalog(undefined); setSequenceChosen(false); setFirst(''); setAnchor(''); reset(); }} /></label>
+          <Button variant="secondary" disabled={!approvedText.trim()} onClick={loadApprovedCatalog}>核对认可范围和连续三段</Button>
+          {catalogLive?.data.approvedHistory && <p>来源认可：{catalogLive.data.approvedHistory.purpose} · {catalogLive.data.approvedHistory.reason}
+            · 适用条件：{catalogLive.data.approvedHistory.conditions}</p>}
+        </>}
         {catalogLive && <>
           <Select label={catalogLive.data.projectName + ' · 原顺序'} value={sequenceChosen ? sequenceId || 'default' : ''}
             options={catalogLive.data.sequences.map(row => ({ id: row.sequenceId ?? 'default', name: row.label }))}
             set={value => { setSequenceChosen(Boolean(value)); setSequence(value === 'default' ? '' : value); setFirst(''); setAnchor(''); reset(); }} />
           {sequence && <Select label="连续三段的首段" value={firstId}
-            options={sequence.entries.slice(0, -2).map(row => ({ id: row.id, name: row.label + ' · ' + row.startMs + ' ms' }))}
+            options={sequence.entries.slice(0, -2).filter(row => !sequence.eligibleFirstIds || sequence.eligibleFirstIds.includes(row.id)).map(row => ({ id: row.id, name: row.label + ' · ' + row.startMs + ' ms' }))}
             set={value => { setFirst(value); setAnchor(''); reset(); }} />}
           {trio.length === 3 && <><p>{trio.map(row => row.label).join(' → ')}</p>
             <Select label="原戏对应事件" value={anchor} options={sourceMarkers} set={value => { setAnchor(value); reset(); }} /></>}
@@ -169,7 +191,7 @@ export function CameraBorrowControl({ snapshot, shot, timeMs, suspended }: {
         if (!source) return;
         const outcome = await run({ kind: 'plan', source, target, previewInEditor: true });
         if (outcome.status === 'unmatched') { setPlan(undefined); setError(String(outcome.reason)); return; }
-        setPlan({ revision: snapshot.revision, digest: String(outcome.planDigest), cuts: outcome.targetCuts as number[],
+        setPlan({ snapshot, digest: String(outcome.planDigest), cuts: outcome.targetCuts as number[],
           aspectChanged: outcome.aspectChanged === true, skippedSamples: Number(outcome.skippedSamples ?? 0), previewed: outcome.previewed === true });
         if (!outcome.previewed) setError('未打开正式预览。关闭现有预览并重新检查后再保存。');
       })}>检查并原速预览</Button>

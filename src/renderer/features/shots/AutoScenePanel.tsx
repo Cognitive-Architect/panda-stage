@@ -1,5 +1,7 @@
+import { GenesisPlanCompareControl } from './GenesisPlanCompareControl';
 import { MuseAdaptationDraftControl } from './MuseAdaptationDraftControl';
 import type { MuseAdaptation } from '../../../domain/models/museAdaptation';
+import { ProductionMaterialNeedSchema, type ProductionMaterialNeed } from '../../../shared/production-material-needs';
 import { inspectProductionSceneNeeds } from '../../../domain/scene/productionSceneNeeds';
 import { DirectorStyleControls } from './DirectorStyleControls';
 import type { ScriptDirection } from '../../../domain/models/directorStyle';
@@ -240,6 +242,10 @@ export function AutoScenePanel({
   const [rawInput, setRawInput] = useState('');
   const [sourceDraft, setSourceDraft] = useState<{ script: string; adaptation: MuseAdaptation; sessionKey: string }>();
   const [needCheck, setNeedCheck] = useState<{ key: string; snapshot: EditorProjectSnapshot; result: ReturnType<typeof inspectProductionSceneNeeds> }>();
+  const [materialDraft, setMaterialDraft] = useState<{ key: string; rows: ProductionMaterialNeed[] }>();
+  const [materialInput, setMaterialInput] = useState({ blockIndex: '1', kind: 'effect' as ProductionMaterialNeed['kind'], name: '', castSlot: '1' });
+  const [needOrderText, setNeedOrderText] = useState('');
+  const [needOrderError, setNeedOrderError] = useState('');
   const [directorDirection, setDirectorDirection] = useState<ScriptDirection>();
   const [rawDirector, setRawDirector] = useState(false);
   const selectionAfterRebase = useRef<{ field: HTMLTextAreaElement; start: number; end: number } | null>(null);
@@ -309,6 +315,9 @@ export function AutoScenePanel({
     setPinnedEntry(null);
     setDirectorDirection(undefined);
     setRawDirector(false);
+    setNeedOrderText('');
+    setNeedOrderError('');
+    setNeedCheck(undefined);
     setErrorMessage('');
   }, [projectSessionKey]);
 
@@ -334,6 +343,11 @@ export function AutoScenePanel({
     ],
   );
 
+  const materialKey = JSON.stringify([projectSessionKey, rawInput]);
+  // Script ordinals and declared cast slots are tied only to this exact draft;
+  // resolving materials, refreshing or changing scene overrides must not erase them.
+  const activeMaterialNeeds = materialDraft?.key === materialKey ? materialDraft.rows : [];
+  useEffect(() => { setMaterialDraft(undefined); setNeedCheck(undefined); }, [materialKey]);
   const liveInputKey = useRef(inputKey);
   liveInputKey.current = inputKey;
 
@@ -985,21 +999,63 @@ export function AutoScenePanel({
       {genesis && !quick && adaptation && !!activePlan?.adaptationPreview?.unboundLinks.length && <ul className="auto-scene-issues">
         {activePlan.adaptationPreview.unboundLinks.map(row => <li key={row.index}>第 {row.block} 镜{row.dialogueOrdinal ? ' / 台词 ' + row.dialogueOrdinal : ''}：{row.reasonUnbound}，请修改绑定或补齐缺件。</li>)}
       </ul>}
-      {genesis && !quick && snapshot && adaptation && <details><summary>查当前改编缺件</summary>
+      {genesis && !quick && snapshot && !updateMode && <details><summary>{adaptation ? '查当前改编缺件' : '整集备料清单'}</summary>
+        <label>开拍顺序（可选，镜头编号）<input aria-label="开拍顺序" value={needOrderText} placeholder="3,2,1"
+          disabled={workspaceSuspended || submitting} onChange={event => { setNeedOrderText(event.currentTarget.value); setNeedOrderError(''); setNeedCheck(undefined); }} /></label>
+        <fieldset disabled={workspaceSuspended || submitting}>
+          <legend>显式补充选材需求（不自动绑定）</legend>
+          <label>镜头编号<input aria-label="补充选材镜头" value={materialInput.blockIndex} onChange={event => setMaterialInput({ ...materialInput, blockIndex: event.currentTarget.value })} /></label>
+          <label>类别<select aria-label="补充选材类别" value={materialInput.kind} onChange={event => setMaterialInput({ ...materialInput, kind: event.currentTarget.value as ProductionMaterialNeed['kind'] })}>
+            <option value="effect">光效素材</option><option value="sfx">音效</option><option value="bgm">背景音乐</option><option value="action">演员动作</option>
+          </select></label>
+          {materialInput.kind === 'action' && <label>剧本演员槽位（从1起）<input aria-label="剧本演员槽位" value={materialInput.castSlot} onChange={event => setMaterialInput({ ...materialInput, castSlot: event.currentTarget.value })} /></label>}
+          <label>名称<input aria-label="补充选材名称" value={materialInput.name} maxLength={160} onChange={event => setMaterialInput({ ...materialInput, name: event.currentTarget.value })} /></label>
+          <Button variant="secondary" disabled={activeMaterialNeeds.length >= 64 || !activePlan} onClick={() => {
+            const result = ProductionMaterialNeedSchema.safeParse({ blockIndex: Number(materialInput.blockIndex), kind: materialInput.kind, name: materialInput.name,
+              ...(materialInput.kind === 'action' && { castIndex: Number(materialInput.castSlot) - 1 }) });
+            if (!result.success) { setNeedOrderError('请填写合法镜头编号、名称与演员槽位。'); return; }
+            setMaterialDraft({ key: materialKey, rows: [...activeMaterialNeeds, result.data] });
+            setNeedCheck(undefined); setNeedOrderError(''); setMaterialInput(row => ({ ...row, name: '' }));
+          }}>添加选材需求</Button>
+          {activeMaterialNeeds.map((row, index) => <div key={index}>镜头 {row.blockIndex} · {row.kind} · {row.name}{row.kind === 'action' && ` · 演员槽位 ${row.castIndex + 1}`}
+            <Button variant="secondary" aria-label={`移除补充选材 ${index + 1}`} onClick={() => { setMaterialDraft({ key: materialKey, rows: activeMaterialNeeds.filter((_, i) => i !== index) }); setNeedCheck(undefined); setNeedOrderError(''); }}>移除</Button></div>)}
+        </fieldset>
         <Button variant="secondary" disabled={workspaceSuspended || submitting || !activePlan} onClick={() => {
-          const byOrdinal = Object.fromEntries(activePlan?.dialogues.flatMap(row => audioOverrides[row.draftRowId] ?
-            [[String(row.ordinal), audioOverrides[row.draftRowId]!]] : []) ?? []);
-          setNeedCheck({ key: inputKey, snapshot, result: inspectProductionSceneNeeds(snapshot.project, rawInput, sceneOverrides, byOrdinal) });
+          setNeedCheck(undefined);
+          setNeedOrderError('');
+          try {
+            const text = needOrderText.trim();
+            const tokens = text ? text.split(/[,，]/u).map(token => token.trim()) : undefined;
+            if (tokens?.some(token => !/^\d+$/u.test(token))) throw Error('请填写以逗号分隔的镜头编号。');
+            const byOrdinal = Object.fromEntries(activePlan?.dialogues.flatMap(row => audioOverrides[row.draftRowId] ?
+              [[String(row.ordinal), audioOverrides[row.draftRowId]!]] : []) ?? []);
+            setNeedCheck({ key: inputKey, snapshot, result: inspectProductionSceneNeeds(snapshot.project, rawInput, sceneOverrides, byOrdinal, tokens?.map(Number), activeMaterialNeeds) });
+          } catch (error) { setNeedOrderError(error instanceof Error ? error.message : '无法检查备料清单。'); }
         }}>检查背景、演员、道具和录音</Button>
+        {needOrderError && <p role="alert">{needOrderError}</p>}
         {needCheck?.key === inputKey && needCheck.snapshot === snapshot && <ul className="auto-scene-issues">
+          {needCheck.result.shootOrder && <li>按开拍顺序 {needCheck.result.shootOrder.join(' → ')} 查看工程匹配与缺口；不自动导入。</li>}
           {needCheck.result.unresolvedTemplates.map(row => <li key={row.blockIndex}>镜头 {row.blockIndex} 模板待选择</li>)}
           {needCheck.result.parseIssues.map((row, i) => <li key={i}>{row.message}</li>)}
-          {needCheck.result.needs.filter(row => ['missing', 'unusable', 'ambiguous', 'placeholder'].includes(row.status)).map(row =>
-            <li key={row.id}>{row.kind} · {row.name ?? '无名'} · {row.status}</li>)}
+          {needCheck.result.needs.filter(row => 'mediaFilesChecked' in row || needCheck.result.shootOrder || ['missing', 'unusable', 'ambiguous', 'placeholder', 'unverified'].includes(row.status)).map(row =>
+            <li key={row.id}>{row.kind} · {row.name ?? '无名'} · {row.status}{'mediaFilesChecked' in row && <>
+              {' · 仅检查工程登记，媒体文件及演出未核对'}
+              {row.selectedName && row.selectedName !== row.name && ` · 已登记名称 ${row.selectedName}`}
+              {row.issueCode === 'TARGET_CAST_UNRESOLVED' && ' · 剧本演员槽位尚未唯一匹配'}
+              {row.status !== 'matched' && row.candidates.map(candidate => <span key={'assetId' in candidate.ref ? candidate.ref.assetId : candidate.ref.actionId}>
+                {' · 候选 ' + candidate.name + '（' + ('assetId' in candidate.ref ? candidate.ref.assetId : candidate.ref.actionId) + '）'}
+                {candidate.reason && ' ' + candidate.reason}</span>)}
+              {row.candidateCount > row.candidates.length && ` · 另有 ${row.candidateCount - row.candidates.length} 项候选未列出`}
+            </>}{(needCheck.result.shootOrder || 'mediaFilesChecked' in row) && ` · 镜头 ${row.occurrences.map(item => item.blockIndex).join('、')}`}</li>)}
           {!needCheck.result.unresolvedTemplates.length && !needCheck.result.parseIssues.length &&
-            needCheck.result.needs.every(row => !['missing', 'unusable', 'ambiguous', 'placeholder'].includes(row.status)) && <li>未发现待选择素材。</li>}
+            needCheck.result.needs.every(row => !['missing', 'unusable', 'ambiguous', 'placeholder', 'unverified'].includes(row.status)) && <li>未发现待选择素材。</li>}
         </ul>}
       </details>}
+      {genesis?.compare && snapshot && projectInstanceId !== null && !quick && !updateMode &&
+        <GenesisPlanCompareControl snapshot={snapshot} instanceId={projectInstanceId} scope={materialKey}
+          token={activePlan && pinnedEntry?.key === inputKey && pinnedEntry.revision === snapshot.revision ? pinnedEntry.token : undefined}
+          blocks={activePlan?.blocks.map(row => row.scene.blockIndex) ?? []} plan={activePlan} compare={genesis.compare}
+          disabled={workspaceSuspended || submitting} />}
       {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection} raw={rawDirector}
         change={(direction, rawScript) => { setDirectorDirection(direction); setRawDirector(rawScript === true); }} plan={activePlan} disabled={workspaceSuspended || submitting} />}
       <textarea

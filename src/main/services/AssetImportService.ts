@@ -891,7 +891,7 @@ export class AssetImportService {
           audioStartOffsetMs: video.audioStartOffsetMs, timeBase: video.timeBase, startTick: video.startTick,
           endTick: video.endTick, presentationTicks: video.presentationTicks, hasAudio: video.hasAudio,
           rotation: video.rotation, streamStartTick: video.streamStartTick, endTimingSource: video.endTimingSource,
-          referenceRange: video.referenceRange,
+          referenceRange: video.referenceRange, alphaMode: video.alphaMode,
         } });
     }
     return AssetSchema.parse(

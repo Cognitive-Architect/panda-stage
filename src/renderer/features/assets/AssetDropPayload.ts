@@ -33,13 +33,17 @@ export function writeAssetBrowserDropTarget(dataTransfer: Pick<DataTransfer, 'se
   dataTransfer.setData(ASSET_BROWSER_DRAG_CONTEXT_MIME, JSON.stringify(AnimationDropTargetSchema.parse(target)));
 }
 
+export function sameAnimationDropTarget(origin: AnimationDropTarget, target: AnimationDropTarget | null): boolean {
+  return !!target && origin.projectId === target.projectId && origin.projectInstanceId === target.projectInstanceId &&
+    origin.projectRevision === target.projectRevision && origin.shotId === target.shotId;
+}
+
 export function isCurrentAssetBrowserDrop(dataTransfer: Pick<DataTransfer, 'types' | 'getData'>, target: AnimationDropTarget | null): boolean {
   if (!dataTransfer.types.includes(ASSET_BROWSER_DRAG_CONTEXT_MIME)) return true;
   if (!target) return false;
   try {
     const origin = AnimationDropTargetSchema.parse(JSON.parse(dataTransfer.getData(ASSET_BROWSER_DRAG_CONTEXT_MIME)));
-    return origin.projectId === target.projectId && origin.projectInstanceId === target.projectInstanceId &&
-      origin.projectRevision === target.projectRevision && origin.shotId === target.shotId;
+    return sameAnimationDropTarget(origin, target);
   } catch {
     return false;
   }

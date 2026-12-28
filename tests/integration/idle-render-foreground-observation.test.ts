@@ -83,10 +83,11 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
   // Main may still have the previous snapshot when an edit is followed immediately by observe.frames.
   let synchronized = getSnapshot(root);
   const observationSnapshot = (candidateRoot: string) => candidateRoot === root ? synchronized : null;
+  const captureActivity = vi.fn();
   const observation = createDesktopFrameObservationJobs(observer, observationSnapshot, dir, () => !background.reservesFrameRenderer(), (signal, priority) => {
     requestingTurn();
     return background.acquireForegroundRenderer(signal, priority);
-  });
+  }, undefined, undefined, undefined, undefined, captureActivity);
   const idle = new IdleRenderService(idleRenderer({ getCurrentProjectSnapshot: getSnapshot }, background), () => true, getSnapshot);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 4 };
@@ -120,8 +121,10 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
       samples: { kind: 'times', timesMs: [0, 42] }, output: { width: 2, height: 2 } });
     expect(accepted.data).toMatchObject({ status: 'running' });
     await turnRequested;
+    expect(captureActivity.mock.calls).toEqual([[true]]);
     openGate();
     await observation.whenSettled(jobId);
+    await vi.waitFor(() => expect(captureActivity.mock.calls).toEqual([[true], [false]]));
     const observed = (await run('job.status', { jobId })).data;
     expect(observed).toMatchObject({ status: 'completed', revision: edited.revision });
     await expect(run('observe.frames', { session, expectedRevision: revision, jobId: randomUUID(), shotId: laterId,

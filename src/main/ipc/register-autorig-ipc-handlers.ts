@@ -178,9 +178,10 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
     const readScope = deps.getCurrentProjectSnapshot;
     if (!readScope || !deps.projectService) throw new Error('PSD 导入没有可验证的 Main 工程会话。');
     const formalReceipt = (project: Project): PsdImportReceipt | undefined => {
-      const actor = project.characters.find(row => row.id === req.operationId);
       const shot = project.shots.find(row => row.id === req.shotId);
-      const layer = shot?.layers.find(row => row.source.kind === 'character' && row.source.characterId === req.operationId);
+      const layer = shot?.layers.find(row => row.source.kind === 'character' && (req.appendLayerId ? row.id === req.appendLayerId : row.source.characterId === req.operationId));
+      const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+      const actor = project.characters.find(row => row.id === characterId);
       if (actor?.mode !== 'adaptive-parts' || !layer || !actor.parts.some(row =>
         row.source.sourceId.startsWith('psd-layer:' + req.operationId + ':'))) return undefined;
       if (psdReceipt?.operationId === req.operationId && psdReceipt.projectId === project.id) return psdReceipt.receipt;
@@ -190,7 +191,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
     let canceled = false;
     const result = await commitTrackedGenesisProject(req, deps.projectService, readScope,
       deps.getSavedProject ?? (() => null), deps.settleRecoveredSave ?? (() => false), {
-        identity: ['layered-psd', req.shotId, req.sourcePath, req.name, req.expectedSourceVersion, req.layerPaths, req.librarySource],
+        identity: ['layered-psd', req.shotId, req.sourcePath, req.name, req.expectedSourceVersion, req.layerPaths, req.librarySource, req.appendLayerId],
         hasCommit: project => Boolean(formalReceipt(project)),
         success: project => {
           const receipt = formalReceipt(project);

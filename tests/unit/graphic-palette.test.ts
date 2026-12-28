@@ -246,3 +246,37 @@ it('decomposes one SVG just once across separate source addresses while preservi
   expect(resolved['1']!['["frame-1-shape"]']!.regions.map(r => r.sourceShapeRef))
     .toEqual(['fla-shape-frame-1', 'fla-shape-frame-1']);
 });
+
+it('runs the same ordered replay through the formal Agent command without stacking or partial writes', async () => {
+  const { project, target, layer } = fixture();
+  const asset = project.assets.find(a => a.mimeType === 'image/svg+xml')!;
+  const bytes = new TextEncoder().encode(svg);
+  const readCanvasImage = vi.fn().mockResolvedValue({ ok: true, status: 'ready', assetId: asset.id,
+    mimeType: asset.mimeType, bytes, byteLength: bytes.length, width: 100, height: 100 });
+  editor.open('D:/test/chain.pandastage', project);
+  try {
+    const sessionId = crypto.randomUUID();
+    const session = { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! };
+    const steps = [{ colors }, { colors: [{ from: '#83152A', to: '#391522' }] }];
+    const run = (name: string, recipeSteps = steps) => {
+      const req = DesktopAutomationRendererRequestSchema.parse({ requestId: crypto.randomUUID(), sessionId, appVersion: '0.1.0',
+        deadlineMs: Date.now() + 5000, command: { name, session, expectedRevision: editor.getSnapshot()!.revision, ...target, recipeSteps } });
+      if (req.command.name !== 'graphic.palette.plan' && req.command.name !== 'graphic.palette.apply') throw Error('Bad command');
+      return runDesktopGraphicPalette(req, req.command, { readCanvasImage }, () => true);
+    };
+    const before = editor.getSnapshot()!;
+    const missing = [steps[0]!, { colors: [{ from: '#112233', to: '#445566' }] }];
+    expect(await run('graphic.palette.apply', missing)).toMatchObject({ ok: true,
+      data: { changed: false, changedFrames: 0, chain: { status: 'blocked', steps: [{ status: 'ready' }, { status: 'blocked', missingColors: ['#112233'] }] } } });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(await run('graphic.palette.plan')).toMatchObject({ ok: true, data: { changed: false, chain: { status: 'ready' } } });
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: true, data: { changed: true, chain: { status: 'ready' }, recipes: steps } });
+    const finished = editor.getSnapshot()!;
+    expect(layer(finished.project).flaGraphicPaletteSteps).toEqual(steps);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(await run('graphic.palette.apply')).toMatchObject({ ok: true, data: { changed: false, chain: { status: 'already-recorded' } } });
+    expect(editor.getSnapshot()).toBe(finished);
+    expect(editor.undo()).toBe(true);
+    expect(layer(editor.getSnapshot()!.project)).toEqual(layer(before.project));
+  } finally { editor.clear(); }
+});

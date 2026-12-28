@@ -86,20 +86,14 @@ const depHarness = vi.hoisted(() => {
         };
       }
     },
-    flushEffects(): { ranCount: number; initRan: boolean } {
-      let ranCount = 0;
-      let initRan = false;
-      for (let i = 0; i < effects.length; i += 1) {
-        const slot = effects[i]!;
+    flushEffects(): void {
+      for (const slot of effects) {
         if (!slot.dirty) continue;
         slot.dirty = false;
         slot.cleanup?.();
         const cleanup = slot.effect();
         slot.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
-        ranCount += 1;
-        if (i === 0) initRan = true;
       }
-      return { ranCount, initRan };
     },
     unmount(): void {
       for (const slot of effects) {
@@ -182,8 +176,11 @@ describe('AnimationPreview E6-FIX-02 real dependency identity stability', () => 
       mimeType: 'image/png',
       bytes: new Uint8Array([1, 2, 3]),
     }));
+    const unsubscribe = vi.fn();
+    const onCanvasImageSourceChanges = vi.fn(() => unsubscribe);
+    const onFrameRead = vi.fn();
     vi.stubGlobal('window', {
-      pandaStage: { assets: { readCanvasImage } },
+      pandaStage: { assets: { readCanvasImage, onCanvasImageSourceChanges } },
       requestAnimationFrame: vi.fn(() => 1),
       cancelAnimationFrame: vi.fn(),
     });
@@ -192,15 +189,19 @@ describe('AnimationPreview E6-FIX-02 real dependency identity stability', () => 
       .spyOn(URL, 'revokeObjectURL')
       .mockImplementation(() => undefined);
 
-    const propsA = makeProps('A');
+    const propsA = { ...makeProps('A'), onFrameRead };
 
     // 1. Initial mount
     depHarness.beginRender();
     AnimationPreview(propsA);
     const loadFrame0 = depHarness.getCallback(1);
     const startPlayback0 = depHarness.getCallback(2);
-    const mountEffects = depHarness.flushEffects();
-    expect(mountEffects.initRan).toBe(true);
+    depHarness.flushEffects();
+    // The initialization effect owns this native subscription and its
+    // cleanup. Observe that lifecycle, not the effect's numeric slot.
+    expect(onCanvasImageSourceChanges).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).not.toHaveBeenCalled();
+    expect(onFrameRead).toHaveBeenLastCalledWith(false);
     await Promise.resolve();
     await Promise.resolve();
     expect(readCanvasImage).toHaveBeenCalledTimes(1);
@@ -210,8 +211,10 @@ describe('AnimationPreview E6-FIX-02 real dependency identity stability', () => 
     const renderedAfterLoad = AnimationPreview(propsA);
     expect(depHarness.getCallback(1)).toBe(loadFrame0);
     expect(depHarness.getCallback(2)).toBe(startPlayback0);
-    const postLoadEffects = depHarness.flushEffects();
-    expect(postLoadEffects.initRan).toBe(false);
+    depHarness.flushEffects();
+    expect(onFrameRead).toHaveBeenLastCalledWith(true);
+    expect(onCanvasImageSourceChanges).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).not.toHaveBeenCalled();
     expect(readCanvasImage).toHaveBeenCalledTimes(1);
 
     // 3. Seek to frame 3 -> rerender -> stays on frame 3, does not reset to 0
@@ -225,7 +228,9 @@ describe('AnimationPreview E6-FIX-02 real dependency identity stability', () => 
 
     depHarness.beginRender();
     const renderedAfterSeek = AnimationPreview(propsA);
-    expect(depHarness.flushEffects().initRan).toBe(false);
+    depHarness.flushEffects();
+    expect(onCanvasImageSourceChanges).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).not.toHaveBeenCalled();
     expect(readCanvasImage).toHaveBeenCalledTimes(2);
     const stageAfterSeek = findByTestId(renderedAfterSeek, 'animation-preview-stage')!;
     expect(stageAfterSeek.props['data-frame-index']).toBe(3);
@@ -235,7 +240,9 @@ describe('AnimationPreview E6-FIX-02 real dependency identity stability', () => 
     (playButton.props.onClick as () => void)();
     depHarness.beginRender();
     const renderedPlaying = AnimationPreview(propsA);
-    expect(depHarness.flushEffects().initRan).toBe(false);
+    depHarness.flushEffects();
+    expect(onCanvasImageSourceChanges).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).not.toHaveBeenCalled();
     const playButtonWhilePlaying = findByTestId(
       renderedPlaying,
       'animation-preview-play',
@@ -243,14 +250,17 @@ describe('AnimationPreview E6-FIX-02 real dependency identity stability', () => 
     expect(playButtonWhilePlaying.props['aria-label']).toBe('暂停动画');
 
     // 5. Real animation switch -> cleanup runs & new animation reinitializes cleanly
-    const propsB = makeProps('B');
+    const propsB = { ...makeProps('B'), onFrameRead };
     depHarness.beginRender();
     AnimationPreview(propsB);
     expect(depHarness.getCallback(1)).not.toBe(loadFrame0);
-    const switchEffects = depHarness.flushEffects();
-    expect(switchEffects.initRan).toBe(true);
+    depHarness.flushEffects();
+    expect(onCanvasImageSourceChanges).toHaveBeenCalledTimes(2);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(readCanvasImage).toHaveBeenCalledTimes(3);
     expect(revokeSpy).toHaveBeenCalled();
 
     depHarness.unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(2);
   });
 });

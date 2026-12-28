@@ -1,26 +1,28 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
-import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { ArsenalSpriteSheet } from './ArsenalSpriteSheet';
 import { PlaceEditableSvg } from './ArsenalSvg';
-import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
+import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, focusNames, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
 import { AdoptMedia, ArsenalMedia, MotionPreview, type MediaItem, type MediaSearch } from './ArsenalMedia';
 import { ArsenalActor } from './ArsenalActor';
-import { beginTrialDrag } from './arsenalDrag';
+import { beginTrialDrag, canOpenTrialSource, trialCandidateIdentity, isTrialPartSelectionCurrent, type TrialDestination } from './arsenalDrag';
 import { ArsenalStage, type ShotTrial } from './ArsenalStage';
 import { trialPlacement, type TrialBox } from './arsenalStaging';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { ArsenalPreview } from './ArsenalPreview';
+import { ArsenalMaterialLinks } from './ArsenalMaterialLinks';
 import './fla-symbol-browser.css';
 
+type HybridRequest = Pick<PictureRequest, 'text' | 'reference' | 'pathFilter'>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
 type Companion = Extract<FlaLibraryResult, { kind: 'companion' }> & { relativePath: string; sourceVersion: string };
 const companionLabel = (file: string) => '同名 ' + file.split('.').pop()!.toUpperCase();
@@ -31,6 +33,18 @@ const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidat
   selected.sourceTimelineIndex === item.sourceTimelineIndex;
 const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧动画', snapshot: '当前静帧' };
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
+type RoundChoice = 'keep' | 'exclude';
+type ReferenceGroup = NonNullable<PictureRequest['references']>;
+type PictureRound = { id: number; token: string; directory: string; request: PictureRequest; references: ReferenceGroup;
+  candidates: FlaLibraryPicture[]; choices: Record<string, RoundChoice>; truncated: boolean; };
+const MAX_ROUNDS = 8, MAX_ROUND_CANDIDATES = 96;
+const historyNames = { current: '当前可读', changed: '版本已变化', restricted: '预览权限已撤回',
+  'cloud-only': '仅云端', unknown: '到件待核对', unavailable: '来源不可用' };
+const refKey = (row: ReferenceGroup[number]) => row.aspect + ':' + !!row.avoid;
+const queryReferences = (request: PictureRequest): ReferenceGroup =>
+  request.references ?? (request.reference ? request.contrast ? request.contrast.map(row => ({
+    ...pictureFile(request.reference!), aspect: row.aspect, region: row.region, avoid: row.avoid, weight: row.weight,
+  })) : [{ ...pictureFile(request.reference), aspect: request.aspect ?? 'appearance', region: request.reference.region }] : []);
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
 
 export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf, onOpenShelf }: {
@@ -52,7 +66,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setActor(undefined);
     input.current?.closest('.fla-symbol-browser')?.querySelector<HTMLElement>('[aria-label="演员档案"]')?.focus();
   }
-  const [trial, setTrial] = useState<ShotTrial & { snapshot: EditorProjectSnapshot; time: number }>();
+  const [trial, setTrial] = useState<ShotTrial & { snapshot: EditorProjectSnapshot; time: number; candidate?: string; destination?: TrialDestination; navigationGeneration: number }>();
   const [quick, setQuick] = useState<'view' | 'crop'>();
   const [reference, setReference] = useState<ReferenceFrame>();
   const referenceInput = useRef<HTMLInputElement>(null);
@@ -75,24 +89,66 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const mediaScope = { libraryToken, locked: mediaBusy, onBusy(value: boolean) { setMediaBusy(value); setBusy(value); } };
   const [pictures, setPictures] = useState(false);
   const [gallery, setGallery] = useState<Pictures>();
+  const [galleryEpoch, setGalleryEpoch] = useState(0);
   const [chosen, setChosen] = useState<FlaLibraryPicture>();
   const [sheet, setSheet] = useState(false);
   const [picturePreview, setCover] = useState<Extract<FlaLibraryResult, { kind: 'thumbnail' }>>();
   const cover = picturePreview?.pngBase64;
   const editableSvg = !!chosen && /\.svg$/iu.test(chosen.relativePath);
   const [description, setDescription] = useState('');
+  const [referenceGroup, setReferenceGroup] = useState<NonNullable<PictureRequest['references']>>([]);
+  const [rounds, setRounds] = useState<PictureRound[]>([]);
+  const [choices, setChoices] = useState<Record<string, RoundChoice>>({});
+  const [restored, setRestored] = useState<{ round: PictureRound; checks: Record<string, LibraryHistoryCheck['status']> }>();
+  const [historyAspect, setHistoryAspect] = useState<LibraryAspect>('appearance');
+  const roundCounter = useRef(0), activeRound = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    ++generation.current; setActivity(undefined); setReferenceGroup([]); setRounds([]); setChoices({}); setRestored(undefined); activeRound.current = undefined;
+    setGallery(undefined); setChosen(undefined); setCover(undefined); pictureRequest.current = { kind: 'visual' }; setGalleryEpoch(n => n + 1);
+  }, [libraryToken, directory]);
+  function markPicture(item: FlaLibraryPicture, choice: RoundChoice) {
+    if (activity) return;
+    const key = pictureKey(item), next = { ...choices }, roundId = activeRound.current;
+    if (next[key] === choice) delete next[key]; else next[key] = choice;
+    while (Object.keys(next).length > MAX_ROUND_CANDIDATES) delete next[Object.keys(next)[0]!];
+    setChoices(next);
+    if (!restored) setRounds(previous => previous.map(round => round.id === roundId ? { ...round, choices: next } : round));
+  }
+  function rememberReference(row: ReferenceGroup[number]) {
+    const next = [...referenceGroup], index = next.findIndex(ref => refKey(ref) === refKey(row));
+    if (index < 0) { if (next.length === 8) { setError('最多保留八项正反参考，请先删除一项。'); return; } next.push(row); } else next[index] = row;
+    changeReferenceGroup(next);
+  }
+  function changeReferenceGroup(next: NonNullable<PictureRequest['references']>) {
+    if (activity) return;
+    setReferenceGroup(next);
+    // The current gallery stays visible as an older observation. Its group
+    // suggestions and continuation no longer describe the edited group.
+    if (pictureRequest.current.references) {
+      setGallery(previous => previous ? { ...previous, partSuggestions: undefined, next: null } : previous);
+    }
+  }
   const [source, setSource] = useState<string>();
   const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
   const pictureRequest = useRef<PictureRequest>({ kind: 'visual' });
   const [search, setSearch] = useState(lastSearch.current.phrase);
+  const [hybridOpen, setHybridOpen] = useState(false);
+  const [semanticText, setSemanticText] = useState('');
+  const [semanticPath, setSemanticPath] = useState('');
+  const [semanticReference, setSemanticReference] = useState<HybridRequest['reference']>();
+  const [hybridResult, setHybridResult] = useState<HybridRequest>();
+  const [similarGallery, setSimilarGallery] = useState<Pictures>();
+  const [similarError, setSimilarError] = useState('');
   const [deep, setDeep] = useState(lastSearch.current.deep);
   const [scenes, setScenes] = useState(!!lastSearch.current.scenes);
   const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
+  const [pendingSources, setPendingSources] = useState<(Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'> & { availability?: 'cloud-only' | 'unknown' })[]>([]);
   const [next, setNext] = useState<FlaLibraryCursor | null>(null);
   const [skipped, setSkipped] = useState(0);
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
   const [paired, setPaired] = useState<Companion>();
+  const [detached, setDetached] = useState<Set<string>>(new Set());
   const pairedMs = useRef(0);
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
@@ -107,7 +163,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const results = useRef<HTMLDivElement>(null);
   const api = window.pandaStage.projectResourceImport.library!;
   const invoke = useCallback(async (operation: FlaLibraryOperation) => {
-    const reply = await api({ kind: 'fla-symbols', libraryToken, operation });
+    const guarded = operation.kind === 'thumbnail' && pictureRequest.current.historyGuard ? { ...operation, historyGuard: true as const } : operation;
+    const reply = await api({ kind: 'fla-symbols', libraryToken, operation: guarded });
     if (reply.status === 'error') throw Error(reply.message);
     return reply.status === 'fla-symbols' ? reply.result : null;
   }, [api, libraryToken]);
@@ -128,10 +185,38 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (next) openScope(next);
   };
 
+  async function restoreRound(round: PictureRound) {
+    if (activity || round.token !== libraryToken || round.directory !== directory) return;
+    const id = restart('search');
+    const references = [...round.references, ...queryReferences(round.request)];
+    const sources = [...new Map([...round.candidates, ...references].map(row => [pictureKey(row), pictureFile(row)])).values()];
+    // Unmount the old gallery immediately. History never contains pixels or
+    // automatically loads covers; even current rows need a fresh guarded query.
+    setGallery(undefined); setChosen(undefined); setCover(undefined); setRestored(undefined); setGalleryEpoch(n => n + 1);
+    try {
+      const result = await invoke({ kind: 'history-check', sources });
+      if (id !== generation.current || result?.kind !== 'history-check') return;
+      const checks = Object.fromEntries(result.sources.map(row => [pictureKey(row), row.status]));
+      setDescription(round.request.text ?? '');
+      setReferenceGroup(queryReferences(round.request).length ? queryReferences(round.request) : round.references);
+      setChoices(round.choices);
+      pictureRequest.current = { ...round.request, historyGuard: true };
+      activeRound.current = round.id;
+      setRestored({ round, checks });
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
   async function look(request: PictureRequest) {
+    if ((restored || pictureRequest.current.historyGuard) && !request.pixels && (request.reference || request.references || request.text)) {
+      request = { ...request, historyGuard: true, pathFilter: request.pathFilter ?? pictureRequest.current.pathFilter };
+    }
     const id = restart('search');
     pictureRequest.current = request;
     if (!request.fileOffset) {
+      setRestored(undefined);
+      setGalleryEpoch(n => n + 1);
+      activeRound.current = undefined;
       setGallery(undefined);
       setChosen(undefined);
       setCover(undefined);
@@ -139,12 +224,36 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     try {
       const page = await invoke(request);
       if (id !== generation.current || page?.kind !== 'pictures') return;
-      setGallery(previous => {
-        if (!previous || !request.fileOffset) return { ...page, aspect: request.aspect };
-        const files = new Map([...previous.items, ...page.items].map(row => [pictureKey(row), row]));
+      // Scores from different methods or installed model identities are not
+      // comparable. Keep the previous choices visible and ask for a new search.
+      if (request.fileOffset && gallery && (gallery.method !== page.method ||
+          gallery.modelVersion !== page.modelVersion || gallery.textModelVersion !== page.textModelVersion)) {
+        setGallery({ ...gallery, next: null });
+        setError('查找方式或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
+        return;
+      }
+      let updated: Pictures = { ...page, aspect: request.aspect };
+      if (gallery && request.fileOffset) {
+        const files = new Map([...gallery.items, ...page.items].map(row => [pictureKey(row), row]));
         const items = [...files.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-        return { ...page, items, aspect: request.aspect, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
-      });
+        updated = { ...updated, items, limitations: [...new Set([...(gallery.limitations ?? []), ...(page.limitations ?? [])])],
+          scanned: gallery.scanned + page.scanned, skipped: gallery.skipped + page.skipped };
+      }
+      // Historical continuation is a fresh guarded observation, not a reason
+      // to retain a previously decoded thumbnail. Each visible cover rechecks
+      // its source through the native guarded thumbnail route.
+      if (request.historyGuard && request.fileOffset) setGalleryEpoch(n => n + 1);
+      setGallery(updated);
+      if (!request.pixels) {
+        const previousId = request.fileOffset ? activeRound.current : undefined;
+        const roundId = previousId ?? ++roundCounter.current;
+        activeRound.current = roundId;
+        const conditions = { ...request }; delete conditions.fileOffset;
+        const round: PictureRound = { id: roundId, token: libraryToken, directory, request: conditions,
+          references: [...referenceGroup], candidates: updated.items.slice(0, MAX_ROUND_CANDIDATES).map(row => ({ ...row })),
+          choices: { ...choices }, truncated: updated.items.length > MAX_ROUND_CANDIDATES || updated.next !== null };
+        setRounds(previous => [...previous.filter(row => row.id !== roundId), round].slice(-MAX_ROUNDS));
+      }
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -176,8 +285,29 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setSheet(false);
     setCover(undefined);
     try {
+      if (item.availability) return;
       const result = await invoke({ kind: 'thumbnail', ...pictureFile(item), large: true });
       if (generation.current === id && result?.kind === 'thumbnail') setCover(result);
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  async function retrieve(item: Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'>, picture = false) {
+    const id = restart('prepare');
+    try {
+      const result = await invoke({ kind: 'retrieve-source', ...pictureFile(item) });
+      if (generation.current !== id || result?.kind !== 'source-retrieved') return;
+      if (picture) {
+        const current = { ...item, sourceVersion: result.sourceVersion, availability: undefined };
+        setGallery(previous => previous && { ...previous,
+          items: previous.items.map(row => pictureKey(row) === pictureKey(item) ? { ...row, ...current } : row) });
+        setChosen(previous => previous?.relativePath === item.relativePath ? { ...previous, ...current } : previous);
+      } else {
+        // Search the original selected file after retrieval; do not carry
+        // any unresolved symbol or earlier version into a formal adopt.
+        setPendingSources(previous => previous.filter(row => row.relativePath !== item.relativePath));
+        scopeTo(item.relativePath);
+      }
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -197,16 +327,40 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (scenes !== whole) void find(undefined, false, source, search.trim(), whole);
   }
 
-  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim(), whole: boolean | 'auto' = scenes) {
+  async function loadSimilar(request: HybridRequest, id: number) {
+    if (!request.text && !request.reference) return;
+    try {
+      const page = await invoke({ kind: 'visual', ...request });
+      if (id === generation.current && page?.kind === 'pictures') setSimilarGallery(page);
+    } catch (cause) {
+      if (id === generation.current) setSimilarError(cause instanceof Error ? cause.message : '相似图查找未完成。');
+    }
+  }
+  function openSimilar(item?: FlaLibraryPicture) {
+    if (!similarGallery || !hybridResult) return;
+    setGallery(similarGallery);
+    pictureRequest.current = { kind: 'visual', ...hybridResult };
+    setDescription(hybridResult.text ?? '');
+    setMedia(undefined); setActor(undefined); setShelf(false); setPictures(true); setExpanded(true); setError('');
+    if (item) void pick(item);
+    else { setChosen(undefined); setCover(undefined); }
+  }
+  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim(),
+    whole: boolean | 'auto' = scenes, combined?: HybridRequest) {
     setActor(undefined);
     const id = restart('search');
     const phrase = cursor ? lastSearch.current.phrase : query;
+    const hybrid = cursor ? hybridResult : combined;
     let sceneSearch = whole === true;
     if (!cursor) {
       setScenes(sceneSearch);
       setDeep(includeLibrary);
+      setHybridResult(hybrid);
+      setSimilarGallery(undefined);
+      setSimilarError('');
       lastSearch.current = { phrase, deep: includeLibrary, scenes: sceneSearch };
       setItems([]);
+      setPendingSources([]);
       setSkipped(0);
       if (results.current) results.current.scrollTop = 0;
     }
@@ -216,20 +370,26 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setNext(null);
     try {
       let current = cursor;
-      for (;;) {
+      while (!hybrid || phrase) {
         const page = await invoke({ kind: 'search', search: phrase, ...(file ? { file } : {}),
+          ...(hybrid ? { exactName: true, ...(hybrid.pathFilter ? { pathFilter: hybrid.pathFilter } : {}) } : {}),
           ...(sceneSearch ? { scenes: true } : includeLibrary ? { includeLibrary } : {}),
           ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
         setNext(page.next);
+        if (page.pendingSources?.length) setPendingSources(previous =>
+          [...new Map([...previous, ...page.pendingSources!].map(row => [row.relativePath, row])).values()]);
         if (page.items.length) {
           setItems(previous => [...previous, ...page.items]);
           break;
         }
         current = page.next ?? undefined;
+        // Publish the exact window even when empty so the independent image
+        // results do not wait on a full multi-window library scan.
+        if (hybrid) break;
         if (current) continue;
-        if (whole !== 'auto' || sceneSearch || !file || phrase) break;
+        if (page.pendingSources?.length || whole !== 'auto' || sceneSearch || !file || phrase) break;
         // A drawing without symbol instances can still contain stage artwork.
         sceneSearch = true;
         setScenes(true);
@@ -237,6 +397,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         setSkipped(0);
         lastSearch.current = { phrase, deep: false, scenes: true };
       }
+      if (hybrid && !cursor && id === generation.current) await loadSimilar(hybrid, id);
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -266,9 +427,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number,
-    reconnect?: () => Promise<FlaLibraryCandidate>) {
+    reconnect?: () => Promise<FlaLibraryCandidate>, expectedDigest?: string) {
     const id = restart('preview');
-    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); }
+    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); setDetached(new Set()); }
     try {
       if (reconnect) {
         setFrame(savedFrame ?? 0);
@@ -281,7 +442,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
         : { kind: 'inspect', relativePath, sourceVersion,
           ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
-          ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}) });
+          ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}),
+          ...(expectedDigest && { expectedDigest }) });
       if (generation.current !== id || result?.kind !== 'preview') return;
       const sameTarget = sourceTimelineIndex === undefined ? result.target.sourceLibraryItemName === libraryItemName
         : result.target.kind === 'scene' && result.target.sourceTimelineIndex === sourceTimelineIndex;
@@ -303,8 +465,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       failed(e, id);
     } finally { finish(id); }
   }
-  async function compare(relativePath?: string) {
-    const file = selected?.companions?.find(item => item.relativePath === relativePath);
+  async function compare(relativePath?: string, exactFile?: Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'>) {
+    const file = exactFile ?? selected?.companions?.find(item => item.relativePath === relativePath);
     setPaired(undefined);
     pairedMs.current = 0;
     if (!file || !preview || activity) return;
@@ -331,14 +493,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setError('');
     void invoke({ kind: 'cancel' }).catch(() => undefined);
   };
-  function openTrial(start?: TrialBox['position']) {
+  function openTrial(start?: TrialBox['position'], candidate?: string, destination?: TrialDestination) {
     const shot = snapshot.project.shots.find(item => item.id === shotStore.getCurrentShotId());
     if (!shot) { setError('请先打开镜头。'); return; }
     try {
       const camera = document.getElementById('project-canvas-stage')?.dataset.cameraView;
       previousFocus.current = document.activeElement as HTMLElement | null;
-      setTrial({ shotId: shot.id, name: shot.name, png: stageReference(), snapshot, start,
-        time: timelineUiStore.getSnapshot().currentTimeMs, camera: camera ? JSON.parse(camera) : undefined });
+      setTrial({ shotId: shot.id, name: shot.name, png: destination?.kind === 'timeline' ? '' : stageReference(), snapshot, start, candidate, destination,
+        navigationGeneration: shotStore.getNavigationGeneration(), time: timelineUiStore.getSnapshot().currentTimeMs, camera: camera ? JSON.parse(camera) : undefined });
       setError('');
     } catch (e) { failed(e, generation.current); }
   }
@@ -349,58 +511,82 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
     else input.current?.focus();
   }
+  const trialModes = order.filter(key => preview?.modes.includes(key) &&
+    (trial?.destination?.kind === 'part' ? key === 'graphic' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
+  const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
   async function place(box?: TrialBox) {
     const target = trial?.shotId ?? shotId;
-    if (!preview || !target || !onPlace || activity || invalidClip) return;
+    if (trial?.candidate && (!selected || trialCandidateIdentity(selected) !== trial.candidate)) return;
+    const selectedMode = trial ? trialMode : mode;
+    if (!preview || !target || !onPlace || activity || (trial ? !trialModes.length : invalidClip) ||
+        selectedMode === 'sequence' && clipIssue(clip, preview)) return;
     const id = restart('prepare');
     const before = editorProjectStore.getSnapshot();
     try {
       const verifyShot = () => {
-        if (trial && (trial.snapshot !== before || trial.shotId !== shotStore.getCurrentShotId() ||
+        if (trial && (trial.snapshot !== before || trial.shotId !== shotStore.getCurrentShotId() || trial.navigationGeneration !== shotStore.getNavigationGeneration() ||
           trial.time !== timelineUiStore.getSnapshot().currentTimeMs)) throw Error('镜头已变化，请退出后重新试摆。');
+        if (trial?.destination?.kind === 'part') {
+          const part = trial.destination, ui = timelineUiStore.getSnapshot();
+          if (!isTrialPartSelectionCurrent(part.selection) || ui.currentTimeMs !== (part.playheadMs ?? part.timeMs) ||
+            ui.characterMotionAutoKey !== part.autoKey) throw Error('角色换件目标已变化，请退出后重新试摆。');
+        }
       };
       if (!before || before !== snapshot) throw Error('工程已变化，请重新确认。');
       verifyShot();
-      const placement = box && trialPlacement(snapshot.project, box, trial?.camera);
-      const result = await invoke({ kind: 'prepare', mode, jobId: preview.jobId, previewId: preview.previewId,
-        ...(mode === 'sequence' && clip ? { clip } : {}) });
+      const placement = box && trial?.destination?.kind !== 'part' && trial?.destination?.kind !== 'timeline' ? trialPlacement(snapshot.project, box, trial?.camera) : undefined;
+      const result = await invoke({ kind: 'prepare', mode: selectedMode, jobId: preview.jobId, previewId: preview.previewId,
+        ...(selectedMode === 'sequence' && clip ? { clip } : {}) });
       if (generation.current !== id || result?.kind !== 'ready') return;
-      if (result.prepared.mode !== mode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
+      if (result.prepared.mode !== selectedMode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
       verifyShot();
       setBusy(true);
       setActivity('commit');
-      if (placement) await onPlace(result.prepared, target, before, placement);
+      if (trial?.destination) await onPlace(result.prepared, target, before, placement, trial.destination);
+      else if (placement) await onPlace(result.prepared, target, before, placement);
       else await onPlace(result.prepared, target, before);
       onClose();
     } catch (e) { failed(e, id); }
     finally { if (id === generation.current) setBusy(false); finish(id); }
   }
-  async function keep(difference?: string) {
+  async function keep(comparisonText?: string) {
     if (!preview || activity) return;
     const id = restart('prepare');
+    let noteSaved = false;
+    const partial = (notKept = false) => {
+      if (id === generation.current) setError(notKept ? '差异已保存、当前帧未加入选集。可重试加入选集，不会重复记录差异。'
+        : '差异已保存、当前帧是否加入选集尚未确认。请核对选集后重试，不会重复记录差异。');
+    };
     try {
+      if (comparisonText && selected && paired) {
+        const material = await invoke({ kind: 'shelf', action: { type: 'material-note',
+          source: { relativePath: selected.relativePath, sourceVersion: selected.sourceVersion, archiveEntry: selected.archiveEntry },
+          companion: { relativePath: paired.relativePath, sourceVersion: paired.sourceVersion },
+          jobId: preview.jobId, previewId: preview.previewId, companionDigest: paired.companionDigest, ...(paired.frameCount ? { companionTimeMs: pairedMs.current } : {}),
+          text: comparisonText } });
+        if (id !== generation.current) return;
+        if (material?.kind !== 'material-links') throw Error('未保存关联差异。');
+        noteSaved = true;
+      }
       const result = await invoke({ kind: 'shelf', action: { type: 'keep', jobId: preview.jobId, previewId: preview.previewId } });
-      if (id !== generation.current || result?.kind !== 'shelf') return;
+      if (id !== generation.current) return;
+      if (result?.kind !== 'shelf') { if (noteSaved) partial(); return noteSaved; }
       const saved = result.items[0];
       if (saved?.decision !== 'keep' && saved?.decision !== 'locked') {
+        if (noteSaved) { partial(true); return true; }
         setError('该帧已有选集决定，请在选集中恢复。');
         return;
       }
       setKept(preview.previewId);
       setShelfRevision(n => n + 1);
-      if (difference && !saved.note.split('\n').includes(difference)) {
-        const note = [saved.note, difference].filter(Boolean).join('\n');
-        if (note.length > 1000) throw Error('该帧已保留，批注超出 ' + (note.length - 1000) + ' 字，请缩短差异记录。');
-        const edited = await invoke({ kind: 'shelf', action: { type: 'edit', id: saved.id,
-          expected: { note: saved.note, decision: saved.decision }, change: { note } } });
-        if (id !== generation.current || edited?.kind !== 'shelf') return;
-        setShelfRevision(n => n + 1);
-      }
       return true;
-    } catch (e) { failed(e, id); }
+    } catch (e) {
+      if (noteSaved) { partial(); return true; }
+      failed(e, id);
+    }
     finally { finish(id); }
   }
-  const companions = selected?.companions ?? [];
+  const companions = selected?.companions?.filter(item => !detached.has(item.relativePath)) ?? [];
   const locked = mediaBusy || activity === 'commit' || activity === 'prepare';
   const wide = expanded && !docked;
   const viewingShelf = shelf;
@@ -468,14 +654,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     onDragStart={event => {
       const source = (event.target as HTMLElement).closest<HTMLButtonElement>('.arsenal-shelf-item, .fla-symbol-list > button[aria-pressed]');
       if (!source || !draggable || !source.draggable) return;
+      const identity = source.dataset.trialCandidate, sourceFrame = source.dataset.trialFrame;
+      if (!identity || !canOpenTrialSource(source, identity, sourceFrame)) { event.preventDefault(); return; }
       const current = shotStore.getCurrentShotId();
       const instance = editorProjectStore.getProjectInstanceId();
       if (!current || instance === null) { event.preventDefault(); return; }
       stopDrag.current = beginTrialDrag(event.dataTransfer, { projectId: snapshot.project.id,
-        projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, point => {
-        if (!source.isConnected || snapshot !== editorProjectStore.getSnapshot() || current !== shotStore.getCurrentShotId()) return;
+        projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, destination => {
+        if (!canOpenTrialSource(source, identity, sourceFrame) || snapshot !== editorProjectStore.getSnapshot() ||
+          current !== shotStore.getCurrentShotId()) { setError('候选或镜头已变化，请重新拖入。'); return; }
         if (!preview || source.getAttribute('aria-pressed') !== 'true') source.click();
-        openTrial(point);
+        openTrial(destination.kind === 'timeline' ? undefined : destination.point, identity, destination);
       });
     }}
     onDragEnd={() => stopDrag.current?.()}
@@ -512,8 +701,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       if (locked) return;
       if (actor || viewingShelf) return;
       if (media) setMedia({ ...media, search: mediaText.trim() });
-      else if (viewingSymbols) void find();
-      else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
+      else if (viewingSymbols) void find(undefined, deep, source, search.trim(), scenes,
+        hybridOpen && !scenes ? { ...(semanticText.trim() ? { text: semanticText.trim() } : {}),
+          ...(semanticPath.trim() ? { pathFilter: semanticPath.trim() } : {}), ...(semanticReference ? { reference: semanticReference } : {}) } : undefined);
+      else void look({ kind: 'visual', ...(restored || pictureRequest.current.historyGuard ? { historyGuard: true as const, pathFilter: pictureRequest.current.pathFilter } : {}), ...(description.trim() ? { text: description.trim() } : {}) });
     }}>
       <IconButton aria-label={wide ? '收起百宝阁' : '展开百宝阁'} title={wide ? '收起百宝阁' : '展开百宝阁'}
         disabled={locked} variant="secondary" icon={wide ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
@@ -560,6 +751,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
       {viewingSymbols && !actor && !scenes && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
         variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
+      {viewingSymbols && !actor && !scenes && <Button type="button" variant={hybridOpen ? 'primary' : 'secondary'}
+        aria-pressed={hybridOpen} disabled={locked} onClick={() => setHybridOpen(!hybridOpen)}>原名＋外观</Button>}
+      {viewingSymbols && !actor && !scenes && hybridOpen && <>
+        <input type="search" aria-label="外观描述" placeholder="中文外观描述" maxLength={260} disabled={locked}
+          value={semanticText} onChange={event => setSemanticText(event.target.value)} />
+        <input type="search" aria-label="限制素材路径" placeholder="路径片段（可选）" maxLength={260} disabled={locked}
+          value={semanticPath} onChange={event => setSemanticPath(event.target.value)} />
+        {semanticReference ? <Button type="button" variant="secondary" title={semanticReference.relativePath} disabled={locked}
+          onClick={() => setSemanticReference(undefined)}>清除参考图</Button> : chosen && !chosen.availability && <Button type="button"
+          variant="secondary" disabled={locked} onClick={() => setSemanticReference(pictureFile(chosen))}>参考当前选图</Button>}
+      </>}
       {!viewingShelf && !actor && !dockMedia && (docked
         ? <IconButton aria-label="搜索" title="搜索" type="submit" variant="secondary" icon={<Search size={16} />} disabled={locked} />
         : <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>)}
@@ -569,6 +771,50 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
       {wide && !media && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
+    {viewingPictures && !!rounds.length && <div className="arsenal-method" role="group" aria-label="本次查找历史">
+      <strong>本次查找历史 · 最近 {MAX_ROUNDS} 轮</strong>
+      {rounds.map(round => <Button key={round.id} type="button" variant="secondary" disabled={!!activity || locked}
+        onClick={() => void restoreRound(round)}>回到第 {round.id} 轮</Button>)}
+    </div>}
+    {viewingPictures && restored && <section aria-label="已恢复查询与候选" className="arsenal-method">
+      <strong>第 {restored.round.id} 轮 · 历史候选仅作记录，当前状态已重新核对</strong>
+      <div>{restored.round.directory} · {restored.round.request.text ?? '参考图查找'}{restored.round.request.pathFilter && ' · ' + restored.round.request.pathFilter}</div>
+      {referenceGroup.map(ref => <div key={refKey(ref)} title={ref.relativePath + ' · ' + ref.sourceVersion}>{ref.avoid ? '反例' : '正例'} · {focusNames[ref.aspect]} · {leaf(ref.relativePath)} ·
+        {historyNames[restored.checks[pictureKey(ref)] ?? 'unavailable']}{ref.region && ' · 选区 ' + [ref.region.x, ref.region.y, ref.region.width, ref.region.height].join(',')}{ref.weight && ' · 权重 ' + ref.weight}</div>)}
+      {restored.round.truncated && <div>只保存当时最多 {MAX_ROUND_CANDIDATES} 项候选记录，更多范围需重新查找。</div>}
+      <Button type="button" disabled={!!activity || queryReferences(restored.round.request).some(ref => restored.checks[pictureKey(ref)] !== 'current')}
+        onClick={() => void look({ ...restored.round.request, historyGuard: true })}>按原条件重新查找</Button>
+      <select aria-label="历史候选关注点" value={historyAspect} onChange={event => setHistoryAspect(event.currentTarget.value as LibraryAspect)}>
+        {Object.entries(focusNames).map(([aspect, label]) => <option key={aspect} value={aspect}>{label}</option>)}
+      </select>
+      {restored.round.candidates.map(item => {
+        const status = restored.checks[pictureKey(item)] ?? 'unavailable';
+        return <div key={pictureKey(item)} title={item.relativePath}>{leaf(item.relativePath)} · {historyNames[status]} ·
+          {choices[pictureKey(item)] === 'keep' ? '临时保留' : choices[pictureKey(item)] === 'exclude' ? '临时排除' : '未标记'}
+          {item.score !== undefined && ' · 原轮相似度 ' + item.score.toFixed(2)}
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => markPicture(item, 'keep')}>临时保留</Button>
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => markPicture(item, 'exclude')}>临时排除</Button>
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => rememberReference({ ...pictureFile(item), aspect: historyAspect })}>设为正例</Button>
+          <Button type="button" variant="secondary" disabled={!!activity || status !== 'current'}
+            onClick={() => rememberReference({ ...pictureFile(item), aspect: historyAspect, avoid: true })}>设为反例</Button>
+        </div>;
+      })}
+    </section>}
+    {viewingPictures && !!referenceGroup.length && <div className="arsenal-method" role="group" aria-label="多图参考组">
+      <strong>多图参考组 · 逐项圈选，同关注点与正反类型只替换一项</strong>
+      {referenceGroup.map(row => <Button key={refKey(row)} type="button" variant="secondary"
+        aria-label={`移除参考 · ${row.avoid ? '反例 · ' : ''}${focusNames[row.aspect]} · ${leaf(row.relativePath)}`}
+        title={'移除参考 · ' + row.relativePath} disabled={locked || !!activity} onClick={() => changeReferenceGroup(referenceGroup.filter(ref => refKey(ref) !== refKey(row)))}>
+        {row.avoid ? '反例 · ' : ''}{focusNames[row.aspect]} · {leaf(row.relativePath)}{row.region ? '（选区）' : ''} <X size={14} aria-hidden="true" />
+      </Button>)}
+      <Button type="button" variant="secondary" disabled={locked || !!activity || !referenceGroup.some(row => !row.avoid) ||
+        !!restored && referenceGroup.some(row => restored.checks[pictureKey(row)] !== 'current')}
+        onClick={() => void look({ kind: 'visual', references: referenceGroup, ...(restored || pictureRequest.current.historyGuard ? { historyGuard: true as const, pathFilter: pictureRequest.current.pathFilter } : {}), ...(description.trim() ? { text: description.trim() } : {}) })}>按参考组查找</Button>
+      <Button type="button" variant="secondary" disabled={locked || !!activity} onClick={() => changeReferenceGroup([])}>清空参考组</Button>
+    </div>}
     {media && <ArsenalMedia query={media} onSource={scopeTo} invoke={invoke} docked={docked} chosen={mediaChoice} setChosen={setMediaChoice} {...mediaScope} />}
     <div className="fla-symbol-content" hidden={!!media} data-left={wide && view.left} data-right={!docked && (!expanded || view.right)}
       style={{ '--arsenal-left': leftWidth + '%', '--arsenal-right': rightWidth + '%' } as CSSProperties}>
@@ -588,11 +834,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
       }}>
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
+          workScope={!snapshot.dirty && editorProjectStore.getProjectInstanceId() !== null ? { projectRoot: snapshot.projectRoot,
+            projectId: snapshot.project.id, openInstanceId: editorProjectStore.getProjectInstanceId()!, revision: snapshot.revision } : undefined}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
         {viewingShelf && <ArsenalShelf project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+          onGap={(candidate, frameIndex, digest) => void show(candidate, undefined, frameIndex, undefined, digest)}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
-          onPick={(card, resolve) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve)
+          onPick={(card, resolve, digest) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve, digest)
             : void showStored(card.candidate, card.id, card.frameIndex)} />}
         {viewingSymbols && source && <div className="arsenal-scope">
           <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}
@@ -601,11 +850,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           <IconButton aria-label="取消文件范围" title="取消文件范围" icon={<X size={16} />} variant="secondary"
             disabled={!!activity} onClick={() => scopeTo()} />
         </div>}
-        {gallery && <FlaPictureGrid page={gallery} invoke={invoke} view={view} selected={chosen}
-          select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
+        {gallery && <FlaPictureGrid key={galleryEpoch} page={gallery} invoke={invoke} view={view} selected={chosen}
+          select={item => void pick(item)} choices={choices} onRetrieve={item => void retrieve(item, true)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
         <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
-        {items.map(item => <button type="button" draggable={draggable} key={JSON.stringify([item.relativePath, item.archiveEntry, item.code])}
+        {hybridResult && <strong>原名精确命中</strong>}
+        {items.map(item => <button type="button" draggable={draggable} data-trial-candidate={trialCandidateIdentity(item)}
+          data-trial-frame={selectedSymbol(item, selected) ? preview?.target.selectedFrameIndex : undefined}
+          key={JSON.stringify([item.relativePath, item.archiveEntry, item.code])}
           title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.sourceTimelineIndex === undefined ? item.libraryItemName : item.displayName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
           onClick={() => void show(item)}>
           <span>{item.displayName || item.libraryItemName}</span>
@@ -614,9 +866,25 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
               : item.location === 'unplaced' ? '未上台' : item.location === 'unknown' ? '归属待核对' : ''].filter(Boolean).join(' · ')}
           </small>}
         </button>)}
-        {!activity && !items.length && !error && <span>{scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {pendingSources.map(item => item.availability === 'unknown'
+          ? <small key={item.relativePath + item.sourceVersion} role="status" title={item.relativePath}>到件待核对（内名待查） · {leaf(item.relativePath)}</small>
+          : <Button key={item.relativePath + item.sourceVersion} variant="secondary"
+            title={item.relativePath} disabled={!!activity || locked} onClick={() => void retrieve(item)}>
+            取回云端素材（内名待查） · {leaf(item.relativePath)}
+          </Button>)}
+        {!activity && !items.length && !pendingSources.length && !error && <span>{hybridResult && next ? '本窗口没有原名命中，仍有未查来源' : hybridResult ? (lastSearch.current.phrase.trim() ? '没有原名命中' : '未指定原名') : scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
+        {hybridResult && (hybridResult.text || hybridResult.reference) && <section aria-label="单列相似图片">
+          <strong>相似图片（独立方案）</strong>
+          {similarGallery ? <FlaPictureGrid page={similarGallery} invoke={invoke} view={{ ...view, size: Math.min(view.size, 104) }}
+            select={item => openSimilar(item)} more={() => openSimilar()} locked={locked} busy={false} show={viewingSymbols} />
+            : <><small>{similarError || (activity === 'search' ? '正在查找相似图片' : '相似图片尚未查完')}</small>
+              {!activity && <Button variant="secondary" onClick={() => {
+                const id = restart('search'); setSimilarError('');
+                void loadSimilar(hybridResult, id).finally(() => finish(id));
+              }}>继续查看相似图片</Button>}</>}
+        </section>}
       </div>
       </div>
       {wide && view.right && <ResourceBrowserDivider label="调整预览栏宽度" value={rightWidth} initial={29}
@@ -640,20 +908,24 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 disabled={!cover} onClick={() => openQuick()} />
               <IconButton aria-label="圈选图片" title="圈选找图" variant="secondary" icon={<Crop size={16} />}
                 disabled={!cover} onClick={() => openQuick('crop')} />
-              <Button variant="secondary" aria-label="找相似" disabled={!!activity} onClick={() => {
+              <Button variant="secondary" aria-label="找相似" disabled={!!activity || !!chosen.availability} onClick={() => {
                 setDescription('');
                 void look({ kind: 'visual', reference: pictureFile(chosen) });
               }}><ScanSearch size={16} />找相似</Button>
+              <Button type="button" variant="secondary" aria-pressed={choices[pictureKey(chosen)] === 'keep'} disabled={!!activity || !!chosen.availability}
+                onClick={() => markPicture(chosen, 'keep')}>临时保留</Button>
+              <Button type="button" variant="secondary" aria-pressed={choices[pictureKey(chosen)] === 'exclude'} disabled={!!activity || !!chosen.availability}
+                onClick={() => markPicture(chosen, 'exclude')}>临时排除</Button>
               {cover && !picturePreview?.frameCount && /\.png$/iu.test(chosen.relativePath) &&
                 <IconButton variant="secondary" aria-label="切分图集" title="切分图集" icon={<Grid2X2 size={16} />}
                   disabled={locked || !!activity} onClick={() => setSheet(true)} />}
-              {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)}
+              {cover && <AdoptMedia {...mediaScope} key={'adopt:' + pictureKey(chosen)} selection={pictureFile(chosen)}
                 wholeSvg={editableSvg}
                 timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
               {cover && editableSvg && <PlaceEditableSvg key={'svg:' + pictureKey(chosen)} file={pictureFile(chosen)}
                 invoke={invoke} onBusy={mediaScope.onBusy} locked={locked || !!activity} />}
-              {chosen.related.map(file => <Button key={file} disabled={!!activity} title={file}
-                onClick={() => scopeTo(file)}>{chosen.related.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
+              <ArsenalMaterialLinks key={'links:' + pictureKey(chosen)} anchor={pictureFile(chosen)} invoke={invoke} locked={locked || !!activity}
+                onSource={scopeTo} />
             </div>
           </>}
         </section> :
@@ -698,18 +970,29 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             </select>}
           </div>
           <div className="fla-symbol-adopt">
+            <ArsenalMaterialLinks key={JSON.stringify([selected.relativePath, selected.sourceVersion, selected.archiveEntry])}
+              anchor={selected} invoke={invoke} locked={!!activity} onCompare={file => void compare(file.relativePath, file)}
+              onLinks={rows => {
+                setDetached(previous => {
+                  const current = new Set(previous);
+                  for (const row of rows) {
+                    if (row.detached) current.add(row.relativePath);
+                    else current.delete(row.relativePath);
+                  }
+                  return current;
+                });
+                if (paired && rows.some(row => row.detached && row.relativePath === paired.relativePath)) setPaired(undefined);
+              }} />
             {paired && <form className="fla-symbol-comparison" key={preview.previewId + paired.relativePath} onSubmit={event => {
               event.preventDefault();
               const field = event.currentTarget.elements.namedItem('difference') as HTMLInputElement;
               const text = field.value.trim();
               if (!text || activity || frame !== preview.target.selectedFrameIndex) return;
-              const stamp = paired.frameCount ? ' @ ' + pairedMs.current + ' ms' : '';
-              const label = '对照 第' + (frame + 1) + '/' + preview.target.frameCount + '帧 · ' + leaf(paired.relativePath) + stamp;
-              void keep(label + ' · ' + text).then(saved => { if (saved) field.value = ''; });
+              void keep(text).then(saved => { if (saved) field.value = ''; });
             }}>
               <input name="difference" aria-label="对照差异" placeholder="对照差异" maxLength={400} required disabled={!!activity} />
               <Button type="submit" variant="secondary" disabled={!!activity || frame !== preview.target.selectedFrameIndex}
-                title="保留当前帧并追加到批注">记入选集</Button>
+                title="保留当前帧并记录关联差异">记入选集</Button>
             </form>}
             {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
               <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}
@@ -738,15 +1021,29 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     {error && <div role="alert">{error}</div>}
     {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked}
       label={selected?.displayName ?? selected?.libraryItemName ?? ''} invoke={invoke}
-      mode={mode} onMode={setMode} preview={preview} onSeek={seek} range={clip} onRange={setClip}
+      mode={trialMode} onMode={setMode} incompatible={!trialModes.length} destination={trial.destination} preview={!trial.candidate || (selected && trialCandidateIdentity(selected) === trial.candidate) ? preview : undefined} onSeek={seek} range={clip} onRange={setClip}
       locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
-      onStep={move} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
-      modeOptions={order.filter(key => preview?.modes.includes(key)).map(key =>
+      onStep={delta => { setTrial(previous => previous && { ...previous, candidate: undefined }); move(delta); }} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
+      modeOptions={trialModes.map(key =>
         <option key={key} value={key}>{names[key]}</option>)} />}
     {quick && <ArsenalPreview fullscreen={docked} file={reference?.file}
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
       onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
+      onRemember={!activity && viewingPictures && chosen && !reference && !chosen.availability ? (region, aspect, avoid) => {
+        rememberReference({ ...pictureFile(chosen), aspect, region, ...(avoid && { avoid: true }) });
+        closeQuick();
+      } : undefined}
+      onContrast={viewingPictures && chosen && !reference && !chosen.availability ? conditions => {
+        const request: PictureRequest = { kind: 'visual', reference: pictureFile(chosen), contrast: conditions };
+        closeQuick();
+        setDescription('');
+        setActor(undefined);
+        setExpanded(true);
+        setShelf(false);
+        setPictures(true);
+        void look(request);
+      } : undefined}
       onFind={(region, image, aspect) => {
         const request: PictureRequest = viewingPictures && chosen && !reference
           ? { kind: 'visual', aspect, reference: { ...pictureFile(chosen), region } }

@@ -207,7 +207,8 @@ export function planTemplateScene(
         if (override && JSON.stringify(match.selectedRef) !== JSON.stringify(inherited)) {
           if (!refLayer.locked && refLayer.source.kind === 'asset' && match.selectedRef?.kind === 'image') {
             replaceLayer({ ...refLayer, source: { kind: 'asset', assetId: match.selectedRef.assetId } });
-          } else warn('prop', '这个模板道具的源结构不兼容，已保留原道具。', slot.index);
+          } else warn('prop', refLayer.locked ? '道具图层已锁定，已保留原道具。解锁后可重新替换。'
+            : '已保留原道具。请选择与模板道具兼容的素材。', slot.index);
         }
         if (point) project = layerService.updatePosition(project, shotId, refLayer.id, point);
       }, slot.index);

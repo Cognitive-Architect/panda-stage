@@ -36,7 +36,7 @@ afterEach(async () => {
   }
 });
 
-async function mountInspector(options: { failFirstFrame?: boolean } = {}) {
+async function mountInspector(options: { failFirstFrame?: boolean; project?: Project; layerId?: string } = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('IntersectionObserver', class {
     constructor(private readonly callback: IntersectionObserverCallback) {}
@@ -85,9 +85,9 @@ async function mountInspector(options: { failFirstFrame?: boolean } = {}) {
     expect([...pendingDecodes].every(image => !image.onload && !image.onerror)).toBe(true);
   };
 
-  editorProjectStore.open(projectRoot, project);
+  editorProjectStore.open(projectRoot, options.project ?? project);
   shotStore.select(IDS.shot);
-  selectionStore.select(firstId);
+  selectionStore.select(options.layerId ?? firstId);
   timelineUiStore.seek(0, 3_000);
 
   const render = (showInspector = true) => act(async () => root.render(createElement(GraphicFrameTargetProvider, {
@@ -283,4 +283,52 @@ describe('Graphic frame-at-time inspector', () => {
     expect(ui.findButton(`取消固定 · ${first.layer.name}`)).toBeUndefined();
     expect(ui.events()).toHaveLength(0);
   });
+});
+
+it('previews ordinary image-sequence artwork before applying one state key to the selected instance', async () => {
+  const base = graphicFaceProject(false);
+  const definition = base.animations[0]!;
+  const names = ['收起.png', '展开.png', '破损.png', '修复.png'];
+  const plain = {
+    id: definition.id, name: '演出道具状态', durationMs: definition.durationMs,
+    source: { ...definition.source, targetKind: 'image-sequence', frameNames: names },
+    frames: definition.frames,
+  };
+  const sequence = ProjectSchema.parse({ ...base, animations: [plain],
+    assets: base.assets.map(asset => {
+      if (asset.kind !== 'image' || !asset.flaGraphicFrame) return asset;
+      return { ...asset, flaGraphicFrame: undefined };
+    }) });
+  const placed = service.createFromAnimation(sequence, IDS.shot, placement);
+  const ui = await mountInspector({ project: placed.project, layerId: placed.layer.id });
+  ui.setPlaybackOpen(true);
+  await ui.openPicker();
+  const choices = ui.control().querySelector<HTMLElement>('[data-testid="image-sequence-frame-choices"]')!;
+  const before = editorProjectStore.getSnapshot();
+  await act(async () => {
+    const select = choices.querySelector('select')!;
+    select.value = '2';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(choices.querySelector('[data-testid="animation-preview-stage"]')?.getAttribute('data-frame-index')).toBe('2');
+  await act(async () => ui.button('应用状态帧').click());
+  expect(ui.events()).toContainEqual(expect.objectContaining({ type: 'graphic-frame', layerId: placed.layer.id,
+    animationId: definition.id, sourceFrameIndex: 9, startMs: 0 }));
+  expect(ui.control().querySelector('[data-testid="graphic-playback-sync"]')).toBeNull();
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+  const chooseState = async (timeMs: number, index: number) => {
+    await act(async () => timelineUiStore.seek(timeMs, 3_000));
+    await act(async () => {
+      const select = ui.control().querySelector<HTMLSelectElement>('[data-testid="image-sequence-frame-choices"] select')!;
+      select.value = String(index);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => ui.button('应用状态帧').click());
+  };
+  await chooseState(750, 3); // append a later state first
+  await chooseState(500, 1); // then edit an earlier state
+  await act(async () => timelineUiStore.seek(1000, 3_000));
+  expect(ui.control().querySelector<HTMLSelectElement>('[data-testid="image-sequence-frame-choices"] select')?.value).toBe('3');
 });

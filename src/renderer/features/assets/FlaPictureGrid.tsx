@@ -13,11 +13,17 @@ export function fileCaption(name: string) {
   const base = leaf(name).replace(/\.[^.]+$/u, '');
   return base.replace(/[-_ ]?[0-9a-f]{24,64}$/iu, '').trim();
 }
-export const pictureKey = (item: FlaLibraryPicture) => JSON.stringify([item.relativePath, item.sourceVersion]);
+export const pictureKey = (item: Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>) => JSON.stringify([item.relativePath, item.sourceVersion]);
 type PictureFile = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
 export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ relativePath, sourceVersion });
-const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
+export const focusNames = { appearance: '按外观', color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
+const comparisonBasis = { 'whole-appearance': '外观相似', 'local-color-appearance': '局部配色和外观',
+  'outline-or-appearance': '轮廓（无有效轮廓时为外观）', palette: '配色',
+  'palette-texture-appearance': '配色、纹理和外观', 'spatial-color': '空间色彩', 'text-model': '文本模型' };
 const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
+const methodLimits = { IMAGE_MODEL_FAILED: '图像模型推理失败，已回退',
+  TEXT_MODEL_FAILED: '文本模型推理失败', TEXT_MODEL_UNAVAILABLE: '未使用文本模型',
+  LOW_DISK_VISUAL_PAUSED: '空间不足，识图暂缓', VISUAL_WORKLOAD_PAUSED: '识图已暂停' };
 const layouts = [
   ['grid', '网格', LayoutGrid], ['masonry', '瀑布流', GalleryVerticalEnd], ['list', '紧凑列表', List],
 ] as const;
@@ -75,7 +81,7 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
     function pump() {
       for (const [key, file] of visible) {
         if (disposed || active >= 3) break;
-        if (cache.has(key) || pending.has(key)) continue;
+        if (cache.has(key) || pending.has(key) || file.availability) continue;
         active++;
         pending.add(key);
         void loadCover(file, invoke).catch(() => null).then(url => {
@@ -117,34 +123,59 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
   return cache;
 }
 
-export function FlaPictureGrid({ page, invoke, view, selected, select, more, locked, busy, show }: {
+export function FlaPictureGrid({ page, invoke, view, selected, select, onRetrieve, more, locked, busy, show, choices }: {
   page: Pictures; invoke: Invoke; view: typeof initialView; selected?: FlaLibraryPicture;
-  select(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean;
+  select(item: FlaLibraryPicture): void; onRetrieve?(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean; choices?: Record<string, 'keep' | 'exclude'>;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const cache = useCovers(root, page.items, invoke);
   const names = page.items.map(item => fileCaption(item.relativePath));
   const showNames = view.captions && (view.layout === 'list' || names.length <= 1 || new Set(names).size > 1);
   return <div className="arsenal-pictures" hidden={!show} ref={root} aria-label="图片结果">
-    {page.method !== 'browse' && <div className="arsenal-method">
-      {page.aspect && page.aspect !== 'appearance' ? focusNames[page.aspect] : methods[page.method]} · {page.items.length} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+    {page.method !== 'browse' && <div className="arsenal-method"
+      title={page.modelVersion ? '模型文件版本：' + page.modelVersion +
+        (page.textModelVersion ? ' · 文本：' + page.textModelVersion : '') : undefined}>
+      {page.aspect && page.aspect !== 'appearance' && focusNames[page.aspect] + ' · '}
+      {methods[page.method]}{page.limitations?.map(reason => ' · ' + methodLimits[reason])} · {page.items.length} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+    </div>}
+    {!!page.partSuggestions?.length && <div className="arsenal-method" role="group" aria-label="独立分项组合建议">
+      <strong>本次扫描窗口的分项建议 · 尚未组合成品，不判定完整匹配</strong>
+      {page.partSuggestions.map(part => <div key={part.referenceIndex}>
+        <span title={part.reference.relativePath}>{part.reference.aspect ? focusNames[part.reference.aspect] : '外观'} · 参考 {leaf(part.reference.relativePath)}
+          {part.reference.region && '（选区）'}</span>
+        {part.candidate ? <Button type="button" variant="secondary" title={part.candidate.relativePath} disabled={locked}
+          onClick={() => { const item = part.candidate; if (item) select({ relativePath: item.relativePath, sourceVersion: item.sourceVersion, related: item.related }); }}>
+          {leaf(part.candidate.relativePath)} · {comparisonBasis[part.candidate.comparison.basis]} · {part.candidate.comparison.similarity.toFixed(2)}
+        </Button> : <span> · 本窗口暂无可核对建议</span>}
+      </div>)}
     </div>}
     <div className="arsenal-tiles" data-layout={view.layout} data-captions={view.captions}
       style={{ '--cover-size': view.size + 'px' } as CSSProperties}>
       {page.items.map((item, i) => {
         const key = pictureKey(item), url = cache.get(key);
         return <button key={key} type="button" data-cover-index={i} aria-label={leaf(item.relativePath)}
-          title={item.relativePath} aria-pressed={!!selected && pictureKey(selected) === key}
+          title={[item.relativePath, ...(item.comparisons ?? []).map(row =>
+            (row.avoid ? '变化' : '保留') + ' · ' + comparisonBasis[row.basis] + ' · ' + row.similarity.toFixed(2)),
+            ...(item.comparisons?.length ? ['仅相似依据，不确认演员身份或气质'] : [])].join('\n')} aria-pressed={!!selected && pictureKey(selected) === key}
           onClick={() => select(item)} disabled={locked}>
           <span className="arsenal-cover">
             {url ? <img src={url} alt="" draggable={false} /> :
-              <Image size={20} aria-label={url === null ? '无法读取' : '载入中'} />}
+              <Image size={20} aria-label={item.availability === 'cloud-only' ? '仅云端' : item.availability === 'unknown' ? '到件待核对' : url === null ? '无法读取' : '载入中'} />}
             {!!item.related.length && <span title="有同名源文件"><FileStack size={14} /></span>}
           </span>
+          {choices?.[key] && <span className="arsenal-caption">{choices[key] === 'keep' ? '本轮保留' : '本轮排除'}</span>}
           {showNames && names[i] && <span className="arsenal-caption">{names[i]}</span>}
+          {item.comparisons?.some(row => row.candidateRegion) && <span className="arsenal-caption" title="同相对位置比较，分数仅为相似度，不代表身份或气质确认">
+            {item.comparisons.map((row, j) => <span key={j} style={{ display: 'block' }}>
+              {row.avoid ? '变化' : '保留'} · {comparisonBasis[row.basis]} · {row.similarity.toFixed(2)}
+            </span>)}
+          </span>}
         </button>;
       })}
     </div>
+    {selected?.availability === 'cloud-only' && onRetrieve && <Button disabled={locked || busy} variant="secondary"
+      onClick={() => onRetrieve(selected)}>取回云端素材 · {leaf(selected.relativePath)}</Button>}
+    {selected?.availability === 'unknown' && <span role="status">请在同步目录核对是否已到本机。</span>}
     {!busy && !page.items.length && <span>没有匹配的图片</span>}
     {!busy && page.next !== null && <Button variant="secondary" onClick={more}>继续查找</Button>}
   </div>;

@@ -131,7 +131,7 @@ export const autorigInvoke = {
       operationId: z.uuid(), checkOnly: z.literal(true).optional(), name: z.string().trim().min(1).max(48).optional(),
       sourcePath: z.string().trim().min(1).max(32_767).optional(),
       librarySource: LibraryPsdSourceSchema.optional(),
-      expectedSourceVersion: SelectedSourceVersionSchema.optional(), layerPaths: PsdLayerPathsSchema.optional(),
+      expectedSourceVersion: SelectedSourceVersionSchema.optional(), layerPaths: PsdLayerPathsSchema.optional(), appendLayerId: z.uuid().optional(),
     }),
     response: z.discriminatedUnion('ok', [z.strictObject({
       ok: z.literal(true), operationId: z.uuid(), project: ProjectSchema, savedRevision: z.number().int().nonnegative(),

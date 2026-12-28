@@ -15,10 +15,13 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     placement: { offsetX: 0, offsetY: 0, scale: 1 } };
   const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: 'same-event', startMs: 0, endMs: 500 };
   const legacy = { kind: 'character-action', id: 'same-event:0:500', episodeId: 'e1', resourceId: 'action-a', selection,
-    approvalHistory: [{ director: 'Director', note: '保留 A 的场记', scope: { kind: 'series' }, outcome: 'source-replaced' }] };
+    approvalHistory: [{ director: 'Director', note: '保留 A 的场记', scope: { kind: 'series' }, outcome: 'source-replaced' }],
+    scopedApprovals: ['e2', 'e3'].map(episodeId => ({ director: 'Director', note: '私有旧批注', scope: { kind: 'work-motion', episodeId },
+      performance: { ...selection, usage: 'example', conditions: '保密', reasonAuthor: 'Director' } })) };
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') {
-      return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+      return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [
+        { episodeId: 'e2', label: '开场 · 制作顺序 2' }, { episodeId: 'e3', label: '开场 · 制作顺序 3' }] }] } };
     }
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'query') return { ok: true, data: {
@@ -27,6 +30,7 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
         scope: { kind: 'series' }, sourceEvidence: 'verified',
         text: command.resourceRecordId === legacy.id ? '同一次结果的正式说明' : '前一次结果的正式说明' }] : [],
     } };
+    if (command.action === 'prepare-performance-handoff') return { ok: true, data: { packet: { version: 1, recipientRef: 'a'.repeat(64) } } };
     if (command.action === 'review-performance') return { ok: true, data: {
       definitionHash: 'd'.repeat(64), performanceHash: 'e'.repeat(64), sceneContextHash: 'f'.repeat(64),
     } };
@@ -60,6 +64,28 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(host.textContent).toContain('保留 A 的场记');
     expect(host.textContent).toContain('同一次结果的正式说明');
     expect(host.textContent).not.toContain('前一次结果的正式说明');
+    const handoffScope = [...host.querySelectorAll('label')].find(label => label.firstChild?.textContent === '交接范围')!.querySelector('select')!;
+    expect([...handoffScope.options].map(option => [option.value, option.textContent])).toEqual([
+      ['', '系列已认可范围'], ['e2', '仅作品 开场 · 制作顺序 2 的已认可动作'], ['e3', '仅作品 开场 · 制作顺序 3 的已认可动作'],
+    ]);
+    await act(async () => { handoffScope.value = 'e2'; handoffScope.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '整理选中片段的交接清单')!.click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'prepare-performance-handoff', episodeId: 'e1', recipientEpisodeId: 'e2', resourceRecordIds: [legacy.id],
+    }));
+    await act(async () => { handoffScope.value = 'e3'; handoffScope.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '整理选中片段的交接清单')!.click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'prepare-performance-handoff', episodeId: 'e1', recipientEpisodeId: 'e3', resourceRecordIds: [legacy.id],
+    }));
+    for (const [number, episodeId] of [[3, 'e3'], [2, 'e2']] as const) {
+      const revoke = [...host.querySelectorAll('button')].find(button => button.textContent === '撤认 · 仅借动作 · 开场 · 制作顺序 ' + number + ' · 可复用');
+      expect(revoke).toBeDefined();
+      await act(async () => revoke!.click());
+      expect(calls.mock.calls.map(([request]) => request.command).at(-1)).toBeDefined();
+      expect(calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'withdraw-approval').at(-1))
+        .toMatchObject({ resourceRecordId: legacy.id, approvalScope: { kind: 'work-motion', episodeId } });
+    }
     await render('action-b', 2);
     expect(host.textContent).not.toContain('保留 A 的场记');
     await act(async () => {
@@ -123,6 +149,18 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(approved).toMatchObject({ approval: { scope: { kind: 'series' },
       performance: { purpose: '开门表演', conditions: '本场有效' } } });
     expect(approved).not.toHaveProperty('expectedSceneContextHash');
+    await select('范围', 'work-motion');
+    const recipient = [...host.querySelectorAll('label')].find(label => label.firstChild?.textContent === '接收作品')!.querySelector('select')!;
+    expect([...recipient.options].map(option => [option.value, option.textContent])).toEqual([
+      ['', '选择接收作品'], ['e2', '开场 · 制作顺序 2'], ['e3', '开场 · 制作顺序 3'],
+    ]);
+    await select('接收作品', 'e3');
+    expect(share()).toBeUndefined();
+    expect(permission('例片失效时仍可在所选范围阅读这条理由')).toBeUndefined();
+    await press('认可本段');
+    const directed = calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1);
+    expect(directed).toMatchObject({ approval: { scope: { kind: 'work-motion', episodeId: 'e3' } } });
+    expect(directed).not.toHaveProperty('expectedSceneContextHash');
     await render('action-a', 3);
     expect(host.textContent).toContain('保留 A 的场记');
   } finally {
@@ -423,5 +461,155 @@ it('uses the same guarded suggestion decision command for a held conjecture and 
     expect(history.textContent).toContain('本次不适用／停荐');
     expect(history.textContent).toContain('已许可留存的手法文字');
     expect(history.textContent).not.toContain('原始理由 one');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('proposes finalized-shot retention only after explicit closeout check and keeps the decision separate from performance approval', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const seed = graphicFaceProject();
+  const project = { ...seed, shotFinals: [{ shotId: IDS.shot, shot: 'a'.repeat(64), assets: 'b'.repeat(64), cast: 'c'.repeat(64), dialogue: 'd'.repeat(64), scene: 'e'.repeat(64) }] };
+  let kept = false;
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
+    if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0 } };
+    if (command.action === 'decide-closeout') { kept = true; return { ok: true, data: { status: 'retained' } }; }
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, { snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 }, shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn() })));
+    const section = [...host.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent === '收工建议（当前已定稿镜头）')!;
+    expect(section).toBeDefined();
+    expect(calls.mock.calls.some(([args]) => args.command.action === 'suggest-closeout')).toBe(false);
+    await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '检查收工建议')!.click());
+    expect(section.textContent).toContain('本次定稿');
+    expect(calls.mock.calls.some(([args]) => args.command.action === 'decide-closeout')).toBe(false);
+    const input = section.querySelector('input')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '导演'); input.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '留存此镜头候选')!.click());
+    expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', episodeId: 'e1', shotId: IDS.shot, token: 'f'.repeat(64), decision: 'keep', recordedBy: '导演' }));
+    expect(section.textContent).toContain('待选素材记录');
+    expect(section.textContent).not.toContain('本次定稿');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('changes recommendation intent through the existing query and keeps an unavailable exact echo without a substitute', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const ref = { resourceRecordId: 'signature', version: 'e'.repeat(64) };
+  const row = { ...{ resourceRecordId: ref.resourceRecordId }, echoRef: ref, cost: 'unmeasured',
+    sourceDetails: { episodeLabel: '第一集', shotName: '门口', layerName: '演员', actionName: '招牌动作' },
+    approval: { note: '导演认可', director: '导演', performance: { startMs: 100, endMs: 300, conditions: '进门' } },
+    usageEvidence: { scope: 'action-resource', status: 'recorded-checked', verifiedCount: 2 } };
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'query') return { ok: true, data: { resources: [], counterexamples: [], excludedRecommendations: [],
+      ...(command.recommendationIntent === 'intentional-echo' ? { recommendations: [], recommendationEchoStatus: 'unavailable' } : { recommendations: [row] }) } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 }, shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    const mode = host.querySelector<HTMLSelectElement>('section[aria-label="推荐意图"] select')!;
+    expect(mode.value).toBe('balanced');
+    await act(async () => { mode.value = 'stable'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'stable' }));
+    expect(host.textContent).toContain('第一集 · 门口 · 演员 · 招牌动作 · 100–300 ms');
+    expect(host.textContent).toContain('已核对动作使用 2 次');
+    expect(host.textContent).toContain('制作成本未测');
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '指定刻意呼应')!.click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', recommendationIntent: 'intentional-echo', recommendationEcho: ref,
+    }));
+    expect(host.textContent).toContain('未替换为其他演法');
+    expect(host.textContent).not.toContain('招牌动作');
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '解除指定呼应')!.click());
+    expect(host.textContent).toContain('招牌动作');
+    expect(calls.mock.calls.every(([request]) => ['performance-context', 'query'].includes(request.command.action))).toBe(true);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('links each freshly saved work from the director dialog, then refreshes the registered scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const projectA = graphicFaceProject();
+  const projectB = { ...graphicFaceProject(), id: crypto.randomUUID(), name: '第二部作品' };
+  const projectRootA = '/first.pandastage', projectRootB = '/second.pandastage';
+  type Linked = Extract<DesktopSeriesCommand, { action: 'link-episode' }>;
+  const linked: Linked[] = [];
+  const bridge = vi.fn(async ({ command, editor }: {
+    command: DesktopSeriesCommand; editor: import('../../src/shared/desktop-automation-series-api').WorkbenchPerformanceScope
+  }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'link-episode') {
+      expect(command.episode.projectId).toBe(editor.projectId);
+      expect(command.episode.projectRoot).toBe(editor.projectRoot);
+      linked.push(command);
+      return { ok: true, data: { episodeId: command.episode.episodeId, projectId: editor.projectId } };
+    }
+    if (command.action === 'performance-context') return { ok: true, data: {
+      links: linked.filter(row => row.episode.projectId === command.projectId).map(row => ({
+        seriesId: row.seriesId, episodeId: row.episode.episodeId, label: row.episode.label,
+        handoffRecipients: linked.filter(other => other !== row).map(other => ({ episodeId: other.episode.episodeId, label: other.episode.label })),
+      })),
+      seriesChoices: linked.length ? [{ seriesId: linked[0]!.seriesId, nextProductionOrder: 2 }] : [],
+    } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const render = async (project: typeof projectA, projectRoot: string, openInstanceId: number, dirty = false) =>
+    act(async () => root.render(createElement(PerformanceNotesDialog, { key: openInstanceId, snapshot: { project, projectRoot, dirty, revision: 1 },
+      shotId: IDS.shot, openInstanceId, onClose: vi.fn() })));
+  const fill = (label: string, value: string) => act(async () => {
+    const field = [...host.querySelectorAll('label')].find(row => row.firstChild?.textContent === label)?.querySelector('input');
+    expect(field).toBeDefined();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const link = () => [...host.querySelectorAll('button')].find(button => button.textContent === '关联当前已保存作品')!;
+  try {
+    await render(projectA, projectRootA, 1, true);
+    expect(link().disabled).toBe(true);
+    await render(projectA, projectRootA, 1);
+    await fill('系列', '跨作交接');
+    await fill('制作顺序', '1');
+    await fill('故事时间起', '0');
+    await fill('故事时间止（不含）', '100');
+    expect(link().disabled).toBe(false);
+    await act(async () => link().click());
+    expect(linked).toHaveLength(1);
+    expect(linked[0]).toMatchObject({ seriesId: '跨作交接', episode: { projectId: projectA.id, projectRoot: projectRootA, productionOrder: 1, story: { start: 0, end: 100 } } });
+    expect(link()).toBeUndefined();
+    await render(projectB, projectRootB, 2);
+    await fill('系列', '跨作交接');
+    await fill('制作顺序', '2');
+    await fill('故事时间起', '100');
+    await fill('故事时间止（不含）', '50');
+    expect(link().disabled).toBe(true);
+    expect(host.querySelector('input[aria-invalid=true]')).not.toBeNull();
+    expect(host.textContent).toContain('结束时间须晚于开始时间');
+    await fill('故事时间止（不含）', '200');
+    expect(host.querySelector('input[aria-invalid=true]')).toBeNull();
+    expect(host.textContent).not.toContain('结束时间须晚于开始时间');
+    await act(async () => link().click());
+    expect(linked).toHaveLength(2);
+    expect(linked[1]).toMatchObject({ seriesId: '跨作交接', episode: { projectId: projectB.id, projectRoot: projectRootB, productionOrder: 2 } });
+    expect(linked[1]!.episode.episodeId).not.toBe(linked[0]!.episode.episodeId);
+    await render(projectA, projectRootA, 3);
+    expect(link()).toBeUndefined();
+    expect(host.textContent).toContain('跨设备表演交接清单');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

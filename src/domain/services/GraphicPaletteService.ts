@@ -1,4 +1,4 @@
-import { paletteReplacement, type PalettePair } from '../graphic-palette';
+import { paletteReplacementMatch, type PalettePair, type GraphicPaletteRecipe } from '../graphic-palette';
 import type { FlaGraphicDefinition, Layer } from '../models';
 import { isFlaGraphicEditableSubtreeShapeNode, resolveFlaGraphicSymbolChildren,
   type FlaGraphicStructureNode } from '../models/flaGraphicStructure';
@@ -15,6 +15,9 @@ export type GraphicPaletteInput = {
   layerNames?: readonly string[];
   colors?: readonly PalettePair[];
   visibility?: readonly { name: string; visible: boolean }[];
+  /** An ordered replay of already recorded color/visibility steps, not a new art workflow. */
+  recipeSteps?: readonly GraphicPaletteRecipe[];
+
 };
 type Shape = Extract<FlaGraphicStructureNode, { type: 'opaque' }>;
 type Geometry = FlaGraphicShapeNodeOverride;
@@ -37,7 +40,8 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
   read: ReadDrawing, seed: (node: Shape, svg: string) => Geometry | undefined,
   drawings: PaletteDrawingCache = new Map()) {
   const structure = definition.structure!;
-  const replace = paletteReplacement(input.colors ?? []);
+  const replace = paletteReplacementMatch(input.colors ?? []);
+  const matchedPairIndexes = new Set<number>();
   const sources = new Map<string, string | undefined>();
   const names = new Set(structure.frames.flatMap(frame => frame.layers.map(part => part.name)));
   const counts = new Map<string, number>();
@@ -114,7 +118,13 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
             current.excludedRegionRefs.includes(region.regionRef)) return region;
         const from = region.fill.color.toUpperCase();
         counts.set(from, (counts.get(from) ?? 0) + 1);
-        const to = replace(from);
+        const { color: to, pairIndex } = replace(from);
+        if (pairIndex !== undefined) {
+          const pair = input.colors![pairIndex]!;
+          // An exact identity rule is intentional protection. Otherwise a
+          // winning range must actually change at least one authored color.
+          if (to !== from || pair.from.toUpperCase() === pair.to.toUpperCase()) matchedPairIndexes.add(pairIndex);
+        }
         if (to === from) return region;
         changed = true;
         changedRegions++;
@@ -129,11 +139,11 @@ export async function planInstanceColors(definition: FlaGraphicDefinition, layer
     }
   }
   const colors = [...counts].map(([color, occurrences]) => {
-    const replacement = replace(color);
+    const replacement = replace(color).color;
     return { color, occurrences, ...(replacement !== color ? { replacement } : {}) };
   })
     .sort((a, b) => b.occurrences - a.occurrences || a.color.localeCompare(b.color));
   const missingLayers = [...new Set([...(input.layerNames ?? []), ...requested.keys()])].filter(name => !names.has(name));
-  return { changes, visibility, report: { layerNames: [...names], hiddenLayers: [...hidden], missingLayers,
+  return { changes, visibility, matchedPairIndexes: [...matchedPairIndexes], changedOrdinals: [...changedFrames], report: { layerNames: [...names], hiddenLayers: [...hidden], missingLayers,
     colors, changedRegions, changedFrames: changedFrames.size, skippedShapes } };
 }

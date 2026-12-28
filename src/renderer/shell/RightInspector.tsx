@@ -37,6 +37,7 @@ import {
 import {
   characterBoneProtectedPartIds,
   isFlaGraphicDefinition,
+  supportsAnimationFrameSwitch,
   isLegacyCharacterImageLayer,
   resolveCharacterPartVisualSource,
   resolveCharacterPartInstanceVisualSelection,
@@ -991,7 +992,7 @@ export function RightInspector({
   const { fixed, setFixed } = useGraphicFrameTarget();
   const fixedLayer = fixed ? currentShot?.layers.find((layer) => layer.id === fixed.layerId) : undefined;
   const playbackAvailable = layerInspectorActive && source?.kind === 'animation' && !!selection.layer?.animationPlayback;
-  const graphicPickerAvailable = layerInspectorActive && graphicSelected;
+  const graphicPickerAvailable = layerInspectorActive && !!graphicDefinition && supportsAnimationFrameSwitch(graphicDefinition);
   const animationGroupTarget = fixedLayer || graphicSelected ? 'graphic' : 'animation';
   const animationOpen = groupsByTarget[animationGroupTarget].playback;
   const animationSectionRef = useRef<HTMLDetailsElement>(null);

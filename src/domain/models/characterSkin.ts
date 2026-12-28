@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CHARACTER_SEMANTIC_SLOTS } from '../character-semantic-slots';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema } from './common';
 
 export const CharacterSemanticSlotRoleSchema = z.enum([
@@ -14,6 +15,7 @@ export const CharacterSemanticSlotRoleSchema = z.enum([
   'clothing',
   'accessory',
   'prop-hand',
+  ...CHARACTER_SEMANTIC_SLOTS,
 ]);
 
 export type CharacterSemanticSlotRole = z.infer<typeof CharacterSemanticSlotRoleSchema>;

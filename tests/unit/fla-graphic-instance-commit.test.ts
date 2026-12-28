@@ -3,8 +3,10 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { adaptivePartsFixture, adaptivePartsSourceRootTransform } from '../helpers/adaptivePartsFixtures';
 import {
   FlaGraphicStructureSchema,
+  CharacterService,
   LayerService,
   ProjectSchema,
   reconstructFlaGraphicStructure,
@@ -12,6 +14,8 @@ import {
   type FlaGraphicStructure,
   type Project,
 } from '../../src/domain';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGraphicInstanceCommitService';
 import { HashService } from '../../src/main/services/HashService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -69,6 +73,7 @@ function frameBatch(overrides: {
     target: {
       renderTargetId: 'fla-render-target-graphic-0001',
       name: 'Walk',
+      sourceLibraryItemName: '角色/Walk',
       frameCount: frames.length,
       sourceFps: 12,
       stageWidth: 1_920,
@@ -389,7 +394,7 @@ describe('FLA Graphic instance commit', () => {
     expect(first.project.animations).toHaveLength(1);
     expect(first.project.animations[0]).not.toHaveProperty('groupEditPreview');
     expect(first.project).not.toHaveProperty('groupEditPreview');
-    expect(first.project.animations[0]).toMatchObject({ kind: 'fla-graphic' });
+    expect(first.project.animations[0]).toMatchObject({ kind: 'fla-graphic', source: { targetName: 'Walk', sourceLibraryItemName: '角色/Walk' } });
     expect(first.project.animations[0]?.frames.every((frame) => !frame.createdBySequenceImport)).toBe(true);
     expect(first.project.shots[0]?.layers.at(-1)).toMatchObject({
       source: {
@@ -438,6 +443,94 @@ describe('FLA Graphic instance commit', () => {
     expect(third.layerId).toBe(second.layerId);
     expect(third.project.animations).toHaveLength(1);
     expect(third.project.shots[0]!.layers).toHaveLength(second.project.shots[0]!.layers.length);
+  });
+
+  it('inserts the same definition at a distinct explicitly previewed timeline time, while ordinary reimport still reuses the occurrence', async () => {
+    const h = await harness();
+    const first = await h.service.commit(commitRequest(h, 0));
+    if (!first.ok) throw Error(first.error.message);
+    const second = await h.service.commit({ ...commitRequest(h, 1), startTimeMs: 500, insertNewInstance: true });
+    if (!second.ok) throw Error(second.error.message);
+    expect(second.animationId).toBe(first.animationId);
+    expect(second.layerId).not.toBe(first.layerId);
+    expect(second.savedRevision).toBe(2);
+    expect(second.project.shots[0]!.layers).toHaveLength(2);
+    expect(second.project.shots[0]!.layers.find(row => row.id === second.layerId)).toMatchObject({ startTimeMs: 500 });
+    expect(second.project.shots[0]!.layers.find(row => row.id === first.layerId)).toEqual(first.project.shots[0]!.layers[0]);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(second.project);
+  });
+
+  it('does not upgrade a shared legacy definition on explicit insertion and preserves inactive Takes and finalized Shots', async () => {
+    const h = await harness();
+    const initial = await h.service.commit(commitRequest(h, 0));
+    if (!initial.ok) throw Error(initial.error.message);
+    const shotId = initial.project.shots[0]!.id;
+    const fork = editShotTake(initial.project, shotId, { kind: 'fork', name: '另版' });
+    await h.projectService.save(h.projectRoot, fork, 2);
+    const inactiveId = fork.shotTakes![0]!.takes.find(row => row.id !== fork.shotTakes![0]!.activeId)!.id;
+    h.batchStructure.current = sampleStructure();
+    const inserted = await h.service.commit({ ...commitRequest(h, 2), startTimeMs: 500, insertNewInstance: true });
+    if (!inserted.ok) throw Error(inserted.error.message);
+    expect(inserted.animationId).not.toBe(initial.animationId);
+    expect(inserted.project.animations.find(row => row.id === initial.animationId)).toEqual(initial.project.animations[0]);
+    const inactive = editShotTake(inserted.project, shotId, { kind: 'switch', takeId: inactiveId });
+    expect(inactive.shots[0]).toEqual(initial.project.shots[0]);
+    const finalized = editShotApproval(inserted.project, shotId, 'finalize');
+    await h.projectService.save(h.projectRoot, finalized, 4);
+    const assets = await readdir(path.join(h.projectRoot, 'assets'));
+    const denied = await h.service.commit({ ...commitRequest(h, 4), startTimeMs: 750, insertNewInstance: true });
+    expect(denied.ok).toBe(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(finalized);
+    expect(await readdir(path.join(h.projectRoot, 'assets'))).toEqual(assets);
+  });
+
+  it('atomically places the Graphic into one actor Part or its exact attachment key without creating a standalone layer', async () => {
+    const h = await harness();
+    const initial = await h.service.commit(commitRequest(h, 0));
+    if (!initial.ok) throw Error(initial.error.message);
+    const frameAsset = initial.project.assets.find(row => row.kind === 'image')!;
+    const part = adaptivePartsFixture(frameAsset.id)[0]!;
+    if (frameAsset.kind !== 'image') throw Error('fixture');
+    const seeded = new CharacterService().createAdaptiveParts(initial.project, {
+      name: '演员', sourceRootTransform: adaptivePartsSourceRootTransform(),
+      parts: [{ ...part, imageMapping: { sourceWidth: frameAsset.width, sourceHeight: frameAsset.height,
+        crop: { x: 0, y: 0, width: frameAsset.width, height: frameAsset.height }, exportScale: 1 } }],
+    });
+    const actor = seeded.characters.at(-1)!, shotId = seeded.shots[0]!.id;
+    const placed = new LayerService().createFromAdaptiveCharacter(seeded, shotId, actor.id, { x: 200, y: 300 });
+    await h.projectService.save(h.projectRoot, placed.project, 2);
+    const before = h.current.project;
+    const replacement = { layerId: placed.layer.id, partId: part.partId, autoKey: false };
+    const batch = { ...frameBatch(), structure: sampleStructure() };
+    h.batchStructure.current = batch.structure;
+    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({
+      ok: true, batch: { ...batch, source: { ...batch.source, rawSha256: 'd'.repeat(64), normalizedSha256: 'e'.repeat(64) } },
+    });
+    const applied = await h.service.commit({ ...commitRequest(h, 2), partReplacement: replacement });
+    if (!applied.ok) throw Error(applied.error.message);
+    expect(applied.savedRevision).toBe(3);
+    expect(applied.animationId).not.toBe(initial.animationId);
+    expect(applied.project.animations).toHaveLength(2);
+    expect(applied.project.characters).toEqual(before.characters);
+    expect(applied.project.shots[0]!.layers).toHaveLength(before.shots[0]!.layers.length);
+    expect(applied.project.shots[0]!.layers.find(row => row.id === placed.layer.id)?.characterPartOverrides?.[part.partId])
+      .toMatchObject({ visual: { source: { kind: 'fla-graphic', animationId: applied.animationId } } });
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(applied.project);
+    const keyed = await h.service.commit({ ...commitRequest(h, 3), startTimeMs: 500,
+      partReplacement: { ...replacement, autoKey: true } });
+    if (!keyed.ok) throw Error(keyed.error.message);
+    expect(keyed.savedRevision).toBe(4);
+    expect(keyed.project.shots[0]!.layers).toEqual(applied.project.shots[0]!.layers);
+    expect(keyed.project.shots[0]!.timelineEvents).toMatchObject([{ type: 'character-part-attachment', layerId: placed.layer.id,
+      partId: part.partId, startMs: 500 }]);
+    const assets = await readdir(path.join(h.projectRoot, 'assets'));
+    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({
+      ok: true, batch: { ...batch, source: { ...batch.source, rawSha256: 'f'.repeat(64), normalizedSha256: '1'.repeat(64) } },
+    });
+    const invalid = await h.service.commit({ ...commitRequest(h, 4), partReplacement: { ...replacement, partId: randomUUID() } });
+    expect(invalid.ok).toBe(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(keyed.project);
+    expect(await readdir(path.join(h.projectRoot, 'assets'))).toEqual(assets);
   });
 
   it('places a Graphic at a trial location once and does not move an already edited occurrence on reuse', async () => {
