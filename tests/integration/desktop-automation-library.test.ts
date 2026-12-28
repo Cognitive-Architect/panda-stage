@@ -295,14 +295,15 @@ it('refreshes a synced subtree through stale parent hints without walking siblin
     const stale = JSON.parse(await readFile(file, 'utf8'));
     for (const listing of stale.listings) listing.rows = [];
     await writeFile(file, JSON.stringify(stale));
-    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [] } });
     const read = vi.spyOn(live, 'read');
     const request = { ...query, refreshSubtree: '分镜/第一集' };
     expect(DesktopLibraryCommandSchema.safeParse(request).success).toBe(true);
     const hit = { relativePath: '分镜/第一集/到货.png', root };
     expect(await searchDesktopLibrary(request, signal, live)).toMatchObject({ data: { candidates: [hit] } });
     expect(read.mock.calls.map(call => call[1])).toEqual([root, path.dirname(child), child]);
-    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [hit] } });
+    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [
+      hit, { relativePath: '别处/无关.png', root },
+    ] } });
     expect(await searchDesktopLibrary({ ...request, refreshSubtree: '.' }, signal, live))
       .toMatchObject({ data: { candidates: expect.arrayContaining([expect.objectContaining(hit), expect.objectContaining({ relativePath: '别处/无关.png', root })]) } });
     for (const refreshSubtree of ['', '..', 'a/../b', '/abs', 'C:/dir', 'a//b', 'a\\b']) {

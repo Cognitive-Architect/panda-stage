@@ -96,6 +96,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   }
   const targetPath = userData && path.join(userData, INDEX_NAME);
   const listings = new Map<string, Listing>();
+  // A watcher cannot report changes that occurred while Main was closed.
+  // Reconcile saved names once when their directory is reached, without
+  // scanning the rest of the library or disposing the versioned symbol index.
+  const unverifiedListings = new WeakSet<Listing>();
   const pending = new Map<string, Promise<readonly Row[]>>();
   const watched = new Map<string, { watcher: FSWatcher; generation: number }>();
   let nextGeneration = 0;
@@ -176,7 +180,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
         for (const listing of saved.listings) {
           if (isFresh(listing) && listing.rows.every((row, index) =>
             (row.directory || identifyLibrarySource(row.name).kind !== null) &&
-            (index === 0 || compare(listing.rows[index - 1]!.name, row.name) < 0))) keep(listing);
+            (index === 0 || compare(listing.rows[index - 1]!.name, row.name) < 0))) {
+            keep(listing);
+            unverifiedListings.add(listing);
+          }
         }
       } finally { await file.close(); }
     } catch {
@@ -198,11 +205,14 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     const watchRecord = ensureWatch(key, directory);
     const generation = watchRecord?.generation;
     const cached = listings.get(key);
-    if (!refresh && cached?.version === version && isFresh(cached)) {
+    const matching = !refresh && cached?.version === version && isFresh(cached);
+    if (matching && !unverifiedListings.has(cached)) {
       keep(cached);
       return cached.rows;
     }
-    if (listings.delete(key)) changed = true;
+    // Keep an unverified, otherwise matching hint for comparison only.
+    // It cannot be returned until a live enumeration validates its names.
+    if (!matching && listings.delete(key)) changed = true;
     const pendingKey = key + ':' + version + ':' + (generation ?? 0);
     const previous = pending.get(pendingKey);
     if (previous && !refresh) return previous;
@@ -231,6 +241,13 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
           selectedSourceVersion(await lstat(directory, { bigint: true })) === version && !stopped &&
           pending.get(pendingKey) === listing &&
           (!watchRecord || (watched.get(key) === watchRecord && watchRecord.generation === generation))) {
+        if (matching && listings.get(key) === cached &&
+            rows.length === cached.rows.length && rows.every((row, i) =>
+              row.name === cached.rows[i]!.name && row.directory === cached.rows[i]!.directory)) {
+          unverifiedListings.delete(cached);
+          keep(cached);
+          return cached.rows;
+        }
         keep({ key, version, indexedAtMs: Date.now(), rows });
         changed = true;
       }
