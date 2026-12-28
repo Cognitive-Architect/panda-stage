@@ -76,6 +76,7 @@ export function createKnowledgeWitness(profile: string, check: () => void) {
     if (contents.length > limit) throw Error('知识归属凭证超出容量。');
     const temporary = file + '.' + randomUUID() + '.tmp';
     let fd: number | undefined;
+    let failure: { error: unknown } | undefined;
     try {
       fd = openSync(temporary, 'wx', 0o600);
       writeFileSync(fd, contents); fsyncSync(fd); closeSync(fd); fd = undefined;
@@ -87,10 +88,13 @@ export function createKnowledgeWitness(profile: string, check: () => void) {
         const directory = openSync(profile, 'r');
         try { fsyncSync(directory); } finally { closeSync(directory); }
       }
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-      try { unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
+    } catch (error) { failure = { error }; }
+    // Cleanup must not hide an earlier publication failure.
+    try { if (fd !== undefined) closeSync(fd); }
+    catch (error) { failure ??= { error }; }
+    try { unlinkSync(temporary); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failure ??= { error }; }
+    if (failure) throw failure.error;
   }
   function initialize(permissions: PermissionRecord[], queueDigest?: string, databaseOwner?: string) {
     if (state) return state.owner;
