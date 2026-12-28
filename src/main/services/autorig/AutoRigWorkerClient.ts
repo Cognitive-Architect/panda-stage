@@ -8,6 +8,7 @@ export class AutoRigWorkerFailure extends Error {}
 export function awaitAutoRigWorker<T>(worker: Worker, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => {
+      clearTimeout(timeout);
       worker.off('message', reply).off('error', fail).off('messageerror', fail).off('exit', exit);
       signal?.removeEventListener('abort', cancel);
     };
@@ -26,6 +27,10 @@ export function awaitAutoRigWorker<T>(worker: Worker, signal?: AbortSignal): Pro
       reject(new AutoRigWorkerFailure(error.message));
     };
     const exit = (code: number) => fail(new Error(`自动绑定后台进程异常退出 (${code})。`));
+    const timeout = setTimeout(() => {
+      fail(new Error('自动绑定后台计算超时，请重试。'));
+      void worker.terminate();
+    }, 120_000);
     worker.once('message', reply).once('error', fail).once('messageerror', fail).once('exit', exit);
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel, { once: true });
