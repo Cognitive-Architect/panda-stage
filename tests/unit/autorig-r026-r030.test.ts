@@ -479,6 +479,19 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
     const torso0 = draft.splitResult!.parts.find((p) => p.slot === 'torso')!;
     const hips0 = draft.splitResult!.parts.find((p) => p.slot === 'hips')!;
 
+    // A cancelled recompute must leave this exact editable draft available for the next edit.
+    const calculation = jobService.editDraft(draft.draftId, { recomputeSplit: true });
+    expect(jobService.cancelJob(draft.draftId).cancelled).toBe(true);
+    await expect(calculation).rejects.toMatchObject({ name: 'AbortError' });
+    expect(jobService.getDraft(draft.draftId)).toBe(draft);
+
+    const skin = jobService.applyImageRigDraft({
+      draftId: draft.draftId, project: projWithHero, attachBitmapSkin: true,
+    });
+    expect(jobService.cancelJob(draft.draftId).cancelled).toBe(true);
+    await expect(skin).rejects.toMatchObject({ name: 'AbortError' });
+    expect(jobService.getDraft(draft.draftId)).toBe(draft);
+
     // 1. Exclude a large rect covering 80% of `upperArm.L`
     const bigExclude = {
       x: arm0.crop.x,
@@ -486,7 +499,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
       width: Math.max(16, Math.floor(arm0.crop.width * 0.8)),
       height: arm0.crop.height,
     };
-    const afterBigExclude = jobService.editDraft(draft.draftId, {
+    const afterBigExclude = await jobService.editDraft(draft.draftId, {
       recomputeSplit: true,
       splitOptions: { maskExcludes: { [armSlot]: [bigExclude] } },
     });
@@ -503,7 +516,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
       width: Math.max(8, Math.floor(bigExclude.width * 0.3)),
       height: bigExclude.height,
     };
-    const afterSmallInclude = jobService.editDraft(draft.draftId, {
+    const afterSmallInclude = await jobService.editDraft(draft.draftId, {
       recomputeSplit: true,
       splitOptions: { maskOverrides: { [armSlot]: [smallInnerInclude] } },
     });
@@ -520,7 +533,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
       width: 24,
       height: Math.min(arm0.crop.height, 24),
     };
-    const afterExtInclude = jobService.editDraft(draft.draftId, {
+    const afterExtInclude = await jobService.editDraft(draft.draftId, {
       recomputeSplit: true,
       splitOptions: { maskOverrides: { [armSlot]: [extInclude] } },
     });
@@ -533,7 +546,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
       width: 12,
       height: extInclude.height,
     };
-    const afterPartialExclude = jobService.editDraft(draft.draftId, {
+    const afterPartialExclude = await jobService.editDraft(draft.draftId, {
       recomputeSplit: true,
       splitOptions: { maskExcludes: { [armSlot]: [partialExclude] } },
     });
@@ -542,7 +555,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
     expect(arm4.visiblePixelCount).toBeGreaterThan(arm2.visiblePixelCount);
 
     // 4. Restore restores exact original pixel count cleanly (original foreground mask undamaged!)
-    const restored = jobService.editDraft(draft.draftId, { restorePartSlot: armSlot });
+    const restored = await jobService.editDraft(draft.draftId, { restorePartSlot: armSlot });
     expect(restored.splitResult!.parts.find((p) => p.slot === armSlot)!.visiblePixelCount).toBe(arm0.visiblePixelCount);
   }, 30_000);
 

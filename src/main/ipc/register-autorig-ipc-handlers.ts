@@ -9,7 +9,6 @@ import type { AutoRigPlannedBone, Project } from '../../domain';
 import { autorigInvoke, type AutoRigDraftSummary } from '../../shared/ipc/invoke/autorig';
 import type { AssetImportRevisionSnapshot, AssetImportService } from '../services/AssetImportService';
 import type { AutoRigDraftRecord, AutoRigJobService } from '../services/autorig/AutoRigJobService';
-import { encodeRgbaToPngBuffer } from '../services/autorig/RgbaImageCodec';
 import { createIpcRegistrar } from './registration';
 import { assertChannelTrustedSender } from './trusted-sender';
 
@@ -28,38 +27,6 @@ export interface AutoRigIpcDependencies {
     baseRevision: number,
     openInstanceId: number,
   ) => boolean;
-}
-
-function encodeSplitPartPreviewDataUrl(
-  rgba: { readonly width: number; readonly height: number; readonly data: Uint8ClampedArray },
-): string | undefined {
-  const maxDim = 256;
-  const { width, height, data } = rgba;
-  if (width <= 0 || height <= 0) return undefined;
-  let outW = width;
-  let outH = height;
-  let outData = data;
-  if (width > maxDim || height > maxDim) {
-    const scale = maxDim / Math.max(width, height);
-    outW = Math.max(1, Math.round(width * scale));
-    outH = Math.max(1, Math.round(height * scale));
-    outData = new Uint8ClampedArray(outW * outH * 4);
-    for (let y = 0; y < outH; y += 1) {
-      const sy = Math.min(height - 1, Math.floor((y + 0.5) / scale));
-      for (let x = 0; x < outW; x += 1) {
-        const sx = Math.min(width - 1, Math.floor((x + 0.5) / scale));
-        const si = (sy * width + sx) * 4;
-        const di = (y * outW + x) * 4;
-        outData[di] = data[si]!;
-        outData[di + 1] = data[si + 1]!;
-        outData[di + 2] = data[si + 2]!;
-        outData[di + 3] = data[si + 3]!;
-      }
-    }
-  }
-  const png = encodeRgbaToPngBuffer({ width: outW, height: outH, data: outData });
-  const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
-  return dataUrl.length <= 524_288 ? dataUrl : undefined;
 }
 
 function summarizePlannedBone(b: AutoRigPlannedBone): AutoRigDraftSummary['bones'][number] {
@@ -110,7 +77,7 @@ function summarizeDraft(draft: AutoRigDraftRecord): AutoRigDraftSummary {
     ...(draft.splitResult
       ? {
           splitParts: draft.splitResult.parts.map((p) => {
-            const previewDataUrl = encodeSplitPartPreviewDataUrl(p.rgba);
+            const previewDataUrl = 'previewDataUrl' in p && typeof p.previewDataUrl === 'string' ? p.previewDataUrl : undefined;
             return {
               partKey: p.partKey,
               boneKey: p.boneKey,
@@ -171,6 +138,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
 
   // Exact descriptive receipt for the active session attempt; the character
   // and layer can also be found again through their stored operation identity.
+  const psdJobs = new Map<string, AbortController>();
   let psdReceipt: { operationId: string; projectId: string; receipt: PsdImportReceipt } | undefined;
   ipc.handle(autorigInvoke.importLayeredPsd, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.importLayeredPsd.channel);
@@ -189,6 +157,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
         skinPartIds: actor.bitmapSkins?.map(skin => skin.partId) ?? [], omitted: [], warnings: ['已从保存工程核对角色，原拆件提示不再可用。'] };
     };
     let canceled = false;
+    const controller = new AbortController();
     const result = await commitTrackedGenesisProject(req, deps.projectService, readScope,
       deps.getSavedProject ?? (() => null), deps.settleRecoveredSave ?? (() => false), {
         identity: ['layered-psd', req.shotId, req.sourcePath, req.name, req.expectedSourceVersion, req.layerPaths, req.librarySource, req.appendLayerId],
@@ -199,6 +168,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
             : { ok: false as const, uncertain: true as const, message: '保存结果无法核对，请查询同一次 PSD 导入。' };
         },
         async create(settle) {
+          psdJobs.set(req.operationId, controller);
           assertPsdImportScope(req, readScope);
           const window = deps.getMainWindow();
           if (!window) throw new Error('当前编辑窗口已关闭。');
@@ -210,13 +180,17 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
           if (!sourcePath) { canceled = true; return { ok: false, message: '已取消 PSD 导入。' }; }
           const name = req.name ?? path.basename(sourcePath, path.extname(sourcePath)).trim().slice(0, 48);
           const imported = await importLayeredPsd({ ...req, ...picked, sourcePath, name: name || 'PSD 拆件' }, deps.assetImportService,
-            settle, readScope, deps.autoRigJobService, { capture: receipt => {
+            settle, readScope, deps.autoRigJobService, { signal: controller.signal, capture: receipt => {
+              psdJobs.delete(req.operationId); // Save has begun. Its actual receipt wins.
               psdReceipt = { operationId: req.operationId, projectId: req.project.id, receipt };
             } });
           return imported.project;
         },
+      }).finally(() => {
+        if (psdJobs.get(req.operationId) === controller) psdJobs.delete(req.operationId);
       });
-    return autorigInvoke.importLayeredPsd.response.parse(canceled ? null : result);
+    const rolledBack = controller.signal.aborted && !result.ok && !result.uncertain;
+    return autorigInvoke.importLayeredPsd.response.parse(canceled || rolledBack ? null : result);
   });
 
   ipc.handle(autorigInvoke.prepareImage, async (event, rawRequest: unknown) => {
@@ -243,7 +217,7 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
   ipc.handle(autorigInvoke.editDraft, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.editDraft.channel);
     const req = autorigInvoke.editDraft.request.parse(rawRequest);
-    const draft = deps.autoRigJobService.editDraft(req.draftId, {
+    const draft = await deps.autoRigJobService.editDraft(req.draftId, {
       ...(req.personIndex !== undefined ? { personIndex: req.personIndex } : {}),
       ...(req.jointEdits ? { jointEdits: req.jointEdits } : {}),
       ...(req.recomputeSplit !== undefined ? { recomputeSplit: req.recomputeSplit } : {}),
@@ -386,10 +360,18 @@ export function registerAutoRigIpcHandlers(deps: AutoRigIpcDependencies): () => 
   ipc.handle(autorigInvoke.cancelJob, async (event, rawRequest: unknown) => {
     requireMainSender(event, autorigInvoke.cancelJob.channel);
     const req = autorigInvoke.cancelJob.request.parse(rawRequest);
+    const psd = psdJobs.get(req.jobId);
+    if (psd) {
+      psd.abort(new Error('已取消 PSD 导入。'));
+      return autorigInvoke.cancelJob.response.parse({ cancelled: true, status: 'cancelled' });
+    }
     return autorigInvoke.cancelJob.response.parse(
       deps.autoRigJobService.cancelJob(req.jobId),
     );
   });
 
-  return () => ipc.dispose();
+  return () => {
+    for (const controller of psdJobs.values()) controller.abort();
+    ipc.dispose();
+  };
 }

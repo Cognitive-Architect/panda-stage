@@ -1178,7 +1178,7 @@ describe('Project AutoRig Full Disk Lifecycle Integration (V1–V5 + Save/Reopen
       options: { includeSplitPreview: true, splitOptions: { enableInpainting: true, underlapRadiusPx: 2 } },
     });
     const draft2ArmBone = draft2.plannedBones.find((b) => b.semanticSlot === armSlot)!;
-    const editedDraft2 = jobService2.editDraft(draft2.draftId, {
+    const editedDraft2 = await jobService2.editDraft(draft2.draftId, {
       jointEdits: [
         {
           key: draft2ArmBone.key,
