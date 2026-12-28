@@ -505,7 +505,7 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
     if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
     if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
     if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0,
-      componentSuggestions: dismissed ? [] : [{ shotId: IDS.shot, token: 'e'.repeat(64), name: '街声', kind: 'audio', timeMs: 100 }],
+      componentScan: 'partial', componentSuggestions: dismissed ? [] : [{ shotId: IDS.shot, token: 'e'.repeat(64), name: '街声', kind: 'audio', timeMs: 100 }],
       componentRetained: 0, componentDismissed: dismissed ? 1 : 0, componentOtherVersion: 0, componentOmitted: 0 } };
     if (command.action === 'decide-closeout') { if (command.token === 'e'.repeat(64)) { dismissed = true; return { ok: true, data: { status: 'dismissed' } }; } kept = true; return { ok: true, data: { status: 'retained' } }; }
     return { ok: true, data: {} };
@@ -528,6 +528,7 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
     expect(section.textContent).toContain('待选素材记录');
     expect(section.textContent).not.toContain('本次定稿');
     expect(section.textContent).toContain('街声');
+    expect(section.textContent).toContain('不代表其他素材未登场');
     await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '不留存')!.click());
     expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', token: 'e'.repeat(64), decision: 'dismiss' }));
     expect(section.textContent).not.toContain('街声');

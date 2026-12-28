@@ -7,7 +7,6 @@ import { habitScopeRank, resolveHabitPrecedence } from '../../domain/services/Se
 import { suggestCharacterMotionMapping, suggestCharacterBoneMotionMapping } from '../../domain/services/CharacterMotionMappingService';
 import { ProjectResourceImportSelectionSchema } from '../../shared/project-resource-import-api';
 import { shotApproval } from '../../domain/services/ShotFinalService';
-import { resolveActiveSkinIdAtTime } from '../../domain/selectors/layerCharacterAppearance';
 import { buildHistoricalFlashbackSource } from '../../domain/services/HistoricalFlashbackService';
 import type { ProjectResourceImportService } from '../services/ProjectResourceImportService';
 import type { MuseHistorySelection } from '../../shared/muse-search-api';
@@ -20,7 +19,8 @@ import type { CharacterAction, CharacterActionEvent, Project } from '../../domai
 import { borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
 import { collectPerformanceAppearanceSources, collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { collectPerformanceActionMix } from '../../domain/services/CharacterPerformanceEvidence';
-import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
+import { evaluatePreparedShotAtTime, evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
+import { prepareShot } from '../../domain/prepared-shot';
 import { evaluateManualCamera } from '../../domain/shot-camera';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
@@ -290,41 +290,119 @@ function findResource(project: Project, record: Pick<Series['resources'][number]
 type Resource = Series['resources'][number];
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 type CloseoutPart = { kind: Resource['kind']; resourceId: string; name: string; shotId: string; timeMs: number; definitionHash: string };
+type CloseoutScan = { remaining: number; detailedRemaining: number; partial: boolean };
+const newCloseoutScan = (): CloseoutScan => ({ remaining: 1024, detailedRemaining: 256, partial: false });
+
+/** Probe actual formal Timeline frames, without enumerating an arbitrarily
+ * long Shot. Linear/standard ease opacity and fade windows first become
+ * positive at their first interior sample (step at its end); their authored
+ * boundaries, plus the following frame, suffice. Custom curve windows
+ * and source-release may expose other inputs mid-window: sample these within
+ * the review budget and explicitly leave any unexamined span unresolved. */
+function* closeoutVisualTimes(shot: Project['shots'][number], fps: number, scan: CloseoutScan) {
+  const firstFrame = (timeMs: number) => {
+    const index = frameIndexForTimeMs(timeMs, fps);
+    return frameTimeMs(index, fps) < timeMs ? index + 1 : index;
+  };
+  const lastFrame = firstFrame(shot.durationMs) - 1;
+  const frames = new Set<number>();
+  const detail: { first: number; last: number }[] = [];
+  const add = (frame: number) => {
+    if (frame < 0 || frame > lastFrame || frames.has(frame)) return true;
+    if (frames.size >= scan.remaining) { scan.partial = true; return false; }
+    frames.add(frame);
+    return true;
+  };
+  const sample = (time: number) => {
+    const frame = firstFrame(time);
+    add(frame);
+    // An event may start on a zero-opacity/weight sample; the first
+    // strictly later frame is the earliest possible visible sample.
+    if (frameTimeMs(frame, fps) === time) add(frame + 1);
+  };
+  const detailed = (start: number, end: number) => {
+    const first = firstFrame(start), last = Math.min(lastFrame, firstFrame(end));
+    if (first <= last) detail.push({ first, last });
+  };
+  add(0);
+  for (const event of shot.timelineEvents) {
+    if (event.type !== 'visibility' && event.type !== 'opacity' &&
+        event.type !== 'character-skin' && event.type !== 'character-action') continue;
+    sample(event.startMs); sample(event.endMs);
+    if (event.type === 'opacity' && event.from !== event.to && event.curveToNext)
+      detailed(event.startMs, event.endMs);
+    if (event.type === 'character-action') {
+      if (event.fadeInMs) {
+        const end = Math.min(event.endMs, event.startMs + event.fadeInMs);
+        sample(end);
+        if (event.fadeInCurve?.curve) detailed(event.startMs, end);
+      }
+      if (event.fadeOutMs) {
+        const start = Math.max(event.startMs, event.endMs - event.fadeOutMs);
+        sample(start);
+        if (event.fadeOutCurve?.curve) detailed(start, event.endMs);
+      }
+      if (event.sourceEndBehavior === 'release') detailed(event.startMs, event.endMs);
+    }
+  }
+  // Prioritize the event boundaries even after a long custom ramp. A later
+  // known clothing/action boundary must not vanish behind its prefix.
+  let scannedThrough = -1;
+  for (const range of detail.sort((a, b) => a.first - b.first)) {
+    const first = Math.max(scannedThrough + 1, range.first);
+    for (let frame = first; frame <= range.last; frame++) {
+      if (!frames.has(frame)) {
+        if (!scan.detailedRemaining || !add(frame)) { scan.partial = true; break; }
+        scan.detailedRemaining--;
+      }
+      scannedThrough = frame;
+    }
+  }
+  scan.remaining -= frames.size;
+  for (const frame of [...frames].sort((a, b) => a - b)) yield frameTimeMs(frame, fps);
+}
+
 /** Authoring inputs of approved final shots, never an assertion about
  * composited pixels or audibility. One exact formal resource per episode. */
-function closeoutParts(project: Project, at?: { shotId: string; timeMs: number }): CloseoutPart[] {
+function closeoutParts(project: Project, at?: { shotId: string; timeMs: number }, scan = newCloseoutScan()): CloseoutPart[] {
   const parts = new Map<string, CloseoutPart>();
   for (const shot of project.shots) {
     if (at && shot.id !== at.shotId || !project.shotFinals?.some(row => row.shotId === shot.id) || shotApproval(project, shot.id)?.status !== 'approved') continue;
     const include = (kind: Resource['kind'], resourceId: string, timeMs = 0) => {
+      if (timeMs < 0 || timeMs >= shot.durationMs || at && timeMs !== at.timeMs) return;
+      const key = JSON.stringify([kind, resourceId]);
+      if (parts.has(key)) return; // Definition is immutable within this snapshot.
       const formal = findResource(project, { kind, resourceId });
-      if (!formal || timeMs < 0 || timeMs >= shot.durationMs || at && timeMs !== at.timeMs) return;
-      const definitionHash = fingerprint(formal), key = JSON.stringify([kind, resourceId, definitionHash]);
-      if (!parts.has(key)) parts.set(key, { kind, resourceId, name: formal.name, shotId: shot.id, timeMs, definitionHash });
+      if (!formal) return;
+      const definitionHash = fingerprint(formal);
+      parts.set(key, { kind, resourceId, name: formal.name, shotId: shot.id, timeMs, definitionHash });
     };
     if (shot.sharedSceneLink) include('shared-scene', shot.sharedSceneLink.sharedSceneId);
-    for (const layer of shot.layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const source = layer.source;
-      if (source.kind === 'asset') include('image', source.assetId);
-      if (source.kind !== 'character') continue;
-      const actor = project.characters.find(row => row.id === source.characterId);
-      if (!actor) continue;
-      // A named skin is a direct saved input. Local appearance overrides
-      // remain in the whole-shot candidate, not a falsely reusable skin.
-      include('character', actor.id);
-      if (layer.characterAppearance && Object.keys(layer.characterAppearance).some(key => key !== 'skinId')) continue;
-      const times = [0, ...shot.timelineEvents.flatMap(event => event.type === 'character-skin' && event.layerId === layer.id ? [event.startMs] : [])];
-      for (const time of times) {
-        const skin = resolveActiveSkinIdAtTime(actor, layer, shot.timelineEvents, time);
-        if (skin) include('character-skin', skin, time);
+    let prepared: ReturnType<typeof prepareShot> | undefined;
+    const layers = new Map(shot.layers.map(layer => [layer.id, layer]));
+    for (const time of at ? [at.timeMs] : closeoutVisualTimes(shot, project.fps, scan)) {
+      if (time < 0 || time >= shot.durationMs) continue;
+      const frame = evaluatePreparedShotAtTime(prepared ??= prepareShot(project, shot), time);
+      for (const visible of frame.layers) {
+        if (!visible.visible || visible.opacity <= 0 || visible.control || visible.coverageMask?.role === 'mask-layer') continue;
+        const layer = layers.get(visible.id);
+        if (!layer) continue;
+        const source = layer.source;
+        if (source.kind === 'asset') include('image', source.assetId, time);
+        if (source.kind !== 'character') continue;
+        include('character', source.characterId, time);
+        // Local appearance overrides remain in the whole-shot candidate,
+        // not a falsely reusable named skin.
+        if (!layer.characterAppearance || Object.keys(layer.characterAppearance).every(key => key === 'skinId')) {
+          if (visible.activeSkinId) include('character-skin', visible.activeSkinId, time);
+        }
+        if (visible.characterAction) include('character-action', visible.characterAction.id, time);
+        const layered = visible.layeredCharacterAction;
+        if (layered) {
+          for (const segment of layered.mix ?? [{ action: layered.action }])
+            include('character-action', segment.action.id, time);
+        }
       }
-    }
-    for (const event of shot.timelineEvents) {
-      if (event.type !== 'character-action' || event.endMs <= event.startMs) continue;
-      const layer = shot.layers.find(row => row.id === event.layerId);
-      if (layer?.source.kind !== 'character' || !layer.visible || layer.opacity <= 0) continue;
-      include('character-action', event.actionId, event.startMs);
     }
     for (const clip of shot.audioClips) if (clip.role === 'sfx' && !clip.muted && clip.volume > 0 && clip.endMs > clip.startMs) {
       include('audio', clip.assetId, clip.startMs);
@@ -1470,7 +1548,7 @@ export function createDesktopAutomationSeries(options: {
         return [{ shotId: shot.id, name: shot.name, token, definitionHash, kind: 'whole-shot' as const, resourceId: shot.id, timeMs: 0, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested',
           ...(exact ? { resourceRecordId: exact.id } : {}) }];
       });
-      const componentRows = (project: Project) => closeoutParts(project).map(part => {
+      const componentRows = (project: Project, scan: CloseoutScan) => closeoutParts(project, undefined, scan).map(part => {
         const token = fingerprint([currentSeries.id, episode.episodeId, episode.projectId, part.kind, part.resourceId, part.definitionHash]);
         const existing = currentSeries.resources.filter(row => row.episodeId === episode.episodeId && row.kind === part.kind && row.resourceId === part.resourceId);
         const exact = existing.find(row => row.closeoutToken === token && row.sourcePin?.definitionHash === part.definitionHash && row.sourcePin.projectId === episode.projectId);
@@ -1478,7 +1556,8 @@ export function createDesktopAutomationSeries(options: {
         const status = exact ? 'retained' : dismissed ? 'dismissed' : existing.length ? 'existing-other-version' : 'suggested';
         return { ...part, token, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested', ...(exact ? { resourceRecordId: exact.id } : {}) };
       });
-      const components = componentRows(saved.project);
+      const componentScan = newCloseoutScan();
+      const components = componentRows(saved.project, componentScan);
       const editorMatchesSaved = () => {
         if (!workbench) return true;
         const live = matchedEditor(workbench);
@@ -1490,9 +1569,10 @@ export function createDesktopAutomationSeries(options: {
           return final && shotApproval(live.project, shot.id)?.status === 'approved'
             ? [fingerprint([currentSeries.id, episode.episodeId, episode.projectId, final, fingerprint(shot)])] : [];
         }).sort();
+        const localScan = newCloseoutScan();
         return JSON.stringify(localTokens) === JSON.stringify(rows.map(row => row.token).sort()) &&
-          JSON.stringify(componentRows(live.project).map(row => [row.token, row.shotId, row.timeMs])) ===
-          JSON.stringify(components.map(row => [row.token, row.shotId, row.timeMs]));
+          JSON.stringify(componentRows(live.project, localScan).map(row => [row.token, row.shotId, row.timeMs])) ===
+          JSON.stringify(components.map(row => [row.token, row.shotId, row.timeMs])) && localScan.partial === componentScan.partial;
       };
       const stillCurrent = async () => await realpath(episode.projectRoot).catch(() => undefined) === saved.root &&
         await projectFileVersion(saved.root).catch(() => undefined) === saved.version && editorMatchesSaved();
@@ -1503,6 +1583,7 @@ export function createDesktopAutomationSeries(options: {
         const candidates = rows.filter(row => row.status === 'suggested');
         const componentCandidates = components.filter(row => row.status === 'suggested');
         return ok({ scope: 'saved-finalized-shot-inputs', suggestions: candidates.slice(0, 8), omitted: Math.max(0, candidates.length - 8),
+          componentScan: componentScan.partial ? 'partial' : 'complete',
           componentSuggestions: componentCandidates.slice(0, 12), componentOmitted: Math.max(0, componentCandidates.length - 12),
           componentRetained: components.filter(row => row.status === 'retained').length,
           componentDismissed: components.filter(row => row.status === 'dismissed').length,
