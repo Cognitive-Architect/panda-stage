@@ -468,3 +468,46 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
     expect(section.textContent).not.toContain('本次定稿');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('changes recommendation intent through the existing query and keeps an unavailable exact echo without a substitute', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const ref = { resourceRecordId: 'signature', version: 'e'.repeat(64) };
+  const row = { ...{ resourceRecordId: ref.resourceRecordId }, echoRef: ref, cost: 'unmeasured',
+    sourceDetails: { episodeLabel: '第一集', shotName: '门口', layerName: '演员', actionName: '招牌动作' },
+    approval: { note: '导演认可', director: '导演', performance: { startMs: 100, endMs: 300, conditions: '进门' } },
+    usageEvidence: { scope: 'action-resource', status: 'recorded-checked', verifiedCount: 2 } };
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'query') return { ok: true, data: { resources: [], counterexamples: [], excludedRecommendations: [],
+      ...(command.recommendationIntent === 'intentional-echo' ? { recommendations: [], recommendationEchoStatus: 'unavailable' } : { recommendations: [row] }) } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 }, shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    const mode = host.querySelector<HTMLSelectElement>('section[aria-label="推荐意图"] select')!;
+    expect(mode.value).toBe('balanced');
+    await act(async () => { mode.value = 'stable'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'stable' }));
+    expect(host.textContent).toContain('第一集 · 门口 · 演员 · 招牌动作 · 100–300 ms');
+    expect(host.textContent).toContain('已核对动作使用 2 次');
+    expect(host.textContent).toContain('制作成本未测');
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '指定刻意呼应')!.click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', recommendationIntent: 'intentional-echo', recommendationEcho: ref,
+    }));
+    expect(host.textContent).toContain('未替换为其他演法');
+    expect(host.textContent).not.toContain('招牌动作');
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '解除指定呼应')!.click());
+    expect(host.textContent).toContain('招牌动作');
+    expect(calls.mock.calls.every(([request]) => ['performance-context', 'query'].includes(request.command.action))).toBe(true);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});

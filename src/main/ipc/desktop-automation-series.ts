@@ -24,7 +24,7 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesRecommendationEcho, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -2228,7 +2228,12 @@ export function createDesktopAutomationSeries(options: {
     }
     type Recommendation = { resourceRecordId: string; resourceId: string; episodeId: string;
       sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string };
-      sourcePin: NonNullable<Resource['sourcePin']>; approval: Approval; excludedInCurrentWork?: boolean };
+      sourcePin: NonNullable<Resource['sourcePin']>; approval: Approval; excludedInCurrentWork?: boolean;
+      echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured' };
+    const intent = command.recommendationIntent;
+    const usageSources = new Map<string, { resource: Resource; episode: Episode; source: Extract<Awaited<ReturnType<typeof pinnedPerformanceEpisode>>, { status: 'verified' }> }>();
+    const usageChecks = new Map<string, { recorded: number; proofs: PerformancePresentation[] }>();
+    let recommendationIncomplete = !!intent && !current;
     const recommendations: Recommendation[] = [];
     const counterexamples: Recommendation[] = [];
     const excludedRecommendations: Recommendation[] = [];
@@ -2302,20 +2307,25 @@ export function createDesktopAutomationSeries(options: {
     }
     if (command.recommendResources && current) {
       const limit = command.limit ?? 12;
-      for (const resource of series.resources) {
-        if (recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
-        const approvals = approvalsOf(resource).filter(approval => matchesRecommendationScope(approval.scope, command));
-        if (!approvals.length || !resource.sourcePin) continue;
+      const candidates = command.recommendationEcho
+        ? series.resources.filter(row => row.id === command.recommendationEcho!.resourceRecordId) : series.resources;
+      for (const resource of candidates) {
+        if (!intent && recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
+        const excluded = resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command));
+        // Explicit intent ranks reviewed performance examples, not generic
+        // definition approval. Preserve legacy browsing and stopped history.
+        const approvals = approvalsOf(resource).filter(approval => matchesRecommendationScope(approval.scope, command) &&
+          (!intent || excluded || !!approval.performance && approval.performance.styleChoice?.motive !== 'constraint'));
+        if (!approvals.length) continue;
         const episode = byEpisode.get(resource.episodeId);
-        if (!episode) continue;
+        if (!episode || !resource.sourcePin) { recommendationIncomplete = true; continue; }
         let check = examined.get(episode.episodeId);
-        if (!check && examined.size >= 24) continue;
+        if (!check && examined.size >= 24 && !command.recommendationEcho) { recommendationIncomplete = true; continue; }
         if (!check) examined.set(episode.episodeId, check = styleChecked.get(episode.episodeId) ?? pinnedPerformanceEpisode(episode));
         const verified = await check;
-        if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified') continue;
+        if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified') { recommendationIncomplete = true; continue; }
         const excludedInCurrentWork = resource.recommendationExclusions?.some(scope =>
           scope.kind === 'work' && scope.episodeId === command.episodeId);
-        const excluded = resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command));
         // A resource can have the same reviewed selection in several scopes.
         const reviewedSelections = new Map<string, ReturnType<typeof performanceEvidence>>();
         for (const approval of approvals) {
@@ -2324,18 +2334,48 @@ export function createDesktopAutomationSeries(options: {
             const key = JSON.stringify([shotId, layerId, eventId, startMs, endMs]);
             if (!reviewedSelections.has(key)) reviewedSelections.set(key,
               performanceEvidence(verified.project, resource, approval.performance));
-            if (!approval.performanceHash || approval.performanceHash !== reviewedSelections.get(key)) continue;
+            if (!approval.performanceHash || approval.performanceHash !== reviewedSelections.get(key)) { recommendationIncomplete = true; continue; }
           }
           // A constrained choice is evidence of context, not a reusable style default.
           if (!excluded && approval.performance?.styleChoice?.motive === 'constraint') continue;
           const list = excluded ? excludedRecommendations :
             approval.performance?.usage === 'counterexample' ? counterexamples : recommendations;
-          if (list.length < limit) {
+          const ranked = !!intent && list === recommendations;
+          if (ranked && (approval.performance?.usage !== 'example' || !approval.performanceHash)) continue;
+          const echoRef = ranked && approval.performance ? { resourceRecordId: resource.id,
+            version: fingerprint([resource.sourcePin, approval]) } : undefined;
+          if (ranked && command.recommendationEcho && (!echoRef || echoRef.version !== command.recommendationEcho.version)) continue;
+          if (ranked || list.length < limit) {
             remember(resource, episode, verified);
+            const shot = approval.performance && verified.project.shots.find(row => row.id === approval.performance!.shotId);
+            const layer = shot && shot.layers.find(row => row.id === approval.performance!.layerId);
+            const action = findResource(verified.project, resource);
+            if (ranked) usageSources.set(resource.id, { resource, episode, source: verified });
             list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
-              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork });
+              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork,
+              ...(ranked && { cost: 'unmeasured', ...(echoRef && { echoRef }),
+                ...(shot && layer && action && { sourceDetails: { episodeLabel: episode.label, shotName: shot.name, layerName: layer.name, actionName: action.name } }) }) });
           }
         }
+      }
+      // Verify all eligible candidate sources first; recorded consumer projects must not
+      // spend their bounded budget at the expense of better later candidate sources.
+      for (const { resource, episode, source } of usageSources.values()) {
+        const uses = resource.actualUses ?? [];
+        const distinct = new Map(uses.map(use => [JSON.stringify([use.episodeId, use.shotId, use.eventId]), use]));
+        const proofs: PerformancePresentation[] = [];
+        for (const use of distinct.values()) {
+          const targetEpisode = byEpisode.get(use.episodeId);
+          if (!targetEpisode) continue;
+          let check = examined.get(use.episodeId);
+          if (!check && examined.size < 24) examined.set(use.episodeId, check = pinnedPerformanceEpisode(targetEpisode));
+          const target = await check;
+          const actual = target?.status === 'verified' && savedActionUse(target.project, source.project, resource,
+            { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId }, series.id);
+          if (!actual || target?.status !== 'verified' || actual.definitionHash !== use.definitionHash) continue;
+          proofs.push({ seriesId: series.id, work: targetEpisode, episode, resource, saved: { root: target.root, version: target.version } });
+        }
+        usageChecks.set(resource.id, { recorded: uses.length, proofs });
       }
     }
     const habitRows: { rank: number; usage: 'example' | 'counterexample'; verified: boolean; recommendation?: Recommendation }[] = [];
@@ -2428,7 +2468,7 @@ export function createDesktopAutomationSeries(options: {
     // Rejection reconstruction already runs in the write queue. For a read, publish
     // only proofs that still match after all saved-source and retained-text reads.
     const valid = rejectionCandidates ? undefined :
-      await currentPresentations([...livePresentations.values(), ...retainedPresentations.values()]);
+      await currentPresentations([...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs)]);
     const live = ({ resourceRecordId }: { resourceRecordId: string }) =>
       !valid || valid.has(livePresentations.get(resourceRecordId)!);
     if (valid) {
@@ -2553,6 +2593,50 @@ export function createDesktopAutomationSeries(options: {
     const habit = command.habitKey ? resolveHabitPrecedence((habitContextCurrent ? habitRows : []).map(row => ({
       ...row, verified: row.verified && !!row.recommendation && !!finalHabitSources?.has(livePresentations.get(row.recommendation.resourceRecordId)!),
     }))) : undefined;
+    const visibleRecommendations = recommendations.filter(live);
+    const rankedRecommendations = intent ? visibleRecommendations.map(row => {
+      const checked = usageChecks.get(row.resourceRecordId)!;
+      const verifiedCount = checked.proofs.filter(proof => !valid || valid.has(proof)).length;
+      // Receipt coverage is not a scan of all historical films. Zero checked
+      // uses is never evidence that the action has never been used.
+      const status = !checked.recorded ? 'not-recorded' as const :
+        verifiedCount === checked.recorded && checked.recorded < 64 ? 'recorded-checked' as const : 'partial' as const;
+      return { ...row, usageEvidence: { scope: 'action-resource' as const, verifiedCount, status } };
+    }) : [];
+    if (intent && visibleRecommendations.length !== recommendations.length) recommendationIncomplete = true;
+    const scopeRank = (row: Recommendation) => row.approval.scope.kind === 'work' ? 2 : row.approval.scope.kind === 'style' ? 1 : 0;
+    const scopeOrder = (a: Recommendation, b: Recommendation) => scopeRank(b) - scopeRank(a);
+    const sourceOrder = (a: Recommendation, b: Recommendation) => a.resourceRecordId.localeCompare(b.resourceRecordId) ||
+      (a.echoRef?.version ?? '').localeCompare(b.echoRef?.version ?? '');
+    const known = (row: typeof rankedRecommendations[number]) => row.usageEvidence.status === 'recorded-checked';
+    const stableOrder = (a: typeof rankedRecommendations[number], b: typeof rankedRecommendations[number]) =>
+      b.usageEvidence.verifiedCount - a.usageEvidence.verifiedCount || Number(known(b)) - Number(known(a));
+    const exploreOrder = (a: typeof rankedRecommendations[number], b: typeof rankedRecommendations[number]) =>
+      Number(known(b)) - Number(known(a)) || (known(a) && known(b) ? a.usageEvidence.verifiedCount - b.usageEvidence.verifiedCount : 0);
+    rankedRecommendations.sort((a,b) => (intent === 'stable' ? stableOrder(a,b) || scopeOrder(a,b) :
+      intent === 'explore' ? exploreOrder(a,b) || scopeOrder(a,b) : scopeOrder(a,b) || stableOrder(a,b)) || sourceOrder(a,b));
+    // The same reviewed range can be approved in several scopes. Keep only
+    // one recommendation for that range (the closest approved scope wins).
+    const ranked = new Map<string, typeof rankedRecommendations[number]>();
+    for (const row of rankedRecommendations) {
+      const span = row.approval.performance;
+      const key = JSON.stringify([row.resourceRecordId, span?.shotId, span?.layerId, span?.eventId, span?.startMs, span?.endMs]);
+      if (!ranked.has(key)) ranked.set(key, row);
+    }
+    const rankedRows = [...ranked.values()];
+    const balancedRows = intent === 'balanced' ? [2, 1, 0].flatMap(rank => {
+      const scoped = rankedRows.filter(row => scopeRank(row) === rank);
+      const measured = scoped.filter(known);
+      const mixed: typeof scoped = [];
+      // Within the same explicitly approved scope alternate familiar and
+      // lesser-used checked receipts. Unknown coverage stays separate.
+      while (measured.length) {
+        mixed.push(measured.shift()!);
+        if (measured.length) mixed.push(measured.pop()!);
+      }
+      return [...mixed, ...scoped.filter(row => !known(row))];
+    }) : rankedRows;
+    const rankedPage = balancedRows.slice(0, command.limit ?? 6);
     const describe = (item: Episode) => ({
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
       productionOrder: item.productionOrder, story: item.story,
@@ -2583,7 +2667,9 @@ export function createDesktopAutomationSeries(options: {
         candidates: habit.candidates.map(row => row.recommendation),
         yielded: habit.lower.map(row => ({ recommendation: row.recommendation, reason: 'higher-scope' })) } }),
       facts, resources: visibleResources, ...(command.recommendResources ? {
-        recommendations: recommendations.filter(live), counterexamples: counterexamples.filter(live),
+        recommendations: intent ? rankedPage : visibleRecommendations, counterexamples: counterexamples.filter(live),
+        ...(intent && { recommendationIntent: intent, recommendationEvidenceStatus: recommendationIncomplete ? 'incomplete' : 'checked-scope',
+          ...(command.recommendationEcho && { recommendationEchoStatus: rankedPage.length ? 'selected' : 'unavailable' }) }),
         excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
       } : {}),
       ...(style ? { styleSuggestions, styleDecisions: historicalStyleDecisions.map(row => ({ ...historicalDecisionView(row, styleSuggestions.find(item => item.disposition?.key === row.key)?.reviewToken),
