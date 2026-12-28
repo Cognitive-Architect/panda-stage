@@ -193,6 +193,81 @@ it('previews a portable knowledge backup offline, then restores selected frames 
   } finally { await next.close(); await source.close(); }
 });
 
+it('rejects unpreviewed relocation source changes before writing and preserves destination corrections', async () => {
+  const { root, destination, shelf, keep, list, close } = await fixture();
+  try {
+    const first = await keep('one.fla', 'one');
+    await writeFile(path.join(destination, 'one.fla'), 'one');
+    const relocation = { type: 'relocate' as const, destination };
+    const all = await shelf.transfer(root, relocation);
+    expect(all).toMatchObject({ total: 1, sourceVersion: expect.stringMatching(/^sha256:/u) });
+    await keep('two.fla', 'two');
+    await writeFile(path.join(destination, 'two.fla'), 'two');
+    await expect(shelf.transfer(root, { ...relocation, apply: true, expectedSourceVersion: all.sourceVersion }))
+      .rejects.toThrow(/重新预览/u);
+    expect((await list()).items).toHaveLength(0);
+    const selected = { ...relocation, ids: [first] };
+    const initial = await shelf.transfer(root, selected);
+    await shelf.run(root, { type: 'edit', id: first, change: { note: 'new source decision' } }, 'director');
+    await expect(shelf.transfer(root, { ...selected, apply: true, expectedSourceVersion: initial.sourceVersion }))
+      .rejects.toThrow(/重新预览/u);
+    expect((await list()).items).toHaveLength(0);
+    const repinned = await shelf.transfer(root, selected);
+    const apply = { ...selected, apply: true, expectedSourceVersion: repinned.sourceVersion };
+    expect(await shelf.transfer(root, apply)).toMatchObject({ total: 1, added: 1, sourceVersion: repinned.sourceVersion });
+    const [destinationCard] = (await list()).items;
+    await shelf.run(destination, { type: 'edit', id: destinationCard!.id, change: { note: 'director after copy' } }, 'director');
+    expect(await shelf.transfer(root, apply)).toMatchObject({ total: 1, existing: 1, added: 0 });
+    expect((await list()).items).toMatchObject([{ id: destinationCard!.id, note: 'director after copy' }]);
+    expect(await readdir(destination)).toEqual(['one.fla', 'two.fla']);
+  } finally { await close(); }
+});
+
+it('pins exact selected package size and source bytes, preserving edited destination and refusing a changed preview', async () => {
+  const source = await fixture(), next = await fixture();
+  try {
+    const id = await source.keep('selected.fla', 'private-original-bytes');
+    await source.keep('omitted.fla', 'unselected-original');
+    const file = path.join(source.profile, 'partial.arsenal');
+    const selected = { type: 'backup' as const, file, ids: [id] };
+    const preview = await source.shelf.transfer(source.root, selected);
+    expect(preview).toMatchObject({ total: 1, matched: 1, filters: 0, sourceVersion: expect.stringMatching(/^sha256:/u) });
+    await source.shelf.run(source.root, { type: 'edit', id, change: { note: 'changed after preview' } }, 'director');
+    await expect(source.shelf.transfer(source.root, { ...selected, apply: true, expectedSourceVersion: preview.sourceVersion }))
+      .rejects.toThrow(/重新预览/u);
+    expect(await readdir(source.profile)).not.toContain('partial.arsenal');
+    const updated = await source.shelf.transfer(source.root, selected);
+    const done = await source.shelf.transfer(source.root, { ...selected, apply: true, expectedSourceVersion: updated.sourceVersion });
+    const bytes = await readFile(file);
+    expect(done).toMatchObject({ total: 1, added: 1, bytes: updated.bytes, sourceVersion: updated.sourceVersion });
+    expect(bytes.byteLength).toBe(updated.bytes);
+    expect(bytes.toString()).not.toContain('omitted.fla');
+    expect(bytes.toString()).not.toContain('private-original-bytes');
+    const restore = { type: 'restore' as const, file, ids: [id] };
+    const received = await next.shelf.transfer(next.destination, restore);
+    expect(received).toMatchObject({ total: 1, detached: 1, sourceVersion: expect.stringMatching(/:sha256:/u) });
+    // Even identical physical metadata without the correct digest is not the
+    // preview. A substituted backup is separately rejected.
+    await expect(next.shelf.transfer(next.destination, { ...restore, apply: true,
+      expectedSourceVersion: received.sourceVersion!.replace(/[0-9a-f]{64}$/u, '0'.repeat(64)) }))
+      .rejects.toThrow(/重新预览/u);
+    expect((await next.list()).items).toHaveLength(0);
+    await writeFile(file, Buffer.concat([bytes, Buffer.from('\n')]));
+    await expect(next.shelf.transfer(next.destination, { ...restore, apply: true, expectedSourceVersion: received.sourceVersion }))
+      .rejects.toThrow(/重新预览/u);
+    expect((await next.list()).items).toHaveLength(0);
+    await writeFile(file, bytes);
+    const repinned = await next.shelf.transfer(next.destination, restore);
+    const apply = { ...restore, apply: true, expectedSourceVersion: repinned.sourceVersion };
+    expect(await next.shelf.transfer(next.destination, apply)).toMatchObject({ total: 1, added: 1, bytes: repinned.bytes });
+    const card = (await next.list()).items[0]!;
+    await next.shelf.run(next.destination, { type: 'edit', id: card.id, change: { note: 'today' } }, 'director');
+    expect(await next.shelf.transfer(next.destination, apply)).toMatchObject({ total: 1, existing: 1, added: 0 });
+    expect((await next.list()).items).toMatchObject([{ id: card.id, note: 'today' }]);
+    expect(await readdir(next.destination)).toEqual([]);
+  } finally { await next.close(); await source.close(); }
+});
+
 it('isolates damaged or interrupted rows and never follows a path from a changed backup', async () => {
   const { shelf, keep, list, root, profile, destination, close } = await fixture();
   try {

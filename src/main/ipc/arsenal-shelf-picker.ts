@@ -8,7 +8,10 @@ export type ShelfTools = Pick<ArsenalShelf, 'transfer'> & {
   chooseFile(window: BrowserWindow, mode: 'backup' | 'restore', directory: string): Promise<string | null>;
 };
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
-type Plan = { mode: Request['mode']; libraryToken: string; id: string; location: string; copied: boolean };
+type Plan = { mode: Request['mode']; libraryToken: string; id: string; location: string; copied: boolean;
+  preview?: { idsKey: string; sourceVersion?: string } };
+
+const selectionKey = (ids?: string[]) => JSON.stringify(ids ? [...new Set(ids)].sort() : null);
 
 // The renderer gets a label and a one-use plan, never the selected path.
 export function createShelfPicker(tools: ShelfTools) {
@@ -42,12 +45,20 @@ export function createShelfPicker(tools: ShelfTools) {
         throw new ShelfNotice('请重新预览选集。');
       }
       const selected = current;
-      const params = { ids, issueOffset, sampleOffset, apply };
+      const idsKey = selectionKey(ids);
+      const preview = selected.preview;
+      if (apply && (!preview || preview.idsKey !== idsKey || !preview.sourceVersion))
+        throw new ShelfNotice('请先预览本次所选范围。');
+      // A failed re-preview or interrupted valid apply cannot reuse authority
+      // from the earlier preview. The user can preview the same native path.
+      selected.preview = undefined;
+      const params = { ids, issueOffset, sampleOffset, apply, ...(apply && { expectedSourceVersion: preview?.sourceVersion }) };
       const report = await tools.transfer(directory, mode === 'relocate'
         ? { type: mode, destination: selected.location, ...params }
         : { type: mode, file: selected.location, ...params }, controller.signal);
       if (controller.signal.aborted) return { status: 'cancelled' };
       if (apply) selected.copied = true;
+      else selected.preview = { idsKey, sourceVersion: report.sourceVersion };
       return { status: 'shelf-transfer', label: path.basename(selected.location), plan: selected.id, report };
     } catch (error) {
       if (controller.signal.aborted) return { status: 'cancelled' };

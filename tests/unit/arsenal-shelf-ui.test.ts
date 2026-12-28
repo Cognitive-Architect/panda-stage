@@ -191,10 +191,11 @@ it('restores selected cards only after a native preview and keeps unavailable fr
       { id, name: '守夜人', relativePath: '岸边.fla', frameIndex: 1 },
       { id: spare, name: '海鸟', relativePath: '海鸟.fla', frameIndex: 0 },
     ], detached: 1, damaged: 0 };
-  let restored = false;
+  let restored = false, interrupted = false;
   const api = vi.fn(async req => {
+    if (req.apply && !interrupted) { interrupted = true; return { status: 'error', message: '预览已变化' }; }
     if (req.apply) restored = true;
-    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, added: restored ? 1 : 0 } };
+    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, ...(req.ids?.length ? { total: 1, filters: 0, samples: report.samples.filter(item => req.ids.includes(item.id)) } : {}), added: restored ? 1 : 0 } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
   const invoke: Invoke = vi.fn(async op => {
@@ -223,6 +224,15 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(el.textContent).toContain('港口.arsenal');
     expect(el.textContent).toContain('仅封面');
     await act(async () => el.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复 1 项')).toBeUndefined();
+    await press('预览所选 1 项');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id] }));
+    expect(restored).toBe(false);
+    await press('恢复 1 项');
+    expect(restored).toBe(false);
+    expect(el.textContent).toContain('预览已变化');
+    await press('重新预览');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id] }));
     await press('恢复 1 项');
     expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id] }));
     await press('返回选集');

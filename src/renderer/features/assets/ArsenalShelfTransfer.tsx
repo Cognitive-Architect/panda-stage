@@ -5,7 +5,8 @@ import { Button, IconButton } from '../../ui';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
 type Mode = Request['mode'];
-type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode };
+type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode; ids: string[] };
+const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
 const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
 const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
 function size(n: number) {
@@ -17,6 +18,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
 }) {
   const [current, setCurrent] = useState<Plan>();
   const [done, setDone] = useState(false);
+  const [needsPreview, setNeedsPreview] = useState(false);
   const [chosen, setChosen] = useState<string[]>([]);
   const [offset, setOffset] = useState(0);
   const [issue, setIssue] = useState(0);
@@ -24,24 +26,27 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const [error, setError] = useState('');
   const [cache, setCache] = useState<Extract<ResourceLibraryNativeResponse, { status: 'arsenal-cache' }>>();
   const report = current?.report;
-  const total = report ? report.total - report.damaged : 0;
+  const total = report ? Math.max(0, report.total - (current?.mode === 'restore' && current.ids.length ? 0 : report.damaged)) : 0;
+  const previewReady = !!current && !needsPreview && sameSelection(current.ids, chosen);
 
-  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0) {
+  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? []) {
     setBusy(true);
     setError('');
     try {
       const reply = await window.pandaStage.projectResourceImport.library!({
         kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset,
-        ...(apply && chosen.length ? { ids: chosen } : {}),
+        ...(ids.length ? { ids } : {}),
       });
       if (reply.status === 'error') throw Error(reply.message);
-      if (reply.status !== 'shelf-transfer') return;
-      setCurrent({ ...reply, mode });
+      if (reply.status !== 'shelf-transfer') { if (current) setNeedsPreview(true); return; }
+      setNeedsPreview(false);
+      setCurrent({ ...reply, mode, ids: [...ids] });
       setOffset(sampleOffset);
       setIssue(issueOffset);
       setDone(apply);
       if (apply && mode === 'restore') onRestore();
     } catch (e) {
+      if (current) setNeedsPreview(true);
       setError(e instanceof Error ? e.message : '请重新选择文件。');
     } finally { setBusy(false); }
   }
@@ -72,8 +77,8 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
     </div> : report && <>
       <div className="arsenal-transfer-stats" role="status">
         <strong>{done ? '已' + labels[current.mode] + ' ' + report.added + ' 项' : report.total + ' 项'}</strong>
-        {!!report.bytes && <span>{size(report.bytes)}</span>}
-        {!!report.filters && !chosen.length && <span>筛选 {report.filters}</span>}
+        {!!report.bytes && <span>{current.mode === 'restore' && '备份文件 '}{size(report.bytes)}</span>}
+        {!!report.filters && !current.ids.length && <span>筛选 {report.filters}</span>}
         {!!report.existing && <span>已有 {report.existing}</span>}
         {!!report.detached && <span>仅封面 {report.detached}</span>}
         {!!report.damaged && <span>损坏 {report.damaged}</span>}
@@ -108,12 +113,17 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
             onClick={() => void request(current.mode, false, offset - 48, issue)}>上一页</Button>}
           {offset + report.samples.length < total && <Button variant="secondary" disabled={busy}
             onClick={() => void request(current.mode, false, offset + 48, issue)}>下一页</Button>}
-          <Button disabled={busy || !(report.matched + report.filters + report.detached +
-            (current.mode === 'relocate' ? report.existing : 0))} onClick={() => void request(current.mode, true)}>
+          {!previewReady ? <Button disabled={busy} onClick={() => void request(current.mode, false, 0, 0, chosen)}>
+            {needsPreview && sameSelection(current.ids, chosen) ? '重新预览' : chosen.length ? '预览所选 ' + chosen.length + ' 项' : '预览全部'}
+          </Button> : <Button disabled={busy || !(report.matched + report.filters + report.detached +
+            (current.mode === 'relocate' ? report.existing : 0))} onClick={() => void request(current.mode, true, 0, 0, chosen)}>
             {labels[current.mode] + (chosen.length ? ' ' + chosen.length + ' 项' : '全部')}
-          </Button>
+          </Button>}
+          {!!current.ids.length && <Button variant="secondary" disabled={busy} onClick={() => {
+            setChosen([]); void request(current.mode, false, 0, 0, []);
+          }}>浏览全部</Button>}
           <Button variant="secondary" disabled={busy} onClick={() => {
-            setCurrent(undefined); setChosen([]); setError('');
+            setCurrent(undefined); setChosen([]); setNeedsPreview(false); setError('');
           }}>重选</Button>
         </>}
       </div>

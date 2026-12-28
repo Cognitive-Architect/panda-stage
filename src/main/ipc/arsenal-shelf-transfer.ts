@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArsenalTransfer } from '../../shared/desktop-automation-api';
 import type { ArsenalCard, ArsenalTransferReport } from '../../shared/fla-library-api';
-import { backupShelf, restoreShelf, sample } from './arsenal-shelf-backup';
+import { backupShelf, restoreShelf, sample, shelfSnapshotVersion } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
-import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords, type ShelfRecord } from './arsenal-shelf-records';
+import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 
 type Reason = 'missing' | 'changed' | 'conflicts' | 'unverified';
@@ -35,6 +35,9 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   }
   const records = await savedShelf(db, directory, action.ids);
   if (action.type === 'backup') return backupShelf(records, action, report, signal);
+  report.sourceVersion = shelfSnapshotVersion(records, signal);
+  if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
+    throw new ShelfNotice('选集已变化，请重新预览。');
   const dest = await openLibraryRoot(action.destination);
   await copyShelf(db, dest, records.items, records.filters, action, signal, report);
   return report;

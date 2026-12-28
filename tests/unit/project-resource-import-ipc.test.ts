@@ -143,7 +143,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     const chooseDirectory = vi.fn().mockResolvedValueOnce('/first').mockResolvedValueOnce('/second').mockResolvedValueOnce('/third');
     const chooseFile = vi.fn().mockResolvedValue('/private/picks.arsenal');
     const transfer = vi.fn().mockResolvedValue({ total: 1, matched: 1, added: 0, existing: 0, missing: 0, changed: 0,
-      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0 });
+      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0, sourceVersion: 'sha256:' + 'a'.repeat(64) });
     const dispose = registerProjectResourceImportIpcHandlers({
       getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
       projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
@@ -168,14 +168,33 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       expect(transfer.mock.calls[0]![1].apply).toBeFalsy();
       const confirmed = { ...request, plan: response.plan, apply: true };
       await expect(handle(event, { ...confirmed, mode: 'restore' })).resolves.toMatchObject({ status: 'error' });
-      await expect(handle(event, confirmed)).resolves.toMatchObject({ status: 'shelf-transfer' });
-      expect(transfer.mock.calls[1]![1]).toMatchObject({ type: 'backup', apply: true });
+      const selectedId = 'f1000000-0000-4000-8000-000000000002';
+      await expect(handle(event, { ...confirmed, ids: [selectedId] })).resolves.toMatchObject({ status: 'error' });
+      expect(transfer).toHaveBeenCalledTimes(1);
+      const chosen = await handle(event, { ...request, plan: response.plan, ids: [selectedId] }) as { plan: string };
+      await expect(handle(event, { ...confirmed, plan: chosen.plan })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...confirmed, plan: chosen.plan, ids: [selectedId] })).resolves.toMatchObject({ status: 'shelf-transfer' });
+      expect(transfer.mock.calls[2]![1]).toMatchObject({ type: 'backup', apply: true, ids: [selectedId],
+        expectedSourceVersion: 'sha256:' + 'a'.repeat(64) });
       expect(chooseFile).toHaveBeenCalledTimes(1);
       await expect(handle(event, confirmed)).resolves.toMatchObject({ status: 'error' });
       const next = await handle(event, { ...request, mode: 'restore' }) as { plan: string };
-      await handle(event, { kind: 'choose' });
+      const { libraryToken: nextToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
       await expect(handle(event, { ...confirmed, mode: 'restore', plan: next.plan })).resolves.toMatchObject({ status: 'error' });
-      expect(transfer).toHaveBeenCalledTimes(3);
+      expect(transfer).toHaveBeenCalledTimes(4);
+      const move = { kind: 'shelf-transfer', libraryToken: nextToken, mode: 'relocate' };
+      const moved = await handle(event, move) as { plan: string };
+      expect(moved).toMatchObject({ status: 'shelf-transfer' });
+      const moveApply = { ...move, plan: moved.plan, apply: true };
+      transfer.mockRejectedValueOnce(Error('interrupted'));
+      await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'error' });
+      expect(transfer.mock.calls[5]![1]).toMatchObject({ type: 'relocate', destination: '/third', apply: true,
+        expectedSourceVersion: 'sha256:' + 'a'.repeat(64) });
+      await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'error' });
+      expect(transfer).toHaveBeenCalledTimes(6);
+      await expect(handle(event, { ...move, plan: moved.plan })).resolves.toMatchObject({ status: 'shelf-transfer' });
+      await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'shelf-transfer' });
+      expect(transfer).toHaveBeenCalledTimes(8);
     } finally { dispose(); }
   });
 
