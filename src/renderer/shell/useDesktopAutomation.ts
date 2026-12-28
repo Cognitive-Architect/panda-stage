@@ -319,7 +319,7 @@ export function useDesktopAutomation(state: EditorState): void {
           const respond = () => {
             if (!disposed) bridge.respond({ requestId: request.requestId, result: projectResult });
           };
-          // For an accepted durable submit, publish this exact editor revision
+          // For frame observation or a durable submit, publish this editor revision
           // to Main before acknowledging the scope query. This does not save it.
           if (request.captureProductionBaseline && snapshot && state.syncAssetImport &&
               !desktopAvailability.busy && !desktopAvailability.paused) {
