@@ -11,6 +11,19 @@ const Span = z.strictObject({ ...Identity,
   selectionReason: z.string().max(240).optional(), reasonScope: z.enum(['occurrence', 'take']).optional(), rehearsalDraftId: z.uuid().optional(),
   index: Time, startMs: Time, endMs: Time, sourceInMs: Time, sourceOutMs: Time, rate: z.number().finite().positive(),
   reverse: z.boolean(), transitionMs: Time, transition: EditorialTransitionSchema.optional() });
+// These are exact recorded source identities of direct Shot layers, not a
+// pixel-level visibility/occlusion analysis or a visual-similarity match.
+const LibrarySourceBase = { layerId: z.uuid(), layerName: z.string().max(200),
+  sourceBasename: z.string().min(1).max(260), sourceSha256: z.hash('sha256') };
+const LibrarySource = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('still'), ...LibrarySourceBase, symbolName: z.string().min(1).max(500), assetId: z.uuid(), selectedFrameIndex: Time }),
+  z.strictObject({ kind: z.literal('animation'), ...LibrarySourceBase, animationId: z.uuid(), symbolName: z.string().min(1).max(500).optional(),
+    displayName: z.string().min(1).max(500), renderTargetId: z.string().min(1).max(180), startFrameIndex: Time, endFrameIndex: Time }),
+]);
+const LibrarySources = z.strictObject({
+  rows: z.array(z.strictObject({ occurrenceId: z.uuid(), reference: LibrarySource })).max(1024),
+  omitted: z.array(z.strictObject({ occurrenceId: z.uuid(), count: Time })).max(2048),
+});
 const Sound = z.strictObject({
   id: z.uuid(), assetId: z.uuid(), assetSha256: z.string().regex(/^[a-f0-9]{64}$/u), name: z.string(),
   role: z.enum(['dialogue', 'sfx', 'bgm']), startMs: Time, endMs: Time, offsetMs: Scalar,
@@ -29,7 +42,7 @@ const Sound = z.strictObject({
 export const DeliveryProvenanceArchiveSchema = z.strictObject({
   version: z.literal(1), jobId: z.uuid(), projectId: z.uuid(), revision: Time, capturedAt: z.string().datetime(),
   projectRoot: z.string().min(1), sequenceId: z.uuid(), sequenceName: z.string(), startMs: Time, endMs: Time, fps: ExportOutputFpsSchema,
-  audioEvidence: AudioEvidence, picture: z.array(Span).min(1).max(2048), sound: z.array(Sound).max(32_768),
+  audioEvidence: AudioEvidence, librarySources: LibrarySources.optional(), picture: z.array(Span).min(1).max(2048), sound: z.array(Sound).max(32_768),
 });
 export type DeliveryProvenanceArchive = z.infer<typeof DeliveryProvenanceArchiveSchema>;
 const ReviewPoint = z.strictObject({
@@ -90,6 +103,7 @@ export const DeliveryProvenanceActionSchema = z.strictObject({ kind: z.literal('
 export type DeliveryProvenanceAction = z.infer<typeof DeliveryProvenanceActionSchema>;
 const Source = Span.omit({ transition: true, transitionMs: true }).extend({
   sourceTimeMs: Time, role: z.enum(['incoming', 'outgoing', 'single']),
+  librarySources: z.array(LibrarySource).max(32).optional(), omittedLibrarySources: Time.optional(),
 });
 export const DeliveryProvenanceResultSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('unknown'), jobId: z.uuid(), reason: z.enum(['NO_FROZEN_TRACE', 'OUTPUT_CHANGED', 'TIME_OUTSIDE']) }),

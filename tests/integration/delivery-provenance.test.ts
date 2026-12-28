@@ -23,9 +23,9 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { equivalentDeliveryAudioFrames, equivalentDeliveryRanges, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
-import { buildProject } from '../unit/domain/testProject';
-import { DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
+import { equivalentDeliveryAudioFrames, equivalentDeliveryRanges, equivalentDeliveryScope, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { buildProject, buildProjectWithAnimation, IDS } from '../unit/domain/testProject';
+import { DeliveryProvenanceArchiveSchema, DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
 import { QueueReceiptSchema } from '../../src/shared/export-queue';
 import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -685,4 +685,51 @@ it('keeps authored quiet and ordinary sources while excluding only unproven audi
   }
   expect(simpleDeliverySoundFrames({ ...archive, sound: [clip, clip, tail] as typeof archive.sound }, 120))
     .toEqual([...Array(13).fill(false), ...Array(107).fill(true)]);
+});
+
+
+it('freezes distinct exact direct-layer library origins for repeated names without claiming frame pixel identity', () => {
+  const seed = buildProjectWithAnimation();
+  const first = seed.assets.find(asset => asset.id === IDS.assetBg)!;
+  const second = seed.assets.find(asset => asset.id === IDS.assetChar)!;
+  if (first.kind !== 'image' || second.kind !== 'image') throw Error('Expected images');
+  const snapshot = { sourceBasename: 'same.fla', sourceLibraryItemName: '酒楼/灯', targetName: '灯',
+    sourceSha256: 'a'.repeat(64), selectedFrameIndex: 3, renderTargetId: 'lamp', previewSha256: 'c'.repeat(64) };
+  first.flaSnapshot = snapshot;
+  second.flaSnapshot = { ...snapshot, sourceSha256: 'b'.repeat(64), selectedFrameIndex: 8 };
+  const original = seed.shots[0]!, id2 = randomUUID(), sequenceId = randomUUID(), a = randomUUID(), b = randomUUID();
+  const background = original.layers.find(row => row.id === IDS.layerBg)!;
+  const otherLayerId = randomUUID();
+  const animationLayer = original.layers.find(row => row.id === IDS.layerAsset)!;
+  const shot1 = { ...original, durationMs: 1000, layers: [{ ...background, source: { kind: 'asset', assetId: first.id } },
+    { ...animationLayer, startTimeMs: 0, animationPlayback: { mode: 'once', endBehavior: 'hold' }, source: { kind: 'animation', animationId: IDS.animation } }],
+    dialogues: [], timelineEvents: [], audioClips: [] };
+  const shot2 = { ...original, id: id2, durationMs: 1000, layers: [{ ...background, id: otherLayerId, source: { kind: 'asset', assetId: second.id } }],
+    backgroundLayerId: otherLayerId, dialogues: [], timelineEvents: [], audioClips: [] };
+  const project = ProjectSchema.parse({ ...seed, shots: [shot1, shot2], activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '同名不同来源', occurrences: [
+      { id: a, shotId: original.id, sourceInMs: 0, sourceOutMs: 1000 }, { id: b, shotId: id2, sourceInMs: 0, sourceOutMs: 1000 },
+    ] }] });
+  const candidate = { project, projectId: project.id, projectRoot: '/fixture', capturedAt: '2026-01-01T00:00:00.000Z', revision: 7,
+    renderSettings: { fps: 24 }, mediaManifest: [], } as unknown as FrozenExportInput['candidate'];
+  const archive = freezeDeliveryProvenance(randomUUID(), candidate, false)!;
+  const restored = DeliveryProvenanceArchiveSchema.parse(JSON.parse(JSON.stringify(archive)));
+  expect(restored.librarySources?.rows).toHaveLength(3);
+  const legacyAnimation = restored.librarySources!.rows.find(row => row.reference.kind === 'animation')!.reference;
+  expect(legacyAnimation).not.toHaveProperty('symbolName');
+  project.animations[0]!.source.sourceLibraryItemName = '甲/灯';
+  const withExact = freezeDeliveryProvenance(randomUUID(), candidate, false)!;
+  expect(withExact.librarySources!.rows.find(row => row.reference.kind === 'animation')?.reference).toMatchObject({ symbolName: '甲/灯', displayName: 'test animation' });
+  const old = DeliveryProvenanceArchiveSchema.parse({ ...restored, librarySources: undefined });
+  expect(equivalentDeliveryScope(restored, old)).toBe(true);
+  // Old completed jobs keep their original unknown status for this detail.
+  const oldResult = locateDeliveryProvenance(old, 0);
+  expect(oldResult.status === 'frozen' && oldResult.picture[0]?.librarySources).toBeUndefined();
+  for (const [index, occurrenceId, sha, frame] of [[0, a, 'a', 3], [1, b, 'b', 8]] as const) {
+    const result = DeliveryProvenanceResultSchema.parse(locateDeliveryProvenance(restored, index * 1000 + 100));
+    expect(result).toMatchObject({ status: 'frozen', picture: [{ occurrenceId,
+      librarySources: [{ kind: 'still', symbolName: '酒楼/灯', sourceSha256: sha.repeat(64), selectedFrameIndex: frame },
+        ...(index === 0 ? [{ kind: 'animation', displayName: 'test animation', renderTargetId: 'test-render-target', sourceSha256: 'b'.repeat(64), startFrameIndex: 0, endFrameIndex: 20 }] : [])],
+      omittedLibrarySources: 0 }] });
+  }
 });

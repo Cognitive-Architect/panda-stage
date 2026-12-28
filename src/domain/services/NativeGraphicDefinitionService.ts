@@ -1288,6 +1288,7 @@ function independentDefinition(
   delete source.basename;
   delete source.sha256;
   delete source.renderTargetId;
+  delete source.sourceLibraryItemName;
   const frames = definition.frames.map(frame => {
     const geometry = { ...frame, createdBySequenceImport: false };
     delete geometry.assetId;

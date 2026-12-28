@@ -5,6 +5,7 @@ import {
   ShotService,
   deleteNativeGraphicDefinition,
   duplicateNativeGraphicDefinition,
+  duplicateNativeGraphicDefinitionForInstance,
   evaluateFlaGraphicVisual,
   evaluateShotAtTime,
   isFlaGraphicDefinition,
@@ -639,4 +640,19 @@ describe('issue #1452 native FLA Graphic Definitions', () => {
       (candidate) => candidate.id === result.animationId,
     )).toBe(false);
   });
+});
+
+it('detaches exact original library identity from a native editable copy without changing the source Graphic', () => {
+  const fixture = buildSourceGraphicFixture();
+  const source = nativeDefinition(fixture.project, SOURCE_GRAPHIC_ID);
+  source.source.sourceLibraryItemName = '角色/同名元件';
+  const project = ProjectSchema.parse(fixture.project);
+  const placed = placeGraphicLayer(project, fixture.shotId, SOURCE_GRAPHIC_ID);
+  const result = duplicateNativeGraphicDefinitionForInstance(placed.project, { animationId: SOURCE_GRAPHIC_ID, shotId: fixture.shotId, layerId: placed.layerId, createId: deterministicIds() });
+  expect(() => ProjectSchema.parse(result.project)).not.toThrow();
+  expect(nativeDefinition(result.project, SOURCE_GRAPHIC_ID).source.sourceLibraryItemName).toBe('角色/同名元件');
+  const copy = nativeDefinition(result.project, result.animationId);
+  expect(copy.source.origin).toBe('native');
+  expect(copy.source.sourceLibraryItemName).toBeUndefined();
+  expect(copy.source.renderTargetId).toBeUndefined();
 });

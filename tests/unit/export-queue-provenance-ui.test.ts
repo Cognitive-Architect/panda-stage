@@ -29,7 +29,9 @@ it('uses the review playhead to query frozen delivery evidence and opens the spe
       picture: [...(transition ? [{ shotId: ids.shotId, occurrenceId: outgoingId, contentSha256: '7'.repeat(64), startMs: 3000, endMs: 4600,
         sourceInMs: 0, sourceOutMs: 1600, reverse: false, shotName: '前次出镜', sourceTimeMs: 1500, index: 0, role: 'outgoing', rate: 1 }] : []),
         ...(!missingSelected ? [{ shotId: ids.shotId, occurrenceId, contentSha256: '6'.repeat(64), startMs: 4000, endMs: 5000, sourceInMs: 0, sourceOutMs: 2000, reverse: false, shotName: '片尾', sourceTimeMs: 500, index: 1,
-          role: transition ? 'incoming' : 'single', rate: 2, selectionReason: '晚 1 拍', rehearsalDraftId: ids.draftId }] : [])],
+          role: transition ? 'incoming' : 'single', rate: 2, selectionReason: '晚 1 拍', rehearsalDraftId: ids.draftId,
+          librarySources: [{ kind: 'still', layerId: crypto.randomUUID(), layerName: '灯笼', assetId: crypto.randomUUID(), sourceBasename: 'night.fla',
+            symbolName: '夜市/灯', sourceSha256: 'e'.repeat(64), selectedFrameIndex: 4 }], omittedLibrarySources: 1 }] : [])],
       reviewRangeCoverage: { wholeFilm: 'not-certified', evidence: 'director-declared-with-media-probe', expectedFrames: 24, recordedFrames: 24,
         recordVersion: 0, rangeTotal: 0, rangeOffset: 0, fps: 24, ranges: [], occurrences: [{ occurrenceId, shotId: ids.shotId, shotName: '片尾', index: 1,
           expected: [{ startFrame: 12, endFrame: 13 }], media: { picture: 'probed', sound: 'probed', pictureUnavailable: [], soundUnavailable: [] },
@@ -64,6 +66,10 @@ it('uses the review playhead to query frozen delivery evidence and opens the spe
     expect(host.querySelector('[aria-label="交付来源"]')?.textContent).toContain('出镜 2 · 片尾');
     expect(host.querySelector('[aria-label="交付来源"]')?.textContent).toContain('晚 1 拍');
     expect(host.querySelector('[aria-label="交付来源"]')?.textContent).toContain('出镜 1 · 冻结前镜 · 选用说明：只保留前镜尾音');
+    expect(host.textContent).toContain('night.fla / 夜市/灯');
+    expect(host.textContent).toContain('不代表这帧像素一定可见');
+    expect(host.textContent).toContain('原件第 5 帧');
+    expect(host.textContent).toContain('另有 1 条记录未留档');
     await click('打开关联排练');
     expect(openDraft).toHaveBeenCalledWith({ projectId: ids.projectId, shotId: ids.shotId, draftId: ids.draftId });
     await click('返工这次出镜');

@@ -69,6 +69,7 @@ function frameBatch(overrides: {
     target: {
       renderTargetId: 'fla-render-target-graphic-0001',
       name: 'Walk',
+      sourceLibraryItemName: '角色/Walk',
       frameCount: frames.length,
       sourceFps: 12,
       stageWidth: 1_920,
@@ -389,7 +390,7 @@ describe('FLA Graphic instance commit', () => {
     expect(first.project.animations).toHaveLength(1);
     expect(first.project.animations[0]).not.toHaveProperty('groupEditPreview');
     expect(first.project).not.toHaveProperty('groupEditPreview');
-    expect(first.project.animations[0]).toMatchObject({ kind: 'fla-graphic' });
+    expect(first.project.animations[0]).toMatchObject({ kind: 'fla-graphic', source: { targetName: 'Walk', sourceLibraryItemName: '角色/Walk' } });
     expect(first.project.animations[0]?.frames.every((frame) => !frame.createdBySequenceImport)).toBe(true);
     expect(first.project.shots[0]?.layers.at(-1)).toMatchObject({
       source: {

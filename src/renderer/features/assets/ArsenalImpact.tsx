@@ -16,8 +16,8 @@ export function usageLabels(project: Project, targets: Set<string>) {
     for (const ref of indexProjectAssetReferences(project).get(asset.id) ?? []) labels.set(ref.path, ref.label);
   }
   for (const animation of project.animations) {
-    const { sha256, targetName, targetKind } = animation.source;
-    if (targetKind !== 'graphic-symbol' || !targets.has(sha256 + ':' + targetName)) continue;
+    const { sha256, sourceLibraryItemName, targetKind } = animation.source;
+    if (targetKind !== 'graphic-symbol' || !sourceLibraryItemName || !sha256 || !targets.has(sha256 + ':' + sourceLibraryItemName)) continue;
     for (const ref of scanAnimationDefinitionReferences(project, animation.id)) labels.set(ref.path, ref.label);
   }
   return [...labels.values()];

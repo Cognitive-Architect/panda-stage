@@ -46,6 +46,8 @@ const AnimationSourceSchema = z
       endMs: z.number().finite().positive(),
     }).optional(),
     targetName: z.string().trim().min(1).max(500),
+    // Exact original library path, distinct from the author-facing display label.
+    sourceLibraryItemName: z.string().trim().min(1).max(500).optional(),
     startFrameIndex: z.number().int().nonnegative(),
     endFrameIndex: z.number().int().nonnegative(),
     sourceFps: z.number().finite().positive().max(1_000),
@@ -211,6 +213,8 @@ const FlaGraphicSourceSchema = z
     renderTargetId: z.string().trim().min(1).max(180).optional(),
     targetKind: z.enum(['scene', 'timeline', 'graphic-symbol', 'unknown']),
     targetName: z.string().trim().min(1).max(500),
+    // Exact original library path, distinct from the author-facing display label.
+    sourceLibraryItemName: z.string().trim().min(1).max(500).optional(),
     startFrameIndex: z.number().int().nonnegative(),
     endFrameIndex: z.number().int().nonnegative(),
     sourceFps: z.number().finite().positive().max(1_000),
@@ -320,7 +324,8 @@ function validateLatestFlaGraphicDefinition(
   if (
     definition.source.basename !== undefined ||
     definition.source.sha256 !== undefined ||
-    definition.source.renderTargetId !== undefined
+    definition.source.renderTargetId !== undefined ||
+    definition.source.sourceLibraryItemName !== undefined
   ) {
     context.addIssue({
       code: 'custom',

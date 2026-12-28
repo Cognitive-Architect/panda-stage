@@ -1240,6 +1240,7 @@ async function initialize(): Promise<void> {
           renderTargetId: target.renderTargetId,
           kind: target.kind,
           userLabel: target.userLabel,
+          sourceLibraryItemName: target.sourceLibraryItemName,
           frameCount: target.frameCount,
         },
       };

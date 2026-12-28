@@ -120,6 +120,7 @@ export interface FlaFrameSequenceAnimationContext {
     renderTargetId: string;
     kind: 'scene' | 'timeline' | 'graphic-symbol' | 'unknown';
     userLabel: string;
+    sourceLibraryItemName?: string;
     frameCount: number;
   };
 }
@@ -516,6 +517,8 @@ export class FlaFrameSequenceCommitService {
           renderTargetId: animationContext.target.renderTargetId,
           targetKind: animationContext.target.kind,
           targetName,
+          ...(animationContext.target.kind === 'graphic-symbol' && animationContext.target.sourceLibraryItemName
+            ? { sourceLibraryItemName: animationContext.target.sourceLibraryItemName } : {}),
           startFrameIndex: request.range.startFrameIndex,
           endFrameIndex: request.range.endFrameIndex,
           sourceFps: animationContext.sourceFps,

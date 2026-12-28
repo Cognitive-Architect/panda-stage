@@ -1204,6 +1204,7 @@ export interface FlaGraphicDefinitionFrameBatch {
   readonly target: {
     readonly renderTargetId: string;
     readonly name: string;
+    readonly sourceLibraryItemName?: string;
     readonly frameCount: number;
     readonly sourceFps: number;
     readonly stageWidth: number;
@@ -2773,6 +2774,7 @@ export class FlaPartPreviewService {
         target: {
           renderTargetId,
           name: descriptor.userLabel,
+          sourceLibraryItemName: descriptor.sourceLibraryItemName,
           frameCount,
           sourceFps,
           stageWidth: prepared.source.stageWidth,

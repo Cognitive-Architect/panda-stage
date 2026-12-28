@@ -19,9 +19,12 @@ it('traces only the original symbol to current still and animated layers without
     targetName: '灯', selectedFrameIndex: 0, renderTargetId: 'light', previewSha256: 'a'.repeat(64) };
   const animation = project.animations[0]!;
   animation.source.targetKind = 'graphic-symbol';
-  animation.source.targetName = '夜市/灯';
+  animation.source.targetName = '灯';
   const layer = project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)!;
   layer.source = { kind: 'animation', animationId: animation.id } as typeof layer.source;
+  // An actual referenced legacy animation display label is not exact provenance.
+  expect(usageLabels(project, new Set([animation.source.sha256 + ':灯']))).toEqual([]);
+  animation.source.sourceLibraryItemName = '夜市/灯';
   const before = JSON.stringify(project);
   expect(usageLabels(project, new Set(['c'.repeat(64) + ':夜市/灯', digest + ':灯']))).toEqual([]);
   const labels = usageLabels(project, new Set([digest + ':夜市/灯']));

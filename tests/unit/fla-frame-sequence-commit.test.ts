@@ -92,7 +92,7 @@ const ANIMATION_CONTEXT: FlaFrameSequenceAnimationContext = {
   originalSourceSha256: 'b'.repeat(64),
   sourceFps: 12,
   documentCanvas: { width: 1920, height: 1080 },
-  target: { renderTargetId: TARGET_ID, kind: 'graphic-symbol', userLabel: 'Attack', frameCount: 24 },
+  target: { renderTargetId: TARGET_ID, kind: 'graphic-symbol', userLabel: 'Attack', sourceLibraryItemName: '动作/Attack', frameCount: 24 },
 };
 
 function makeFrame(
@@ -299,6 +299,7 @@ describe('R2-G frame sequence commit: happy path', () => {
       );
       expect(r.project.animations[0]?.source.sourceFps).toBe(12);
       expect(r.project.animations[0]?.source.targetName).toBe('Attack');
+      expect(r.project.animations[0]?.source.sourceLibraryItemName).toBe('动作/Attack');
       expect(r.project.animations[0]?.name).toBe('Walk cycle');
       expect(r.project.animations[0]?.durationMs).toBe(250);
       expect(r.project.animations[0]?.frames.map((frame) => frame.sourceFrameIndex))

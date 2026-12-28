@@ -148,6 +148,15 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
           if (!entry || !openImpact(entry)) setReworkError('该出镜的返工定位已变化，请核对本版成片。');
           else setReworkError('');
         }}>返工这次出镜</Button>}</span>
+      {shot.librarySources !== undefined && <details>
+        <summary>此出镜已记录的直接图层原件（{shot.librarySources.length}）</summary>
+        <span>精确来源记录，不代表这帧像素一定可见；相似画面另查。</span>
+        {shot.librarySources.map(source => <div key={source.layerId}>
+          <strong>{source.layerName} · {source.sourceBasename} / {source.symbolName ?? (source.kind === 'animation' ? `${source.displayName}（显示名，元件全名未知）` : '')}</strong>
+          <span>原件 SHA256：{source.sourceSha256} · {source.kind === 'still' ? `原件第 ${source.selectedFrameIndex + 1} 帧` : `原件第 ${source.startFrameIndex + 1}–${source.endFrameIndex + 1} 帧（原动画区间）`}</span>
+        </div>)}
+        {!!shot.omittedLibrarySources && <span>另有 {shot.omittedLibrarySources} 条记录未留档。</span>}
+      </details>}
     </div>)}
     {trace.sound.length > 0 && <span>{trace.audioEvidence === 'unverified' ? '混音安排（未验证输出音轨）' : '输出音轨存在；下列为此刻的混音安排，不代表已回听。'}</span>}
     {trace.sound.map(sound => <div key={sound.id}>

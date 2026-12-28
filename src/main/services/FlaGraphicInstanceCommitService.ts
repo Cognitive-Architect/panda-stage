@@ -237,6 +237,7 @@ function buildGraphicDefinition(
       renderTargetId: batch.target.renderTargetId,
       targetKind: 'graphic-symbol',
       targetName: batch.target.name,
+      ...(batch.target.sourceLibraryItemName ? { sourceLibraryItemName: batch.target.sourceLibraryItemName } : {}),
       startFrameIndex: 0,
       endFrameIndex: batch.target.frameCount - 1,
       sourceFps: batch.target.sourceFps,
