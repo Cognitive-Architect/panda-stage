@@ -144,6 +144,18 @@ export const FlaSourceFrameSuggestionQuerySchema = z.object({
 export type FlaSourceFrameSuggestion = z.infer<typeof FlaSourceFrameSuggestionSchema>;
 export type FlaSourceFrameSuggestionQuery = z.infer<typeof FlaSourceFrameSuggestionQuerySchema>;
 
+/** Explicit authored motion observation, not recognition of a gait or a loop. */
+export const FlaSourceMotionRangeSchema = z.strictObject({
+  startFrameIndex: z.int().min(0).max(99_999), endFrameIndex: z.int().min(0).max(99_999),
+  occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500).optional(),
+}).refine(range => range.endFrameIndex > range.startFrameIndex && range.endFrameIndex - range.startFrameIndex < 24,
+  'Choose 2–24 contiguous source frames.');
+export type FlaSourceMotionRange = z.infer<typeof FlaSourceMotionRangeSchema>;
+// Internal Main catalog request only, bound to the already inspected target.
+export type FlaSourceMotionRangeQuery = FlaSourceMotionRange & ({ sourceLibraryItemName: string } | { sourceTimelineIndex: number });
+export type FlaSourceMotionRangeEvidence = { status: 'measured'; occurrence: { symbol: string; layerName: string; authoredSpanStart: number; sourceAddress: string };
+  samples: { frameIndex: number; x: number; y: number }[] } | { status: 'unknown'; reason: string };
+
 export const FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE = 64;
 
 export const FlaRenderableTargetDirectoryQuerySchema = z.object({
@@ -210,6 +222,7 @@ export type FlaRenderableTargetCatalogOptions = {
   readonly includeAuthoredStates?: boolean;
   readonly deferChecks?: true;
   readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
+  readonly motionRangeFor?: FlaSourceMotionRangeQuery;
   readonly directoryFor?: FlaRenderableTargetDirectoryQuery;
 };
 

@@ -147,12 +147,12 @@ it('finds matching still and moving previews in both directions without decoding
   } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-function inspector() {
+function inspector(frameRate = 30) {
   return new FlaImportService({
     inspect: async ({ source }: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
       source: { format: 'fla', basename: source.basename, byteLength: source.byteLength, sha256: source.sha256,
         parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
-      document: { width: 480, height: 320, frameRate: 30, backgroundColor: '#fff' },
+      document: { width: 480, height: 320, frameRate, backgroundColor: '#fff' },
       media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 2, libraryOnlyMediaCount: 0 },
     }), cancel: vi.fn(),
   } as unknown as FlaParserWindowManager);
@@ -297,6 +297,90 @@ it('previews the second of two identically named scenes, follows the first visib
     expect(await jobs.symbolFrames(jobId, previewId)).toMatchObject({ ok: false });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translation across one authored span on the native socket (%s fps)', async frameRate => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-source-motion-'));
+  const source = path.join(dir, 'movement.fla');
+  const archive = await JSZip.loadAsync(await twoActors());
+  const document = (await archive.file('DOMDocument.xml')!.async('string')).replace('frameRate="30"', 'frameRate="' + frameRate + '"');
+  const occurrence = (x: number, y: number) => '<DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic" loop="single frame">' +
+    '<matrix><Matrix a="1" b="0" c="0" d="1" tx="' + x + '" ty="' + y + '"/></matrix></DOMSymbolInstance>';
+  const layer = (name: string, from: number, to: number) => '<DOMLayer name="' + name + '"><frames>' +
+    '<DOMFrame index="0" duration="8" tweenType="motion" motionTweenSnap="true" keyMode="22017"><elements>' + occurrence(from, 40) +
+    '</elements></DOMFrame><DOMFrame index="8" duration="1" keyMode="15872"><elements>' + occurrence(to, 40) +
+    '</elements></DOMFrame></frames></DOMLayer>';
+  archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+    '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) + '</layers>'));
+  const raw = await archive.generateAsync({ type: 'nodebuffer' });
+  await writeFile(source, raw);
+  const service = inspector(frameRate);
+  const sourceLookup = { getSource: (id: string) => {
+    const session = service.getSession(id);
+    return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+  } };
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const rasterizer = { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+    cancel: () => false, close: () => undefined };
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+  const sequences = new FlaFrameSequenceService({ rasterizer });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
+    store: sequences, render: request => renderFlaFrameSequence({ sequenceService: sequences, sourceLookup }, request),
+  });
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+    flaInspection: jobs, libraryShelf: shelf });
+  try {
+    await shelf.setAgentAccess(dir, { level: 5 });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const candidate = (await run('library.search', { roots: [dir], file: 'movement.fla', scope: 'fla-scenes' })).data.candidates[0];
+    const { data: { jobId } } = await run(candidate.nextCommand.name, candidate.nextCommand.params);
+    const previewId = await vi.waitFor(async () => {
+      const { data } = await run('library.inspect.status', { jobId });
+      expect(data.status).toBe('completed');
+      return data.previewId;
+    });
+    const motionRange = { occurrenceSymbol: '甲/背面', startFrameIndex: 0, endFrameIndex: 6 };
+    const inspect = async (extra: object) => (await run('library.inspect.frames', { jobId, previewId, motionRange: { ...motionRange, ...extra } })).data;
+    expect(await inspect({})).toMatchObject({ motion: { status: 'unknown', reason: 'OCCURRENCE_NOT_UNIQUE' } });
+    const measured = await inspect({ sourceLayerName: '向右' });
+    if (frameRate === Number.MIN_VALUE) {
+      expect(measured).toMatchObject({ motion: { status: 'unknown', reason: 'MOTION_UNSUPPORTED' } });
+      expect(measured).not.toHaveProperty('nextCommand');
+      return;
+    }
+    expect(measured).toMatchObject({ sourceDigest: createHash('sha256').update(raw).digest('hex'), sourceTimelineIndex: 0,
+      motion: { status: 'measured', basis: 'source-origin-translation', direction: 'right', occurrence: { layerName: '向右', authoredSpanStart: 0 },
+        delta: { x: 60, y: 0 }, pathLength: 60, elapsedMs: 200, speed: { mean: 300 },
+        facing: 'unknown', footContact: 'unknown', loop: 'unknown', sound: 'unknown' },
+      nextCommand: { name: 'fla.inspect.sequence', params: { jobId, range: { startFrameIndex: 0, endFrameIndex: 6 } } } });
+    expect(measured.motion.samples.map((sample: { frameIndex: number }) => sample.frameIndex)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(await inspect({ sourceLayerName: '向左' })).toMatchObject({ motion: { status: 'measured', direction: 'left', delta: { x: -60, y: 0 } } });
+    expect(await inspect({ sourceLayerName: '向右', endFrameIndex: 8 })).toMatchObject({ motion: { status: 'unknown', reason: 'AUTHORED_OCCURRENCE_CHANGED' } });
+    await expect(inspect({ endFrameIndex: 24 })).rejects.toThrow();
+    const { data: { sequenceId } } = await run(measured.nextCommand.name, measured.nextCommand.params);
+    await vi.waitFor(async () => expect((await run('fla.inspect.sequence.status', { jobId, sequenceId })).data)
+      .toMatchObject({ status: 'completed', completedFrameCount: 7 }));
+    await shelf.setAgentAccess(dir, { level: 1 });
+    await expect(inspect({ sourceLayerName: '向右' })).rejects.toThrow();
+    await shelf.setAgentAccess(dir, { level: 5 });
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      probe.mockImplementationOnce(async () => { await shelf.setAgentPreview(dir, false); return 'local'; });
+      await expect(inspect({ sourceLayerName: '向右' })).rejects.toThrow();
+      await shelf.setAgentPreview(dir, true);
+      probe.mockResolvedValueOnce('cloud-only');
+      expect(await inspect({ sourceLayerName: '向右' })).toMatchObject({ motion: { status: 'unknown', reason: 'SOURCE_UNAVAILABLE' } });
+    } finally { probe.mockRestore(); }
+    await writeFile(source, raw.subarray(0, raw.length - 1));
+    expect(await inspect({ sourceLayerName: '向右' })).toMatchObject({ motion: { status: 'unknown', reason: 'SOURCE_UNAVAILABLE_OR_CHANGED' } });
+  } finally {
+    await close(); shelf.close(); jobs.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);
 
 it('queues two native inspection batches, drains one item, reorders and resumes only unfinished retained cards', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-inspection-queue-'));

@@ -4,14 +4,15 @@ import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
 import { HashService } from '../services/HashService';
-import { splitSelectedSourceVersion } from '../services/selected-source-version';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { FlaFrameSequenceRangeSchema, type FlaFrameSequenceRange, type FlaFrameSequenceRequest, type FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
 import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
 import type { DesktopFlaSequenceManifest, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import type { FlaVideoPreviewRequest, FlaVideoPreviewResponse } from '../../shared/fla-video-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
-import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse, FlaSymbolVisibility } from '../../shared/fla-static-snapshot-api';
+import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse, FlaSymbolVisibility, FlaSourceMotionRange } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
 import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
@@ -520,7 +521,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount,
         originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },
-    async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5): Promise<DesktopAutomationResult> {
+    async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5, motionRange?: FlaSourceMotionRange,
+      mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
       const current = live(id);
       const selected = current?.job.symbol;
       const shown = current?.job.shown?.get(previewId);
@@ -529,6 +531,59 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!matchesSelection(shown.snapshot.target, selected)) return missing();
       const identity = selected.sourceTimelineIndex === undefined
         ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
+      if (motionRange) {
+        const { sourcePath, expectedSourceVersion } = current.job;
+        const valid = () => !!mayPreview?.(sourcePath) && live(id)?.job === current.job && current.job.symbol === selected && selected.previewId === previewId;
+        const pin = expectedSourceVersion && splitSelectedSourceVersion(expectedSourceVersion);
+        const unknownMotion = (reason: string) => ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount,
+          motion: { status: 'unknown', reason }, range: motionRange });
+        if (!valid()) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED_OR_CONTEXT_CHANGED' };
+        // The initial supported source is an ordinary FLA file. Never hydrate
+        // a cloud placeholder or claim a current hash from a saved old job.
+        if (!pin || !pin.digest || !/\.fla$/iu.test(sourcePath)) return unknownMotion('SOURCE_IDENTITY_UNVERIFIED');
+        if (motionRange.endFrameIndex >= frameCount) return unknownMotion('RANGE_UNAVAILABLE');
+        const initialAvailability = await queryWindowsFileAvailability(sourcePath);
+        if (!valid()) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED_OR_CONTEXT_CHANGED' };
+        if (initialAvailability !== 'local') return unknownMotion('SOURCE_UNAVAILABLE');
+        const observed = await snapshots.catalog(current.result.sessionId, { motionRangeFor: { ...motionRange, ...identity } });
+        if (!valid()) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED_OR_CONTEXT_CHANGED' };
+        if (!observed.ok || !observed.motionRangeEvidence) return unknownMotion('FRAME_UNSUPPORTED');
+        if (observed.motionRangeEvidence.status === 'unknown') return unknownMotion(observed.motionRangeEvidence.reason);
+        const availability = await queryWindowsFileAvailability(sourcePath);
+        if (!valid()) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED_OR_CONTEXT_CHANGED' };
+        if (availability !== 'local') return unknownMotion('SOURCE_UNAVAILABLE_OR_CHANGED');
+        const unchanged = await this.verifyLibrarySource(id);
+        if (!valid()) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED_OR_CONTEXT_CHANGED' };
+        const finalAvailability = await queryWindowsFileAvailability(sourcePath);
+        if (!valid()) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED_OR_CONTEXT_CHANGED' };
+        if (!unchanged || finalAvailability !== 'local' || !matchesSelectedSourceSync(sourcePath, pin.metadata, sourcePath))
+          return unknownMotion('SOURCE_UNAVAILABLE_OR_CHANGED');
+        const frameRate = current.result.details.document.frameRate;
+        if (!(frameRate > 0) || !Number.isFinite(frameRate)) return unknownMotion('FRAME_RATE_UNKNOWN');
+        const { occurrence, samples } = observed.motionRangeEvidence;
+        const first = samples[0]!, last = samples.at(-1)!;
+        const steps = samples.slice(1).map((sample, index) => ({ dx: sample.x - samples[index]!.x, dy: sample.y - samples[index]!.y }));
+        const delta = { x: last.x - first.x, y: last.y - first.y }, epsilon = 1e-6;
+        const stationary = steps.every(step => Math.hypot(step.dx, step.dy) <= epsilon);
+        const horizontal = steps.every(step => Math.abs(step.dy) <= epsilon);
+        const vertical = steps.every(step => Math.abs(step.dx) <= epsilon);
+        const direction = stationary ? 'stationary' : horizontal && steps.every(step => step.dx >= -epsilon) ? 'right'
+          : horizontal && steps.every(step => step.dx <= epsilon) ? 'left'
+            : vertical && steps.every(step => step.dy >= -epsilon) ? 'down'
+              : vertical && steps.every(step => step.dy <= epsilon) ? 'up' : 'mixed';
+        const distances = steps.map(step => Math.hypot(step.dx, step.dy)), pathLength = distances.reduce((sum, distance) => sum + distance, 0);
+        const elapsedMs = steps.length * 1000 / frameRate;
+        if (![delta.x, delta.y, elapsedMs, pathLength * frameRate, ...distances.map(distance => distance * frameRate)].every(Number.isFinite))
+          return unknownMotion('MOTION_UNSUPPORTED');
+        const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId, startFrameIndex: first.frameIndex, endFrameIndex: last.frameIndex });
+        return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
+          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion: { status: 'measured', basis: 'source-origin-translation',
+            occurrence, samples, delta, direction, pathLength, elapsedMs,
+            speed: { unit: 'source-units-per-second', mean: pathLength * frameRate / steps.length,
+              min: Math.min(...distances) * frameRate, max: Math.max(...distances) * frameRate },
+            facing: 'unknown', footContact: 'unknown', loop: 'unknown', sound: 'unknown' },
+          ...(range.success && sequences && { nextCommand: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } }) });
+      }
       const response = await snapshots.catalog(current.result.sessionId, {
         frameSuggestionsFor: { ...identity, search, offset },
       });

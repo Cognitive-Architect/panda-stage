@@ -104,7 +104,7 @@ import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-ap
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
 import { FlaLibrarySequenceManifestSchema } from './fla-library-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
-import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
+import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaSourceMotionRangeSchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema, FlaPartRefetchRequestSchema } from './fla-part-preview-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { ImageSequenceImport, ImageSequenceWindow, VideoAudioImport, VideoFramesImport } from './library-image-sequence-api';
@@ -2176,7 +2176,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.inspect.frames'), jobId: z.uuid(), previewId: z.uuid(),
     search: z.string().trim().max(120).optional(), offset: TimeMsSchema.max(100_000).optional(),
-    sampleLimit: z.int().min(2).max(12).optional() }),
+    sampleLimit: z.int().min(2).max(12).optional(), motionRange: FlaSourceMotionRangeSchema.optional() }),
   z.strictObject({ name: z.literal('library.inspect.frame'), jobId: z.uuid(), previewId: z.uuid(),
     frameIndex: TimeMsSchema.max(99_999) }),
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid(),

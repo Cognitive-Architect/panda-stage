@@ -2031,7 +2031,7 @@ export async function startDesktopAutomation(options: {
         else if (command.name === 'library.inspect.frame') {
           reply(jobs.changeSymbolFrame(command.jobId, command.previewId, command.frameIndex));
         } else {
-          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit)
+          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit, command.motionRange, source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2))
             .then(reply, () => reply(failure('COMMAND_FAILED', 'Cannot read the selected timeline.')));
         }
         return;

@@ -1,4 +1,5 @@
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { observeFlaSourceMotionRange } from './fla-source-motion-range';
 /**
  * FLA V2-R1 SVG Builder.
  *
@@ -54,6 +55,7 @@ import type {
   FlaRenderTarget,
   FlaSourceFrameSuggestion,
   FlaSourceFrameSuggestionQuery,
+  FlaSourceMotionRangeEvidence, FlaSourceMotionRangeQuery,
   FlaStaticSnapshotPreviewErrorCode,
   FlaSymbolChoices,
   FlaSymbolVisibility,
@@ -182,6 +184,7 @@ export interface BuildCatalogSuccess {
   omittedDirectory?: FlaRenderableTargetDirectory;
   directory?: FlaRenderableTargetDirectoryPage;
   frameSuggestions?: { items: FlaSourceFrameSuggestion[]; hasMore: boolean };
+  motionRangeEvidence?: FlaSourceMotionRangeEvidence;
   // Brief beginner-facing summary, e.g.
   // "这个 FLA 有 1 个可渲染图形。"
   summary: string;
@@ -2918,6 +2921,7 @@ export async function buildRenderableTargetCatalog(
     readonly deferChecks?: true;
     readonly metadataOnlyBitmaps?: boolean;
     readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
+    readonly motionRangeFor?: FlaSourceMotionRangeQuery;
     readonly sequenceTargetId?: string;
   } = {},
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
@@ -2935,6 +2939,10 @@ export async function buildRenderableTargetCatalog(
     return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
   }
   const source = sourceResult.source;
+  if (options.motionRangeFor) {
+    const motionRangeEvidence = await observeFlaSourceMotionRange(source, options.motionRangeFor, execution);
+    return { ok: true, entries: [], omittedCandidateCount: 0, summary: '原件区间位移', motionRangeEvidence };
+  }
   if (options.frameSuggestionsFor) {
     return {
       ok: true, entries: [], omittedCandidateCount: 0,
