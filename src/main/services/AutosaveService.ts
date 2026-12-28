@@ -578,11 +578,18 @@ export class AutosaveService {
   getProjectSnapshot(
     rawProjectRoot: string,
   ): AutosaveTrackRequest | null {
+    const snapshot = this.borrowValidatedSnapshot(rawProjectRoot);
+    return snapshot && { ...snapshot, project: structuredClone(snapshot.project) };
+  }
+
+  /** Main-only readers. Each edit replaces the validated tree. Never mutate it
+   * or hand it out to callers that expect their own editable copy. */
+  borrowValidatedSnapshot(rawProjectRoot: string): Readonly<AutosaveTrackRequest> | null {
     const session = this.sessions.get(path.resolve(rawProjectRoot));
     if (!session) return null;
     return {
       projectRoot: session.projectRoot,
-      project: structuredClone(session.project),
+      project: session.project,
       dirty: session.dirty,
       revision: session.revision,
       ...(session.openInstanceId === null
