@@ -20,6 +20,7 @@ import {
   type ImageAsset,
   type Project,
 } from '../../domain';
+import { collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
 import { CharacterPartAttachmentEventService } from '../../domain/services/CharacterPartAttachmentEventService';
@@ -46,6 +47,10 @@ import {
   allocateUniqueAnimationName,
   reconcileExplicitFlaShotEdit,
   checkSavedFlaImageAsset,
+  pinSavedFlaImageAsset,
+  savedFlaImagePinsStillCurrent,
+  savedFlaImagePinsAreLocal,
+  type FlaSavedImagePin,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
   isStaleProjectRevisionError,
@@ -621,10 +626,60 @@ export class FlaGraphicInstanceCommitService {
         (request.insertNewInstance || request.partReplacement?.autoKey) && request.startTimeMs >= previousShot.durationMs)) {
       return this.failure('SHOT_NOT_FOUND', transaction.projectRoot, 'The selected Shot is unavailable.', request);
     }
+    const reserved = request.placement?.requestedLayerId;
+    if (reserved && previousShot) {
+      const layer = previousShot.layers.find(row => row.id === reserved);
+      if (layer) {
+        const source = layer.source.kind === 'animation' ? layer.source : undefined;
+        const definition = current.project.animations.find(row => row.id === source?.animationId);
+        const saved = transaction.existingDocument.project;
+        const savedLayer = saved.shots.find(row => row.id === previousShot.id)?.layers.find(row => row.id === reserved);
+        const savedDefinition = saved.animations.find(row => row.id === source?.animationId);
+        if (JSON.stringify(saved) !== JSON.stringify(current.project) ||
+            !source || !definition || !isFlaGraphicDefinition(definition) || !savedDefinition ||
+            source.flaOccurrence?.occurrenceId !== batch.unit.occurrenceId || source.flaOccurrence.sourceAddress !== batch.unit.sourceAddress ||
+            definition.source.sha256 !== batch.source.rawSha256 ||
+            definition.source.sourceLibraryItemName !== batch.target.sourceLibraryItemName ||
+            savedLayer?.source.kind !== 'animation' || savedLayer.source.animationId !== definition.id ||
+            savedLayer.source.flaOccurrence?.occurrenceId !== source.flaOccurrence.occurrenceId ||
+            savedLayer.source.flaOccurrence.sourceAddress !== source.flaOccurrence.sourceAddress ||
+            JSON.stringify(savedDefinition.source) !== JSON.stringify(definition.source)) {
+          return this.failure('INVALID_REQUEST', transaction.projectRoot, 'The reserved Graphic is not the exact saved occurrence from this source. No write was made.', request);
+        }
+        const closure = collectProjectResourceClosure(saved, [{ kind: 'animation', id: definition.id }]);
+        if (closure.issues.length || !closure.animations.some(row => row.id === definition.id)) {
+          return this.failure('INVALID_REQUEST', transaction.projectRoot, 'The reserved Graphic dependencies are not verified. No write was made.', request);
+        }
+        const pins: FlaSavedImagePin[] = [];
+        for (const asset of closure.assets) {
+          const pin = asset.kind === 'image' && asset.sha256 && await pinSavedFlaImageAsset(transaction.projectRoot, saved,
+            { assetId: asset.id, sha256: asset.sha256 }, this.hashService);
+          if (!pin) {
+            return this.failure('INVALID_REQUEST', transaction.projectRoot, 'A saved Graphic dependency is missing or changed. No write was made.', request);
+          }
+          pins.push(pin);
+        }
+        const local = await savedFlaImagePinsAreLocal(pins);
+        const verified = this.assertCurrentSnapshot(request);
+        if (!verified || JSON.stringify(verified.project) !== JSON.stringify(current.project)) {
+          return this.failure('STALE_PROJECT_REVISION', transaction.projectRoot, 'The Project changed during Graphic recovery.', request);
+        }
+        this.assertCurrentPlan(request);
+        if (!local || !savedFlaImagePinsStillCurrent(pins)) return this.failure('INVALID_REQUEST', transaction.projectRoot,
+          'Saved Graphic dependencies changed during recovery. No write was made.', request);
+        return this.success(request, current.project, current.revision, current.revision, false, definition.id, reserved);
+      }
+      if (request.placement?.recoverOnly || !this.layerService.isLayerIdAvailable(current.project, reserved)) {
+        return this.failure('INVALID_REQUEST', transaction.projectRoot, 'The reserved Graphic Layer cannot be verified in this Shot. Check the saved Project; no write was made.', request);
+      }
+    }
     const matchingOccurrence = !request.partReplacement && !request.insertNewInstance ? previousShot?.layers.find((layer) =>
       layer.source.kind === 'animation' &&
       layer.source.flaOccurrence?.occurrenceId === batch.unit.occurrenceId &&
       layer.source.flaOccurrence.sourceAddress === batch.unit.sourceAddress) : undefined;
+    if (reserved && matchingOccurrence) {
+      return this.failure('INVALID_REQUEST', transaction.projectRoot, 'The source occurrence already exists at another Layer ID. Inspect that Layer before placing.', request);
+    }
     const previousAnimationId = matchingOccurrence?.source.kind === 'animation'
       ? matchingOccurrence.source.animationId
       : undefined;
@@ -876,6 +931,7 @@ export class FlaGraphicInstanceCommitService {
           }
         : this.layerService.createFromAnimation(baseProject, request.shotId, {
         animationId: definition.id,
+        requestedLayerId: reserved,
         position: transform!.position,
         startTimeMs: request.startTimeMs,
         firstFrameIndex: playback!.firstFrameIndex,

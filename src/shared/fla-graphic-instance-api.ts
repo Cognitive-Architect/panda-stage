@@ -94,7 +94,9 @@ export const GraphicPlacementSchema = z.strictObject({
   position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
   initialScale: z.number().finite().min(LAYER_MIN_SCALE).max(LAYER_MAX_SCALE).optional(),
   fit: z.strictObject({ width: extent, height: extent }).optional(),
-}).refine(value => !value.fit || value.initialScale === undefined);
+  requestedLayerId: z.uuid().optional(), recoverOnly: z.literal(true).optional(),
+}).refine(value => !value.fit || value.initialScale === undefined)
+  .refine(value => !value.recoverOnly || Boolean(value.requestedLayerId));
 
 export const FlaGraphicInstanceCommitRequestSchema = z.object({
   format: z.literal('fla-graphic-instance-commit'),

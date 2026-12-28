@@ -17,12 +17,14 @@ import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, readFile, writeFile, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
+import * as windowsVolume from '../../src/main/services/windows-volume';
+import { HashService } from '../../src/main/services/HashService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import {
   FlaFrameSequenceCommitService,
@@ -133,6 +135,7 @@ interface Harness {
   createService: (options?: {
     sequenceStore?: FlaFrameSequenceStore;
     faults?: FlaFrameSequenceCommitFaultInjector;
+    hashService?: HashService;
     getAnimationContext?: (
       sessionId: string,
       renderTargetId: string,
@@ -172,6 +175,7 @@ async function harness(): Promise<Harness> {
           : null),
       sequenceStore: options.sequenceStore ?? fakeSequenceStore([]),
       ...(options.faults ? { faults: options.faults } : {}),
+      ...(options.hashService ? { hashService: options.hashService } : {}),
     });
   return {
     projectRoot,
@@ -269,6 +273,124 @@ describe('R2-G frame sequence commit: happy path', () => {
     expect(saved.shots[0]?.layers).toMatchObject([{ id: response.placement?.layerId, startTimeMs: 500,
       source: { kind: 'animation', animationId: saved.animations[0]!.id } }]);
     expect(saved.animations[0]!.frames).toHaveLength(2);
+  });
+
+  it('recovers the exact reserved animation placement without another definition or revision', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0), makeFrame(1)];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const requestedLayerId = '27000000-0000-4000-8000-0000000000f1';
+    const placement = { shotId, requestedLayerId, startTimeMs: 500 };
+    const first = await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement });
+    expect(first).toMatchObject({ ok: true, savedRevision: 1, placement: { shotId, layerId: requestedLayerId } });
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    const retry = await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement: { ...placement, recoverOnly: true } });
+    expect(retry).toMatchObject({ ok: true, projectChanged: false, savedRevision: 1, placement: { shotId, layerId: requestedLayerId } });
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+    const absent = await service.commit({ ...request(h, frames, { importAsAnimation: true }),
+      placement: { ...placement, requestedLayerId: '27000000-0000-4000-8000-0000000000f2', recoverOnly: true } });
+    expect(absent.ok).toBe(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+  });
+
+  it.each(['cloud-only', 'unknown'] as const)('does not hash a saved sequence dependency whose availability is %s', async availability => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0, 1), makeFrame(1, 2)];
+    const placement = { shotId, requestedLayerId: '27000000-0000-4000-8000-0000000000f1' };
+    expect((await h.createService({ sequenceStore: fakeSequenceStore(frames) })
+      .commit({ ...request(h, frames, { importAsAnimation: true }), placement })).ok).toBe(true);
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    const hash = new HashService(), checked = vi.spyOn(hash, 'hashFile');
+    const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockResolvedValue(availability);
+    try {
+      const result = await h.createService({ sequenceStore: fakeSequenceStore(frames), hashService: hash })
+        .commit({ ...request(h, frames, { importAsAnimation: true }), placement: { ...placement, recoverOnly: true } });
+      expect(result.ok).toBe(false);
+      expect(checked).not.toHaveBeenCalled();
+      expect(locality).toHaveBeenCalledWith(path.join(h.projectRoot, saved.assets[0]!.relativePath));
+      expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+    } finally { locality.mockRestore(); }
+  });
+
+  it('rechecks availability of previously hashed dependencies before reporting a recovered placement', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0, 1), makeFrame(1, 2)];
+    const placement = { shotId, requestedLayerId: '27000000-0000-4000-8000-0000000000f1' };
+    expect((await h.createService({ sequenceStore: fakeSequenceStore(frames) })
+      .commit({ ...request(h, frames, { importAsAnimation: true }), placement })).ok).toBe(true);
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    const hash = new HashService(), original = hash.hashFile.bind(hash);
+    let evicted = false;
+    const first = path.basename(saved.assets[0]!.relativePath);
+    const checked = vi.spyOn(hash, 'hashFile').mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (path.basename(args[0]) !== first) evicted = true;
+      return result;
+    });
+    const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async file =>
+      evicted && path.basename(file) === first ? 'cloud-only' : 'local');
+    try {
+      const result = await h.createService({ sequenceStore: fakeSequenceStore(frames), hashService: hash })
+        .commit({ ...request(h, frames, { importAsAnimation: true }), placement: { ...placement, recoverOnly: true } });
+      expect(result.ok).toBe(false);
+      expect(checked).toHaveBeenCalledTimes(2);
+      expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+    } finally { locality.mockRestore(); }
+  });
+
+  it('cannot recover after an earlier saved frame is changed while checking a later one', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0, 1), makeFrame(1, 2)];
+    const placement = { shotId, requestedLayerId: '27000000-0000-4000-8000-0000000000f1' };
+    const first = await h.createService({ sequenceStore: fakeSequenceStore(frames) })
+      .commit({ ...request(h, frames, { importAsAnimation: true }), placement });
+    expect(first.ok).toBe(true);
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    expect(saved.assets).toHaveLength(2);
+    const firstPath = path.join(h.projectRoot, saved.assets[0]!.relativePath);
+    const secondPath = path.join(h.projectRoot, saved.assets[1]!.relativePath);
+    const hash = new HashService(), original = hash.hashFile.bind(hash);
+    const checked = vi.spyOn(hash, 'hashFile').mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (path.basename(args[0]) === path.basename(secondPath)) await writeFile(firstPath, 'changed earlier frame');
+      return result;
+    });
+    const retry = await h.createService({ sequenceStore: fakeSequenceStore(frames), hashService: hash })
+      .commit({ ...request(h, frames, { importAsAnimation: true }), placement: { ...placement, recoverOnly: true } });
+    expect(retry.ok).toBe(false);
+    expect(checked).toHaveBeenCalledTimes(2);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+  });
+
+  // Creating symlinks on Windows may require developer mode.
+  it.skipIf(process.platform === 'win32')('does not read a reserved sequence frame replaced by an out-of-project symbolic link', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0, 1), makeFrame(1, 2)];
+    const placement = { shotId, requestedLayerId: '27000000-0000-4000-8000-0000000000f1' };
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    expect((await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement })).ok).toBe(true);
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    const outside = path.join(path.dirname(h.projectRoot), 'outside.png');
+    const assetPath = path.join(h.projectRoot, saved.assets[0]!.relativePath);
+    await writeFile(outside, await readFile(assetPath));
+    await rm(assetPath);
+    await symlink(outside, assetPath);
+    const hash = new HashService(), checked = vi.spyOn(hash, 'hashFile');
+    const result = await h.createService({ sequenceStore: fakeSequenceStore(frames), hashService: hash })
+      .commit({ ...request(h, frames, { importAsAnimation: true }), placement: { ...placement, recoverOnly: true } });
+    expect(result.ok).toBe(false);
+    expect(checked).not.toHaveBeenCalled();
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
   });
 
   it('inserts an explicit timeline sequence at the captured frame without changing an inactive Take', async () => {

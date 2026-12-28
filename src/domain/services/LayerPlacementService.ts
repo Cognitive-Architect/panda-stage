@@ -1,12 +1,13 @@
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from '../constants';
 import type { Project } from '../models/project';
+import type { Layer } from '../models/layer';
 import type { Point, Size } from '../geometry/viewportTransform';
 import { assertShotEditable } from '../models/shotFinal';
 import { LayerService, type CreateLayerResult } from './LayerService';
 import { PositionProjectService } from './PositionProjectService';
 
 export type LayerPlacementSource = { kind: 'character'; characterId: string; expressionId?: string } |
-  { kind: 'image'; assetId: string; asBackground?: boolean } |
+  { kind: 'image'; assetId: string; asBackground?: boolean; snapshotPlacement?: Extract<Layer['source'], { kind: 'asset' }>['flaSnapshotPlacement'] } |
   { kind: 'animation'; animationId: string; startTimeMs: number } | { kind: 'control' };
 export interface LayerPlacementOptions {
   position?: Point;
@@ -32,9 +33,9 @@ export function fitImportedLayer(project: Pick<Project, 'width' | 'height'>,
 
 /** Compose creation and precise initial staging without committing any intermediate Project. */
 export function placeLayerWithOptions(project: Project, shotId: string, source: LayerPlacementSource,
-  options: LayerPlacementOptions, assertAssetAvailable: (id: string) => void, layers = new LayerService(), requestedImageLayerId?: string): CreateLayerResult {
+  options: LayerPlacementOptions, assertAssetAvailable: (id: string) => void, layers = new LayerService(), requestedLayerId?: string): CreateLayerResult {
   assertShotEditable(project, shotId);
-  if (requestedImageLayerId && (source.kind !== 'image' || source.asBackground)) throw Error('Only a normal image may reserve this Layer ID.');
+  if (requestedLayerId && source.kind !== 'animation' && (source.kind !== 'image' || source.asBackground)) throw Error('Only normal image or animation Layers may reserve this ID.');
   const shot = project.shots.find(item => item.id === shotId);
   if (!shot) throw Error('请选择要放入的镜头。');
   const { initialScale, depth, cameraSpace } = options;
@@ -56,9 +57,9 @@ export function placeLayerWithOptions(project: Project, shotId: string, source: 
         return layers.createControl(project, shotId);
       case 'image':
         assertAssetAvailable(source.assetId);
-        return layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position }, requestedImageLayerId);
+        return layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position }, requestedLayerId, source.snapshotPlacement);
       case 'animation':
-        return layers.createFromAnimation(project, shotId, { animationId: source.animationId, startTimeMs: source.startTimeMs, position });
+        return layers.createFromAnimation(project, shotId, { animationId: source.animationId, startTimeMs: source.startTimeMs, position, requestedLayerId });
       case 'character': {
         const character = project.characters.find(item => item.id === source.characterId);
         if (!character) throw Error('Character not found in the current Project.');

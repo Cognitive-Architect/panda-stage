@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -443,6 +443,38 @@ describe('FLA Graphic instance commit', () => {
     expect(third.layerId).toBe(second.layerId);
     expect(third.project.animations).toHaveLength(1);
     expect(third.project.shots[0]!.layers).toHaveLength(second.project.shots[0]!.layers.length);
+  });
+
+  it('resolves the exact reserved Graphic placement after losing its receipt', async () => {
+    const h = await harness();
+    const requestedLayerId = randomUUID();
+    const first = await h.service.commit({ ...commitRequest(h, 0), placement: { requestedLayerId } });
+    expect(first).toMatchObject({ ok: true, projectChanged: true, layerId: requestedLayerId });
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    const recovered = await h.service.commit({ ...commitRequest(h, 1), placement: { requestedLayerId, recoverOnly: true } });
+    expect(recovered).toMatchObject({ ok: true, projectChanged: false, layerId: requestedLayerId, savedRevision: 1 });
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+    const wrong = await h.service.commit({ ...commitRequest(h, 1, SECOND_UNIT_ID), placement: { requestedLayerId, recoverOnly: true } });
+    expect(wrong.ok).toBe(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
+  });
+
+  it('does not certify a Graphic if an earlier dependency changes while hashing a later one', async () => {
+    const hash = new HashService(), original = hash.hashFile.bind(hash);
+    const h = await harness(hash);
+    const requestedLayerId = randomUUID();
+    expect((await h.service.commit({ ...commitRequest(h, 0), placement: { requestedLayerId } })).ok).toBe(true);
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    let firstPath: string | undefined;
+    const checked = vi.spyOn(hash, 'hashFile').mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (!firstPath) firstPath = args[0];
+      else if (firstPath !== args[0]) await writeFile(firstPath, 'changed earlier dependency');
+      return result;
+    });
+    expect((await h.service.commit({ ...commitRequest(h, 1), placement: { requestedLayerId, recoverOnly: true } })).ok).toBe(false);
+    expect(checked).toHaveBeenCalledTimes(2);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
   });
 
   it('inserts the same definition at a distinct explicitly previewed timeline time, while ordinary reimport still reuses the occurrence', async () => {

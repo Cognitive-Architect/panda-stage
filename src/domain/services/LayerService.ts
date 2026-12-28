@@ -519,6 +519,7 @@ export interface CreateAnimationLayerInput {
     flipX?: boolean;
   };
   flaOccurrence?: Extract<Layer['source'], { kind: 'animation' }>['flaOccurrence'];
+  requestedLayerId?: string;
 }
 
 export type SaveAnimationSegmentInput = Omit<ReusableAnimationSegment, 'id'> & { replaceId?: string };
@@ -639,10 +640,11 @@ export class LayerService {
     shotId: string,
     input: CreateLayerInput,
     requestedId?: string,
+    snapshotPlacement?: Extract<Layer['source'], { kind: 'asset' }>['flaSnapshotPlacement'],
   ): CreateLayerResult {
     const shot = this.shot(project, shotId);
     const position = clampLayerPosition(input.position);
-    if (requestedId && input.type !== 'asset-image') throw new Error('A requested image Layer ID is only for ordinary images.');
+    if ((requestedId || snapshotPlacement) && input.type !== 'asset-image') throw new Error('A requested image Layer ID is only for ordinary images.');
     if (input.type === 'animation') {
       if (input.startTimeMs === undefined) {
         throw new LayerServiceError(
@@ -726,7 +728,7 @@ export class LayerService {
             characterId: character!.id,
             expressionId: expression!.id,
           }
-        : { kind: 'asset', assetId: asset.id },
+        : { kind: 'asset', assetId: asset.id, ...(snapshotPlacement ? { flaSnapshotPlacement: snapshotPlacement } : {}) },
       position,
       scale,
       input.type === 'character-expression' ? character!.defaultFlipX : false,
@@ -800,8 +802,9 @@ export class LayerService {
     }
     const transform = input.transform ?? {};
     const usedIds = this.projectIds(project);
+    if (input.requestedLayerId && usedIds.has(input.requestedLayerId)) throw Error('The requested Layer ID already exists.');
     const layer: Layer = {
-      id: this.nextUniqueId(usedIds),
+      id: input.requestedLayerId ?? this.nextUniqueId(usedIds),
       name: animation.name,
       source: {
         kind: 'animation',

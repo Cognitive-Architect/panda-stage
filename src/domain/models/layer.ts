@@ -47,6 +47,9 @@ export const AssetLayerSourceSchema = z
     kind: z.literal('asset'),
     assetId: IdSchema,
     artworkRegistration: ArtworkRegistrationSchema.optional(),
+    /** Exact source of a reserved snapshot placement, independent of pixel-asset deduplication. */
+    flaSnapshotPlacement: z.strictObject({ sourceSha256: z.hash('sha256'), renderTargetId: z.string().min(1).max(128),
+      selectedFrameIndex: z.int().nonnegative(), previewSha256: z.hash('sha256') }).optional(),
   })
   .strict();
 

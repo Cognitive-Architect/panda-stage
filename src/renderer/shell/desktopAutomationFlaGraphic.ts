@@ -18,6 +18,7 @@ export async function executeDesktopFlaGraphic(
   }
   if (snapshot.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: 'The target Project changed.' };
   if ((command.startTimeMs !== undefined || command.placement) && !shotId) return { ok: false, code: 'INVALID_REQUEST', message: 'Specify a shot for a Graphic position or start time.' };
+  if (command.placement?.recoverOnly && snapshot.dirty) return { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true, message: 'Save or reopen the intended Project before checking this placement. No import started.' };
   if (!canStart() || Date.now() >= request.deadlineMs) return { ok: false, code: 'UNAVAILABLE', message: 'The editor is not ready for this Graphic import.' };
   try {
     const response = await commitFlaGraphicInstanceWithLease({
@@ -33,7 +34,7 @@ export async function executeDesktopFlaGraphic(
       commitGraphicInstance: value => api.commitGraphicInstance(value),
     });
     return { ok: true, data: { changed: response.projectChanged, animationId: response.animationId, layerId: response.layerId,
-      savedRevision: response.savedRevision, editorSynced: true } };
+      savedRevision: response.savedRevision, ...(!response.projectChanged && command.placement?.requestedLayerId ? { recovered: true } : {}), editorSynced: true } };
   } catch (error) {
     if (error instanceof FlaGraphicImportError) {
       if (error.code === 'OUTCOME_UNKNOWN' || error.code === 'ROLLBACK_FAILED') return {
@@ -41,6 +42,7 @@ export async function executeDesktopFlaGraphic(
         ...(error.code === 'OUTCOME_UNKNOWN' ? { outcomeUnknown: true } : {}),
         recovery: { reason: error.code === 'ROLLBACK_FAILED' ? 'rollback' : 'unknown' },
       };
+      if (command.placement?.recoverOnly) return { ok: false, code: 'COMMAND_FAILED', message: error.message, outcomeUnknown: true, recovery: { reason: 'unknown' } };
       return { ok: false, code: error.code === 'STALE_PROJECT_REVISION' ? 'REVISION_CONFLICT'
         : error.code === 'STALE_PLAN' || error.code === 'SHOT_NOT_FOUND' ? 'NOT_FOUND' : 'COMMAND_FAILED', message: error.message };
     }

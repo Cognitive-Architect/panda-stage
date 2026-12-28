@@ -226,7 +226,8 @@ export const FlaFrameSequenceCommitRequestSchema = z
     // Preserve the existing image-sequence route unless the user explicitly
     // selects the new formal animation asset mode.
     importAsAnimation: z.boolean().default(false),
-    placement: FlaShotPlacementSchema.extend({ startTimeMs: z.int().nonnegative().optional(), timelineInsert: z.literal(true).optional() }).optional(),
+    placement: FlaShotPlacementSchema.extend({ startTimeMs: z.int().nonnegative().optional(), timelineInsert: z.literal(true).optional(), requestedLayerId: z.uuid().optional(), recoverOnly: z.literal(true).optional() })
+      .refine(value => !value.recoverOnly || Boolean(value.requestedLayerId)).optional(),
     animationName: z.string().trim().min(1).max(200).optional(),
     source: z
       .object({

@@ -15,7 +15,7 @@
  * never writes a file.
  */
 
-import { link, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { link, mkdir, open, readFile, rename, rm, stat, lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { z } from 'zod';
 import { ProjectSchema, reconcileFlaGraphicLayerOverrides, reconcileSharedSceneLocalOverrides, type ImageAsset, type Project } from '../../domain';
@@ -28,6 +28,9 @@ import type { AssetImportFileSystemService } from './AssetImportFileSystemServic
 import type { HashService } from './HashService';
 import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
 import { ProjectServiceError } from './ProjectService';
+import { isInsideDirectory, resolveProjectAssetPath } from './project-asset-path';
+import { matchesSelectedSourceSync, selectedSourceVersion } from './selected-source-version';
+import { queryWindowsFileAvailability } from './windows-volume';
 
 /** A destination-bearing native FLA placement owns the same formal
  * relationships as an ordinary editor shot change. The transaction remains
@@ -112,6 +115,59 @@ export async function checkSavedFlaImageAsset(
   if (!(await deps.fileSystem.fileExists(absolutePath))) return 'missing';
   const fileHash = await deps.hashService.hashFile(absolutePath);
   return fileHash.hex === expectation.sha256 ? 'ok' : 'hash-mismatch';
+}
+
+/** Evidence for an existing placement, not a new import. Reuse the selected
+ * source version contract to bind a single hash to its exact managed file.
+ * Final publication rechecks metadata/native parent identity for all pins. */
+export interface FlaSavedImagePin {
+  readonly requestedPath: string;
+  readonly canonicalPath: string;
+  readonly version: string;
+}
+
+export async function pinSavedFlaImageAsset(
+  projectRoot: string, savedProject: Project, expectation: FlaSavedImageAssetExpectation,
+  hashes: Pick<HashService, 'hashFile'>,
+): Promise<FlaSavedImagePin | null> {
+  const asset = savedProject.assets.find(row => row.id === expectation.assetId);
+  if (asset?.kind !== 'image' || asset.sha256 !== expectation.sha256 ||
+      (expectation.relativePath !== undefined && asset.relativePath !== expectation.relativePath)) return null;
+  try {
+    const requestedPath = path.resolve(projectRoot, asset.relativePath);
+    if (!isInsideDirectory(path.resolve(projectRoot, 'assets'), requestedPath) ||
+        await queryWindowsFileAvailability(requestedPath) !== 'local') return null;
+    const [canonicalRoot, canonicalPath] = await Promise.all([
+      realpath(projectRoot), resolveProjectAssetPath(projectRoot, asset.relativePath),
+    ]);
+    if (!canonicalPath || !isInsideDirectory(canonicalRoot, canonicalPath)) return null;
+    const details = await lstat(requestedPath, { bigint: true });
+    if (!details.isFile() || details.isSymbolicLink()) return null;
+    const version = selectedSourceVersion(details);
+    const pin = { requestedPath, canonicalPath, version };
+    if (!matchesSelectedSourceSync(requestedPath, version, canonicalPath) ||
+        await queryWindowsFileAvailability(canonicalPath) !== 'local') return null;
+    const digest = await hashes.hashFile(canonicalPath, undefined, version);
+    return digest.hex === expectation.sha256 ? pin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Probe lexical managed paths without opening media or recalling placeholders.
+ * The caller then checks its project/session and all metadata synchronously. */
+export async function savedFlaImagePinsAreLocal(pins: readonly FlaSavedImagePin[]): Promise<boolean> {
+  try {
+    const availability = await Promise.all(pins.map(pin => queryWindowsFileAvailability(pin.requestedPath)));
+    return availability.every(value => value === 'local');
+  } catch {
+    return false;
+  }
+}
+
+export function savedFlaImagePinsStillCurrent(pins: readonly FlaSavedImagePin[]): boolean {
+  return pins.every(({ requestedPath, canonicalPath, version }) =>
+    matchesSelectedSourceSync(requestedPath, version, canonicalPath));
 }
 
 /** Extract a candidate `projectRoot` string from an unparsed IPC request for error receipts. */

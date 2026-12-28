@@ -31,11 +31,16 @@ import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-autom
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
 import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { FlaFrameSequenceCommitService, type FlaFrameSequenceAnimationContext } from '../../src/main/services/FlaFrameSequenceCommitService';
+import { FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGraphicInstanceCommitService';
+import { executeDesktopFlaGraphic } from '../../src/renderer/shell/desktopAutomationFlaGraphic';
+import { queryDesktopProject } from '../../src/renderer/shell/desktopAutomationQuery';
+import { LayerService } from '../../src/domain/services/LayerService';
 import { FlaStaticSnapshotCommitService } from '../../src/main/services/FlaStaticSnapshotCommitService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { HashService } from '../../src/main/services/HashService';
 import { ShotService } from '../../src/domain/services/ShotService';
-import { executeDesktopFlaSnapshot } from '../../src/renderer/shell/desktopAutomationFlaRaster';
+import { executeDesktopFlaSnapshot, executeDesktopFlaSequence } from '../../src/renderer/shell/desktopAutomationFlaRaster';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -1414,15 +1419,139 @@ it.each(['healthy', 'missing', 'changed', 'missing-pending'] as const)(
     expect(await readFile(path.join(project.projectRoot, asset.relativePath))).toEqual(Buffer.from(bytes));
     store.open(project.projectRoot, saved.project);
     dropReply = false;
-    const retry = await promisify(execFile)(process.execPath, [...place, JSON.stringify(await params())])
+    const retry = await promisify(execFile)(process.execPath, [...place, JSON.stringify({ ...await params(), recoverOnly: true })])
       .catch((error: { stdout: string }) => error);
-    expect(JSON.parse(retry.stdout)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: 'The snapshot could not be committed.' });
+    expect(JSON.parse(retry.stdout)).toMatchObject({ ok: true, data: { recovered: true, changed: false, layerId: placementLayerId, shotId } });
     expect(dispatched).toBe(2);
     expect((await projects.open(project.projectRoot)).project).toEqual(saved.project);
     await writeFile(path.join(dir, 'actors.fla'), 'changed edition');
     await expect(run('library.inspect', { ...candidates[1], resume: original.resume })).rejects.toThrow('SOURCE_CHANGED');
   } finally {
     release(); child?.kill('SIGKILL'); store.clear(); close(); shelf.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it.each(['sequence', 'graphic'] as const)('recovers a lost library.place %s reply through a fresh preview after reopening the saved shot', async mode => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-place-recovery-'));
+  const file = path.join(dir, 'one-actor.fla');
+  // Use the real authored supported instance (one unambiguous occurrence).
+  const archive = await JSZip.loadAsync(await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
+  const document = await archive.file('DOMDocument.xml')!.async('string');
+  archive.file('DOMDocument.xml', document.replace(/<DOMLayer name="Other actor"[\s\S]*?<\/DOMLayer>/u, ''));
+  const tile = await archive.file('LIBRARY/MotionTile.xml')!.async('string');
+  archive.file('LIBRARY/MotionTile.xml', tile.replace(/<DOMFrame index="0"[^>]*>[\s\S]*?<\/DOMFrame>/gu,
+    frame => frame + frame.replace('index="0"', 'index="1"')));
+  await writeFile(file, await archive.generateAsync({ type: 'nodebuffer' }));
+  const service = inspector();
+  const sourceLookup = { getSource: (id: string) => {
+    const session = service.getSession(id);
+    return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+  } };
+  const rasterizer = {
+    rasterize: async ({ width = 3, height = 3 }: { width?: number; height?: number }) => ({
+      pngBytes: encodeRgbaPng({ width, height, data: Buffer.alloc(4 * width * height, 255) }), width, height, pixelCount: width * height,
+    }), cancel: () => false, close: () => undefined,
+  };
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+  const frames = new FlaFrameSequenceService({ rasterizer });
+  const parts = new FlaPartPreviewService({ flaImportService: service, renderSession: snapshots, rasterizer });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, parts, {
+    store: frames, render: request => renderFlaFrameSequence({ sequenceService: frames, sourceLookup }, request),
+  });
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const projects = new ProjectService();
+  const target = await projects.createAt(dir, 'destination', { name: 'destination' });
+  const initial = new ShotService().create(target.project, { name: 'Shot', durationMs: 3000 });
+  await projects.save(target.projectRoot, initial);
+  store.open(target.projectRoot, initial);
+  const shotId = initial.shots[0]!.id, placementLayerId = randomUUID();
+  let activeTarget: string | undefined;
+  let activeSnapshotTarget: FlaFrameSequenceAnimationContext['target'] | undefined;
+  const sequence = new FlaFrameSequenceCommitService({ projectService: projects, sequenceStore: frames,
+    getCurrentProjectSnapshot: () => store.getSnapshot(),
+    getAnimationContext: async (id, targetId) => {
+      const ir = service.getSession(id)?.ir;
+      return ir && activeSnapshotTarget && activeTarget === targetId ? { source: ir.source, target: activeSnapshotTarget,
+        sourceFps: ir.document.frameRate, documentCanvas: { width: ir.document.width, height: ir.document.height } } : null;
+    } });
+  const graphic = new FlaGraphicInstanceCommitService({ projectService: projects, partPreviewService: parts,
+    getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
+  let completed: DesktopAutomationResult | undefined, dropReply = true, dispatches = 0;
+  const senderFrame = { routingId: 13 };
+  const sender = { id: 13, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: async (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const command = request.command;
+    let result: DesktopAutomationResult;
+    if (command.name === 'query') result = queryDesktopProject(request.sessionId, command.target, command.snapshot);
+    else if (command.name === 'fla.sequence.import') {
+      dispatches++;
+      result = await executeDesktopFlaSequence(request, command, { frameSequenceCommit: value => sequence.commit(value) }, async () => undefined, () => true);
+    } else if (command.name === 'fla.graphic.import') {
+      dispatches++;
+      result = await executeDesktopFlaGraphic(request, command, { commitGraphicInstance: value => graphic.commit(value) }, async () => undefined, () => true);
+    } else throw Error('Unexpected renderer command: ' + command.name);
+    if (dropReply && command.name !== 'query') { completed = result; return; }
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    flaInspection: jobs, libraryShelf: shelf });
+  let child: ReturnType<typeof execFile> | undefined;
+  try {
+    const connection = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+    const run = await desktopAutomationSocket(connection);
+    const findSelection = async () => {
+      const search = await run('library.search', { roots: [dir], scope: 'fla-stage', search: 'MotionTile' });
+      const chosen = search.data.candidates.find((candidate: { symbol: { libraryItemName: string } }) => candidate.symbol.libraryItemName === 'MotionTile');
+      expect(chosen).toBeTruthy();
+      const { data: { jobId } } = await run(chosen.nextCommand.name, chosen.nextCommand.params);
+      const preview = await vi.waitFor(async () => {
+        const result = await run('library.inspect.status', { jobId });
+        expect(result.data).toMatchObject({ status: 'completed', actions: { [mode]: { name: expect.any(String) } } });
+        return result.data;
+      });
+      activeSnapshotTarget = preview.snapshot.target;
+      activeTarget = preview.snapshot.target.renderTargetId;
+      return { jobId, previewId: preview.previewId };
+    };
+    const info = await run('session.info', {});
+    const params = async () => ({ ...await findSelection(), mode, shotId, placementLayerId,
+      session: { sessionId: info.data.sessionId, projectId: initial.id, instanceId: store.getProjectInstanceId() },
+      expectedRevision: store.getSnapshot()!.revision });
+    const args = ['scripts/panda-live.cjs', '--session-file', connection, 'library.place'];
+    const first = await params();
+    let earlyExit: string | undefined;
+    child = execFile(process.execPath, [...args, JSON.stringify(first)], (error, stdout, stderr) => {
+      if (!completed) earlyExit = JSON.stringify({ error: error?.message, stdout, stderr });
+    });
+    await vi.waitFor(() => {
+      expect(earlyExit, earlyExit).toBeUndefined();
+      expect(completed).toMatchObject({ ok: true, data: { layerId: placementLayerId } });
+    }, { timeout: 10_000 });
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    const stopped = new Promise(resolve => child!.once('exit', resolve));
+    child.kill('SIGKILL'); await stopped; child = undefined;
+    const committed = (await projects.open(target.projectRoot)).project;
+    expect(committed.shots[0]!.layers).toHaveLength(1);
+    const edited = new LayerService().updateTransform(committed, shotId, placementLayerId,
+      { x: 100, y: 150, scale: 1, opacity: 0.9, rotationDeg: 15, flipX: false });
+    await projects.save(target.projectRoot, edited);
+    const saved = (await projects.open(target.projectRoot)).project;
+    store.open(target.projectRoot, saved);
+    dropReply = false;
+    const retry = await params();
+    expect(retry.jobId).not.toBe(first.jobId);
+    expect(retry.session.instanceId).not.toBe(first.session.instanceId);
+    const reply = await promisify(execFile)(process.execPath, [...args, JSON.stringify({ ...retry, recoverOnly: true })]);
+    expect(JSON.parse(reply.stdout)).toMatchObject({ ok: true, data: { layerId: placementLayerId, recovered: true, changed: false, shotId, mode } });
+    expect(dispatches).toBe(2);
+    expect(store.history.getSnapshot().undoCount).toBe(0);
+    expect((await projects.open(target.projectRoot)).project).toEqual(saved);
+    expect(store.getSnapshot()?.project.shots[0]!.layers[0]).toMatchObject({ id: placementLayerId, x: 100, y: 150, rotationDeg: 15 });
+  } finally {
+    child?.kill('SIGKILL'); close(); parts.close(); frames.close(); snapshots.close(); shelf.close(); store.clear();
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);
