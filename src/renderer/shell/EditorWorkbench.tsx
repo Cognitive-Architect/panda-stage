@@ -104,7 +104,12 @@ const panelComponents = Object.fromEntries(WORKBENCH_PANELS.map((panel) => [pane
 
 // Activity disconnects external subscriptions and effects while retaining local
 // state. Ignore new shell props until the panel is visible again.
-const RetainedPanel = memo(function RetainedPanel({ visible, children }: { visible: boolean; children: ReactNode }) {
+const RetainedPanel = memo(function RetainedPanel({ visible, stage, children }: {
+  visible: boolean; stage: boolean; children: ReactNode;
+}) {
+  // React-Konva destroys its Stage on layout-effect cleanup. Its owner
+  // disconnects the hot subscriptions directly and keeps the canvas alive.
+  if (stage) return children;
   return <Activity mode={visible ? 'visible' : 'hidden'}>{children}</Activity>;
 }, (before, after) => !before.visible && !after.visible);
 
@@ -298,7 +303,7 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
       </PanelContext.Provider>
       <div hidden ref={parkPanels} />
       {WORKBENCH_PANELS.map((id) => createPortal(
-        <RetainedPanel visible={panelVisibility?.[id] !== false}>{panels[id]}</RetainedPanel>,
+        <RetainedPanel stage={id === 'stage'} visible={panelVisibility?.[id] !== false}>{panels[id]}</RetainedPanel>,
         mounts.nodes[id], id,
       ))}
     </>

@@ -4532,7 +4532,7 @@ export function EditorShell(): React.JSX.Element {
                           <AdjustmentLayerControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                           <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         </div>
-                        <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
+                        <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence} panelVisible={panelVisibility.stage !== false}
                           onPreviewDraft={openDraftPreview}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}

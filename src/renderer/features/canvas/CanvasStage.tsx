@@ -167,7 +167,6 @@ import { SubtitleStack } from '../subtitles/SubtitleRenderer';
 import {
   flaGraphicExposureSelectionFromContext,
   timelineUiStore,
-  useTimelineUi,
 } from '../timeline/timelineUiStore';
 import { subtitleStackNeedsRoom } from '../../../shared/preview/subtitle-layout';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
@@ -406,7 +405,10 @@ function isCurrentCanvasAssetReady(
   );
 }
 
+const skipSubscription = () => () => undefined;
+
 export interface CanvasStageProps {
+  panelVisible?: boolean;
   objectToolbarSuspended?: boolean;
   /** Suspend only Rig/deformation tools when their workbench surfaces are hidden. */
   rigToolsSuspended?: boolean;
@@ -456,6 +458,7 @@ export function characterPartGroupPointerIssue(
 }
 
 export function CanvasStage({
+  panelVisible = true,
   objectToolbarSuspended = false,
   rigToolsSuspended = false,
   playbackActive = false,
@@ -486,20 +489,23 @@ export function CanvasStage({
     }
   }, []);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribePresentation,
+    panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
     editorProjectStore.getEditingSnapshot,
   );
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const { requestConfirm, confirmDialog } = useConfirmDialog();
   const currentShotId = useSyncExternalStore(
-    shotStore.subscribe,
+    panelVisible ? shotStore.subscribe : skipSubscription,
     shotStore.getCurrentShotId,
   );
   const viewport = useSyncExternalStore(
-    canvasViewportStore.subscribe,
+    panelVisible ? canvasViewportStore.subscribe : skipSubscription,
     canvasViewportStore.getSnapshot,
   );
-  const timelineUi = useTimelineUi();
+  const timelineUi = useSyncExternalStore(
+    panelVisible ? timelineUiStore.subscribe : skipSubscription, timelineUiStore.getSnapshot,
+  );
+  const subscribeSelection = panelVisible ? selectionStore.subscribe : skipSubscription;
   const positionAuthoringSnapshot = usePositionAuthoringSession();
   const positionAuthoringSession =
     positionAuthoringSessionStore.getActiveSessionHandle();
@@ -511,22 +517,22 @@ export function CanvasStage({
   const [dropPreview, setDropPreview] =
     useState<CanvasDropPreview | null>(null);
   const storedFlaGraphicEditScope = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getStructuredEditScope,
+    subscribeSelection, selectionStore.getStructuredEditScope,
   );
   const selectedFlaGraphicNodePath = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getSelectedStructuredNodePath,
+    subscribeSelection, selectionStore.getSelectedStructuredNodePath,
   );
   const selectedFlaGraphicRegionRef = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getSelectedStructuredRegionRef,
+    subscribeSelection, selectionStore.getSelectedStructuredRegionRef,
   );
   const flaShapeVertexEditActive = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.isFlaShapeVertexEditActive,
+    subscribeSelection, selectionStore.isFlaShapeVertexEditActive,
   );
   const selectedFlaShapeVertex = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getSelectedFlaShapeVertex,
+    subscribeSelection, selectionStore.getSelectedFlaShapeVertex,
   );
   const flaShapeTweenHintEditActive = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.isFlaShapeTweenHintEditActive,
+    subscribeSelection, selectionStore.isFlaShapeTweenHintEditActive,
   );
   const [flaShapeTweenHintDraftState, setFlaShapeTweenHintDraftState] =
     useState<FlaShapeTweenHintDraftState | null>(null);
@@ -549,19 +555,19 @@ export function CanvasStage({
     '从素材库拖入图片或动画，或点击普通图层进行选择。',
   );
   const selectedLayerId = useSyncExternalStore(
-    selectionStore.subscribe,
+    subscribeSelection,
     selectionStore.getSelectedLayerId,
   );
-  const selectedLayerIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
-  const characterInstanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
-  const characterInstanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
-  const characterInstanceTool = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceTool);
+  const selectedLayerIds = useSyncExternalStore(subscribeSelection, selectionStore.getSelectedLayerIds);
+  const characterInstanceScope = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterInstanceEditScope);
+  const characterInstanceSelection = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterInstanceSelection);
+  const characterInstanceTool = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterInstanceTool);
   const [boneGuideHiddenScope, setBoneGuideHiddenScope] = useState<typeof characterInstanceScope>(null);
   const showScopedBoneGuides = !characterInstanceScope || boneGuideHiddenScope !== characterInstanceScope;
   const konvaStageRef = useRef<Konva.Stage>(null);
-  const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
-  const selectedCharacterActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
-  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const selectedCharacterNodeId = useSyncExternalStore(subscribeSelection, selectionStore.getSelectedCharacterNodeId);
+  const selectedCharacterActionTarget = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterPartActionTarget);
+  const selectedBoneId = useSyncExternalStore(subscribeSelection, selectionStore.getSelectedBoneId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const armDraft = useCharacterArmAssembly();
   const { setAssembly, readAssemblyParts, chainId: armChainId } = useCharacterArmTool({
@@ -603,7 +609,7 @@ export function CanvasStage({
   const activeEffects = !playbackActive && !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
     effectsPreview?.revision === snapshot?.revision && effectsPreview?.shotId === currentShotId &&
     effectsPreview?.layerId === selectedLayerId ? effectsPreview : null;
-  const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
+  const pinWarpEditActive = useSyncExternalStore(subscribeSelection, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const [motionError, setMotionError] = useState('');
   const opacityPreview = useOpacityPreview();
