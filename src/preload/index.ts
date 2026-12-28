@@ -111,6 +111,7 @@ const pandaStageApi = {
         },
         callback,
       ),
+    projectChanged: () => ipcRenderer.send(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED),
     respond: (value: DesktopAutomationRendererResponse): void => {
       sendValidated(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, DesktopAutomationRendererResponseSchema, value);
     },

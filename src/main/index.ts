@@ -1390,6 +1390,9 @@ async function initialize(): Promise<void> {
       seriesContinuity,
       seriesDelivery,
       readLiveProjectSnapshot: projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
+      projectChangeEvents: true,
+      readStill: (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request)
+        ?? Promise.reject(Error('Image service is unavailable.')),
       flaInspection: libraryInspection,
       frameObservation: frameObservationJobs ?? undefined,
       openRehearsalObservation: openRehearsalPlayer,

@@ -148,6 +148,7 @@ export const IPC_CHANNELS = Object.freeze({
   DESKTOP_AUTOMATION_REHEARSAL_PLAYBACK_TAIL: 'desktop-automation:rehearsal-playback-tail',
   DESKTOP_AUTOMATION_REHEARSAL_PLAYBACK_CONTROL: 'desktop-automation:rehearsal-playback-control',
   DESKTOP_AUTOMATION_RESPONSE: 'desktop-automation:response',
+  DESKTOP_AUTOMATION_CHANGED: 'desktop-automation:changed',
   DESKTOP_AUTOMATION_IMPORT: 'desktop-automation:import',
   AUTORIG_RUNTIME_STATUS: 'autorig:runtime-status',
   AUTORIG_IMPORT_PSD: 'autorig:import-layered-psd',

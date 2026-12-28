@@ -6,6 +6,7 @@ import {
   ExportEncodeVideoBatchRequestSchema,
   ExportEncodeVideoBatchResultSchema,
   ExportEncodePngBatchRequestSchema,
+  PngOffsetRequestSchema, type PngBatchMessage,
   ExportEncodePngBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameCaptureBytesSchema,
@@ -192,10 +193,12 @@ const hiddenApi = Object.freeze({
       rawPayload,
     );
   },
-  onEncodePngBatch: (callback: (request: ExportEncodePngBatchRequest) => void) =>
+  onEncodePngBatch: (callback: (request: PngBatchMessage) => void) =>
     subscribeStrict(
       IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH,
       (payload) => {
+        if (payload && typeof payload === 'object' && 'previousRequestId' in payload)
+          return PngOffsetRequestSchema.parse(payload);
         const parsed = ExportEncodePngBatchRequestSchema.parse(payload);
         return {
           ...parsed,

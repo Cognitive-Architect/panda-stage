@@ -24,6 +24,7 @@ import {
 import {
   planDirectBatchSegments,
   runDirectPngSequenceBatch,
+  unpackPngBatchResult,
   runDirectWebCodecsBatch,
   runParallelWebmAlphaBatch,
 } from './export-direct-batch';
@@ -143,6 +144,7 @@ export interface FrameRenderer {
   encodeDirectPngBatch?(
     request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    observationRepair?: boolean,
   ): Promise<ExportEncodePngBatchResult>;
 }
 
@@ -930,6 +932,46 @@ export class ExportService {
     return { jobId: active.jobId, completion };
   }
 
+  /** A resident, static observation already owns its media. Return just the
+   * missing raster to its private publisher, never a prior output path. */
+  async tryObservationFrame(input: FrozenExportInput, project: FrozenExportInput['candidate']['project'],
+    timeMs: number, signal: AbortSignal): Promise<Uint8Array | undefined> {
+    const { scope, pngSequence, renderSettings, cameraMode } = input.candidate;
+    if (!this.renderer.encodeDirectPngBatch || process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH === '0' ||
+        this.renderer.directTargetOutput || this.activeJob || this.cacheChange || this.foregroundOwnsRenderer ||
+        this.foregroundRequest || cameraMode !== 'static' || scope?.kind !== 'shot' ||
+        !pngSequence || pngSequence.shotId !== scope.shotId || pngSequence.spriteSheet || pngSequence.layerId ||
+        project.activeEditorialSequenceId || input.candidate.stageSize || input.candidate.dialogueSilence ||
+        input.media.some(m => m.kind !== 'image')) return;
+    const shot = project.shots.find(s => s.id === scope.shotId);
+    if (!shot || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= shot.durationMs) return;
+    const local = { ...project, shots: [shot] };
+    // The original batch validated this one-shot projection. Its owner
+    // verified all references and only numeric offset edits may differ.
+    const release = await this.acquireForegroundRenderer(signal);
+    const jobId = randomUUID();
+    try {
+      await this.renderer.prepareJob?.('formal');
+      signal.throwIfAborted();
+      const solidClear = !(pngSequence.transparent || ('background' in renderSettings && renderSettings.background));
+      const result = await this.renderer.encodeDirectPngBatch({
+        jobId, project: local, cameraMode, renderSettings, media: ExportService.formalImageMedia(input.media),
+        ...(solidClear && { solidClear: true }),
+        frames: [{ frameIndex: 0, timeMs, shotId: shot.id, shotLocalTimeMs: timeMs }],
+      }, signal, true);
+      signal.throwIfAborted();
+      if (!result.ok || result.jobId !== jobId || result.frameIndices.length !== 1) return;
+      const png = unpackPngBatchResult(result)?.frameToPng.get(0);
+      if (png) assertExportPngSize(png, renderSettings.width, renderSettings.height);
+      return png;
+    } catch {
+      signal.throwIfAborted();
+      return; // Unsupported jobs use the normal full export and its fallback.
+    } finally {
+      try { this.renderer.releaseJob?.(jobId); } finally { release(); }
+    }
+  }
+
   private async executePngSequence(active: ActiveJob, input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>,
     assertOutputTargetUnchanged: () => Promise<void>, observationRegion: ExportObservationRegion | undefined,
     observation: boolean): Promise<{ outputPath: string }> {
@@ -978,6 +1020,7 @@ export class ExportService {
       );
 
       let directPngResult: Awaited<ReturnType<typeof runDirectPngSequenceBatch>> | undefined;
+      let localShot = false;
       if (canUseDirectPngBatch && this.renderer.encodeDirectPngBatch) {
         const localProject = { ...input.candidate.project, shots: schedule.shots };
         // Scoped export normally uses absolute project time. For a self-contained
@@ -985,6 +1028,7 @@ export class ExportService {
         const local = input.observationBatch && input.candidate.scope?.kind === 'shot' &&
           !input.candidate.project.activeEditorialSequenceId && localProject.shots.length === 1 &&
           input.candidate.project.shots.length > 1 && ProjectSchema.safeParse(localProject).success;
+        localShot = Boolean(local || project.shots.length === 1);
         const sourceProject = local ? localProject : this.pngSourceProject(input, localProject);
         const cleanupPng = (fileName: string) =>
           rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
@@ -1016,7 +1060,7 @@ export class ExportService {
       let visualReuse: Awaited<ReturnType<typeof this.renderPngExportFrames>>['visualReuse'];
       let render: Awaited<ReturnType<typeof this.renderPngExportFrames>>['render'] | undefined;
       if (directPngResult?.status === 'completed') {
-        input.observationBatch?.onDirectComplete();
+        input.observationBatch?.onDirectComplete(localShot);
         record.completedFrames = record.totalFrames;
       } else {
         record.completedFrames = 0;

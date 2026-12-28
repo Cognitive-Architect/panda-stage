@@ -736,7 +736,7 @@ export function planMillisecondAlignedWebmGops(
   return ranges;
 }
 
-function unpackPngBatchResult(
+export function unpackPngBatchResult(
   result: Extract<ExportEncodePngBatchResult, { ok: true }>,
 ): { readonly frameToPng: Map<number, Uint8Array>; readonly uniqueCount: number } | null {
   if (result.frameIndices.length !== result.frameUniqueMap.length) return null;

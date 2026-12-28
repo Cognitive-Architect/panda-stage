@@ -53,12 +53,14 @@ const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', 
 export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
-    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache' | 'setDrawingMode'>>,
+    & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache' | 'setDrawingMode' | 'subscribe'>>,
   startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
   getSnapshot: (root: string, usage?: 'compare') => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
 ) {
   const jobs = new Map<string, Job>();
+  const listeners = new Set<() => void>();
+  function changed() { for (const listener of listeners) listener(); }
   const publishedVideo = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
     const identity = native?.status === 'completed' ? native.publishedFileIdentity : undefined;
@@ -185,7 +187,7 @@ export function createDesktopExportJobs(
       job.phase = 'failed';
       job.cancelling = false;
       job.error = error instanceof Error ? error.message : 'Formal export could not start.';
-    });
+    }).finally(changed);
   }
 
   async function prepare(job: Job, root: string, snapshot: NonNullable<ReturnType<typeof getSnapshot>>, cmd: PrepareCommand): Promise<void> {
@@ -261,6 +263,11 @@ export function createDesktopExportJobs(
   }
 
   return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      const unsubscribe = exporter.subscribe?.(listener);
+      return () => { listeners.delete(listener); unsubscribe?.(); };
+    },
     has: (jobId: string) => jobs.has(jobId),
     async cache(action: ExportCacheAction, root: string, projectId: string): Promise<DesktopAutomationResult> {
       if (action.kind !== 'inspect' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
@@ -481,8 +488,8 @@ export function createDesktopExportJobs(
           job.package = undefined;
           job.error = error instanceof Error ? error.message : 'Native Project copy failed.';
           job.phase = 'failed';
-        });
-      } else job.prepareSettlement = prepare(job, projectRoot, snapshot, command);
+        }).finally(changed);
+      } else job.prepareSettlement = prepare(job, projectRoot, snapshot, command).finally(changed);
       return ok(describe(job));
     },
   };

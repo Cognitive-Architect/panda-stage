@@ -17,7 +17,7 @@ import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
   type DesktopAutomationResult, type DesktopFrameObservationCommand,
 } from '../../src/shared/desktop-automation-api';
-import { ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
+import { applyPngOffsets, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
@@ -226,6 +226,12 @@ describe('formal desktop frame observation', () => {
             keys: [0, 500, 1000].map(timeMs => ({ timeMs, value: timeMs ? 50 : value, interpolationToNext: 'linear' })) }] } }),
       }) });
     const a = offset(0), b = offset(100);
+    const base = { project: a, requestId: jobId } as ExportEncodePngBatchRequest;
+    const next = { previousRequestId: jobId, requestId: secondJobId, jobId, frames: [], offsets: [100, 50, 50] };
+    expect(applyPngOffsets(base, next)?.project).toEqual(b);
+    expect(applyPngOffsets(base, { ...next, previousRequestId: secondJobId })).toBeUndefined();
+    expect(applyPngOffsets(base, { ...next, offsets: [100] })).toBeUndefined();
+    expect(base.project).toEqual(offset(0));
     const same = unchangedOffsetFrames(a, b, id)!;
     expect([0, 250, 500, 1000].map(same)).toEqual([false, false, true, true]);
     const changed = structuredClone(b);
@@ -289,6 +295,41 @@ describe('formal desktop frame observation', () => {
       expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
       expect(observation.hasActiveCapture()).toBe(false);
     }, false, false, () => !reservedByExport);
+  });
+
+  it.each(['repair', 'unsupported', 'replaced', 'cancel'] as const)('publishes a single missing PNG from the verified worker: %s', async mode => {
+    await fixture(async ({ observation, renderer, request, root, result, nativeStarts, replaceSnapshot }) => {
+      const batches: number[][] = [];
+      renderer.encodeDirectPngBatch = async ({ jobId, frames }) => {
+        batches.push(frames.map(frame => frame.timeMs));
+        const requestId = randomUUID();
+        if (batches.length === 2) {
+          if (mode === 'unsupported') return { ok: false, jobId, requestId, error: 'not supported' };
+          if (mode === 'replaced') replaceSnapshot();
+          if (mode === 'cancel') {
+            expect(data(observation.inspect({ name: 'job.status', jobId: secondJobId }))).not.toHaveProperty('waitingForRenderer');
+            expect(data(observation.inspect({ name: 'job.cancel', jobId: secondJobId })).accepted).toBe(true);
+          }
+        }
+        const png = encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(batches.length) });
+        return { ok: true, jobId, requestId, frameIndices: frames.map(frame => frame.frameIndex),
+          frameUniqueMap: frames.map(() => 0), workerCount: 1, paintedFrames: 1, paintMs: 1, encodeMs: 1,
+          uniquePngs: new Uint8Array(png), uniquePngSizes: [png.byteLength] };
+      };
+      const first = { ...request, layerIds: undefined };
+      expect(observation.request(first, root).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed' });
+      const next = { ...first, jobId: secondJobId, samples: { kind: 'times' as const, timesMs: [42, 875] } };
+      expect(observation.request(next, root).ok).toBe(true);
+      const receipt = await result(secondJobId);
+      expect(receipt.status).toBe(mode === 'replaced' ? 'failed' : mode === 'cancel' ? 'cancelled' : 'completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(mode === 'unsupported' ? 2 : 1);
+      expect(batches[1]).toEqual([875]);
+      if (mode === 'repair') {
+        const [first, second] = receipt.frames as { path: string }[];
+        expect(await readFile(first!.path)).not.toEqual(await readFile(second!.path));
+      }
+    }, false, false, undefined, undefined, undefined, false, () => 'test-renderer');
   });
 
   it('projects four ordinary observation receipt modes without re-rendering or leaking diagnostic paths', async () => {

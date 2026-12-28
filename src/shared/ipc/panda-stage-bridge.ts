@@ -59,6 +59,7 @@ export interface PandaStageBridge {
     status(): Promise<DesktopAutomationStatus>;
     rehearsalObservationControl(request: RehearsalObservationControl): Promise<DesktopAutomationResult>;
     onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
+    projectChanged?(): void;
     respond(response: DesktopAutomationRendererResponse): void;
     importAssets(request: DesktopAutomationImportGrant): Promise<AssetImportResponse>;
     selectResourceSource(request: DesktopAutomationImportGrant): Promise<ContractResponse<typeof projectResourceImportInvoke.chooseSource>>;

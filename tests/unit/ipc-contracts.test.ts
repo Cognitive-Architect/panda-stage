@@ -184,6 +184,7 @@ describe('IPC channel registry', () => {
       'desktop-automation:rehearsal-playback-tail',
       'desktop-automation:rehearsal-playback-control',
       'desktop-automation:response',
+      'desktop-automation:changed',
       'desktop-automation:import',
       'autorig:runtime-status',
       'autorig:import-layered-psd',

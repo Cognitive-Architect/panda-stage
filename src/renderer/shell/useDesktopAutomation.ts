@@ -65,6 +65,7 @@ export function useDesktopAutomation(state: EditorState): void {
     const pointers = new Set<number>();
     let htmlDrag = false;
     let dispatching = false;
+    let afterCapture = false;
     let disposed = false;
     function rejectPaused(request: DesktopAutomationRendererRequest): void {
       bridge?.respond({ requestId: request.requestId, result: {
@@ -227,6 +228,14 @@ export function useDesktopAutomation(state: EditorState): void {
           ? editorProjectStore.runCoalescedPresentation(execute)
           : execute();
         bridge?.respond({ requestId: request.requestId, result });
+        // During alternating edits and captures, start the existing queued
+        // autosave delta on the edit turn. A subsequent scope read still
+        // checks the editor and awaits the matching revision (or retries).
+        if (afterCapture && name === 'layer.keyframe' && result.ok && syncAssetImport) {
+          const current = editorProjectStore.getSnapshot();
+          if (current) editorProjectStore.trackSnapshotSync(syncAssetImport(current).catch(() => undefined));
+        }
+        afterCapture = false;
       }
     }
 
@@ -258,6 +267,7 @@ export function useDesktopAutomation(state: EditorState): void {
       // React and Konva to redraw before the snapshot can be acknowledged.
       const snapshotRead = request.captureProductionBaseline && request.command.name === 'query' &&
         request.command.target.kind === 'project';
+      if (request.command.name !== 'layer.keyframe') afterCapture = Boolean(snapshotRead);
       if (!snapshotRead && !canCoalescePresentation(request.command.name)) {
         editorProjectStore.flushPresentation();
       }
@@ -347,7 +357,9 @@ export function useDesktopAutomation(state: EditorState): void {
       if (!dispatching && timer === undefined) flush();
     });
 
+    const unsubscribeChanges = editorProjectStore.subscribeChanges(() => bridge.projectChanged?.());
     const unsubscribePause = subscribeDesktopAutomationPause(() => {
+      bridge.projectChanged?.();
       if (isDesktopAutomationPaused()) {
         if (timer !== undefined) window.clearTimeout(timer);
         timer = undefined;
@@ -357,6 +369,7 @@ export function useDesktopAutomation(state: EditorState): void {
     });
     return () => {
       disposed = true;
+      unsubscribeChanges();
       unsubscribePause();
       unsubscribe();
       if (timer !== undefined) window.clearTimeout(timer);

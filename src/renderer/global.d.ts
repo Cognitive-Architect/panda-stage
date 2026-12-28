@@ -7,7 +7,7 @@ import type {
   ExportEncodeAacResult,
   ExportEncodeVideoBatchRequest,
   ExportEncodeVideoBatchResult,
-  ExportEncodePngBatchRequest,
+  PngBatchMessage,
   ExportEncodePngBatchResult,
   ExportFormalLoaded,
   ExportFrameFailed,
@@ -81,7 +81,7 @@ declare global {
       aacEncoded?: (payload: ExportEncodeAacResult) => void;
       onEncodeVideoBatch?: (callback: (request: ExportEncodeVideoBatchRequest) => void) => () => void;
       videoBatchEncoded?: (payload: ExportEncodeVideoBatchResult) => void;
-      onEncodePngBatch?: (callback: (request: ExportEncodePngBatchRequest) => void) => () => void;
+      onEncodePngBatch?: (callback: (request: PngBatchMessage) => void) => () => void;
       pngBatchEncoded?: (payload: ExportEncodePngBatchResult) => void;
     };
   }

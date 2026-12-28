@@ -52,7 +52,8 @@ import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { createConnection, createServer, type Socket } from 'node:net';
+import { createServer, type Socket } from 'node:net';
+import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
@@ -423,10 +424,10 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming'>>;
-  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'> &
-    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'> &
+    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -440,6 +441,8 @@ export async function startDesktopAutomation(options: {
   libraryAudioProbe?: AudioMetadataProbe;
   libraryVideo?: import('./desktop-automation-library').LibraryVideoReader;
   localDialogueRecognition?: LocalDialogueRecognition;
+  projectChangeEvents?: boolean;
+  readStill?: import('../services/AssetCanvasImageService').AssetCanvasImageService['readFromValidatedProject'];
   readLiveProjectSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
@@ -519,6 +522,7 @@ export async function startDesktopAutomation(options: {
     if (map.size > 128) map.delete(map.keys().next().value!);
   }
   const gridBusy = new Set<string>();
+  const retentionProbes = new Map<string, Promise<DesktopAutomationResult>>();
   const screeningBusy = new Set<string>();
   // Renderer restoration mutates a private candidate owner. Until Main's
   // final byte/receipt verification succeeds, never route that ID through
@@ -711,7 +715,28 @@ export async function startDesktopAutomation(options: {
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
-  const sockets = new Set<Socket>();
+  const oversizedImage = () => failure('UNAVAILABLE',
+    'Image exceeds the stream reply limit. Use a single asset.image.read with --image-dir.');
+  const help = new Map<string, { schema: unknown; examples?: unknown[] }>();
+  // A local dispatch needs only a deadline and a close event, never a TCP
+  // connection or a copy of the external credential.
+  class WorkbenchTurn extends EventEmitter {
+    destroyed = false;
+    private timer?: NodeJS.Timeout;
+    constructor(readonly finish: (result?: DesktopAutomationResult) => void) { super(); }
+    setTimeout(ms: number) {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.destroy(), ms);
+    }
+    destroy(result?: DesktopAutomationResult) {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      clearTimeout(this.timer);
+      this.emit('close');
+      this.finish(result);
+    }
+  }
+  const sockets = new Set<Socket | WorkbenchTurn>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
   const recoveryStore = createProductionRecoveryStore(options.userData);
@@ -726,7 +751,7 @@ export async function startDesktopAutomation(options: {
   const soundAcceptanceKey = (original: SoundAcceptanceScope) =>
     JSON.stringify([original.session.sessionId, original.session.projectId, original.session.instanceId, original.setId]);
   const unsettledSoundAcceptances = new Map<string, SoundAcceptance>();
-  const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
+  const pending = new Map<string, { socket?: Socket | WorkbenchTurn; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
     fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; occurrenceSoundAcceptance?: SoundAcceptance; collectRepairScope?: true; collectGridRequest?: 'probe' | 'mutation' }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
@@ -1085,7 +1110,7 @@ export async function startDesktopAutomation(options: {
   }
 
   function checkedProjectRoot(result: DesktopAutomationResult, requested: ProductionReceipt['session'], revision?: number):
-    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean } {
+    Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean; revision: number } {
     if (!result.ok) return result;
     const state = z.object({ session: z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number() }),
       project: z.object({ root: z.string().min(1) }), revision: z.number(), desktopAvailability: DesktopAutomationAvailabilityContextSchema })
@@ -1097,13 +1122,13 @@ export async function startDesktopAutomation(options: {
     if (revision !== undefined && state.data.revision !== revision) {
       return failure('REVISION_CONFLICT', 'The Project revision changed; query the editor before retrying.');
     }
-    return { ok: true, root: state.data.project.root, dirty: state.data.desktopAvailability.dirty };
+    return { ok: true, root: state.data.project.root, dirty: state.data.desktopAvailability.dirty, revision: state.data.revision };
   }
 
   // Desktop state establishes the real root; the observation service checks
   // the same revision against its synchronized Main snapshot before reading.
   function readObservationScope(target: BrowserWindow, requested: ProductionReceipt['session'], revision: number | undefined,
-    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }) => void,
+    run: (scope: Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean; revision: number }) => void,
     captureProductionBaseline = false) {
     const requestId = randomUUID();
     const deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
@@ -1392,11 +1417,12 @@ export async function startDesktopAutomation(options: {
     const checkpointUnavailable = () => {
       job.result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
         message: 'The original production checkpoint could not be saved. Check this operation before continuing.' };
+      productions.changed();
     };
     function finish(result: DesktopAutomationResult) {
-      if (!job.recovery) { job.result = result; return; }
+      if (!job.recovery) { job.result = result; productions.changed(); return; }
       job.recovery.status = job.cancelRequested ? 'cancelled' : 'stopped';
-      void recoveryStore.write(job.recovery).then(() => { job.result = result; }, checkpointUnavailable);
+      void recoveryStore.write(job.recovery).then(() => { job.result = result; productions.changed(); }, checkpointUnavailable);
     }
     function stop(index: number, result?: Extract<DesktopAutomationResult, { ok: false }>) {
       const status = job.cancelRequested ? 'cancelled' : 'blocked';
@@ -1450,6 +1476,7 @@ export async function startDesktopAutomation(options: {
         }
         const step: ProductionStepReceipt = { id: unit.id, status: 'running' };
         steps.push(step);
+        productions.changed();
         job.write = undefined;
         const beforeUnitRevision = revision;
         const onOutcome = (result: DesktopAutomationResult) => {
@@ -1761,9 +1788,49 @@ export async function startDesktopAutomation(options: {
     }
   }
 
-  const server = createServer(socket => {
+  // A watch keeps exactly one correlated read outstanding. Capture the token
+  // BEFORE taking the snapshot: changes during a read or a slow stdout write
+  // then make the next read return immediately, without a queue of old frames.
+  function changeSignal() {
+    const listeners = new Set<() => void>();
+    let token = randomUUID();
+    return {
+      get token() { return token; },
+      changed() {
+        token = randomUUID();
+        for (const wake of listeners) wake();
+      },
+      wait(wire: Socket, timeout: number) {
+        return new Promise<void>(resolve => {
+          const pipelined = () => wire.destroy();
+          const wake = () => {
+            clearTimeout(timer);
+            listeners.delete(wake);
+            wire.off('close', wake);
+            wire.off('data', pipelined);
+            if (!wire.destroyed) {
+              wire.pause();
+              wire.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+            }
+            resolve();
+          };
+          const timer = setTimeout(wake, timeout);
+          listeners.add(wake);
+          wire.setTimeout(timeout + 1_000);
+          wire.once('close', wake);
+          wire.once('data', pipelined);
+          wire.resume();
+        });
+      },
+    };
+  }
+  const projects = changeSignal(), deliveries = changeSignal(), productions = changeSignal();
+  const tracked = new WeakSet<Promise<void>>();
+  const server = createServer(wire => bindConnection(wire));
+  function bindConnection(socket: Socket | WorkbenchTurn, localCommand?: z.infer<typeof DesktopAutomationSocketCommandSchema>) {
+    const wire = socket instanceof WorkbenchTurn ? undefined : socket;
     sockets.add(socket);
-    socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+    socket.setTimeout(localCommand ? DESKTOP_AUTOMATION_TIMEOUT_MS * 3 : DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
     socket.on('timeout', () => socket.destroy());
     socket.on('error', () => socket.destroy());
     let activeRequestId: string | undefined;
@@ -1802,6 +1869,8 @@ export async function startDesktopAutomation(options: {
     let persistent = false;
 
     async function parseLine(chunk: Buffer): Promise<void> {
+      if (!wire) return;
+      const socket = wire;
       const prefixBytes = inputBytes;
       const requestBytes = prefixBytes + chunk.byteLength;
       if (requestBytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
@@ -1851,14 +1920,43 @@ export async function startDesktopAutomation(options: {
         socket.end(`${JSON.stringify({ id: stream.id, result: failure('INVALID_REQUEST', 'Only job.status may wait for an observation.') })}\n`);
         return;
       }
-      const captureFrameSnapshot = command.name === 'observe.frames';
       if (persistent && !stream) {
         socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Expected a correlated request on this connection.'))}\n`);
         return;
       }
       persistent = Boolean(stream);
-      const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
+      return dispatchAuthenticated(command, received, stream);
+    }
+
+    async function dispatchAuthenticated(command: z.infer<typeof DesktopAutomationSocketCommandSchema>,
+      received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>) {
       const authenticated = stream?.timings ? performance.now() : undefined;
+      const captureFrameSnapshot = command.name === 'observe.frames';
+      const projecting = command.name === 'query' && command.snapshot &&
+        ['shot', 'object', 'production-context'].includes(command.target.kind);
+      const observing = command.name === 'job.status' && options.frameObservation?.has(command.jobId);
+      const signal = !stream ? undefined
+        : projecting && options.projectChangeEvents ? projects
+        : command.name === 'production.status' && !('unit' in command) ? productions
+        : command.name === 'job.status' && (observing ? options.frameObservation?.subscribe
+          : options.exportJobs?.subscribe && options.exportJobs.has(command.jobId)) ? deliveries : undefined;
+      if (observing && signal && command.name === 'job.status') {
+        const settled = options.frameObservation?.whenSettled(command.jobId);
+        if (settled && !tracked.has(settled)) {
+          tracked.add(settled);
+          void settled.then(deliveries.changed, deliveries.changed);
+        }
+      }
+      if (wire && stream?.waitForChange) {
+        if (!signal || stream.waitForObservationMs) {
+          wire.end(JSON.stringify({ id: stream.id, result: failure('INVALID_REQUEST', 'Unsupported change subscription.') }) + '\n');
+          return;
+        }
+        if (stream.waitForChange.since === signal.token) await signal.wait(wire, stream.waitForChange.timeoutMs);
+        if (wire.destroyed) return;
+      }
+      const changeToken = signal?.token;
+      const identity = { sessionId, protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion };
       let dispatched: number | undefined;
       let rendererReceipt: number | undefined;
       // A confirmation can visit the Renderer twice. Keep the non-overlapping
@@ -1881,6 +1979,7 @@ export async function startDesktopAutomation(options: {
         if (result.ok && inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) result = previewDisabled();
         activeRequestId = undefined;
         if (socket.destroyed) return;
+        if (socket instanceof WorkbenchTurn) { socket.destroy(result); return; }
         if (!stream) {
           socket.end(`${JSON.stringify(result)}\n`);
           return;
@@ -1902,7 +2001,12 @@ export async function startDesktopAutomation(options: {
             ...(rendererReceipt === undefined ? { rendererAwaitMs: now - dispatched } :
               { rendererRoundTripMs: rendererReceipt - dispatched, mainReceiptMs: now - rendererReceipt }) }),
         };
-        socket.write(`${JSON.stringify({ id: stream.id, result, ...(observationWait && { observationWait }), ...(timing ? { timing } : {}) })}\n`, error => {
+        let line = JSON.stringify({ id: stream.id, result, ...(changeToken && { changeToken }),
+          ...(observationWait && { observationWait }), ...(timing ? { timing } : {}) }) + '\n';
+        if (command.name === 'asset.image.read' && Buffer.byteLength(line) > 64 * 1024 * 1024) {
+          line = JSON.stringify({ id: stream.id, result: oversizedImage() }) + '\n';
+        }
+        socket.write(line, error => {
           if (error || socket.destroyed) { socket.destroy(); return; }
           socket.on('data', parseLine);
           socket.resume();
@@ -1949,7 +2053,9 @@ export async function startDesktopAutomation(options: {
         const editor = options.getWindow();
         reply({ ok: true, data: { ...identity, processId: process.pid,
           editorReady: Boolean(editor && !editor.isDestroyed() &&
-            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}) } });
+            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}),
+          changeSubscriptions: ['production.status', ...(options.exportJobs?.subscribe || options.frameObservation ? ['job.status'] : []),
+            ...(options.projectChangeEvents ? ['production-context', 'shot', 'object'] : [])] } });
         return;
       }
       if (command.name === 'export.queue' || command.name === 'export.derive') {
@@ -2121,14 +2227,14 @@ export async function startDesktopAutomation(options: {
           const jobs = options.frameObservation;
           // Hold one correlated read until publication, not the native encoder's earlier completion.
           // A disconnected watcher releases its read only. It never cancels the underlying job.
-          if (command.name === 'job.status' && stream?.waitForObservationMs) {
+          if (wire && command.name === 'job.status' && stream?.waitForObservationMs) {
             const settled = jobs.whenSettled(command.jobId);
             if (settled) {
               const pipelined = () => { socket.destroy(); };
               const timeout = stream.waitForObservationMs;
               socket.setTimeout(timeout + 1_000);
               socket.once('data', pipelined);
-              socket.resume();
+              wire.resume();
               let wake!: () => void;
               const disconnected = new Promise<void>(resolve => { wake = resolve; });
               const timer = setTimeout(wake, timeout);
@@ -2136,7 +2242,7 @@ export async function startDesktopAutomation(options: {
               await Promise.race([settled, disconnected]).catch(() => undefined);
               clearTimeout(timer);
               socket.off('close', wake);
-              socket.pause();
+              wire.pause();
               socket.off('data', pipelined);
               if (socket.destroyed) return;
               socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
@@ -2446,6 +2552,7 @@ export async function startDesktopAutomation(options: {
               : step?.status === 'failed' && settled.ok
                 ? failure(step.code ?? 'COMMAND_FAILED', step.message ?? 'No production unit succeeded. Inspect the unit receipts.')
                 : settled;
+            productions.changed();
             return describe();
           };
           if ('jobId' in proof) {
@@ -2475,6 +2582,7 @@ export async function startDesktopAutomation(options: {
               return;
             }
             prior.cancelRequested = true;
+            productions.changed();
             if (prior.recovery) {
               prior.recovery.status = 'cancelled';
               try { await recoveryStore.write(prior.recovery); }
@@ -2624,6 +2732,7 @@ export async function startDesktopAutomation(options: {
               ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
                 message: 'The editor did not return a valid batch receipt. Reconcile the original operation.' }
               : value;
+            productions.changed();
           });
           reply(describeProduction(operationId, receipt));
           return;
@@ -2671,7 +2780,7 @@ export async function startDesktopAutomation(options: {
         production.set(key, receipt);
         if (typeof input === 'string') {
           const scriptCommand: ScriptApplyCommand = { ...params, script: input, name: 'script.apply' };
-          runProduction(readyWindow, operationId, scriptCommand, receipt, value => { receipt.result = value; });
+          runProduction(readyWindow, operationId, scriptCommand, receipt, value => { receipt.result = value; productions.changed(); });
         } else if (units) runProductionUnits(readyWindow, operationId, units, receipt);
         reply(describeProduction(operationId, receipt));
         return;
@@ -2706,10 +2815,15 @@ export async function startDesktopAutomation(options: {
             return;
           }
           try {
-            const jsonSchema = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' });
-            const examples = commandExamples(command.command, schema);
+            let fixed = help.get(command.command);
+            if (!fixed) {
+              const examples = commandExamples(command.command, schema);
+              fixed = { schema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any', target: 'draft-2020-12' }),
+                ...(examples.length ? { examples } : {}) };
+              help.set(command.command, fixed);
+            }
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context, flaAvailable(command.command), available(command.command)), schema: jsonSchema, ...(examples.length ? { examples } : {}) } });
+              ...describeCommand(command.command, context, flaAvailable(command.command), available(command.command)), ...fixed } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;
@@ -4091,7 +4205,7 @@ export async function startDesktopAutomation(options: {
                     preparation: shape.data.ranking.observationProposal.stages.preparation,
                     recommendedIds: shape.data.recommendations.map(row => row.id) });
                   if (!receipt.success) return unknown;
-                  const live = await new Promise<Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }>(resolve =>
+                  const live = await new Promise<Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean; revision: number }>(resolve =>
                     readObservationScope(readyWindow, command.session, expectedRevision, resolve));
                   if (!live.ok || live.root !== scope.root) return unknown;
                   if (!live.dirty && !scope.dirty && receipt.data.mediaDigest && shape.data.checkpoint) {
@@ -4136,6 +4250,14 @@ export async function startDesktopAutomation(options: {
         // A screening rebind holds the same grid lock as registration and
         // candidate preparation. Reject other live actions until its proof
         // finishes; status remains read-only and historical recall is above.
+        // Two implicit saves can arrive in one workbench turn. Wait only for
+        // an earlier read-only grid probe, then run our own authorization.
+        if (action.kind === 'retain') {
+          while (retentionProbes.has(action.setId)) {
+            await retentionProbes.get(action.setId);
+            if (socket.destroyed) return;
+          }
+        }
         if (('setId' in action && action.kind !== 'batch-status' && gridBusy.has(action.setId)) ||
             (action.kind === 'start-batch' && gridBusy.has(action.planId))) {
           reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
@@ -4314,9 +4436,11 @@ export async function startDesktopAutomation(options: {
             const id = action.setId;
             if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
             gridBusy.add(id);
-            const page = await new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow,
+            const probe = new Promise<DesktopAutomationResult>(resolve => dispatch(readyWindow,
               { name: 'rehearsal', session: command.session, action: { kind: 'batch-status', setId: id, limit: 1 } },
-              undefined, async result => { gridBusy.delete(id); resolve(result); return undefined; }));
+              undefined, async result => { resolve(result); return undefined; }));
+            if (action.kind === 'retain') retentionProbes.set(id, probe);
+            const page = await probe.finally(() => { gridBusy.delete(id); retentionProbes.delete(id); });
             if (socket.destroyed) return;
             if (page.ok && (page.data.status !== 'batch-status' || page.data.setId !== id ||
                 'gridVersion' in page.data || 'baselineDigest' in page.data || 'crossBatchBridge' in page.data)) {
@@ -5709,6 +5833,59 @@ export async function startDesktopAutomation(options: {
         dispatch(readyWindow, command, FLA_BATCH_IMPORT_TIMEOUT_MS);
         return;
       }
+      if (command.name === 'asset.image.read' && !command.imageSequence && command.sampleIndex === undefined &&
+          command.sourceTimeMs === undefined && options.readStill && options.readLiveProjectSnapshot) {
+        const { session, assetId } = command;
+        const deadline = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
+        const read = options.readStill, snapshot = options.readLiveProjectSnapshot;
+        // The editor owns session and revision. Only a matching live snapshot
+        // can answer locally. Missing snapshots and non-stills use the editor.
+        readObservationScope(readyWindow, session, undefined, scope => {
+          if (socket.destroyed) return;
+          if (!scope.ok) { reply(scope); return; }
+          const before = snapshot(scope.root);
+          const asset = before?.project.assets.find(row => row.id === assetId);
+          if (!before || before.openInstanceId !== session.instanceId || before.project.id !== session.projectId ||
+              before.revision !== scope.revision || asset?.kind !== 'image' || !asset.sha256 ||
+              (asset.mimeType !== 'image/png' && asset.mimeType !== 'image/jpeg')) {
+            dispatch(readyWindow, command);
+            return;
+          }
+          const sha256 = asset.sha256;
+          void read(before.project, { projectRoot: scope.root, assetId, sha256 }).then(image => {
+            if (socket.destroyed) return;
+            if (!image.ok) { reply(failure('COMMAND_FAILED', image.error.message)); return; }
+            readObservationScope(readyWindow, session, undefined, after => {
+              if (socket.destroyed) return;
+              if (!after.ok) { reply(after); return; }
+              if (Date.now() >= deadline) { reply(failure('TIMEOUT', 'Image observation expired.')); return; }
+              const current = snapshot(after.root);
+              if (after.root !== scope.root || current?.project.id !== session.projectId ||
+                  current.openInstanceId !== session.instanceId) {
+                reply(failure('STALE_SESSION', 'The active Project instance changed.'));
+                return;
+              }
+              // A different layer may have changed while reading. Check the
+              // source itself, or ask the editor if Main is behind.
+              if (current.revision !== after.revision) { dispatch(readyWindow, command); return; }
+              const latest = current.project.assets.find(a => a.id === assetId);
+              if (latest?.kind !== 'image' || latest.sha256 !== sha256 || latest.relativePath !== asset.relativePath ||
+                  latest.mimeType !== asset.mimeType || latest.width !== asset.width || latest.height !== asset.height ||
+                  image.assetId !== assetId) {
+                reply(failure('REVISION_CONFLICT', 'The asset changed during image observation.'));
+                return;
+              }
+              if (stream && Math.ceil(image.byteLength / 3) * 4 >= 64 * 1024 * 1024) {
+                reply(oversizedImage());
+                return;
+              }
+              reply({ ok: true, data: { assetId, mimeType: image.mimeType, width: image.width, height: image.height,
+                byteLength: image.byteLength, bytesBase64: Buffer.from(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength).toString('base64') } });
+            });
+          }, () => reply(failure('COMMAND_FAILED', 'The image could not be read.')));
+        });
+        return;
+      }
       dispatch(readyWindow, command);
 
       function authorizeProject(target: BrowserWindow,
@@ -5883,8 +6060,9 @@ export async function startDesktopAutomation(options: {
       }
     }
 
-    socket.on('data', parseLine);
-  });
+    if (localCommand) void dispatchAuthenticated(localCommand, performance.now()).catch(() => socket.destroy());
+    else wire?.on('data', parseLine);
+  }
   server.maxConnections = 32;
 
   try {
@@ -5898,7 +6076,7 @@ export async function startDesktopAutomation(options: {
     server.on('error', () => { status = null; });
     const bound = server.address();
     if (typeof bound !== 'object' || !bound) throw new Error('Desktop automation socket has no address.');
-    await writeFile(sessionFile, JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, port: bound.port,
+    await writeFile(sessionFile, JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, port: bound.port, processId: process.pid,
       credential: secret.toString('hex') }), { mode: 0o600, flag: 'wx' });
     status = { protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion, sessionFile, cliFile: options.cliFile,
       ...(options.cliLauncherFile ? { cliLauncherFile: options.cliLauncherFile } : {}) };
@@ -5967,40 +6145,21 @@ export async function startDesktopAutomation(options: {
       if (!scope.ok) return scope;
       if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
     }
-    const bound = server.address();
-    if (!bound || typeof bound === 'string') return failure('UNAVAILABLE', 'The formal rehearsal entry is unavailable.');
-    // The workbench uses exactly the same scopes, render queue, and retained
-    // draft transaction as the CLI. The transport credential stays in Main.
+    const local = DesktopAutomationSocketCommandSchema.safeParse(command.data);
+    if (!local.success || !trustedSender(event)) return failure('INVALID_REQUEST', 'Invalid workbench command.');
     return new Promise<DesktopAutomationResult>(resolve => {
-      const client = createConnection({ host: '127.0.0.1', port: bound.port });
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      client.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS * 3, () => client.destroy());
-      client.on('data', (chunk: Buffer) => {
-        bytes += chunk.length;
-        if (bytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES * 8) { client.destroy(); return; }
-        chunks.push(chunk);
-      });
-      let sent = false;
-      const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
-      const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' &&
+      const unknownMuseWrite = () => (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
+      const unknownOccurrenceWrite = () => command.data.name === 'rehearsal' &&
         (command.data.action.kind === 'confirm' || command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
       const transportFailure = (message: string): DesktopAutomationResult => unknownOccurrenceWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '返工采纳回执未能确认，请核对原候选，不要重复提交。' }
         : unknownMuseWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '原著操作回执未能确认，请核对原操作记录，不要重复提交。' }
         : failure('UNAVAILABLE', message);
-      client.once('error', () => resolve(transportFailure('The formal rehearsal entry disconnected.')));
-      client.once('close', () => resolve(transportFailure('The formal rehearsal response was incomplete.')));
-      client.once('connect', () => {
-        sent = true;
-        client.write(JSON.stringify({
-          protocol: DESKTOP_AUTOMATION_PROTOCOL, credential: secret.toString('hex'), command: command.data,
-        }) + '\n');
-      });
-      client.once('end', () => {
+      bindConnection(new WorkbenchTurn(value => {
+        if (!value) { resolve(transportFailure('The formal rehearsal response was incomplete.')); return; }
         try {
-          const result = DesktopAutomationResultSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          const result = DesktopAutomationResultSchema.parse(value);
           // The workbench uses a separately scoped status channel. File paths
           // belong to Main and the authorized desktop automation client only.
           resolve(result.ok && command.data.name === 'rehearsal' && command.data.action.kind === 'observe'
@@ -6019,7 +6178,7 @@ export async function startDesktopAutomation(options: {
           } else if (unknownOccurrenceWrite() || unknownMuseWrite()) resolve(transportFailure('The formal rehearsal response was invalid.'));
           else resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.'));
         }
-      });
+      }), local.data);
     });
   });
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, async (event, value: unknown) => {
@@ -6122,6 +6281,10 @@ export async function startDesktopAutomation(options: {
     options.frameObservation?.recordPlaybackOpened?.(jobId, scoped.root, requested, expectedRevision, file);
     return { ok: true, data: { opened: true } };
   });
+  const projectChanged = (event: IpcMainEvent) => { if (trustedSender(event)) projects.changed(); };
+  if (options.projectChangeEvents) options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, projectChanged);
+  const offExport = options.exportJobs?.subscribe?.(deliveries.changed);
+  const offObservation = options.frameObservation?.subscribe?.(deliveries.changed);
   options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
   return () => {
     status = null;
@@ -6132,6 +6295,9 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL);
+    offExport?.();
+    offObservation?.();
+    if (options.projectChangeEvents) options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, projectChanged);
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();

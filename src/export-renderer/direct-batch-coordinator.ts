@@ -1,5 +1,6 @@
 import {
   selectH264LevelHex,
+  applyPngOffsets, type PngBatchMessage,
   type ExportEncodePngBatchRequest,
   type ExportEncodePngBatchResult,
   type ExportEncodeVideoBatchRequest,
@@ -118,8 +119,8 @@ export class DirectBatchCoordinator {
   // One bounded, immutable comparison set shared by all workers in the last
   // successful PNG pool. Never assume a project-local asset ID denotes bytes.
   private pngMedia?: {
-    projectId: string; pool: Set<Worker>;
-    entries: Map<string, DirectBatchWorkerInitMessage['media'][number]>;
+    projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
+    entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>;
   };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
@@ -397,8 +398,13 @@ export class DirectBatchCoordinator {
     }
   }
 
-  async encodePngBatch(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
-    return this.runSerialized(() => this.encodePngBatchInternal(request));
+  async encodePngBatch(message: PngBatchMessage): Promise<ExportEncodePngBatchResult> {
+    return this.runSerialized(async () => {
+      const request = 'previousRequestId' in message ? applyPngOffsets(this.pngMedia?.request, message) : message;
+      if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
+        error: 'The prior PNG batch is no longer resident.' };
+      return this.encodePngBatchInternal(request);
+    });
   }
 
   private async encodePngBatchInternal(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
@@ -460,7 +466,7 @@ export class DirectBatchCoordinator {
     const previous = this.pngMedia;
     this.pngMedia = undefined;
     const retainIds: string[] = [];
-    const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number]>();
+    const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>();
     const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
     const changed = bounded ? workerMedia.filter(entry => {
       const old = previous?.projectId === request.project.id ? previous.entries.get(entry.assetId) : undefined;
@@ -609,7 +615,9 @@ export class DirectBatchCoordinator {
       }
 
       if (entries.size === workerMedia.length && entries.size) {
-        this.pngMedia = { projectId: request.project.id, pool: new Set(pool), entries };
+        const keep = request.project.shots.length === 1 && request.media.every(m => m.mimeType !== 'image/svg+xml');
+        this.pngMedia = { projectId: request.project.id, pool: new Set(pool), entries,
+          ...(keep && { request: { ...request, media: request.media.map(m => ({ ...m, bytes: entries.get(m.assetId)!.bytes })) } }) };
       }
       doneChunks.sort((a, b) => a.chunkId - b.chunkId);
       const frameIndices: number[] = [];

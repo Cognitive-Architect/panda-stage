@@ -3,6 +3,7 @@ import { releaseExportBuffer } from '../../shared/release-export-buffer';
 import { RgbParts } from '../services/export-encoder-write';
 import { randomUUID } from 'node:crypto';
 import { endianness } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import {
   ExportEncodeAacRequestSchema,
@@ -10,6 +11,7 @@ import {
   ExportEncodeVideoBatchRequestSchema,
   ExportEncodeVideoBatchResultSchema,
   ExportEncodePngBatchRequestSchema,
+  applyPngOffsets, mapPngOffsets, type PngOffsetRequest,
   ExportEncodePngBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameTransportReadySchema,
@@ -337,6 +339,7 @@ export class HiddenWindowManager {
 
     window.once('closed', () => {
       if (this.window !== window) return;
+      this.lastStill = undefined;
       this.window = null;
       this.windowDrawMode = null;
       this.windowPngMode = null;
@@ -863,6 +866,7 @@ export class HiddenWindowManager {
     this.retiredWindowJobId = null;
     this.cancelledJobIds.clear();
     const window = this.getWindow();
+    this.lastStill = undefined;
     this.window = null;
     if (window) {
       window.destroy();
@@ -1071,9 +1075,12 @@ export class HiddenWindowManager {
     this.maybeCloseAfterPendingWork();
   }
 
+  private lastStill?: ExportEncodePngBatchRequest;
+
   async encodeDirectPngBatch(
     rawRequest: Omit<ExportEncodePngBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    observationRepair = false,
   ): Promise<ExportEncodePngBatchResult> {
     signal?.throwIfAborted();
     if (this.cancelledJobIds.has(rawRequest.jobId)) {
@@ -1092,10 +1099,16 @@ export class HiddenWindowManager {
       };
     }
     const requestId = randomUUID();
-    const request = ExportEncodePngBatchRequestSchema.parse({
-      ...rawRequest,
-      requestId,
-    });
+    const request = ExportEncodePngBatchRequestSchema.parse({ ...rawRequest, requestId }) as ExportEncodePngBatchRequest;
+    const previous = this.lastStill;
+    this.lastStill = undefined;
+    let continuation: PngOffsetRequest | undefined;
+    if (observationRepair && previous && request.frames.length === 1) {
+      const offsets: number[] = [];
+      mapPngOffsets(request.project, value => { offsets.push(value); return value; });
+      const update = { previousRequestId: previous.requestId, requestId, jobId: request.jobId, frames: request.frames, offsets };
+      if (offsets.length <= 4096 && isDeepStrictEqual(applyPngOffsets(previous, update), request)) continuation = update;
+    }
     const timeoutMs = Math.max(60_000, rawRequest.frames.length * 1_000);
     return new Promise<ExportEncodePngBatchResult>((resolve, reject) => {
       const cleanup = () => {
@@ -1130,13 +1143,21 @@ export class HiddenWindowManager {
       timeout.unref();
       this.pendingPngBatches.set(requestId, {
         jobId: rawRequest.jobId,
-        resolve: (value) => { cleanup(); resolve(value); },
+        resolve: value => {
+          cleanup();
+          if (value.ok && observationRepair && request.project.shots.length === 1 &&
+              request.media.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024) {
+            this.lastStill = continuation ? { ...request, media: previous!.media }
+              : { ...request, media: request.media.map(m => ({ ...m, bytes: new Uint8Array(m.bytes) })) };
+          }
+          resolve(value);
+        },
         reject: (err) => { cleanup(); reject(err); },
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, request);
+        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, continuation ?? request);
       } catch (error) {
         const entry = this.pendingPngBatches.get(requestId);
         if (entry) {

@@ -2288,6 +2288,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
 export const DesktopAutomationStreamSchema = z.strictObject({
   id: z.uuid(), timings: z.boolean().optional(),
   waitForObservationMs: z.number().int().min(1).max(1_800_000).optional(),
+  waitForChange: z.strictObject({ since: z.uuid(), timeoutMs: z.number().int().min(1).max(1_800_000) }).optional(),
 });
 export const DesktopAutomationSocketRequestSchema = z.object({
   protocol: z.literal(DESKTOP_AUTOMATION_PROTOCOL),
