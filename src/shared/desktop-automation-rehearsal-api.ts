@@ -890,6 +890,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       faceComparisonJobId: z.uuid().optional(),
       directorNote: z.string().trim().min(1).max(160).optional(),
       reviewOccurrence: EditorialCueLocation.extend({ shotId: z.uuid() }).optional(),
+      styleSourceWide: z.literal(true).optional(),
       authorizeSharedImpact: z.boolean().optional(),
       acceptPartialMedia: z.boolean().optional(),
       adoption: RehearsalAdoptionSchema.optional(),

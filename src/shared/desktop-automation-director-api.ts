@@ -2,6 +2,7 @@ import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { MuseHistorySelectionSchema } from './muse-search-api';
 import { ReceiptModeSchema } from './receipt-mode';
 import { z } from 'zod';
+import { DirectorStyleGazeLocationSchema } from './director-intent-rehearsal-api';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../domain/models/animationCore';
 import type { Project } from '../domain/models/project';
 import type { RehearsalSelector } from '../domain/models/shotTake';
@@ -79,6 +80,13 @@ export function locateStyleOccurrence(project: Project, scope: { shotId: string;
     sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs };
 }
 
+export function needsExplicitStyleScope(project: Project, shotId: string) {
+  const active = project.shotTakes?.find(set => set.shotId === shotId)?.activeId;
+  const uses = (project.editorialSequences ?? []).flatMap(sequence =>
+    sequence.occurrences.filter(row => row.shotId === shotId && !row.exchange?.gap));
+  return uses.length > 1 || uses.some(row => row.takeId && row.takeId !== active);
+}
+
 /** Native source-wide adoption remains distinct from read-only location. */
 export function captureStyleOccurrence(project: Project, scope: { shotId: string; startMs: number; endMs: number },
   requested: { shotId: string; sequenceId: string; occurrenceId: string }): StyleOccurrence | undefined {
@@ -101,6 +109,11 @@ export const DirectorReceiptSchema = z.strictObject({
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
   styleRevisionScope: StyleRevisionScopeSchema.optional(),
+  // Immediate changes undo this transaction. The smaller free-to-current
+  // delta keeps later switches independent of discarded history.
+  styleSwitch: z.strictObject({
+    previousReviewId: z.uuid(), owned: z.array(RehearsalChangeSchema).max(512), keptChannel: z.enum(['sound', 'gaze']).optional(),
+  }).optional(),
   confirmedRehearsal: ConfirmedRehearsalSchema.optional(),
   styleChoice: z.strictObject({
     mode: z.enum(['style-camera', 'style-sound', 'style-gaze', 'style-scene']),
@@ -114,6 +127,7 @@ export const DirectorReceiptSchema = z.strictObject({
     cameraSwitch: z.strictObject({ previousReviewId: z.uuid(), freeZoom: z.number().finite().min(0.01).max(20) }).optional(),
     soundSwitch: z.strictObject({ previousReviewId: z.uuid(), freeStartMs: z.int().nonnegative() }).optional(),
     occurrence: StyleOccurrenceSchema.optional(),
+    gazeLocation: DirectorStyleGazeLocationSchema.optional(),
     soundLocation: z.strictObject({ clipId: z.uuid(), assetId: z.uuid(), anchorDialogueId: z.uuid(),
       anchorVoiceClipId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().positive(), offsetMs: z.int().nonnegative(),
       anchorVoiceParts: z.array(z.strictObject({ clipId: z.uuid(), assetId: z.uuid(), name: z.string().min(1).max(200), startMs: z.int().nonnegative(),
@@ -142,7 +156,17 @@ export const DirectorReceiptSchema = z.strictObject({
     beforeRevision: z.number().int().nonnegative(),
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
-}).refine(receipt => !receipt.styleRevisionScope || receipt.revisionOf && receipt.shotIds.length === 1 &&
+}).refine(({ id, styleChoice: choice, styleSwitch: switched }) =>
+  (!choice?.gazeLocation || choice.mode === 'style-gaze' || choice.mode === 'style-scene') &&
+  (!switched || switched.previousReviewId !== id && choice?.gazeLocation && switched.owned.every(({ path }) => {
+    const [root, shot, channel, owner, field] = path;
+    if (!root || !('field' in root) || root.field !== 'shots' || !shot || !('id' in shot) || shot.id !== choice.shotId ||
+      !channel || !('field' in channel) || !owner || !('id' in owner) || !field || !('field' in field)) return false;
+    return channel.field === 'layers' && owner.id === choice.gazeLocation?.layerId && field.field === 'shotMotion' ||
+      choice.mode === 'style-scene' && channel.field === 'audioClips' && owner.id === choice.soundLocation?.clipId &&
+      path.length === 5 && (field.field === 'startMs' || field.field === 'endMs');
+  })), 'The switched style must stay on its own actor and cue.')
+  .refine(receipt => !receipt.styleRevisionScope || receipt.revisionOf && receipt.shotIds.length === 1 &&
     receipt.shotIds[0] === receipt.styleRevisionScope.shotId && !receipt.sharedScope,
     'An occurrence-bound style revision must stay in its original native Shot.').refine(receipt => !receipt.styleChoice || (!receipt.revisionOf && receipt.shotIds.length === 1 &&
     receipt.shotIds[0] === receipt.styleChoice.shotId && !receipt.sharedScope &&
@@ -162,13 +186,13 @@ export const DirectorReceiptSchema = z.strictObject({
       (receipt.styleChoice.mode === 'style-sound' || receipt.styleChoice.mode === 'style-scene') &&
       receipt.styleChoice.soundLocation.startMs >= receipt.styleChoice.startMs &&
       receipt.styleChoice.soundLocation.endMs <= receipt.styleChoice.endMs &&
-      receipt.changes.some(({ path }) => {
+      [...receipt.changes, ...receipt.styleSwitch?.owned ?? []].some(({ path }) => {
         const [, shot, channel, clip] = path;
         return shot && 'id' in shot && shot.id === receipt.styleChoice!.shotId &&
           channel && 'field' in channel && channel.field === 'audioClips' &&
           clip && 'id' in clip && clip.id === receipt.styleChoice!.soundLocation!.clipId;
       }))) &&
-    (receipt.styleChoice.references?.every(reference => receipt.changes.some(({ path }) => {
+    (receipt.styleChoice.references?.every(reference => (receipt.styleSwitch?.owned ?? receipt.changes).some(({ path }) => {
       const channel = path[2];
       return channel && 'field' in channel && channel.field === (reference.channel === 'gaze' ? 'layers' : 'audioClips');
     })) ?? true) &&

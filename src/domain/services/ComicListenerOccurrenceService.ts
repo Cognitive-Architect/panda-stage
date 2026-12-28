@@ -1,10 +1,10 @@
 import type { ComicListenerEnsemble, ComicListenerOccurrenceProjection } from '../models/comicPerfCue';
 import { ComicListenerOccurrenceProjectionSchema } from '../models/comicPerfCue';
-import { ProjectSchema, type Project } from '../models/project';
+import type { Project } from '../models/project';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
+import { occurrenceTakeSource, writeOccurrenceTake } from './EditorialOccurrenceTake';
 import { comicListenerEnsembleObservation, insertedListenerExpressionPair, rehearseComicPerfCue } from './ComicPerfCueService';
-import { applyRehearsalChanges, rehearsalChanges, shotTakeOverrides, type RehearsalChange } from './RehearsalChanges';
+import { applyRehearsalChanges, rehearsalChanges, type RehearsalChange } from './RehearsalChanges';
 
 type Scope = ComicListenerEnsemble['scope'];
 
@@ -13,15 +13,7 @@ type Scope = ComicListenerEnsemble['scope'];
 export function comicListenerOccurrenceSource(project: Project, shotId: string, scope: Scope) {
   if (!scope.privateOccurrence || !scope.sequenceId || !scope.occurrenceId ||
       scope.sourceFps !== project.fps) throw Error('请选择确切出场与源时钟。');
-  const bounds = resolveOccurrenceExclusiveBounds(project, scope.sequenceId, scope.occurrenceId);
-  const { original, span, picked, existing } = bounds;
-  if (original.id !== shotId || (picked.takeId ?? existing?.activeId ?? null) !== scope.takeId ||
-      span.rate !== 1 ||
-      picked.dialogueOffsetMs || picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length)
-    throw Error('出场演法、变速或保护收据不适用；保留原版。');
-  const source = { ...project, shots: project.shots.map(row => row.id === shotId ? span.shot : row),
-    editorialSequences: undefined, activeEditorialSequenceId: undefined, shotTakes: undefined };
-  return { ...bounds, source };
+  return occurrenceTakeSource(project, shotId, { sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId, takeId: scope.takeId });
 }
 
 const nativeDeclaration = (input: ComicListenerEnsemble): ComicListenerEnsemble => ({ ...input,
@@ -46,8 +38,8 @@ export function comicListenerOccurrenceObservation(project: Project, shotId: str
 export function projectComicListenerOccurrence(project: Project, shotId: string,
   raw: ComicListenerOccurrenceProjection, changes: readonly RehearsalChange[]) {
   const projection = ComicListenerOccurrenceProjectionSchema.parse(raw);
-  const { source, original, span, picked, existing, sequence, sourceMin, sourceMax } =
-    comicListenerOccurrenceSource(project, shotId, projection.scope);
+  const view = comicListenerOccurrenceSource(project, shotId, projection.scope);
+  const { source, span, existing, sourceMin, sourceMax } = view;
   if (existing && existing.activeId !== projection.activeTakeId || existing?.takes.some(take => take.id === projection.takeId) ||
       changes.length < 2 || changes.length > 16)
     throw Error('出场候选身份已改变。');
@@ -67,15 +59,7 @@ export function projectComicListenerOccurrence(project: Project, shotId: string,
         !change.path[3] || !('id' in change.path[3]) || !pairIds.has(change.path[3].id)) ||
       rehearsalChanges(source, applied.project, [shotId]).length !== changes.length)
     throw Error('候选含非独立表情的改动；不写入。');
-  const activeId = existing?.activeId ?? projection.activeTakeId;
-  const takes = existing?.takes ?? [{ id: activeId, name: '原版', overrides: [] }];
-  const label = '出场反应 ' + projection.takeId;
-  return ProjectSchema.parse({ ...project,
-    shotTakes: [...(project.shotTakes ?? []).filter(set => set.shotId !== shotId),
-      { shotId, activeId, takes: [...takes, { id: projection.takeId, name: label, overrides: shotTakeOverrides(original, alternate) }] }],
-    editorialSequences: project.editorialSequences!.map(row => row.id !== sequence.id ? row : { ...row,
-      occurrences: row.occurrences.map(occ => occ.id !== picked.id ? occ : { ...occ, takeId: projection.takeId }) }),
-  });
+  return writeOccurrenceTake(project, view, alternate, { ...projection, name: '出场反应 ' + projection.takeId });
 }
 
 export function planComicListenerOccurrence(project: Project, shotId: string, declaration: ComicListenerEnsemble) {

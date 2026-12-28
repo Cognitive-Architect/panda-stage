@@ -2932,7 +2932,7 @@ it('checks a selected approved saved scene before audible style comparison and r
       expect(gazeMotion(values.get(soundException.id)!.project)).toEqual(gazeMotion(values.get(full.id)!.project));
       expect(values.get(gazeException.id)).toMatchObject({ gaze: true, sound: 950 });
       expect(gazeMotion(values.get(gazeException.id)!.project)).not.toEqual(gazeMotion(values.get(full.id)!.project));
-      return { sceneSet, full, gazeOnly, soundOnly, none };
+      return { sceneSet, full, gazeOnly, soundOnly, none, gazeException };
     }
     const approvedScene = await reviewedScene(sceneStart, before.revision);
     const sceneConfirm = { kind: 'confirm', setId: approvedScene.sceneSet, candidateId: approvedScene.gazeOnly.id, expectedRevision: before.revision, directorNote: '太满，只留目光' };
@@ -3074,10 +3074,59 @@ it('checks a selected approved saved scene before audible style comparison and r
             mode: 'style-scene', shotId: shot.id, label: '继承 · 目光与反应声', startMs: 0, endMs: 1600,
             candidateId: group.full.id, ruleId: 'author', source: expect.stringContaining('author'),
           } } } });
+          const switchScene = async (replaceReviewId: unknown, label: string, kept?: 'sound' | 'gaze') => {
+            const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+            const scene = await gui({ ...sceneStart, gaze: unreferencedGaze, expectedRevision, replaceReviewId });
+            if (!scene.ok) throw Error(scene.message);
+            const { setId } = scene.data;
+            expect(scene.data.keptStyleChannel).toBe(kept);
+            const options = scene.data.candidates as { id: string }[];
+            expect(options).toHaveLength(kept ? 3 : 6);
+            for (const { id: candidateId } of options) {
+              expect(await gui({ kind: 'preview', setId, candidateId, shotId: shot.id })).toMatchObject({ ok: true });
+              if (kept === 'sound') expect(clipTime(preview!)).toBe(975);
+              expect(await gui({ kind: 'intent-note', setId, candidateId, expectedRevision, saw: '比较节拍', unclear: '再看一次' })).toMatchObject({ ok: true });
+            }
+            const reveal = await gui({ kind: 'intent-reveal', setId, expectedRevision });
+            if (!reveal.ok) throw Error(reveal.message);
+            const candidateId = (reveal.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith(label))!.id;
+            const applied = await gui({ kind: 'confirm', setId, candidateId, expectedRevision, directorNote: label,
+              reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId } });
+            expect(applied).toMatchObject({ ok: true, data: { changed: true, directorReviewId: expect.any(String) } });
+            if (!applied.ok) throw Error(applied.message);
+            return applied.data.directorReviewId;
+          };
+          const second = await switchScene(reviewId, '破例 · 只改目光');
+          expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(950);
+          expect(gazeMotion(editorProjectStore.getSnapshot()!.project)).not.toEqual(gazeMotion(result));
+          await switchScene(second, '自由');
+          expect(editorProjectStore.getSnapshot()!.project).toEqual({ ...before.project, updatedAt: expect.any(String) });
+          expect(editorProjectStore.undo() && editorProjectStore.undo()).toBe(true);
+          expect(editorProjectStore.getSnapshot()!.project).toEqual(result);
+          editorProjectStore.editProject(p => ProjectSchema.parse({ ...p, shots: p.shots.map(s => s.id === shot.id ?
+            { ...s, audioClips: before.project.shots[0]!.audioClips } : s) }), '把声音手动移回原位');
+          const manualStart = await gui({ ...sceneStart, gaze: unreferencedGaze, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+            replaceReviewId: reviewId });
+          expect(manualStart).toMatchObject({ ok: true, data: { keptStyleChannel: 'sound', candidates: expect.any(Array) } });
+          expect(editorProjectStore.undo()).toBe(true);
+          for (const changedId of [clipId, voiceId]) {
+            editorProjectStore.editProject(p => ProjectSchema.parse({ ...p, shots: p.shots.map(s => s.id === shot.id ?
+              { ...s, audioClips: s.audioClips.map(clip => clip.id === changedId ? { ...clip, offsetMs: 15 } : clip) } : s) }), '手调起剪点');
+            expect(await gui({ ...sceneStart, gaze: unreferencedGaze, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+              replaceReviewId: reviewId })).toMatchObject({ ok: true, data: { keptStyleChannel: 'sound' } });
+            expect(editorProjectStore.undo()).toBe(true);
+          }
           editorProjectStore.editProject(p => ProjectSchema.parse({ ...p, shots: p.shots.map(s => s.id === shot.id ?
             { ...s, audioClips: s.audioClips.map(clip => clip.id === clipId ? { ...clip, startMs: 975, endMs: 1075 } : clip) } : s) }), '手修声音');
-          const preview = await review({ kind: 'reverse', reviewId, preserveConflicts: true, preview: true });
-          expect(preview).toMatchObject({ ok: true, data: { conflicts: [], keptConflicts: expect.any(Array), wouldChange: true } });
+          const protectedReview = await switchScene(reviewId, '破例', 'sound');
+          expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(975);
+          expect(gazeMotion(editorProjectStore.getSnapshot()!.project)).not.toEqual(gazeMotion(result));
+          await switchScene(protectedReview, '自由', 'sound');
+          expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(975);
+          expect(gazeMotion(editorProjectStore.getSnapshot()!.project)).toEqual(gazeMotion(before.project));
+          expect(editorProjectStore.undo() && editorProjectStore.undo()).toBe(true);
+          const previewReverse = await review({ kind: 'reverse', reviewId, preserveConflicts: true, preview: true });
+          expect(previewReverse).toMatchObject({ ok: true, data: { conflicts: [], keptConflicts: expect.any(Array), wouldChange: true } });
           const reverse = { kind: 'reverse', reviewId, preserveConflicts: true, operationId: randomUUID() };
           const pending = await review(reverse);
           expect(pending).toMatchObject({ ok: true, data: { status: 'reversed', directorReviewStatus: 'pending' } });
@@ -3103,6 +3152,58 @@ it('checks a selected approved saved scene before audible style comparison and r
       expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
       await gui({ kind: 'release', setId: group.sceneSet });
     }
+    // The exact same source appears again. The Main process must persist
+    // the private scene receipt, including reversals, against its own Take.
+    const repeat = randomUUID();
+    editorProjectStore.editProject(p => ProjectSchema.parse({ ...p, activeEditorialSequenceId: sequenceId,
+      editorialSequences: p.editorialSequences!.map(sequence => ({ ...sequence, occurrences: [
+        ...sequence.occurrences, { ...sequence.occurrences[0], id: repeat },
+      ] })) }), '再出场一次');
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    const privateGroup = await reviewedScene({ ...sceneStart, gaze: unreferencedGaze, expectedRevision: revision,
+      privateOccurrence: { sequenceId, occurrenceId: repeat, takeId: null } }, revision);
+    const adopt = { kind: 'confirm', setId: privateGroup.sceneSet, candidateId: privateGroup.full.id, expectedRevision: revision, directorNote: '只改第二次' };
+    const mismatched = await gui({ ...adopt, reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId } });
+    expect(mismatched.ok && mismatched.data.changed).toBeFalsy();
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revision);
+    const privatePick = await gui({ ...adopt, reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId: repeat } });
+    expect(privatePick).toMatchObject({ ok: true, data: { changed: true, directorReviewStatus: 'recorded' } });
+    if (!privatePick.ok) throw Error(privatePick.message);
+    const compareRepeats = (p: typeof project, expected: number) => {
+      const spans = editorialClock(p).spans;
+      expect(p.shots).toEqual(before.project.shots);
+      expect(spans[0]!.shot).toEqual(before.project.shots[0]);
+      expect(spans[1]!.shot.audioClips.find(row => row.id === clipId)?.startMs).toBe(expected);
+    };
+    const savedPrivate = await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    compareRepeats((await projects.openReadOnly(root)).project, 950);
+    const privateRevision = editorProjectStore.getSnapshot()!.revision;
+    const selectedTake = savedPrivate.project.editorialSequences![0]!.occurrences[1]!.takeId;
+    expect(savedPrivate.project.shotTakes![0]!.takes.find(row => row.id === selectedTake)?.name).toBe('出镜 2 · 风格');
+    const privateChange = await reviewedScene({ ...sceneStart, gaze: unreferencedGaze, expectedRevision: privateRevision,
+      privateOccurrence: { sequenceId, occurrenceId: repeat, takeId: selectedTake }, replaceReviewId: privatePick.data.directorReviewId }, privateRevision);
+    expect(await gui({ ...adopt, expectedRevision: privateRevision, setId: privateChange.sceneSet, candidateId: privateChange.gazeException.id,
+      reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId: repeat } }))
+      .toMatchObject({ ok: true, data: { changed: true, directorReviewStatus: 'recorded' } });
+    const switchedShot = editorialClock(editorProjectStore.getSnapshot()!.project).spans[1]!.shot;
+    expect(editorProjectStore.undo()).toBe(true);
+    const resumed = await gui({ kind: 'resume', draftId: privateChange.gazeException.id, expectedRevision: editorProjectStore.getSnapshot()!.revision });
+    if (!resumed.ok) throw Error(resumed.message);
+    expect(resumed).toMatchObject({ ok: true, data: { status: 'resumed', repairReadOnly: true } });
+    expect(await gui({ kind: 'preview', setId: resumed.data.setId, candidateId: (resumed.data.candidate as { id: string }).id, shotId: shot.id }))
+      .toMatchObject({ ok: true });
+    expect(preview!.shots[0]).toEqual(switchedShot);
+    const revise = (kind: string, reviewId: unknown) => wire.rehearsal({ name: 'director.review',
+      session: { sessionId: wire.sessionId, projectId: project.id, instanceId },
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, action: { kind, reviewId, operationId: randomUUID() } });
+    const reversed = await revise('reverse', privatePick.data.directorReviewId);
+    expect(reversed).toMatchObject({ ok: true, data: { status: 'reversed', directorReviewStatus: 'recorded' } });
+    if (!reversed.ok) throw Error(reversed.message);
+    compareRepeats(editorProjectStore.getSnapshot()!.project, 1200);
+    expect(await revise('restore', reversed.data.directorReviewId)).toMatchObject({ ok: true, data: { status: 'restored' } });
+    expect(editorProjectStore.getSnapshot()!.project.shotTakes).toEqual(savedPrivate.project.shotTakes);
+    for (let step = 0; step < 4; step++) expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
     // Re-approve the exact historical evidence after the explicit withdrawal.
     const newProof = await data({ action: 'review-performance', resourceRecordId: 'approved-scene' });
     await data({ action: 'approve-resource', resourceRecordId: 'approved-scene',
@@ -3130,6 +3231,19 @@ it('checks a selected approved saved scene before audible style comparison and r
       { channel: 'gaze', selection: reference.selection, relationship: 'callback' },
     ] } } } });
     expect(JSON.stringify(detail)).not.toContain(refreshed.token);
+    const nextRevision = editorProjectStore.getSnapshot()!.revision;
+    const referencedSwitch = await reviewedScene({ ...sceneStart, expectedRevision: nextRevision,
+      replaceReviewId: adoptedReference.data.directorReviewId, sound: { ...sceneStart.sound, comparison: reference },
+      gaze: { ...sceneStart.gaze, comparison: { ...reference, relationship: 'callback' } } }, nextRevision);
+    const adoptedGaze = await gui({ kind: 'confirm', setId: referencedSwitch.sceneSet, candidateId: referencedSwitch.gazeOnly.id,
+      expectedRevision: nextRevision, directorNote: '只保留目光参考' });
+    if (!adoptedGaze.ok) throw Error(adoptedGaze.message);
+    const referencedDetail = await wire.rehearsal({ name: 'director.review',
+      session: { sessionId: wire.sessionId, projectId: project.id, instanceId }, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      action: { kind: 'detail', reviewId: adoptedGaze.data.directorReviewId, receiptMode: 'brief' } });
+    expect(referencedDetail).toMatchObject({ ok: true, data: { summary: { styleChoice: { references: [
+      { channel: 'gaze', selection: reference.selection, relationship: 'callback' },
+    ] } } } });
     expect(await readFile(path.join(sourceRoot, 'project.json'))).toEqual(oldBytes);
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 30000);

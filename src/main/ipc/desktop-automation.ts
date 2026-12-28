@@ -47,6 +47,7 @@ import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-r
 import type { DirectorStyleComparison, DirectorStyleGazeReceipt, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { directorStyleOccurrenceScope, DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { occurrenceTakeSource, type OccurrenceTakeTarget } from '../../domain/services/EditorialOccurrenceTake';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
@@ -585,18 +586,19 @@ export async function startDesktopAutomation(options: {
     return { ...data, ranking: { ...parsed.data.ranking, observationProposal: next } };
   }
   type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
-    receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
+    receipt: DirectorStyleReactionReceipt; media: GridMediaPin; privateOccurrence?: OccurrenceTakeTarget };
   const styleGazeProofs = new Map<string, { session: ProductionReceipt['session']; root: string; revision: number; receipt: DirectorStyleGazeReceipt }>();
   const styleSoundProofs = new Map<string, StyleProof>();
   async function pinStyleSound(root: string, session: ProductionReceipt['session'], revision: number,
-    input: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>): Promise<StyleProof | undefined> {
+    input: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>, privateOccurrence?: OccurrenceTakeTarget): Promise<StyleProof | undefined> {
     const live = () => {
       const snapshot = options.readLiveProjectSnapshot?.(root);
       return snapshot?.openInstanceId === session.instanceId && snapshot.project.id === session.projectId &&
         snapshot.revision === revision ? snapshot.project : undefined;
     };
     const project = live();
-    const shot = project?.shots.find(row => row.id === input.shotId);
+    const shot = project && privateOccurrence ? occurrenceTakeSource(project, input.shotId, privateOccurrence, input.segment).span.shot
+      : project?.shots.find(row => row.id === input.shotId);
     const line = shot?.dialogues.find(row => row.id === input.dialogueId);
     const clip = shot?.audioClips.find(row => row.id === input.clipId);
     if (!project || !shot || !line || clip?.role !== 'sfx' || clip.muted || !clip.volume) return;
@@ -611,7 +613,7 @@ export async function startDesktopAutomation(options: {
     const media = await pinProjectMedia(root, project, ids);
     const current = live();
     if (!gridMediaReady(media) || !current || gridCatalogDigest(current) !== gridCatalogDigest(project)) return;
-    return { root, session, revision, media, receipt: { ...input, sourceExitMs: Math.max(...voices.map(row => row.endMs)) } };
+    return { root, session, revision, media, privateOccurrence, receipt: { ...input, sourceExitMs: Math.max(...voices.map(row => row.endMs)) } };
   }
 
   async function verifiedStyleComparison(comparison: DirectorStyleComparison, root: string,
@@ -3926,12 +3928,12 @@ export async function startDesktopAutomation(options: {
         if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
           const expectedRevision = action.expectedRevision;
           const gaze = action.kind === 'style-scene-start' ? action.gaze : action.kind === 'style-gaze-start' ? (() => {
-            const { kind, expectedRevision, ...receipt } = action;
-            void kind; void expectedRevision; return receipt;
+            const { kind, expectedRevision, replaceReviewId, privateOccurrence, ...receipt } = action;
+            void kind; void expectedRevision; void replaceReviewId; void privateOccurrence; return receipt;
           })() : undefined;
           const sound = action.kind === 'style-scene-start' ? action.sound : action.kind === 'style-sound-start' ? (() => {
-            const { kind, expectedRevision, replaceReviewId, ...receipt } = action;
-            void kind; void expectedRevision; void replaceReviewId; return receipt;
+            const { kind, expectedRevision, replaceReviewId, privateOccurrence, ...receipt } = action;
+            void kind; void expectedRevision; void replaceReviewId; void privateOccurrence; return receipt;
           })() : undefined;
           if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新打开当前排练。')); return; }
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
@@ -3943,11 +3945,11 @@ export async function startDesktopAutomation(options: {
                   reply(failure('REVISION_CONFLICT', '对照的已认可原戏或授权已变化，请重新查找。')); return;
                 }
               }
-              const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound) : undefined;
+              const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound, action.privateOccurrence) : undefined;
               if (sound && !proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
-              const previous = action.kind === 'style-sound-start' && action.replaceReviewId
+              const previous = action.replaceReviewId
                 ? await directorReviews.get(command.session.projectId, scope.root, action.replaceReviewId) : undefined;
-              if (action.kind === 'style-sound-start' && action.replaceReviewId && !previous) {
+              if (action.replaceReviewId && !previous) {
                 reply(failure('NOT_FOUND', '旧风格的正式回执不可用。')); return;
               }
               if (socket.destroyed) return;
@@ -5236,7 +5238,7 @@ export async function startDesktopAutomation(options: {
                   styleProof.root !== scope.root || styleProof.revision !== beforeRevision || !isDeepStrictEqual(styleProof.receipt, reaction)) return false;
               const { sourceExitMs: _exit, ...input } = reaction;
               void _exit;
-              const checked = await pinStyleSound(scope.root, command.session, beforeRevision, input);
+              const checked = await pinStyleSound(scope.root, command.session, beforeRevision, input, styleProof.privateOccurrence);
               return !!checked && isDeepStrictEqual(checked.receipt, reaction) && isDeepStrictEqual(checked.media, styleProof.media);
             };
             if ((reaction || styleProof) && !await currentStyleSound())

@@ -102,7 +102,7 @@ import { shotApproval } from '../../domain/services/ShotFinalService';
 import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
-import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
+import { directorKeyConflictValues, directorReverseGroups, directorReviewSource, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
@@ -624,7 +624,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       }), { label: title, ...(operationId ? { beforeCommit: (before: Project, after: Project) => {
           // Preflight the exact canonical result, including ordinary effect
           // follow-through, before any history change or project revision.
-          directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
+          directorRevisionReceipt = prepareDirectorReview(directorReviewSource(before, saved), directorReviewSource(after, saved), saved.shotIds, title,
             { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
             { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
           const styleRevisionScope = directorStyleOccurrenceScope(saved);
