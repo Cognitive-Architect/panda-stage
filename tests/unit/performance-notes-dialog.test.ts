@@ -752,3 +752,90 @@ it('B54 selects only eligible completed files and rejects a late receipt after t
     expect(approvals().at(-1)).not.toHaveProperty('finishedJobId');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('backs up selected saved decisions and restores only explicitly selected eligible history', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const backupId = 'b893cf57-d180-4df1-99ad-57be4e7e574e';
+  const key = 'a'.repeat(64), token = 'b'.repeat(64), secondKey = 'c'.repeat(64), secondToken = 'd'.repeat(64);
+  let finishRestore: (() => void) | undefined;
+  let deferRestore = true;
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+      styleDecisions: [{ key, style: '慢', method: '保存的表演决定', director: '导演', state: 'held', examples: [], counterexamples: [], constraints: [] },
+        { key: secondKey, style: '慢', method: '另一个表演决定', director: '导演', state: 'held', examples: [], counterexamples: [], constraints: [] }] } };
+    if (command.action === 'list-style-decision-backups') return { ok: true, data: { backups: [{ backupId, ordinal: 1, count: 3 }] } };
+    if (command.action === 'preview-style-decision-backup') return { ok: true, data: { rows: [
+      { key, title: '开场停顿', style: '慢', originalState: 'activated', restoreStatus: 'held-only', token },
+      { key: secondKey, title: '离场停顿', style: '慢', originalState: 'activated', restoreStatus: 'held-only', token: secondToken },
+      { key: 'e'.repeat(64), title: '旧试验', style: '快', originalState: 'held', restoreStatus: 'denied', token: 'f'.repeat(64) },
+    ] } };
+    if (command.action === 'restore-style-decision-backup') {
+      if (deferRestore) await new Promise<void>(resolve => { finishRestore = resolve; });
+      return { ok: true, data: { status: 'restored-held' } };
+    }
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const render = (revision: number) => act(async () => root.render(createElement(PerformanceNotesDialog, {
+    snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision },
+    shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+  })));
+  const section = () => host.querySelector('[aria-label="本作品风格决定备份"]')!;
+  const button = (name: string) => [...section().querySelectorAll('button')].find(row => row.textContent === name)!;
+  try {
+    await render(1);
+    await act(async () => [...section().querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].forEach(row => row.click()));
+    expect(button('备份选中决定').disabled).toBe(true);
+    const titleInputs = [...section().querySelectorAll<HTMLInputElement>('input[maxlength="80"]')];
+    const setTitle = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    await act(async () => { setTitle(titleInputs[0]!, '开场停顿'); setTitle(titleInputs[1]!, '开场停顿'); });
+    expect(button('备份选中决定').disabled).toBe(true);
+    await act(async () => setTitle(titleInputs[1]!, '离场停顿'));
+    expect(button('备份选中决定').disabled).toBe(false);
+    await act(async () => button('备份选中决定').click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'backup-style-decisions', episodeId: 'e1', decisionKeys: [key, secondKey], titles: ['开场停顿', '离场停顿'],
+    }));
+    await act(async () => button('查看本地备份').click());
+    await act(async () => button('预览备份 1（3 条）').click());
+    const radios = [...section().querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    expect(radios).toHaveLength(3);
+    expect(radios[2]!.disabled).toBe(true);
+    expect(radios[0]!.parentElement?.textContent).toContain('开场停顿');
+    expect(radios[1]!.parentElement?.textContent).toContain('离场停顿');
+    expect(button('仅恢复选中历史决定').disabled).toBe(true);
+    expect(section().textContent).not.toContain(backupId);
+    await act(async () => radios[0]!.click());
+    expect(button('仅恢复选中历史决定').disabled).toBe(false);
+    await render(2);
+    expect(section().querySelector('input[type="radio"]')).toBeNull();
+    await act(async () => button('查看本地备份').click());
+    await act(async () => button('预览备份 1（3 条）').click());
+    await act(async () => [...section().querySelectorAll<HTMLInputElement>('input[type="radio"]')][1]!.click());
+    await act(async () => button('仅恢复选中历史决定').click());
+    await render(3);
+    const queryCount = calls.mock.calls.filter(([request]) => request.command.action === 'query').length;
+    await act(async () => finishRestore!());
+    expect(host.textContent).not.toContain('已仅恢复一条历史决定');
+    expect(calls.mock.calls.filter(([request]) => request.command.action === 'query')).toHaveLength(queryCount);
+    deferRestore = false;
+    await act(async () => button('查看本地备份').click());
+    await act(async () => button('预览备份 1（3 条）').click());
+    await act(async () => [...section().querySelectorAll<HTMLInputElement>('input[type="radio"]')][1]!.click());
+    await act(async () => button('仅恢复选中历史决定').click());
+    expect(calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'restore-style-decision-backup')).toEqual([
+      expect.objectContaining({ episodeId: 'e1', backupId, decisionKey: secondKey, expectedToken: secondToken }),
+      expect.objectContaining({ episodeId: 'e1', backupId, decisionKey: secondKey, expectedToken: secondToken }),
+    ]);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});

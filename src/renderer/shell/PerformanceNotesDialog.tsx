@@ -232,6 +232,82 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, recipient
 
 type StyleDecisionCommand = Extract<DesktopSeriesCommand, { action: 'decide-style-suggestion' }>;
 type StyleDecisionRow = SeriesStyleDecisionView & { dispositionHash: string; habitRecordStatus?: 'none'|'withdrawn'|'recorded'|'changed' };
+type StyleBackupRow = { key: string; title?: string; style: string; originalState: SeriesStyleDecisionView['state']; restoreStatus: 'denied' | 'already-recorded' | 'held-only'; token: string };
+type StyleBackupSummary = { backupId: string; ordinal: number; count: number };
+type StyleBackupCommand = { action: 'backup-style-decisions'; decisionKeys: string[]; titles: string[] } |
+  { action: 'list-style-decision-backups' } | { action: 'preview-style-decision-backup'; backupId: string } |
+  { action: 'restore-style-decision-backup'; backupId: string; decisionKey: string; expectedToken: string };
+
+function StyleBackupControls({ decisions, disabled, run, onRestored }: {
+  decisions: StyleDecisionRow[]; disabled: boolean;
+  run(command: StyleBackupCommand): Promise<Record<string, unknown>>;
+  onRestored(): void;
+}) {
+  const [picked, setPicked] = useState<string[]>([]);
+  const [titles, setTitles] = useState<Record<string, string>>({});
+  const live = useRef(false);
+  useLayoutEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  const [backups, setBackups] = useState<StyleBackupSummary[]>();
+  const [preview, setPreview] = useState<{ backupId: string; rows: StyleBackupRow[] }>();
+  const [selected, setSelected] = useState('');
+  const [message, setMessage] = useState('');
+  // A legacy unlabeled duplicate is not a safe human selection.
+  const identifiable = (row: StyleBackupRow) => !!row.title || !preview?.rows.some(other => other.key !== row.key &&
+    !other.title && other.style === row.style && other.originalState === row.originalState);
+  const eligible = preview?.rows.find(row => row.key === selected && row.restoreStatus === 'held-only' && identifiable(row));
+  const pickedCurrent = picked.filter(key => decisions.some(row => row.key === key));
+  const pickedTitles = pickedCurrent.map(key => (titles[key] ?? '').trim());
+  const validTitles = pickedTitles.every(title => !!title && title.length <= 80) && new Set(pickedTitles).size === pickedTitles.length;
+  const states = { held: '猜想（不生效）', 'local-approved': '局部认可', activated: '长期启用记录', discarded: '已放弃' };
+  const statuses = { 'held-only': '可仅恢复历史', 'already-recorded': '当前已有记录', denied: '不可恢复（保留拒绝）' };
+  async function perform(command: Parameters<typeof run>[0], apply: (data: Record<string, unknown>) => void) {
+    setMessage(''); setPreview(undefined); setSelected('');
+    try { const data = await run(command); if (live.current) apply(data); }
+    catch (error) { if (live.current) setMessage(error instanceof Error ? error.message : String(error)); }
+  }
+  return <section aria-label="本作品风格决定备份"><h3>本作品风格决定备份</h3>
+    <p>仅备份本作品选中的决定与其历史。恢复只取回一条不生效的历史，不重新授予习惯认可或改变已保存工程。</p>
+    {decisions.length > 0 && <>
+      <p>此处选择当前查询风格中的已保存决定。请为每条选中决定填写不同的本地识别标题，不填原例片的私有理由或方法。</p>
+      {decisions.map(row => <div key={row.key}><label><input type="checkbox" checked={pickedCurrent.includes(row.key)}
+        disabled={disabled || (!pickedCurrent.includes(row.key) && pickedCurrent.length >= 24)} onChange={event => {
+          const checked = event.target.checked;
+          setPicked(keys => checked ? [...keys, row.key] : keys.filter(key => key !== row.key));
+        }}/>
+        备份：{row.method} · {states[row.state]}</label>
+        {pickedCurrent.includes(row.key) && <label>本地识别标题<input maxLength={80} disabled={disabled}
+          value={titles[row.key] ?? ''} onChange={event => {
+            const value = event.target.value; setTitles(previous => ({ ...previous, [row.key]: value }));
+          }}/></label>}</div>)}
+      <Button variant="secondary" disabled={disabled || pickedCurrent.length === 0 || !validTitles} onClick={() =>
+        void perform({ action: 'backup-style-decisions', decisionKeys: pickedCurrent, titles: pickedTitles }, () => {
+          setPicked([]); setTitles({}); setBackups(undefined); setMessage('已备份选中决定，请重新查看本地备份。');
+        })}>备份选中决定</Button>
+    </>}
+    <Button variant="secondary" disabled={disabled} onClick={() => {
+      setBackups(undefined);
+      void perform({ action: 'list-style-decision-backups' }, data => setBackups(data.backups as StyleBackupSummary[]));
+    }}>查看本地备份</Button>
+    {backups?.length === 0 && <p>本作品没有本地决定备份。</p>}
+    {backups?.map(row => <Button key={row.backupId} variant="secondary" disabled={disabled}
+      onClick={() => void perform({ action: 'preview-style-decision-backup', backupId: row.backupId }, data =>
+        setPreview({ backupId: row.backupId, rows: data.rows as StyleBackupRow[] }))}>预览备份 {row.ordinal}（{row.count} 条）</Button>)}
+    {preview && <>
+      <fieldset><legend>选择仅恢复一条历史决定</legend>
+        {preview.rows.map((row, i) => <label key={row.key}><input type="radio" name="style-backup-decision" checked={selected === row.key}
+          disabled={disabled || row.restoreStatus !== 'held-only' || !identifiable(row)} onChange={() => setSelected(row.key)}/>
+          第 {i + 1} 条 · {row.title ?? '旧备份无识别标题'} · {row.style} · {states[row.originalState]} · {statuses[row.restoreStatus]}
+          {!identifiable(row) && ' · 同类旧条目无法可靠辨认'}</label>)}
+      </fieldset>
+      <Button variant="secondary" disabled={disabled || !eligible} onClick={() => {
+        if (eligible) void perform({ action: 'restore-style-decision-backup', backupId: preview.backupId, decisionKey: eligible.key, expectedToken: eligible.token },
+          data => { if (data.status === 'restored-held') onRestored(); });
+      }}>仅恢复选中历史决定</Button>
+    </>}
+    {message && <p role="status">{message}</p>}
+  </section>;
+}
+
 function StyleDecisionControls({ suggestion, episodeId, shotId, disabled, submit }: {
   suggestion: SeriesStyleSuggestion; episodeId: string; shotId: string | null; disabled: boolean;
   submit(command: Omit<StyleDecisionCommand, 'name' | 'seriesId' | 'episodeId' | 'action'>): void;
@@ -870,6 +946,12 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           {decision.state !== 'discarded' && <Button variant="secondary" disabled={busy || snapshot.dirty} onClick={() => void withdrawDecision(decision)}>撤回这份决定</Button>}
         </div>)}
       </section>}
+      {seriesId && episodeId && <StyleBackupControls key={recommendationContext} decisions={currentRecommendations?.styleDecisions ?? []}
+        disabled={busy || snapshot.dirty} run={async command => {
+          setBusy(true); setIssue('');
+          try { return await send(editorScope, { ...command, name: 'series.continuity', seriesId, episodeId }); }
+          finally { setBusy(false); }
+        }} onRestored={() => { setIssue('已仅恢复一条历史决定，未重新启用习惯。'); refreshRecords(value => value + 1); }}/>}
       <section aria-label="推荐意图">
         <label>推荐意图<select value={echo ? 'intentional-echo' : recommendationMode}
           onChange={event => { const mode = event.target.value; if (mode === 'intentional-echo') return;

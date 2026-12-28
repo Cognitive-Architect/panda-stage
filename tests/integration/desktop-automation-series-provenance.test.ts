@@ -1890,11 +1890,16 @@ it('restores one local style backup as held history without granting a habit or 
       director: '导演', method: '另一个决定', decision: 'hold' });
     const keyA = (a.decision as { key: string }).key;
     const keyB = (b.decision as { key: string }).key;
-    const backup = await data({ action: 'backup-style-decisions', episodeId: 'target', decisionKeys: [keyA, keyB] });
+    expect(await send({ action: 'backup-style-decisions', episodeId: 'target', decisionKeys: [keyA, keyB], titles: ['重复', '重复'] })).toMatchObject({ ok: false });
+    const backup = await data({ action: 'backup-style-decisions', episodeId: 'target', decisionKeys: [keyA, keyB], titles: ['开场停顿', '离场停顿'] });
     const backupId = String(backup.backupId);
     const select = { episodeId: 'target', backupId };
+    expect(await data({ action: 'list-style-decision-backups', episodeId: 'target' })).toEqual({
+      backups: [{ backupId, ordinal: 1, count: 2 }], affectsSavedProjects: false,
+    });
+    expect(await data({ action: 'list-style-decision-backups', episodeId: 'a' })).toEqual({ backups: [], affectsSavedProjects: false });
     const preview = () => data({ action: 'preview-style-decision-backup', ...select });
-    expect((await preview()).rows).toMatchObject([{ key: keyA, restoreStatus: 'already-recorded' }, { key: keyB, restoreStatus: 'already-recorded' }]);
+    expect((await preview()).rows).toMatchObject([{ key: keyA, title: '开场停顿', restoreStatus: 'already-recorded' }, { key: keyB, title: '离场停顿', restoreStatus: 'already-recorded' }]);
     expect(await send({ action: 'preview-style-decision-backup', ...select, episodeId: 'a' })).toMatchObject({ ok: false });
     const file = path.join(userData, 'creative-studio-continuity.json');
     const backupFile = path.join(userData, 'creative-studio-continuity-style-backups.json');
@@ -1919,6 +1924,7 @@ it('restores one local style backup as held history without granting a habit or 
     await withAliasedOwner(async () => {
       expect(await send({ action: 'backup-style-decisions', episodeId: 'target', decisionKeys: [keyA] })).toMatchObject({ ok: false });
       expect(await send({ action: 'preview-style-decision-backup', ...select })).toMatchObject({ ok: false });
+      expect(await send({ action: 'list-style-decision-backups', episodeId: 'target' })).toMatchObject({ ok: false });
     });
     // Simulate a missing local record after the backup, not an undo of
     // an authored decision. The normal recovery action has no arbitrary path.
