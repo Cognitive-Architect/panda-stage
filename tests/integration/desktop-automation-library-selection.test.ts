@@ -3123,3 +3123,102 @@ it('keeps expanded XFL trial history read-only without probing bundle members an
       note: '确认当前 ZIP 试演记录' }, 'director')).toMatchObject({ items: [{ version: 'current', feedback: [{ note: '确认当前 ZIP 试演记录' }] }] });
   } finally { await close(); }
 }, 20_000);
+
+it('observes exact native ending and starting previews of ordered casting steps without inferring contact or missing frames', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cast-joins-')));
+  const library = path.join(dir, 'library'); await mkdir(library);
+  const template = await JSZip.loadAsync(await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
+  const tile = await template.file('LIBRARY/MotionTile.xml')!.async('string');
+  const steps = [
+    ['转身', '#AA2200', '#0066CC'],
+    ['伸手', '#0066CC', '#00AA33'],
+    ['接物', '#AA2200', '#AA2200'],
+    ['放回', '#AA2200', '#0066CC'],
+  ] as const;
+  const names = steps.map(([name]) => '演员 正面 ' + name);
+  const zip = new JSZip();
+  zip.file('DOMDocument.xml', '<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="480" height="320" frameRate="30">' +
+    '<symbols>' + names.map(name => '<Include href="' + name + '.xml"/>').join('') + '</symbols>' +
+    '<timelines><DOMTimeline name="外景"><layers><DOMLayer name="演员"><frames><DOMFrame index="0"><elements>' +
+    names.map(name => '<DOMSymbolInstance libraryItemName="' + name + '" symbolType="graphic"/>').join('') +
+    '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+  for (const [index, [, first, last]] of steps.entries()) {
+    zip.file('LIBRARY/' + names[index] + '.xml', tile.replaceAll('MotionTile', names[index]!)
+      .replace('00000123', '0000012' + index)
+      .replace(/<DOMFrame index="0"[\s\S]*?<\/DOMFrame>/gu, frame =>
+        frame.replaceAll('#0066CC', first).replaceAll('#E28B52', first) +
+        frame.replace('index="0"', 'index="1"').replaceAll('#0066CC', last).replaceAll('#E28B52', last)));
+  }
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  await writeFile(path.join(library, 'scene.fla'), bytes);
+  const sourceDigest = createHash('sha256').update(bytes).digest('hex');
+  const service = inspector();
+  const { renderSvgPng } = await import('../../src/main/services/SafeImageConversionService');
+  const rasterize = vi.fn(async ({ svg }: { svg: string }) => {
+    const file = path.join(dir, 'frame.svg'), output = path.join(dir, 'frame.png');
+    await writeFile(file, svg);
+    const { width, height } = await renderSvgPng(file, output, 224);
+    return { pngBytes: await readFile(output), width, height, pixelCount: width * height };
+  });
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+    const entry = service.getSession(id);
+    return entry?.sourceBytes ? { bytes: entry.sourceBytes, ...entry.ir.source } : null;
+  } }, rasterizer: { rasterize, cancel: () => false, close: () => undefined } });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+  const shelf = createArsenalShelf(dir);
+  const close = await startDesktopAutomation({ ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, flaInspection: jobs, libraryShelf: shelf });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor), 15_000);
+    const query = { roots: [library], observePerformanceJoins: true,
+      roles: [{ id: 'sequence', performanceBeats: steps.map(([phrase]) => ({ phrase, orientation: 'front' })) }] };
+    const result = await run('library.cast', query);
+    expect(result).toMatchObject({ ok: true, data: { roles: [{ groups: [{
+      continuity: 'unverified', performance: { nameConditions: 'complete', contactContinuity: 'unverified',
+        segments: steps.map(([phrase]) => ({ phrase, missingFrames: null, repairFrames: null })),
+        joins: [
+          { from: 0, to: 1, status: 'preview-match', end: { frameIndex: 1, sourceDigest }, start: { frameIndex: 0, sourceDigest } },
+          { from: 1, to: 2, status: 'preview-difference', end: { frameIndex: 1, sourceDigest }, start: { frameIndex: 0, sourceDigest } },
+          { from: 2, to: 3, status: 'preview-match', end: { frameIndex: 1, sourceDigest }, start: { frameIndex: 0, sourceDigest } },
+        ] } }] }] } });
+    expect(jobs.hasActiveInspection()).toBe(false);
+    const join = result.data.roles[0].groups[0].performance.joins[1];
+    const next = join.end.nextCommand;
+    const opened = await run(next.name, next.params);
+    const preview = await vi.waitFor(async () => {
+      const status = await run('library.inspect.status', { jobId: opened.data.jobId });
+      expect(status.data.status).toBe('completed'); return status.data;
+    }, { timeout: 10_000 });
+    expect(createHash('sha256').update(Buffer.from(preview.pngBase64, 'base64')).digest('hex')).toBe(join.end.previewSha256);
+    await run('library.inspect.cancel', { jobId: opened.data.jobId });
+    // A later observation may narrow permission after the first pair has
+    // settled. Do not publish an earlier pair or its exact preview receipts.
+    const render = rasterize.getMockImplementation()!;
+    let reads = 0;
+    rasterize.mockImplementation(async input => {
+      const result = await render(input);
+      if (++reads === 4) await shelf.setAgentPreview(library, false);
+      return result;
+    });
+    const revoked = await run('library.cast', query);
+    expect(revoked.data.roles[0].groups[0].performance.joins.every((row: { status: string }) => row.status === 'unverified')).toBe(true);
+    expect(JSON.stringify(revoked.data.roles[0].groups[0].performance.joins)).not.toContain('previewSha256');
+    expect(reads).toBe(4);
+    rasterize.mockImplementation(render);
+    expect(jobs.hasActiveInspection()).toBe(false);
+    const renders = rasterize.mock.calls.length;
+    await shelf.setAgentPreview(library, false);
+    const denied = await run('library.cast', query);
+    expect(denied.data.roles[0].groups[0].performance.joins).toEqual(steps.slice(1).map((_, from) =>
+      ({ from, to: from + 1, status: 'unverified', reason: 'AGENT_PREVIEW_DISABLED' })));
+    expect(rasterize).toHaveBeenCalledTimes(renders);
+    await shelf.setAgentPreview(library, true);
+    await shelf.setAgentAccess(library, { level: 5, visualRemaining: 2 });
+    const limited = await run('library.cast', query);
+    expect(limited.data.roles[0].groups[0].performance.joins).toMatchObject(steps.slice(1).map((_, from) =>
+      ({ from, to: from + 1, status: 'unverified', reason: 'AGENT_VISUAL_BUDGET' })));
+    expect(rasterize).toHaveBeenCalledTimes(renders + 2);
+    expect(await readFile(path.join(library, 'scene.fla'))).toEqual(bytes);
+  } finally { close(); await rm(dir, { recursive: true, force: true }); }
+}, 25_000);

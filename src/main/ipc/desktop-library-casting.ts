@@ -7,6 +7,8 @@ import { actorKey, type ArsenalShelf } from './arsenal-shelf';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
 import { librarySymbolCode, searchDesktopLibrary, type SymbolRow, type SymbolSource } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
+import type { FlaVisualJobs } from './desktop-library-fla-visual';
+import { createPerformanceJoinObservation } from './desktop-library-performance-joins';
 
 type Casting = Extract<DesktopLibraryCommand, { name: 'library.cast' }>;
 type Role = Casting['roles'][number];
@@ -283,7 +285,8 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
 
 export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   directoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>, shelf?: ArsenalShelf,
-  profileFiles?: ReadonlySet<string>, query?: SeriesQuery): Promise<DesktopAutomationResult> {
+  profileFiles?: ReadonlySet<string>, query?: SeriesQuery, jobs?: FlaVisualJobs): Promise<DesktopAutomationResult> {
+  const started = performance.now();
   const context = await castContext(command, query, signal);
   const limit = command.limit ?? 4;
   const roles = command.roles.map(role => ({ role, match: roleMatcher(role, context), groupCount: 0,
@@ -339,6 +342,15 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   if (!search.ok) return search;
   const { scan, diagnosticCount, diagnostics, coverage: stageCoverage } = search.data;
   const partial = !!command.fileOffset || (scan as { nextFileOffset: number | null }).nextFileOffset !== null || !!diagnosticCount;
+  const observation = command.observePerformanceJoins ? createPerformanceJoinObservation(jobs, shelf, signal, Math.min(started + 14_000, performance.now() + 7_000)) : undefined;
+  if (observation) for (const { groups } of roles) {
+    for (const [index, group] of groups.entries()) if (group.performance) {
+      await observation.inspect(group, group.performance.segments.map(segment => ({
+        status: segment.status, candidate: 'candidate' in segment ? segment.candidate.nextCommand.params : undefined,
+      })), index === 0);
+    }
+  }
+  await observation?.preparePublication();
   const finalContext = context ? await castContext(command, query, signal) : undefined;
   // Names may have taken seconds to scan. Validate both declared story-time
   // windows against the same latest series proof before publishing any ranking,
@@ -355,7 +367,8 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
     coverage: { names: partial ? 'partial' : 'scanned', visual: 'unverified', performance: 'unverified' },
     ...(finalContext ? { storyContext: finalContext, continuityEvidence: 'declared-facts-and-author-name-hints-only' } : {}),
     roles: roles.map(({ role, groupCount, groups }) => ({
-      id: role.id, groupCount, status: groups[0]?.status ?? (partial ? 'unsearched' : 'no-name-match'), groups,
+      id: role.id, groupCount, status: groups[0]?.status ?? (partial ? 'unsearched' : 'no-name-match'),
+      groups: observation ? groups.map(group => group.performance ? { ...group, performance: { ...group.performance, joins: observation.publish(group) } } : group) : groups,
     })),
   } };
 }

@@ -365,7 +365,7 @@ function commandExamples(name: string, schema: z.ZodType) {
     ] }, note: 'Scan once for multiple needs. Name evidence cannot establish appearance or movement. Inspect before use.' },
     { parameters: { roots: ['C:/素材库'], roles: [{ id: '连续表演', performanceBeats: [
       { phrase: '起步', orientation: 'front' }, { phrase: '落脚', orientation: 'front' }, { phrase: '坐下', orientation: 'front' },
-    ] }] }, note: 'Compare name-declared orientation per step; missing name, contradictory or unknown orientation remain distinct. Inspect exact candidates. Continuity, missing frames and repair cost are still unverified.' },
+    ] }] }, note: 'Compare name-declared orientation per step. Optionally set observePerformanceJoins:true to sample bounded exact native previews of adjacent end/start frames in top groups. Preview equality/difference does not prove physical continuity, contact or repair frames.' },
   ] : name === 'library.visual' ? [
     { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
       note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },
@@ -2213,7 +2213,7 @@ export async function startDesktopAutomation(options: {
               .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
             return { ok: true, data: { ...exact.data, ...(deferred.read && { coverage: deferred.read() }), exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
           }
-          if (command.name === 'library.cast') return castDesktopLibrary({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity);
+          if (command.name === 'library.cast') return castDesktopLibrary({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity, jobs);
           if (command.name === 'library.visual') return visualSearch.search({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, undefined, undefined, libraryShelf, jobs);
           if (command.name === 'library.inspect') return inspectDesktopLibrary(command, controller.signal, jobs!.start,
             command.motionSelection ? source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2) : libraryShelf.mayPreview);

@@ -2191,6 +2191,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.shelf'), root: ProjectPathSchema, action: z.union([ArsenalShelfActionSchema, ArsenalTransferSchema]) }),
   z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
     scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().trim().min(1).max(32_767).optional(),
+    observePerformanceJoins: z.literal(true).optional(),
     roles: z.array(CastRole).min(1).max(16), limit: z.int().min(1).max(12).optional(),
     continuityContext: z.strictObject({ seriesId: z.string().min(1).max(128), episodeId: z.string().min(1).max(128),
       openingShotId: z.string().min(1).max(128), storyTime: TimeMsSchema, priorStoryTime: TimeMsSchema.optional(),
@@ -2199,7 +2200,8 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     detail: z.enum(['summary', 'standard', 'full']).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
   }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length &&
-    !!c.continuityContext === c.roles.some(role => role.purpose === 'continue'), 'Use unique role labels and explicit context only for continuation.'),
+    !!c.continuityContext === c.roles.some(role => role.purpose === 'continue'), 'Use unique role labels and explicit context only for continuation.')
+    .refine(c => !c.observePerformanceJoins || c.roles.some(role => (role.performanceBeats?.length ?? 0) >= 2), 'Observed joins require ordered performance steps.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
     flaCandidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12).optional(),
     search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,

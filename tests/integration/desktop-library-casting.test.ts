@@ -93,6 +93,8 @@ it('opens the same actor profile from a locked choice and from the editor withou
 it('prevents accidental unconstrained scans and ambiguous role labels', () => {
   const cmd = { name: 'library.cast', roots: ['D:/素材'] };
   expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, roles: [{ id: 'a', beats: ['站', '坐'] }] }).success).toBe(true);
+  expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, observePerformanceJoins: true, roles: [{ id: 'a', beats: ['站', '坐'] }] }).success).toBe(false);
+  expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, observePerformanceJoins: true, roles: [{ id: 'a', performanceBeats: [{ phrase: '站' }, { phrase: '坐' }] }] }).success).toBe(true);
   expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, roles: [{ id: 'a', exclude: ['坏'] }] }).success).toBe(false);
   expect(DesktopLibraryCommandSchema.safeParse({ ...cmd, roles: Array(2).fill({ id: 'a', must: ['坐'] }) }).success).toBe(false);
 });
