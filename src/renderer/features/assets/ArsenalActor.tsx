@@ -4,6 +4,7 @@ import type { ArsenalProfile, FlaLibraryCandidate, FlaLibraryResult } from '../.
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
 import { trialCandidateIdentity } from './arsenalDrag';
+import { ArsenalActorTrials } from './ArsenalActorTrials';
 import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-actor.css';
 
@@ -104,6 +105,8 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
       {!!active?.parents?.length && <details><summary>所属元件 · {active.parents.length}</summary>
         {active.parents.map(parent => <div key={parent}>{parent}</div>)}
       </details>}
+      <ArsenalActorTrials key={JSON.stringify([(selected ?? anchor).relativePath, (selected ?? anchor).sourceVersion,
+        (selected ?? anchor).archiveEntry, (selected ?? anchor).libraryItemName])} candidate={selected ?? anchor} invoke={invoke} busy={busy} />
     </div>}
     {loading && <span role="status">读取造型中</span>}
     {error && <span role="alert">{error}</span>}

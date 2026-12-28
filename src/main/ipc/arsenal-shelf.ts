@@ -14,11 +14,12 @@ import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
 import type { ArsenalRelatedUseProof } from './arsenal-related-use';
+import { recordActorTrial, runActorTrials } from './arsenal-actor-trials';
 import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
   all: '',
@@ -105,6 +106,10 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           category TEXT NOT NULL, field TEXT NOT NULL, record TEXT NOT NULL,
           related_use_id TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS actor_trials (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, record TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS actor_trials_source ON actor_trials(root,source_key);
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -184,6 +189,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     select?: Selector): Promise<Response> {
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
+    if (action.type === 'actor-trials' || action.type === 'actor-trial-feedback') return runActorTrials(db, directory, action, source,
+      file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
         action.type === 'material-detach' || action.type === 'material-attach' ||
         action.type === 'material-author' || action.type === 'material-author-record' ||
@@ -479,6 +486,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
     transferShelf(database(), root, action, signal);
   return { ...access, run, actors, transfer, retainedInspection, mayPreview, setAgentPreview, mayPreviewPath,
+    recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
+      recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
       materialDetached(database(), await openLibraryRoot(directory), source, companion),
     mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { handle?.close(); handle = undefined; } };

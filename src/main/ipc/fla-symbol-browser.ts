@@ -308,6 +308,16 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
+    let trialEvidence: { selected: NonNullable<ReturnType<Jobs['shelfSelection']>>;
+      jobId: string; previewId: string; sequenceId: string; range: { startFrameIndex: number; endFrameIndex: number };
+      failure: 'render-failed' | 'preview-failed' } | undefined;
+    async function retainTrial(outcome: 'rendered' | 'render-failed' | 'preview-failed', fps?: number) {
+      if (!trialEvidence || !pictures.shelf || signal.aborted) return false;
+      const { selected, jobId, previewId, sequenceId, range } = trialEvidence;
+      try {
+        return await pictures.shelf.recordActorTrial(directory, selected, { jobId, previewId, sequenceId, range, outcome, fps }, signal);
+      } catch { return false; }
+    }
     try {
       if (operation.kind === 'media') {
         const { search, offset, filter } = operation;
@@ -452,8 +462,14 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
         const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range)).sequenceId);
         session.sequenceId = sequenceId;
-        if (operation.kind === 'rehearse') rehearsal = { previewId, sequenceId, signal };
+        if (operation.kind === 'rehearse') {
+          rehearsal = { previewId, sequenceId, signal };
+          const selected = jobs.shelfSelection(id, previewId);
+          if (selected && selected.sourceTimelineIndex === undefined) trialEvidence = { selected, jobId: id, previewId, sequenceId,
+            range: { startFrameIndex: range.startFrameIndex, endFrameIndex: range.endFrameIndex }, failure: 'render-failed' };
+        }
         await ready(() => jobs.sequenceStatus(id, sequenceId), signal);
+        if (trialEvidence) trialEvidence.failure = 'preview-failed';
         const manifest = jobs.sequenceManifest(id, sequenceId);
         if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
         prepared = { mode, manifest };
@@ -474,10 +490,19 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (!source || !pictures.shrink) throw Error('此动作的试播画面暂不可用。');
         const clip = await makeRehearsal(sequenceId, source, pictures.shrink, signal);
         signal.throwIfAborted();
-        return clip;
+        const receipt = await retainTrial('rendered', clip.fps);
+        signal.throwIfAborted();
+        return pictures.shelf && trialEvidence ? { ...clip, receipt: receipt ? 'recorded' : 'unavailable' } : clip;
       }
       return { kind: 'ready', prepared };
     } catch (error) {
+      if (signal.aborted) return null;
+      if (trialEvidence) {
+        const status = active?.jobs.sequenceStatus(trialEvidence.jobId, trialEvidence.sequenceId);
+        if (trialEvidence.failure === 'preview-failed' || status?.ok && status.data.status === 'failed') {
+          await retainTrial(trialEvidence.failure);
+        }
+      }
       if (signal.aborted) return null;
       throw error;
     } finally {

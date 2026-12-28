@@ -1253,9 +1253,10 @@ async function rehearsalFixture(duration: number) {
   } };
   const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
   let complete: (() => void) | undefined;
-  let hold = false;
+  let hold = false, fail = false;
   const rasterizer = { async rasterize() {
     if (hold) await new Promise<void>(resolve => { complete = resolve; });
+    if (fail) throw Error('fixture render failed');
     return { pngBytes, width: 3, height: 3, pixelCount: 9 };
   }, cancel: () => { complete?.(); return true; }, close: () => undefined };
   const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
@@ -1264,13 +1265,15 @@ async function rehearsalFixture(duration: number) {
     store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
   });
   const start = vi.spyOn(jobs, 'startSequence');
-  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shrink: bytes => Buffer.from(bytes).toString('base64') });
-  return { dir, jobs, browser, start, pngBytes,
+  const shelf = createArsenalShelf(dir);
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
+  return { dir, jobs, browser, shelf, start, pngBytes, fail: (value: boolean) => { fail = value; },
     pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
     async close() {
       complete?.();
       browser.close();
       jobs.close();
+      shelf.close();
       await rm(dir, { recursive: true, force: true });
     } };
 }
@@ -1332,6 +1335,8 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     pause(false);
     await browser.read(dir, { kind: 'rehearsal-stop', ...selection });
     await expect(pending).resolves.toBeNull();
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-trials',
+      anchor: { relativePath, sourceVersion, libraryItemName } } })).toMatchObject({ items: [] });
     expect(await browser.read(dir, { kind: 'prepare', ...selection, mode: 'snapshot' })).toMatchObject({ kind: 'ready' });
     await expect(browser.read(dir, { ...play, previewId: randomUUID() })).rejects.toThrow();
     const run = FlaLibraryResultSchema.parse(await browser.read(dir, play));
@@ -1342,6 +1347,65 @@ it('plays every confirmed frame, keeps a cancelled still and reuses the sequence
     const adoption = await browser.read(dir, { kind: 'prepare', ...selection, mode: 'sequence' });
     expect(adoption).toMatchObject({ kind: 'ready', prepared: { manifest: { sequence: { requestId: run.sequenceId } } } });
     expect(start).toHaveBeenCalledTimes(2);
+  } finally { await close(); }
+});
+
+it('records native actor trial success and failure and preserves the old evidence without inheriting it', async () => {
+  const { dir, browser, shelf, fail, close } = await rehearsalFixture(3);
+  try {
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing candidate');
+    const { relativePath, libraryItemName, sourceVersion, archiveEntry } = search.items[0];
+    const anchor = { relativePath, libraryItemName, sourceVersion, archiveEntry };
+    const item = await browser.read(dir, { kind: 'inspect', ...anchor });
+    if (item?.kind !== 'preview') throw Error('Missing still');
+    const selection = { jobId: item.jobId, previewId: item.previewId };
+    const play = { kind: 'rehearse', ...selection } as const;
+    const report = async (identity = anchor) => FlaLibraryResultSchema.parse(await browser.read(dir, {
+      kind: 'shelf', action: { type: 'actor-trials', anchor: identity },
+    }));
+    expect(await report()).toMatchObject({ kind: 'actor-trials', items: [] });
+    expect(await browser.read(dir, { ...play, clip: { startFrameIndex: 0, endFrameIndex: 1 } })).toMatchObject({
+      kind: 'rehearsal', receipt: 'recorded' });
+    fail(true);
+    await expect(browser.read(dir, { ...play, clip: { startFrameIndex: 1, endFrameIndex: 2 } })).rejects.toThrow();
+    const saved = await report();
+    expect(saved).toMatchObject({ kind: 'actor-trials', items: [
+      { outcome: 'render-failed', version: 'current', range: { startFrameIndex: 1, endFrameIndex: 2 } },
+      { outcome: 'rendered', version: 'current', range: { startFrameIndex: 0, endFrameIndex: 1 }, fps: 30 },
+    ] });
+    if (saved.kind !== 'actor-trials') throw Error('Missing trial history');
+    expect(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-trial-feedback', anchor,
+      id: saved.items[1]!.id, note: '需导演实际看片核对' } })).toMatchObject({ items: [
+      expect.anything(), { feedback: [{ note: '需导演实际看片核对', enteredBy: 'director' }] },
+    ] });
+    shelf.close();
+    const reopened = createArsenalShelf(dir);
+    try { expect(await reopened.run(dir, { type: 'actor-trials', anchor }, 'director')).toMatchObject({ items: [
+      { outcome: 'render-failed' }, { outcome: 'rendered', feedback: [{ note: '需导演实际看片核对' }] },
+    ] }); } finally { reopened.close(); }
+    await writeFile(path.join(dir, relativePath), await twoActors());
+    const refreshed = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (refreshed?.kind !== 'page' || !refreshed.items[0]) throw Error('Missing new candidate');
+    expect(await report({ ...anchor, sourceVersion: refreshed.items[0].sourceVersion })).toMatchObject({ items: [
+      { version: 'needs-recheck', outcome: 'render-failed' }, { version: 'needs-recheck', outcome: 'rendered' },
+    ] });
+    await expect(shelf.run(dir, { type: 'actor-trial-feedback', anchor, id: saved.items[0]!.id, note: '未经复验' }, 'director')).rejects.toThrow();
+    await rm(path.join(dir, relativePath));
+    expect(await report()).toMatchObject({ items: [
+      { version: 'needs-recheck', outcome: 'render-failed' }, { version: 'needs-recheck', outcome: 'rendered' },
+    ] });
+    await expect(shelf.run(dir, { type: 'actor-trial-feedback', anchor, id: saved.items[0]!.id, note: '来源缺失' }, 'director')).rejects.toThrow();
+    // A missing source can expose only the permitted historical receipt;
+    // a symlink must never be treated as merely absent.
+    if (process.platform !== 'win32') {
+      await writeFile(path.join(dir, 'other.fla'), await twoActors());
+      await symlink(path.join(dir, 'other.fla'), path.join(dir, relativePath));
+      await expect(report()).rejects.toThrow();
+      await rm(path.join(dir, relativePath));
+    }
+    await shelf.setAgentPreview(dir, false);
+    await expect(shelf.run(dir, { type: 'actor-trials', anchor }, 'agent')).rejects.toThrow();
   } finally { await close(); }
 });
 

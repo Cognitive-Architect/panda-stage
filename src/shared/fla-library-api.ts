@@ -79,6 +79,20 @@ const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
 });
 const Selection = { jobId: z.uuid(), previewId: z.uuid() };
+const ActorTrialIdentity = z.strictObject(CandidateIdentity);
+export const ActorTrialRecordSchema = z.strictObject({ id: z.uuid(), source: ActorTrialIdentity,
+  sourceDigest: z.hash('sha256'), jobId: z.uuid(), previewId: z.uuid(), sequenceId: z.uuid(),
+  range: FlaFrameIntervalSchema, recordedAt: z.int().nonnegative(),
+  outcome: z.enum(['rendered','render-failed','preview-failed']),
+  fps: z.number().positive().optional(),
+  feedback: z.array(z.strictObject({ note: z.string().trim().min(1).max(400), enteredBy: z.enum(['director','agent']),
+    recordedAt: z.int().nonnegative() })).max(8),
+});
+export type ActorTrialRecord = z.infer<typeof ActorTrialRecordSchema>;
+const ActorTrials = z.strictObject({ kind: z.literal('actor-trials'), items: z.array(ActorTrialRecordSchema.extend({
+  version: z.enum(['current','needs-recheck']),
+})).max(24), next: z.int().nonnegative().nullable() });
+
 export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
@@ -246,6 +260,8 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('taxonomy-remove'), id: z.uuid() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('actor-trials'), anchor: ActorTrialIdentity, offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('actor-trial-feedback'), anchor: ActorTrialIdentity, id: z.uuid(), note: z.string().trim().min(1).max(400) }),
   z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48), includeHistory: z.boolean().optional() }),
   z.strictObject({ type: z.literal('variant-groups'), ids: z.array(z.uuid()).min(1).max(48), purpose: VariantPurpose }),
   z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
@@ -366,7 +382,7 @@ const Prepared = z.discriminatedUnion('mode', [
 ]);
 const extent = { width: z.number().positive(), height: z.number().positive() };
 const Rehearsal = z.strictObject({
-  kind: z.literal('rehearsal'), sequenceId: z.uuid(), fps: z.number().positive(), canvas: z.strictObject(extent),
+  kind: z.literal('rehearsal'), receipt: z.enum(['recorded','unavailable']).optional(), sequenceId: z.uuid(), fps: z.number().positive(), canvas: z.strictObject(extent),
   frames: z.array(z.strictObject({
     frameIndex: z.int().nonnegative(), x: z.number(), y: z.number(), ...extent, pngBase64: z.base64(),
   })).nonempty(),
@@ -378,7 +394,7 @@ const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
-  ArsenalProfileSchema, Rehearsal, ...ArsenalMaterialResultSchema.options,
+  ArsenalProfileSchema, Rehearsal, ActorTrials, ...ArsenalMaterialResultSchema.options,
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
