@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { Project } from '../../../domain';
 import { ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
@@ -16,8 +17,8 @@ const groups = { active: '本轮保留', favorites: '收藏', 'director-approved
 
 const detached = (card: ArsenalCard) => card.candidate.sourceVersion.startsWith('shelf:');
 
-export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen }: {
-  libraryToken?: string; onOpen?(plan: string): void;
+export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen }: {
+  project?: Project; libraryToken?: string; onOpen?(plan: string): void;
   invoke: Invoke; onPick(card: ArsenalCard, resolve?: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
   locked: boolean; query: string; revision: number; draggable?: boolean; onQuery?(value: string): void;
 }) {
@@ -178,7 +179,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
         {pair ? '返回选集' : '对比 ' + compared.length}
       </Button>}
     </div>
-    {batch && !!selection.length && <ArsenalBatch cards={selection} actors={actors} disabled={busy || locked}
+    {batch && !!selection.length && <ArsenalBatch project={project} invoke={invoke} cards={selection} actors={actors} disabled={busy || locked}
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>

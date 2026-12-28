@@ -81,6 +81,7 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
     offset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48) }),
   z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
   z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
@@ -88,6 +89,9 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('keep'), ...Selection }),
   z.strictObject({ type: z.literal('edit'), ...Patch.shape }),
 ]);
+export function shelfSymbolKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry' | 'sourceTimelineIndex'>, name: string) {
+  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, source.sourceTimelineIndex ?? name]);
+}
 export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
 
 // The picker and the people endorsing a choice can be different.
@@ -189,6 +193,8 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
+    impact: z.array(z.strictObject({ id: z.uuid(), cards: z.int().positive(), confirmed: z.int().nonnegative(),
+      sourceSha256: z.hash('sha256').optional() })).max(48).optional(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
     filters: z.array(ArsenalFilterSchema).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),

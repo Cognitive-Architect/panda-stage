@@ -144,6 +144,25 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
         ...(offset ? {} : { filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
     }
+    if (action.type === 'actor-impact') {
+      const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
+      const counts = db.prepare(`SELECT count(*) AS cards, count(*) FILTER (WHERE json_extract(card,'$.decision')='locked'
+        OR (json_extract(card,'$.approved')=1 AND json_extract(card,'$.approvedBy') IN ('director','both'))) AS confirmed
+        FROM choices WHERE ` + sameSymbol);
+      const seen = new Set<string>(), skipped: string[] = [];
+      const impact = action.ids.flatMap(id => {
+        const row = lookup.get(root, id);
+        if (!row) { skipped.push(id); return []; }
+        const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+        const key = actorKey(card.candidate, card.candidate.libraryItemName);
+        if (seen.has(key)) return [];
+        seen.add(key);
+        const totals = counts.get(root, key)!;
+        return [{ id, cards: Number(totals.cards), confirmed: Number(totals.confirmed),
+          sourceSha256: savedDigest(card, String(row.identity)) }];
+      });
+      return { kind: 'shelf', items: [], next: null, impact, skipped };
+    }
     if (action.type === 'reconnect') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
       const row = lookup.get(root, action.id);

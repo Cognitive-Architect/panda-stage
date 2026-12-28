@@ -2,11 +2,32 @@
 import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { buildProjectWithAnimation, IDS } from './domain/testProject';
+import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+
+it('traces only the original symbol to current still and animated layers without touching the project', () => {
+  const project = buildProjectWithAnimation();
+  const image = project.assets.find(asset => asset.id === IDS.assetBg)!;
+  if (image.kind !== 'image') throw Error('expected a background');
+  const digest = 'b'.repeat(64);
+  image.flaSnapshot = { sourceBasename: 'a.fla', sourceSha256: digest, sourceLibraryItemName: '夜市/灯',
+    targetName: '灯', selectedFrameIndex: 0, renderTargetId: 'light', previewSha256: 'a'.repeat(64) };
+  const animation = project.animations[0]!;
+  animation.source.targetKind = 'graphic-symbol';
+  animation.source.targetName = '夜市/灯';
+  const layer = project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)!;
+  layer.source = { kind: 'animation', animationId: animation.id } as typeof layer.source;
+  const before = JSON.stringify(project);
+  expect(usageLabels(project, new Set(['c'.repeat(64) + ':夜市/灯', digest + ':灯']))).toEqual([]);
+  const labels = usageLabels(project, new Set([digest + ':夜市/灯']));
+  expect(labels).toEqual([expect.stringContaining('背景'), expect.stringContaining('道具')]);
+  expect(JSON.stringify(project)).toBe(before);
+});
 
 it('aligns visible feet despite transparent margins and preserves ratios in original-size mode', () => {
   const actor = { width: 1000, height: 2000, area: { x: .2, y: .25, width: .6, height: .5 } };
@@ -35,6 +56,8 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   const invoke: Invoke = vi.fn(async op => {
     if (op.kind !== 'shelf') return null;
     const action = op.action;
+    if (action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: action.ids.map(id => ({ id, cards: 25, confirmed: 1 })) };
     if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
     if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
     if (action.type === 'batch') for (const edit of action.edits) {
@@ -85,6 +108,7 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     const name = el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!;
     name.value = '小陆';
     expect(el.querySelector('.arsenal-batch')?.textContent).toContain('2 个造型');
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('共 50 张卡 · 2 张已锁定或导演认可');
     expect(cards.every(c => !c.actor)).toBe(true);
     await act(async () => name.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(cards.map(c => c.actor)).toEqual(['小陆', '小陆']);

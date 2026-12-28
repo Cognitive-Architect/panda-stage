@@ -94,6 +94,9 @@ it('reconnects only the same inspected contents after a change of timestamp or f
     const old = await version('old.fla');
     expect(await db.run(root, action, 'agent')).toMatchObject({ items: [{ id, candidate: { sourceVersion: old },
       decision: 'locked', frameIndex: 1, note: '不要替换' }] });
+    expect(await db.run(root, { type: 'actor-impact', ids: [id] }, 'director')).toMatchObject({
+      impact: [{ id, cards: 1, confirmed: 1, sourceSha256: current.sourceDigest }],
+    });
     await expect(db.run(root, { ...action, relativePath: '../another.fla' }, 'agent')).rejects.toThrow();
     const renamed = path.join(root, 'new.fla');
     await rename(file, renamed);
@@ -131,6 +134,12 @@ it('filters before pagination and keeps later edits intact when an earlier batch
       ids.push(kept.items[0]!.id);
     }
     const selected = ids.slice(0, 2);
+    const impact = { type: 'actor-impact' as const, ids: selected };
+    await db.run(root, { type: 'edit', id: ids[49]!, change: { decision: 'locked', approved: true } }, 'director');
+    await db.run(root, { type: 'edit', id: ids[47]!, change: { approved: true } }, 'agent');
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: impact }).success).toBe(true);
+    expect(await db.run(root, impact, 'agent')).toMatchObject({ impact: [{ id: selected[0], cards: 50, confirmed: 1 }] });
+    expect(await db.run(other, impact, 'director')).toMatchObject({ impact: [], skipped: selected });
     const edits = selected.map(id => ({ id, change: { tags: ['灯下'], favorite: true }, expected: { tags: [], favorite: false } }));
     expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: { type: 'batch', edits } }).success).toBe(true);
     expect(await db.run(root, { type: 'batch', edits }, 'agent')).toMatchObject({ items: [{ tags: ['灯下'] }, { tags: ['灯下'] }] });
