@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
@@ -22,8 +22,23 @@ const groups = {
   active: " AND json_extract(card, '$.decision') IN ('keep','locked')",
   excluded: " AND json_extract(card, '$.decision')='exclude'",
   approved: " AND json_extract(card, '$.approved')=1",
+  'director-approved': " AND json_extract(card, '$.approved')=1 AND json_extract(card, '$.approvedBy') IN ('director','both')",
+  recommended: " AND json_extract(card, '$.approved')=1 AND json_extract(card, '$.approvedBy') IN ('agent','both')",
   favorites: " AND json_extract(card, '$.favorite')=1",
 };
+
+function approvalChange(current: ArsenalCard, source: ArsenalCard['source'], approved?: boolean) {
+  if (approved == null) return {};
+  const other = source === 'agent' ? 'director' : 'agent';
+  const keepOther = shelfApproval(current, other);
+  // A pre-attribution card retains its unknown mark when a new vote is undone.
+  const legacy = current.legacyApproval || (current.approved && !current.approvedBy);
+  return {
+    approved: approved || keepOther || legacy,
+    approvedBy: approved ? (keepOther ? 'both' : source) : keepOther ? other : undefined,
+    legacyApproval: legacy || undefined,
+  };
+}
 
 async function reduce(pngBase64: string) {
   const { nativeImage } = await import('electron');
@@ -178,12 +193,13 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           const row = read.get(root, id);
           const current = row && ArsenalCardSchema.parse(JSON.parse(String(row.card)));
           if (!current || Object.entries(expected ?? {}).some(([key, value]) =>
-            JSON.stringify(key === 'actor' ? current.actor ?? null : current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
+            JSON.stringify(key === 'approved' ? shelfApproval(current, source)
+              : key === 'actor' ? current.actor ?? null : current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
             if (action.type === 'edit') throw new ShelfNotice('候选已变化，请刷新选集。');
             skipped.push(id);
             continue;
           }
-          const card = ArsenalCardSchema.parse({ ...current, ...change });
+          const card = ArsenalCardSchema.parse({ ...current, ...change, ...approvalChange(current, source, change.approved) });
           if (change.actor !== undefined) {
             db.prepare(`UPDATE choices SET card=json_set(card,'$.actor',?) WHERE ` + sameSymbol)
               .run(card.actor ?? null, root, actorKey(card.candidate, card.candidate.libraryItemName));

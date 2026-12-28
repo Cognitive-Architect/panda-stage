@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
-import type { ArsenalCard, ArsenalFilter, ArsenalShelfAction } from '../../../shared/fla-library-api';
+import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
@@ -11,7 +11,8 @@ import './arsenal-shelf.css';
 
 type Edit = Extract<ArsenalShelfAction, { type: 'edit' }>;
 type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>;
-const groups = { active: '本轮保留', favorites: '收藏', approved: '已认可', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
+const groups = { active: '本轮保留', favorites: '收藏', 'director-approved': '导演认可', recommended: '助手推荐',
+  approved: '全部认可与推荐', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
 
 const detached = (card: ArsenalCard) => card.candidate.sourceVersion.startsWith('shelf:');
 
@@ -84,7 +85,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
       const revert = before && editCard(before, action.change).expected;
       setUndo(revert ? { type: 'edit', id: action.id, change: revert, expected: action.change } : undefined);
       if (!before) { await read(); return; }
-      if (query.trim()) { await read(); return; }
+      if (query.trim() || group === 'director-approved' || group === 'recommended') { await read(); return; }
       const belongs = group === 'all' || (group === 'locked' && updated.decision === 'locked') || (group === 'active' ? ['keep', 'locked'].includes(updated.decision) :
         group === 'favorites' ? updated.favorite : group === 'approved' ? updated.approved : group === 'excluded' && updated.decision === 'exclude');
       setItems(rows => rows.flatMap(c => c.id !== action.id ? [c] : belongs ? [updated] : []));
@@ -192,7 +193,7 @@ export function ArsenalShelf({ invoke, onPick, isSelected, locked, query, revisi
         checked={compared.includes(card.id)} compare={() => {
           setPair(false);
           setCompared(previous => previous.includes(card.id) ? previous.filter(id => id !== card.id) : [...previous, card.id]);
-        }} edit={patch => void change({ type: 'edit', id: card.id, change: patch }, card)} />)}
+        }} edit={patch => void change({ type: 'edit', ...editCard(card, patch) }, card)} />)}
     </div>
     {!busy && !matches.length && !error && <span>没有匹配的候选</span>}
     {!pair && next !== null && <Button disabled={busy} variant="secondary" onClick={() => void read(next)}>更多候选</Button>}
@@ -229,9 +230,12 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
     : [fileCaption(archiveEntry ?? relativePath), libraryItemName].filter(Boolean).join(' · ');
   const sample = motion.samples?.get(card.id);
   const picture = sample?.pngBase64 ?? cover;
+  const voted = shelfApproval(card, 'director');
+  const endorsement = !card.approved ? '' : card.approvedBy === 'both' ? '导演认可 · 助手推荐'
+    : voted ? '导演认可' : card.approvedBy === 'agent' ? '助手推荐' : '认可人未知';
   const frame = '第 ' + (card.frameIndex + 1) + ' 帧';
   return <article ref={element} data-active={selected || checked || note}>
-    <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, card.actor, relativePath, card.note].filter(Boolean).join('\n')}
+    <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, card.actor, endorsement, relativePath, card.note].filter(Boolean).join('\n')}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
       onPointerEnter={comparison?.zoom ? undefined : hover} onPointerMove={comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
       onClick={() => { motion.stop(); press(); }}>
@@ -244,7 +248,7 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>
-      <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : frame + (card.actor ? ' · ' + card.actor : card.source === 'agent' ? ' · Agent' : '')}</small>
+      <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
     </button>
     <div className="arsenal-card-tools">
       {relink && <IconButton aria-label="重连原件" title="重连原件" variant="secondary" icon={<Link2 size={15} />}
@@ -253,7 +257,7 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
         ['加入对比', Columns2, checked, compare],
         ['锁定候选', Lock, card.decision === 'locked', () => edit({ decision: card.decision === 'locked' ? 'keep' : 'locked' })],
         ['收藏候选', Star, card.favorite, () => edit({ favorite: !card.favorite })],
-        ['认可候选', CheckCheck, card.approved, () => edit({ approved: !card.approved })],
+        ['认可候选', CheckCheck, voted, () => edit({ approved: !voted })],
         ['标签与批注', NotebookPen, note || !!card.note || !!card.tags.length, () => setNote(!note)],
         [card.decision === 'exclude' ? '恢复候选' : '本轮排除', Ban, card.decision === 'exclude',
           () => edit({ decision: card.decision === 'exclude' ? 'keep' : 'exclude' })],

@@ -195,3 +195,42 @@ it('keeps saved choices and covers usable during an offline restart without inve
     await rm(profile, { recursive: true, force: true });
   }
 });
+
+it('keeps the original picker distinct from both voters, including reopen and undo after a later recommendation', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-shelf-vote-')));
+  const root = path.join(profile, 'art');
+  await mkdir(root);
+  const sourcePath = path.join(root, 'one.fla');
+  await writeFile(sourcePath, 'one');
+  const open = () => createArsenalShelf(profile, async () => Buffer.from('test'));
+  let db = open();
+  try {
+    const result = await db.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
+      () => ({ sourcePath, sourceVersion: 'v1', code: '0000ABCD', libraryItemName: '侠客', frameIndex: 0,
+        frameCount: 1, originalSize: { width: 80, height: 80 }, pngBase64: 'AAAA', archiveEntry: undefined }));
+    if (result.kind !== 'shelf') throw Error('Missing card');
+    const id = result.items[0]!.id;
+    const edit = { type: 'edit', id, change: { approved: true } } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root,
+      action: { ...edit, change: { approvedBy: 'director' } } }).success).toBe(false);
+    await db.run(root, edit, 'agent');
+    db.close();
+    db = open();
+    expect(await db.run(root, { type: 'list', group: 'approved' }, 'director')).toMatchObject({
+      items: [{ id, source: 'director', approved: true, approvedBy: 'agent' }],
+    });
+    expect(await db.run(root, { type: 'list', group: 'director-approved' }, 'agent')).toMatchObject({ items: [] });
+    const vote = (approved: boolean) => ({ type: 'batch' as const, edits: [
+      { id, expected: { approved: !approved }, change: { approved } },
+    ] });
+    expect(await db.run(root, vote(true), 'director')).toMatchObject({ items: [{ approvedBy: 'both' }] });
+    await db.run(root, { type: 'edit', id, change: { note: '武器要换' } }, 'director');
+    expect(await db.run(root, vote(false), 'agent')).toMatchObject({ items: [{ approvedBy: 'director' }] });
+    await db.run(root, edit, 'agent');
+    expect(await db.run(root, vote(false), 'director')).toMatchObject({
+      items: [{ approved: true, approvedBy: 'agent', note: '武器要换' }],
+    });
+    expect(await db.run(root, { type: 'list', group: 'recommended' }, 'director')).toMatchObject({ items: [{ id }] });
+    expect(await db.run(root, vote(false), 'agent')).toMatchObject({ items: [{ approved: false }] });
+  } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
+});

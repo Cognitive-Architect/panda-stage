@@ -3,6 +3,7 @@ import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
+import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
@@ -28,6 +29,9 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
     frameIndex: 0, frameCount: 1, originalSize: { width: 150, height: 250 }, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
   }));
+  cards[0] = { ...cards[0]!, source: 'director', approved: true, approvedBy: 'agent' };
+  cards[1] = { ...cards[1]!, approved: true };
+  expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
   const invoke: Invoke = vi.fn(async op => {
     if (op.kind !== 'shelf') return null;
     const action = op.action;
@@ -51,6 +55,9 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   try {
     await act(async () => root.render(createElement(Host)));
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'list', query: '侠' }) });
+    expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('助手推荐');
+    expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('认可人未知');
+    expect(el.querySelector('[aria-label="认可候选"]')?.getAttribute('aria-pressed')).toBe('false');
     await click('保存智能集合');
     expect(filters).toMatchObject([{ query: '侠', group: 'active' }]);
     await click('加入对比'); await click('加入对比', 1);

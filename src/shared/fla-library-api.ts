@@ -54,9 +54,11 @@ const Feedback = z.strictObject({
 const OriginalSize = z.strictObject({ width: z.int().positive(), height: z.int().positive() });
 export const ArsenalCardSchema = z.strictObject({
   id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
+  approvedBy: z.enum(['agent', 'director', 'both']).optional(),
+  legacyApproval: z.literal(true).optional(),
   frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
 });
-const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'locked', 'all']);
+const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
 export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
 export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;
@@ -87,6 +89,11 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('edit'), ...Patch.shape }),
 ]);
 export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
+
+// The picker and the people endorsing a choice can be different.
+export function shelfApproval(card: ArsenalCard, source: ArsenalCard['source']) {
+  return card.approved && (card.approvedBy === source || card.approvedBy === 'both');
+}
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const ArsenalProfileSchema = z.strictObject({
