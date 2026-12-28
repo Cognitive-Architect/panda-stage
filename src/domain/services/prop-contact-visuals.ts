@@ -1,4 +1,4 @@
-import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
+import { affineRectViewportRelation, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { isSpatialLayerEffect } from '../layer-effect-stack';
 import { evaluatedLayerWorldMatrix, layerPoseMatrix } from '../layer-parent-space';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
@@ -15,21 +15,6 @@ export function hasVisibleMappedPalm(project: Project, shot: Shot, performer: Ev
     { collectCandidates: false, omitTemporalEffects: true }).parts.some(part =>
     'characterPartId' in part.source && part.source.characterPartId === partId &&
     part.visible !== false && (part.opacity ?? 1) > 0);
-}
-
-/** Separating axes of an affine rectangular image and the viewport.
- * Keep the previous one-pixel safety margin and do not infer a result from
- * a degenerate or nonfinite projection. */
-function disjointFromViewport(matrix: AffineMatrix2D, width: number, height: number,
-  viewportWidth: number, viewportHeight: number) {
-  const { a, b, c, d, tx, ty } = matrix;
-  if (![a, b, c, d, tx, ty].every(Number.isFinite) || Math.abs(a * d - b * c) < 1e-12) return false;
-  const deltaX = tx - viewportWidth / 2, deltaY = ty - viewportHeight / 2;
-  return ([[1, 0], [0, 1], [-b, a], [-d, c]] as const).some(([nx, ny]) => {
-    const imageRadius = (width * Math.abs(a * nx + b * ny) + height * Math.abs(c * nx + d * ny)) / 2;
-    const frameRadius = (viewportWidth / 2 + 1) * Math.abs(nx) + (viewportHeight / 2 + 1) * Math.abs(ny);
-    return Math.abs(deltaX * nx + deltaY * ny) > imageRadius + frameRadius;
-  });
 }
 
 /** Only remove a prop from the proof when its entire drawn rectangle is
@@ -60,6 +45,8 @@ export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: numbe
       ...matrix, tx: matrix.tx - matrix.a * projection.offsetX - matrix.c * projection.offsetY,
       ty: matrix.ty - matrix.b * projection.offsetX - matrix.d * projection.offsetY,
     }, world);
-    return disjointFromViewport(projected, asset.width, asset.height, project.width, project.height);
+    // Preserve the original one-pixel margin and conservative unknown behavior.
+    return affineRectViewportRelation(projected,{x:-asset.width/2,y:-asset.height/2,width:asset.width,height:asset.height},
+      project.width,project.height,1)==='outside';
   });
 }

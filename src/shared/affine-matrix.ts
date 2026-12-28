@@ -96,3 +96,33 @@ export function projectAffinePoint(
     y: matrix.b * point.x + matrix.d * point.y + matrix.ty,
   };
 }
+
+
+/** Separating-axis test for an affine local rectangle and an axis-aligned
+ * viewport. A margin can preserve a caller's conservative edge tolerance.
+ * Degenerate/nonfinite input is unknown, and edge contact is not positive-area
+ * intersection. No assertion about the rectangle's actual alpha is implied. */
+export function affineRectViewportRelation(
+  matrix: AffineMatrix2D,
+  rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  viewportWidth: number, viewportHeight: number, margin = 0,
+): 'outside' | 'touching' | 'overlap' | 'unknown' {
+  const { a, b, c, d } = matrix;
+  const { x, y, width, height } = rect;
+  const determinant = a * d - b * c;
+  if (![a, b, c, d, matrix.tx, matrix.ty, x, y, width, height, viewportWidth, viewportHeight, margin, determinant].every(Number.isFinite) ||
+    width <= 0 || height <= 0 || viewportWidth <= 0 || viewportHeight <= 0 || margin < 0 ||
+    Math.abs(determinant) < 1e-12) return 'unknown';
+  const center = projectAffinePoint(matrix, { x: x + width / 2, y: y + height / 2 });
+  const deltaX = center.x - viewportWidth / 2, deltaY = center.y - viewportHeight / 2;
+  let touching = false;
+  for (const [nx, ny] of [[1, 0], [0, 1], [-b, a], [-d, c]] as const) {
+    const imageRadius = (width * Math.abs(a * nx + b * ny) + height * Math.abs(c * nx + d * ny)) / 2;
+    const frameRadius = (viewportWidth / 2 + margin) * Math.abs(nx) + (viewportHeight / 2 + margin) * Math.abs(ny);
+    const distance = Math.abs(deltaX * nx + deltaY * ny), radius = imageRadius + frameRadius;
+    if (!Number.isFinite(distance) || !Number.isFinite(radius)) return 'unknown';
+    if (distance > radius) return 'outside';
+    if (distance === radius) touching = true;
+  }
+  return touching ? 'touching' : 'overlap';
+}
