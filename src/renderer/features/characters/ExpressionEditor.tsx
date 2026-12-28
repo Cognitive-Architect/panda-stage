@@ -13,6 +13,7 @@ import type {
 import { thumbnailDiagnosticTitle, type ThumbnailState } from '../assets/AssetCard';
 import { ImageAssetPicker } from './ImageAssetPicker';
 import { GraphicFacePicker, GraphicFacePreview } from './GraphicFacePicker';
+import { GraphicFaceAssemblyPanel } from './GraphicFaceAssemblyPanel';
 import type { ResourceSwapValue } from './CharacterResourceSwapDialog';
 import { CharacterCompactObjectRow } from './CharacterCompactObjectRow';
 import { CompactRowOverflowMenu } from './CompactRowOverflowMenu';
@@ -995,9 +996,12 @@ export function ExpressionEditor({
     ...props,
     character: props.character,
   };
-  return presentation === 'landscape' ? (
-    <LandscapeExpressionEditor {...expressionProps} presentation={presentation} />
-  ) : (
-    <LegacyExpressionEditor {...expressionProps} presentation={presentation} />
-  );
+  return <>
+    <GraphicFaceAssemblyPanel key={props.character.id} characterId={props.character.id} disabled={props.disabled} />
+    {presentation === 'landscape' ? (
+      <LandscapeExpressionEditor {...expressionProps} presentation={presentation} />
+    ) : (
+      <LegacyExpressionEditor {...expressionProps} presentation={presentation} />
+    )}
+  </>;
 }
