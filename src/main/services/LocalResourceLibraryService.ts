@@ -7,15 +7,16 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { defaultLibraryVersion, ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind, type TrialPartSelection, type TrialPublicationPreview } from '../../shared/resource-library-api';
+import { defaultLibraryVersion, ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind, type ResourcePackagePreview, type TrialPartSelection, type TrialPublicationPreview } from '../../shared/resource-library-api';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { buildProjectResourceImportCatalog } from '../../domain/services/ProjectResourceImportPlanner';
 import { selectLibraryTrialParts } from '../../domain/services/ResourceLibraryTrialSelection';
 import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
-import { assertLibraryImageTransfer } from '../../domain/services/PartSourceEvidenceService';
+import { assertLibraryImageTransfer, readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { queryWindowsFileAvailability } from './windows-volume';
 import { ArsenalResultLocationUnavailable } from './arsenal-durable-placements';
+import { resolveProjectAssetPath } from './project-asset-path';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectService } from './ProjectService';
 
@@ -218,6 +219,46 @@ export class LocalResourceLibraryService {
       const entry = catalog.find(row => row.sourceProjectId === project.id && row.definitionId === input.characterId && row.kind === 'character');
       if (entry?.retired) throw Error('请先恢复已退役的条目。');
       return (await this.describeTrial(sourceRoot, project, input.characterId, input.selection, await this.readPreviousTrial(input.libraryDirectory, entry))).trialPreview;
+    });
+  }
+
+  /** The same saved native closure used by publication, inspected without
+   * creating a package or reading original media bytes. The size is the
+   * current stat evidence, not a promise of future content or usage rights. */
+  async previewResource(input: { sourceProjectRoot: string; resource: { kind: ResourceLibraryResourceKind; id: string };
+    expectedProject: Project; offset?: number }): Promise<ResourcePackagePreview> {
+    const sourceRoot = await realpath(input.sourceProjectRoot);
+    return this.projectService.withSavedSnapshot(sourceRoot, async ({ project }) => {
+      if (JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt }))
+        throw Error('请先保存当前工程，再核对资源包。');
+      const packed = packLibraryResource(project, input.resource, project.id, project.updatedAt);
+      const sizes = new Map<string, number>();
+      const rows: ResourcePackagePreview['assets'] = [];
+      let missing = 0, unverified = 0, restricted = 0;
+      for (const asset of packed.assets) {
+        const distribution = asset.kind === 'image'
+          ? readImageSourceEvidence(project, asset.id, 'external-distribution').status : 'unknown';
+        if (distribution === 'restricted') restricted++;
+        let availability: ResourcePackagePreview['assets'][number]['availability'] = 'unverified';
+        let bytes: number | undefined;
+        try {
+          const source = asset.relativePath.includes(':') ? null : await resolveProjectAssetPath(sourceRoot, asset.relativePath,
+            { preserveMissingErrors: true, preservePermissionErrors: true });
+          if (source && await queryWindowsFileAvailability(source) === 'local') {
+            const stat = await lstat(source);
+            if (stat.isFile() && !stat.isSymbolicLink()) { availability = 'available'; bytes = stat.size; sizes.set(asset.relativePath, bytes); }
+          }
+        } catch (error) {
+          if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) availability = 'missing';
+        }
+        if (availability === 'missing') missing++;
+        if (availability === 'unverified') unverified++;
+        rows.push({ assetId: asset.id, name: asset.name, relativePath: asset.relativePath, availability, ...(bytes !== undefined && { bytes }), distribution });
+      }
+      const offset = input.offset ?? 0;
+      return { resource: input.resource, name: packed.name, sourceName: project.name,
+        metadataBytes: Buffer.byteLength(JSON.stringify(packed)), availableAssetBytes: [...sizes.values()].reduce((sum, bytes) => sum + bytes, 0),
+        total: rows.length, missing, unverified, restricted, offset, assets: rows.slice(offset, offset + 48) };
     });
   }
 

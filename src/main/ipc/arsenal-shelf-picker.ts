@@ -32,7 +32,7 @@ export function createShelfPicker(tools: ShelfTools) {
 
   async function start(window: BrowserWindow, directory: string, pick: () => Promise<string | null>,
     request: Request): Promise<ResourceLibraryNativeResponse> {
-    const { libraryToken, mode, ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly, knowledgeDossierIds } = request;
+    const { libraryToken, mode, ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly, knowledgeDossierIds, knowledgeSourceOffset } = request;
     if (knowledgeDossierIds && (mode !== 'restore' || !knowledgeOnly || !includeKnowledge || ids))
       return { status: 'error', message: '定向档案恢复须使用仅辅助知识。' };
     if (pending) throw new ShelfNotice('正在处理选集，请稍候。');
@@ -56,7 +56,7 @@ export function createShelfPicker(tools: ShelfTools) {
       // A failed re-preview or interrupted valid apply cannot reuse authority
       // from the earlier preview. The user can preview the same native path.
       selected.preview = undefined;
-      const params = { ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly, ...(knowledgeDossierIds && { knowledgeDossierIds }), ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
+      const params = { ids, issueOffset, sampleOffset, knowledgeSourceOffset, apply, includeKnowledge, knowledgeOnly, ...(knowledgeDossierIds && { knowledgeDossierIds }), ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
       const report = await tools.transfer(directory, mode === 'relocate'
         ? { type: mode, destination: selected.location, ...params }
         : { type: mode, file: selected.location, ...params }, controller.signal);

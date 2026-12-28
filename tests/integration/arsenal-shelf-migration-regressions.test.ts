@@ -246,7 +246,7 @@ it('B06 previews and transfers just portable knowledge through the native picker
     if (preview.status !== 'shelf-transfer') throw Error('missing knowledge preview');
     expect(preview.report).toMatchObject({ total: 0, filters: 0, added: 0, samples: [], knowledge: {
       actorHistory: 0, dossiers: 1, authorNotes: 1 }, knowledgeSources: { total: 2,
-      samples: expect.arrayContaining([{ relativePath: name }, { relativePath: doc }]) } });
+      samples: expect.arrayContaining([expect.objectContaining({ relativePath: name, availability: 'not-checked', rights: 'separate-authorization' }), expect.objectContaining({ relativePath: doc })]) } });
     expect(preview.report.bytes).toBeLessThan(regular.report.bytes);
     const saved = await picker.start(window, a.root, choose, { ...only, apply: true });
     expect(saved).toMatchObject({ status: 'shelf-transfer', report: { bytes: preview.report.bytes, knowledge: { added: 2 } } });
@@ -425,5 +425,41 @@ it.each(['checksum', 'wrong-category', 'wrong-prior', 'legacy-wrong-category', '
     expect((await b.shelf.transfer(b.destination, { ...restore, apply: true })).knowledge).toMatchObject({ added: 0, damaged: damagedCount });
     expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'scene' }, 'director'))
       .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ field: 'usage', history: [] })]) });
+  } finally { await b.close(); await a.close(); }
+});
+
+it('P7 previews each paged knowledge source with explicit separate rights and no private text in the inventory', async () => {
+  const a = await fixture(), b = await fixture();
+  try {
+    for (let i = 0; i < 49; i++) {
+      const name = '来源' + i + '.png';
+      await writeFile(path.join(a.root, name), 'source ' + i);
+      if (i !== 48) await writeFile(path.join(b.destination, name), 'source ' + i);
+      await a.shelf.run(a.root, { type: 'material-dossier-record', anchor: await identity(a.root, name), category: 'prop',
+        entry: { field: 'usage', value: '私人创作依据' }, basis: 'observed', note: '私人备注不可出现在预览清单' }, 'director');
+    }
+    const file = path.join(a.profile, 'private-backup.arsenal');
+    const backup = { type: 'backup', file, includeKnowledge: true, knowledgeOnly: true } as const;
+    const page1 = await a.shelf.transfer(a.root, backup);
+    const page2 = await a.shelf.transfer(a.root, { ...backup, knowledgeSourceOffset: 48 });
+    expect(page1.knowledgeSources).toMatchObject({ total: 49, samples: Array.from({ length: 48 }, (_, i) => ({
+      relativePath: '来源' + i + '.png', availability: 'not-checked', rights: 'separate-authorization',
+    })) });
+    expect(page2.knowledgeSources).toMatchObject({ total: 49, samples: [{
+      relativePath: '来源48.png', availability: 'not-checked', rights: 'separate-authorization',
+    }] });
+    expect(page2.sourceVersion).toBe(page1.sourceVersion);
+    expect(JSON.stringify(page2)).not.toContain('私人备注');
+    expect(JSON.stringify(page2)).not.toContain('私人创作依据');
+    await a.shelf.transfer(a.root, { ...backup, apply: true, expectedSourceVersion: page1.sourceVersion });
+    const restore = { type: 'restore', file, includeKnowledge: true, knowledgeOnly: true } as const;
+    const present = await b.shelf.transfer(b.destination, restore);
+    const missing = await b.shelf.transfer(b.destination, { ...restore, knowledgeSourceOffset: 48 });
+    expect(present.knowledgeSources?.samples.every(row => row.availability === 'verified' && row.rights === 'separate-authorization')).toBe(true);
+    expect(missing.knowledgeSources).toMatchObject({ total: 49, samples: [{
+      relativePath: '来源48.png', availability: 'pending', rights: 'separate-authorization',
+    }] });
+    expect(missing.knowledge?.pending).toBe(1);
+    expect(missing.sourceVersion).toBe(present.sourceVersion);
   } finally { await b.close(); await a.close(); }
 });

@@ -127,7 +127,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
   if (action.type === 'backup') {
-    if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge);
+    if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset);
     return backupShelf(records, knowledge, action, report, signal,
       authorize && ((file, covers) => { check(); authorize(file, covers); }));
   }
@@ -281,8 +281,9 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
   }
   check();
   if (report.knowledge) {
-    report.knowledgeSources = knowledgeSourceInventory(knowledge);
-    await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget);
+    const availability = new Map<string, 'verified' | 'pending'>();
+    await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget, availability);
+    report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset, availability);
   }
   check();
 }

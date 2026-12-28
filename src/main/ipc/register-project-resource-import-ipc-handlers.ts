@@ -190,6 +190,11 @@ export function registerProjectResourceImportIpcHandlers(
         if ('museOpened' in result && result.museOpened) return contract.response.parse({ status: 'muse-opened' });
         if ('museSearch' in result && result.museSearch) return contract.response.parse({ status: 'muse-search', museSearch: result.museSearch });
         if ('selection' in result && result.selection) return contract.response.parse({ status: 'source', selection: result.selection, sync: result.sync });
+        if ('resourcePreview' in result && result.resourcePreview) {
+          if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
+            throw new Error('资源库窗口已变化，请重新核对资源包。');
+          return contract.response.parse({ status: 'resource-preview', resourcePreview: result.resourcePreview });
+        }
         if ('trialPreview' in result && result.trialPreview) return contract.response.parse({ status: 'trial-preview', trialPreview: result.trialPreview });
         if ('sync' in result && result.sync) return contract.response.parse({ status: 'sync-plan', sync: result.sync, retired: result.retired });
         if ('installation' in result && result.installation) return contract.response.parse({ status: 'installation', installation: result.installation });

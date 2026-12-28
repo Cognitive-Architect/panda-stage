@@ -54,16 +54,30 @@ export function knowledgeReport() {
 // Relative source references only, never private notes, proof links, permissions
 // or original bytes. This is an inventory of the selected portable records,
 // not an assertion that the destination has those files or usage rights.
-export function knowledgeSourceInventory(records: readonly PortableKnowledge[]): NonNullable<ArsenalTransferReport['knowledgeSources']> {
-  const sources = new Map<string, { relativePath: string; archiveEntry?: string }>();
+type KnowledgeSourceStatus = 'verified' | 'pending';
+const knowledgeReferenceKey = (source: ArsenalMaterialFile) => JSON.stringify([source.relativePath, source.archiveEntry ?? null]);
+const knowledgeVersionKey = (source: ArsenalMaterialFile, digest: string) => JSON.stringify([knowledgeReferenceKey(source), digest]);
+
+export function knowledgeSourceInventory(records: readonly PortableKnowledge[], offset = 0,
+  availability: ReadonlyMap<string, KnowledgeSourceStatus> = new Map()): NonNullable<ArsenalTransferReport['knowledgeSources']> {
+  const sources = new Map<string, { relativePath: string; archiveEntry?: string; versions: Set<string> }>();
   for (const record of records) {
-    const references = record.kind === 'taxonomy' ? [] : record.kind === 'trials' ? [record.record.source] :
-      record.kind === 'dossiers' ? [record.source] : [record.source, record.target];
-    for (const { relativePath, archiveEntry } of references) {
-      sources.set(JSON.stringify([relativePath, archiveEntry ?? null]), { relativePath, ...(archiveEntry && { archiveEntry }) });
+    const references = record.kind === 'taxonomy' ? [] : record.kind === 'trials' ? [[record.record.source, record.record.sourceDigest] as const] :
+      record.kind === 'dossiers' ? [[record.source, record.sourceDigest] as const] :
+        [[record.source, record.sourceDigest] as const, [record.target, record.targetDigest] as const];
+    for (const [source, digest] of references) {
+      const { relativePath, archiveEntry } = source;
+      const key = knowledgeReferenceKey(source);
+      const row = sources.get(key) ?? { relativePath, ...(archiveEntry && { archiveEntry }), versions: new Set<string>() };
+      row.versions.add(knowledgeVersionKey(source, digest));
+      sources.set(key, row);
     }
   }
-  return { total: sources.size, samples: [...sources.values()].slice(0, 48) };
+  return { total: sources.size, samples: [...sources.values()].slice(offset, offset + 48).map(({ versions, ...source }) => {
+    const statuses = [...versions].map(key => availability.get(key));
+    return { ...source, availability: statuses.includes('pending') ? 'pending' : statuses.every(status => status === 'verified') ? 'verified' : 'not-checked',
+      rights: 'separate-authorization' };
+  }) };
 }
 
 type DossierChainRecord = Extract<PortableKnowledge, { kind: 'dossiers' }>;
@@ -244,9 +258,14 @@ function trialEvidence(row: ActorTrialRecord) {
 
 export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,
   report: NonNullable<ArsenalTransferReport['knowledge']>, addProblem: (row: ArsenalTransferLinkIssue) => void,
-  signal: AbortSignal, check: () => void, allowed?: (file: string) => void) {
+  signal: AbortSignal, check: () => void, allowed?: (file: string) => void, availability = new Map<string, KnowledgeSourceStatus>()) {
   const hashes = new HashService();
   async function pin(item: ArsenalMaterialFile, expected: string) {
+    const evidence = await readPin(item, expected);
+    availability.set(knowledgeVersionKey(item, expected), evidence ? 'verified' : 'pending');
+    return evidence;
+  }
+  async function readPin(item: ArsenalMaterialFile, expected: string) {
     check();
     const requested = path.join(dest, item.relativePath);
     allowed?.(requested);

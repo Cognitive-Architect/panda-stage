@@ -2121,7 +2121,7 @@ const CastRole = z.strictObject({
 // A renderer can only request a native picker. Absolute destinations stay
 // on the trusted desktop command boundary.
 const TransferOptions = { apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), knowledgeOnly: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
-  issueOffset: z.int().nonnegative().optional(), sampleOffset: z.int().nonnegative().optional() };
+  issueOffset: z.int().nonnegative().optional(), sampleOffset: z.int().nonnegative().optional(), knowledgeSourceOffset: z.int().nonnegative().optional() };
 export const ArsenalTransferSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('relocate'), destination: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional(), expectedDestinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
   z.strictObject({ type: z.literal('backup'), file: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional() }),

@@ -988,3 +988,40 @@ it('B05 selects complete dossier chains across inventory pages and never restore
     expect(onRestore).toHaveBeenCalledOnce();
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('P7 pages every knowledge source without changing selected transfer scope and describes local-only package boundaries', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const sources = Array.from({ length: 49 }, (_, i) => ({ relativePath: '来源' + i + '.png',
+    availability: 'not-checked', rights: 'separate-authorization' }));
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    const offset = 'knowledgeSourceOffset' in request ? Number(request.knowledgeSourceOffset ?? 0) : 0;
+    return { status: 'shelf-transfer', label: '知识.arsenal', plan, report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0,
+      filters: 0, detached: 0, damaged: 0, bytes: 123, next: null, issues: [], samples: [],
+      knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: 49,
+        added: 0, existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+      knowledgeSources: { total: sources.length, samples: sources.slice(offset, offset + 48) },
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const press = async (name: string) => act(async () =>
+    [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn() })));
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=仅辅助知识]')!.click());
+    await press('备份选集');
+    expect(el.textContent).toContain('仅供本机恢复');
+    expect(el.textContent).toContain('来源47.png');
+    expect(el.textContent).not.toContain('来源48.png');
+    await press('下一批知识来源');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, mode: 'backup', apply: false,
+      includeKnowledge: true, knowledgeOnly: true, knowledgeSourceOffset: 48 }));
+    expect(el.textContent).toContain('来源48.png');
+    expect(el.textContent).toContain('原件待核对');
+    expect(el.textContent).toContain('使用权须另核');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});

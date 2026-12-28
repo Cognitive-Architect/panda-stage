@@ -4974,3 +4974,33 @@ it('relocates one source library’s actual published result while keeping exact
     await expect(library.list(catalog)).rejects.toThrow('不可用');
   } finally { locality.mockRestore(); }
 });
+
+it('P7 previews a single native resource with exact dependencies, missing bytes and separate distribution rights without writing a package', async () => {
+  const dir = await makeTempDir('panda-native-package-preview-');
+  const fixture = await createSourceFixture(dir);
+  const folder = path.join(dir, 'library'); await mkdir(folder);
+  const asset = fixture.sourceProject.assets.find(row => row.id === fixture.propAssetId)!;
+  if (asset.kind !== 'image') throw Error('expected artwork');
+  const updated = recordPartSourceEvidence(fixture.sourceProject, asset.id, asset.sha256!, {
+    use: 'external-distribution', decision: 'restricted', basis: 'PRIVATE restrictive reason',
+  });
+  await writeFile(path.join(fixture.sourceRoot, 'project.json'), JSON.stringify(updated));
+  const projects = new ProjectService();
+  const project = (await projects.openReadOnly(fixture.sourceRoot)).project;
+  const library = new LocalResourceLibraryService(projects);
+  const scope = { projectRoot: fixture.sourceRoot, project, baseRevision: 1, openInstanceId: 9 };
+  const access = { library, resources: { selectSourceProject: vi.fn() }, readSnapshot: () => ({ projectRoot: fixture.sourceRoot,
+    project, revision: 1, openInstanceId: 9, dirty: false }) };
+  const operation = { kind: 'resource-preview', resource: { kind: 'image', id: asset.id } } as const;
+  const preview = await runLibraryOperation(access, folder, operation, scope);
+  expect(preview).toMatchObject({ resourcePreview: { total: 1, missing: 0, restricted: 1, assets: [{
+    assetId: asset.id, relativePath: asset.relativePath, availability: 'available', distribution: 'restricted',
+  }] } });
+  expect(JSON.stringify(preview)).not.toContain('PRIVATE restrictive reason');
+  expect(await readdir(folder)).toEqual([]);
+  await rm(path.join(fixture.sourceRoot, asset.relativePath));
+  const missing = await runLibraryOperation(access, folder, operation, scope);
+  expect(missing).toMatchObject({ resourcePreview: { total: 1, missing: 1, availableAssetBytes: 0,
+    assets: [{ assetId: asset.id, availability: 'missing', distribution: 'restricted' }] } });
+  expect(await readdir(folder)).toEqual([]);
+});

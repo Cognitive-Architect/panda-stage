@@ -28,6 +28,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const [dossiers, setDossiers] = useState<string[]>();
   const [offset, setOffset] = useState(0);
   const [issue, setIssue] = useState(0);
+  const [sourceOffset, setSourceOffset] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [cache, setCache] = useState<Extract<ResourceLibraryNativeResponse, { status: 'arsenal-cache' }>>();
@@ -37,14 +38,14 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
     (dossiers === undefined ? current.knowledgeDossierIds === undefined : !!dossiers.length &&
       !!current.knowledgeDossierIds && sameSelection(current.knowledgeDossierIds, dossiers));
 
-  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? [], knowledgeDossierIds = current?.knowledgeDossierIds) {
+  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? [], knowledgeDossierIds = current?.knowledgeDossierIds, knowledgeSourceOffset = 0) {
     if (knowledgeOnly) ids = [];
     if (!(mode === 'restore' && knowledgeOnly && includeKnowledge) || !knowledgeDossierIds?.length) knowledgeDossierIds = undefined;
     setBusy(true);
     setError('');
     try {
       const reply = await window.pandaStage.projectResourceImport.library!({
-        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, ...(includeKnowledge ? { includeKnowledge } : {}), ...(knowledgeOnly ? { knowledgeOnly } : {}),
+        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, knowledgeSourceOffset, ...(includeKnowledge ? { includeKnowledge } : {}), ...(knowledgeOnly ? { knowledgeOnly } : {}),
         ...(ids.length ? { ids } : {}), ...(knowledgeDossierIds?.length ? { knowledgeDossierIds } : {}),
       });
       if (reply.status === 'error') throw Error(reply.message);
@@ -53,6 +54,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       setCurrent({ ...reply, mode, ids: [...ids], includeKnowledge, knowledgeOnly, knowledgeDossierIds });
       setOffset(sampleOffset);
       setIssue(issueOffset);
+      setSourceOffset(knowledgeSourceOffset);
       setDone(apply);
       if (apply && mode === 'restore') onRestore();
     } catch (e) {
@@ -105,6 +107,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         {current.mode === 'relocate' && !done && <span>可迁 {report.matched}</span>}
         {current.mode !== 'relocate' && !done && <span>不含原件</span>}
       </div>
+      <p>{current.knowledgeOnly ? '知识备份（无原件）' : current.ids.length ? '所选资源的封面与本地记录（非可编辑资源包）' : '选集与本地记录迁移（非完整工程迁移包）'}。仅供本机恢复或个人设备搬迁，可能包含私人批注与试演反馈，不是对外交接包；不自动转移使用权。</p>
       {!knowledge && <span>仅选集、小图与筛选；未附辅助知识。</span>}
       {knowledge && <details open>
         <summary>辅助知识 · {knowledgeCount} 条</summary>
@@ -116,8 +119,12 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       </details>}
       {!!report.knowledgeSources?.total && <details>
         <summary>知识来源 · {report.knowledgeSources.total} 项（使用权须另核）</summary>
-        {report.knowledgeSources.samples.map(row => <div key={JSON.stringify([row.relativePath, row.archiveEntry])}>{[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}</div>)}
-        {report.knowledgeSources.total > report.knowledgeSources.samples.length && <span>仅展示前 {report.knowledgeSources.samples.length} 项来源。</span>}
+        {report.knowledgeSources.samples.map(row => <div key={JSON.stringify([row.relativePath, row.archiveEntry])}>{[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}
+          {' · '}{row.availability === 'verified' ? '本次已核对原件版本' : row.availability === 'pending' ? '缺件或版本待查' : '原件待核对'}</div>)}
+        {!done && <div className="arsenal-transfer-tools">
+          {sourceOffset > 0 && <Button variant="secondary" disabled={busy} onClick={() => void request(current.mode, false, offset, issue, current.ids, current.knowledgeDossierIds, sourceOffset - 48)}>上一批知识来源</Button>}
+          {sourceOffset + report.knowledgeSources.samples.length < report.knowledgeSources.total && <Button variant="secondary" disabled={busy} onClick={() => void request(current.mode, false, offset, issue, current.ids, current.knowledgeDossierIds, sourceOffset + 48)}>下一批知识来源</Button>}
+        </div>}
       </details>}
       {!done && current.mode === 'restore' && current.knowledgeOnly && knowledgeOnly && report.knowledgeDossiers && <details open>
         <summary>用途档案更正链 · {report.knowledgeDossiers.total} 组</summary>
