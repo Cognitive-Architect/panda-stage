@@ -11,7 +11,7 @@ import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { sealPortableProject } from '../../src/main/services/portable-project-seal';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
-import { buildProject, IDS } from '../unit/domain/testProject';
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -27,14 +27,20 @@ it('reviews and transfers selected originals, trial, corrected actor and project
   try {
     const projects = new ProjectService();
     const source = await projects.create(path.join(sender, 'Origin.pandastage'), { name: '原夜戏' });
-    const fixture = buildProject();
+    const {project:fixture,shotId,layerId,characterId,partIds}=buildBoneFixture();
+    const actionId=randomUUID(), eventId=randomUUID();
     let project = ProjectSchema.parse({ ...fixture, id: source.project.id,
+      characters:fixture.characters.map(actor=>actor.id!==characterId?actor:{...actor,actions:[{
+        id:actionId,name:'抬手',kind:'layered',tracks:[{partId:partIds[0],property:'transform.rotationDeg',
+          keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:250,value:2,interpolationToNext:'linear'}]}],
+      }]}),
+      shots:fixture.shots.map(shot=>({...shot,timelineEvents:[{type:'character-action',id:eventId,layerId,actionId,startMs:0,endMs:250}]})),
       assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath, sha256: digest(asset.id) })) });
     for (const asset of project.assets) await writeFile(path.join(source.projectRoot, asset.relativePath), asset.id);
     project = new ShotService().create(project, { name: '接戏空镜', durationMs: 1000 });
-    const withFirst = editArsenalNote(project, IDS.shot, { kind: 'add', category: 'repair', layerId: IDS.layerChar,
+    const withFirst = editArsenalNote(project, shotId, { kind: 'add', category: 'repair', layerId,
       text: '导演私有修正证据', timeMs: 0 }, 'director');
-    const withSecond = editArsenalNote(withFirst.project, IDS.shot, { kind: 'add', layerId: IDS.layerChar, category: 'next', text: '接着拍夜戏', timeMs: 0 }, 'director');
+    const withSecond = editArsenalNote(withFirst.project, shotId, { kind: 'add', layerId, category: 'next', text: '接着拍夜戏', timeMs: 0 }, 'director');
     const saved = await projects.save(source.projectRoot, withSecond.project);
     const copy = await projects.saveAsCopy({ projectRoot: saved.projectRoot, parentDirectory: sender,
       projectName: 'Portable', project: saved.project, handoffNoteIds: [withSecond.value], revision: 3, openInstanceId: 1 }, () => undefined);
@@ -63,7 +69,12 @@ it('reviews and transfers selected originals, trial, corrected actor and project
     const choices=await sourceShelf.bundle({op:'list',library:sourceLibrary});
     expect(choices.choices).toHaveLength(4);
     const pack={op:'pack' as const,library:sourceLibrary,destination:sender,projects:[{packagePath,sha256:seal.sha256}],
-      links:[{choice:choices.choices.find(row=>row.label.includes('过客'))!.id,project:seal.sha256,actor:IDS.character}],
+      links:[{choice:choices.choices.find(row=>row.label.includes('过客'))!.id,project:seal.sha256,actor:characterId},
+        {choice:choices.choices.find(row=>row.label.includes('试演')&&row.label.includes('夜戏参考'))!.id,
+          project:seal.sha256,actor:characterId, packet:{version:1 as const,seriesRef:digest('series'),performances:[{
+            projectId:saved.project.id,actionId,shotId,layerId,eventId,startMs:0,endMs:250,
+            definitionHash:digest('definition'),performanceHash:digest('performance'),identityRef:digest('identity'),
+          }]}}],
       selections:choices.choices.map(row=>row.id)};
     const destination=path.join(sender,'single'); await mkdir(destination);
     const single={...pack,links:[],projects:[],destination,selections:pack.selections.slice(0,1)};
@@ -127,7 +138,9 @@ it('reviews and transfers selected originals, trial, corrected actor and project
       const scope={projectRoot:received.projectRoot,projectId:reopened.id,openInstanceId:1,revision:0};
       const work=await next.run(library,{type:'actor-work',anchor:{...anchor,sourceVersion:movedVersion},scope},'director');
       if(work.kind!=='actor-work') throw Error('Expected project handoff');
+      expect(work.handoffs).toHaveLength(2);
       expect(work.handoffs).toEqual(preview.links);
+      expect(work.handoffs![1]!.packet?.performances[0]!.actionId).toBe(actionId);
       expect(work.handoffs![0]!.details.join()).not.toContain('另一演员');
     }finally{ next.close(); }
     await rm(path.join(library,'夜戏.fla'));

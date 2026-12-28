@@ -262,11 +262,19 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
     pending: (knowledge?.damaged ?? 0) + report.damaged + report.unverified + report.missing + report.changed + (report.knowledge?.pending ?? 0) };
   if (action.confirm) {
     check();
-    const save = db.prepare('INSERT OR IGNORE INTO arsenal_received_roles(root,source_key,source_digest,seal,character,summary) VALUES(?,?,?,?,?,?)');
+    const lookup = db.prepare('SELECT summary FROM arsenal_received_roles WHERE root=? AND source_key=? AND source_digest=? AND seal=? AND character=?');
+    const save = db.prepare(`INSERT INTO arsenal_received_roles(root,source_key,source_digest,seal,character,summary) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(root,source_key,source_digest,seal,character) DO UPDATE SET summary=excluded.summary`);
     for (const [index, link] of list.links.entries()) {
       const row = checked.find(item => item.choice.id === link.choice)!;
       const key = JSON.stringify([row.choice.source, null, row.choice.actorItem]);
-      save.run(library, key, row.hash!, link.project, link.actor, JSON.stringify(result.links[index]));
+      const identity = [library, key, row.hash!, link.project, link.actor] as const;
+      const saved = lookup.get(...identity);
+      const earlier: unknown = saved ? JSON.parse(String(saved.summary)) : [];
+      const history: unknown[] = Array.isArray(earlier) ? earlier : [earlier];
+      const incoming = result.links[index]!;
+      if (!history.some(item => pin(item) === pin(incoming)))
+        save.run(...identity, JSON.stringify([...history, incoming]));
     }
     db.prepare('INSERT OR IGNORE INTO arsenal_receipts(root,digest) VALUES(?,?)').run(library, action.digest);
   }

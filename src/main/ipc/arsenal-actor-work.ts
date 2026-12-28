@@ -76,8 +76,11 @@ export async function runActorWork(db: DatabaseSync, directory: string, action: 
       if (row.source_digest !== digest || !project.characters.some(role => role.id === row.character)) continue;
       const receipt = await readPortableReceiveReceipt(projectRoot,project.id,String(row.seal)).catch(() => undefined);
       if (!receipt) continue;
-      const summary = BundleLinkSummary.safeParse(JSON.parse(String(row.summary)));
-      if (summary.success) handoffs.push(summary.data);
+      const stored: unknown = JSON.parse(String(row.summary));
+      for (const value of Array.isArray(stored) ? stored : [stored]) {
+        const summary = BundleLinkSummary.safeParse(value);
+        if (summary.success) handoffs.push(summary.data);
+      }
     }
     if (!target.stillCurrent() || !access() || !matchesSelectedSourceSync(requested, selectedSourceVersion(pin.before), pin.source))
       throw new ShelfNotice('接收工程或演员素材已变化，请重新打开。');
