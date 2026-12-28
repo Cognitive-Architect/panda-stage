@@ -49,7 +49,7 @@ import { EditorialAudioMixSchema, LocalSfxGainRequestSchema } from '../domain/mo
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
 import { ArsenalNoteEditSchema } from '../domain/models/arsenalNote';
-import { DirectorPreferencePatchSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
+import { DirectorPreferenceEditSchema, DirectorPreferenceFamilySchema, DirectorPreferencePatchSchema, DirectorPreferenceScopeSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { ComicExtractionSchema, EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinAnchorEditSchema, VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
@@ -1986,7 +1986,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('visual.plan'), edit: GenesisVisualEditSchema, ...Scene }),
   z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
   z.strictObject({ name: z.literal('script.style.save'), ...Scene, expectedRevision: TimeMsSchema, style: DirectorStyleSchema }),
-  z.strictObject({ name: z.literal('script.style.list'), ...Scene }),
+  z.strictObject({ name: z.literal('script.style.list'), ...Scene,
+    backup: z.strictObject({ scope: DirectorPreferenceScopeSchema, family: DirectorPreferenceFamilySchema }).optional(),
+    receiptShotId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('script.style.preferences.manage'), ...Scene, expectedRevision: TimeMsSchema,
+    action: DirectorPreferenceEditSchema }),
   z.strictObject({ name: z.literal('script.style.preferences.save'), ...Scene, expectedRevision: TimeMsSchema,
     scope: z.enum(['personal', 'series', 'episode']), values: DirectorPreferencePatchSchema.nullable() }),
   z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),

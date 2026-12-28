@@ -82,19 +82,19 @@ it('discovers a live session and describes real commands without a project or re
     });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
-      total: 12, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+      total: 13, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
     } });
     expect(filtered.data).not.toHaveProperty('cliFlaBatch');
     const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: filtered.data.nextOffset }));
-    expect(remaining).toMatchObject({ ok: true, data: { total: 12, nextOffset: 8 } });
+    expect(remaining).toMatchObject({ ok: true, data: { total: 13, nextOffset: 8 } });
     expect(remaining.data.commands).toHaveLength(7);
     const last = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: remaining.data.nextOffset }));
-    expect(last).toMatchObject({ ok: true, data: { total: 12, nextOffset: null } });
-    expect(last.data.commands).toHaveLength(4);
+    expect(last).toMatchObject({ ok: true, data: { total: 13, nextOffset: null } });
+    expect(last.data.commands).toHaveLength(5);
     const scriptCommands = [...filtered.data.commands, ...remaining.data.commands, ...last.data.commands];
     expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
       'script.apply', 'script.causal-binding', 'script.causal-cut', 'script.plan', 'script.prop-revision', 'script.rework.list', 'script.rework.withdraw',
-      'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.preferences.save', 'script.style.save',
+      'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.preferences.manage', 'script.style.preferences.save', 'script.style.save',
     ]);
     expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
     expect(scriptCommands).toContainEqual({
@@ -103,6 +103,14 @@ it('discovers a live session and describes real commands without a project or re
     });
     expect(scriptCommands).toContainEqual({
       name: 'script.causal-binding', category: 'edit', requiresProject: true, requiresEditor: true,
+      registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
+    });
+    const preferenceHelp = await run('help', 'script.style.preferences.manage');
+    expect(preferenceHelp).toMatchObject({ ok: true, data: { command: 'script.style.preferences.manage', schema: {
+      type: 'object', additionalProperties: false, required: expect.arrayContaining(['session', 'expectedRevision', 'action']),
+    } } });
+    expect(scriptCommands).toContainEqual({
+      name: 'script.style.preferences.manage', category: 'edit', requiresProject: true, requiresEditor: true,
       registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
     });
     const bindingHelp = await run('help', JSON.stringify({ command: 'script.causal-binding' }));

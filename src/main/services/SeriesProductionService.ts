@@ -9,6 +9,7 @@ import { missingOriginalSeriesDelivery } from '../../shared/series-delivery-api'
 import type { SeriesDeliveryService } from './SeriesDeliveryService';
 import { inspectGenesisAsset, inspectGenesisAssetVersion } from './genesis-asset-health';
 import { editShotTake, preserveShotTakes } from '../../domain/services/ShotTakeService';
+import { hasActiveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES } from '../../domain/scene/director-style-pass';
 import { LayerService } from '../../domain/services/LayerService';
 import { audioClipSourceTimeMs, inspectPreviewAudioAsset, resolveRecordingSourceRange } from '../../domain/audio-contract';
@@ -493,8 +494,8 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
   const baseDirection: Receipt['input']['direction'] = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
     source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId,
-      ...(project.directorPreferences && { preferences: { baseStyle: 'inherit' as const } }) } :
-      !input.update && project.directorPreferences ? { styleId: 'restrained', preferences: { baseStyle: 'inherit' as const } } : undefined));
+      ...(hasActiveDirectorPreferences(project) && { preferences: { baseStyle: 'inherit' as const } }) } :
+      !input.update && hasActiveDirectorPreferences(project) ? { styleId: 'restrained', preferences: { baseStyle: 'inherit' as const } } : undefined));
   if (input.episodeCamera && (!baseDirection || input.update))
     throw new Error('本集机位选项需要一个既有导演风格，且仅用于新排镜头。');
   const direction = baseDirection && input.episodeCamera ? {

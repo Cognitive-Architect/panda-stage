@@ -66,7 +66,7 @@ import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSe
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { editArsenalNote } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
-import { saveDirectorPreferences } from '../../domain/scene/director-preferences';
+import { backupDirectorPreference, editDirectorPreference, saveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
@@ -1569,9 +1569,18 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
         editorProjectStore.editProject(() => updated.project, '保存三版跟拍方法选择');
       return outcome(current.revision, { library: updated.library ?? null, procedure: updated.procedure });
     }
-    if (command.name === 'script.style.list')
+    if (command.name === 'script.style.list') {
+      const shot = command.receiptShotId ? current.project.shots.find(row => row.id === command.receiptShotId) : undefined;
+      if (command.receiptShotId && !shot) return fail('INVALID_REQUEST', 'The selected shot is not in this Project.');
       return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])],
-        preferences: current.project.directorPreferences });
+        preferences: current.project.directorPreferences,
+        ...(command.backup && { backup: backupDirectorPreference(current.project, command.backup.scope, command.backup.family) }),
+        ...(shot && { decision: { shotId: shot.id, name: shot.name, direction: shot.direction ?? null } }) });
+    }
+    if (command.name === 'script.style.preferences.manage') {
+      editorProjectStore.editProject(project => editDirectorPreference(project, command.action), '管理范围偏好');
+      return outcome(current.revision, { preferences: editorProjectStore.getSnapshot()?.project.directorPreferences });
+    }
     if (command.name === 'script.style.preferences.save') {
       editorProjectStore.editProject(project => saveDirectorPreferences(project, command.scope, command.values), '保存明确认可的范围偏好');
       return outcome(current.revision, { scope: command.scope, preferences: editorProjectStore.getSnapshot()?.project.directorPreferences });
