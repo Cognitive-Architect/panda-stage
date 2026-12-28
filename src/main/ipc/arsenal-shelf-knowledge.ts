@@ -210,24 +210,26 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
   return selection ? target.flatMap(entry => entry.group) : records.filter(row => !blocked(row));
 }
 
-export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableKnowledge[] {
+export function collectShelfKnowledge(db: DatabaseSync, root: string, scope: 'backup' | 'handoff' | 'bundle' = 'backup'): PortableKnowledge[] {
   const budget = portableKnowledgeBudget(), records: PortableKnowledge[] = [];
   const add = (row: unknown) => {
     const record = PortableKnowledgeSchema.parse(row);
-    budget(JSON.stringify({ knowledge: record, check: 4_294_967_295 }));
+    if (scope === 'backup') budget(JSON.stringify({ knowledge: record, check: 4_294_967_295 }));
     records.push(record);
   };
-  for (const { category, term, relation } of taxonomyMappings(db, root)) add({ kind: 'taxonomy', mapping: { category, term, relation } });
-  for (const row of db.prepare("SELECT source,source_digest,companion,companion_digest,detached,notes FROM material_links WHERE root=? AND source_digest<>'' AND companion_digest<>'' ORDER BY rowid").iterate(root))
-    add({ kind: 'links', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
-      target: decodeMaterialIdentity(row.companion), targetDigest: row.companion_digest, detached: row.detached === 1, notes: JSON.parse(String(row.notes)) });
-  for (const row of db.prepare("SELECT source,source_digest,target,target_digest,evidence,rejected FROM material_related WHERE root=? AND origin='suggestion' ORDER BY rowid").iterate(root))
-    add({ kind: 'suggestions', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
-      target: decodeMaterialIdentity(row.target), targetDigest: row.target_digest, rejected: row.rejected === 1,
-      reason: JSON.parse(String(row.evidence)).reason });
-  for (const row of db.prepare('SELECT source,source_digest,document,document_digest,field,value FROM material_author_notes WHERE root=? ORDER BY rowid').iterate(root))
-    add({ kind: 'authorNotes', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
-      target: decodeMaterialIdentity(row.document), targetDigest: row.document_digest, field: row.field, value: row.value });
+  if (scope === 'backup') {
+    for (const { category, term, relation } of taxonomyMappings(db, root)) add({ kind: 'taxonomy', mapping: { category, term, relation } });
+    for (const row of db.prepare("SELECT source,source_digest,companion,companion_digest,detached,notes FROM material_links WHERE root=? AND source_digest<>'' AND companion_digest<>'' ORDER BY rowid").iterate(root))
+      add({ kind: 'links', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+        target: decodeMaterialIdentity(row.companion), targetDigest: row.companion_digest, detached: row.detached === 1, notes: JSON.parse(String(row.notes)) });
+    for (const row of db.prepare("SELECT source,source_digest,target,target_digest,evidence,rejected FROM material_related WHERE root=? AND origin='suggestion' ORDER BY rowid").iterate(root))
+      add({ kind: 'suggestions', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+        target: decodeMaterialIdentity(row.target), targetDigest: row.target_digest, rejected: row.rejected === 1,
+        reason: JSON.parse(String(row.evidence)).reason });
+    for (const row of db.prepare('SELECT source,source_digest,document,document_digest,field,value FROM material_author_notes WHERE root=? ORDER BY rowid').iterate(root))
+      add({ kind: 'authorNotes', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+        target: decodeMaterialIdentity(row.document), targetDigest: row.document_digest, field: row.field, value: row.value });
+  }
   // Do not export private saved-project proof pointers, or descendants of a
   // proof-linked correction chain. Those need explicit project-scope support.
   for (const row of db.prepare(`SELECT d.source,d.source_digest,d.category,d.record FROM material_dossiers d WHERE d.root=?
@@ -236,6 +238,7 @@ export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableK
     ORDER BY d.rowid`).iterate(root))
     add({ kind: 'dossiers', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
       category: row.category, record: JSON.parse(String(row.record)) });
+  if (scope === 'handoff') return records;
   for (const row of db.prepare('SELECT record FROM actor_trials WHERE root=? ORDER BY rowid').iterate(root))
     add({ kind: 'trials', record: JSON.parse(String(row.record)) });
   return records;
@@ -333,7 +336,12 @@ export async function selectDossierHandoff(records: readonly PortableKnowledge[]
   }
   // No original bytes or permissions are exported. Even a verified source
   // reference requires a separate recipient authorization after import.
-  return outgoing.map(row => ({ ...row, record: { ...row.record, note: '交接时未附私人备注' } }));
+  const budget = portableKnowledgeBudget();
+  return outgoing.map(row => {
+    const redacted = { ...row, record: { ...row.record, note: '交接时未附私人备注' } };
+    budget(JSON.stringify({ knowledge: redacted, check: 4_294_967_295 }));
+    return redacted;
+  });
 }
 
 export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,

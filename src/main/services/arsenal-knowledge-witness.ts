@@ -15,7 +15,6 @@ export type KnowledgeGuard = ((scope?: 'queue' | 'queue-missing') => void) & {
   assertPermission?: (root: string, subtree?: boolean) => void;
   verifyPermissions?: (db: DatabaseSync) => void;
   invalidatePermissions?: (roots: string[]) => void;
-  assertQueueWitness?: () => void;
   recordPermissions?: (db: DatabaseSync, roots: string[]) => () => void;
   recordQueue?: (bytes: Buffer) => () => void;
 };

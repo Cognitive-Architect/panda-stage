@@ -202,7 +202,7 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
     // Keep existing review locations; look for a visible native sample within
     // each affected action (or attachment when there is no action). Split the
     // candidate interval at authored visibility/opacity changes rather than
-    // walking arbitrarily long shots frame by frame.
+    // evaluating every frame on the common path.
     const appearanceBoundaries = shot.timelineEvents.flatMap(event =>
       (event.layerId === layer.id || event.layerId === owner.id) &&
       (event.type === 'visibility' || event.type === 'opacity') ? [event.startMs, event.endMs] : []);
@@ -223,7 +223,16 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
         return [firstExportFrameTimeAtOrAfter((from + to) / 2, project.fps), startFrame, endFrame]
           .filter(ms => ms >= from && ms < to);
       });
-      const visibleFrame = [...new Set(candidates)].find(usable);
+      let visibleFrame = [...new Set(candidates)].find(usable);
+      // Motion and camera projection can bring the prop into view between
+      // authored visibility keys. Only search the overlap on a fast-path miss.
+      if (visibleFrame === undefined) {
+        const stop = exportFrameIndexAtOrAfter(range.end, project.fps);
+        for (let frame = exportFrameIndexAtOrAfter(range.start, project.fps); frame < stop; frame++) {
+          const time = exportFrameTimeMs(frame, project.fps);
+          if (usable(time)) { visibleFrame = time; break; }
+        }
+      }
       if (visibleFrame !== undefined) add(label + '（可见对照）', visibleFrame);
       else issues.add('未找到可核对的道具可见画格');
     }

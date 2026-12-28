@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, open, realpath, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -33,14 +33,13 @@ const knowledgeJournals = ['-journal', '-wal', '-shm'].map(suffix => knowledgeDa
 const knowledgeLeaves = [knowledgeDatabase, knowledgeQueue, ...knowledgeJournals];
 const queueMaxBytes = 2 * 1024 * 1024;
 const queueEnvelope = z.looseObject({ version: z.literal(1), batches: z.array(z.unknown()).max(16), owner: z.uuid().optional() });
-function queueDigest(bytes: Buffer) { return createHash('sha256').update(bytes).digest('hex'); }
 function parseQueueEnvelope(bytes: Buffer) {
   if (bytes.length > queueMaxBytes) throw Error('本机知识队列过大，请找回原资料。');
   return queueEnvelope.parse(JSON.parse(bytes.toString('utf8')));
 }
 function verifyQueueOwner(bytes: Buffer, expected: QueueOwner) {
   const queue = parseQueueEnvelope(bytes);
-  if (queue.owner !== expected.owner && (queue.owner || !expected.legacyDigest || queueDigest(bytes) !== expected.legacyDigest))
+  if (queue.owner !== expected.owner && (queue.owner || !expected.legacyDigest || witnessDigest(bytes) !== expected.legacyDigest))
     throw Error('知识位置中的 ' + knowledgeQueue + ' 归属不符，请找回原队列后重启。');
   return queue;
 }
@@ -63,7 +62,7 @@ async function readQueueOwner(file: string, check: () => void, expected?: QueueO
   verify();
   const queue = expected ? verifyQueueOwner(bytes, expected) : parseQueueEnvelope(bytes);
   verifyDigest?.(bytes);
-  return { owner: queue.owner ?? expected?.owner ?? legacyInspectionQueueOwner(bytes), ...(!queue.owner && { legacyDigest: queueDigest(bytes) }) };
+  return { owner: queue.owner ?? expected?.owner ?? legacyInspectionQueueOwner(bytes), ...(!queue.owner && { legacyDigest: witnessDigest(bytes) }) };
 }
 async function createEmptyQueue(directory: string, owner: string, check: () => void) {
   const file = path.join(directory, knowledgeQueue);
@@ -522,11 +521,9 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
           queueInitializationAvailable = true;
           throw Error('旧版知识队列未找到：如曾提交精查，请找回原队列后重启；确认从未使用可首次初始化。');
         }
-        if (evidence.owner()) {
-          queueRecoveryCandidateVersion = fileVersion(file, false);
-          queueRecoveryAvailable = !!queueRecoveryCandidateVersion;
-          throw Error('已找到旧版队列，请确认这是找回的原队列，再继续精查。');
-        }
+        queueRecoveryCandidateVersion = fileVersion(file, false);
+        queueRecoveryAvailable = !!queueRecoveryCandidateVersion;
+        throw Error('已找到旧版队列，请确认这是找回的原队列，再继续精查。');
       }
       const checked = await readQueueOwner(file, checkKnowledgePlace, witness.queue, bytes => {
         evidence.verifyQueue(bytes); observedQueueDigest = witnessDigest(bytes);
@@ -552,8 +549,15 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
   }
   async function bindKnowledgeDatabase(openDatabase: (expectedOwner?: string, additionalRoots?: string[]) => StoreProof) {
     openKnowledgeOwner = openDatabase;
-    if ((!state.knowledge?.active && !state.knowledge?.pending && !knowledgeWitness() && !evidence.owner()) || knowledgeDataFailure || !configReadable) return;
+    if (knowledgeDataFailure || !configReadable) return;
     try {
+      // Bind both owners before the first operation, even on the original
+      // profile. Waiting until relocation would let missing files look new.
+      if (!state.knowledge?.active && !state.knowledge?.pending && !knowledgeWitness() && !evidence.owner()) {
+        const witness = await captureKnowledge(knowledgePlace);
+        await save(replace('knowledge', undefined, { ...state.knowledge, knowledgeWitness: witness }));
+        return;
+      }
       const verify = await inspectMovedKnowledge(knowledgePlace, assertKnowledgeDirectory, [knowledgeDatabase, ...knowledgeJournals]);
       verify(); // No async continuation between witness and native open.
       const proof = openDatabase(knowledgeWitness()?.databaseOwner ?? evidence.databaseOwner(), evidence.roots());
@@ -723,7 +727,7 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
   }
   return { knowledgeDirectory, assertKnowledgeDirectory: Object.assign(assertKnowledgeDirectory, {
       assertPermission: evidence.assertPermission, verifyPermissions: evidence.verifyNativePermissions,
-      invalidatePermissions: evidence.invalidatePermissions, assertQueueWitness: evidence.assertQueue,
+      invalidatePermissions: evidence.invalidatePermissions,
       recordPermissions: evidence.recordPermissions, recordQueue: evidence.recordQueue,
     }), bindKnowledgeDatabase, readKnowledgeQueue, queueOwner, initializeKnowledgeQueue, recoverKnowledgeQueue, resultDirectory, change, status,
     restartRequired: (source?: string) => !!state.knowledge?.pending || !!(source && get('results', canonicalSource(source))?.pending) };

@@ -1383,17 +1383,20 @@ export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCh
     hasCurrentGeneratedContactPass(project, seatPass) &&
     !(layer.parentKeys ?? []).some(key => key.timeMs >= event.startMs && key.timeMs < event.endMs &&
       !seatPass.parents.some(parent => JSON.stringify(parent.after) === JSON.stringify(key))) ? seatPass.seatTiming : undefined;
+  const independentSeats = (layer.contactPasses ?? []).filter(pass =>
+    pass.kind === 'seat' && pass.shotId === shot.id && pass.layerId === layer.id && pass.seatTiming &&
+    (pass.endMs <= event.startMs || pass.startMs >= event.endMs) && hasCurrentGeneratedContactPass(project, pass));
+  const unrelatedKeys = layer.parentKeys?.some(key =>
+    !independentSeats.some(pass => pass.parents.some(parent => JSON.stringify(parent.after) === JSON.stringify(key))));
   const relatedContact = project.shots.some(candidate => candidate.layers.some(other => other.contactPasses?.some(pass =>
-    !(seat && (pass === seatPass || (candidate.id === shot.id && other.id === layer.id &&
-      pass.kind === 'seat' && pass.shotId === shot.id && pass.layerId === layer.id && pass.seatTiming &&
-      (pass.endMs <= event.startMs || pass.startMs >= event.endMs) &&
-      hasCurrentGeneratedContactPass(project, pass)))) && (pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
+    !(seat && pass === seatPass) && !independentSeats.includes(pass) &&
+    (pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
     pass.handoffTiming?.first.actorId === layer.id || pass.handoffTiming?.second.actorId === layer.id ||
     pass.catchTiming?.receiverId === layer.id || pass.catchTiming?.flight.releaseFromActorId === layer.id ||
     pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => pair.left === layer.id || pair.right === layer.id)))));
   if (relatedContact || activeRiglessAppearance(character, layer) || layer.characterAppearance || layer.parentLayerId ||
-    layer.parentSpaceOffset || layer.parentAttachment || (!seat && layer.parentKeys?.length) || layer.animationTimeLink ||
-    (!seat && layer.contactPasses?.length) || layer.doorGrip || layer.comicGazeOwnership || layer.creativeActionBindings?.length ||
+    layer.parentSpaceOffset || layer.parentAttachment || (!seat && unrelatedKeys) || layer.animationTimeLink ||
+    (!seat && layer.contactPasses?.some(pass => !independentSeats.includes(pass))) || layer.doorGrip || layer.comicGazeOwnership || layer.creativeActionBindings?.length ||
     layer.controllerTracks?.length || layer.controllerValues || layer.proceduralMotion?.some(row => row.enabled) ||
     layer.particleEmitter || layer.pinWarp || layer.maskTargets || layer.cameraSpace === 'screen' || layer.depthKeys?.length ||
     !layer.shotMotion?.adaptiveBasis ||

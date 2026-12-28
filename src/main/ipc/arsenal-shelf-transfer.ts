@@ -130,7 +130,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
     return restored;
   }
   const records = await savedShelf(db, directory, action.ids, (authorize || assertStore) ? (root => { canonical = root; check(); }) : undefined, action.includeKnowledge, action.knowledgeOnly);
-  let knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
+  let knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root, action.type === 'backup' && action.knowledgeHandoff ? 'handoff' : 'backup') : [];
   if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
   if (action.type === 'backup') {
