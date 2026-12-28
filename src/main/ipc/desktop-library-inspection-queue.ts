@@ -31,7 +31,7 @@ const Batch = z.strictObject({
   id: z.uuid(), mode: z.enum(['queued', 'cancelled', 'stopped']),
   items: z.array(Item).min(1).max(12), budgets: z.array(Budget).min(1).max(12).optional(), finishedAt: z.number().int().optional(),
   consumerRevision: z.int().nonnegative().optional(), removedConsumerIds: z.array(z.uuid()).max(144).optional(), currentConsumerId: z.uuid().optional(),
-  initialCurrentConsumerId: z.uuid().optional(),
+  initialCurrentConsumerId: z.uuid().optional(), manualOrder: z.literal(true).optional(),
 });
 const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).max(16) }).refine(
   state => new Set(state.batches.map(batch => batch.id)).size === state.batches.length &&
@@ -144,12 +144,23 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     const scope = batch.budgets.find(row => row.canonical === item.budgetRoot);
     return !!scope && charged(batch, scope.canonical) < scope.limit;
   }
+  const isCurrent = (batch: InspectionBatch, item: InspectionItem) =>
+    !!batch.currentConsumerId && !!consumers(batch, item)?.includes(batch.currentConsumerId);
   function nextItem(batch: InspectionBatch) {
     const eligible = batch.items.filter(item => item.state === 'pending' && needed(batch, item) && admittedByBudget(batch, item));
-    return eligible.find(item => !!batch.currentConsumerId && consumers(batch, item)?.includes(batch.currentConsumerId)) ?? eligible[0];
+    return eligible.find(item => isCurrent(batch, item)) ?? eligible[0];
   }
   function nextBatch(current: QueueState) {
-    return current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && !!nextItem(row));
+    const eligible = current.batches.flatMap(batch => {
+      const item = batch.mode === 'queued' && !batch.items.some(row => row.state === 'checking') && nextItem(batch);
+      return item ? [{ batch, item }] : [];
+    });
+    // An explicitly placed, runnable batch is an order boundary. Automatic
+    // current-shot priority may reorder the preceding automatic batches,
+    // but must not jump over the director's manually positioned batch.
+    const boundary = eligible.findIndex(({ batch }) => batch.manualOrder);
+    const automatic = boundary === -1 ? eligible : eligible.slice(0, boundary);
+    return (automatic.find(({ batch, item }) => isCurrent(batch, item)) ?? eligible[0])?.batch;
   }
   const allowedAt = (file: string, level: number) => shelf.mayPreview(file) && shelf.canOperateLexical(file, level);
   function status(batch: InspectionBatch) {
@@ -579,6 +590,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
             current.batches.splice(index, 1);
             const target = action.beforeId ? current.batches.findIndex(row => row.id === action.beforeId) : current.batches.length;
             current.batches.splice(target, 0, batch);
+            batch.manualOrder = true;
           } else if (action.type === 'cancel') {
             if (batch.items.some(isPending)) {
               batch.mode = 'cancelled';

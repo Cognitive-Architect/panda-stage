@@ -562,6 +562,57 @@ it('retires only orphaned explicit consumers, prioritizes the current shot under
   } finally { session.close(); await fixture.cleanup(); }
 }, 20_000);
 
+it.each([
+  { mode: 'automatic', budget: 1, currentFirst: true },
+  { mode: 'manually moved', budget: 1, currentFirst: false },
+  { mode: 'budget exhausted', budget: 0, currentFirst: false },
+])('dispatches the applicable batch first across queued shots ($mode)', async ({ mode, budget, currentFirst }) => {
+  const fixture = await consumerQueueFixture();
+  const session = await fixture.open();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const distant = randomUUID(), current = randomUUID();
+    const A = randomUUID(), B = randomUUID();
+    const original = session.service.inspectSource.bind(session.service);
+    const inspect = vi.spyOn(session.service, 'inspectSource').mockImplementationOnce(async (...args) => {
+      await held; return original(...args);
+    });
+    const submitA = { type: 'submit', batchId: A, retain: true, candidates: [session.candidates[0]],
+      consumerIdsByCandidate: [[distant]], budgets: [{ root: fixture.materials, limit: 1 }] };
+    const submitB = { type: 'submit', batchId: B, retain: true, candidates: [session.candidates[1]],
+      consumerIdsByCandidate: [[current]], currentConsumerId: current, budgets: [{ root: fixture.materials, limit: budget }] };
+    session.jobs.setQueueForegroundBlocked(true);
+    if (mode === 'manually moved') {
+      await session.queue(submitB);
+      await session.queue(submitA);
+      await session.queue({ type: 'move', batchId: A, beforeId: B });
+    } else {
+      await session.queue(submitA);
+      await session.queue(submitB);
+    }
+    expect((await session.queue({ type: 'status' })).batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([A, B]);
+    expect(inspect).not.toHaveBeenCalled();
+    const expected = currentFirst ? B : A;
+    const other = currentFirst ? A : B;
+    session.jobs.setQueueForegroundBlocked(false);
+    await vi.waitFor(async () => {
+      expect(inspect).toHaveBeenCalledOnce();
+      expect(await session.status(expected)).toMatchObject({ items: [{ status: 'checking' }], budgets: [{ admitted: 1 }] });
+      expect(await session.status(other)).toMatchObject({ items: [{ status: 'pending' }], budgets: [{ admitted: 0 }] });
+    });
+    session.jobs.setQueueForegroundBlocked(true);
+    release();
+    await vi.waitFor(async () => expect(await session.status(expected)).toMatchObject({ status: 'completed', completed: 1 }), { timeout: 10_000 });
+    expect(await session.status(other)).toMatchObject({ pending: 1, budgets: [{ admitted: 0 }] });
+    expect(inspect).toHaveBeenCalledOnce();
+    await session.queue({ type: 'cancel', batchId: other });
+    session.jobs.setQueueForegroundBlocked(false);
+    expect(await session.status(other)).toMatchObject({ status: 'cancelled', pending: 1 });
+    expect(inspect).toHaveBeenCalledOnce();
+  } finally { release(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
 it('drains an orphaned active parser without retaining it and preserves an already-dispatched unknown retain', async () => {
   const fixture = await consumerQueueFixture();
   let session = await fixture.open();
