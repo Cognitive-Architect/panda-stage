@@ -13,7 +13,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
-import type { DesktopSeriesCommand, SeriesRecommendationIntent, SeriesRecommendationEcho, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesRecommendationIntent, SeriesRecommendationEcho, SeriesRecommendationAdjustmentCost, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -26,7 +26,7 @@ type HandoffRecipient = { episodeId: string; label: string };
 type Selection = { seriesId: string; episodeId: string; label: string; handoffRecipients?: HandoffRecipient[] };
 type Habit = { key: string; status: string; candidates: Recommendation[]; yielded: { recommendation: Recommendation; reason: string }[] };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
-type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured';
+type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost;
   usageEvidence?: { scope: 'action-resource'; verifiedCount: number; status: 'recorded-checked' | 'partial' | 'not-recorded' } };
 type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number; sceneContextHash?: string };
 type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: Approval; scopedApprovals?: Approval[]; approvalHistory?: (Approval & { outcome: string })[]; useStatus?: string };
@@ -361,7 +361,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     (habitTarget !== 'character' || habitActors.some(actor => actor.identityId === habitIdentity));
   const echoContext = JSON.stringify([projectRoot, projectId, openInstanceId, seriesId, episodeId, shotId]);
   const echo = echoSelection?.context === echoContext ? echoSelection.reference : undefined;
-  const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, receivingHabit, storyTime, shotId, refresh, recommendationMode, echo]);
+  const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, receivingHabit, storyTime, shotId, selectionKey, snapshot.dirty, refresh, recommendationMode, echo]);
   const currentRecommendations = records?.contextKey === recommendationContext ? records : undefined;
   const retainedOffset = methodPage?.context === recommendationContext ? methodPage.offset : 0;
   const retainedPage = currentRecommendations?.retainedOffset === retainedOffset ? currentRecommendations : undefined;
@@ -388,6 +388,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       recommendResources: true as const, retainedOffset, includeMethodReferences: true as const,
       recommendationIntent: echo ? 'intentional-echo' as const : recommendationMode,
       ...(echo && { recommendationEcho: echo }),
+      ...(!snapshot.dirty && valid && shotId && layerId && eventId && { recommendationTarget: { shotId, layerId, eventId, startMs, endMs } }),
       ...(shotId && receivingHabit.trim() && habitTimeValid ? { habitKey: receivingHabit.trim(), storyTime: Number(storyTime), openingShotId: shotId } : {}), ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}) };
     const task = async () => {
       let data = await send(work, { ...base,
@@ -780,7 +781,23 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
                 {row.approval.performance && ' · ' + row.approval.performance.startMs + '–' + row.approval.performance.endMs + ' ms'}</small></p>}
               {row.usageEvidence && <p><small>{row.usageEvidence.status === 'not-recorded' ? '没有原生使用回执，历史用量未知' :
                 '已核对动作使用 ' + row.usageEvidence.verifiedCount + ' 次' + (row.usageEvidence.status === 'partial' ? '（尚有缺项）' : '（仅已登记回执）')}
-                {row.cost === 'unmeasured' && ' · 制作成本未测'}</small></p>}
+                {row.cost === 'unmeasured' && !row.adjustmentCost && ' · 制作成本未测'}</small></p>}
+              {row.adjustmentCost && <details><summary>{row.adjustmentCost.estimate.status === 'estimated'
+                ? '估计需核对 ' + row.adjustmentCost.estimate.stepCount + ' 类步骤' : '本次调整工作量未知'}</summary>
+                {row.adjustmentCost.estimate.status === 'estimated' && <ul>{row.adjustmentCost.estimate.steps.map(step =>
+                  <li key={step.kind}>{({ 'review-conditions': '核对认可适用条件', 'fit-duration': '调整片段时长',
+                    'review-playback': '核对变速、倒放及源段范围',
+                    'check-actor-compatibility': '核对目标演员兼容性', rehearse: '试演并核对实际效果' })[step.kind]}
+                    {step.differenceMs !== undefined && '（目标区间相差 ' + step.differenceMs + ' ms）'}
+                    {step.mapping === 'unknown' && '（实际造型及部件／骨骼映射工作量未知）'}</li>)}</ul>}
+                {row.adjustmentCost.observed.status !== 'unknown' ? <p><small>已核对动作使用整段 {row.adjustmentCost.observed.sampleCount} 次
+                  {row.adjustmentCost.observed.status === 'partial' && '（部分回执）'}；与原出场相比，时长不同 {row.adjustmentCost.observed.changedDuration} 次，
+                  播放参数不同 {row.adjustmentCost.observed.changedPlayback} 次。
+                  {row.adjustmentCost.observed.modifiedBorrow !== undefined && ' 借动作后改动 ' + row.adjustmentCost.observed.modifiedBorrow + ' 次，原样 ' + row.adjustmentCost.observed.asImportedBorrow + ' 次。'}
+                  {!!row.adjustmentCost.observed.borrowEvidenceUnknown && ' ' + row.adjustmentCost.observed.borrowEvidenceUnknown + ' 次无明确借用适配凭证。'}</small></p>
+                  : <p><small>没有可核对的动作调整记录。</small></p>}
+                <small>已测为正式记录差异，不是人工工时；估计步骤不是时长或费用，实际制作耗时未知。</small>
+              </details>}
               {title === '可借演法' && row.echoRef && !echo && <Button variant="secondary" disabled={busy}
                 onClick={() => row.echoRef && setEchoSelection({ context: echoContext, reference: row.echoRef })}>指定刻意呼应</Button>}
               {title !== '已停荐' || row.excludedInCurrentWork

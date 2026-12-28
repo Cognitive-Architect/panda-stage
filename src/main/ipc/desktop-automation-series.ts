@@ -25,7 +25,7 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesRecommendationEcho, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesRecommendationEcho, type SeriesRecommendationAdjustmentCost, type SeriesRecommendationTarget, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -309,6 +309,44 @@ function occurrencePlayback(event: CharacterActionEvent) {
   const { sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior } = event;
   return { basis: 'authored' as const, playbackRate: event.playbackRate ?? 1, reverse: event.reverse ?? false, loop: event.loop ?? false,
     sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior };
+}
+
+/** Compare only actual reviewed source and explicitly selected saved target
+ * occurrences. Count adjustment/review categories, never assert person-time,
+ * physical motion compatibility, zero work or a successful application. */
+function recommendationOccurrence(project: Project, selection: SeriesRecommendationTarget) {
+  const shot = project.shots.find(item => item.id === selection.shotId);
+  const layer = shot?.layers.find(item => item.id === selection.layerId);
+  if (!shot || layer?.source.kind !== 'character') return undefined;
+  const actorId = layer.source.characterId;
+  const actor = project.characters.find(item => item.id === actorId);
+  const event = shot?.timelineEvents.find(item => item.id === selection.eventId);
+  if (event?.type !== 'character-action' || event.layerId !== layer.id ||
+      selection.startMs < event.startMs || selection.endMs > event.endMs || !actor) return undefined;
+  const action = actor.actions?.find(item => item.id === event.actionId);
+  return action ? { actor, action, event, shot, layer, durationMs: selection.endMs - selection.startMs } : undefined;
+}
+function recommendAdjustment(source: Project, selection: SeriesRecommendationTarget,
+  target: Project, receiving: SeriesRecommendationTarget): SeriesRecommendationAdjustmentCost['estimate'] {
+  const from = recommendationOccurrence(source, selection), to = recommendationOccurrence(target, receiving);
+  if (!from || !to) return { status: 'unknown' };
+  const steps: Extract<SeriesRecommendationAdjustmentCost['estimate'], { status: 'estimated' }>['steps'] = [{ kind: 'review-conditions' }];
+  if (from.durationMs !== to.durationMs) steps.push({ kind: 'fit-duration', differenceMs: to.durationMs - from.durationMs });
+  if (fingerprint(occurrencePlayback(from.event)) !== fingerprint(occurrencePlayback(to.event))) steps.push({ kind: 'review-playback' });
+  // The raw actor definition does not prove the selected occurrence's
+  // effective skin, rig, or mapping at this time. A different occurrence
+  // requires the native compatibility review; mapping workload stays unknown.
+  if (source.id !== target.id || from.actor.id !== to.actor.id ||
+      selection.shotId !== receiving.shotId || selection.layerId !== receiving.layerId ||
+      selection.eventId !== receiving.eventId ||
+      fingerprint(collectPerformanceAppearanceSources(source, from.actor, from.shot, from.layer, selection.startMs, selection.endMs)
+        .schedule.map(row => ({ ...row, at: row.at - selection.startMs }))) !==
+      fingerprint(collectPerformanceAppearanceSources(target, to.actor, to.shot, to.layer, receiving.startMs, receiving.endMs)
+        .schedule.map(row => ({ ...row, at: row.at - receiving.startMs })))) {
+    steps.push({ kind: 'check-actor-compatibility', mapping: 'unknown' });
+  }
+  steps.push({ kind: 'rehearse' });
+  return { status: 'estimated', stepCount: steps.length, steps };
 }
 
 function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource, seriesId: string) {
@@ -2345,10 +2383,24 @@ export function createDesktopAutomationSeries(options: {
     type Recommendation = { resourceRecordId: string; resourceId: string; episodeId: string;
       sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string };
       sourcePin: NonNullable<Resource['sourcePin']>; approval: Approval; excludedInCurrentWork?: boolean;
-      echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured' };
+      echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost };
     const intent = command.recommendationIntent;
     const usageSources = new Map<string, { resource: Resource; episode: Episode; source: Extract<Awaited<ReturnType<typeof pinnedPerformanceEpisode>>, { status: 'verified' }> }>();
-    const usageChecks = new Map<string, { recorded: number; proofs: PerformancePresentation[] }>();
+    const usageChecks = new Map<string, { recorded: number; proofs: PerformancePresentation[];
+      observations: { proof: PerformancePresentation; use: NonNullable<ReturnType<typeof savedActionUse>> }[] }>();
+    // Pin a selected saved target in the existing bounded source pool. GUI
+    // unsaved/stale selections keep the historical observations only.
+    const targetSelection = intent && command.recommendationTarget;
+    const targetEditor = workbench && matchedEditor(workbench);
+    let targetCheck: Extract<Awaited<ReturnType<typeof pinnedPerformanceEpisode>>, { status: 'verified' }> | undefined;
+    if (targetSelection && current && (!workbench || targetEditor && !targetEditor.dirty)) {
+      let check = examined.get(current.episodeId);
+      if (!check && examined.size < 24) examined.set(current.episodeId, check = pinnedPerformanceEpisode(current));
+      const target = await check;
+      if (target?.status === 'verified' && recommendationOccurrence(target.project, targetSelection) &&
+          (!workbench || targetEditor && fingerprint(targetEditor.project) === fingerprint(target.project))) targetCheck = target;
+    }
+    const targetProofs = new Map<string, PerformancePresentation>();
     let recommendationIncomplete = !!intent && !current;
     const recommendations: Recommendation[] = [];
     const counterexamples: Recommendation[] = [];
@@ -2466,7 +2518,11 @@ export function createDesktopAutomationSeries(options: {
             const shot = approval.performance && verified.project.shots.find(row => row.id === approval.performance!.shotId);
             const layer = shot && shot.layers.find(row => row.id === approval.performance!.layerId);
             const action = findResource(verified.project, resource);
-            if (ranked) usageSources.set(resource.id, { resource, episode, source: verified });
+            if (ranked) {
+              usageSources.set(resource.id, { resource, episode, source: verified });
+              if (targetCheck) targetProofs.set(resource.id, { seriesId: series.id, work: current, episode, resource,
+                saved: { root: targetCheck.root, version: targetCheck.version } });
+            }
             list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
               episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork,
               ...(ranked && { cost: 'unmeasured', ...(echoRef && { echoRef }),
@@ -2480,6 +2536,7 @@ export function createDesktopAutomationSeries(options: {
         const uses = resource.actualUses ?? [];
         const distinct = new Map(uses.map(use => [JSON.stringify([use.episodeId, use.shotId, use.eventId]), use]));
         const proofs: PerformancePresentation[] = [];
+        const observations: { proof: PerformancePresentation; use: NonNullable<ReturnType<typeof savedActionUse>> }[] = [];
         for (const use of distinct.values()) {
           const targetEpisode = byEpisode.get(use.episodeId);
           if (!targetEpisode) continue;
@@ -2489,9 +2546,11 @@ export function createDesktopAutomationSeries(options: {
           const actual = target?.status === 'verified' && savedActionUse(target.project, source.project, resource,
             { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId }, series.id);
           if (!actual || target?.status !== 'verified' || actual.definitionHash !== use.definitionHash) continue;
-          proofs.push({ seriesId: series.id, work: targetEpisode, episode, resource, saved: { root: target.root, version: target.version } });
+          const proof = { seriesId: series.id, work: targetEpisode, episode, resource, saved: { root: target.root, version: target.version } };
+          proofs.push(proof);
+          observations.push({ proof, use: actual });
         }
-        usageChecks.set(resource.id, { recorded: uses.length, proofs });
+        usageChecks.set(resource.id, { recorded: uses.length, proofs, observations });
       }
     }
     const habitRows: { rank: number; usage: 'example' | 'counterexample'; verified: boolean; recommendation?: Recommendation }[] = [];
@@ -2583,7 +2642,7 @@ export function createDesktopAutomationSeries(options: {
     }
     // Rejection reconstruction already runs in the write queue. For a read, publish
     // only proofs that still match after all saved-source and retained-text reads.
-    const presentationProofs = [...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs)];
+    const presentationProofs = [...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs), ...targetProofs.values()];
     const valid = rejectionCandidates ? undefined : await currentPresentations(presentationProofs);
     const live = ({ resourceRecordId }: { resourceRecordId: string }) =>
       !valid || valid.has(livePresentations.get(resourceRecordId)!);
@@ -2679,6 +2738,8 @@ export function createDesktopAutomationSeries(options: {
     // The opening actor binding is part of the recommendation context, not
     // just the saved source. Recheck after the source reads.
     let finalHabitSources: Set<PerformancePresentation> | undefined;
+    let finalRecommendationSources = valid;
+    let laterPresentationChecked = false;
     const habitContextCurrent = command.habitKey && current && command.openingShotId &&
         openingResult?.habitCastVerified && opening?.shotId === command.openingShotId
       ? await latestPerformanceSeries(series.id, async () => {
@@ -2690,12 +2751,13 @@ export function createDesktopAutomationSeries(options: {
         // Last awaited barrier checks the target file version and every
         // source version together. Read the live revision only afterwards.
         const [sources, targetVersion] = await Promise.all([
-          currentPresentations(habitRows.flatMap(row => {
+          currentPresentations([...presentationProofs, ...habitRows.flatMap(row => {
             const presentation = row.recommendation && livePresentations.get(row.recommendation.resourceRecordId);
             return presentation ? [presentation] : [];
-          })),
+          })]),
           realpath(current.projectRoot).then(root => root === checked.root ? projectFileVersion(root) : undefined).catch(() => undefined),
         ]);
+        if (!rejectionCandidates) { finalRecommendationSources = sources; laterPresentationChecked = true; }
         if (!targetVersion || targetVersion !== checked.version) return false;
         finalHabitSources = sources;
         if (liveOpening) {
@@ -2709,15 +2771,51 @@ export function createDesktopAutomationSeries(options: {
     const habit = command.habitKey ? resolveHabitPrecedence((habitContextCurrent ? habitRows : []).map(row => ({
       ...row, verified: row.verified && !!row.recommendation && !!finalHabitSources?.has(livePresentations.get(row.recommendation.resourceRecordId)!),
     }))) : undefined;
-    const visibleRecommendations = recommendations.filter(live);
+    // Combined habit reads have a later barrier. Do not surface observations
+    // verified only before that await. A failed later check leaves cost unknown.
+    const habitBarrierNeeded = !!(command.habitKey && current && command.openingShotId &&
+      openingResult?.habitCastVerified && opening?.shotId === command.openingShotId);
+    if (habitBarrierNeeded && !laterPresentationChecked && !rejectionCandidates)
+      finalRecommendationSources = await currentPresentations(presentationProofs);
+    // All combined branches (including already-built style history and
+    // retained private text) share the last presentation barrier. Do not
+    // return a stale partial result if any initially authorized proof is lost.
+    if (valid && finalRecommendationSources && [...valid].some(row => !finalRecommendationSources!.has(row)))
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'Recommendation evidence changed; query again.' };
+    const currentRecommendation = ({ resourceRecordId }: { resourceRecordId: string }) =>
+      !finalRecommendationSources || finalRecommendationSources.has(livePresentations.get(resourceRecordId)!);
+    const visibleRecommendations = recommendations.filter(intent ? currentRecommendation : live);
     const rankedRecommendations = intent ? visibleRecommendations.map(row => {
       const checked = usageChecks.get(row.resourceRecordId)!;
-      const verifiedCount = checked.proofs.filter(proof => !valid || valid.has(proof)).length;
+      const verifiedCount = checked.proofs.filter(proof => !finalRecommendationSources || finalRecommendationSources.has(proof)).length;
       // Receipt coverage is not a scan of all historical films. Zero checked
       // uses is never evidence that the action has never been used.
       const status = !checked.recorded ? 'not-recorded' as const :
         verifiedCount === checked.recorded && checked.recorded < 64 ? 'recorded-checked' as const : 'partial' as const;
-      return { ...row, usageEvidence: { scope: 'action-resource' as const, verifiedCount, status } };
+      const from = usageSources.get(row.resourceRecordId);
+      const span = row.approval.performance;
+      const occurrence = from && span && recommendationOccurrence(from.source.project, span);
+      const observed = checked.observations.filter(sample => !finalRecommendationSources || finalRecommendationSources.has(sample.proof));
+      // Whole saved action occurrences, not the selected subrange's edit time.
+      // Count only actual current use proofs, and leave missing evidence unknown.
+      const adjustmentCost: SeriesRecommendationAdjustmentCost = {
+        observed: occurrence && observed.length ? {
+          status: status === 'recorded-checked' ? 'measured' : 'partial',
+          sampleCount: observed.length,
+          changedDuration: observed.filter(({ use }) => use.endMs - use.startMs !== occurrence.event.endMs - occurrence.event.startMs).length,
+          changedPlayback: observed.filter(({ use }) => fingerprint(use.playback) !== fingerprint(occurrencePlayback(occurrence.event))).length,
+          ...observed.some(({ use }) => 'adaptation' in use && !!use.adaptation) && {
+            modifiedBorrow: observed.filter(({ use }) => 'adaptation' in use && use.adaptation === 'modified').length,
+            asImportedBorrow: observed.filter(({ use }) => 'adaptation' in use && use.adaptation === 'as-imported').length,
+          },
+          borrowEvidenceUnknown: observed.filter(({ use }) => !('adaptation' in use) || !use.adaptation).length,
+        } : { status: 'unknown' },
+        estimate: from && span && targetCheck && targetSelection && (!finalRecommendationSources || finalRecommendationSources.has(targetProofs.get(row.resourceRecordId)!)) &&
+          (!workbench || matchedEditor(workbench) && !matchedEditor(workbench)?.dirty)
+            ? recommendAdjustment(from.source.project, span, targetCheck.project, targetSelection) : { status: 'unknown' },
+        elapsed: 'unknown',
+      };
+      return { ...row, adjustmentCost, usageEvidence: { scope: 'action-resource' as const, verifiedCount, status } };
     }) : [];
     if (intent && visibleRecommendations.length !== recommendations.length) recommendationIncomplete = true;
     const scopeRank = (row: Recommendation) => row.approval.scope.kind === 'work' ? 2 : row.approval.scope.kind === 'style' ? 1 : 0;
@@ -2729,8 +2827,13 @@ export function createDesktopAutomationSeries(options: {
       b.usageEvidence.verifiedCount - a.usageEvidence.verifiedCount || Number(known(b)) - Number(known(a));
     const exploreOrder = (a: typeof rankedRecommendations[number], b: typeof rankedRecommendations[number]) =>
       Number(known(b)) - Number(known(a)) || (known(a) && known(b) ? a.usageEvidence.verifiedCount - b.usageEvidence.verifiedCount : 0);
+    const adjustmentOrder = (a: typeof rankedRecommendations[number], b: typeof rankedRecommendations[number]) => {
+      const estimateA = a.adjustmentCost.estimate, estimateB = b.adjustmentCost.estimate;
+      return estimateA.status === 'estimated' && estimateB.status === 'estimated'
+        ? estimateA.stepCount - estimateB.stepCount : Number(estimateB.status === 'estimated') - Number(estimateA.status === 'estimated');
+    };
     rankedRecommendations.sort((a,b) => (intent === 'stable' ? stableOrder(a,b) || scopeOrder(a,b) :
-      intent === 'explore' ? exploreOrder(a,b) || scopeOrder(a,b) : scopeOrder(a,b) || stableOrder(a,b)) || sourceOrder(a,b));
+      intent === 'explore' ? exploreOrder(a,b) || scopeOrder(a,b) : scopeOrder(a,b) || stableOrder(a,b)) || adjustmentOrder(a,b) || sourceOrder(a,b));
     // The same reviewed range can be approved in several scopes. Keep only
     // one recommendation for that range (the closest approved scope wins).
     const ranked = new Map<string, typeof rankedRecommendations[number]>();
@@ -2776,7 +2879,7 @@ export function createDesktopAutomationSeries(options: {
       const habitRoot = habitContextCurrent && current ? openingResult?.habitOpeningRoot : undefined;
       const final = await currentPresentationSnapshot(presentationProofs, habitRoot ? [habitRoot] : []);
       const latest = final?.latest.series.find(row => row.id === series.id);
-      const lostProof = valid?.size && [...valid].some(row => !final?.valid.has(row));
+      const lostProof = [...(valid ?? []), ...(finalRecommendationSources ?? [])].some(row => !final?.valid.has(row));
       const liveOpening = habitRoot && command.openingSession;
       const editor = liveOpening && habitRoot ? options.readLiveOpeningSnapshot?.(habitRoot) : undefined;
       const staleHabit = habitRoot && (!final?.versions.get(habitRoot) ||

@@ -322,11 +322,25 @@ export const SeriesRecommendationIntentSchema = z.enum(['balanced', 'stable', 'e
 export type SeriesRecommendationIntent = z.infer<typeof SeriesRecommendationIntentSchema>;
 export const SeriesRecommendationEchoSchema = z.strictObject({ resourceRecordId: id, version: reviewHash });
 export type SeriesRecommendationEcho = z.infer<typeof SeriesRecommendationEchoSchema>;
+const recommendationTarget = performanceRange;
+export type SeriesRecommendationTarget = z.infer<typeof recommendationTarget>;
+export type SeriesRecommendationAdjustmentKind = 'review-conditions' | 'fit-duration' | 'review-playback' |
+  'check-actor-compatibility' | 'rehearse';
+export interface SeriesRecommendationAdjustmentCost {
+  /** Saved occurrence observations, not time spent or complete edit history. */
+  observed: { status: 'measured' | 'partial' | 'unknown'; sampleCount?: number;
+    changedDuration?: number; changedPlayback?: number; modifiedBorrow?: number; asImportedBorrow?: number;
+    borrowEvidenceUnknown?: number };
+  estimate: { status: 'estimated'; stepCount: number;
+    steps: { kind: SeriesRecommendationAdjustmentKind; differenceMs?: number; mapping?: 'unknown' }[];
+  } | { status: 'unknown' };
+  elapsed: 'unknown';
+}
 const recommendationIntentFields = { recommendationIntent: SeriesRecommendationIntentSchema.optional(),
-  recommendationEcho: SeriesRecommendationEchoSchema.optional() };
+  recommendationEcho: SeriesRecommendationEchoSchema.optional(), recommendationTarget: recommendationTarget.optional() };
 function validRecommendationIntent(row: { recommendationIntent?: SeriesRecommendationIntent; recommendationEcho?: SeriesRecommendationEcho;
-  episodeId?: string; recommendResources?: boolean }) {
-  return (!row.recommendationIntent || !!row.episodeId && row.recommendResources === true) &&
+  episodeId?: string; recommendResources?: boolean; recommendationTarget?: SeriesRecommendationTarget }) {
+  return (!row.recommendationTarget || !!row.recommendationIntent) && (!row.recommendationIntent || !!row.episodeId && row.recommendResources === true) &&
     (row.recommendationIntent === 'intentional-echo') === !!row.recommendationEcho;
 }
 const query = z.strictObject({

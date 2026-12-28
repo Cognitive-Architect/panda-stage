@@ -499,12 +499,20 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
 
 it('changes recommendation intent through the existing query and keeps an unavailable exact echo without a substitute', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const project = graphicFaceProject();
+  const seed = graphicFaceProject();
+  const target = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: 'cost-event', startMs: 0, endMs: 500 };
+  const actor = seed.characters[0]!;
+  const action = { id: 'cost-action', name: 'A', animationId: FACE_GRAPHIC_ID, placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+  const project = { ...seed, characters: [{ ...actor, actions: [action] }, ...seed.characters.slice(1)],
+    shots: seed.shots.map(shot => ({ ...shot, timelineEvents: [{ ...target, type: 'character-action' as const, id: target.eventId, actionId: action.id }] })) };
   const ref = { resourceRecordId: 'signature', version: 'e'.repeat(64) };
   const row = { ...{ resourceRecordId: ref.resourceRecordId }, echoRef: ref, cost: 'unmeasured',
     sourceDetails: { episodeLabel: '第一集', shotName: '门口', layerName: '演员', actionName: '招牌动作' },
     approval: { note: '导演认可', director: '导演', performance: { startMs: 100, endMs: 300, conditions: '进门' } },
-    usageEvidence: { scope: 'action-resource', status: 'recorded-checked', verifiedCount: 2 } };
+    usageEvidence: { scope: 'action-resource', status: 'recorded-checked', verifiedCount: 2 },
+    adjustmentCost: { elapsed: 'unknown', observed: { status: 'measured', sampleCount: 2, changedDuration: 1,
+      changedPlayback: 0, borrowEvidenceUnknown: 2 }, estimate: { status: 'estimated', stepCount: 3,
+      steps: [{ kind: 'review-conditions' }, { kind: 'fit-duration', differenceMs: 50 }, { kind: 'rehearse' }] } } };
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
     WorkbenchPerformanceCommandSchema.parse(command);
@@ -519,13 +527,27 @@ it('changes recommendation intent through the existing query and keeps an unavai
     await act(async () => root.render(createElement(PerformanceNotesDialog, {
       snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 }, shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
     })));
+    await act(async () => {
+      const label = [...host.querySelectorAll('label')].find(row =>
+        [...row.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim() === '动作'))!;
+      const input = label.querySelector('select')!;
+      input.value = target.eventId;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', recommendationTarget: target,
+    }));
     const mode = host.querySelector<HTMLSelectElement>('section[aria-label="推荐意图"] select')!;
     expect(mode.value).toBe('balanced');
     await act(async () => { mode.value = 'stable'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'stable' }));
     expect(host.textContent).toContain('第一集 · 门口 · 演员 · 招牌动作 · 100–300 ms');
     expect(host.textContent).toContain('已核对动作使用 2 次');
-    expect(host.textContent).toContain('制作成本未测');
+    expect(host.textContent).not.toContain('制作成本未测');
+    expect(host.textContent).toContain('估计需核对 3 类步骤');
+    expect(host.textContent).toContain('目标区间相差 50 ms');
+    expect(host.textContent).toContain('时长不同 1 次');
+    expect(host.textContent).toContain('实际制作耗时未知');
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '指定刻意呼应')!.click());
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
       action: 'query', recommendationIntent: 'intentional-echo', recommendationEcho: ref,

@@ -1344,7 +1344,53 @@ it('keeps historical style decisions retractable while revoked and excluded exam
       director: '接收导演', method: '本人确认的手法', decision: 'activate', representativeResourceId: 'a', habitScope });
     const initial = await query();
     expect(initial.styleDecisions).toMatchObject([{ state: 'activated', hadHabit: true, habit: { resourceRecordId: 'a' }, examples: [{ reason: '例片私有理由-a' }, { reason: '例片私有理由-b' }, { reason: '例片私有理由-c' }, { reason: '例片私有理由-d' }] }]);
-    await data({ action: 'withdraw-approval', resourceRecordId: 'a', approvalScope: scope, performanceUsage: 'example' });
+    // One combined recommendation/habit read builds all the presentation
+    // branches before the later habit proof. Withdraw on that last read:
+    // neither style history nor any previously built recommendation branch
+    // can return the earlier authorization.
+    const extra = stages[3]!;
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: extra.event.id, startMs: 100, endMs: 300 };
+    const proof = await data({ action: 'review-performance', resourceRecordId: 'd' });
+    await data({ action: 'approve-resource', resourceRecordId: 'd', expectedDefinitionHash: String(proof.definitionHash),
+      expectedPerformanceHash: String(proof.performanceHash), approval: { scope, director: '导演', note: '反例私有理由',
+        performance: { ...selection, reasonAuthor: '私人署名-d', conditions: '普通戏', usage: 'counterexample' } } });
+    await data({ action: 'exclude-resource', resourceRecordId: 'c', scope: { kind: 'work', episodeId: 'target' }, excluded: true });
+    const combined: Spec = { action: 'query', episodeId: 'target', openingShotId: IDS.shot, storyTime: 100, habitKey: '本人习惯',
+      recommendResources: true, recommendationIntent: 'stable', recommendationStyle: scope.label, resourceRecordId: 'a' };
+    const present = await data(combined);
+    expect(present).toMatchObject({ resources: expect.arrayContaining([expect.objectContaining({ id: 'a' })]),
+      recommendations: expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'a', approval: expect.objectContaining({ note: '例片私有理由-a' }) })]),
+      retainedMethods: expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'b' })]),
+      counterexamples: expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'd' })]),
+      excludedRecommendations: expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'c' })]),
+      styleSuggestions: expect.arrayContaining([expect.objectContaining({ examples: expect.arrayContaining([
+        expect.objectContaining({ resourceRecordId: 'a', reason: '例片私有理由-a' }),
+      ]) })]),
+      styleDecisions: expect.arrayContaining([expect.objectContaining({ examples: expect.arrayContaining([
+        expect.objectContaining({ resourceRecordId: 'a', reason: '例片私有理由-a' }),
+      ]) })]) });
+    const writer = createDesktopAutomationSeries({ userData });
+    const storage = await import('../../src/main/services/fla-commit-primitives');
+    const original = storage.readBoundedJsonFile;
+    let reads = 0, withdrew = false;
+    const hook = vi.spyOn(storage, 'readBoundedJsonFile').mockImplementation((async (...args: Parameters<typeof original>) => {
+      if (String(args[0]).endsWith('creative-studio-continuity.json') && ++reads === 4) {
+        const result = await writer({ name: 'series.continuity', seriesId: 'series', action: 'withdraw-approval',
+          resourceRecordId: 'a', approvalScope: scope, performanceUsage: 'example' });
+        expect(result).toMatchObject({ ok: true, data: { withdrawn: true } });
+        withdrew = true;
+      }
+      return original(...args);
+    }) as typeof original);
+    try {
+      const stale = await series({ name: 'series.continuity', seriesId: 'series', ...combined });
+      expect(withdrew).toBe(true);
+      expect(stale).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(stale).not.toHaveProperty('data');
+      expect(JSON.stringify(stale)).not.toContain('例片私有理由-a');
+    } finally { hook.mockRestore(); }
+    await data({ action: 'exclude-resource', resourceRecordId: 'c', scope: { kind: 'work', episodeId: 'target' }, excluded: false });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'd', approvalScope: scope, performanceUsage: 'counterexample' });
     const lostSource = await query();
     expect(lostSource.styleDecisions).toMatchObject([{ state: 'activated', hadHabit: true, habitRecordStatus: 'recorded' }]);
     expect((lostSource.styleDecisions as Record<string, unknown>[])[0]).not.toHaveProperty('habit');
@@ -1408,7 +1454,7 @@ it('orders only verified approved experience by explicit repetition intent and n
   try {
     const projects = new ProjectService();
     const live: { editor?: { project: Awaited<ReturnType<typeof stagePerformance>>['staged']; revision: number; openInstanceId: number; dirty: boolean } } = {};
-    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'), readLiveOpeningSnapshot: () => live.editor ?? null });
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'), projectService: projects, readLiveOpeningSnapshot: () => live.editor ?? null });
     // Exercise the real command schema, as CLI and Workbench both do before dispatch.
     const send = async (command: Record<string, unknown>) => {
       const result = await series(DesktopSeriesCommandSchema.parse({ name: 'series.continuity', seriesId: 'series', ...command }));
@@ -1418,12 +1464,12 @@ it('orders only verified approved experience by explicit repetition intent and n
     const add = async (id: string, count: number, approved: boolean | 'generic') => {
       const root = path.join(folder, id + '.pandastage');
       const { staged, actionId, event } = await stagePerformance(projects, root);
-      const again = { ...event, id: randomUUID(), startMs: 500, endMs: 1000 };
+      const again = { ...event, id: randomUUID(), startMs: 500, endMs: 900 };
       const project = count === 2 ? ProjectSchema.parse({ ...staged, shots: staged.shots.map(
         (shot, n) => n === 0 ? { ...shot, timelineEvents: [...shot.timelineEvents, again] } : shot) }) : staged;
       if (count === 2) await projects.save(root, project);
       await send({ action: 'link-episode', episode: { episodeId: id, projectId: project.id, projectRoot: root,
-        label: id, productionOrder: id === 'fresh' ? 1 : id === 'repeat' ? 2 : id === 'unknown' ? 3 : id === 'aaa-generic' ? 4 : 5, story: { start: 0, end: 1000 } } });
+        label: id, productionOrder: id === 'fresh' ? 1 : id === 'repeat' ? 2 : id === 'unknown' ? 3 : id === 'aaa-generic' ? 4 : id === 'aa-tie' ? 6 : 5, story: { start: 0, end: 1000 } } });
       const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
       await send({ action: 'save-resource', resource: { id, episodeId: id, kind: 'character-action', resourceId: actionId,
         status: 'unused-candidate', recordedBy: 'Editor', suitability: '开门', ...(approved !== 'generic' && { selection }) } });
@@ -1455,13 +1501,36 @@ it('orders only verified approved experience by explicit repetition intent and n
     expect(await send({ action: 'query', episodeId: 'fresh', resourceRecordId: 'aaa-generic' })).toMatchObject({ resources: [{ id: 'aaa-generic' }] });
     const stable = await query('stable', { limit: 1 });
     expect(stable).toMatchObject({ recommendations: [{ resourceRecordId: 'repeat', sourceDetails: { episodeLabel: 'repeat' },
-      approval: { note: 'repeat-reason', performance: repeat.selection }, usageEvidence: { verifiedCount: 2, status: 'recorded-checked' }, cost: 'unmeasured' }] });
+      approval: { note: 'repeat-reason', performance: repeat.selection }, usageEvidence: { verifiedCount: 2, status: 'recorded-checked' }, cost: 'unmeasured',
+      adjustmentCost: { elapsed: 'unknown', estimate: { status: 'unknown' },
+        observed: { status: 'measured', sampleCount: 2, changedDuration: 1, changedPlayback: 0, borrowEvidenceUnknown: 2 } } }] });
+    expect((stable.recommendations as { adjustmentCost: { observed: object } }[])[0]!.adjustmentCost.observed).not.toHaveProperty('modifiedBorrow');
+    const target = { ...fresh.selection, endMs: 350 };
+    const estimated = await query('stable', { recommendationTarget: target });
+    const rows = estimated.recommendations as { resourceRecordId: string; adjustmentCost: unknown }[];
+    expect(rows.find(row => row.resourceRecordId === 'fresh')).toMatchObject({ adjustmentCost: { elapsed: 'unknown',
+      estimate: { status: 'estimated', stepCount: 3, steps: [{ kind: 'review-conditions' },
+        { kind: 'fit-duration', differenceMs: 50 }, { kind: 'rehearse' }] } } });
+    expect(rows.find(row => row.resourceRecordId === 'repeat')).toMatchObject({ adjustmentCost: { elapsed: 'unknown',
+      estimate: { status: 'estimated', stepCount: 4, steps: [{ kind: 'review-conditions' },
+        { kind: 'fit-duration', differenceMs: 50 }, { kind: 'check-actor-compatibility' }, { kind: 'rehearse' }] } } });
+    const differentOccurrence = await send({ action: 'query', episodeId: 'repeat', recommendResources: true, recommendationIntent: 'stable',
+      recommendationTarget: { ...repeat.selection, eventId: repeat.again.id, startMs: 600, endMs: 800 } });
+    expect((differentOccurrence.recommendations as typeof rows).find(row => row.resourceRecordId === 'repeat'))
+      .toMatchObject({ adjustmentCost: { estimate: { status: 'estimated', steps: expect.arrayContaining([
+        { kind: 'check-actor-compatibility', mapping: 'unknown' },
+      ]) } } });
+    expect(JSON.stringify(differentOccurrence)).not.toContain('"matched"');
+    const unavailableTarget = await query('stable', { recommendationTarget: { ...target, eventId: randomUUID() } });
+    expect((unavailableTarget.recommendations as typeof rows).find(row => row.resourceRecordId === 'repeat'))
+      .toMatchObject({ adjustmentCost: { estimate: { status: 'unknown' } } });
     const explore = await query('explore', { limit: 1 });
     expect(explore).toMatchObject({ recommendations: [{ resourceRecordId: 'fresh', usageEvidence: { verifiedCount: 1 } }] });
     const balanced = await query('balanced');
     expect((balanced.recommendations as { resourceRecordId: string }[]).map(row => row.resourceRecordId)).toEqual(['repeat','fresh','unknown']);
-    expect(balanced).toMatchObject({ recommendations: expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'unknown',
-      usageEvidence: { scope: 'action-resource', verifiedCount: 0, status: 'not-recorded' } })]) });
+    expect((balanced.recommendations as typeof rows).find(row => row.resourceRecordId === 'unknown')).toMatchObject({
+      usageEvidence: { scope: 'action-resource', verifiedCount: 0, status: 'not-recorded' },
+      adjustmentCost: { observed: { status: 'unknown' }, elapsed: 'unknown' } });
     const echo = (stable.recommendations as { echoRef: { resourceRecordId: string; version: string } }[])[0]!.echoRef;
     expect(await query('intentional-echo', { recommendationEcho: { ...echo, version: 'f'.repeat(64) } })).toMatchObject({
       recommendationEchoStatus: 'unavailable', recommendations: [],
@@ -1478,12 +1547,36 @@ it('orders only verified approved experience by explicit repetition intent and n
     } });
     expect(await readFile(path.join(fresh.root, 'project.json'))).toEqual(freshBytes);
     expect(await readFile(path.join(repeat.root, 'project.json'))).toEqual(repeatBytes);
+    // A target edit during a later source read must not publish the old
+    // estimate. Source recommendation remains available and no false zero.
+    const readOriginal = projects.openReadOnly.bind(projects);
+    let changedTarget = false;
+    const race = vi.spyOn(projects, 'openReadOnly').mockImplementation(async root => {
+      const value = await readOriginal(root);
+      if (!changedTarget && root === repeat.root) {
+        changedTarget = true;
+        await projects.save(fresh.root, ProjectSchema.parse({ ...fresh.project, name: '目标新修订' }));
+      }
+      return value;
+    });
+    try {
+      const stale = await query('stable', { recommendationTarget: target });
+      expect(changedTarget).toBe(true);
+      expect((stale.recommendations as typeof rows).find(row => row.resourceRecordId === 'repeat'))
+        .toMatchObject({ adjustmentCost: { estimate: { status: 'unknown' } } });
+    } finally { race.mockRestore(); }
     const changed = ProjectSchema.parse({ ...repeat.project, shots: repeat.project.shots.map((shot,n) => n === 0 ?
       { ...shot, timelineEvents: shot.timelineEvents.filter(event => event.id !== repeat.again.id) } : shot) });
     await projects.save(repeat.root, changed);
     expect(await query('stable')).toMatchObject({ recommendations: expect.arrayContaining([
       expect.objectContaining({ resourceRecordId: 'repeat', usageEvidence: { scope: 'action-resource', verifiedCount: 1, status: 'partial' } }),
     ]) });
+    // An equally approved, equally repeated candidate with the same saved
+    // target actor needs fewer known review categories than a foreign actor.
+    await add('aa-tie', 1, true);
+    const tie = await query('stable', { recommendationTarget: target });
+    const tieRows = (tie.recommendations as typeof rows).map(row => row.resourceRecordId);
+    expect(tieRows.indexOf('fresh')).toBeLessThan(tieRows.indexOf('aa-tie'));
     await send({ action: 'withdraw-approval', resourceRecordId: 'repeat', approvalScope: { kind: 'series' }, performanceUsage: 'example' });
     expect(await query('intentional-echo', { recommendationEcho: echo })).toMatchObject({ recommendationEchoStatus: 'unavailable', recommendations: [] });
     expect(await send({ action: 'query', episodeId: 'fresh', resourceRecordId: 'unapproved' })).toMatchObject({
