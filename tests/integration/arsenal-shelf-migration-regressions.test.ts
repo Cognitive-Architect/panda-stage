@@ -6,14 +6,44 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from
 import { crc32 } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as windowsVolume from '../../src/main/services/windows-volume';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
+
+// Each fixture creates ordinary local files under a disposable realpath.
+// These business regressions verify actual file bytes, versions and writes;
+// the separate native Windows volume tests own placeholder-probe behavior.
+// Avoid spawning the Windows attribute helper for every known local fixture
+// source, which made many otherwise passing business checks timeout under
+// concurrent Windows CI. Anything outside these exact real directories, or a
+// missing/symlink/aliased leaf, still takes the real helper path.
+const fixtureRoots = new Set<string>();
+const originalAvailability = windowsVolume.queryWindowsFileAvailability;
+const lexicalKey = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
+beforeEach(() => {
+  vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async (file, signal) => {
+    signal?.throwIfAborted();
+    const absolute = path.resolve(file);
+    const within = [...fixtureRoots].some(root => {
+      const relative = path.relative(root, absolute);
+      return !relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative);
+    });
+    if (within) try {
+      const stat = await lstat(absolute);
+      if (!stat.isSymbolicLink() && (stat.isFile() || stat.isDirectory()) &&
+          lexicalKey(await realpath(absolute)) === lexicalKey(absolute)) return 'local';
+    } catch { /* An absent or changed leaf is not a verified fixture. */ }
+    return originalAvailability(file, signal);
+  });
+});
+afterEach(() => { vi.restoreAllMocks(); fixtureRoots.clear(); });
 
 // Reuse the PR's tests/integration/arsenal-shelf-transfer.test.ts fixture.
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 async function fixture() {
   const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-transfer-')));
+  fixtureRoots.add(profile);
   const root = path.join(profile, '旧库'), destination = path.join(profile, '新库');
   await mkdir(root);
   await mkdir(destination);
@@ -36,7 +66,7 @@ async function fixture() {
     return result;
   };
   return { root, destination, shelf, keep, list, profile,
-    async close() { shelf.close(); await rm(profile, { recursive: true, force: true }); } };
+    async close() { shelf.close(); fixtureRoots.delete(profile); await rm(profile, { recursive: true, force: true }); } };
 }
 
 type Shelf = ReturnType<typeof createArsenalShelf>;
