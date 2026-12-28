@@ -3,7 +3,7 @@ import { PrivateCharacterSourceAmplitudeSchema, type PrivateCharacterSourceAmpli
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { readShotTake } from './RehearsalChanges';
 import { assertShotEditable } from '../models/shotFinal';
-import { characterEndEffectorLockActiveAt, resolveCharacterEndEffectorBoneCoverage } from '../character-end-effector-lock';
+import { characterEndEffectorLayerStageMatrix, characterEndEffectorLockActiveAt, CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, resolveCharacterEndEffectorBoneCoverage } from '../character-end-effector-lock';
 import {
   applyTargetKeyMoves,
   compositeKeyTimesForTarget,
@@ -20,6 +20,9 @@ import {
 import { characterBoneProtectedPartIds, characterBoneTargetRef, clampCharacterBonePoseRotation, resolveCharacterBoneTree } from '../character-bone-pose';
 import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
+import { pointThroughContactMatrix, projectPointOnContactLine } from './LayerContactMarkService';
+import { hasCurrentGeneratedContactPass } from './GeneratedContactPass';
 import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
@@ -1345,7 +1348,7 @@ function currentUnsharedSourceGroup(project: Project, edit: ResolvedCharacterAct
 }
 
 /** Borrow only the authored native top-level root/hip translation trajectory.
- * This is not mass/physical center-of-gravity estimation. The target's existing bilateral stage foot locks must actually solve every native frame. Only
+ * This is not mass/physical center-of-gravity estimation. The target's existing stage foot locks must actually solve every native frame. Only
  * the selected private action's previously unowned translation channels change.
  */
 export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCharacterActionInstanceEdit,
@@ -1370,14 +1373,22 @@ export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCh
   if ((project.shotTemplates ?? []).some(template => [...template.snapshot.timelineEvents,
     ...(template.snapshot.retainedBeyondDuration?.timelineEvents ?? [])].some(row => row.type === 'character-action' && row.actionId === action.id)))
     throw Error('该动作仍被已保存模板引用，请保持原版。');
+  // Only the exact adopted, unmodified seat pass can establish seated support;
+  // unknown parent keys and other contact owners remain outside this operation.
+  const seatPass = layer.contactPasses?.length === 1 ? layer.contactPasses[0] : undefined;
+  const seat = seatPass?.kind === 'seat' && seatPass.seatTiming &&
+    frameTimeMs(seatPass.seatTiming.sitFrame) <= event.startMs && frameTimeMs(seatPass.seatTiming.releaseFrame) >= event.endMs &&
+    hasCurrentGeneratedContactPass(project, seatPass) &&
+    !(layer.parentKeys ?? []).some(key => key.timeMs >= event.startMs && key.timeMs < event.endMs &&
+      !seatPass.parents.some(parent => JSON.stringify(parent.after) === JSON.stringify(key))) ? seatPass.seatTiming : undefined;
   const relatedContact = project.shots.some(candidate => candidate.layers.some(other => other.contactPasses?.some(pass =>
-    pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
+    !(seat && pass === seatPass) && (pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
     pass.handoffTiming?.first.actorId === layer.id || pass.handoffTiming?.second.actorId === layer.id ||
     pass.catchTiming?.receiverId === layer.id || pass.catchTiming?.flight.releaseFromActorId === layer.id ||
-    pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => pair.left === layer.id || pair.right === layer.id))));
+    pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => pair.left === layer.id || pair.right === layer.id)))));
   if (relatedContact || activeRiglessAppearance(character, layer) || layer.characterAppearance || layer.parentLayerId ||
-    layer.parentSpaceOffset || layer.parentAttachment || layer.parentKeys?.length || layer.animationTimeLink ||
-    layer.contactPasses?.length || layer.doorGrip || layer.comicGazeOwnership || layer.creativeActionBindings?.length ||
+    layer.parentSpaceOffset || layer.parentAttachment || (!seat && layer.parentKeys?.length) || layer.animationTimeLink ||
+    (!seat && layer.contactPasses?.length) || layer.doorGrip || layer.comicGazeOwnership || layer.creativeActionBindings?.length ||
     layer.controllerTracks?.length || layer.controllerValues || layer.proceduralMotion?.some(row => row.enabled) ||
     layer.particleEmitter || layer.pinWarp || layer.maskTargets || layer.cameraSpace === 'screen' || layer.depthKeys?.length ||
     !layer.shotMotion?.adaptiveBasis ||
@@ -1421,32 +1432,79 @@ export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCh
     ...track, boneId: targetRoot.id,
     keys: track.keys.map(key => ({ ...key, value: (key.value - track.keys[0]!.value) * input.translationScale })),
   }));
-  const feet = ['foot.L','foot.R'].map(slot => {
+  const feet = ['foot.L','foot.R'].flatMap(slot => {
     const bones = character.bones?.filter(bone => bone.semanticSlot === slot) ?? [];
-    if (bones.length !== 1) throw Error('需要明确标定的左右脚骨。');
-    return bones[0]!.id;
+    if (bones.length !== 1 && !seat) throw Error('需要明确标定的左右脚骨。');
+    return bones.length === 1 ? [bones[0]!.id] : [];
   });
   const locks = (layer.endEffectorLocks ?? []).filter(lock =>
     (lock.activeRange?.startMs ?? 0) < event.endMs && (lock.activeRange?.endMs ?? shot.durationMs) > event.startMs);
-  if (locks.length !== 2 || feet.some(foot => !locks.some(lock => lock.boneId === foot && lock.space === 'stage' &&
-    (lock.weight ?? 1) === 1 && lock.footRotationDeg === undefined && (lock.activeRange?.startMs ?? 0) <= event.startMs &&
-    (lock.activeRange?.endMs ?? shot.durationMs) >= event.endMs)))
-    throw Error('只有双脚已明确全权锁定舞台支点且无独立脚方向锁的区段才可核对根位移；座面、步态或未知支撑保持原样。');
+  const bilateral = locks.length === 2 && feet.every(foot => locks.some(lock => lock.boneId === foot &&
+    (lock.activeRange?.startMs ?? 0) <= event.startMs && (lock.activeRange?.endMs ?? shot.durationMs) >= event.endMs));
+  if (locks.some(lock => !feet.includes(lock.boneId) || lock.space !== 'stage' || (lock.weight ?? 1) !== 1 ||
+      lock.footRotationDeg !== undefined) || (!seat && !bilateral && (feet.some(foot => !locks.some(lock => lock.boneId === foot)) ||
+        locks.some(lock => lock.targetSamples || !lock.activeRange || !isValidFrameTime(lock.activeRange.startMs) ||
+          !isValidFrameTime(lock.activeRange.endMs)))))
+    throw Error('需要明确的双脚舞台锁定或两脚分段支撑，且无独立脚方向锁；未知支撑保持原样。');
   const candidateAction = LayeredCharacterActionSchema.parse({ ...action, boneTracks: [...(action.boneTracks ?? []), ...inserted] });
   const candidate = replaceCharacterActions(project, character,
     (character.actions ?? []).map(row => row.id === action.id ? candidateAction : row));
   const updatedShot = candidate.shots.find(row => row.id === shot.id)!;
   const samples = Array.from({ length: frames }, (_, index) => {
     const timeMs = frameTimeMs(frameIndexForTimeMs(event.startMs) + index);
+    const activeLocks = locks.filter(lock => characterEndEffectorLockActiveAt(lock,timeMs));
+    if ((!seat && !activeLocks.length) || new Set(activeLocks.map(lock => lock.boneId)).size !== activeLocks.length)
+      throw Error('第 ' + timeMs + 'ms 没有明确的单脚或双脚支撑，或支撑重叠；保持原动作。');
     const check = (value: Project, at: typeof shot) => {
-      const evaluated = evaluateShotAtTime(at, timeMs, value).layers.find(row => row.id === layer.id);
+      const stage = evaluateShotAtTime(at, timeMs, value).layers;
+      const evaluated = stage.find(row => row.id === layer.id);
       const pose = evaluated?.characterBonePose?.find(row => row.boneId === targetRoot.id);
       if (!evaluated?.visible || evaluated.parentSpaceUnavailable || evaluated.effectiveCameraSpace === 'screen' ||
         !pose || evaluated.layeredCharacterAction?.action.id !== action.id ||
-        locks.some(lock => !characterEndEffectorLockActiveAt(lock,timeMs) ||
-          !evaluated.characterBonePose?.some(row => row.boneId === lock.boneId) ||
+        activeLocks.some(lock => !evaluated.characterBonePose?.some(row => row.boneId === lock.boneId) ||
           evaluated.endEffectorResiduals?.some(row => row.lockId === lock.id)))
         throw Error('此候选在 ' + timeMs + 'ms 的现有双脚支撑未能核实；保留原动作。');
+      // A static stage support is an explicit material point; do not infer
+      // success merely from the absence of a solver warning.
+      const stageMatrix = characterEndEffectorLayerStageMatrix(evaluated,layer.shotMotion!.adaptiveBasis!.fixedCharacterCenter);
+      if (activeLocks.some(lock => {
+        if (lock.targetSamples) return false; // the native solver already verifies sampled targets
+        const foot = evaluated.characterBonePose!.find(row => row.boneId === lock.boneId)!.world;
+        const actual = pointThroughContactMatrix(stageMatrix,{x:foot.tx,y:foot.ty});
+        return Math.hypot(actual.x-lock.target.x,actual.y-lock.target.y) > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE;
+      })) throw Error('第 ' + timeMs + 'ms 的实际落脚支撑未能核实；保留原动作。');
+      if (seat) {
+        const chair = shot.layers.find(row => row.id === seat.seatLayerId);
+        const support = stage.find(row => row.id === seat.seatLayerId);
+        const hip = layer.contactMarks?.find(row => row.id === seat.hipMarkId);
+        const back = layer.contactMarks?.find(row => row.id === seat.backMarkId);
+        const seatMark = chair?.contactMarks?.find(row => row.id === seat.seatMarkId);
+        const backMark = chair?.contactMarks?.find(row => row.id === seat.chairBackMarkId);
+        if (!support?.visible || support.parentSpaceUnavailable || support.effectiveCameraSpace === 'screen' ||
+          hip?.end || !hip || hip.anchorBoneId || back?.end || !back || back.anchorBoneId ||
+          seatMark?.kind !== 'seat' || !seatMark.end || seatMark.anchorBoneId || !backMark || backMark.anchorBoneId ||
+          resolveLayerParentBindingAtTime(layer,timeMs).parentLayerId !== seat.seatLayerId ||
+          Math.abs((support.effectiveDepth ?? 0) - (evaluated.effectiveDepth ?? 0)) > 1e-6)
+          throw Error('第 ' + timeMs + 'ms 的明确座面或靠背支撑已变化；保留原动作。');
+        const actorWorld = evaluatedLayerWorldMatrix(evaluated);
+        const hipPoint = pointThroughContactMatrix(actorWorld,hip.start);
+        const rootPoint = pointThroughContactMatrix(stageMatrix,{x:pose.world.tx,y:pose.world.ty});
+        const backPoint = pointThroughContactMatrix(actorWorld,back.start);
+        // The existing explicit hip mark must map to the actual baseline root;
+        // the back marker is an authored geometric proxy translated with it.
+        const shift = {x:rootPoint.x-hipPoint.x,y:rootPoint.y-hipPoint.y};
+        const chairWorld = evaluatedLayerWorldMatrix(support);
+        const distanceToMark = (point: {x:number;y:number}, mark: typeof backMark) => {
+          const start = pointThroughContactMatrix(chairWorld,mark.start);
+          const end = mark.end && pointThroughContactMatrix(chairWorld,mark.end);
+          const target = end ? projectPointOnContactLine(point,start,end) : start;
+          return Math.hypot(point.x-target.x,point.y-target.y);
+        };
+        if ((value === project && Math.hypot(shift.x,shift.y) > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) ||
+          distanceToMark(rootPoint,seatMark) > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE ||
+          distanceToMark({x:backPoint.x+shift.x,y:backPoint.y+shift.y},backMark) > 2)
+          throw Error('第 ' + timeMs + 'ms 的原臀标记、目标座面或靠背支撑未能核实；不会覆盖原动作。');
+      }
       return { x: pose.values.offsetX, y: pose.values.offsetY };
     };
     const before = check(project, shot), after = check(candidate, updatedShot);
@@ -1460,14 +1518,14 @@ export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCh
       if ((channel && Math.abs(before[axis]) > 1e-6) || Math.abs(after[axis] - before[axis] - expected) > 1e-5)
         throw Error('目标根基准或实际位移评估不一致；不覆盖其他手调。');
     }
-    return { timeMs, sourceOffset, before, after };
+    return { timeMs, sourceOffset, before, after, supportBoneIds: activeLocks.map(lock=>lock.boneId) };
   });
   if (!samples.some(row => Math.hypot(row.after.x - row.before.x, row.after.y - row.before.y) > 1e-6))
     throw Error('正式逐帧求值未观察到目标根位移；保留原动作。');
   return { project: candidate, receipt: { basis: 'authored-root-translation' as const,
     physicalCenterOfGravity: 'unverified' as const, sourceCharacterId: donor.id, sourceActionId: donorAction.id,
     sourceBoneId: sourceRoot.id, targetBoneId: targetRoot.id, translationScale: input.translationScale,
-    support: 'existing-bilateral-stage-locks-checked-at-native-frames' as const, samples } };
+    support: seat ? 'existing-seat-contact-checked-at-native-frames' as const : bilateral ? 'existing-bilateral-stage-locks-checked-at-native-frames' as const : 'existing-alternating-stage-locks-checked-at-native-frames' as const, samples } };
 }
 
 /** Source-clock amplitude edit on one actual, exclusive instance action copy.

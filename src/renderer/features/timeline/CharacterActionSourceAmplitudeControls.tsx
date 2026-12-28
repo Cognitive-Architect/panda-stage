@@ -127,7 +127,7 @@ export function CharacterActionSourceAmplitudeControls({ snapshot, instanceId, s
       scope={String(instanceId) + edit.actionId} disabled={disabled} onCommit={setFactor} />
     <Button disabled={disabled || !ownership || !dispatch || !entries.length || entries.some(row => row.expectedKeys.length < 3) || factor === 1} onClick={prepare}>预览动作源幅度</Button>
     {!!rootSources.length && <fieldset><legend>只借已标定根骨位移</legend>
-      <p>借用作者的根骨平移轨，不推断物理重心；仅支持同长原速独立副本，逐帧核对已锁双脚。原手排根位移保留。</p>
+      <p>借用作者的根骨平移轨，不推断物理重心；仅支持同长原速独立副本，逐帧核对已标定舞台足锁（含分段）或已采用的座面与靠背。原手排根位移保留。</p>
       <label>源演员动作<select disabled={disabled} value={rootSource} onChange={event => setRootSource(event.target.value)}>
         <option value="">选择已有根位移轨</option>
         {rootSources.map(row => <option key={row.id} value={row.id}>{row.actor.name} · {row.action.name}</option>)}
@@ -137,7 +137,7 @@ export function CharacterActionSourceAmplitudeControls({ snapshot, instanceId, s
       <Button disabled={disabled || !rootSource || !ownership || !dispatch} onClick={prepareRoot}>预览只借根位移</Button>
     </fieldset>}
     {preview?.binding === binding && ownership?.current === preview.draft && <>
-      {preview.rootBorrow && <details open><summary>已核对 {preview.rootBorrow.samples.length} 帧双脚锁定与根位移（非物理重心）</summary>
+      {preview.rootBorrow && <details open><summary>已核对 {preview.rootBorrow.samples.length} 帧{preview.rootBorrow.support === 'existing-bilateral-stage-locks-checked-at-native-frames' ? '双脚锁定' : preview.rootBorrow.support === 'existing-seat-contact-checked-at-native-frames' ? '座面与靠背支撑' : '分段落脚支撑'}与根位移（非物理重心）</summary>
         {preview.rootBorrow.samples.map(row => <p key={row.timeMs}>{row.timeMs}ms · 源相对位移 {row.sourceOffset.x.toFixed(2)}, {row.sourceOffset.y.toFixed(2)} · X {row.before.x.toFixed(2)} → {row.after.x.toFixed(2)} · Y {row.before.y.toFixed(2)} → {row.after.y.toFixed(2)}</p>)}
       </details>}
       <Button disabled={disabled} onClick={adopt}>{preview.rootBorrow ? '采纳只借根位移' : '采纳动作源幅度'}</Button>
