@@ -17,6 +17,7 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
   const instance = editorProjectStore.getProjectInstanceId();
   const actors = shot.layers.filter(row => row.source.kind === 'character');
   const [members, setMembers] = useState<Record<string, string | null>>({});
+  const [offsets, setOffsets] = useState<Record<string, { delayFrames?: number; amplitudeScale?: number; directionSign?: 1 | -1 }>>({});
   const [controllerId, setControllerId] = useState('');
   const [direction, setDirection] = useState<'left-right' | 'right-left'>('left-right');
   const [gap, setGap] = useState(2), [duration, setDuration] = useState(8);
@@ -59,24 +60,41 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
       if (current.receipt.kind === 'arrange') {
         setControllerId(current.receipt.controllerId);
         setMembers({});
+        setOffsets({});
       }
       setReport(undefined); setProblem('');
     } catch (cause) { setProblem(cause instanceof Error ? cause.message : '群演试演未采纳。'); }
   };
-  const arrange = () => run({ kind: 'arrange', members: Object.entries(members).map(([layerId, actionId]) => ({ layerId, actionId })),
+  const arrange = () => run({ kind: 'arrange', members: Object.entries(members).map(([layerId, actionId]) => actionId === 'excluded'
+    ? { layerId, actionId: null, excluded: true }
+    : { layerId, actionId, ...(actionId ? offsets[layerId] : {}) }),
     firstFrame: frame, gapFrames: gap, durationFrames: duration, direction, ...(layout ? { lane } : {}) });
   if (actors.length < 2 && !controls.length) return null;
   return <details className="animation-key-selection"><summary>群演错峰与独立反应</summary>
-    <p>选择出场角色和已有回头动作。选择不参与只保留站位与原表演，不添加动作。</p>
+    <p>从当前帧起，按选定方向依次反应。</p>
     {actors.map(actor => {
       const characterId = actor.source.kind === 'character' ? actor.source.characterId : undefined;
       const actions = project.characters.find(row => row.id === characterId)?.actions?.filter(action => !('instanceScope' in action) || !action.instanceScope || (typeof action.instanceScope === 'object' && 'layerId' in action.instanceScope && action.instanceScope.layerId === actor.id)) ?? [];
       const picked = Object.hasOwn(members, actor.id);
+      const action = actions.find(item => item.id === members[actor.id]);
+      const timing = offsets[actor.id];
+      const adjust = (value: { delayFrames?: number; amplitudeScale?: number; directionSign?: 1 | -1 }) => {
+        setOffsets({ ...offsets, [actor.id]: { ...timing, ...value } }); reset();
+      };
       return <div key={actor.id}><label><input type="checkbox" checked={picked} disabled={actor.locked || !!actor.parentLayerId || !!actor.parentKeys?.length} onChange={event => {
         const next = { ...members }; if (event.currentTarget.checked) next[actor.id] = null; else delete next[actor.id]; setMembers(next); reset();
-      }} />{actor.name}</label>{picked && <select aria-label={actor.name + '的反应'} value={members[actor.id] ?? ''} onChange={event => { setMembers({ ...members, [actor.id]: event.currentTarget.value || null }); reset(); }}>
-        <option value="">不参与反应</option>{actions.map(action => <option value={action.id} key={action.id}>{action.name}</option>)}
-      </select>}</div>;
+      }} />{actor.name}</label>{picked && <select aria-label={actor.name + '的反应'} value={members[actor.id] ?? ''} onChange={event => { setMembers({ ...members, [actor.id]: event.currentTarget.value || null }); setOffsets({ ...offsets, [actor.id]: {} }); reset(); }}>
+        <option value="">只参与站位</option><option value="excluded">完全独立</option>{actions.map(action => <option value={action.id} key={action.id}>{action.name}</option>)}
+      </select>}
+        {picked && action && <div className="animation-curve-fields">
+          <label>额外延迟（帧）<input type="number" min="0" max="86400" value={timing?.delayFrames ?? 0}
+            onChange={event => adjust({ delayFrames: Number(event.currentTarget.value) })} /></label>
+          {'kind' in action && <label><input type="checkbox" checked={timing?.directionSign === -1}
+            onChange={event => adjust({ directionSign: event.currentTarget.checked ? -1 : 1 })} />反向动作</label>}
+          {'kind' in action && <label>动作幅度（%）<input type="number" min="0" max="500" value={Math.round((timing?.amplitudeScale ?? 1) * 100)}
+            onChange={event => adjust({ amplitudeScale: Number(event.currentTarget.value) / 100 })} /></label>}
+        </div>}
+      </div>;
     })}
     <label>反应方向<select value={direction} onChange={event => { setDirection(event.currentTarget.value === 'right-left' ? 'right-left' : 'left-right'); reset(); }}>
       <option value="left-right">从左到右</option><option value="right-left">从右到左</option></select></label>
@@ -89,7 +107,7 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
       <label>落地位置（%）<input type="number" min="5" max="95" value={ground} onChange={event => { setGround(Number(event.currentTarget.value)); reset(); }} /></label>
       <label>留白主角<select value={protect} onChange={event => { setProtect(event.currentTarget.value); reset(); }}><option value="">不指定</option>{actors.map(actor => <option key={actor.id} value={actor.id}>{actor.name}</option>)}</select></label>
     </div>}
-    <Button variant="secondary" disabled={Object.keys(members).length < 2 || !Object.values(members).some(Boolean)} onClick={arrange}>试演群演错峰</Button>
+    <Button variant="secondary" disabled={Object.values(members).filter(value => value !== 'excluded').length < 2 || !Object.values(members).some(value => value && value !== 'excluded')} onClick={arrange}>试演群演错峰</Button>
     {controls.length > 0 && <><label>群演控制层<select value={controllerId} onChange={event => { setControllerId(event.currentTarget.value); setExtract(''); reset(); }}>
       <option value="">请选择</option>{controls.map(row => <option key={row.id} value={row.id}>{row.name} · {crowdMembers(shot, row.id, currentTimeMs).length} 人</option>)}</select></label>
       {group.length >= 2 && <><label><input type="checkbox" checked={reverse} onChange={event => { setReverse(event.currentTarget.checked); reset(); }} />调换横向队形顺序</label>

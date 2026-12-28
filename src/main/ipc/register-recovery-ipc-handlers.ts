@@ -361,11 +361,11 @@ export function registerRecoveryIpcHandlers(
           ? trackedSnapshot.project.id
           : (await dependencies.projectService.open(parsed.projectRoot))
               .project.id;
-        const removedArtifactBytes = await runExclusive(parsed.projectRoot, async () => {
+        const receipt = await runExclusive(parsed.projectRoot, async () => {
           if (dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(parsed.projectRoot)?.has(path.basename(parsed.recoveryFilePath))) {
             throw new Error('The current session recovery is not an expired historical snapshot.');
           }
-          const removed = await dependencies.recoveryService.discardCandidate(
+          const removed = await dependencies.recoveryService.discardCandidateWithReceipt(
             parsed.projectRoot,
             parsed.recoveryFilePath,
             expectedProjectId,
@@ -379,7 +379,7 @@ export function registerRecoveryIpcHandlers(
         return recoveryInvoke.discard.response.parse({
           ok: true,
           discarded: true,
-          ...(removedArtifactBytes === undefined ? {} : { removedArtifactBytes }),
+          ...receipt,
         });
       } catch (error) {
         return recoveryInvoke.discard.response.parse({

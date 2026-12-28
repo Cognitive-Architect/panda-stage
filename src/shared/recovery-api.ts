@@ -213,6 +213,7 @@ export const RecoveryDiscardResponseSchema = z.discriminatedUnion('ok', [
       ok: z.literal(true),
       discarded: z.literal(true),
       removedArtifactBytes: z.number().int().nonnegative().optional(),
+      storageStatus: z.enum(['shared-at-removal', 'unknown']).optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
