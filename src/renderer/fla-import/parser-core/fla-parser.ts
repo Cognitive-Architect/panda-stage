@@ -26,6 +26,16 @@ export interface ParseOptions {
   skipAudio?: boolean;
 }
 
+/** Share the opened archive across operations without sharing a parser's mutable state. */
+export class FLAArchive {
+  private constructor(readonly zip: JSZip) {}
+
+  static async open(bytes: Uint8Array, progress: ProgressCallback): Promise<FLAArchive> {
+    progress('Extracting archive...');
+    return new FLAArchive(await JSZip.loadAsync(bytes));
+  }
+}
+
 export class FLAParser {
   private zip: JSZip | null = null;
   private symbolCache: Map<string, Symbol> = new Map();
@@ -46,7 +56,7 @@ export class FLAParser {
     }
   }
 
-  async parse(file: File | JSZip, onProgress?: ProgressCallback, isSkipImagesFix?: SkipCheckCallback, options: ParseOptions = {}): Promise<FLADocument> {
+  async parse(file: File | FLAArchive, onProgress?: ProgressCallback, isSkipImagesFix?: SkipCheckCallback, options: ParseOptions = {}): Promise<FLADocument> {
     const progress = onProgress || (() => {});
     const shouldSkipImagesFix = isSkipImagesFix || (() => false);
 
@@ -107,9 +117,9 @@ export class FLAParser {
     };
   }
 
-  private async openZip(file: File | JSZip, progress: ProgressCallback): Promise<void> {
-    if (file instanceof JSZip) {
-      this.zip = file;
+  private async openZip(file: File | FLAArchive, progress: ProgressCallback): Promise<void> {
+    if (file instanceof FLAArchive) {
+      this.zip = file.zip;
       return;
     }
     progress('Extracting archive...');
@@ -117,7 +127,7 @@ export class FLAParser {
   }
 
   async hydrateBitmap(
-    file: File | JSZip,
+    file: File | FLAArchive,
     bitmap: BitmapItem,
     progress: ProgressCallback,
     isCancelled: SkipCheckCallback,

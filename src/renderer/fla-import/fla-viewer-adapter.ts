@@ -1,5 +1,4 @@
-import { FLAParser } from './parser-core/fla-parser';
-import JSZip from 'jszip';
+import { FLAArchive, FLAParser } from './parser-core/fla-parser';
 import type {
   BitmapInstance,
   BitmapItem,
@@ -301,15 +300,14 @@ function unsupportedElement(
 
 /** One sandbox per inspection. Share only the archive, never the parser's mutable symbol map. */
 export function createFlaParserSession() {
-  let cached: { key: string; archive: JSZip } | undefined;
+  let cached: { key: string; archive: FLAArchive } | undefined;
   return async (request: FlaWorkerStartRequest, progress: FlaProgressCallback,
     isCancelled: () => boolean): Promise<FlaWorkerResult> => {
     const { source, sessionId } = request;
     const key = JSON.stringify([source.sha256, source.byteLength, source.basename]);
     ensureNotCancelled(isCancelled);
     if (cached?.key !== key) {
-      progress('Extracting archive...');
-      cached = { key, archive: await JSZip.loadAsync(source.bytes) };
+      cached = { key, archive: await FLAArchive.open(source.bytes, progress) };
     }
     ensureNotCancelled(isCancelled);
     return request.mode === 'hydrate-raster'
@@ -322,7 +320,7 @@ async function hydrateFlaBitmap(
   request: FlaWorkerHydrateRequest,
   onProgress: FlaProgressCallback,
   isCancelled: () => boolean,
-  archive: JSZip,
+  archive: FLAArchive,
 ): Promise<FlaBitmapMedia> {
   const { bitmap, allowHrefLeafFallback } = request;
   const item: BitmapItem = {
@@ -351,7 +349,7 @@ export async function adaptFlaDocument(
   onProgress: FlaProgressCallback,
   isCancelled: () => boolean,
   mode?: FlaWorkerInspectionRequest['mode'],
-  archive?: JSZip,
+  archive?: FLAArchive,
 ): Promise<FlaInspectionIR> {
   const structureOnly = mode === 'structure';
   const placements = new WeakMap<SymbolInstance, {
