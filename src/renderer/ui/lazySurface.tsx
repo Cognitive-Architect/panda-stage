@@ -9,6 +9,7 @@ function SurfaceDialog({ close, retry }: { close(): void; retry?: () => void }) 
     return () => element.close();
   }, []);
   return <dialog ref={dialog} className="close-confirm-frame" aria-label="加载窗口"
+    onKeyDown={event => event.stopPropagation()}
     onCancel={event => { event.preventDefault(); close(); }}>
     {retry ? <LoadError retry={retry} /> : <span role="status">正在打开…</span>}
     <Button variant="secondary" onClick={close}>取消</Button>
