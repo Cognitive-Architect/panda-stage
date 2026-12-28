@@ -1925,7 +1925,7 @@ it('withholds an exact handoff rehearsal when its grant is revoked during native
     // A stable-metadata in-place rewrite still must fail before a new native
     // frame operation can use the old cached inspection source.
     const file = path.join(dir, relativePath), bytes = await readFile(file), changed = Buffer.from(bytes);
-    changed[changed.length - 1] ^= 1;
+    changed[changed.length - 1] = changed[changed.length - 1]! ^ 1;
     expect(createHash('sha256').update(changed).digest('hex')).not.toBe(expectedDigest);
     const metadata = vi.spyOn(selectedVersions, 'selectedSourceVersion').mockReturnValue(sourceVersion);
     const asyncPin = vi.spyOn(selectedVersions, 'matchesSelectedSource').mockResolvedValue(true);

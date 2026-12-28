@@ -23,7 +23,7 @@ import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
-import { applyActionRecipe, ProjectSchema, saveActionRecipe, CharacterNodeMotionService, CharacterBoneService } from '../../src/domain';
+import { applyActionRecipe, ProjectSchema, saveActionRecipe, CharacterNodeMotionService, CharacterBoneService, type Project } from '../../src/domain';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -5110,10 +5110,11 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
   const fixture = buildProject(), actor = fixture.characters[0]!;
   if (actor.mode !== 'single-image') throw Error('fixture');
   const skinIds = [randomUUID(), randomUUID()], altIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const portraitIds = new Set<string>([IDS.assetChar, ...altIds.slice(0, 2)]);
   const assets = await Promise.all([...fixture.assets, ...altIds.map((id, i) => ({
     ...fixture.assets[0]!, id, name: '素材' + i, relativePath: 'variant-' + i + '.png',
   }))].map(async (asset, index) => {
-    const size = [IDS.assetChar, ...altIds.slice(0,2)].includes(asset.id) ? 640 : 1;
+    const size = portraitIds.has(asset.id) ? 640 : 1;
     const pixels=new Uint8Array(size*size*4);
     for(let at=0;at<pixels.length;at+=4) pixels.set([21+index,30,40,255],at);
     const bytes = encodeRgbaPng({ width: size, height: size, data: pixels });

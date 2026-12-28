@@ -80,7 +80,7 @@ it('verifies the selected original WebM alpha frame and separately reports an op
     expect(actual[(31 * 4) + 3]).toBe(255);
     const refDoc = await projectService.createAt(root, '视频参考', { name: '视频参考' });
     store.open(refDoc.projectRoot, refDoc.project);
-    const refSession = { sessionId: randomUUID(), projectId: refDoc.project.id, instanceId: store.getProjectInstanceId() };
+    const refSession = { sessionId: randomUUID(), projectId: refDoc.project.id, instanceId: store.getProjectInstanceId()! };
     expect(await importer(refDoc.projectRoot, { name: 'asset.import', session: refSession, expectedRevision: 0,
       paths: [alpha], expectedSourceVersion: verified.videoSourceVersion, referenceRange: range }))
       .toMatchObject({ ok: true, status: 'completed' });

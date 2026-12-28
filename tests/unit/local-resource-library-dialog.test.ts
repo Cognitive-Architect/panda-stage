@@ -40,7 +40,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
       if (op.action.type === 'material-attach') { detached = false; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
       if (op.action.type === 'material-detach') { detached = true; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
       if (op.action.type === 'material-description') return { status: 'fla-symbols', result: { kind: 'material-description', text: '<script>作者说明</script>' } };
-      if (op.action.type === 'material-links' && op.action.anchor.relativePath === item.companions[0].relativePath) return { status: 'fla-symbols', result: { kind: 'material-links', materials: [{ relativePath: item.relativePath, sourceVersion: item.sourceVersion, kind: 'source', detached, comparisons: [] }] } };
+      if (op.action.type === 'material-links' && op.action.anchor.relativePath === item.companions[0]!.relativePath) return { status: 'fla-symbols', result: { kind: 'material-links', materials: [{ relativePath: item.relativePath, sourceVersion: item.sourceVersion, kind: 'source', detached, comparisons: [] }] } };
       if (op.action.type === 'material-links') return { status: 'fla-symbols', result: { kind: 'material-links', materials: [
         { ...item.companions[0], kind: 'preview', detached, comparisons: [] },
         { relativePath: 'item.md', sourceVersion: 'md', kind: 'description', detached: false, comparisons: [] },

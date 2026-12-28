@@ -66,6 +66,7 @@ it('captures repair attempt before/after input versions, retains failed attempts
   const result = write(add);
   if (!result.ok) throw Error(result.message);
   const id = result.data.noteId;
+  if (typeof id !== 'string') throw Error('Missing note ID.');
   const recorded = editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!;
   expect(write({ kind: 'record-repair', id, solution: '重算落脚', outcome: 'unverified' })).toMatchObject({ ok: false });
   editorProjectStore.editProject(project => ({ ...project, characters: project.characters.map(character => ({ ...character, name: '新步态' })) }));

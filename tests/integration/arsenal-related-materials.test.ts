@@ -44,7 +44,7 @@ it('keeps author evidence, rejected suggestions, and actual saved-shot direct me
   const [imageAsset, audioAsset] = imported.results.map(row => row.asset!);
   const shotId = scene.shots[0]!.id;
   const placed = new LayerService().createFromAsset(imported.project, shotId,
-    { type: 'asset-image', assetId: imageAsset!.id, position: { x: 10, y: 20 } });
+    { version: 2, type: 'asset-image', assetId: imageAsset!.id, position: { x: 10, y: 20 } });
   const withAudio = new AudioClipService().create(placed.project, { shotId, assetId: audioAsset!.id, role: 'sfx', startMs: 100, endMs: 500 });
   const revision = imported.savedRevision + 1;
   await projectService.save(doc.projectRoot, withAudio, revision);

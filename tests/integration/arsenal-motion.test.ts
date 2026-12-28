@@ -85,7 +85,7 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     // Some Windows filesystems preserve metadata during an in-place same-size
     // rewrite. Emulate that identity collision while retaining real file hashing.
     const original = await readFile(source), replacement = Buffer.from(original);
-    replacement[replacement.length - 1] ^= 1;
+    replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 1;
     expect(replacement.length).toBe(original.length);
     expect(createHash('sha256').update(replacement).digest('hex')).not.toBe(expectedDigest);
     const metadata = vi.spyOn(versions, 'selectedSourceVersion').mockReturnValue(sourceVersion);

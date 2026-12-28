@@ -38,7 +38,7 @@ it('keeps a versioned source comparison and detaches only that association after
       companionTimeMs: 120, companionDigest: sha(bytes['武士.mp4']), text: '隐藏层未出现，动作迟一拍' } as const;
     const target = { libraryItemName: '武士', frameIndex: 2, frameCount: 12 };
     const selection = { sourcePath: await realpath(path.join(root, source.relativePath)), sourceVersion: source.sourceVersion, sourceDigest: sha(bytes['武士.fla']),
-      code: '00000000', originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA', ...target };
+      code: '00000000', archiveEntry: undefined, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA', ...target };
     const select = (jobId: string, previewId: string) =>
       jobId === note.jobId && previewId === note.previewId ? selection : undefined;
     expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: note }).success).toBe(true);

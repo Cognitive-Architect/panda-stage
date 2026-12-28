@@ -318,7 +318,7 @@ it('rechecks agent target authorization after a deferred selected hash for reloc
   const { root, destination, profile, shelf, keep, list, close } = await fixture();
   const actualHash = HashService.prototype.hashFile;
   const target = path.join(destination, 'A.fla');
-  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (file, ...args) {
+  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, ...args) {
     const result = await actualHash.call(this, file, ...args);
     if (file === target) await shelf.setAgentAccess(destination, { level: 1 });
     return result;
@@ -344,7 +344,7 @@ it('does not reuse an A digest after an intervening B hash replaces A during rel
   const { root, destination, shelf, keep, list, close } = await fixture();
   const actualHash = HashService.prototype.hashFile;
   const a = path.join(destination, 'A.fla'), b = path.join(destination, 'B.fla');
-  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (file, ...args) {
+  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, ...args) {
     const result = await actualHash.call(this, file, ...args);
     if (file === b) await writeFile(a, 'A replaced');
     return result;
@@ -377,7 +377,7 @@ it('keeps expanded XFL records historical without probing target documents or co
     const sourceVersion = await expandedXflVersion(document, undefined, true);
     const source = await readFlaSourceBytes(document, undefined, sourceVersion);
     const kept = await shelf.run(root, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
-      sourcePath: document, sourceVersion, sourceDigest: source.sha256, libraryItemName: '角色', frameIndex: 0, frameCount: 1,
+      sourcePath: document, sourceVersion, sourceDigest: source.sha256, archiveEntry: undefined, libraryItemName: '角色', frameIndex: 0, frameCount: 1,
       code: '11112222', pngBase64: png, originalSize: { width: 8, height: 16 },
     }));
     expect(kept.kind).toBe('shelf');
@@ -402,7 +402,7 @@ it('stops on a destination directory replacement between selected hashes and pre
   const alternate = path.join(profile, '另一库'), moved = destination + '-original';
   await mkdir(alternate);
   const actualHash = HashService.prototype.hashFile;
-  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (file, ...args) {
+  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, ...args) {
     const result = await actualHash.call(this, file, ...args);
     if (file === path.join(destination, 'B.fla')) {
       await rename(destination, moved);

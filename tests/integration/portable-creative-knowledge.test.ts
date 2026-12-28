@@ -84,7 +84,7 @@ it('inspects carried creative records and separate shelf/grant boundaries in an 
     const sourcePath = path.join(sourceLibrary, '夜戏.fla');
     await writeFile(sourcePath, 'synthetic original not handed over');
     const kept = await sourceShelf.run(sourceLibrary, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
-      sourcePath, libraryItemName: '夜戏参考', frameIndex: 0, frameCount: 1, sourceVersion: 'old', code: '11112222',
+      sourcePath, archiveEntry: undefined, libraryItemName: '夜戏参考', frameIndex: 0, frameCount: 1, sourceVersion: 'old', code: '11112222',
       sourceDigest: digest('synthetic original not handed over'), pngBase64: png, originalSize: { width: 1, height: 1 },
     }));
     if (kept.kind !== 'shelf') throw Error('Missing shelf record');
