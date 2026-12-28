@@ -1,4 +1,5 @@
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
+import { mapShotOffsets } from '../../shared/export-types';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
@@ -314,10 +315,17 @@ export class AutosaveService {
 
     const shots = [...session.project.shots];
     const replaced = new Set<number>();
-    for (const { index, shot } of request.replacements) {
-      if (replaced.has(index) || shots[index]?.id !== shot.id) throw stale();
+    for (const edit of request.replacements) {
+      const { index } = edit;
+      const previous = shots[index];
+      if (!previous || replaced.has(index) || previous.id !== ('shot' in edit ? edit.shot.id : edit.shotId)) throw stale();
       replaced.add(index);
-      shots[index] = shot;
+      if ('shot' in edit) shots[index] = edit.shot;
+      else {
+        let count = 0;
+        shots[index] = mapShotOffsets(previous, value => edit.offsets[count++] ?? value);
+        if (count !== edit.offsets.length) throw stale();
+      }
     }
     const project = tryParseProjectShotEdit(session.project, {
       ...session.project, shots, updatedAt: request.updatedAt,
