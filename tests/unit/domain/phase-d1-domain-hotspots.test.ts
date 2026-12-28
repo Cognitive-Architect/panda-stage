@@ -16,6 +16,19 @@ import type { FlaGraphicDefinition, Project } from '../../../src/domain';
 import { buildProject, IDS } from './testProject';
 
 describe('Phase D1 domain hotspot seams', () => {
+  it('finds a new ID in the middle of a large collection before anyone asks for the old ID', () => {
+    const assets = Array.from({ length: 17 }, (_, i) => ({ id: String(i), name: 'same.png' }));
+    const original = assets[8]!;
+    expect(findAssetById(assets, original.id)).toBe(original);
+    const replacement = { ...original, id: 'new' };
+    assets[8] = replacement;
+    expect(findAssetById(assets, replacement.id)).toBe(replacement);
+    expect(findAssetById(assets, original.id)).toBeUndefined();
+    assets[8] = original;
+    expect(findAssetById(assets, original.id)).toBe(original);
+    expect(findAssetById(assets, replacement.id)).toBeUndefined();
+  });
+
   it('indexes project collections across shallow project copies and adapts to in-place array mutations', () => {
     const project = buildProject();
     const firstAsset = project.assets[0]!;
@@ -83,6 +96,16 @@ describe('Phase D1 domain hotspot seams', () => {
     const recomputedOne = evaluateFlaGraphicVisual({ definition, frameOrdinal: 1, mode: 'definition' });
     expect(recomputedOne).not.toBe(evals[1]);
     expect(recomputedOne).toEqual(evals[1]);
+
+    const edited = { ...definition,
+      frames: definition.frames.map(frame => frame.ordinal === 0 ? { ...frame, assetId: IDS.assetChar } : frame),
+    };
+    for (const current of [edited, definition, edited]) {
+      const input = { definition: current, frameOrdinal: 0, mode: 'definition' as const };
+      const visual = evaluateFlaGraphicVisual(input);
+      expect(visual?.frameAssetId).toBe(current.frames[0]!.assetId);
+      expect(visual).toEqual(evaluateFlaGraphicVisual(structuredClone(input)));
+    }
   });
 
   it('fast-exits resolveCharacterPropOcclusionSplits with stable empty maps when no prop is parented', () => {
@@ -199,5 +222,25 @@ describe('Phase D1 domain hotspot seams', () => {
     const a2 = resolveCompositionAudioClips(project, rootShot);
     expect(a1).toBe(a2);
     expect(a1.length).toBeGreaterThanOrEqual(1);
+
+    // The inner edit keeps the same project ID and reuses the outer shot.
+    const edited = { ...project, compositions: project.compositions!.map(definition => ({
+      ...definition, content: { ...definition.content,
+        dialogues: definition.content.dialogues.map(line => ({ ...line, text: 'Edited', startMs: 300 })),
+        audioClips: definition.content.audioClips.map(clip => ({ ...clip, startMs: 300, offsetMs: 200 })),
+      },
+    })) };
+    const switched = { ...rootShot, id: '66666666-6666-4666-8666-666666666666', durationMs: 500 };
+    for (const [snapshot, shot] of [[edited, rootShot], [edited, switched], [project, rootShot], [edited, rootShot]] as const) {
+      const fresh = structuredClone({ snapshot, shot });
+      const lines = resolveCompositionDialogues(snapshot, shot);
+      const clips = resolveCompositionAudioClips(snapshot, shot);
+      expect(lines).toEqual(resolveCompositionDialogues(fresh.snapshot, fresh.shot));
+      expect(clips).toEqual(resolveCompositionAudioClips(fresh.snapshot, fresh.shot));
+      const startMs = snapshot === edited ? 300 : 100;
+      const endMs = shot === switched ? 500 : 900;
+      expect(lines.at(-1)).toMatchObject({ text: snapshot === edited ? 'Edited' : 'Comp line', startMs, endMs });
+      expect(clips.at(-1)).toMatchObject({ startMs, endMs, offsetMs: snapshot === edited ? 200 : 0 });
+    }
   });
 });

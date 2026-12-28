@@ -130,6 +130,7 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
       setTransform: vi.fn((...args: unknown[]) => calls.push({ op: 'setTransform', args })),
       clearRect: vi.fn((...args: unknown[]) => calls.push({ op: 'clearRect', args })),
       fillRect: vi.fn((...args: unknown[]) => calls.push({ op: 'fillRect', args: [ctx.fillStyle, ...args] })),
+      measureText: () => ({ fontBoundingBoxAscent: 18, fontBoundingBoxDescent: 6 }),
       fillText: vi.fn((...args: unknown[]) => calls.push({ op: 'fillText', args })),
       save: vi.fn(),
       restore: vi.fn(),

@@ -94,10 +94,15 @@ import {
   createStructuredWarpTexture,
   resolvePinWarpDrawPlan,
 } from './pinWarpCanvas';
+import { useInteractivePaint } from './direct-painter/useInteractivePaint';
 import { DirectStagePainter } from './direct-painter/DirectStagePainter';
 import { canDirectPaintModel } from './direct-painter/canDirectPaint';
 
-interface StageRendererProps {
+export type StageReadiness =
+  | { preferDirectCanvas?: false; onReady?: (stage: Konva.Stage) => void }
+  | { preferDirectCanvas: true; onReady?: (surface: Konva.Stage | HTMLCanvasElement) => void };
+
+type StageRendererProps = StageReadiness & {
   solidClear?: boolean;
   stageSize?: { width: number; height: number };
   directOutput?: DirectExportViewport;
@@ -114,7 +119,6 @@ interface StageRendererProps {
   captions?: readonly ActiveSubtitleCaption[];
   overlayCaptions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
-  onReady?: (stage: Konva.Stage) => void;
   /** Fires when a complete drawable frame exists, including an intentional Preview fallback. */
   onDisplayReady?: () => void;
   onError?: (error: Error) => void;
@@ -125,11 +129,9 @@ interface StageRendererProps {
   /** The fixed stage label is Preview chrome and is omitted from formal MP4 frames. */
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
-  /** Opt-in headless 2D direct painter for interactive preview playback (falls back to Konva when unsupported). */
-  preferDirectCanvas?: boolean;
   /** Optional CSS viewport display scale from CanvasStage for 1:1 physical-pixel direct rendering. */
   displayScale?: number;
-}
+};
 
 // Browser font readiness is document-scoped. A new ready generation or
 // an unloaded glyph always goes through the same exact-ready gate again.
@@ -775,7 +777,7 @@ export function StageRenderer({
   degraded = false,
   showStageLabel = true,
   drawMode = 'legacy-raf',
-  preferDirectCanvas = false,
+  preferDirectCanvas,
   displayScale,
   solidClear = false,
   stageSize,
@@ -791,7 +793,6 @@ export function StageRenderer({
   const stageRef = useRef<Konva.Stage | null>(null);
   const directCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const directPainterRef = useRef<DirectStagePainter | null>(null);
-  const fontsReadyHandledRef = useRef<Promise<FontFaceSet> | null>(null);
   const borrowedImagesRef = useRef<{
     scopeKey: string;
     images: Map<string, HTMLImageElement>;
@@ -1038,8 +1039,10 @@ export function StageRenderer({
     }
     return undefined;
   }, [displayCaption, displayCaptionStyle, outputCaptions]);
+  const { paint, failed } = useInteractivePaint(`${project.id}:${displayModel?.shotId}`);
   const useDirectCanvas = Boolean(
     preferDirectCanvas &&
+      !degraded && !failed &&
       directCanvasSupportedRef.current &&
       drawMode === 'legacy-raf' &&
       !previewDirtyRectScope &&
@@ -1068,7 +1071,7 @@ export function StageRenderer({
       return;
     }
     const canvas = directCanvasRef.current;
-    if (!canvas || !displayModel) return;
+    if (!canvas || !displayModel || (!displayReady && !committedFrame)) return;
     const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
     const borrowed = borrowedImagesRef.current;
     const scopeKey = `${project.id}:${displayModel.shotId}`;
@@ -1101,7 +1104,7 @@ export function StageRenderer({
         ? Math.min(baseRatio, Math.max(0.25, displayScale * deviceRatio))
         : baseRatio;
     const paintStartedAt = previewDiagnosticNow();
-    painter.paintFrame(canvas, displayModel, {
+    paint(painter, canvas, displayModel, {
       camera: displayCamera ?? null,
       solidClear,
       directOutput: directOutput ?? null,
@@ -1122,6 +1125,9 @@ export function StageRenderer({
     displayCamera,
     displayModel,
     displayScale,
+    displayReady,
+    committedFrame,
+    paint,
     imageState.images,
     project.id,
     showStageLabel,
@@ -1129,56 +1135,6 @@ export function StageRenderer({
     subtitleViewport?.subtitleAnchorY,
     useDirectCanvas,
   ]);
-  useEffect(() => {
-    if (
-      !useDirectCanvas ||
-      !directCaptions?.length ||
-      typeof document === 'undefined' ||
-      !document.fonts?.ready ||
-      document.fonts.status === 'loaded' ||
-      fontsReadyHandledRef.current === document.fonts.ready
-    ) {
-      return;
-    }
-    const readyPromise = document.fonts.ready;
-    fontsReadyHandledRef.current = readyPromise;
-    let cancelled = false;
-    void readyPromise.then(() => {
-      if (cancelled || !directCanvasRef.current || !directPainterRef.current || !displayModel) return;
-      const baseRatio = directOutput ? 1 : PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio();
-      const deviceRatio = typeof window === 'undefined' ? 1 : Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
-      const directPixelRatio =
-        !directOutput && displayScale && displayScale > 0
-          ? Math.min(baseRatio, Math.max(0.25, displayScale * deviceRatio))
-          : baseRatio;
-      directPainterRef.current.clearCaches(true);
-      directPainterRef.current.paintFrame(directCanvasRef.current, displayModel, {
-        camera: displayCamera ?? null,
-        solidClear,
-        directOutput: directOutput ?? null,
-        pixelRatio: directPixelRatio,
-        captions: directCaptions,
-        captionArea,
-        defaultAnchorY: subtitleViewport?.subtitleAnchorY,
-        showStageLabel,
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    captionArea,
-    directCaptions,
-    directOutput,
-    displayCamera,
-    displayModel,
-    displayScale,
-    showStageLabel,
-    solidClear,
-    subtitleViewport?.subtitleAnchorY,
-    useDirectCanvas,
-  ]);
-
   const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length && !displayOverlay?.length &&
     !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
       layer.visualEffects || layer.effectStack?.length || layer.adjustments?.length || layer.pinWarp?.status === 'valid');
@@ -1223,7 +1179,7 @@ export function StageRenderer({
           );
         }
         if (stage) onReady?.(stage);
-        else if (useDirectCanvas && directCanvasRef.current) onReady?.(undefined as unknown as Konva.Stage);
+        else if (preferDirectCanvas && useDirectCanvas && directCanvasRef.current) onReady?.(directCanvasRef.current);
         else onError?.(new Error('Hidden export Stage is unavailable.'));
       });
       return () => window.cancelAnimationFrame(frame);
@@ -1310,6 +1266,7 @@ export function StageRenderer({
     onError,
     onImageResourceFailure,
     onReady,
+    preferDirectCanvas,
     ready,
     recoverableFailure,
     renderToken,

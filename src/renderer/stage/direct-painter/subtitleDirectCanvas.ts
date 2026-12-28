@@ -32,13 +32,13 @@ function drawRoundedRectPath(
   ctx.beginPath();
   ctx.moveTo(x + r, y);
   ctx.lineTo(x + width - r, y);
-  ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+  ctx.arc(x + width - r, y + r, r, 1.5 * Math.PI, 0);
   ctx.lineTo(x + width, y + height - r);
-  ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+  ctx.arc(x + width - r, y + height - r, r, 0, Math.PI / 2);
   ctx.lineTo(x + r, y + height);
-  ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+  ctx.arc(x + r, y + height - r, r, Math.PI / 2, Math.PI);
   ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.arc(x + r, y + r, r, Math.PI, 1.5 * Math.PI);
   ctx.closePath();
 }
 
@@ -53,6 +53,14 @@ function normalizeFontFamily(fontFamily: string): string {
       return hasSpace && !hasQuotes ? `"${family}"` : family;
     })
     .join(', ');
+}
+
+/** Match Konva.Text's alphabetic baseline for both labels and subtitles. */
+export function textBaselineOffset(ctx: DirectCanvas2D, lineHeight: number): number {
+  const metrics = ctx.measureText('M');
+  const ascent = metrics.fontBoundingBoxAscent ?? metrics.actualBoundingBoxAscent;
+  const descent = metrics.fontBoundingBoxDescent ?? metrics.actualBoundingBoxDescent;
+  return (ascent - descent + lineHeight) / 2;
 }
 
 function drawSingleSubtitle(
@@ -73,7 +81,7 @@ function drawSingleSubtitle(
   const bgColor = resolved.backgroundColor ?? DEFAULT_SUBTITLE_STYLE.backgroundColor;
 
   ctx.save();
-  if (bgColor && !bgColor.endsWith('00')) {
+  if (bgColor) {
     drawRoundedRectPath(ctx, x, y, area.width, backgroundHeight, 34);
     ctx.fillStyle = bgColor;
     ctx.fill();
@@ -89,10 +97,7 @@ function drawSingleSubtitle(
   const alignY = (textBoxHeight - layout.lines.length * lineHeightPx) / 2;
 
   ctx.font = `normal normal ${fontSize}px ${normalizeFontFamily(fontFamily)}`;
-  const metrics = ctx.measureText('M');
-  const ascent = metrics.fontBoundingBoxAscent ?? metrics.actualBoundingBoxAscent;
-  const descent = metrics.fontBoundingBoxDescent ?? metrics.actualBoundingBoxDescent;
-  const baselineOffset = (ascent - descent) / 2 + lineHeightPx / 2;
+  const baselineOffset = textBaselineOffset(ctx, lineHeightPx);
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
 

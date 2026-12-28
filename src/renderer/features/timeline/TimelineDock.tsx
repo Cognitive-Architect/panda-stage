@@ -198,6 +198,44 @@ function TimelineTimecodeOutput({
   );
 }
 
+function TimelineKeyNavigation({ keyTimes, durationMs, disabled }: {
+  keyTimes: readonly number[];
+  durationMs: number;
+  disabled: boolean;
+}): React.JSX.Element {
+  const currentTimeMs = useTimelineCurrentTime();
+  const prevKeyTime = resolveAdjacentKeyTime(currentTimeMs, -1, keyTimes);
+  const nextKeyTime = resolveAdjacentKeyTime(currentTimeMs, 1, keyTimes);
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="timeline-prev-key"
+        aria-label="上一关键帧"
+        title="上一关键帧"
+        disabled={disabled || prevKeyTime === null}
+        onClick={() => {
+          if (prevKeyTime !== null) timelineUiStore.seek(prevKeyTime, durationMs);
+        }}
+      >
+        <ChevronFirst aria-hidden="true" size={15} />
+      </button>
+      <button
+        type="button"
+        data-testid="timeline-next-key"
+        aria-label="下一关键帧"
+        title="下一关键帧"
+        disabled={disabled || nextKeyTime === null}
+        onClick={() => {
+          if (nextKeyTime !== null) timelineUiStore.seek(nextKeyTime, durationMs);
+        }}
+      >
+        <ChevronLast aria-hidden="true" size={15} />
+      </button>
+    </>
+  );
+}
+
 function TimelinePlayheadHandle({
   laneLabelWidth,
   pixelsPerMs,
@@ -345,6 +383,7 @@ export function TimelineDock({
   const subtitleLaneContentRef = useRef<HTMLDivElement>(null);
   const rulerDragRef = useRef<{
     pointerId: number;
+    lastClientX: number;
     element: HTMLDivElement;
     stopAudition?: () => void;
   } | null>(null);
@@ -567,8 +606,6 @@ export function TimelineDock({
     shot,
     ui.focusedTrackLayerId ?? selectedLayerId,
   );
-  const prevKeyTime = resolveAdjacentKeyTime(ui.currentTimeMs, -1, navigableKeyTimes);
-  const nextKeyTime = resolveAdjacentKeyTime(ui.currentTimeMs, 1, navigableKeyTimes);
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (viewport?.clientWidth) syncTimelineRulerScroll(viewport, ui.scrollPx);
@@ -707,12 +744,14 @@ export function TimelineDock({
     if (event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer, .timeline-names-resizer, .timeline-loop-handle')) return;
     lastAudition.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
-    rulerDragRef.current = { pointerId: event.pointerId, element: event.currentTarget };
+    rulerDragRef.current = { pointerId: event.pointerId, element: event.currentTarget, lastClientX: event.clientX };
     seekFromClientX(event.clientX, event.altKey);
   };
 
   const handleRulerPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (rulerDragRef.current?.pointerId !== event.pointerId) return;
+    const drag = rulerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId || drag.lastClientX === event.clientX) return;
+    drag.lastClientX = event.clientX;
     timelineUiStore.setScrubbing(true);
     seekFromClientX(event.clientX, event.altKey);
   };
@@ -1164,30 +1203,7 @@ export function TimelineDock({
             onClick={() => onPlaybackStep ? onPlaybackStep(-1) : timelineUiStore.stepFrame(-1, durationMs)}><StepBack aria-hidden="true" size={16} /></button>
           <button type="button" aria-label="后一帧" title="后一帧" disabled={!hasShot || productPreviewOpen}
             onClick={() => onPlaybackStep ? onPlaybackStep(1) : timelineUiStore.stepFrame(1, durationMs)}><StepForward aria-hidden="true" size={16} /></button>
-          <button
-            type="button"
-            data-testid="timeline-prev-key"
-            aria-label="上一关键帧"
-            title="上一关键帧"
-            disabled={!hasShot || productPreviewOpen || prevKeyTime === null}
-            onClick={() => {
-              if (prevKeyTime !== null) timelineUiStore.seek(prevKeyTime, durationMs);
-            }}
-          >
-            <ChevronFirst aria-hidden="true" size={15} />
-          </button>
-          <button
-            type="button"
-            data-testid="timeline-next-key"
-            aria-label="下一关键帧"
-            title="下一关键帧"
-            disabled={!hasShot || productPreviewOpen || nextKeyTime === null}
-            onClick={() => {
-              if (nextKeyTime !== null) timelineUiStore.seek(nextKeyTime, durationMs);
-            }}
-          >
-            <ChevronLast aria-hidden="true" size={15} />
-          </button>
+          <TimelineKeyNavigation keyTimes={navigableKeyTimes} durationMs={durationMs} disabled={!hasShot || productPreviewOpen} />
           <button
             type="button"
             className="timeline-loop-toggle"
