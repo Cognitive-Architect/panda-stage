@@ -925,7 +925,7 @@ export class LayerStore {
   }
 
   private context(): { project: Project; projectRoot: string; shotId: string } {
-    const snapshot = this.editorStore.getSnapshot();
+    const snapshot = this.editorStore.getEditingSnapshot();
     const shotId = this.shotSelection.getCurrentShotId();
     if (!snapshot || !shotId) throw new Error(NO_SHOT_MESSAGE);
     return { project: snapshot.project, projectRoot: snapshot.projectRoot, shotId };

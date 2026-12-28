@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DialogueService, ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import { DialogueService, ShotService, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { buildProject, IDS } from './domain/testProject';
@@ -617,4 +617,32 @@ it('validates changed Shots locally and falls back to full guards on reference o
   } finally {
     fullParse.mockRestore();
   }
+});
+
+it('keeps the current shot and catalog identities, and revalidates stale inputs and cross-project references', () => {
+  const store = new EditorProjectStore();
+  store.open('D:/local.pandastage', buildProject());
+  const first = store.getSnapshot()!.project;
+  const service = new ShotService();
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    store.editProject(base => service.rename(base, IDS.shot, 'Changed'));
+    const changed = store.getSnapshot()!.project;
+    expect(changed.assets).toBe(first.assets);
+    const styles = changed.subtitleStyles.map(style => ({ ...style, name: 'Subtitles' }));
+    const catalog = store.editProject(base => ({ ...base, subtitleStyles: styles }));
+    expect(catalog.shots).toBe(changed.shots);
+    expect(catalog.characters).toBe(changed.characters);
+    expect(catalog.subtitleStyles[0]!.name).toBe('Subtitles');
+    expect(parse).not.toHaveBeenCalled();
+    expect(() => store.editProject(base => ({ ...base, characters: [] }))).toThrow();
+    expect(store.getSnapshot()?.project).toBe(catalog);
+    expect(parse).toHaveBeenCalledTimes(1);
+    service.rename(first, IDS.shot, 'Detached');
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project).toBe(changed);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()?.project).toBe(catalog);
+  } finally { parse.mockRestore(); }
 });

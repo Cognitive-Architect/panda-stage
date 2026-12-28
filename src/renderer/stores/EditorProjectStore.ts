@@ -1,3 +1,4 @@
+import { bindEditorSnapshot } from '../../domain/editor-project-edit';
 import { sameSerializedValue } from '../../shared/json-value-equality';
 import { shareValidatedShotInputs } from '../../domain/validated-shot-sharing';
 import { projectCompositionShot } from '../../domain/models/shot';
@@ -9,7 +10,7 @@ import {
   reconcileFlaGraphicLayerOverrides,
   reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
-  tryParseProjectShotEdit,
+  tryParseProjectEdit,
   type Asset,
   type Project,
 } from '../../domain';
@@ -43,6 +44,8 @@ export interface EditorProjectStaleGuard {
 }
 
 export interface EditorProjectEditOptions {
+  /** Guard the formal revision but apply a scoped edit to the active projection. */
+  readonly editProjection?: boolean;
   /** Validate or capture a receipt from the final canonical state without publishing it first. */
   beforeCommit?: (current: Project, next: Project) => void;
   readonly label?: string;
@@ -107,7 +110,11 @@ export class EditorProjectStore {
 
   readonly getSnapshot = (): EditorProjectSnapshot | null => this.snapshot;
 
-  readonly ownsValidatedSnapshot = (project: Project): boolean => this.snapshot?.project === project;
+  readonly ownsValidatedSnapshot = (project: Project): boolean => {
+    const cache = this.compositionViewCache;
+    return this.snapshot?.project === project || Boolean(cache && cache.snapshot === this.snapshot &&
+      cache.scope === this.compositionScopes.at(-1) && cache.view.project === project);
+  };
 
   readonly getCompositionDefinition = () => {
     const active = this.compositionScopes.at(-1);
@@ -125,6 +132,7 @@ export class EditorProjectStore {
       shots: [...snapshot.project.shots, projectCompositionShot(definition.content, scope.editShotId, definition.id)],
     } };
     this.compositionViewCache = { snapshot, scope, view };
+    bindEditorSnapshot(view.project, this.ownsValidatedSnapshot);
     return view;
   };
 
@@ -305,7 +313,7 @@ export class EditorProjectStore {
     const beforeJson = opts.guard
       ? (opts.guard.projectJson ?? JSON.stringify(current.project))
       : undefined;
-    const editing = opts.guard ? current : this.getEditingSnapshot() ?? current;
+    const editing = opts.guard && !opts.editProjection ? current : this.getEditingSnapshot() ?? current;
     const result = transform(editing.project, editing);
     const editedProject = result.project === editing.project ? current.project : this.unwrapCompositionEdit(current.project, result.project);
     if (opts.guard) {
@@ -359,7 +367,7 @@ export class EditorProjectStore {
       return { project: current.project, changed: false };
     }
     rawProject = followEffectCues(current.project, rawProject);
-    const local = tryParseProjectShotEdit(current.project, rawProject);
+    const local = tryParseProjectEdit(current.project, rawProject);
     const parsedProject = local ?? ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     // Validated immutable catalogs that the domain transform did not replace
@@ -843,6 +851,7 @@ export class EditorProjectStore {
     const before = this.publishedSnapshot;
     const beforeInstanceId = this.publishedInstanceId;
     this.publishedSnapshot = this.snapshot;
+    if (this.snapshot) bindEditorSnapshot(this.snapshot.project, this.ownsValidatedSnapshot);
     this.publishedInstanceId = this.activeProjectInstanceId;
     if (this.changeListeners.size) {
       const change = describeProjectChangeSet(

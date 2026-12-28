@@ -1,3 +1,4 @@
+import { validateProjectEdit } from '../editor-project-edit';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { replaceLayerAnimation } from './replaceLayerAnimation';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
@@ -50,7 +51,7 @@ import {
 } from '../models/character';
 import type { CharacterSemanticSlot } from '../character-semantic-slots';
 import { CharacterBonePoseValuesSchema, type CharacterBonePoseValues } from '../models/characterBonePose';
-import { ProjectSchema, type Project } from '../models/project';
+import { type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
 
 // Clamp the effective pose while preserving the relative value stored in the track.
@@ -217,7 +218,7 @@ function replaceAdaptiveCharacter(
   next: AdaptivePartsCharacter,
 ): Project {
   const validated = AdaptivePartsCharacterSchema.parse(next);
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     updatedAt: new Date().toISOString(),
     characters: project.characters.map((candidate) =>
@@ -357,7 +358,7 @@ function writeBoneBasePose(
   const nextLayer = { ...layer };
   if (Object.keys(bases).length) nextLayer.characterBoneBasePose = bases;
   else delete nextLayer.characterBoneBasePose;
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project, updatedAt: new Date().toISOString(),
     shots: project.shots.map(entry => entry.id === shot.id ? {
       ...entry, layers: entry.layers.map(candidate => candidate.id === layer.id ? nextLayer : candidate),
@@ -367,7 +368,7 @@ function writeBoneBasePose(
 
 /**
  * Bone authoring/pose service. Every mutating call returns a Project produced
- * through `ProjectSchema.parse` exactly once, so the caller records one undo.
+ * through project validation exactly once, so the caller records one undo.
  */
 export class CharacterBoneService {
   private readonly createId: () => string;
@@ -619,7 +620,7 @@ export class CharacterBoneService {
       }
       return next;
     });
-    return ProjectSchema.parse({
+    return validateProjectEdit(project, {
       ...cleaned,
       updatedAt: new Date().toISOString(),
       characters: project.characters.map((candidate) =>
