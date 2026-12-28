@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalTaxonomyMappingSchema, MaterialComparison, type ArsenalMaterialFile, type ArsenalTransferReport } from '../../shared/fla-library-api';
+import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalTaxonomyMappingSchema, MaterialComparison, type ActorTrialRecord, type ArsenalMaterialFile, type ArsenalTransferReport } from '../../shared/fla-library-api';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { outerZipVersion } from '../services/fla-library-zip';
@@ -73,6 +73,16 @@ function trialId(dest: string, sourceId: string) {
   return [bytes.slice(0, 8), bytes.slice(8, 12), '5' + bytes.slice(13, 16), '8' + bytes.slice(17, 20), bytes.slice(20, 32)].join('-');
 }
 
+// IDs establish lineage, not authority or equivalence of arbitrary trials.
+// Compare immutable native evidence too; feedback belongs to the target and
+// must survive even if the incoming historical copy contains an older note.
+function trialEvidence(row: ActorTrialRecord) {
+  return JSON.stringify([row.importedFrom ?? row.id, row.source.relativePath,
+    row.source.archiveEntry ?? null, row.source.libraryItemName, row.source.sourceVersion, row.sourceDigest,
+    row.jobId, row.previewId, row.sequenceId, row.range.startFrameIndex, row.range.endFrameIndex,
+    row.recordedAt, row.outcome, row.fps ?? null]);
+}
+
 export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,
   report: NonNullable<ArsenalTransferReport['knowledge']>, signal: AbortSignal, check: () => void, allowed?: (file: string) => void) {
   const hashes = new HashService();
@@ -104,6 +114,7 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
   }
   const fold = (s: string) => s.trim().replace(/[A-Z]/gu, c => c.toLowerCase());
   let taxonomy = taxonomyMappings(db, dest);
+  const plannedTrials = new Map<string, ActorTrialRecord>();
   for (const record of records) {
     check();
     report[record.kind]++;
@@ -121,14 +132,27 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
       const historical = record.record, importedFrom = historical.importedFrom ?? historical.id;
       allowed?.(path.join(dest, historical.source.relativePath));
       const id = trialId(dest, importedFrom);
-      if (db.prepare('SELECT 1 FROM actor_trials WHERE root=? AND (id=? OR id=?)').get(dest, id, historical.id)) { report.existing++; continue; }
-      if (apply) {
-        const source = historical.source;
-        const transferred = ActorTrialRecordSchema.parse({ ...historical, id, importedFrom });
-        db.prepare('INSERT OR IGNORE INTO actor_trials(id,root,source_key,record) VALUES(?,?,?,?)')
-          .run(id, dest, JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.libraryItemName]), JSON.stringify(transferred));
-        report.added++;
+      const ids = [importedFrom, historical.id, id] as const;
+      const existing = db.prepare('SELECT record FROM actor_trials WHERE root=? AND id IN (?,?,?)').all(dest, ...ids)
+        .map(row => ActorTrialRecordSchema.parse(JSON.parse(String(row.record))));
+      // Preview the same intra-package deduplication as execution without
+      // inserting anything. An ID collision with a different native witness
+      // is a conflict, never authority to replace or merge a local trial.
+      for (const key of new Set(ids)) {
+        const planned = plannedTrials.get(key);
+        if (planned) existing.push(planned);
       }
+      if (existing.length) {
+        report[existing.every(row => trialEvidence(row) === trialEvidence(historical)) ? 'existing' : 'conflicts']++;
+        continue;
+      }
+      const source = historical.source;
+      const transferred = ActorTrialRecordSchema.parse({ ...historical, id, importedFrom });
+      if (apply) {
+        const result = db.prepare('INSERT OR IGNORE INTO actor_trials(id,root,source_key,record) VALUES(?,?,?,?)')
+          .run(id, dest, JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.libraryItemName]), JSON.stringify(transferred));
+        report[Number(result.changes) === 1 ? 'added' : 'conflicts']++;
+      } else plannedTrials.set(id, transferred);
       continue;
     }
     // Only a content-confirmed pair is rebound. The package retains an

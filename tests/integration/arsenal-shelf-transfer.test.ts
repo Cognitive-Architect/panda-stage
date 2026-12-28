@@ -824,3 +824,89 @@ it('matches the native directory pin across a lexical Windows-style alias withou
     expect((await list(destination)).items).toHaveLength(1);
   } finally { shortPath.alias = ''; await close(); }
 });
+
+it('deduplicates only a trial lineage with matching native evidence across repeat imports and round trips', async () => {
+  const { root, destination, profile, shelf, close } = await fixture();
+  try {
+    const name = '演员.fla', bytes = 'actor evidence';
+    await writeFile(path.join(root, name), bytes);
+    await writeFile(path.join(destination, name), bytes);
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const anchor = { relativePath: name, libraryItemName: '过客/问路',
+      sourceVersion: selectedSourceVersion(await lstat(path.join(root, name), { bigint: true })) };
+    const trial = { jobId: randomUUID(), previewId: randomUUID(), sequenceId: randomUUID(),
+      range: { startFrameIndex: 0, endFrameIndex: 1 }, outcome: 'rendered' as const, fps: 24 };
+    // Two independent native receipts remain distinct even for the same
+    // actor, source bytes, range, and other witness fields.
+    for (let i = 0; i < 2; i++) {
+      expect(await shelf.recordActorTrial(root, { sourcePath: path.join(root, name),
+        libraryItemName: anchor.libraryItemName, sourceVersion: anchor.sourceVersion, sourceDigest: digest },
+      trial, new AbortController().signal)).toBe(true);
+    }
+    const native = await shelf.run(root, { type: 'actor-trials', anchor }, 'director');
+    if (native.kind !== 'actor-trials') throw Error('missing native trials');
+    expect(native.items).toHaveLength(2);
+    const ids = native.items.map(row => row.id);
+    expect(new Set(ids).size).toBe(2);
+    const file = path.join(profile, 'outward.arsenal');
+    const back = path.join(profile, 'return.arsenal');
+    const restore = async (dest: string, file: string) => {
+      const action = { type: 'restore', file, includeKnowledge: true } as const;
+      const preview = await shelf.transfer(dest, action);
+      const applied = await shelf.transfer(dest, { ...action, apply: true,
+        expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+      return { preview, applied };
+    };
+    await shelf.transfer(root, { type: 'backup', file, includeKnowledge: true, apply: true });
+    expect((await restore(destination, file)).applied.knowledge).toMatchObject({ trials: 2, added: 2, existing: 0, conflicts: 0 });
+    expect(await restore(destination, file)).toMatchObject({
+      preview: { knowledge: { trials: 2, existing: 2, conflicts: 0 } },
+      applied: { knowledge: { added: 0, existing: 2, conflicts: 0 } },
+    });
+    const destAnchor = { ...anchor, sourceVersion: selectedSourceVersion(await lstat(path.join(destination, name), { bigint: true })) };
+    const copies = await shelf.run(destination, { type: 'actor-trials', anchor: destAnchor }, 'director');
+    if (copies.kind !== 'actor-trials') throw Error('missing imported trials');
+    expect(copies.items.map(row => row.importedFrom).sort()).toEqual([...ids].sort());
+    expect(copies.items.every(row => row.version === 'needs-recheck' && !ids.includes(row.id))).toBe(true);
+    await shelf.run(root, { type: 'actor-trial-feedback', anchor, id: ids[0]!, note: '本机试演意见' }, 'director');
+    await shelf.transfer(destination, { type: 'backup', file: back, includeKnowledge: true, apply: true });
+    expect(await restore(root, back)).toMatchObject({
+      preview: { knowledge: { trials: 2, existing: 2, conflicts: 0 } },
+      applied: { knowledge: { added: 0, existing: 2, conflicts: 0 } },
+    });
+    const original = await shelf.run(root, { type: 'actor-trials', anchor }, 'director');
+    if (original.kind !== 'actor-trials') throw Error('missing restored native trials');
+    expect(original.items.map(row => row.id)).toEqual(ids);
+    expect(original.items[0]).toMatchObject({ version: 'current', feedback: [{ note: '本机试演意见' }] });
+
+    // A portable package may contain two copies of one recorded lineage.
+    // Previews count the same repeat as execution, with two actual inserts.
+    const rows = (await readFile(file, 'utf8')).trimEnd().split('\n');
+    const portable = rows.filter(line => JSON.parse(line).knowledge?.kind === 'trials');
+    expect(portable).toHaveLength(2);
+    const repeat = path.join(profile, 'repeated.arsenal'), other = path.join(profile, 'another-root');
+    await mkdir(other);
+    await writeFile(repeat, [JSON.stringify({ ...JSON.parse(rows[0]!), knowledgeCount: 3 }),
+      ...rows.slice(1), portable[0]!].join('\n') + '\n');
+    expect(await restore(other, repeat)).toMatchObject({
+      preview: { knowledge: { trials: 3, existing: 1, conflicts: 0 } },
+      applied: { knowledge: { added: 2, existing: 1, conflicts: 0 } },
+    });
+
+    // A validly encoded historical row claiming an existing origin but
+    // naming different source bytes cannot replace the local witness.
+    const bad = path.join(profile, 'conflicting.arsenal');
+    const altered = rows.slice(1).map(line => {
+      const parsed = JSON.parse(line);
+      if (parsed.knowledge?.kind !== 'trials' || parsed.knowledge.record.id !== ids[0]) return line;
+      const knowledge = { ...parsed.knowledge, record: { ...parsed.knowledge.record, sourceDigest: '0'.repeat(64) } };
+      return JSON.stringify({ knowledge, check: crc32(JSON.stringify({ knowledge })) });
+    });
+    await writeFile(bad, [rows[0], ...altered].join('\n') + '\n');
+    expect(await restore(root, bad)).toMatchObject({
+      preview: { knowledge: { trials: 2, existing: 1, conflicts: 1 } },
+      applied: { knowledge: { added: 0, existing: 1, conflicts: 1 } },
+    });
+    expect(await shelf.run(root, { type: 'actor-trials', anchor }, 'director')).toEqual(original);
+  } finally { await close(); }
+});
