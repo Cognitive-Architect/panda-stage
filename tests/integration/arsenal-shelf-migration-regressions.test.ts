@@ -306,8 +306,19 @@ it('B05 selects a complete dossier correction chain from independent backups and
     expect(preview.knowledgeDossiers).toMatchObject({ total: 1, samples: [prop] });
     expect(preview.knowledge).toMatchObject({ dossiers: 2, added: 0 });
     await expect(b.shelf.transfer(b.destination, { ...selected, apply: true })).rejects.toThrow('定向知识恢复');
-    await b.shelf.transfer(b.destination, { ...selected, apply: true,
-      expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+    const { createShelfPicker } = await import('../../src/main/ipc/arsenal-shelf-picker');
+    const picker = createShelfPicker({ transfer: b.shelf.transfer, chooseFile: async () => file1 });
+    const pickerRequest = { kind: 'shelf-transfer', libraryToken: randomUUID(), mode: 'restore',
+      includeKnowledge: true, knowledgeOnly: true } as const;
+    const window = {} as Parameters<typeof picker.start>[0], choose = async () => null;
+    const initial = await picker.start(window, b.destination, choose, pickerRequest);
+    if (initial.status !== 'shelf-transfer') throw Error('missing picker preview');
+    const picked = { ...pickerRequest, plan: initial.plan, knowledgeDossierIds: [prop.id] };
+    await expect(picker.start(window, b.destination, choose, { ...picked, apply: true })).resolves.toMatchObject({ status: 'error' });
+    const exact = await picker.start(window, b.destination, choose, picked);
+    expect(exact).toMatchObject({ status: 'shelf-transfer', report: { knowledgeDossiers: { total: 1, samples: [prop] } } });
+    await expect(picker.start(window, b.destination, choose, { ...pickerRequest, plan: initial.plan, apply: true })).resolves.toMatchObject({ status: 'error' });
+    await expect(picker.start(window, b.destination, choose, { ...picked, apply: true })).resolves.toMatchObject({ status: 'shelf-transfer', report: { knowledge: { added: 2 } } });
     const local = await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director');
     if (local.kind !== 'material-dossier') throw Error('missing dossier');
     const usage = local.fields.find(row => row.field === 'usage')!;

@@ -12,7 +12,7 @@ type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>
 type Plan = { mode: Request['mode']; libraryToken: string; id: string; location: string; copied: boolean;
   preview?: { idsKey: string; sourceVersion?: string; destinationVersion?: string }; destinationVersion?: string };
 
-const selectionKey = (ids?: string[], knowledge = false, knowledgeOnly = false) => JSON.stringify([ids ? [...new Set(ids)].sort() : null, knowledge, knowledgeOnly]);
+const selectionKey = (ids?: string[], knowledge = false, knowledgeOnly = false, knowledgeDossierIds?: string[]) => JSON.stringify([ids ? [...new Set(ids)].sort() : null, knowledge, knowledgeOnly, knowledgeDossierIds ? [...knowledgeDossierIds].sort() : null]);
 
 // The renderer gets a label and a one-use plan, never the selected path.
 export function createShelfPicker(tools: ShelfTools) {
@@ -32,7 +32,9 @@ export function createShelfPicker(tools: ShelfTools) {
 
   async function start(window: BrowserWindow, directory: string, pick: () => Promise<string | null>,
     request: Request): Promise<ResourceLibraryNativeResponse> {
-    const { libraryToken, mode, ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly } = request;
+    const { libraryToken, mode, ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly, knowledgeDossierIds } = request;
+    if (knowledgeDossierIds && (mode !== 'restore' || !knowledgeOnly || !includeKnowledge || ids))
+      return { status: 'error', message: '定向档案恢复须使用仅辅助知识。' };
     if (pending) throw new ShelfNotice('正在处理选集，请稍候。');
     const controller = new AbortController();
     pending = controller;
@@ -47,14 +49,14 @@ export function createShelfPicker(tools: ShelfTools) {
         throw new ShelfNotice('请重新预览选集。');
       }
       const selected = current;
-      const idsKey = selectionKey(ids, includeKnowledge, knowledgeOnly);
+      const idsKey = selectionKey(ids, includeKnowledge, knowledgeOnly, knowledgeDossierIds);
       const preview = selected.preview;
       if (apply && (!preview || preview.idsKey !== idsKey || !preview.sourceVersion || (mode !== 'backup' && !preview.destinationVersion)))
         throw new ShelfNotice('请先预览本次所选范围。');
       // A failed re-preview or interrupted valid apply cannot reuse authority
       // from the earlier preview. The user can preview the same native path.
       selected.preview = undefined;
-      const params = { ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly, ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
+      const params = { ids, issueOffset, sampleOffset, apply, includeKnowledge, knowledgeOnly, ...(knowledgeDossierIds && { knowledgeDossierIds }), ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
       const report = await tools.transfer(directory, mode === 'relocate'
         ? { type: mode, destination: selected.location, ...params }
         : { type: mode, file: selected.location, ...params }, controller.signal);

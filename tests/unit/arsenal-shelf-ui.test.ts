@@ -937,3 +937,54 @@ it('previews standalone knowledge before confirming it and displays bounded sour
     expect(el.textContent).toContain('已备份 3 条辅助知识');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('B05 selects complete dossier chains across inventory pages and never restores a deselected scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const rows = Array.from({ length: 49 }, (_, i) => ({ id: (i + 1).toString(16).padStart(64, '0'),
+    relativePath: '素材' + i + '.png', sourceDigest: 'a'.repeat(64), category: 'prop', field: 'usage', records: 2 }));
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    const selected = request.knowledgeDossierIds ? rows.filter(row => request.knowledgeDossierIds!.includes(row.id)) : rows;
+    const offset = request.sampleOffset ?? 0;
+    return { status: 'shelf-transfer', plan, label: '旧档案.arsenal', report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0,
+      unverified: 0, filters: 0, detached: 0, damaged: 0, bytes: 10, next: null, issues: [], samples: [],
+      ...(request.knowledgeOnly && { knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0,
+        suggestions: 0, dossiers: selected.length * 2, authorNotes: 0, added: request.apply ? selected.length * 2 : 0,
+        existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+        knowledgeDossiers: { total: selected.length, samples: selected.slice(offset, offset + 48) } }),
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const button = (name: string) => [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!;
+  const press = async (name: string) => act(async () => button(name).click());
+  const check = async (index: number) => act(async () => el.querySelectorAll<HTMLInputElement>('.arsenal-transfer-samples input')[index]!.click());
+  const onRestore = vi.fn();
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore })));
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=仅辅助知识]')!.click());
+    await press('恢复选集');
+    await press('只恢复选中的用途档案');
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    expect(button('恢复辅助知识')).toBeUndefined();
+    expect(el.textContent).toContain('道具 · 用途 · 2 条历史');
+    await check(0);
+    await press('下一页');
+    expect(el.textContent).toContain('素材48.png');
+    await check(0);
+    await press('上一页');
+    await check(0); // first page row explicitly deselected
+    await press('预览所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, libraryToken, mode: 'restore', apply: false, knowledgeDossierIds: [rows[48]!.id] }));
+    await check(0);
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    expect(button('恢复辅助知识')).toBeUndefined();
+    await check(0);
+    await press('恢复所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, libraryToken, mode: 'restore', apply: true, knowledgeDossierIds: [rows[48]!.id] }));
+    expect(onRestore).toHaveBeenCalledOnce();
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
