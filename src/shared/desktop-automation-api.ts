@@ -2243,7 +2243,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     board: z.strictObject({ resumeId: z.uuid(), sourceVersion: z.string().min(1).max(512), previewId: z.uuid().optional() }).optional() }),
   z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select', 'retrieve']).optional(),
     purpose: z.literal('external-analysis').optional(), candidates: z.array(z.strictObject({
-    flaJobId: z.uuid().optional(), verifyVideo: z.literal(true).optional(), verifyAudio: z.literal(true).optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
+    flaJobId: z.uuid().optional(), verifyVideo: z.literal(true).optional(), videoCue: z.enum(['movement', 'shot-change']).optional(), verifyAudio: z.literal(true).optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
     auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional(), layerImages: z.boolean().optional(), sequence: ImageSequenceWindow.optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
     expectedSource: z.string().min(1).max(256).optional(),
@@ -2255,6 +2255,8 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
         !(command.candidates[0]?.verifyVideo && command.candidates[0]?.verifyAudio) &&
         command.mode !== 'retrieve' && command.mode !== 'select' && !!command.candidates[0]?.expectedSource),
     'Verify only one explicitly selected media preview.').refine(command =>
+      command.candidates.every(item => !item.videoCue || (item.verifyVideo && !item.referenceRange && !item.motion && !item.sequence && !item.flaJobId && !command.purpose)),
+    'Search cues only in a pinned local video.').refine(command =>
       command.purpose !== 'external-analysis' || ((command.mode === undefined || command.mode === 'preview') &&
         command.candidates.every(item => !!item.expectedSource && !item.sequence && !item.flaJobId)),
     'External-analysis preparation requires explicitly selected versions and ordinary single-source previews.'),

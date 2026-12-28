@@ -343,9 +343,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
       }
       if (operation.kind === 'media-preview') {
-        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence, verifyVideo, verifyAudio } = operation;
+        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence, verifyVideo, verifyAudio, videoCue } = operation;
         const reply = data(await previewDesktopLibrary({ name: 'library.preview',
-          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence, ...(verifyVideo && { verifyVideo }), ...(verifyAudio && { verifyAudio }),
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence, ...(verifyVideo && { verifyVideo }), ...(verifyAudio && { verifyAudio }), ...(videoCue && { videoCue }),
             layerImages: /\.psd$/iu.test(relativePath) || undefined }] },
         getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
         const [preview] = z.array(z.looseObject({ status: z.string() })).parse(reply.results);

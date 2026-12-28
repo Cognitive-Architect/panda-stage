@@ -221,7 +221,23 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
   const [end, setEnd] = useState('1');
   const [range, setRange] = useState<ReferenceMediaRange>();
   const [previewKey, setPreviewKey] = useState('');
-  const requestedKey = JSON.stringify([relativePath, sourceVersion, range]);
+  const [cueResult, setCueResult] = useState<Sample>();
+  const [cueBusy, setCueBusy] = useState(false);
+  const [cueError, setCueError] = useState('');
+  const [cuePin, setCuePin] = useState<string>();
+  async function findCue(videoCue: 'movement' | 'shot-change') {
+    setCueBusy(true); setCueError(''); setCueResult(undefined);
+    try {
+      const result = await invoke({ kind: 'media-preview', relativePath, sourceVersion: preview?.videoSourceVersion ?? sourceVersion,
+        verifyVideo: true, videoCue });
+      if (result?.kind !== 'media-preview' || !result.videoCueResult || !result.videoSourceVersion) {
+        setCueError('无法确认原片中的变化。'); return;
+      }
+      setCueResult(result);
+    } catch (e) { setCueError(e instanceof Error ? e.message : '无法确认原片中的变化。'); }
+    finally { setCueBusy(false); }
+  }
+  const requestedKey = JSON.stringify([relativePath, cuePin ?? sourceVersion, range]);
   const parsed = ReferenceMediaRangeSchema.safeParse({ startMs: Math.round(Number(start) * 1000), endMs: Math.round(Number(end) * 1000) });
   const draft = start && end && parsed.success ? parsed.data : undefined;
   const changed = trim && (!draft || draft.startMs !== range?.startMs || draft.endMs !== range.endMs);
@@ -229,7 +245,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
     let gone = false;
     setError('');
     setPreview(undefined);
-    void invoke({ kind: 'media-preview', relativePath, sourceVersion,
+    void invoke({ kind: 'media-preview', relativePath, sourceVersion: cuePin ?? sourceVersion,
       ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}), ...(kind === 'video' ? { verifyVideo: true } : kind === 'audio' ? { verifyAudio: true } : {}) })
       .then(value => {
         if (gone) return;
@@ -237,7 +253,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
         setPreview(value); setPreviewKey(requestedKey);
       }).catch(e => { if (!gone) setError(e instanceof Error ? e.message : '读取失败'); });
     return () => { gone = true; };
-  }, [invoke, relativePath, sourceVersion, kind, range, requestedKey]);
+  }, [invoke, relativePath, sourceVersion, cuePin, kind, range, requestedKey]);
   if (kind === 'psd') {
     if (preview?.psd && preview.width && preview.height) {
       return <><ArsenalPsd {...scope} item={item} psd={preview.psd} width={preview.width} height={preview.height} />
@@ -272,15 +288,31 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       {preview.videoEvidence.sample && (' · 首个可见画格：透明/半透明 ' +
         (preview.videoEvidence.sample.transparent + preview.videoEvidence.sample.translucent) + '/' +
         preview.videoEvidence.sample.pixels + ' 像素，绿色偏强 ' + preview.videoEvidence.sample.greenDominantOpaque + ' 像素')}
+      {!preview.videoEvidence.sample && ' · 未能确认透明或偏绿像素'}
+      {' · 首帧证据不是全段透明或抠像保证。'}
     </small>}
     <div className="fla-symbol-adopt">
+      {kind === 'video' && <div>
+        <Button variant="secondary" disabled={scope.locked || cueBusy} onClick={() => void findCue('movement')}>找画面运动</Button>
+        <Button variant="secondary" disabled={scope.locked || cueBusy} onClick={() => void findCue('shot-change')}>找镜头变化</Button>
+        <small>只核对可观察像素变化；不能确认人物动作、运镜方向或绿幕抠像效果。</small>
+        {cueBusy && <small role="status">正在核对原片</small>}
+        {cueError && <small role="alert">{cueError}</small>}
+        {cueResult?.videoCueResult?.status === 'unknown' && <small>素材无法完整核对（单段最多 60 秒、1200 帧）；可手动选段。</small>}
+        {cueResult?.videoCueResult?.status === 'no-observed-cue' && <small>未发现明显变化，不代表没有动作。</small>}
+        {cueResult?.videoCueResult?.candidates.map(({ range: found, changedFraction }) => <Button variant="secondary"
+          key={found.startMs} disabled={scope.locked || cueBusy} onClick={() => {
+            setCuePin(cueResult.videoSourceVersion); setTrim(true); setStart(String(found.startMs / 1000));
+            setEnd(String(found.endMs / 1000)); setRange(found);
+          }}>{found.startMs / 1000}–{found.endMs / 1000} 秒 · 相邻画格变化 {Math.round(changedFraction * 100)}%</Button>)}
+      </div>}
       {kind === 'video' && <ArsenalMaterialLinks anchor={{ relativePath, sourceVersion }} invoke={invoke}
         locked={scope.locked} onSource={onSource} />}
       {kind !== 'video' && <><ArsenalAuthorNotes anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />
         <ArsenalRelatedMaterials anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />
         <ArsenalDossier anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} /></>}
       <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
-        if (trim) setRange(undefined);
+        if (trim) { setRange(undefined); setCuePin(undefined); }
         else {
           setStart('0');
           setEnd(String(Math.min(preview?.durationMs ?? 1000, kind === 'audio' ? 20000 : 60000) / 1000));

@@ -1,3 +1,4 @@
+import { discoverLibraryVideoCues } from '../services/library-video-cues';
 import { prepareFlaStaticSnapshotDisplaySource } from '../services/fla-static-snapshot-svg-builder';
 import { discoverFlaSourceMotionRanges } from '../services/fla-source-motion-range';
 import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
@@ -962,6 +963,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader, localPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean,
   externalAnalysis?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  if (command.candidates.some(item => item.videoCue && (!item.verifyVideo || item.referenceRange || item.motion || item.sequence || item.flaJobId || command.purpose))) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Search cues only in a pinned local video.' };
+  }
   const external = command.purpose === 'external-analysis';
   if (external && (command.mode === 'select' || command.mode === 'retrieve' ||
       command.candidates.some(item => !item.expectedSource || item.sequence || item.flaJobId))) {
@@ -1196,11 +1200,15 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           const cover = mime === 'image/gif' && !candidate.verifyVideo && !candidate.referenceRange && !candidate.motion && video?.readAnimatedImage
             ? await gifCover(source, sourceVersion, video.readAnimatedImage, signal).catch(() => { signal.throwIfAborted(); return undefined; })
             : undefined;
+          const videoCueResult = candidate.videoCue && (video
+            ? await discoverLibraryVideoCues(source, candidate.videoCue, video, signal)
+            : { cue: candidate.videoCue, status: 'unknown', candidates: [] });
           const frame = cover ?? (generator && video
             ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion, candidate.verifyVideo).catch(() => undefined)
             : undefined);
           await assertSameSource();
           return { ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
+            ...(videoCueResult && { videoCueResult, videoSourceVersion: selectedVersion }),
             ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio),
               ...(candidate.verifyVideo && { videoSourceVersion: selectedVersion }) } : { status: 'metadata-only',
               reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),

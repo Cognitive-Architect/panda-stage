@@ -414,7 +414,14 @@ export const LibraryVideoEvidenceSchema = z.strictObject({
   sample: z.strictObject({ pixels: z.int().positive(), transparent: z.int().nonnegative(), translucent: z.int().nonnegative(),
     greenDominantOpaque: z.int().nonnegative() }).optional(),
 });
+export const LibraryVideoCueSchema = z.enum(['movement', 'shot-change']);
+export const LibraryVideoCueResultSchema = z.strictObject({
+  cue: LibraryVideoCueSchema,
+  status: z.enum(['observed', 'no-observed-cue', 'unknown']),
+  candidates: z.array(z.strictObject({ range: ReferenceMediaRangeSchema, changedFraction: z.number().min(0).max(1) })).max(12),
+});
 export const LibraryMediaPreview = z.object({
+  videoCueResult: LibraryVideoCueResultSchema.optional(),
   audioSourceVersion: z.string().min(1).max(256).optional(),
   videoSourceVersion: z.string().min(1).max(256).optional(), videoEvidence: LibraryVideoEvidenceSchema.optional(),
   animatedImage: z.enum(['apng', 'webp']).optional(),
@@ -439,7 +446,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), verifyAudio: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), videoCue: LibraryVideoCueSchema.optional(), verifyAudio: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-source-preferences'), preferences: AgentSourcePreferences }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
