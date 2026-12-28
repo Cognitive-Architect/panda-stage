@@ -32,6 +32,7 @@ interface CanvasStageProps {
   degraded?: boolean;
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
+  preferDirectCanvas?: boolean;
   solidClear?: boolean;
   stageSize?: { width: number; height: number };
   directOutput?: DirectExportViewport;
@@ -103,7 +104,7 @@ export function CanvasStage(props: CanvasStageProps): React.JSX.Element {
           transform: `scale(${transform.scale})`,
         }}
       >
-        <StageRenderer {...props} />
+        <StageRenderer {...props} displayScale={transform.scale} />
       </div>
     </div>
   );

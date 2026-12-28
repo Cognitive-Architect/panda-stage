@@ -138,6 +138,8 @@ export interface TimelineUiState {
   /** Transient reveal signal for focusing the current Part lane on Canvas re-click. */
   characterMotionRevealNonce: number;
   layerMotionAutoKey: boolean;
+  /** True while the user is actively dragging the timeline ruler to scrub. Session-only. */
+  scrubbing: boolean;
   /** Current playhead position in real milliseconds. UI-only, never persisted. */
   currentTimeMs: number;
   /** Horizontal scale multiplier (1 = fit duration to viewport width). */
@@ -176,6 +178,7 @@ const INITIAL_STATE: TimelineUiState = {
   characterMotionAutoKey: false,
   characterMotionRevealNonce: 0,
   layerMotionAutoKey: false,
+  scrubbing: false,
   currentTimeMs: 0,
   zoom: 1,
   scrollPx: 0,
@@ -208,6 +211,10 @@ export class TimelineUiStore {
   setLayerMotionAutoKey(enabled: boolean): void {
     if (enabled === this.state.layerMotionAutoKey) return;
     this.patch({ layerMotionAutoKey: enabled });
+  }
+  setScrubbing(active: boolean): void {
+    if (active === this.state.scrubbing) return;
+    this.patch({ scrubbing: active });
   }
   private state: TimelineUiState = { ...INITIAL_STATE };
   private readonly listeners = new Set<Listener>();
@@ -660,6 +667,7 @@ export class TimelineUiStore {
   resetForShot(): void {
     if (
       this.state.currentTimeMs === 0 &&
+      !this.state.scrubbing &&
       this.state.scrollPx === 0 &&
       this.state.flaGraphicInternalContext === null &&
       this.state.playbackLoopRange === null &&
@@ -671,6 +679,7 @@ export class TimelineUiStore {
     }
     this.patch({
       currentTimeMs: 0,
+      scrubbing: false,
       scrollPx: 0,
       flaGraphicInternalContext: null,
       playbackLoopRange: null,
@@ -708,6 +717,14 @@ export function recallTimelineLayerGroup(durationMs: number) {
 
 export function useTimelineCurrentTime(): number {
   return useSyncExternalStore(timelineUiStore.subscribeTime, timelineUiStore.getCurrentTime, timelineUiStore.getCurrentTime);
+}
+
+export function useTimelineScrubbing(): boolean {
+  return useSyncExternalStore(
+    timelineUiStore.subscribeSettings,
+    () => timelineUiStore.getSettings().scrubbing,
+    () => timelineUiStore.getSettings().scrubbing,
+  );
 }
 
 export function useTimelineSettings(): Omit<TimelineUiState, 'currentTimeMs'> {

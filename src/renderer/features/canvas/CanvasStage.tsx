@@ -189,6 +189,8 @@ import {
   buildEditorTemporalCanvasModel,
   evaluateEditorCanvasShot,
 } from './editorTemporalCanvasModel';
+import { DirectStagePainter } from '../../stage/direct-painter/DirectStagePainter';
+import { buildEditorDirectStagePlan } from './editorDirectStageModel';
 import { visualAssetIds } from './temporalVisualContinuity';
 import {
   isAnimationBaseTransformEditableAtTime,
@@ -482,13 +484,29 @@ export function CanvasStage({
   const stageWidth = compositionStage?.width ?? PROJECT_WIDTH;
   const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
   const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
+  const konvaArtworkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const directCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const directPainterRef = useRef<DirectStagePainter | null>(null);
+  const directFontsReadyHandledRef = useRef<Promise<FontFaceSet> | null>(null);
+  const prevDirectPlaybackActiveRef = useRef(false);
+  const directCanvasSupportedRef = useRef<boolean | null>(null);
+  if (directCanvasSupportedRef.current === null) {
+    try {
+      directCanvasSupportedRef.current =
+        typeof document !== 'undefined' && Boolean(document.createElement('canvas').getContext('2d'));
+    } catch {
+      directCanvasSupportedRef.current = false;
+    }
+  }
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
     if (!layer) return;
     configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
     // Both layers share the editor ratio. Only a native artwork layer
     // owns the scene pixels and its matching ref cleanup.
     if (!layer.hasName?.('project-artwork') || !layer.getNativeCanvasElement) return;
-    layer.getNativeCanvasElement().dataset.stageContent = 'true';
+    const nativeCanvas = layer.getNativeCanvasElement();
+    konvaArtworkCanvasRef.current = nativeCanvas;
+    nativeCanvas.dataset.stageContent = 'true';
     return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined);
   }, []);
   const snapshot = useSyncExternalStore(
@@ -2576,9 +2594,10 @@ export function CanvasStage({
     !activeCurveMotion && !activeEffects && !activeDepthPreview && !activeCameraCurveDraft && !activeCurveDraft &&
     !positionAuthoringSession && !flaGraphicEditActive &&
     !activeScenePreview && !activeLayoutPreview);
-  const transformerVisible = !pinWarpToolActive && !playbackActive && !armAssembly && !activeCurveMotion && !activeStaticArray && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
+  const timelineScrubbing = timelineUi.scrubbing;
+  const transformerVisible = !pinWarpToolActive && !playbackActive && !timelineScrubbing && !armAssembly && !activeCurveMotion && !activeStaticArray && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
   const selectionGeometryTarget = !activeCharacterInstanceScope && !pinWarpToolActive && !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
-    !playbackActive && !selectedBoneId && !activeScenePreview && !activeLayoutPreview &&
+    !playbackActive && !timelineScrubbing && !selectedBoneId && !activeScenePreview && !activeLayoutPreview &&
     !characterNodeSelected && !activeCurveMotion && !activeStaticArray && selectedStageLayer?.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
     ? selectedStageLayer.layer.id : null;
@@ -2895,7 +2914,7 @@ export function CanvasStage({
     cameraView: '',
   });
   const liveStageDebug = useMemo(() => {
-    if (playbackActive) return lastLiveStageDebugRef.current;
+    if (playbackActive || timelineScrubbing) return lastLiveStageDebugRef.current;
     const next = {
       coverageMaskLayerIds: JSON.stringify(
         (stageModel?.layers ?? [])
@@ -2949,7 +2968,187 @@ export function CanvasStage({
     playbackActive,
     stageModel,
     temporalCanvasModel,
+    timelineScrubbing,
   ]);
+  const sortedStageLayers = useMemo(
+    () =>
+      stageModel
+        ? [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated))
+        : [],
+    [stageModel],
+  );
+  const occlusionSplit = useMemo(() => {
+    if (!snapshot || !shot || !temporalCanvasModel || sortedStageLayers.length === 0) return null;
+    return resolveCharacterPropOcclusionSplits({
+      project: snapshot.project,
+      shot,
+      timeMs: temporalCanvasModel.evaluatedShot.timeMs,
+      layers: sortedStageLayers.map((item) => ({
+        id: item.layer.id,
+        layer: item.layer,
+        effectiveDepth: item.evaluated.effectiveDepth,
+        visible: item.render.visible,
+        opacity: item.render.opacity,
+        control: item.evaluated.control,
+        parts: (item.visual?.parts ?? []).map((part) => ({
+          characterPartId: 'characterPartId' in part.source ? part.source.characterPartId : undefined,
+          drawOrder: part.drawOrder,
+        })),
+      })),
+    });
+  }, [shot, snapshot, sortedStageLayers, temporalCanvasModel]);
+  const hasOcclusionSplits = Boolean(
+    occlusionSplit &&
+      (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 ||
+        occlusionSplit.frontOverlaysAfterPropId.size > 0),
+  );
+  const hasVisiblePlaceholderCharacter = Boolean(
+    !playbackActive &&
+      !displayCamera &&
+      snapshot &&
+      stageModel?.layers.some(({ layer, render, visual }) => {
+        if (!visual || render.opacity <= 0 || layer.source.kind !== 'character') return false;
+        const characterId = layer.source.characterId;
+        return snapshot.project.characters.some(
+          (candidate) => candidate.id === characterId && candidate.appearanceStatus === 'placeholder',
+        );
+      }),
+  );
+  const hasVisibleContactMarks = Boolean(
+    !playbackActive &&
+      !displayCamera &&
+      !cameraTool &&
+      !activeScenePreview &&
+      selectedStageLayer?.layer.contactMarks &&
+      selectedStageLayer.layer.contactMarks.length > 0,
+  );
+  const directPlaybackEligible = Boolean(
+    (playbackActive || timelineScrubbing) &&
+      directCanvasSupportedRef.current &&
+      snapshot &&
+      shot &&
+      stageModel &&
+      temporalCanvasModel &&
+      !cameraTool &&
+      !armAssembly &&
+      !pinWarpToolActive &&
+      !flaGraphicEditActive &&
+      !activeCharacterInstanceScope &&
+      !activeEffects &&
+      !activeOpacityPreview &&
+      !activeDepthPreview &&
+      !activePropertyPreview &&
+      !activeLayoutPreview &&
+      !activeScenePreview &&
+      !activeCharacterBonePreview &&
+      !activeCurveDraft &&
+      !activeCurveMotion &&
+      !activeStaticArray &&
+      !marqueeDraft &&
+      !pickingParent &&
+      !creativePick &&
+      !positionAuthoringSession &&
+      !dynamicToolGuide &&
+      !characterBonePoseVisible &&
+      !hasVisiblePlaceholderCharacter &&
+      !hasVisibleContactMarks &&
+      coverageMaskClips.clips.size === 0 &&
+      !hasOcclusionSplits,
+  );
+  const directStagePlan = useMemo(() => {
+    if (!directPlaybackEligible || !snapshot || !stageModel || !temporalCanvasModel) {
+      return null;
+    }
+    const plan = buildEditorDirectStagePlan({
+      project: snapshot.project,
+      stageModel,
+      evaluatedShot: temporalCanvasModel.evaluatedShot,
+      stageWidth,
+      stageHeight,
+      displayCamera,
+      currentReadyImages,
+      imagesByResourceKey: imageState.imagesByResourceKey,
+      visualSourceKeysByLayer: temporalCanvasModel.visualSourceKeysByLayer,
+      hasCoverageMasks: false,
+      hasOcclusionSplits: false,
+    });
+    return plan.supported ? plan : null;
+  }, [
+    currentReadyImages,
+    directPlaybackEligible,
+    displayCamera,
+    imageState.imagesByResourceKey,
+    snapshot,
+    stageHeight,
+    stageModel,
+    stageWidth,
+    temporalCanvasModel,
+  ]);
+  const directPlaybackActive = directStagePlan !== null;
+  useEffect(() => {
+    directPainterRef.current?.clearCaches(false);
+  }, [projectInstanceId, currentShotId]);
+  useEffect(() => () => {
+    directPainterRef.current?.dispose();
+    directPainterRef.current = null;
+  }, []);
+  const directPixelRatio =
+    toolbarTransform.scale > 0
+      ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
+      : editorCanvasPixelRatio;
+  useLayoutEffect(() => {
+    const konvaCanvas = konvaArtworkCanvasRef.current;
+    const directCanvas = directCanvasRef.current;
+    if (directPlaybackActive && directCanvas && directStagePlan) {
+      if (konvaCanvas) delete konvaCanvas.dataset.stageContent;
+      directCanvas.dataset.stageContent = 'true';
+      const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+      painter.syncBorrowedAssets(directStagePlan.borrowedImages);
+      painter.paintFrame(directCanvas, directStagePlan.model, {
+        camera: displayCamera ?? null,
+        backgroundColor: displayCamera ? 'black' : '#111914',
+        pixelRatio: directPixelRatio,
+        captions: activeCaptions,
+      });
+    } else {
+      if (directCanvas) delete directCanvas.dataset.stageContent;
+      if (konvaCanvas) konvaCanvas.dataset.stageContent = 'true';
+      if (prevDirectPlaybackActiveRef.current) {
+        konvaStageRef.current?.batchDraw();
+      }
+    }
+    prevDirectPlaybackActiveRef.current = directPlaybackActive;
+  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera]);
+  useEffect(() => {
+    if (
+      !directPlaybackActive ||
+      activeCaptions.length === 0 ||
+      typeof document === 'undefined' ||
+      !document.fonts?.ready ||
+      document.fonts.status === 'loaded' ||
+      directFontsReadyHandledRef.current === document.fonts.ready
+    ) {
+      return;
+    }
+    const readyPromise = document.fonts.ready;
+    directFontsReadyHandledRef.current = readyPromise;
+    let cancelled = false;
+    void readyPromise.then(() => {
+      if (cancelled || !directCanvasRef.current || !directPainterRef.current || !directStagePlan) {
+        return;
+      }
+      directPainterRef.current.clearCaches(true);
+      directPainterRef.current.paintFrame(directCanvasRef.current, directStagePlan.model, {
+        camera: displayCamera ?? null,
+        backgroundColor: displayCamera ? 'black' : '#111914',
+        pixelRatio: directPixelRatio,
+        captions: activeCaptions,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}
@@ -3241,6 +3440,7 @@ export function CanvasStage({
               data-camera-tool={cameraTool ? 'active' : undefined}
               id="project-canvas-stage"
               ref={canvasStageElementRef}
+              style={{ position: 'relative' }}
               onKeyDownCapture={(event) => {
                 if (event.key === 'Escape' && pickingParent) {
                   setParentPick(null);
@@ -3283,6 +3483,7 @@ export function CanvasStage({
               <Stage
                 height={stageHeight}
                 listening={!playbackActive}
+                style={directPlaybackActive ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
                 onMouseMove={(event) => {
                   if (!marqueeDraft) return;
                   const point = event.target.getStage()?.getPointerPosition();
@@ -3331,6 +3532,8 @@ export function CanvasStage({
                 width={stageWidth}
               >
                 <KonvaLayer listening name="project-artwork" ref={configureEditorLayer}>
+                  {directPlaybackActive ? null : (
+                  <>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
                     height={stageHeight}
@@ -3379,26 +3582,6 @@ export function CanvasStage({
                   <Group name="camera-world" listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
                   {stageModel
                     ? (() => {
-                        const sortedStageLayers = [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated));
-                        const occlusionSplit = snapshot && shot
-                          ? resolveCharacterPropOcclusionSplits({
-                              project: snapshot.project,
-                              shot,
-                              timeMs: temporalCanvasModel!.evaluatedShot.timeMs,
-                              layers: sortedStageLayers.map(item => ({
-                                id: item.layer.id,
-                                layer: item.layer,
-                                effectiveDepth: item.evaluated.effectiveDepth,
-                                visible: item.render.visible,
-                                opacity: item.render.opacity,
-                                control: item.evaluated.control,
-                                parts: (item.visual?.parts ?? []).map(part => ({
-                                  characterPartId: 'characterPartId' in part.source ? part.source.characterPartId : undefined,
-                                  drawOrder: part.drawOrder,
-                                })),
-                              })),
-                            })
-                          : null;
                         const stageLayerById = new Map(sortedStageLayers.map(item => [item.layer.id, item]));
                         const warpFor = (stageLayer: typeof sortedStageLayers[number]): SelectableLayerPinWarp | null => {
                           const { layer, render, visual } = stageLayer;
@@ -3962,6 +4145,8 @@ export function CanvasStage({
                     })
                     : null}
                   <SubtitleStack captions={activeCaptions} />
+                  </>
+                  )}
                 </KonvaLayer>
                 <KonvaLayer
                   listening
@@ -4078,6 +4263,18 @@ export function CanvasStage({
                   </KonvaLayer>
                 ) : null}
               </Stage>
+              <canvas
+                ref={directCanvasRef}
+                data-editor-direct-canvas="true"
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: directPlaybackActive ? 'block' : 'none',
+                  width: stageWidth,
+                  height: stageHeight,
+                  pointerEvents: 'none',
+                }}
+              />
               {armAssembly && !waitingForArmVisual && !armVisualUnavailable ? <CharacterArmAssemblyOverlay assembly={armAssembly} scale={transform.scale}
                 update={next => setAssembly?.(current => current === armAssembly ? next : current)} /> : null}
               {characterBonePoseVisible && snapshot && shot && selectedStageLayer && editableBoneCharacter ? (

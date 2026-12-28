@@ -94,6 +94,8 @@ import {
   createStructuredWarpTexture,
   resolvePinWarpDrawPlan,
 } from './pinWarpCanvas';
+import { DirectStagePainter } from './direct-painter/DirectStagePainter';
+import { canDirectPaintModel } from './direct-painter/canDirectPaint';
 
 interface StageRendererProps {
   solidClear?: boolean;
@@ -123,6 +125,10 @@ interface StageRendererProps {
   /** The fixed stage label is Preview chrome and is omitted from formal MP4 frames. */
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
+  /** Opt-in headless 2D direct painter for interactive preview playback (falls back to Konva when unsupported). */
+  preferDirectCanvas?: boolean;
+  /** Optional CSS viewport display scale from CanvasStage for 1:1 physical-pixel direct rendering. */
+  displayScale?: number;
 }
 
 // Browser font readiness is document-scoped. A new ready generation or
@@ -769,6 +775,8 @@ export function StageRenderer({
   degraded = false,
   showStageLabel = true,
   drawMode = 'legacy-raf',
+  preferDirectCanvas = false,
+  displayScale,
   solidClear = false,
   stageSize,
   directOutput,
@@ -781,6 +789,23 @@ export function StageRenderer({
     () => new Map(),
   );
   const stageRef = useRef<Konva.Stage | null>(null);
+  const directCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const directPainterRef = useRef<DirectStagePainter | null>(null);
+  const fontsReadyHandledRef = useRef<Promise<FontFaceSet> | null>(null);
+  const borrowedImagesRef = useRef<{
+    scopeKey: string;
+    images: Map<string, HTMLImageElement>;
+    urls: Map<string, string>;
+  }>({ scopeKey: '', images: new Map(), urls: new Map() });
+  const directCanvasSupportedRef = useRef<boolean | null>(null);
+  if (directCanvasSupportedRef.current === null) {
+    try {
+      directCanvasSupportedRef.current =
+        typeof document !== 'undefined' && Boolean(document.createElement('canvas').getContext('2d'));
+    } catch {
+      directCanvasSupportedRef.current = false;
+    }
+  }
   const dirtyRectPainter = useRef<StageDirtyRectPainter | null>(null);
   const stageRendererRef = useRef<HTMLDivElement | null>(null);
   const currentPreviewDirtyScope = useRef<string | undefined>(undefined);
@@ -976,6 +1001,184 @@ export function StageRenderer({
     [displayCamera, displayModel, imageSizes],
   );
 
+  const occlusionSplit = useMemo(() => {
+    if (!displayModel) return null;
+    const shotForOcclusion = project.shots.find((candidate) => candidate.id === displayModel.shotId);
+    if (!shotForOcclusion) return null;
+    return resolveCharacterPropOcclusionSplits({
+      project,
+      shot: shotForOcclusion,
+      timeMs: displayModel.timeMs,
+      layers: displayModel.layers.flatMap((stageLayer) => {
+        const sourceLayer = shotForOcclusion.layers.find((row) => row.id === stageLayer.id);
+        if (!sourceLayer || !isDrawableStageLayer(stageLayer)) return [];
+        return [{
+          id: stageLayer.id,
+          layer: sourceLayer,
+          effectiveDepth: stageLayer.effectiveDepth,
+          visible: stageLayer.render.visible,
+          opacity: stageLayer.render.opacity,
+          parts: stageLayer.parts.map((part) => ({
+            characterPartId: part.characterPartId,
+            drawOrder: part.drawOrder,
+          })),
+        }];
+      }),
+    });
+  }, [displayModel, project]);
+  const hasOcclusionSplits = Boolean(
+    occlusionSplit &&
+      (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 ||
+        occlusionSplit.frontOverlaysAfterPropId.size > 0),
+  );
+  const directCaptions = useMemo(() => {
+    if (outputCaptions) return outputCaptions;
+    if (displayCaption && displayCaption.trim().length > 0) {
+      return [{ id: 'caption', text: displayCaption, style: displayCaptionStyle }];
+    }
+    return undefined;
+  }, [displayCaption, displayCaptionStyle, outputCaptions]);
+  const useDirectCanvas = Boolean(
+    preferDirectCanvas &&
+      directCanvasSupportedRef.current &&
+      drawMode === 'legacy-raf' &&
+      !previewDirtyRectScope &&
+      !dirtyRectScope &&
+      !layerEffectPreview &&
+      !displayOverlay?.length &&
+      displayModel &&
+      coverageMaskClips.clips.size === 0 &&
+      !hasOcclusionSplits &&
+      canDirectPaintModel(displayModel, {
+        hasCoverageMasks: false,
+        hasOcclusionSplits: false,
+        hasExplicitBackground: Boolean(directOutput?.fill),
+      }).supported,
+  );
+  useEffect(() => () => {
+    directPainterRef.current?.dispose();
+    directPainterRef.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    if (!useDirectCanvas) {
+      if (directPainterRef.current) {
+        directPainterRef.current.dispose();
+        directPainterRef.current = null;
+      }
+      return;
+    }
+    const canvas = directCanvasRef.current;
+    if (!canvas || !displayModel) return;
+    const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+    const borrowed = borrowedImagesRef.current;
+    const scopeKey = `${project.id}:${displayModel.shotId}`;
+    if (borrowed.scopeKey !== scopeKey) {
+      borrowed.images.clear();
+      borrowed.urls.clear();
+      borrowed.scopeKey = scopeKey;
+    }
+    for (const [assetId, url] of borrowed.urls) {
+      if (assetUrls[assetId] !== url) {
+        borrowed.urls.delete(assetId);
+        borrowed.images.delete(assetId);
+      }
+    }
+    for (const layer of displayModel.layers) {
+      if (!layer.render.visible) continue;
+      for (const part of layer.parts) {
+        const img = imageState.images.get(part.id);
+        if (img) {
+          borrowed.images.set(part.asset.id, img);
+          borrowed.urls.set(part.asset.id, part.sourceUrl);
+        }
+      }
+    }
+    painter.syncBorrowedAssets(borrowed.images);
+    const baseRatio = directOutput ? 1 : PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio();
+    const deviceRatio = typeof window === 'undefined' ? 1 : Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+    const directPixelRatio =
+      !directOutput && displayScale && displayScale > 0
+        ? Math.min(baseRatio, Math.max(0.25, displayScale * deviceRatio))
+        : baseRatio;
+    const paintStartedAt = previewDiagnosticNow();
+    painter.paintFrame(canvas, displayModel, {
+      camera: displayCamera ?? null,
+      solidClear,
+      directOutput: directOutput ?? null,
+      pixelRatio: directPixelRatio,
+      captions: directCaptions,
+      captionArea,
+      defaultAnchorY: subtitleViewport?.subtitleAnchorY,
+      showStageLabel,
+    });
+    recordPreviewDuration('direct-stage-paint', paintStartedAt, {
+      timeMs: displayModel.timeMs,
+    });
+  }, [
+    assetUrls,
+    captionArea,
+    directCaptions,
+    directOutput,
+    displayCamera,
+    displayModel,
+    displayScale,
+    imageState.images,
+    project.id,
+    showStageLabel,
+    solidClear,
+    subtitleViewport?.subtitleAnchorY,
+    useDirectCanvas,
+  ]);
+  useEffect(() => {
+    if (
+      !useDirectCanvas ||
+      !directCaptions?.length ||
+      typeof document === 'undefined' ||
+      !document.fonts?.ready ||
+      document.fonts.status === 'loaded' ||
+      fontsReadyHandledRef.current === document.fonts.ready
+    ) {
+      return;
+    }
+    const readyPromise = document.fonts.ready;
+    fontsReadyHandledRef.current = readyPromise;
+    let cancelled = false;
+    void readyPromise.then(() => {
+      if (cancelled || !directCanvasRef.current || !directPainterRef.current || !displayModel) return;
+      const baseRatio = directOutput ? 1 : PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio();
+      const deviceRatio = typeof window === 'undefined' ? 1 : Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+      const directPixelRatio =
+        !directOutput && displayScale && displayScale > 0
+          ? Math.min(baseRatio, Math.max(0.25, displayScale * deviceRatio))
+          : baseRatio;
+      directPainterRef.current.clearCaches(true);
+      directPainterRef.current.paintFrame(directCanvasRef.current, displayModel, {
+        camera: displayCamera ?? null,
+        solidClear,
+        directOutput: directOutput ?? null,
+        pixelRatio: directPixelRatio,
+        captions: directCaptions,
+        captionArea,
+        defaultAnchorY: subtitleViewport?.subtitleAnchorY,
+        showStageLabel,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    captionArea,
+    directCaptions,
+    directOutput,
+    displayCamera,
+    displayModel,
+    displayScale,
+    showStageLabel,
+    solidClear,
+    subtitleViewport?.subtitleAnchorY,
+    useDirectCanvas,
+  ]);
+
   const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length && !displayOverlay?.length &&
     !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
       layer.visualEffects || layer.effectStack?.length || layer.adjustments?.length || layer.pinWarp?.status === 'valid');
@@ -1020,6 +1223,7 @@ export function StageRenderer({
           );
         }
         if (stage) onReady?.(stage);
+        else if (useDirectCanvas && directCanvasRef.current) onReady?.(undefined as unknown as Konva.Stage);
         else onError?.(new Error('Hidden export Stage is unavailable.'));
       });
       return () => window.cancelAnimationFrame(frame);
@@ -1109,6 +1313,7 @@ export function StageRenderer({
     ready,
     recoverableFailure,
     renderToken,
+    useDirectCanvas,
   ]);
   useEffect(() => {
     if (!displayReady) return;
@@ -1212,6 +1417,17 @@ export function StageRenderer({
       {showStageLabel && outputCaptions && subtitleStackNeedsRoom(outputCaptions, displayModel!.height, captionArea, subtitleViewport?.subtitleAnchorY) && (
         <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请在对白属性中调整位置、字号或显示时间。</span>
       )}
+      {useDirectCanvas ? (
+        <canvas
+          ref={directCanvasRef}
+          data-stage-direct-canvas="true"
+          style={{
+            display: 'block',
+            width: directOutput?.width ?? displayModel!.width,
+            height: directOutput?.height ?? displayModel!.height,
+          }}
+        />
+      ) : (
       <Stage
         height={directOutput?.height ?? displayModel!.height}
         listening={false}
@@ -1228,29 +1444,6 @@ export function StageRenderer({
           >
           {directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
           {(() => {
-            const shotForOcclusion = project.shots.find(candidate => candidate.id === displayModel!.shotId);
-            const occlusionSplit = shotForOcclusion
-              ? resolveCharacterPropOcclusionSplits({
-                  project,
-                  shot: shotForOcclusion,
-                  timeMs: displayModel!.timeMs,
-                  layers: displayModel!.layers.flatMap(stageLayer => {
-                    const sourceLayer = shotForOcclusion.layers.find(row => row.id === stageLayer.id);
-                    if (!sourceLayer || !isDrawableStageLayer(stageLayer)) return [];
-                    return [{
-                      id: stageLayer.id,
-                      layer: sourceLayer,
-                      effectiveDepth: stageLayer.effectiveDepth,
-                      visible: stageLayer.render.visible,
-                      opacity: stageLayer.render.opacity,
-                      parts: stageLayer.parts.map(part => ({
-                        characterPartId: part.characterPartId,
-                        drawOrder: part.drawOrder,
-                      })),
-                    }];
-                  }),
-                })
-              : null;
             const layerById = new Map(displayModel!.layers.map(row => [row.id, row]));
             return displayModel!.layers.map((layer) => {
             const render = layer.render;
@@ -1430,6 +1623,7 @@ export function StageRenderer({
           <SubtitleStack captions={displayOverlay} area={captionArea} stageHeight={project.height} defaultAnchorY={subtitleViewport?.subtitleAnchorY} />
         </Layer>}
       </Stage>
+      )}
     </div>
   );
 }

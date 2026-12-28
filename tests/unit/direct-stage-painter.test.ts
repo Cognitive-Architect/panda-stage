@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   canDirectPaintModel,
   buildLocalEffectsCacheKey,
   type DirectPaintModelCheck,
 } from '../../src/renderer/stage/direct-painter/canDirectPaint';
+import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { prepareShotCamera } from '../../src/domain';
@@ -112,5 +113,73 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
     const bounds = layer.visual!.combinedLocalBounds;
     expect(buildLocalEffectsCacheKey({ ...layer, visual: { ...layer.visual!,
       combinedLocalBounds: { ...bounds, width: bounds.width + 1 } } }, null)).not.toBe(keyA);
+  });
+
+  it('supports pixelRatio, backgroundColor, showStageLabel, and borrowed-asset sync without thrashing', () => {
+    const { model } = buildSampleModel();
+    const calls: Array<{ op: string; args: unknown[] }> = [];
+    const ctx = {
+      fillStyle: '',
+      font: '',
+      textBaseline: 'alphabetic',
+      textAlign: 'left',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+      setTransform: vi.fn((...args: unknown[]) => calls.push({ op: 'setTransform', args })),
+      clearRect: vi.fn((...args: unknown[]) => calls.push({ op: 'clearRect', args })),
+      fillRect: vi.fn((...args: unknown[]) => calls.push({ op: 'fillRect', args: [ctx.fillStyle, ...args] })),
+      fillText: vi.fn((...args: unknown[]) => calls.push({ op: 'fillText', args })),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      transform: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      clip: vi.fn(),
+      drawImage: vi.fn((...args: unknown[]) => calls.push({ op: 'drawImage', args })),
+    };
+    const target = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ctx),
+    } as unknown as HTMLCanvasElement;
+
+    const painter = new DirectStagePainter();
+    const imgA = { width: 64, height: 64 } as unknown as CanvasImageSource;
+    const imgB = { width: 64, height: 64 } as unknown as CanvasImageSource;
+    const firstLayerAssetId = model.layers[0]!.parts[0]!.asset.id;
+    const extraAssetId = `${firstLayerAssetId}-extra`;
+
+    painter.syncBorrowedAssets(new Map([[firstLayerAssetId, imgA], [extraAssetId, imgB]]));
+    expect(painter.hasAsset(firstLayerAssetId)).toBe(true);
+    expect(painter.hasAsset(extraAssetId)).toBe(true);
+
+    // Syncing an identical map must keep entries without dropping anything.
+    painter.syncBorrowedAssets(new Map([[firstLayerAssetId, imgA], [extraAssetId, imgB]]));
+    expect(painter.hasAsset(firstLayerAssetId)).toBe(true);
+
+    // Omitting an asset releases that borrowed reference.
+    painter.syncBorrowedAssets(new Map([[firstLayerAssetId, imgA]]));
+    expect(painter.hasAsset(firstLayerAssetId)).toBe(true);
+    expect(painter.hasAsset(extraAssetId)).toBe(false);
+
+    painter.paintFrame(target, model, {
+      pixelRatio: 1.5,
+      backgroundColor: '#111914',
+      showStageLabel: true,
+    });
+
+    expect(target.width).toBe(Math.round(model.width * 1.5));
+    expect(target.height).toBe(Math.round(model.height * 1.5));
+    expect(calls.some((c) => c.op === 'setTransform' && c.args[0] === 1.5 && c.args[3] === 1.5)).toBe(true);
+    expect(calls.some((c) => c.op === 'fillRect' && c.args[0] === '#111914' && c.args[3] === model.width && c.args[4] === model.height)).toBe(true);
+    expect(calls.some((c) => c.op === 'fillText' && c.args[0] === 'PANDA STAGE · 1920 × 1080')).toBe(true);
+    expect(calls.some((c) => c.op === 'drawImage' && c.args[0] === imgA)).toBe(true);
+
+    painter.dispose();
   });
 });

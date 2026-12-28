@@ -66,7 +66,7 @@ import {
   isFlaGraphicInternalTimelineInteractive,
   timelineUiStore,
   rememberTimelineLayerGroup, recallTimelineLayerGroup,
-  useTimelineUi,
+  useTimelineCurrentTime,
   type TimelineTrackFilter,
 } from './timelineUiStore';
 import {
@@ -173,6 +173,68 @@ export function bindTimelineRulerScroll(
  * Clip authoring delegates to the existing Dialogue / standalone audio owners;
  * this surface never directly mutates the project snapshot or History.
  */
+function TimelineTimecodeOutput({
+  durationMs,
+  timeDisplayMode,
+}: {
+  durationMs: number;
+  timeDisplayMode: import('./timeGeometry').TimelineTimeDisplayMode;
+}): React.JSX.Element {
+  const currentTimeMs = useTimelineCurrentTime();
+  return (
+    <output
+      className="timeline-timecode"
+      data-testid="timeline-timecode"
+      data-current-time={currentTimeMs}
+      data-duration={durationMs}
+      data-display-mode={timeDisplayMode}
+    >
+      <Clock3 aria-hidden="true" focusable="false" size={14} />
+      <span>
+        {formatTimelineReadout(currentTimeMs, timeDisplayMode)} /{' '}
+        {formatTimelineReadout(durationMs, timeDisplayMode)}
+      </span>
+    </output>
+  );
+}
+
+function TimelinePlayheadHandle({
+  laneLabelWidth,
+  pixelsPerMs,
+}: {
+  laneLabelWidth: number;
+  pixelsPerMs: number;
+}): React.JSX.Element {
+  const currentTimeMs = useTimelineCurrentTime();
+  return (
+    <span
+      className="timeline-playhead-handle"
+      aria-hidden="true"
+      style={{ left: laneLabelWidth + timeToPx(currentTimeMs, pixelsPerMs) }}
+    />
+  );
+}
+
+function TimelinePlayheadLine({
+  laneLabelWidth,
+  pixelsPerMs,
+}: {
+  laneLabelWidth: number;
+  pixelsPerMs: number;
+}): React.JSX.Element {
+  const currentTimeMs = useTimelineCurrentTime();
+  return (
+    <div
+      className="timeline-playhead"
+      data-testid="timeline-playhead"
+      style={{
+        left: `${laneLabelWidth + timeToPx(currentTimeMs, pixelsPerMs)}px`,
+      }}
+      data-current-time={currentTimeMs}
+    />
+  );
+}
+
 export function TimelineDock({
   productPreviewOpen = false,
   onOpenCurve,
@@ -204,7 +266,11 @@ export function TimelineDock({
     selectionStore.subscribe,
     selectionStore.getBatchLayerIds,
   );
-  const ui = useTimelineUi();
+  const playbackActive = playbackStatus !== 'idle';
+  const ui = useSyncExternalStore(
+    playbackActive ? timelineUiStore.subscribeSettings : timelineUiStore.subscribe,
+    timelineUiStore.getSnapshot,
+  );
   const rememberedGroup = useSyncExternalStore(selectionStore.subscribe, selectionStore.getRememberedLayerGroup);
   const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
@@ -236,7 +302,6 @@ export function TimelineDock({
   const [visibleMedia, setVisibleMedia] = useState<ReadonlySet<ProjectAudioClip['role']>>(new Set());
   const [scrubAudio, setScrubAudio] = useState(true);
   const lastAudition = useRef<number | null>(null);
-  const playbackActive = playbackStatus !== 'idle';
   const clipGesturesSuspended = productPreviewOpen || playbackActive || !panelVisible || !ui.expanded;
   const playbackLabel = playbackStatus === 'preparing' ? '取消播放' : playbackStatus === 'playing' ? '暂停' : '播放';
   const PlaybackIcon = playbackStatus === 'preparing' ? LoaderCircle : playbackStatus === 'playing' ? Pause : Play;
@@ -260,7 +325,7 @@ export function TimelineDock({
   } | null>(null);
   const openIntentEditor = (target: CreativeIntentTarget) => {
     if (!shot || clipGesturesSuspended) return;
-    setIntentEditor({ instance: projectInstance, shotId: shot.id, target, startMs: ui.currentTimeMs, serial: ++intentEditorSerial.current });
+    setIntentEditor({ instance: projectInstance, shotId: shot.id, target, startMs: timelineUiStore.getCurrentTime(), serial: ++intentEditorSerial.current });
   };
 
 
@@ -432,6 +497,7 @@ export function TimelineDock({
     const drag = rulerDragRef.current;
     if (drag) {
       rulerDragRef.current = null;
+      timelineUiStore.setScrubbing(false);
       if (interrupted) drag.stopAudition?.();
       if (drag.element.hasPointerCapture(drag.pointerId)) {
         drag.element.releasePointerCapture(drag.pointerId);
@@ -491,7 +557,6 @@ export function TimelineDock({
     openInspector: onOpenInspector,
   });
 
-  const playheadPx = timeToPx(ui.currentTimeMs, pixelsPerMs);
   const ticks = generateRulerTicks(
     durationMs,
     pixelsPerMs,
@@ -648,6 +713,7 @@ export function TimelineDock({
 
   const handleRulerPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (rulerDragRef.current?.pointerId !== event.pointerId) return;
+    timelineUiStore.setScrubbing(true);
     seekFromClientX(event.clientX, event.altKey);
   };
 
@@ -1064,19 +1130,7 @@ export function TimelineDock({
         data-timeline-layer="toolbar"
         role="toolbar"
       >
-        <output
-          className="timeline-timecode"
-          data-testid="timeline-timecode"
-          data-current-time={ui.currentTimeMs}
-          data-duration={durationMs}
-          data-display-mode={ui.timeDisplayMode}
-        >
-          <Clock3 aria-hidden="true" focusable="false" size={14} />
-          <span>
-            {formatTimelineReadout(ui.currentTimeMs, ui.timeDisplayMode)} /{' '}
-            {formatTimelineReadout(durationMs, ui.timeDisplayMode)}
-          </span>
-        </output>
+        <TimelineTimecodeOutput durationMs={durationMs} timeDisplayMode={ui.timeDisplayMode} />
         {(
           <button
             type="button"
@@ -1157,7 +1211,7 @@ export function TimelineDock({
             aria-label="设入点"
             title="以当前播放头设为循环入点"
             disabled={!hasShot || productPreviewOpen}
-            onClick={() => timelineUiStore.setPlaybackLoopIn(ui.currentTimeMs, durationMs)}
+            onClick={() => timelineUiStore.setPlaybackLoopIn(timelineUiStore.getCurrentTime(), durationMs)}
           >
             入
           </button>
@@ -1168,7 +1222,7 @@ export function TimelineDock({
             aria-label="设出点"
             title="以当前播放头设为循环出点"
             disabled={!hasShot || productPreviewOpen}
-            onClick={() => timelineUiStore.setPlaybackLoopOut(ui.currentTimeMs, durationMs)}
+            onClick={() => timelineUiStore.setPlaybackLoopOut(timelineUiStore.getCurrentTime(), durationMs)}
           >
             出
           </button>
@@ -1597,7 +1651,7 @@ export function TimelineDock({
                     />
                   </div>
                 ) : null}
-                {<span className="timeline-playhead-handle" aria-hidden="true" style={{ left: laneLabelWidth + playheadPx }} />}
+                <TimelinePlayheadHandle laneLabelWidth={laneLabelWidth} pixelsPerMs={pixelsPerMs} />
                 {ticks.map((tick) => (
                   <div
                     key={tick.timeMs}
@@ -1913,15 +1967,7 @@ export function TimelineDock({
                 />
               ) : null}
               {!(!playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project) ? (
-                <div
-                  className="timeline-playhead"
-                  data-testid="timeline-playhead"
-                  style={{
-                    left: `${laneLabelWidth + playheadPx}px`,
-                  }}
-                  data-current-time={ui.currentTimeMs}
-                >
-                </div>
+                <TimelinePlayheadLine laneLabelWidth={laneLabelWidth} pixelsPerMs={pixelsPerMs} />
               ) : null}
             </div>
           </div>
