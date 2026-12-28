@@ -1,3 +1,4 @@
+import { ProductionMaterialNeedsSchema } from './production-material-needs';
 import { GraphicPaletteChainSchema, GraphicPaletteRecipeSchema } from '../domain/graphic-palette';
 import { EditorialCutContinuitySubjectKeySchema } from '../domain/models/editorialCutContinuity';
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
@@ -294,7 +295,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     incremental: z.strictObject({ since: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('production-needs'), script: DesktopScriptInputSchema,
     scene: GenesisSceneOverridesSchema.optional(), includeDialogueAudio: z.boolean().optional(),
-    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(), includeCastingCandidates: z.boolean().optional(),
+    audioByOrdinal: ScriptAudioByOrdinalSchema.optional(), includeCastingCandidates: z.boolean().optional(), declaredMaterialNeeds: ProductionMaterialNeedsSchema.optional(),
     shootOrder: z.array(z.number().int().min(1).max(4000)).min(1).max(4000)
       .refine(rows => new Set(rows).size === rows.length, 'Shoot order must not contain duplicates.').optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('project') }),

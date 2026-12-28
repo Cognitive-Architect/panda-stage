@@ -354,10 +354,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     case 'production-needs': {
       try {
         const { needs, parseIssues, unresolvedTemplates, shootOrder } = inspectProductionSceneNeeds(project, target.script, target.scene,
-          target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined, target.shootOrder);
+          target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined, target.shootOrder, target.declaredMaterialNeeds);
         const casting = target.includeCastingCandidates ? createProductionCastingSearch(project) : null;
         return ok({ parseIssues, unresolvedTemplates, ...(shootOrder && { shootOrder }),
-          ...projectPage(needs, target, need => need.name ?? '', need => casting
+          ...projectPage(needs, target, need => need.name ?? '', need => casting && !('mediaFilesChecked' in need)
             ? { ...need, casting: casting(need) } : need) });
       } catch (error) {
         return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Production needs could not be inspected.' };
