@@ -30,7 +30,10 @@ it('retains a mirror variant, permits later native part correction, and reopens 
     const parts = adaptivePartsFixture(IDS.assetChar).slice(0, 3).map((row, i) =>
       ({ ...row, displayName: ['文字', '眼罩', '握剑手'][i] }));
     const cast = new CharacterService().createAdaptiveParts(ProjectSchema.parse({ ...base, id: created.id, assets }), { name: 'Actor', parts });
-    const { project, layer } = new LayerService().createFromAdaptiveCharacter(cast, IDS.shot, cast.characters.at(-1)!.id, { x: 650, y: 450 });
+    const { project: placed, layer } = new LayerService().createFromAdaptiveCharacter(cast, IDS.shot, cast.characters.at(-1)!.id, { x: 650, y: 450 });
+    const poseId = crypto.randomUUID();
+    const project = ProjectSchema.parse({ ...placed, characters: placed.characters.map(row => row.id === cast.characters.at(-1)!.id
+      ? { ...row, bodyPoses: [{ id: poseId, name: '中间手姿', parts: [{ partId: parts[2]!.partId, properties: { 'transform.offsetX': 35 } }] }] } : row) });
     const saved = (await projects.save(root, project)).project;
     const shot = (p: typeof project) => p.shots.find(row => row.id === IDS.shot)!;
     editor.open(root, saved);
@@ -57,6 +60,27 @@ it('retains a mirror variant, permits later native part correction, and reopens 
     expect(selected(reopened).characterPartOverrides?.[parts[1]!.partId]?.adjustment?.rotationDeg).toBe(7);
     expect(shot(editShotTake(reopened, IDS.shot, { kind: 'switch', takeId: original.id }))).toEqual(shot(saved));
     expect(reopened.characters).toEqual(saved.characters);
+    // Explicitly compare the original body stance with a mirrored saved pose
+    // in a different Take, not a layer flip or a mutation of the saved actor.
+    const restored = editShotTake(reopened, IDS.shot, { kind: 'switch', takeId: original.id });
+    editor.open(root, restored);
+    editor.editProject(p => retainCharacterMirrorCandidate(p, {
+      shotId: IDS.shot, layerId: layer.id, times: [0, 500], mode: { kind: 'body', poseId },
+      protectedPartIds: parts.slice(0, 2).map(row => row.partId),
+    }));
+    expect(shot(current())).toEqual(shot(saved));
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const poseTake = listShotTakes(current(), IDS.shot)!.find(row => row.name === '身体姿势镜像候选')!;
+    editor.editProject(p => editShotTake(p, IDS.shot, { kind: 'switch', takeId: poseTake.id }));
+    expect(selected(current()).flipX).toBe(selected(saved).flipX);
+    expect(selected(current()).shotMotion?.tracks.some(track => track.target.kind === 'character-part' &&
+      track.target.partId === parts[2]!.partId && track.property === 'transform.offsetX' &&
+      track.keys.some(key => key.timeMs === 0 && Math.abs(key.value + 35) < 0.00001))).toBe(true);
+    await projects.save(root, current());
+    const reopenedPose = (await projects.openReadOnly(root)).project;
+    expect(shot(reopenedPose)).toEqual(shot(current()));
+    expect(shot(editShotTake(reopenedPose, IDS.shot, { kind: 'switch', takeId: original.id }))).toEqual(shot(saved));
+    expect(reopenedPose.characters).toEqual(saved.characters);
     for (const asset of assets) {
       expect(createHash('sha256').update(await readFile(path.join(root, asset.relativePath))).digest('hex')).toBe(asset.sha256);
     }

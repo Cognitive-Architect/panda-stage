@@ -17,7 +17,9 @@ it('presents only a disposable native candidate and expires on seek without undo
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const parts = adaptivePartsFixture(IDS.assetChar).slice(0, 2);
   const base = new CharacterService().createAdaptiveParts(buildProject(), { name: 'Actor', parts });
-  const { project, layer } = new LayerService().createFromAdaptiveCharacter(base, IDS.shot, base.characters.at(-1)!.id, { x: 650, y: 450 });
+  const { project: placed, layer } = new LayerService().createFromAdaptiveCharacter(base, IDS.shot, base.characters.at(-1)!.id, { x: 650, y: 450 });
+  const project = ProjectSchema.parse({ ...placed, characters: placed.characters.map(row => row.id === base.characters.at(-1)!.id
+    ? { ...row, bodyPoses: [{ id: crypto.randomUUID(), name: '指定身体姿势', parts: [{ partId: parts[0]!.partId, properties: { 'transform.offsetX': 40 } }] }] } : row) });
   const raw = project.characters.at(-1)!;
   if (raw.mode !== 'adaptive-parts') throw Error('fixture');
   const character = raw;
@@ -43,7 +45,18 @@ it('presents only a disposable native candidate and expires on seek without undo
     await act(async () => button('试看整体与图案反射').click());
     const preview = displayed as CanvasPropertyPreview | null;
     expect(preview?.project.shots.find(row => row.id === shot.id)!.layers.find(row => row.id === layer.id)!.characterPartOverrides?.[parts[0]!.partId]?.visual?.alignment.a).toBe(-1);
-    expect(host.textContent).toContain('两时刻图案手性与镜像中点成立');
+    expect(host.textContent).toContain('观察帧图案手性与镜像中点成立');
+    // The separate body mode reuses the exact pose planner and deliberately
+    // does not adopt a protected authored part's mirrored movement.
+    const pick = host.querySelector<HTMLSelectElement>('[aria-label="镜像对象"]')!;
+    await act(async () => { pick.value = 'body'; pick.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(displayed).toBeNull();
+    await act(async () => button('试看姿势原向与镜像').click());
+    expect((displayed as CanvasPropertyPreview | null)?.project.shots[0]!.layers.find(l => l.id === layer.id)!.flipX).toBe(layer.flipX);
+    expect(button('保存为独立镜像候选').disabled).toBe(true);
+    expect(host.textContent).toContain('保护部件');
+    await act(async () => { pick.value = 'whole'; pick.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => button('试看整体与图案反射').click());
     await act(async () => button('试看原样').click());
     expect((displayed as CanvasPropertyPreview | null)?.project).toBe(snapshot.project);
     expect(button('保存为独立镜像候选').disabled).toBe(true);
