@@ -184,7 +184,8 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     }
   }
 
-  async function read(root: string, directory: string, refresh = false): Promise<readonly Row[]> {
+  async function read(root: string, directory: string, refresh = false,
+    onTransfer?: (name: string, target: string) => void): Promise<readonly Row[]> {
     await (loaded ??= load());
     const before = await lstat(directory, { bigint: true });
     if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
@@ -213,6 +214,14 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
 
     async function readLive(): Promise<readonly Row[]> {
       const entries = await readdir(canonical, { withFileTypes: true });
+      // Transient download names are diagnostic only. Never cache them or read their contents.
+      if (onTransfer) {
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          const target = entry.name.replace(/\.(?:baiduyun\.downloading|downloading|crdownload|part|download)$/iu, '');
+          if (target !== entry.name && identifyLibrarySource(target).kind) onTransfer(entry.name, target);
+        }
+      }
       const rows = entries.flatMap(entry => entry.isDirectory() ||
         (entry.isFile() && identifyLibrarySource(entry.name).kind !== null)
         ? [{ name: entry.name, directory: entry.isDirectory() }] : []);

@@ -1,4 +1,5 @@
 import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
@@ -38,7 +39,7 @@ type Preview = LibraryPreview & { mode?: 'preview' | 'select';
 type FlaInspectionLookup = {
   castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
-type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE'; archiveEntry?: string };
+type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'DOWNLOAD_PENDING' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE'; archiveEntry?: string };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
@@ -380,14 +381,22 @@ export async function searchDesktopLibrary(
     metadata?: ReturnType<typeof checkedFile>; sequence?: ImageSequenceSummary;
   }> {
     let listing;
+    const ancestor = refresh && refresh !== '.' && (!prefix || refresh.startsWith(prefix + '/'));
     try {
-      listing = await directoryIndex.read(root, directory, refresh !== undefined);
+      listing = await directoryIndex.read(root, directory, refresh !== undefined, !refresh || ancestor ? undefined : (name, target) => {
+        const { extension, kind } = identifyLibrarySource(target);
+        const text = fold(prefix ? prefix + '/' + target : target);
+        if (stage && kind !== 'fla' || pathFilter && !text.includes(pathFilter)) return;
+        if (!groups.some(group => (stage || text.includes(group.query)) &&
+          (!group.extensions.size || group.extensions.has(extension)))) return;
+        report({ root, relativePath: prefix ? prefix + '/' + name : name, code: 'DOWNLOAD_PENDING' });
+      });
     } catch {
       report({ root, relativePath: prefix, code: 'ENTRY_UNAVAILABLE' });
       return;
     }
     // Re-read the ancestors too: a newly synced folder can be missing from a parent hint.
-    if (refresh && refresh !== '.' && (!prefix || refresh.startsWith(prefix + '/'))) {
+    if (refresh && ancestor) {
       const child = refresh.slice(prefix ? prefix.length + 1 : 0).split('/', 1)[0]!;
       const next = prefix ? prefix + '/' + child : child;
       if (!listing.some(row => row.directory && row.name === child)) {
@@ -699,8 +708,11 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   const results = [];
   let scratch: string | undefined;
   try {
-    for (const candidate of command.candidates) {
+    let retried = -1;
+    for (let index = 0; index < command.candidates.length; index++) {
       signal.throwIfAborted();
+      const candidate: Preview['candidates'][number] = command.candidates[index]!;
+      let resolvedSource = false;
       try {
         const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal, mayPreview);
         if (resolved.reason) {
@@ -708,7 +720,8 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           continue;
         }
         const { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage } = resolved;
-        checkedSources[results.length] = source;
+        resolvedSource = true;
+        checkedSources[index] = source;
         const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
@@ -927,9 +940,19 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             flaContents: 'unsupported', independentRig: 'unsupported', motionAndAssembly: 'unverified',
             directImport: mimeType === mime ? 'supported' : 'unsupported' },
           ...(mimeType === mime ? { nextCommand } : {}) });
-      } catch {
+      } catch (error) {
         signal.throwIfAborted();
-        results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        const busy = code === 'EBUSY' || code === 'EAGAIN';
+        if (busy && retried !== index) {
+          retried = index;
+          index--;
+          await delay(150, undefined, { signal });
+          continue; // Resolve the same candidate again, including policy and version checks.
+        }
+        const reason = busy ? 'SOURCE_BUSY' : !resolvedSource && code === 'ENOENT'
+          ? 'SOURCE_MISSING' : 'SOURCE_OR_PREVIEW_UNAVAILABLE';
+        results.push({ ...candidate, status: 'unavailable', reason });
       }
     }
     // Recheck the whole page when the last decoder finishes. A director can

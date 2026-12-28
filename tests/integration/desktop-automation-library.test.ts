@@ -187,6 +187,47 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   }
 });
 
+it('reports unfinished transfers on refresh and retries only a busy preview once', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-arrivals-'));
+  const root = await realpath(dir);
+  const signal = new AbortController().signal;
+  const image = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const query = { name: 'library.search' as const, roots: [root], refreshSubtree: '.' };
+  const partial = '新画.png.baiduyun.downloading';
+  try {
+    await writeFile(path.join(root, partial), image);
+    await writeFile(path.join(root, '无关.txt.part'), 'text');
+    await writeFile(path.join(root, '已到.png'), image);
+    expect(await searchDesktopLibrary(query, signal)).toMatchObject({ data: {
+      candidates: [{ relativePath: '已到.png' }], diagnostics: [
+        { relativePath: partial, code: 'DOWNLOAD_PENDING' },
+      ],
+    } });
+    expect(await searchDesktopLibrary({ ...query, search: '已到' }, signal))
+      .toMatchObject({ data: { diagnostics: [] } });
+    await rename(path.join(root, partial), path.join(root, '新画.png'));
+    expect(await searchDesktopLibrary(query, signal)).toMatchObject({ data: {
+      candidates: [{ relativePath: '已到.png' }, { relativePath: '新画.png' }], diagnostics: [],
+    } });
+    const busy = Object.assign(new Error('busy'), { code: 'EBUSY' });
+    const generate = vi.fn(async (_source: string, output: string) => writeFile(output, image))
+      .mockRejectedValueOnce(busy);
+    const candidates = ['改名中.png', '已到.png', '新画.png'].map(relativePath => ({ root, relativePath }));
+    const preview = () => previewDesktopLibrary({ name: 'library.preview', candidates }, { generate }, signal);
+    expect(await preview()).toMatchObject({ data: { results: [
+      { reason: 'SOURCE_MISSING' }, { status: 'ready' }, { status: 'ready' },
+    ] } });
+    expect(generate.mock.calls.map(call => path.basename(call[0]))).toEqual(['已到.png', '已到.png', '新画.png']);
+    generate.mockClear().mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    expect(await preview()).toMatchObject({ data: { results: [
+      { reason: 'SOURCE_MISSING' }, { reason: 'SOURCE_BUSY' }, { status: 'ready' },
+    ] } });
+    expect(generate).toHaveBeenCalledTimes(3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('refreshes a synced subtree through stale parent hints without walking sibling folders', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-refresh-'));
   const root = path.join(await realpath(dir), 'library');
