@@ -448,7 +448,7 @@ export class GenesisScriptService {
           }
           next = update ? settleGenesisScriptMaterialization(next, update.sourceId, update.createdShotIds, authored)
             : captureGenesisScriptSource({ ...plan, candidateProject: next }, token,
-              createHash('sha256').update(request.script).digest('hex')) ?? next;
+              createHash('sha256').update(request.script).digest('hex'), assetIds) ?? next;
           const media = collectExportPreparationMedia({ ...next, shots: next.shots.filter(shot => shotIds.has(shot.id)) });
           const newShotMedia = update ? new Set(collectExportPreparationMedia({
             ...next, shots: next.shots.filter(shot => update.createdShotIds.includes(shot.id)),

@@ -14,7 +14,7 @@ import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'nod
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService, type Project } from '../../src/domain';
+import { collectGenesisSceneNeeds, evaluateShotAtTime, LayerService, ProjectSchema, scanAssetReferences, ShotService, type Project } from '../../src/domain';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 import { directorPreviewProject } from '../../src/domain/scene/director-intent-report';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -1730,9 +1730,9 @@ it('plans the raw script without inherited stored camera and rhythm through the 
 it('compares two exact retained native new-shot plans on the same revision without regeneration or formal writes', async () => {
   const { root, editor, scripts, capture, sync } = await harness(undefined, false, editorProjectStore);
   const original = capture();
-  const script = '镜头：同机位试摆\n背景：排练室\n出场：张三\n道具：缺碗\n时长：2s';
-  const a = scripts.plan({ ...original, script, scene: { 1: { castPositions: { 0: { x: 500, y: 600 } } } } });
-  const b = scripts.plan({ ...original, script, scene: { 1: { castPositions: { 0: { x: 700, y: 650 } } } } });
+  const script = '镜头：同机位试摆\n背景：排练室\n出场：张三、李四\n道具：缺碗\n时长：2s';
+  const a = scripts.plan({ ...original, script, scene: { 1: { castPositions: { 0: { x: 500, y: 600 }, 1: { x: 500, y: 600 } } } } });
+  const b = scripts.plan({ ...original, script, scene: { 1: { castPositions: { 0: { x: 700, y: 650 }, 1: { x: 1700, y: 650 } } } } });
   if (!a.ok || !b.ok) throw Error('Expected two native candidate tokens');
   const model = editor.getSnapshot(), bytes = await readFile(path.join(root, 'project.json'));
   const plan = vi.spyOn(scripts, 'plan');
@@ -1742,6 +1742,14 @@ it('compares two exact retained native new-shot plans on the same revision witho
     a: { slots: expect.arrayContaining([expect.objectContaining({ kind: 'cast', index: 0, layout: expect.objectContaining({ x: 500, y: 600 }) })]) },
     b: { slots: expect.arrayContaining([expect.objectContaining({ kind: 'cast', index: 0, layout: expect.objectContaining({ x: 700, y: 650 }) })]) },
   });
+  expect(result.a.trial?.shotId).toBe(a.plan.blocks[0]!.scene.createdShotId);
+  expect(result.b.trial?.shotId).toBe(b.plan.blocks[0]!.scene.createdShotId);
+  expect(result.a.trial?.camera).toEqual({ centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0 });
+  expect(result.a.trial?.overlaps).toEqual([{ foreground: '李四', behind: '张三' }]);
+  expect(result.b.trial?.overlaps).toEqual([]);
+  const gap = result.a.slots.find(row => row.kind === 'prop')!;
+  expect(gap.alternatives?.basis).toBe('registered-candidates');
+  expect(gap.alternatives?.options.map(row => row.kind)).toEqual(['borrow', 'adapt', 'supply']);
   expect(result.a.slots.find(row => row.kind === 'cast')?.selected).toEqual(a.plan.blocks[0]!.scene.cast[0]!.match.selectedRef);
   expect(result.b.slots.find(row => row.kind === 'cast')?.selected).toEqual(b.plan.blocks[0]!.scene.cast[0]!.match.selectedRef);
   expect(result.a.slots.find(row => row.kind === 'prop')?.status).toBe(a.plan.blocks[0]!.scene.props[0]!.match.status);
@@ -1777,4 +1785,79 @@ it('compares two exact retained native new-shot plans on the same revision witho
   await sync();
   expect(scripts.compare({ ...original, tokenA: c.token, tokenB: d.token, blockIndex: 1 }).ok).toBe(false);
   editorProjectStore.clear();
+});
+
+it('keeps the accepted plan material basis and unresolved missing prop in the saved script source', async () => {
+  const { root, editor, projects, scripts, capture, sync } = await harness();
+  const input = capture(), controller = new GenesisActorCreationController(editor);
+  const script = '镜头：缺碗仍待补件\n背景：不存在的秘境\n出场：张三\n道具：不存在的碗\n时长：2s';
+  const result = scripts.plan({ ...input, script });
+  const intentionallyEmpty = scripts.plan({ ...input, script, scene: { 1: { background: { kind: 'empty' } } } });
+  if (!result.ok || !intentionallyEmpty.ok) throw Error('Missing retained plan');
+  const compared = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...input, tokenA: result.token, tokenB: intentionallyEmpty.token, blockIndex: 1 }));
+  if (!compared.ok) throw Error(compared.message);
+  expect(compared.a.slots[0]).toMatchObject({ kind: 'background', status: 'missing', actualName: null,
+    placed: false, unresolved: true, alternatives: { basis: 'registered-candidates' } });
+  expect(compared.b.slots[0]).toMatchObject({ kind: 'background', status: 'empty', actualName: null, placed: false, unresolved: false });
+  expect(compared.b.slots[0]?.alternatives).toBeUndefined();
+  const accepted = await controller.startScript({ ...input, token: result.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '保存选材方案', () => true);
+  if (!accepted.ok) throw Error(accepted.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const selection = reopened.genesisScriptSources?.find(row => row.id === result.token)?.shots[0]?.creationMaterialSelection;
+  expect(selection).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'cast', requested: '张三', selectedName: '张三', basis: 'planner', placed: true, unresolved: false }),
+    expect.objectContaining({ kind: 'prop', requested: '不存在的碗', selectedName: null, status: 'missing', placed: false, unresolved: true }),
+    expect.objectContaining({ kind: 'background', requested: '不存在的秘境', status: 'missing', placed: false, unresolved: true }),
+  ]));
+});
+
+it('keeps failed locked template replacements distinct from the actual selected proposal across compare and reopen', async () => {
+  const { root, editor, projects, scripts, capture, sync } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const initial = capture();
+  const seed = scripts.plan({ ...initial, script: '镜头：带道具的模板\n出场：张三、李四[整图]\n道具：圆凳、方箱\n时长：2s' });
+  if (!seed.ok) throw Error(seed.message);
+  const created = await controller.startScript({ ...initial, token: seed.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '建立模板素材', () => true);
+  if (!created.ok) throw Error(created.message);
+  const original = created.project.shots.find(row => row.id === created.firstShotId)!;
+  const stool = created.project.assets.find(row => row.name === '圆凳')!;
+  const box = created.project.assets.find(row => row.name === '方箱')!;
+  const oldActor = created.project.characters.find(row => row.name === '张三')!;
+  const donor = created.project.characters.find(row => row.name === '李四')!;
+  const propLayer = original.layers.find(row => row.source.kind === 'asset' && row.source.assetId === stool.id)!;
+  const castLayer = original.layers.find(row => row.source.kind === 'character' && row.source.characterId === oldActor.id)!;
+  const layers = new LayerService();
+  const locked = layers.setLocked(layers.setLocked(created.project, original.id, propLayer.id, true), original.id, castLayer.id, true);
+  editor.updateProject(new ShotService().saveShotTemplate(locked, original.id, { name: '锁定原件' }), '保留不可换件模板');
+  await sync();
+  const input = capture(), template = input.project.shotTemplates!.at(-1)!;
+  const script = '镜头：试摆换件\n模板：锁定原件\n时长：2s';
+  const first = scripts.plan({ ...input, script, scene: { 1: { templateId: template.id } } });
+  const second = scripts.plan({ ...input, script, scene: { 1: { templateId: template.id,
+    props: { 0: { kind: 'image', assetId: box.id } }, cast: { 0: { characterId: donor.id } } } } });
+  if (!first.ok || !second.ok) throw Error('Missing exact template candidate');
+  const comparison = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...input, tokenA: first.token, tokenB: second.token, blockIndex: 1 }));
+  if (!comparison.ok) throw Error(comparison.message);
+  expect(comparison.b.slots).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'prop', index: 0, selectedName: '方箱', actualName: '圆凳', placed: false, unresolved: true,
+      message: expect.stringContaining('保留原道具') }),
+    expect.objectContaining({ kind: 'cast', index: 0, selectedName: '李四', actualName: '张三', placed: false, unresolved: true }),
+  ]));
+  const accepted = await controller.startScript({ ...input, token: second.token, allowPartialConfirm: true },
+    sync, request => scripts.commit(request), '保存合法模板部分', () => true);
+  if (!accepted.ok) throw Error(accepted.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const current = reopened.shots.find(row => row.id === accepted.firstShotId)!;
+  const actualTemplateProp = current.layers.find(row => row.source.kind === 'asset' && row.source.assetId === stool.id);
+  expect(actualTemplateProp?.locked).toBe(true);
+  expect(reopened.genesisScriptSources?.find(row => row.id === second.token)?.shots[0]?.creationMaterialSelection)
+    .toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'prop', index: 0, selectedName: '方箱', actualName: '圆凳', placed: false, unresolved: true,
+        basis: 'manual', message: expect.stringContaining('保留原道具') }),
+      expect.objectContaining({ kind: 'cast', index: 0, selectedName: '李四', actualName: '张三', placed: false, unresolved: true,
+        basis: 'manual' }),
+    ]));
+  expect(reopened.shots.find(row => row.id === original.id)).toEqual(locked.shots.find(row => row.id === original.id));
 });

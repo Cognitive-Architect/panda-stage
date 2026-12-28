@@ -232,3 +232,21 @@
 
 /* Keep the normal panel layout while locking all native draft inputs on save. */
 .auto-scene-draft-controls { display: contents; }
+
+.genesis-plan-trial-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ui-space-2);
+}
+.genesis-plan-trial-grid > section { min-width: 0; }
+.genesis-plan-trial-grid .stage-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--color-canvas, #252525);
+}
+.genesis-plan-trial-grid .stage-scale {
+  position: absolute;
+  transform-origin: 0 0;
+}

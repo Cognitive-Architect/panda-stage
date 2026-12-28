@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import type { AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
 import { compareGenesisPlanBlock } from '../../src/domain/scene/compareGenesisPlans';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -163,7 +164,8 @@ it('keeps historical excerpt but never presents a removed or foreign-version sou
 
 it('retains an actual current planning token as A and compares the newly selected independent B without rebuilding or applying either', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const project = fixture();
+  const base = fixture();
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map((asset, i) => ({ ...asset, sha256: String(i + 1).repeat(64) })) });
   editorProjectStore.open('C:/muse-plan-compare.pandastage', project);
   const snapshot = editorProjectStore.getSnapshot()!;
   const plans = new Map<string, ReturnType<typeof planScriptPerformance>>();
@@ -214,6 +216,23 @@ it('retains an actual current planning token as A and compares the newly selecte
     expect(host.querySelector('[aria-label="方案 A"]')?.textContent).toContain('matched');
     expect(host.querySelector('[aria-label="方案 B"]')?.textContent).toContain('skipped');
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('画面风险');
+    expect(button('固定全景机位并排试摆')).toBeTruthy();
+    const deferred: Array<() => void> = [];
+    const readImage = vi.fn((request: { assetId: string }) => new Promise<AssetCanvasImageReadResponse>(resolve => {
+      deferred.push(() => resolve({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING',
+        assetId: request.assetId, message: 'fixture intentionally delayed' } }));
+    }));
+    vi.stubGlobal('pandaStage', { assets: { readCanvasImage: readImage } });
+    const comparison = button('固定全景机位并排试摆').closest('details')!;
+    await act(() => { comparison.open = true; comparison.dispatchEvent(new Event('toggle')); });
+    await act(async () => button('固定全景机位并排试摆').click());
+    expect(host.querySelector('[aria-label="试摆 A"]')).toBeTruthy();
+    expect(host.querySelector('[aria-label="试摆 B"]')).toBeTruthy();
+    expect(readImage).toHaveBeenCalled();
+    await act(async () => button('关闭并排试摆').click());
+    await act(async () => deferred.forEach(resolve => resolve()));
+    expect(host.querySelector('[aria-label="固定机位开场试摆"]')).toBeNull();
+    expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('缺件方案：借用、改造或补件');
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('其他机位参数未核对，不能确认同机位');
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).not.toContain('已登记相机键参数相同');
 

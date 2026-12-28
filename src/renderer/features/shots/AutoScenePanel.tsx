@@ -1054,7 +1054,7 @@ export function AutoScenePanel({
       {genesis?.compare && snapshot && projectInstanceId !== null && !quick && !updateMode &&
         <GenesisPlanCompareControl snapshot={snapshot} instanceId={projectInstanceId} scope={materialKey}
           token={activePlan && pinnedEntry?.key === inputKey && pinnedEntry.revision === snapshot.revision ? pinnedEntry.token : undefined}
-          blocks={activePlan?.blocks.map(row => row.scene.blockIndex) ?? []} compare={genesis.compare}
+          blocks={activePlan?.blocks.map(row => row.scene.blockIndex) ?? []} plan={activePlan} compare={genesis.compare}
           disabled={workspaceSuspended || submitting} />}
       {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection} raw={rawDirector}
         change={(direction, rawScript) => { setDirectorDirection(direction); setRawDirector(rawScript === true); }} plan={activePlan} disabled={workspaceSuspended || submitting} />}
