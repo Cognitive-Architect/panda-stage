@@ -29,28 +29,38 @@ $script:MatchedOwnerProcessId = $null
 $script:MatchedDialogProcessId = $null
 
 function Find-NativeSaveDialog {
+  $saveTitle = -join ([char[]]@(0x9009, 0x62e9, 0x5bfc, 0x51fa, 0x89c6, 0x9891, 0x4f4d, 0x7f6e))
   $root = [System.Windows.Automation.AutomationElement]::RootElement
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
   for ($windowIndex = 0; $windowIndex -lt $windows.Count; $windowIndex++) {
     $owner = $windows.Item($windowIndex)
-    if ($owner.Current.ClassName -ne 'Chrome_WidgetWin_1' -or $owner.Current.IsEnabled) { continue }
     if ($owner.Current.ProcessId -ne $TargetProcessId) { continue }
-    $descendants = $owner.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    for ($elementIndex = 0; $elementIndex -lt $descendants.Count; $elementIndex++) {
-      $element = $descendants.Item($elementIndex)
+    # UI Automation can expose the file dialog as a desktop child instead of a child of the disabled Electron window.
+    $standalone = $owner.Current.ClassName -eq '#32770' -and $owner.Current.IsEnabled -and $owner.Current.Name -eq $saveTitle
+    if (!$standalone -and ($owner.Current.ClassName -ne 'Chrome_WidgetWin_1' -or $owner.Current.IsEnabled)) { continue }
+    try {
+      $candidates = if ($standalone) { $owner } else {
+        $owner.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      }
+    } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
+    foreach ($element in $candidates) {
       if ($element.Current.ProcessId -ne $TargetProcessId) { continue }
       if ($element.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { continue }
-      $dialogDescendants = $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      try {
+        $dialogDescendants = $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
+      $hasFileName = $false
       $hasSaveButton = $false
       $hasCancelButton = $false
       for ($buttonIndex = 0; $buttonIndex -lt $dialogDescendants.Count; $buttonIndex++) {
         $candidateButton = $dialogDescendants.Item($buttonIndex)
         if ($candidateButton.Current.ProcessId -ne $TargetProcessId) { continue }
+        if ($candidateButton.Current.AutomationId -eq '1001' -and $candidateButton.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit) { $hasFileName = $true }
         if ($candidateButton.Current.ClassName -ne 'Button') { continue }
         if ($candidateButton.Current.AutomationId -eq '1') { $hasSaveButton = $true }
         if ($candidateButton.Current.AutomationId -eq '2') { $hasCancelButton = $true }
       }
-      if ($hasSaveButton -and $hasCancelButton) {
+      if ($hasSaveButton -and $hasCancelButton -and (!$standalone -or $hasFileName)) {
         $script:MatchedOwnerProcessId = [int]$owner.Current.ProcessId
         $script:MatchedDialogProcessId = [int]$element.Current.ProcessId
         return $element
@@ -448,9 +458,21 @@ try {
 catch {
   throw "Native Save As button coordinate conversion failed; target PID=$TargetProcessId owner PID=$script:MatchedOwnerProcessId dialog PID=$script:MatchedDialogProcessId button PID=$($button.Current.ProcessId) bounds=$bounds; $($_.Exception.Message)"
 }
+function Invoke-VerifiedSaveClick {
+  $null = Ensure-NativeDialogForeground -Dialog $dialog -Context 'Native Save As'
+  if (-not [Issue816NativeClick]::SetCursorPos($x, $y)) { throw "Could not focus the native Save As button at $x,$y." }
+  Start-Sleep -Milliseconds 100
+  $atPoint = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
+  if ((Get-NativeForegroundWindow).Handle -ne [IntPtr]$dialog.Current.NativeWindowHandle -or !$button.Equals($atPoint)) {
+    throw 'Native Save As dialog is no longer foreground or the selected button is obscured.'
+  }
+  [Issue816NativeClick]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 50
+  [Issue816NativeClick]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+}
 $clickMethod = 'coordinate-click'
 $invokeError = $null
-if ($Action -eq 'save') {
+if ($Action -in @('save', 'cancel')) {
   try {
     $invokePattern = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $invokePattern.Invoke()
@@ -460,19 +482,11 @@ if ($Action -eq 'save') {
   }
 }
 if ($clickMethod -eq 'coordinate-click') {
-  if (-not [Issue816NativeClick]::SetCursorPos($x, $y)) { throw "Could not focus the native Save As button at $x,$y." }
-  Start-Sleep -Milliseconds 100
-  [Issue816NativeClick]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 50
-  [Issue816NativeClick]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+  Invoke-VerifiedSaveClick
 } elseif ($Action -eq 'save') {
   Start-Sleep -Milliseconds 600
   if ($null -ne (Find-NativeSaveDialog) -and $null -eq (Find-NativeSystemOverwriteDialog)) {
-    if (-not [Issue816NativeClick]::SetCursorPos($x, $y)) { throw "Could not focus the native Save As button at $x,$y after InvokePattern." }
-    Start-Sleep -Milliseconds 100
-    [Issue816NativeClick]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 50
-    [Issue816NativeClick]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+    Invoke-VerifiedSaveClick
     $clickMethod = 'UI Automation InvokePattern with coordinate fallback'
   }
 }

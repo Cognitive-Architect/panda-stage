@@ -49,6 +49,26 @@ if (!isSeed) {
   assert.equal(seeded.status, 0, 'The recovery seed process must exit successfully.');
 }
 
+// Inject the missing-file fault only once the request reaches the real restore handler.
+// Removing the file before the click lets background re-detection dismiss the banner.
+let removeOnRestore;
+if (scenario === 'error' && !isSeed) {
+  const { ipcMain } = require('electron');
+  const { IPC_CHANNELS } = require('../dist-electron/shared/ipc/channels.js');
+  const handle = ipcMain.handle.bind(ipcMain);
+  ipcMain.handle = (channel, listener) => {
+    if (channel !== IPC_CHANNELS.RECOVERY_RESTORE) return handle(channel, listener);
+    return handle(channel, (event, request) => {
+      if (removeOnRestore) {
+        assert.equal(request.recoveryFilePath, removeOnRestore);
+        fs.unlinkSync(removeOnRestore);
+        removeOnRestore = undefined;
+      }
+      return listener(event, request);
+    });
+  };
+}
+
 const originalShow = dialog.showOpenDialog;
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
 require(path.join(root, 'dist-electron/main/index.js'));
@@ -332,15 +352,17 @@ async function verifyError() {
   assert.equal(stateAfterRedetect.dirty, 'saved', 're-detect does not dirty formal project');
 
   // 3. Missing file classification (RECOVERY_NOT_FOUND, NOT Invalid JSON) + ignore succeeds after failure + dismissable status.
-  fs.rmSync(candidateA2Path, { force: true });
+  removeOnRestore = candidateA2Path;
   const textBefore = await js(() => document.body.innerText.slice(0, 1200));
-  await js(() => {
+  const clickedRestore = await js(() => {
     const button = [...document.querySelectorAll('[data-testid="recovery-candidate-banner"] button')]
       .find(node => node.textContent.trim() === '恢复');
     button?.click();
     return Boolean(button);
   });
+  assert(clickedRestore, 'the missing-file test clicks Restore');
   await waitFor(() => Boolean(document.querySelector('[data-testid="recovery-error-message"]')), 'missing file recovery error');
+  assert.equal(removeOnRestore, undefined, 'the restore request consumed the missing-file fault');
   const missingCheck = await js(() => ({
     code: document.querySelector('[data-testid="recovery-candidate-banner"]')?.dataset.recoveryError ?? null,
     message: document.querySelector('[data-testid="recovery-error-message"]')?.textContent?.trim() ?? null,
