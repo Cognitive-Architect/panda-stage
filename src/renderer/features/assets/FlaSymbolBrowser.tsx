@@ -795,8 +795,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     {viewingPictures && !!referenceGroup.length && <div className="arsenal-method" role="group" aria-label="多图参考组">
       <strong>多图参考组 · 逐项圈选，同关注点与正反类型只替换一项</strong>
       {referenceGroup.map(row => <Button key={refKey(row)} type="button" variant="secondary"
-        title={row.relativePath} disabled={locked || !!activity} onClick={() => changeReferenceGroup(referenceGroup.filter(ref => refKey(ref) !== refKey(row)))}>
-        {row.avoid ? '反例 · ' : ''}{focusNames[row.aspect]} · {leaf(row.relativePath)}{row.region ? '（选区）' : ''} ×
+        aria-label={`移除参考 · ${row.avoid ? '反例 · ' : ''}${focusNames[row.aspect]} · ${leaf(row.relativePath)}`}
+        title={'移除参考 · ' + row.relativePath} disabled={locked || !!activity} onClick={() => changeReferenceGroup(referenceGroup.filter(ref => refKey(ref) !== refKey(row)))}>
+        {row.avoid ? '反例 · ' : ''}{focusNames[row.aspect]} · {leaf(row.relativePath)}{row.region ? '（选区）' : ''} <X size={14} aria-hidden="true" />
       </Button>)}
       <Button type="button" variant="secondary" disabled={locked || !!activity || !referenceGroup.some(row => !row.avoid) ||
         !!restored && referenceGroup.some(row => restored.checks[pictureKey(row)] !== 'current')}

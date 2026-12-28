@@ -67,6 +67,9 @@ it('keeps selected references by independent aspect, replaces only clothing and 
       ['appearance', 'face.png', 0], ['outfit', 'coat.png', 0.25], ['pose', 'pose.png', 0.5],
     ]);
     expect(host.textContent).toContain('尚未组合成品');
+    const removeCoat = button('移除参考 · 按服装 · coat.png');
+    expect(removeCoat?.querySelector('svg')).toBeTruthy();
+    expect(removeCoat?.textContent).not.toContain('×');
     // A group query captured the previous references. While it is in flight
     // the edit controls cannot replace/clear any reference or relaunch a group.
     blockSearch = true;
