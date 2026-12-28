@@ -6,7 +6,7 @@ import { categoryNames, names as fieldNames } from './ArsenalDossier';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
 type Mode = Request['mode'];
-type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode; ids: string[]; includeKnowledge: boolean; knowledgeOnly: boolean; knowledgeDossierIds?: string[] };
+type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode; ids: string[]; includeKnowledge: boolean; knowledgeOnly: boolean; knowledgeDossierIds?: string[]; knowledgeHandoff?: boolean };
 const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
 const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
 const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
@@ -33,25 +33,37 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const [error, setError] = useState('');
   const [cache, setCache] = useState<Extract<ResourceLibraryNativeResponse, { status: 'arsenal-cache' }>>();
   const report = current?.report;
+  const handoff = current?.knowledgeHandoff === true;
   const total = report ? Math.max(0, report.total - (current?.mode === 'restore' && current.ids.length ? 0 : report.damaged)) : 0;
-  const previewReady = !!current && !needsPreview && sameSelection(current.ids, chosen) && current.includeKnowledge === includeKnowledge && current.knowledgeOnly === knowledgeOnly &&
+  const handoffRows = report?.knowledgeDossiers?.samples, handoffIds = current?.knowledgeDossierIds;
+  const handoffReviewed = !handoff || !!handoffIds?.length && !!handoffRows &&
+    sameSelection(handoffRows.map(row => row.id), handoffIds) &&
+    handoffRows.every(row => row.handoffValues !== undefined &&
+      (!row.handoffValues.length || row.handoffValues.length === row.records));
+  const previewReady = !!current && handoffReviewed && !needsPreview && sameSelection(current.ids, chosen) && current.includeKnowledge === includeKnowledge && current.knowledgeOnly === knowledgeOnly &&
     (dossiers === undefined ? current.knowledgeDossierIds === undefined : !!dossiers.length &&
       !!current.knowledgeDossierIds && sameSelection(current.knowledgeDossierIds, dossiers));
 
-  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? [], knowledgeDossierIds = current?.knowledgeDossierIds, knowledgeSourceOffset = 0) {
-    if (knowledgeOnly) ids = [];
-    if (!(mode === 'restore' && knowledgeOnly && includeKnowledge) || !knowledgeDossierIds?.length) knowledgeDossierIds = undefined;
+  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? [], knowledgeDossierIds = current?.knowledgeDossierIds, knowledgeSourceOffset = 0, knowledgeHandoff = handoff) {
+    const withKnowledge = knowledgeHandoff || includeKnowledge;
+    const onlyKnowledge = knowledgeHandoff || knowledgeOnly;
+    if (onlyKnowledge) ids = [];
+    if (!((mode === 'restore' || knowledgeHandoff) && onlyKnowledge && withKnowledge) || !knowledgeDossierIds?.length) knowledgeDossierIds = undefined;
     setBusy(true);
     setError('');
     try {
       const reply = await window.pandaStage.projectResourceImport.library!({
-        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, knowledgeSourceOffset, ...(includeKnowledge ? { includeKnowledge } : {}), ...(knowledgeOnly ? { knowledgeOnly } : {}),
+        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, knowledgeSourceOffset, ...(withKnowledge ? { includeKnowledge: true } : {}), ...(onlyKnowledge ? { knowledgeOnly: true } : {}),
+        ...(knowledgeHandoff ? { knowledgeHandoff: true } : {}),
         ...(ids.length ? { ids } : {}), ...(knowledgeDossierIds?.length ? { knowledgeDossierIds } : {}),
       });
       if (reply.status === 'error') throw Error(reply.message);
       if (reply.status !== 'shelf-transfer') { if (current) setNeedsPreview(true); return; }
       setNeedsPreview(false);
-      setCurrent({ ...reply, mode, ids: [...ids], includeKnowledge, knowledgeOnly, knowledgeDossierIds });
+      setCurrent({ ...reply, mode, ids: [...ids], includeKnowledge: withKnowledge, knowledgeOnly: onlyKnowledge, knowledgeDossierIds, knowledgeHandoff });
+      if (knowledgeHandoff && !current?.knowledgeHandoff) {
+        setIncludeKnowledge(true); setKnowledgeOnly(true); setDossiers([]);
+      }
       setOffset(sampleOffset);
       setIssue(issueOffset);
       setSourceOffset(knowledgeSourceOffset);
@@ -84,22 +96,23 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       <IconButton icon={<ArrowLeft size={16} />} aria-label="返回选集" title="返回选集" variant="secondary" disabled={busy} onClick={onClose} />
       <strong>{current ? current.label : '备份与迁移'}</strong>
     </div>
-    {!done && <label title="只附带选中卡片的修正记录；全部选集另含词表、用途档案、作者摘录、已核对的配套关系与历史试演。">
+    {!done && !handoff && <label title="只附带选中卡片的修正记录；全部选集另含词表、用途档案、作者摘录、已核对的配套关系与历史试演。">
       <input type="checkbox" aria-label="附带辅助知识" checked={includeKnowledge} disabled={busy} onChange={event => { setIncludeKnowledge(event.target.checked); if (!event.target.checked) { setKnowledgeOnly(false); setDossiers(undefined); } }} />
       附带辅助知识
     </label>}
-    {!done && includeKnowledge && <label title="只传输不依赖选集卡片的辅助知识；不含卡片、演员修正与筛选。">
+    {!done && !handoff && includeKnowledge && <label title="只传输不依赖选集卡片的辅助知识；不含卡片、演员修正与筛选。">
       <input type="checkbox" aria-label="仅辅助知识" disabled={busy} checked={knowledgeOnly} onChange={event => { setKnowledgeOnly(event.target.checked); setChosen([]); setDossiers(undefined); }} />仅辅助知识
     </label>}
     {!current ? <div className="arsenal-transfer-tools">
       <Button variant="secondary" disabled={busy} onClick={() => void request('backup')}><Save size={16} />备份选集</Button>
+      <Button variant="secondary" disabled={busy || offline} onClick={() => void request('backup', false, 0, 0, [], undefined, 0, true)}>知识交接包</Button>
       {!offline && <Button variant="secondary" disabled={busy} onClick={() => void request('restore')}><ArchiveRestore size={16} />恢复选集</Button>}
       <Button variant="secondary" disabled={busy} onClick={() => void request('relocate')}><FolderSync size={16} />整库搬家</Button>
       <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('status')}>资料存放与缓存</Button>
     </div> : report && <>
       <div className="arsenal-transfer-stats" role="status">
         <strong>{current.knowledgeOnly ? (done ? '已' + labels[current.mode] + ' ' + (knowledge?.added ?? 0) + ' 条辅助知识' : '仅辅助知识') : done ? '已' + labels[current.mode] + ' ' + report.added + ' 项' : report.total + ' 项'}</strong>
-        {!!report.bytes && <span>{current.mode === 'restore' && '备份文件 '}{size(report.bytes)}</span>}
+        {!!report.bytes && (!handoff || !!current.knowledgeDossierIds?.length) && <span>{current.mode === 'restore' && '备份文件 '}{size(report.bytes)}</span>}
         {!!report.filters && !current.ids.length && <span>筛选 {report.filters}</span>}
         {!!report.existing && <span>已有 {report.existing}</span>}
         {!!report.detached && <span>仅封面 {report.detached}</span>}
@@ -107,7 +120,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         {current.mode === 'relocate' && !done && <span>可迁 {report.matched}</span>}
         {current.mode !== 'relocate' && !done && <span>不含原件</span>}
       </div>
-      <p>{current.knowledgeOnly ? '知识备份（无原件）' : current.ids.length ? '所选资源的封面与本地记录（非可编辑资源包）' : '选集与本地记录迁移（非完整工程迁移包）'}。仅供本机恢复或个人设备搬迁，可能包含私人批注与试演反馈，不是对外交接包；不自动转移使用权。</p>
+      <p>{handoff ? '仅保存明确选定且核对过原件的用途档案。保留更正链，隐藏私人备注；不附原件、缓存或使用权。' : <>{current.knowledgeOnly ? '知识备份（无原件）' : current.ids.length ? '所选资源的封面与本地记录（非可编辑资源包）' : '选集与本地记录迁移（非完整工程迁移包）'}。仅供本机恢复或个人设备搬迁，可能包含私人批注与试演反馈，不是对外交接包；不自动转移使用权。</>}</p>
       {!knowledge && <span>仅选集、小图与筛选；未附辅助知识。</span>}
       {knowledge && <details open>
         <summary>辅助知识 · {knowledgeCount} 条</summary>
@@ -126,25 +139,28 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
           {sourceOffset + report.knowledgeSources.samples.length < report.knowledgeSources.total && <Button variant="secondary" disabled={busy} onClick={() => void request(current.mode, false, offset, issue, current.ids, current.knowledgeDossierIds, sourceOffset + 48)}>下一批知识来源</Button>}
         </div>}
       </details>}
-      {!done && current.mode === 'restore' && current.knowledgeOnly && knowledgeOnly && report.knowledgeDossiers && <details open>
+      {!done && (current.mode === 'restore' || handoff) && current.knowledgeOnly && knowledgeOnly && report.knowledgeDossiers && <details open>
         <summary>用途档案更正链 · {report.knowledgeDossiers.total} 组</summary>
-        {dossiers === undefined ? <Button variant="secondary" disabled={busy || !report.knowledgeDossiers.total}
+        {dossiers === undefined && !handoff ? <Button variant="secondary" disabled={busy || !report.knowledgeDossiers.total}
           onClick={() => setDossiers([])}>只恢复选中的用途档案</Button> : <>
-          <div>已选 {dossiers.length} / 48 组；每组包含完整更正历史，不恢复其他知识。</div>
+          <div>已选 {dossiers?.length ?? 0} / 48 组；每组包含完整更正历史，不{handoff ? '交接' : '恢复'}其他知识。</div>
           <div className="arsenal-transfer-samples">
             {report.knowledgeDossiers.samples.map(row => <label key={row.id}>
-              <input type="checkbox" disabled={busy || (!dossiers.includes(row.id) && dossiers.length >= 48)}
-                checked={dossiers.includes(row.id)} onChange={() => setDossiers(existing => existing?.includes(row.id)
+              <input type="checkbox" disabled={busy || (!dossiers?.includes(row.id) && (dossiers?.length ?? 0) >= 48)}
+                checked={dossiers?.includes(row.id) ?? false} onChange={() => setDossiers(existing => existing?.includes(row.id)
                   ? existing.filter(id => id !== row.id) : [...(existing ?? []), row.id])} />
               <span>{categoryNames[row.category as keyof typeof categoryNames] ?? row.category} · {fieldNames[row.field as keyof typeof fieldNames] ?? row.field} · {row.records} 条历史</span>
               <small>{[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')} · 原件版本 {row.sourceDigest.slice(0, 12)}</small>
+              {handoff && row.handoffValues !== undefined && (row.handoffValues.length ? row.handoffValues.map((entry, index) =>
+                <small key={index}>第 {index + 1} 条 · {entry.enteredBy === 'director' ? '导演' : '助手'} · {entry.basis === 'observed' ? '观察' : '试演'} · {new Date(entry.recordedAt).toLocaleString()} · {entry.value}</small>)
+                : <small>本组未纳入交接包</small>)}
             </label>)}
           </div>
           {current.knowledgeDossierIds && <Button variant="secondary" disabled={busy}
             onClick={() => void request(current.mode, false, 0, 0, [], [])}>浏览全部档案</Button>}
-          <Button variant="secondary" disabled={busy} onClick={() => {
+          {!handoff && <Button variant="secondary" disabled={busy} onClick={() => {
             setDossiers(undefined); setNeedsPreview(true);
-          }}>改为预览全部辅助知识</Button>
+          }}>改为预览全部辅助知识</Button>}
         </>}
       </details>}
       {!!report.issues.length && <details open={done || report.conflicts > 0 || !!knowledge?.conflictingPairs}>
@@ -187,13 +203,14 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
             {dossiers !== undefined ? '预览所选 ' + dossiers.length + ' 组档案' : needsPreview && sameSelection(current.ids, chosen) ? '重新预览' : knowledgeOnly ? '预览仅辅助知识' : chosen.length ? '预览所选 ' + chosen.length + ' 项' : '预览全部'}
           </Button> : <Button disabled={busy || !(report.matched + report.filters + report.detached +
             (current.mode === 'relocate' ? report.existing : 0) + actionableKnowledge)} onClick={() => void request(current.mode, true, 0, 0, chosen, dossiers ?? [])}>
-            {labels[current.mode] + (dossiers !== undefined ? '所选 ' + dossiers.length + ' 组档案' : knowledgeOnly ? '辅助知识' : chosen.length ? ' ' + chosen.length + ' 项' : '全部')}
+            {(handoff ? '确认并保存交接' : labels[current.mode]) + (dossiers !== undefined ? '所选 ' + dossiers.length + ' 组档案' : knowledgeOnly ? '辅助知识' : chosen.length ? ' ' + chosen.length + ' 项' : '全部')}
           </Button>}
           {!knowledgeOnly && !!current.ids.length && <Button variant="secondary" disabled={busy} onClick={() => {
             setChosen([]); void request(current.mode, false, 0, 0, []);
           }}>浏览全部</Button>}
           <Button variant="secondary" disabled={busy} onClick={() => {
             setCurrent(undefined); setChosen([]); setDossiers(undefined); setNeedsPreview(false); setError('');
+            if (handoff) { setIncludeKnowledge(false); setKnowledgeOnly(false); }
           }}>重选</Button>
         </>}
       </div>

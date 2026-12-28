@@ -259,40 +259,91 @@ function trialEvidence(row: ActorTrialRecord) {
     row.recordedAt, row.outcome, row.fps ?? null]);
 }
 
+async function readKnowledgePin(dest: string, item: ArsenalMaterialFile, expected: string, hashes: HashService, signal: AbortSignal, check: () => void, allowed?: (file: string) => void) {
+  check();
+  const requested = path.join(dest, item.relativePath);
+  allowed?.(requested);
+  const mayRead = (file: string) => { check(); allowed?.(file); return true; };
+  try {
+    if (item.sourceVersion.startsWith('xfl:')) return;
+    if (item.archiveEntry) {
+      const file = await resolveLibrarySource({ root: dest, relativePath: item.relativePath, archiveEntry: item.archiveEntry }, 'relocate', hashes, signal, mayRead);
+      if (file.reason || splitSelectedSourceVersion(file.selectedVersion).digest !== expected) return;
+      return { item: { ...item, sourceVersion: file.sourceVersion }, file: file.source,
+        pin: outerZipVersion(file.sourceVersion) };
+    }
+    const file = await resolveLibraryContainedMetadata({ root: dest, relativePath: item.relativePath }, mayRead);
+    if (file.reason || /\.zip$/iu.test(item.relativePath) || path.basename(item.relativePath).toLowerCase() === 'domdocument.xml') return;
+    if (await queryWindowsFileAvailability(file.source, signal) !== 'local') return;
+    mayRead(file.source);
+    const version = selectedSourceVersion(file.before);
+    if ((await hashes.hashFile(file.source, signal, version)).hex !== expected) return;
+    return { item: { ...item, sourceVersion: version }, file: file.source, pin: version };
+  } catch (error) {
+    if (error instanceof ShelfNotice) throw error;
+    signal.throwIfAborted();
+    return;
+  }
+}
+
+// Separate local, explicitly selected handoff from a personal backup. Only
+// complete dossier chains are currently eligible; private reasons, author
+// excerpts, trial feedback, free-form link notes and all other rows stay local.
+export async function selectDossierHandoff(records: readonly PortableKnowledge[], root: string,
+  ids: string[] | undefined, offset: number, sourceOffset: number, report: ArsenalTransferReport, signal: AbortSignal,
+  check: () => void, allowed?: (file: string) => void): Promise<PortableKnowledge[]> {
+  const selected = dossierChainSelection(records, ids, offset, report);
+  // Inventory browsing is not authorization to save, and never reads originals.
+  if (!ids) return [];
+  const availability = new Map<string, KnowledgeSourceStatus>();
+  const hashes = new HashService();
+  const pins = new Map<string, Awaited<ReturnType<typeof readKnowledgePin>>>();
+  const dossiers = selected.filter((row): row is DossierChainRecord => row.kind === 'dossiers');
+  for (const row of dossiers) {
+    const key = knowledgeVersionKey(row.source, row.sourceDigest);
+    if (!pins.has(key)) pins.set(key, await readKnowledgePin(root, row.source, row.sourceDigest, hashes, signal, check, allowed));
+  }
+  check();
+  for (const [key, pin] of pins) {
+    if (pin) allowed?.(pin.file);
+    availability.set(key, pin && matchesSelectedSourceSync(pin.file, pin.pin) ? 'verified' : 'pending');
+  }
+  report.knowledgeSources = knowledgeSourceInventory(dossiers, sourceOffset, availability);
+  const eligible = new Map<string, DossierChainRecord[]>();
+  // The existing dossier restore accepts at most 64 records per field.
+  // Preview must show every semantic value in an eligible chain; never save
+  // an unreviewable prefix or silently truncate free-form semantic values.
+  for (const group of dossierGroups(dossiers).values()) {
+    const first = group[0]!;
+    if (group.length > 64 || availability.get(knowledgeVersionKey(first.source, first.sourceDigest)) !== 'verified') continue;
+    eligible.set(dossierChainId(group), group);
+  }
+  if (report.knowledgeDossiers) for (const summary of report.knowledgeDossiers.samples) {
+    const rows = eligible.get(summary.id) ?? [];
+    summary.handoffValues = rows.map(({ record }) => ({
+      value: record.entry.value, basis: record.basis,
+      enteredBy: record.enteredBy, recordedAt: record.recordedAt,
+    }));
+  }
+  const outgoing = [...eligible.values()].flat();
+  const unavailable = dossiers.length - outgoing.length;
+  if (report.knowledge) {
+    report.knowledge.pending += unavailable;
+    report.knowledge.dossiers = (report.knowledge.dossiers ?? 0) + unavailable;
+  }
+  // No original bytes or permissions are exported. Even a verified source
+  // reference requires a separate recipient authorization after import.
+  return outgoing.map(row => ({ ...row, record: { ...row.record, note: '交接时未附私人备注' } }));
+}
+
 export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,
   report: NonNullable<ArsenalTransferReport['knowledge']>, addProblem: (row: ArsenalTransferLinkIssue) => void,
   signal: AbortSignal, check: () => void, allowed?: (file: string) => void, availability = new Map<string, KnowledgeSourceStatus>()) {
   const hashes = new HashService();
   async function pin(item: ArsenalMaterialFile, expected: string) {
-    const evidence = await readPin(item, expected);
+    const evidence = await readKnowledgePin(dest, item, expected, hashes, signal, check, allowed);
     availability.set(knowledgeVersionKey(item, expected), evidence ? 'verified' : 'pending');
     return evidence;
-  }
-  async function readPin(item: ArsenalMaterialFile, expected: string) {
-    check();
-    const requested = path.join(dest, item.relativePath);
-    allowed?.(requested);
-    const mayRead = (file: string) => { check(); allowed?.(file); return true; };
-    try {
-      if (item.sourceVersion.startsWith('xfl:')) return;
-      if (item.archiveEntry) {
-        const file = await resolveLibrarySource({ root: dest, relativePath: item.relativePath, archiveEntry: item.archiveEntry }, 'relocate', hashes, signal, mayRead);
-        if (file.reason || splitSelectedSourceVersion(file.selectedVersion).digest !== expected) return;
-        return { item: { ...item, sourceVersion: file.sourceVersion }, file: file.source,
-          pin: outerZipVersion(file.sourceVersion) };
-      }
-      const file = await resolveLibraryContainedMetadata({ root: dest, relativePath: item.relativePath }, mayRead);
-      if (file.reason || /\.zip$/iu.test(item.relativePath) || path.basename(item.relativePath).toLowerCase() === 'domdocument.xml') return;
-      if (await queryWindowsFileAvailability(file.source, signal) !== 'local') return;
-      mayRead(file.source);
-      const version = selectedSourceVersion(file.before);
-      if ((await hashes.hashFile(file.source, signal, version)).hex !== expected) return;
-      return { item: { ...item, sourceVersion: version }, file: file.source, pin: version };
-    } catch (error) {
-      if (error instanceof ShelfNotice) throw error;
-      signal.throwIfAborted();
-      return;
-    }
   }
   type Link = Extract<PortableKnowledge, { kind: 'links' }>;
   type Pinned = Awaited<ReturnType<typeof pin>>;

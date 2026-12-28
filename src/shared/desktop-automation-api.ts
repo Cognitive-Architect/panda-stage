@@ -2124,7 +2124,7 @@ const TransferOptions = { apply: z.boolean().optional(), includeKnowledge: z.boo
   issueOffset: z.int().nonnegative().optional(), sampleOffset: z.int().nonnegative().optional(), knowledgeSourceOffset: z.int().nonnegative().optional() };
 export const ArsenalTransferSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('relocate'), destination: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional(), expectedDestinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
-  z.strictObject({ type: z.literal('backup'), file: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional() }),
+  z.strictObject({ type: z.literal('backup'), file: ProjectPathSchema, ...TransferOptions, knowledgeHandoff: z.literal(true).optional(), knowledgeDossierIds: z.array(z.hash('sha256')).min(1).max(48).refine(ids => new Set(ids).size === ids.length).optional(), expectedSourceVersion: z.string().min(1).max(256).optional() }),
   z.strictObject({ type: z.literal('restore'), file: ProjectPathSchema, ...TransferOptions, knowledgeDossierIds: z.array(z.hash('sha256')).min(1).max(48).refine(ids => new Set(ids).size === ids.length).optional(), expectedSourceVersion: z.string().min(1).max(256).optional(), expectedDestinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
 ]);
 export type ArsenalTransfer = z.infer<typeof ArsenalTransferSchema>;

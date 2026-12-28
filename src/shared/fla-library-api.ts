@@ -208,6 +208,13 @@ export const ArsenalTransferReportSchema = z.strictObject({
   knowledgeDossiers: z.strictObject({ total: z.int().nonnegative(), samples: z.array(z.strictObject({
     id: z.hash('sha256'), relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
     sourceDigest: z.hash('sha256'), category: z.string(), field: z.string(), records: z.int().positive(),
+    // Present only after explicit handoff selection, with [] for omitted
+    // chains. Preview includes the entire outgoing semantic history, not notes.
+    handoffValues: z.array(z.strictObject({
+      value: z.union([z.string().trim().min(1).max(400), z.number().finite()]),
+      basis: z.enum(['observed', 'trial-reported']), enteredBy: z.enum(['director', 'agent']),
+      recordedAt: z.int().nonnegative(),
+    })).max(64).optional(),
   })).max(48) }).optional(),
   knowledgeSources: z.strictObject({ total: z.int().nonnegative(), samples: z.array(z.strictObject({
     relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,

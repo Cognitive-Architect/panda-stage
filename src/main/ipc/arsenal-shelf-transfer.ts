@@ -10,7 +10,7 @@ import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../servic
 import { actorHistory, actorIdentityKey, actorTargetKey, createTransferActorPlan, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, type TransferActorPlan, ShelfNotice } from './arsenal-shelf-records';
 import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
-import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, knowledgeSourceInventory, type PortableKnowledge } from './arsenal-shelf-knowledge';
+import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, knowledgeSourceInventory, selectDossierHandoff, type PortableKnowledge } from './arsenal-shelf-knowledge';
 import { identifyLibrarySource } from './desktop-automation-library-index';
 
 export type ShelfTransferAuthorization = (file: string, covers?: boolean, subtree?: boolean) => void;
@@ -78,6 +78,11 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   signal = new AbortController().signal, authorize?: ShelfTransferAuthorization, assertStore?: () => void) {
   if (action.knowledgeOnly && (!action.includeKnowledge || action.ids))
     throw new ShelfNotice('仅辅助知识不能与所选卡片混合。');
+  if (action.type === 'backup' && ((action.knowledgeHandoff && (!action.includeKnowledge || !action.knowledgeOnly || action.ids)) ||
+      (action.knowledgeDossierIds && (!action.knowledgeHandoff || !action.knowledgeDossierIds.length ||
+        action.knowledgeDossierIds.length > 48 || new Set(action.knowledgeDossierIds).size !== action.knowledgeDossierIds.length)) ||
+      (action.knowledgeHandoff && action.apply && (!action.knowledgeDossierIds?.length || !action.expectedSourceVersion))))
+    throw new ShelfNotice('知识交接须先选定并预览完整档案，不能直接保存全部记录。');
   if (action.type === 'restore' && action.knowledgeDossierIds &&
       (!action.knowledgeOnly || !action.includeKnowledge || action.ids ||
         (action.apply && (!action.expectedSourceVersion || !action.expectedDestinationVersion))))
@@ -125,11 +130,17 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
     return restored;
   }
   const records = await savedShelf(db, directory, action.ids, (authorize || assertStore) ? (root => { canonical = root; check(); }) : undefined, action.includeKnowledge, action.knowledgeOnly);
-  const knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
+  let knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
   if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
   if (action.type === 'backup') {
-    if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset);
+    if (action.knowledgeHandoff) {
+      knowledge = await selectDossierHandoff(knowledge, records.root, action.knowledgeDossierIds, action.sampleOffset ?? 0,
+        action.knowledgeSourceOffset ?? 0, report, signal, check,
+        authorize && (file => { check(); authorize(file, true); }));
+      if (action.apply && !knowledge.length)
+        throw new ShelfNotice('所选档案没有已核对的原件，暂不能保存交接包。');
+    } else if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset);
     const backedUp = await backupShelf(records, knowledge, action, report, signal,
       authorize && ((file, covers) => { check(); authorize(file, covers); }), assertStore);
     check();

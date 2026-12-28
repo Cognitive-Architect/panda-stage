@@ -1025,3 +1025,50 @@ it('P7 pages every knowledge source without changing selected transfer scope and
     expect(el.textContent).toContain('使用权须另核');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('P7 requires a fresh, explicitly selected redacted handoff preview before saving and keeps private backup separate', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const rows = ['allowed.png', 'ungranted.png'].map((relativePath, i) => ({ id: (i + 1).toString(16).padStart(64, '0'),
+    relativePath, sourceDigest: 'a'.repeat(64), category: 'prop', field: 'usage', records: 1 }));
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    const selected = request.knowledgeDossierIds ? rows.filter(row => request.knowledgeDossierIds!.includes(row.id)) : [];
+    return { status: 'shelf-transfer', label: '交接.arsenal', plan, report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0,
+      filters: 0, detached: 0, damaged: 0, bytes: 100, next: null, issues: [], samples: [],
+      knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: selected.length,
+        authorNotes: 0, added: request.apply ? selected.length : 0, existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+      knowledgeDossiers: { total: selected.length || rows.length, samples: selected.length ? selected.map(row => ({ ...row, handoffValues: [{
+        value: row.relativePath === 'allowed.png' ? '可交接用途' : '不可交接私人语义', basis: 'observed', enteredBy: 'director', recordedAt: 123,
+      }] })) : rows },
+      knowledgeSources: { total: selected.length, samples: selected.map(row => ({ relativePath: row.relativePath,
+        availability: 'verified', rights: 'separate-authorization' })) },
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const button = (name: string) => [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!;
+  const press = async (name: string) => act(async () => button(name).click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn() })));
+    expect(button('备份选集')).toBeDefined();
+    await press('知识交接包');
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    expect(button('确认并保存交接辅助知识')).toBeUndefined();
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+    await press('预览所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'backup', includeKnowledge: true, knowledgeOnly: true,
+      knowledgeHandoff: true, apply: false, knowledgeDossierIds: [rows[0]!.id] }));
+    expect(el.textContent).not.toContain('ungranted.png');
+    expect(el.textContent).toContain('隐藏私人备注');
+    expect(el.textContent).toContain('可交接用途');
+    expect(el.textContent).not.toContain('不可交接私人语义');
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+    await press('确认并保存交接所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'backup', knowledgeHandoff: true, apply: true,
+      knowledgeDossierIds: [rows[0]!.id] }));
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
