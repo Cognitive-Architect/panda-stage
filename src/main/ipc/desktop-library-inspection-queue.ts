@@ -526,7 +526,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
                 prior.initialCurrentConsumerId === action.currentConsumerId &&
                 isDeepStrictEqual(prior.budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]),
                   budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]))
-              ? ok({ batch: status(prior) }) : failed('Inspection batch identity changed.');
+              ? prior : failed('Inspection batch identity changed.');
             if (current.batches.length >= 16) return failed('Dismiss a settled inspection batch first.');
             const batch: InspectionBatch = { id: action.batchId, mode: 'queued',
               ...(budgets && { budgets }),
@@ -535,7 +535,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
                 ...(action.consumerIdsByCandidate && { consumerIds: action.consumerIdsByCandidate[index]! }),
                 ...(prepared && { budgetRoot: prepared.resolved.get(candidate.root) }) })) };
             current.batches.push(batch);
-            return ok({ batch: status(batch) });
+            return batch;
           }
           const index = current.batches.findIndex(batch => batch.id === action.batchId);
           const batch = current.batches[index];
@@ -551,7 +551,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
               : action.currentConsumerId ?? undefined;
             if (currentConsumerId && (!initial.has(currentConsumerId) || removed.has(currentConsumerId))) return failed('Current consumer is no longer needed.');
             const unchanged = removed.size === batch.removedConsumerIds.length && currentConsumerId === batch.currentConsumerId;
-            if (unchanged) return ok({ batch: status(batch) });
+            if (unchanged) return batch;
             if (action.expectedConsumerRevision !== batch.consumerRevision) return failed('Consumer revision changed.');
             const hadPending = batch.items.some(isPending);
             batch.removedConsumerIds = [...removed];
@@ -574,7 +574,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
               return failed('Increase an existing selected source budget.');
             scope.limit = action.limit;
           } else if (action.type === 'move') {
-            if (action.beforeId === batch.id) return ok({ batch: status(batch) });
+            if (action.beforeId === batch.id) return batch;
             if (action.beforeId && !current.batches.some(row => row.id === action.beforeId)) return failed('Target batch not found.');
             current.batches.splice(index, 1);
             const target = action.beforeId ? current.batches.findIndex(row => row.id === action.beforeId) : current.batches.length;
@@ -601,10 +601,13 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
             current.batches.splice(index, 1);
             return ok({ dismissed: batch.id });
           }
-          return ok({ batch: status(batch) });
+          return batch;
         });
         schedule();
-        return result;
+        // Project the durable action receipt with live grants, after the
+        // asynchronous save. A preview downgrade during fsync must affect
+        // this reply too, not just the next status query.
+        return 'items' in result ? ok({ batch: status(result) }) : result;
       } catch { return failed('The local inspection queue could not be saved or read.'); }
     },
     close() {

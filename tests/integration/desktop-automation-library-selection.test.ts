@@ -21,6 +21,7 @@ import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-
 import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import * as windowsVolume from '../../src/main/services/windows-volume';
 import * as selectedVersions from '../../src/main/services/selected-source-version';
+import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
@@ -470,6 +471,59 @@ it('blocks queue native dispatch after a late L2 downgrade and denies lexical al
     await session.shelf.setAgentAccess(fixture.materials, { level: 5 });
     expect((await session.status(third)).items[0]).toMatchObject({ shelfId: retained.shelfId, previewSha256: retained.previewSha256 });
   } finally { probe.mockRestore(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
+it.each(['move', 'cancel', 'resume', 'submit'] as const)('redacts the original %s receipt when preview access is revoked during durable save', async type => {
+  const fixture = await consumerQueueFixture();
+  const session = await fixture.open();
+  const batchId = randomUUID();
+  const submit = { type: 'submit', batchId, retain: true, candidates: session.candidates.slice(0, 2),
+    budgets: [{ root: fixture.materials, limit: 1 }] };
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let saving = false;
+  const write = durableWrites.writeDurableJsonFile;
+  const save = vi.spyOn(durableWrites, 'writeDurableJsonFile');
+  let mutation: ReturnType<typeof session.queue> | undefined;
+  try {
+    await session.queue(submit);
+    const before = await vi.waitFor(async () => {
+      const batch = await session.status(batchId);
+      expect(batch).toMatchObject({ status: 'budget-paused', completed: 1, items: [
+        { status: 'completed', shelfId: expect.any(String), previewSha256: expect.any(String) }, { status: 'pending' },
+      ] });
+      return batch;
+    }, { timeout: 10_000 });
+    session.jobs.setQueueForegroundBlocked(true);
+    const retained = before.items[0];
+    save.mockImplementation(async (value, options) => write(value, {
+      ...options, afterSync: async snapshot => {
+        await options.afterSync?.(snapshot);
+        if (path.basename(options.targetPath) === 'arsenal-inspection-queue-v1.json') {
+          saving = true;
+          await held;
+        }
+      },
+    }));
+    mutation = session.queue(type === 'submit' ? submit : type === 'move'
+      ? { type, batchId, beforeId: null } : { type, batchId });
+    await vi.waitFor(() => expect(saving).toBe(true));
+    await session.shelf.setAgentPreview(fixture.materials, false);
+    release();
+    const { batch } = await mutation;
+    expect(batch).toMatchObject({ completed: 1, items: [{ status: 'completed', reason: 'AGENT_PREVIEW_DISABLED' }, { status: 'pending' }] });
+    expect(batch.budgets[0]).not.toHaveProperty('root');
+    for (const field of ['relativePath', 'libraryItemName', 'sourceTimelineIndex', 'frameIndex', 'shelfId', 'previewSha256']) {
+      expect(batch.items[0]).not.toHaveProperty(field);
+    }
+    expect(JSON.stringify(batch)).not.toContain(retained.shelfId);
+    expect(JSON.stringify(batch)).not.toContain(retained.previewSha256);
+    expect((await session.status(batchId)).items[0]).toEqual(batch.items[0]);
+    await session.shelf.setAgentPreview(fixture.materials, true);
+    expect((await session.status(batchId)).items[0]).toMatchObject({ shelfId: retained.shelfId, previewSha256: retained.previewSha256 });
+  } finally {
+    release(); await mutation?.catch(() => undefined); save.mockRestore(); session.close(); await fixture.cleanup();
+  }
 }, 20_000);
 
 it('retires only orphaned explicit consumers, prioritizes the current shot under budget and never resurrects on restart', async () => {
