@@ -76,6 +76,17 @@ type Series = Store['series'][number];
 type Binding = Series['bindings'][number];
 type Fact = Series['facts'][number];
 type Episode = Series['episodes'][number];
+// Recipients retain their exact episode IDs; only display ambiguous names
+// with the already unique production order, across all three director entry
+// points (approval, packet preparation, withdrawal).
+function handoffRecipients(episodes: readonly Episode[], source: string) {
+  const recipients = episodes.filter(episode => episode.episodeId !== source);
+  const counts = new Map<string, number>();
+  for (const episode of recipients) counts.set(episode.label, (counts.get(episode.label) ?? 0) + 1);
+  return recipients.map(episode => ({ episodeId: episode.episodeId,
+    label: (counts.get(episode.label) ?? 0) > 1 ? episode.label + ' · 制作顺序 ' + episode.productionOrder : episode.label }));
+}
+
 
 const MAX_STORE_BYTES = 4 * 1024 * 1024;
 const MAX_APPROVED_CAMERA_PROJECT_BYTES = 64 * 1024 * 1024;
@@ -730,8 +741,7 @@ export function createDesktopAutomationSeries(options: {
       const links = store.series.flatMap(row => row.episodes
         .filter(episode => episode.projectId === command.projectId && (!workbench || belongs(episode, workbench)))
         .map(episode => ({ seriesId: row.id, episodeId: episode.episodeId, label: episode.label,
-          ...(workbench && { handoffRecipients: row.episodes.filter(other => other.episodeId !== episode.episodeId)
-            .map(other => ({ episodeId: other.episodeId, label: other.label })) }) }))).slice(0, 24);
+          ...(workbench && { handoffRecipients: handoffRecipients(row.episodes, episode.episodeId) }) }))).slice(0, 24);
       return ok({ links, ...(workbench && !links.length && { seriesChoices: store.series.slice(0, 24).map(row => ({ seriesId: row.id })) }) });
     }
     let series = store.series.find(item => item.id === command.seriesId);

@@ -16,12 +16,12 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
   const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: 'same-event', startMs: 0, endMs: 500 };
   const legacy = { kind: 'character-action', id: 'same-event:0:500', episodeId: 'e1', resourceId: 'action-a', selection,
     approvalHistory: [{ director: 'Director', note: '保留 A 的场记', scope: { kind: 'series' }, outcome: 'source-replaced' }],
-    scopedApprovals: [{ director: 'Director', note: '私有旧批注', scope: { kind: 'work-motion', episodeId: 'e2' },
-      performance: { ...selection, usage: 'example', conditions: '保密', reasonAuthor: 'Director' } }] };
+    scopedApprovals: ['e2', 'e3'].map(episodeId => ({ director: 'Director', note: '私有旧批注', scope: { kind: 'work-motion', episodeId },
+      performance: { ...selection, usage: 'example', conditions: '保密', reasonAuthor: 'Director' } })) };
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') {
       return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [
-        { episodeId: 'e2', label: '新作品甲' }, { episodeId: 'e3', label: '新作品乙' }] }] } };
+        { episodeId: 'e2', label: '开场 · 制作顺序 2' }, { episodeId: 'e3', label: '开场 · 制作顺序 3' }] }] } };
     }
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'query') return { ok: true, data: {
@@ -65,12 +65,27 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(host.textContent).toContain('同一次结果的正式说明');
     expect(host.textContent).not.toContain('前一次结果的正式说明');
     const handoffScope = [...host.querySelectorAll('label')].find(label => label.firstChild?.textContent === '交接范围')!.querySelector('select')!;
-    expect([...handoffScope.options].map(option => option.value)).toEqual(['', 'e2']);
+    expect([...handoffScope.options].map(option => [option.value, option.textContent])).toEqual([
+      ['', '系列已认可范围'], ['e2', '仅作品 开场 · 制作顺序 2 的已认可动作'], ['e3', '仅作品 开场 · 制作顺序 3 的已认可动作'],
+    ]);
     await act(async () => { handoffScope.value = 'e2'; handoffScope.dispatchEvent(new Event('change', { bubbles: true })); });
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '整理选中片段的交接清单')!.click());
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
       action: 'prepare-performance-handoff', episodeId: 'e1', recipientEpisodeId: 'e2', resourceRecordIds: [legacy.id],
     }));
+    await act(async () => { handoffScope.value = 'e3'; handoffScope.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '整理选中片段的交接清单')!.click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'prepare-performance-handoff', episodeId: 'e1', recipientEpisodeId: 'e3', resourceRecordIds: [legacy.id],
+    }));
+    for (const [number, episodeId] of [[3, 'e3'], [2, 'e2']] as const) {
+      const revoke = [...host.querySelectorAll('button')].find(button => button.textContent === '撤认 · 仅借动作 · 开场 · 制作顺序 ' + number + ' · 可复用');
+      expect(revoke).toBeDefined();
+      await act(async () => revoke!.click());
+      expect(calls.mock.calls.map(([request]) => request.command).at(-1)).toBeDefined();
+      expect(calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'withdraw-approval').at(-1))
+        .toMatchObject({ resourceRecordId: legacy.id, approvalScope: { kind: 'work-motion', episodeId } });
+    }
     await render('action-b', 2);
     expect(host.textContent).not.toContain('保留 A 的场记');
     await act(async () => {
@@ -135,6 +150,10 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
       performance: { purpose: '开门表演', conditions: '本场有效' } } });
     expect(approved).not.toHaveProperty('expectedSceneContextHash');
     await select('范围', 'work-motion');
+    const recipient = [...host.querySelectorAll('label')].find(label => label.firstChild?.textContent === '接收作品')!.querySelector('select')!;
+    expect([...recipient.options].map(option => [option.value, option.textContent])).toEqual([
+      ['', '选择接收作品'], ['e2', '开场 · 制作顺序 2'], ['e3', '开场 · 制作顺序 3'],
+    ]);
     await select('接收作品', 'e3');
     expect(share()).toBeUndefined();
     expect(permission('例片失效时仍可在所选范围阅读这条理由')).toBeUndefined();

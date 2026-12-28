@@ -4632,7 +4632,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
     expect(await director(root, { action: 'performance-context', projectId: snapshot.project.id }))
       .toMatchObject({ ok: true, data: { links: [] } });
     const command = { action: 'link-episode' as const, episode: { episodeId: id, projectRoot: root, projectId: snapshot.project.id,
-      label: id, productionOrder: order, story: { start: order * 1000, end: order * 1000 + 500 } } };
+      label: id === 'old' ? id : '开场', productionOrder: order, story: { start: order * 1000, end: order * 1000 + 500 } } };
     expect(await director(root, { ...command, episode: { ...command.episode, projectRoot: root === sourceRoot ? targetRoot : sourceRoot } }))
       .toMatchObject({ ok: false });
     snapshot.dirty = true;
@@ -4647,7 +4647,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
   activeSenderRoot = sourceRoot;
   expect(await director(sourceRoot, { action: 'performance-context', projectId: sourceProject.id }))
     .toMatchObject({ ok: true, data: { links: [{ seriesId: 'handoff', episodeId: 'old',
-      handoffRecipients: [{ episodeId: 'new', label: 'new' }, { episodeId: 'third', label: 'third' }] }] } });
+      handoffRecipients: [{ episodeId: 'new', label: '开场 · 制作顺序 2' }, { episodeId: 'third', label: '开场 · 制作顺序 3' }] }] } });
   // Retain the original independent receiver store and broad-grant coverage.
   await call(sender, { action: 'save-resource', resource: { id: 'stride', episodeId: 'old', resourceId: actionId, kind: 'character-action',
     status: 'unused-candidate', recordedBy: '作者', suitability: '步态', selection: range } });
