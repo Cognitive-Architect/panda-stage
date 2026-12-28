@@ -215,6 +215,8 @@ it('retains an actual current planning token as A and compares the newly selecte
     expect(host.querySelector('[aria-label="方案 A"]')?.textContent).toContain('matched');
     expect(host.querySelector('[aria-label="方案 B"]')?.textContent).toContain('skipped');
     expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('画面风险');
+    expect(host.querySelector('[aria-label="方案 A"]')?.textContent).toContain('已观察的待处理项');
+    expect(host.querySelector('[aria-label="方案 A"]')?.textContent).toContain('不是总工作量或工时');
     expect(button('固定全景机位并排试摆')).toBeTruthy();
     const deferred: Array<() => void> = [];
     const readImage = vi.fn((request: { assetId: string }) => new Promise<AssetCanvasImageReadResponse>(resolve => {

@@ -36,7 +36,7 @@ function trialShot(plan: ScriptPerformancePlan | undefined, blockIndex: number, 
   const shot = project.shots.find(row => row.id === trial.shotId);
   return shot && { project, shot };
 }
-const optionName = { borrow: '借用 / 换角', adapt: '改造', supply: '补件' };
+const optionName = { borrow: '借用 / 换角', adapt: '改造', supply: '补件', stage: '摆姿 / 构图 / 借镜头' };
 
 export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, blocks, plan, compare, disabled }: {
   snapshot: EditorProjectSnapshot; instanceId: number; scope: string; token?: string;
@@ -85,7 +85,7 @@ export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, 
       {row.kind} {row.index + 1} · {row.name ?? '无名'} · {row.status} · 拟选 {row.selectedName ?? '未选'}
       {row.basis && (row.basis === 'manual' ? ' · 导演明确选择' : ' · 规划或模板继承')}
       {row.actualName !== undefined && <> · 实际 {row.actualName ?? '未布置'}{row.actualAppearanceName && ' / 外观 ' + row.actualAppearanceName}</>}
-      {row.unresolved && ' · 待核对'}
+      {row.workState === 'not-applicable' ? ' · 镜头已主动跳过' : row.workState === 'locked' ? ' · 锁定原件' : row.workState === 'missing' ? ' · 确实缺件' : row.unresolved && ' · 待核对'}
       {row.message && <small>{row.message}</small>}
       {row.provisional && '（临时规划资源）'}
       {row.layout && ` · 规划位置 ${row.layout.x}, ${row.layout.y} · 比例 ${row.layout.scaleX}, ${row.layout.scaleY} · ${row.layout.flipX ? '翻转' : '未翻转'}`}
@@ -97,6 +97,10 @@ export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, 
           待办：{option.work}<br />风险：{option.risk}</p>)}
       </details>}
     </li>)}</ul>
+    {value.workEvidence && <details><summary>已观察的待处理项 {value.workEvidence.steps.length}{value.workEvidence.omitted ? '（另有 ' + value.workEvidence.omitted + ' 项）' : ''}</summary>
+      <p>只列本次保留方案的已知事项，不是总工作量或工时；不能核实的留未知。</p>
+      {value.workEvidence.steps.map((item, i) => <p key={i}>{item.subject} · {item.evidence}</p>)}
+    </details>}
     {value.trial?.overlaps.map((row, i) => <p key={'overlap'+i}>{row.foreground} 与 {row.behind} 开场轮廓范围相交，检查遮挡。</p>)}
     {value.trial?.geometryIncomplete && <p>部分开场几何不能核对；请看实际试摆。</p>}
     {value.parseIssues.map((row, i) => <p key={'parse'+i}>{row.code} · {row.message}</p>)}
