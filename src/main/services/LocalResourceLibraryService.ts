@@ -13,6 +13,8 @@ import { selectLibraryTrialParts } from '../../domain/services/ResourceLibraryTr
 import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
 import { assertLibraryImageTransfer } from '../../domain/services/PartSourceEvidenceService';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
+import { queryWindowsFileAvailability } from './windows-volume';
+import { ArsenalResultLocationUnavailable } from './arsenal-durable-placements';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectService } from './ProjectService';
 
@@ -47,12 +49,16 @@ async function assertRealDirectory(directory: string, parent: string, create: bo
 /** Owns explicit publication and portable catalog metadata; projects never depend on this location. */
 export class LocalResourceLibraryService {
   private readonly operations = new ProjectOperationCoordinator();
+  // Record only roots reached through the installed location resolver, not
+  // arbitrary folder names. No scan of unselected published packages.
+  private readonly movedResultRoots = new Set<string>();
 
   constructor(private readonly projectService: ProjectService,
     private readonly fileSystem: ProjectFileSystemService = new ProjectFileSystemService(),
     private readonly createId: () => string = randomUUID,
     private readonly now: () => Date = () => new Date(),
-    private readonly preferencesRoot?: string) {}
+    private readonly preferencesRoot?: string,
+    private readonly resolveStorageDirectory: (source: string) => string = source => source) {}
 
   private async preferencesDirectory(name: 'resource-library-location-v1' | 'resource-library-projects-v1', create: boolean) {
     if (!this.preferencesRoot) return null;
@@ -115,16 +121,24 @@ export class LocalResourceLibraryService {
   }
 
   private async root(parent: string, create = false) {
-    const canonical = await realpath(parent);
+    const source = await realpath(parent);
+    const canonical = this.resolveStorageDirectory(source);
     const root = path.join(canonical, LOCK_DIRECTORY);
     await assertRealDirectory(root, canonical, create);
+    if (source !== canonical) this.movedResultRoots.add(root);
     return root;
+  }
+
+  private async assertLocalResult(root: string, file: string) {
+    if (this.movedResultRoots.has(root) && await queryWindowsFileAvailability(file) !== 'local')
+      throw new ArsenalResultLocationUnavailable();
   }
 
   private async read(root: string): Promise<z.infer<typeof CatalogSchema>> {
     try {
       const info = await lstat(this.fileSystem.projectFilePath(root));
       if (!info.isFile() || info.isSymbolicLink()) throw new Error('不能打开被重定向的资源库索引。');
+      await this.assertLocalResult(root, this.fileSystem.projectFilePath(root));
       return CatalogSchema.parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
     } catch (error) {
       if (error instanceof ProjectFileNotFoundError || (error as NodeJS.ErrnoException).code === 'ENOENT')
@@ -202,7 +216,7 @@ export class LocalResourceLibraryService {
     entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true; trial?: { selection: TrialPartSelection; expectedDigest: string } }) {
     const sourceRoot = await realpath(input.sourceProjectRoot);
     const parent = await realpath(input.libraryDirectory);
-    if (isWithin(sourceRoot, parent)) throw new Error('资源库不能放在正在发布的项目目录内。');
+    if (isWithin(sourceRoot, parent) || isWithin(sourceRoot, this.resolveStorageDirectory(parent))) throw new Error('资源库不能放在正在发布的项目目录内。');
     const root = await this.root(parent, true);
     return this.operations.runExclusive(root, () => this.projectService.withSavedSnapshot(sourceRoot, async document => {
       const project = document.project;
@@ -404,11 +418,23 @@ export class LocalResourceLibraryService {
     await assertRealDirectory(projectRoot, packages, false);
     const projectFile = await lstat(this.fileSystem.projectFilePath(projectRoot));
     if (!projectFile.isFile() || projectFile.isSymbolicLink()) throw new Error('不能打开被重定向的资源版本。');
+    await this.assertLocalResult(root, this.fileSystem.projectFilePath(projectRoot));
     const snapshot = (await this.projectService.openReadOnly(projectRoot)).project;
     if (snapshot.id !== version.id ||
       !buildProjectResourceImportCatalog(snapshot, snapshot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot')
         .some(row => row.kind === entry.kind && row.id === entry.definitionId && row.supported))
       throw new Error('资源版本内容与目录不匹配。');
+    if (this.movedResultRoots.has(root)) {
+      // Check only the selected package's exact dependencies before native
+      // review/hash/import can read bytes. Never hydrate unrelated versions.
+      const assetsRoot = path.join(projectRoot, 'assets');
+      for (const asset of snapshot.assets) {
+        const file = path.resolve(projectRoot, asset.relativePath);
+        if (file === assetsRoot || !isWithin(assetsRoot, file) || asset.relativePath.includes(':'))
+          throw Error('资源包包含非法素材路径。');
+        await this.assertLocalResult(root, file);
+      }
+    }
     if (version.review) {
       if (!version.reviewedDigest || reviewedLibraryProjectDigest(snapshot) !== version.reviewedDigest ||
           snapshot.assets.some(asset => !asset.sha256)) throw new Error('待认可角色包的结构已变化，未沿用旧决定。');

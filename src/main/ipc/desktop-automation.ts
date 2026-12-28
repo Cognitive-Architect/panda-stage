@@ -431,6 +431,7 @@ export async function startDesktopAutomation(options: {
   libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
   libraryVisualSearch?: ReturnType<typeof createLibraryVisualSearch>;
   libraryShelf?: ArsenalShelf;
+  libraryKnowledge?: { directory: string; assertDirectory: () => void; readQueue?: (file: string) => Promise<Buffer> };
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
@@ -725,7 +726,7 @@ export async function startDesktopAutomation(options: {
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const inspectionQueue = options.flaInspection?.hasSnapshotPreview && typeof options.flaInspection.attachInspectionQueue === 'function'
-    ? createDesktopLibraryInspectionQueue(options.userData, options.flaInspection, libraryShelf) : undefined;
+    ? createDesktopLibraryInspectionQueue(options.libraryKnowledge?.directory ?? options.userData, options.flaInspection, libraryShelf, options.libraryKnowledge?.assertDirectory, options.libraryKnowledge?.readQueue) : undefined;
   const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked, inspectionQueue.reviewHandoff);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);

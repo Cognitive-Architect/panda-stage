@@ -856,6 +856,7 @@ async function initialize(): Promise<void> {
       autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     pathService,
   });
+  const arsenalStorage = await createArsenalStorage(app.getPath('userData'), undefined, true);
   const resourceLibrary: ResourceLibraryAccess = {
     readMuseLibraryUse: async (source, assertCurrent) => {
       if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
@@ -894,7 +895,7 @@ async function initialize(): Promise<void> {
         return { verified: true, feature };
       },
     }),
-    library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData')),
+    library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData'), arsenalStorage.resultDirectory),
     resources: projectResourceImportService,
     readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,
     onPublished: () => {
@@ -915,7 +916,6 @@ async function initialize(): Promise<void> {
   };
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
     projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null, libraryMedia);
-  const arsenalStorage = await createArsenalStorage(app.getPath('userData'));
   const cacheMiB = arsenalStorage.active.cacheMiB;
   const visualCacheMiB = Math.floor(cacheMiB / 3);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(arsenalStorage.active.directory, cacheMiB - visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
@@ -924,9 +924,10 @@ async function initialize(): Promise<void> {
     nativeImage,
   );
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
-  const libraryShelf = createArsenalShelf(app.getPath('userData'), undefined,
+  const libraryShelf = createArsenalShelf(arsenalStorage.knowledgeDirectory, undefined,
     createVerifiedRelatedUse(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null),
-    createVerifiedSavedProject(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null));
+    createVerifiedSavedProject(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null), arsenalStorage.assertKnowledgeDirectory);
+  await arsenalStorage.bindKnowledgeDatabase(libraryShelf.openDatabase);
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia,
     arsenalStorage.active.directory, visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
@@ -935,8 +936,8 @@ async function initialize(): Promise<void> {
       importAssets,
       arsenalCache: {
         storage: arsenalStorage,
-        chooseDirectory: async window => {
-          const result = await dialog.showOpenDialog(window, { title: '选择缓存存放目录', properties: ['openDirectory'] });
+        chooseDirectory: async (window, kind) => {
+          const result = await dialog.showOpenDialog(window, { title: kind === 'knowledge' ? '选择知识与选集存放目录' : kind === 'results' ? '选择制作成果存放目录' : '选择缓存存放目录', properties: ['openDirectory'] });
           return result.canceled ? null : result.filePaths[0] ?? null;
         },
         confirmClear: async window => (await dialog.showMessageBox(window, {
@@ -1425,6 +1426,8 @@ async function initialize(): Promise<void> {
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
+      libraryKnowledge: { directory: arsenalStorage.knowledgeDirectory, assertDirectory: arsenalStorage.assertKnowledgeDirectory,
+        readQueue: arsenalStorage.readKnowledgeQueue },
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,

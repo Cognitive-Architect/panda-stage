@@ -21,6 +21,7 @@ import { assertChannelTrustedSender } from './trusted-sender';
 import type { FlaSymbolBrowser } from './fla-symbol-browser';
 import { createShelfPicker, type ShelfTools } from './arsenal-shelf-picker';
 import { createIpcRegistrar } from './registration';
+import { ArsenalResultLocationUnavailable } from '../services/arsenal-durable-placements';
 
 export interface ProjectResourceImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -30,7 +31,7 @@ export interface ProjectResourceImportIpcHandlerDependencies {
   shelfTools?: ShelfTools;
   arsenalCache?: {
     storage: Awaited<ReturnType<typeof import('../services/arsenal-storage').createArsenalStorage>>;
-    chooseDirectory(window: BrowserWindow): Promise<string | null>;
+    chooseDirectory(window: BrowserWindow, kind?: 'knowledge' | 'results'): Promise<string | null>;
     confirmClear(window: BrowserWindow): Promise<boolean>;
   };
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
@@ -89,8 +90,9 @@ export function registerProjectResourceImportIpcHandlers(
           const directory = request.kind === 'shelf-open' ? picker?.destination(request)
             : request.kind === 'choose' ? await libraryAccess.chooseDirectory(window) : await libraryAccess.library.knownDirectory();
           if (!directory) return contract.response.parse({ status: 'cancelled' });
-          let offline = false;
+          let offline = false, resultsUnavailable = false;
           const entries = await libraryAccess.library.list(directory, { includeRetired: true }).catch(async error => {
+            if (error instanceof ArsenalResultLocationUnavailable) { resultsUnavailable = true; return []; }
             if (request.kind !== 'resume' || !dependencies.flaSymbols) throw error;
             const shelf = await dependencies.flaSymbols.read(directory, { kind: 'shelf', action: { type: 'list' } }).catch(() => null);
             if (shelf?.kind !== 'shelf' || !shelf.offline) throw error;
@@ -106,7 +108,7 @@ export function registerProjectResourceImportIpcHandlers(
             chosen = { senderId: event.sender.id, directory, token: randomUUID() };
           }
           return contract.response.parse({ status: 'catalog', libraryToken: chosen.token, directoryName: path.basename(directory), entries,
-            ...(offline ? { offline: true } : {}) });
+            ...(offline ? { offline: true } : {}), ...(resultsUnavailable ? { resultsUnavailable: true } : {}) });
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
@@ -116,17 +118,20 @@ export function registerProjectResourceImportIpcHandlers(
           const current = chosen;
           const { action } = request;
           let directory: string | undefined;
-          if (action === 'choose') {
-            const target = await cache.chooseDirectory(window);
+          const kind = action === 'choose-knowledge' || action === 'cancel-knowledge' ? 'knowledge'
+            : action === 'choose-results' || action === 'cancel-results' ? 'results' : undefined;
+          if (action === 'choose' || action === 'choose-knowledge' || action === 'choose-results') {
+            const target = await cache.chooseDirectory(window, kind);
             if (!target || current !== chosen) return contract.response.parse({ status: 'cancelled' });
             directory = target;
           }
           if (action === 'clear' && (!await cache.confirmClear(window) || current !== chosen))
             return contract.response.parse({ status: 'cancelled' });
           if (action === 'status') await cache.storage.resources.refresh(true);
-          const status = action === 'status' ? cache.storage.status()
-            : await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload,
-              clear: action === 'clear', cancelClear: action === 'cancel-clear' });
+          if (kind) await cache.storage.changeDurable(kind, current.directory, directory);
+          else if (action !== 'status') await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload,
+            clear: action === 'clear', cancelClear: action === 'cancel-clear' });
+          const status = cache.storage.status(current.directory);
           return contract.response.parse({ status: 'arsenal-cache', ...status });
         }
         if (request.kind === 'sequence-import') {

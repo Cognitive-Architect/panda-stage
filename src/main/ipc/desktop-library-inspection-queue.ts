@@ -83,7 +83,8 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 
 /** The batch owns order and durable receipts only; parsing, rendering,
  * cancellation, and retained choices remain with their existing native owners. */
-export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf) {
+export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf, assertDirectory: () => void = () => undefined,
+  readQueue?: (file: string) => Promise<Buffer>) {
   const file = path.join(userData, 'arsenal-inspection-queue-v1.json');
   const operations = new ProjectOperationCoordinator();
   const hashes = new HashService();
@@ -92,14 +93,16 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   let active: { batchId: string; itemId: string } | undefined;
 
   async function persist(next: QueueState) {
+    assertDirectory();
     const snapshot = Queue.parse(next);
     await writeDurableJsonFile(snapshot, { targetPath: file, temporaryPath: file + '.' + randomUUID() + '.tmp',
-      maxBytes, label: 'Library inspection queue' });
+      maxBytes, label: 'Library inspection queue', beforeWrite: assertDirectory, afterSync: assertDirectory });
     state = snapshot;
   }
   async function load() {
+    assertDirectory();
     if (state) return state;
-    const saved = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue') ?? { version: 1 as const, batches: [] };
+    const saved = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue', readQueue) ?? { version: 1 as const, batches: [] };
     let changed = false;
     for (const batch of saved.batches) {
       if (batch.mode === 'queued' && batch.items.some(isPending)) {

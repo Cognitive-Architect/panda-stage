@@ -27,7 +27,7 @@ type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; n
 const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
   !!a && !!b && a.libraryToken === b.libraryToken && a.entryId === b.entryId && a.versionId === b.versionId;
 
-type Catalog = { offline?: true; libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
+type Catalog = { offline?: true; resultsUnavailable?: true; libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
 
 const resourceNames: Record<ResourceLibraryResourceKind, string> = {
   character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头', composition: '可编辑合成',
@@ -503,7 +503,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
               <span> {resourceNames[item.kind]}{item.category && item.category !== resourceNames[item.kind] ? ` · ${item.category}` : ''}</span>
             </li>)}
           </ul>
-          {entries.length === 0 && <p>没有匹配的资源。</p>}
+          {catalog.resultsUnavailable ? <p role="alert">制作成果位置不可用；原件查找不受影响。请在选集的备份与迁移中核对位置。</p>
+            : entries.length === 0 && <p>没有匹配的资源。</p>}
           {entry && <div className="animation-curve-fields">
             <label>版本<select value={activeVersion?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
               {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版{version.review && ({ pending: ' · 待认可', approved: ' · 已认可', rejected: ' · 未采用' })[version.review]}</option>)}

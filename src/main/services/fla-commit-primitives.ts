@@ -17,6 +17,7 @@
 
 import { link, mkdir, open, readFile, rename, rm, stat, lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { linkSync, renameSync } from 'node:fs';
 import type { z } from 'zod';
 import { ProjectSchema, reconcileFlaGraphicLayerOverrides, reconcileSharedSceneLocalOverrides, type ImageAsset, type Project } from '../../domain';
 import { followEffectCues } from '../../domain/services/EffectCueService';
@@ -302,6 +303,8 @@ export interface DurableJsonWriteOptions<T> {
   readonly replaceExisting?: boolean;
   readonly beforeWrite?: (value: T) => void | Promise<void>;
   readonly afterSync?: (value: T) => void | Promise<void>;
+  /** Last synchronous witness check, immediately before publishing in this turn. */
+  readonly beforePublish?: (value: T) => void;
 }
 
 /**
@@ -327,7 +330,11 @@ export async function writeDurableJsonFile<T>(
     await handle.close();
     handle = null;
     await options.afterSync?.(value);
-    if (options.replaceExisting === false) {
+    if (options.beforePublish) {
+      options.beforePublish(value);
+      if (options.replaceExisting === false) linkSync(options.temporaryPath, options.targetPath);
+      else { renameSync(options.temporaryPath, options.targetPath); temporaryExists = false; }
+    } else if (options.replaceExisting === false) {
       // Publish a fully synced file without replacing an independently claimed target.
       await link(options.temporaryPath, options.targetPath);
     } else {
@@ -351,6 +358,7 @@ export async function readBoundedJsonFile<T>(
   maxBytes: number,
   schema: z.ZodType<T>,
   label: string,
+  readBytes: (filePath: string) => Promise<Buffer> = readFile,
 ): Promise<T | null> {
   let bytes: Buffer;
   try {
@@ -358,7 +366,7 @@ export async function readBoundedJsonFile<T>(
     if (!fileStats.isFile() || fileStats.size > maxBytes) {
       throw new Error(`${label} is invalid or too large.`);
     }
-    bytes = await readFile(filePath);
+    bytes = await readBytes(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;

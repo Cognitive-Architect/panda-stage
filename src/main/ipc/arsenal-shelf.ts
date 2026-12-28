@@ -51,7 +51,7 @@ async function reduce(pngBase64: string) {
 // Unlike the search indexes these records are user choices. Keep them in a
 // separate, durable database. No directory is created alongside source files.
 export function createArsenalShelf(userData: string, thumbnail = reduce,
-  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier) {
+  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier, assertDirectory: () => void = () => undefined) {
   let handle: DatabaseSync | undefined;
   // The existing single-step shelf Undo needs only a short-lived Main-owned
   // receipt of the exact peer labels. Never accept caller-supplied old labels.
@@ -74,6 +74,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   const actorUndo = new Map<string, { root: string; groups: ActorChange[] }>();
 
   function database() {
+    assertDirectory();
     if (handle) return handle;
     const file = path.join(userData, 'arsenal-choices-v1.sqlite');
     const stat = lstatSync(file, { throwIfNoEntry: false });
@@ -152,7 +153,10 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     } catch (e) { db.close(); throw e; }
   }
 
-  const hasStore = () => !!handle || !!lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false });
+  const hasStore = () => {
+    assertDirectory();
+    return !!handle || !!lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false });
+  };
   const access = createAgentAccess(database, hasStore);
   // Local director settings stay outside portable cards and backups. Roots are
   // canonical; a nested directory cannot grant access denied by its parent.
@@ -622,7 +626,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
             covers && !mayPreviewPath(file, subtree, true))
           throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
       } : undefined);
-  return { ...access, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, openDatabase: () => { database(); }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
