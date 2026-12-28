@@ -49,6 +49,8 @@ export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('gap-patch'), ...Scope, layerId: z.uuid(), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema,
     fill: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('registered-hidden'), layerId: z.uuid(), sourceSha256: z.hash('sha256') }),
+      z.strictObject({ kind: z.literal('registered-frame'), layerId: z.uuid(), animationId: z.uuid(),
+        animationSha256: z.hash('sha256'), sourceFrameIndex: z.int().nonnegative(), sourceSha256: z.hash('sha256') }),
       z.strictObject({ kind: z.literal('inferred-color'), color: Color, note: z.string().trim().min(1).max(400), confirmedNoSuitableOriginal: z.literal(true) }),
     ]),
   }),

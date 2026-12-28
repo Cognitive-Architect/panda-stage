@@ -169,7 +169,7 @@ export class GenesisVisualService {
         const pins: LocalPropPngPin[] = [];
         await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
         let bytes: Uint8Array;
-        if (edit.fill.kind === 'registered-hidden') {
+        if (edit.fill.kind !== 'inferred-color') {
           const pixels = await readLocalPropPng(request.projectRoot, scope.donor!.asset, check => pins.push(check));
           const crop = edit.crop;
           let nonempty = false;
@@ -180,7 +180,7 @@ export class GenesisVisualService {
         } else bytes = paintLocalPropPlaceholder(edit.crop, edit.fill.color);
         if (!(await Promise.all(pins.map(check => check.localNow()))).every(Boolean) || !pins.every(check => check.stillCurrent()))
           throw new Error('所选原图尚未确认在本机或登记已变化，请重新预演。');
-        image = await prepare(bytes, scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
+        image = await prepare(bytes, scope.frameDonor ? '登记序列画格 · 裁片' : scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
       } else if (edit.kind === 'prop-cutout') {
         original = localPropCropSource(project, edit).asset;
         const pixels = edit.foreground.kind === 'crop' || edit.repair.kind === 'color-fill'
@@ -312,12 +312,15 @@ export class GenesisVisualService {
             return true;
           }
           if (captured.edit.kind === 'gap-patch') {
+            const fill = captured.edit.fill;
             const actual = this.layer(project, result.shotId, result.layerId);
             const actualId = actual?.source.kind === 'asset' ? actual.source.assetId : undefined;
             const actualAsset = project.assets.find(row => row.id === actualId);
             const expectedAsset = result.project.assets.find(row => row.id === image?.id);
             if (!sameLayer(result.layerId) || !sameLayer(captured.edit.layerId) ||
-              (captured.edit.fill.kind === 'registered-hidden' && !sameLayer(captured.edit.fill.layerId)) ||
+              (fill.kind !== 'inferred-color' && !sameLayer(fill.layerId)) ||
+              (fill.kind === 'registered-frame' && stableReceiptJson(project.animations.find(row=>row.id===fill.animationId)) !==
+                stableReceiptJson(captured.project.animations.find(row=>row.id===fill.animationId))) ||
               actualAsset?.kind !== 'image' || expectedAsset?.kind !== 'image' ||
               stableReceiptJson(actualAsset.derivedSource) !== stableReceiptJson(expectedAsset.derivedSource)) return false;
             return (result.project.partSourceEvidence?.filter(row => row.assetId === expectedAsset.id) ?? []).every(note =>

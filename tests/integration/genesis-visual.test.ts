@@ -1006,3 +1006,63 @@ it('adopts registered hidden pixels and explicit inferred color as two independe
   expect(independentlyHidden.shots[0]!.layers.find(row => row.id === firstPatchId)!.visible).toBe(false);
   expect(independentlyHidden.shots[0]!.layers.find(row => row.id === secondPatchId)).toEqual(b.layer);
 });
+
+it('uses an exact registered other sequence frame as an independent gap patch without guessing motion', async () => {
+  const {root,projects,editor,visual,shotId,capture,sync,plan,commit}=await workspace();
+  const make=async(name:string, rgba:readonly[number,number,number,number])=>{
+    const bytes=encodeRgbaToPngBuffer({width:8,height:8,data:Uint8ClampedArray.from(Array.from({length:64},()=>rgba).flat())});
+    const id=randomUUID(),relativePath='assets/'+id+'.png',sha256=createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(root,relativePath),bytes);
+    return {asset:{kind:'image' as const,id,name,relativePath,sha256,width:8,height:8,mimeType:'image/png',usage:'prop' as const,keywords:[]},bytes};
+  };
+  const target=await make('有缺口静画',[20,30,40,255]);
+  const start=await make('源画格一',[50,60,70,255]), chosen=await make('源画格二',[110,120,130,255]);
+  const motion=await make('前景',[40,50,60,255]);
+  const animationId=randomUUID(), animationSha256=createHash('sha256').update(start.bytes).update(chosen.bytes).digest('hex');
+  const project=ProjectSchema.parse({...capture().project,assets:[...capture().project.assets,target.asset,start.asset,chosen.asset,motion.asset],
+    animations:[...capture().project.animations,{id:animationId,name:'登记参考序列',source:{frameNames:['a.png','b.png'],basename:'frames',
+      sha256:animationSha256,renderTargetId:'registered-sequence',targetKind:'image-sequence',targetName:'reference',startFrameIndex:0,endFrameIndex:1,
+      sourceFps:10,canvas:{width:8,height:8},anchor:{x:0,y:0},documentCanvas:{width:8,height:8}},
+      durationMs:200,frames:[start.asset,chosen.asset].map((asset,i)=>({ordinal:i,sourceFrameIndex:i,assetId:asset.id,sha256:asset.sha256,
+        sourceViewport:{x:0,y:0,width:8,height:8},offset:{x:0,y:0},startMs:i*100,durationMs:100,createdBySequenceImport:true}))}]});
+  const service=new LayerService(),position={x:500,y:400};
+  const targetLayer=service.createFromAsset(project,shotId,{type:'asset-image',version:2,assetId:target.asset.id,position});
+  const sequence=service.createFromAnimation(targetLayer.project,shotId,{animationId,position,startTimeMs:0});
+  const hidden=service.updateLayerAppearance(sequence.project,shotId,sequence.layer.id,{visible:false});
+  const foreground=service.createFromAsset(hidden,shotId,{type:'asset-image',version:2,assetId:motion.asset.id,position});
+  const moving=applyPresetEvents(foreground.project,shotId,createPresetEvents(foreground.project,shotId,foreground.layer.id,'move-to',
+    {startMs:250,durationMs:400,targetX:540,targetY:340}));
+  editor.updateProject(moving,'登记原画格与前景');await sync();
+  const before=capture().project;
+  const edit:GenesisVisualEdit={kind:'gap-patch',shotId,layerId:targetLayer.layer.id,sourceSha256:target.asset.sha256,
+    crop:{x:1,y:2,width:2,height:2},fill:{kind:'registered-frame',layerId:sequence.layer.id,animationId,animationSha256,
+      sourceFrameIndex:1,sourceSha256:chosen.asset.sha256}};
+  const {listRegisteredGapFrameDonors}=await import('../../src/domain/services/LocalGapPatchService');
+  expect(listRegisteredGapFrameDonors(before,shotId,targetLayer.layer.id).map(row=>row.sourceFrameIndex)).toEqual([0,1]);
+  expect(await visual.plan({...capture(),edit:{...edit,fill:{...edit.fill,sourceFrameIndex:0}}})).toMatchObject({ok:false});
+  const preview=await plan(edit);
+  const candidate=preview.project.assets.find(row=>row.kind==='image'&&row.derivedSource?.gapPatch?.basis==='registered-frame');
+  expect(candidate).toBeDefined();
+  if(!candidate?.sha256)throw Error('missing crop preview');
+  const bytes=visual.readCandidateImage({projectRoot:root,assetId:candidate.id,sha256:candidate.sha256});
+  if(!bytes?.ok)throw Error('no candidate');
+  expect([...decodePngBufferToRgba(Buffer.from(bytes.bytes)).data.slice(0,4)]).toEqual([110,120,130,255]);
+  await writeFile(path.join(root,chosen.asset.relativePath),start.bytes);
+  expect(await visual.commit(preview.request)).toMatchObject({ok:false});
+  expect(capture().project).toBe(before);
+  await writeFile(path.join(root,chosen.asset.relativePath),chosen.bytes);
+  const adopted=await commit(edit);
+  const saved=(await projects.open(root)).project;
+  const patch=saved.assets.find(row=>row.kind==='image'&&row.derivedSource?.gapPatch?.basis==='registered-frame');
+  expect(patch).toMatchObject({derivedSource:{sourceAssetId:chosen.asset.id,gapPatch:{basis:'registered-frame',animationId,animationSha256,
+    sourceFrameIndex:1,sourceSha256:chosen.asset.sha256,crop:edit.crop}}});
+  expect(saved.animations).toEqual(before.animations);
+  expect(saved.shots[0]!.timelineEvents).toEqual(before.shots[0]!.timelineEvents);
+  expect(saved.shots[0]!.layers.filter(row=>row.id!==adopted.visualLayerId).map(row=>({...row,zIndex:0})))
+    .toEqual(before.shots[0]!.layers.map(row=>({...row,zIndex:0})));
+  expect(await readFile(path.join(root,chosen.asset.relativePath))).toEqual(chosen.bytes);
+  expect(await readFile(path.join(root,target.asset.relativePath))).toEqual(target.bytes);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project.shots[0]!.layers.some(row=>row.id===adopted.visualLayerId)).toBe(false);
+  expect(editor.redo()).toBe(true);
+});

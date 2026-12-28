@@ -118,6 +118,8 @@ const GapPatchContext = { projectId: IdSchema, shotId: IdSchema, targetLayerId: 
   targetSha256: z.hash('sha256'), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema };
 const GapPatchProvenance = z.discriminatedUnion('basis', [
   z.strictObject({ ...GapPatchContext, basis: z.literal('registered-hidden'), donorLayerId: IdSchema }),
+  z.strictObject({ ...GapPatchContext, basis: z.literal('registered-frame'), donorLayerId: IdSchema,
+    animationId: IdSchema, animationSha256: z.hash('sha256'), sourceFrameIndex: z.int().nonnegative() }),
   z.strictObject({ ...GapPatchContext, basis: z.literal('inferred-color'), color: z.string().regex(/^#[0-9a-f]{6}$/iu),
     note: z.string().trim().min(1).max(400) }),
 ]);
