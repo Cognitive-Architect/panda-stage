@@ -513,6 +513,9 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'script.compare') {
+    return fail('UNAVAILABLE', 'Retained plan comparison requires the formal desktop Genesis transaction.');
+  }
   if (command.name === 'production.reconcile') {
     return fail('UNAVAILABLE', 'Production reconciliation requires the formal desktop Genesis transaction.');
   }

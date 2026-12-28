@@ -1,3 +1,4 @@
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { createDesktopAutomationAssetImporter } from '../../src/main/ipc/desktop-automation-asset-import';
 import { executeDesktopAssetImport } from '../../src/renderer/shell/desktopAutomationAssetImport';
@@ -1751,6 +1752,9 @@ it('compares two exact retained native new-shot plans on the same revision witho
       expectedRevision: original.baseRevision, tokenA: a.token, tokenB: b.token, blockIndex: 1 } });
   const compare = vi.fn(async request => scripts.compare(request));
   const commit = vi.fn(), preview = vi.fn();
+  expect(executeDesktopAutomation(command, preview)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  expect(editor.getSnapshot()).toBe(model);
+  expect(preview).not.toHaveBeenCalled();
   const agent = await executeGenesisScriptCommand(command, { plan: vi.fn(), compare, commit, preview });
   expect(agent).toMatchObject({ ok: true, data: { ...result, revision: original.baseRevision } });
   expect(compare).toHaveBeenCalledOnce(); expect(commit).not.toHaveBeenCalled(); expect(preview).not.toHaveBeenCalled();
