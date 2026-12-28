@@ -703,6 +703,35 @@ describe('ProjectResourceImportPlanner', () => {
     expect(findProvablyReusableTargetAsset(samePixels, shaded)).toBeNull();
   });
 
+  it('keeps equal-pixel recolor provenance independent on cross-project import', () => {
+    const original = makeImageAsset({id:randomUUID(), name:'original', sha256:SHA_A});
+    const provenance = { sourceSha256:SHA_A, crop:{x:0,y:0,width:1,height:1},
+      sourceColor:'#112233', targetColor:'#445566', tolerance:3 };
+    const recolored = makeImageAsset({id:randomUUID(),name:'new variant',sha256:SHA_B,derivedSource:{
+      origin:'skin-recolor',originalFormat:'png',sourceAssetId:original.id,skinRecolor:provenance}});
+    const bare = makeImageAsset({id:randomUUID(),name:'equal pixels unrelated',sha256:SHA_B});
+    const other = makeImageAsset({id:randomUUID(),name:'equal pixels different source',sha256:SHA_B,derivedSource:{
+      origin:'skin-recolor',originalFormat:'png',skinRecolor:{...provenance,sourceSha256:SHA_C}}});
+    const sourceProject=makeBaseProject({assets:[original,recolored]});
+    const targetProject=makeBaseProject({assets:[bare,other]});
+    expect(findProvablyReusableTargetAsset(targetProject,recolored)).toBeNull();
+    expect(findProvablyReusableTargetAsset(makeBaseProject({assets:[other]}),bare)).toBeNull();
+    const selections=[{kind:'image' as const,id:recolored.id}];
+    const closure=collectProjectResourceClosure(sourceProject,selections);
+    const scope=collectEffectiveImportScope(sourceProject,selections,closure);
+    expect(scope.assetsToTransfer.map(a=>a.id)).toEqual([recolored.id]);
+    const targetId=randomUUID();
+    const candidate=buildImportedProjectCandidate({sourceProject,targetProject,closure,selections,
+      plannedAssets:[{sourceAsset:recolored,targetId,reused:false,sha256:SHA_B,targetRelativePath:'assets/new-variant.png'}],
+      createId:randomUUID,updatedAtIso:'2026-12-26T00:10:00.000Z'});
+    const result=ProjectSchema.parse(candidate.project);
+    const imported=result.assets.find(row=>row.id===targetId);
+    expect(imported).toMatchObject({derivedSource:{skinRecolor:provenance}});
+    expect(imported?.kind === 'image' && imported.derivedSource?.sourceAssetId).toBeUndefined();
+    expect(result.assets.find(row=>row.id===bare.id)).toEqual(bare);
+    expect(result.assets.find(row=>row.id===other.id)).toEqual(other);
+  });
+
   it('only reuses provably compatible target assets (never by name or UUID alone)', () => {
     const sharedId = randomUUID();
     const sourceBg = makeImageAsset({

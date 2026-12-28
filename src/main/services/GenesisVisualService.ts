@@ -154,7 +154,12 @@ export class GenesisVisualService {
             if (!targetColor) throw new Error('请选择目标颜色或参考图取色位置。');
             skinImages.push(await prepare(recolorSkinPixels(pixels, operation.crop, operation.sourceColor,
               targetColor, operation.tolerance, operation.protectedCrops, Boolean(operation.reference)), `${part.displayName ?? asset.name} · 服饰改色`, 'character',
-              { origin: 'skin-recolor', sourceAssetId: asset.id, originalFormat: 'png' }));
+              { origin: 'skin-recolor', sourceAssetId: asset.id, originalFormat: 'png',
+                skinRecolor: { sourceSha256: asset.sha256!, crop: operation.crop, sourceColor: operation.sourceColor,
+                  targetColor, tolerance: operation.tolerance, protectedCrops: operation.protectedCrops,
+                  ...(operation.reference && { reference: { sha256: operation.reference.sha256,
+                    x: operation.reference.x, y: operation.reference.y } }),
+                } }));
           }
         }
       } else if (edit.kind === 'create' || edit.kind === 'restyle') {

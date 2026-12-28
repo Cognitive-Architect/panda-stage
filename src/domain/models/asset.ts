@@ -128,6 +128,11 @@ const ImageDerivedSourceSchema = z
     originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg', 'psd']).optional(),
     origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer', 'skin-recolor', 'expression-tone', 'gap-patch']),
     gapPatch: GapPatchProvenance.optional(),
+    skinRecolor: z.strictObject({ sourceSha256: z.hash('sha256'), crop: CompositionCropSchema,
+      sourceColor: z.string().regex(/^#[0-9a-f]{6}$/iu), targetColor: z.string().regex(/^#[0-9a-f]{6}$/iu),
+      tolerance: z.number().min(0).max(45), protectedCrops: z.array(CompositionCropSchema).max(12).optional(),
+      reference: z.strictObject({ sha256: z.hash('sha256'), x: z.int().nonnegative(), y: z.int().nonnegative() }).optional(),
+    }).optional(), // Legacy recolors keep an unknown old digest; imported portable copies may lack the parent ID.
     expressionTone: z.strictObject({ sourceSha256: z.hash('sha256'), color: z.string().regex(/^#[0-9a-f]{6}$/iu) }).optional(),
     originalBasename: z.string().trim().min(1).max(260).optional(),
     partSlot: z.string().trim().min(1).max(64).optional(),
@@ -141,7 +146,9 @@ const ImageDerivedSourceSchema = z
     : source.psd === undefined && source.originalFormat !== 'psd', 'PSD layer provenance must describe the original PSD and layer index.')
   .refine(source => source.origin === 'gap-patch'
     ? !!source.gapPatch && !!source.sourceAssetId && source.originalFormat === 'png'
-    : source.gapPatch === undefined, 'Local gap patch provenance must identify its source and crop.');
+    : source.gapPatch === undefined, 'Local gap patch provenance must identify its source and crop.')
+  .refine(source => !source.skinRecolor || source.origin === 'skin-recolor' && source.originalFormat === 'png',
+    'Recolor provenance belongs only to a PNG skin recolor.');
 
 export const VideoExtractSourceSchema = z.strictObject({
   sourceBasename: z.string().trim().min(1).max(260),

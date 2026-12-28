@@ -673,6 +673,27 @@ it('recolors only a selected garment across native poses, preserves private over
   expect((await projects.open(root)).project.shots).toEqual(before.shots);
   const savedAsset=saved.assets.find(row=>row.id===savedActor.skins?.find(row=>row.id===skin.id)?.partImages?.[chosen.part.partId]?.assetId);
   if(!savedAsset?.sha256)throw new Error('saved cuff bitmap missing');
+  expect(savedAsset.kind === 'image' && savedAsset.derivedSource?.skinRecolor).toMatchObject({
+    sourceSha256: sha256, crop: {x:0,y:0,width:1,height:1}, sourceColor:'#ff0000',targetColor:'#0000ff',tolerance:5});
+  const firstBytes = await readFile(path.join(root,savedAsset.relativePath));
+  const recolorAgain: GenesisVisualEdit={...edit,sourceSkinId:skin.id,skinName:'第二步绿袖',parts:[{...edit.parts[0]!,
+    sourceAssetId:savedAsset.id,sourceSha256:savedAsset.sha256,operation:{kind:'recolor',
+      crop:{x:0,y:0,width:1,height:1}, sourceColor:'#0000ff',targetColor:'#00ff00',tolerance:5}}]};
+  const green=await plan(recolorAgain);
+  expect((await controller.startVisual(green.request,sync,next=>visual.commit(next))).ok).toBe(true);
+  const multi=(await projects.open(root)).project;
+  const multiActor=multi.characters.find(row=>row.id===actor.id);
+  if(multiActor?.mode!=='adaptive-parts')throw new Error('multi step actor missing');
+  const greenId=multiActor.skins?.find(row=>row.id===green.skinId)?.partImages?.[chosen.part.partId]?.assetId;
+  if(!greenId)throw new Error('green derivative missing');
+  const {traceImageDerivation} = await import('../../src/domain/services/PartSourceEvidenceService');
+  const trace=traceImageDerivation(multi,greenId,'project-use');
+  expect(trace.chain.map(row=>row.assetId)).toEqual([greenId,savedAsset.id,chosen.asset.id]);
+  expect(trace.chain.map(row=>row.parentLink)).toEqual(['recorded-version-matches','recorded-version-matches',undefined]);
+  expect(trace.chain[0]?.derivedSource?.skinRecolor?.targetColor).toBe('#00ff00');
+  expect(await readFile(path.join(root,savedAsset.relativePath))).toEqual(firstBytes);
+  expect(await readFile(path.join(root,chosen.asset.relativePath))).toEqual(original);
+  expect(multi.shots).toEqual(before.shots);
   const replacement:GenesisVisualEdit={...edit,skinName:'袖口补件',parts:[{...edit.parts[0]!,operation:{
     kind:'replace',assetId:savedAsset.id,sha256:savedAsset.sha256}}]};
   const cuff=await plan(replacement);
