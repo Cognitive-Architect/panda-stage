@@ -191,12 +191,12 @@ export const FlaPartPlanSchema = z.object({
   }
   const ready = plan.capability === 'EDITABLE_PARTS_READY' || plan.capability === 'GRAPHIC_INSTANCES_READY';
   if (plan.capability === 'GRAPHIC_INSTANCES_READY' && (
-    plan.target.kind !== 'scene' || plan.target.sceneIndex !== 0 ||
-    plan.target.selectedFrameIndex !== 0 || !plan.units.length ||
+    plan.target.kind !== 'scene' || plan.target.sceneIndex === null || !plan.units.length ||
     plan.units.some((unit) => unit.sourceKind !== 'graphic-symbol-occurrence' ||
-      !unit.sourceSymbolId || !unit.sourceAddress || !unit.sourceDefinitionFrameCount)
+      !unit.sourceSymbolId || !unit.sourceAddress || !unit.sourceDefinitionFrameCount ||
+      ((plan.target.sceneIndex !== 0 || plan.target.selectedFrameIndex !== 0) && unit.occurrencePath.length !== 1))
   )) {
-    context.addIssue({ code: 'custom', message: 'Graphic import requires source-addressed Scene 0 Graphic instances' });
+    context.addIssue({ code: 'custom', message: 'Graphic import requires source-addressed Scene Graphic instances' });
   }
   if (ready && plan.capabilityReason !== null) {
     context.addIssue({ code: 'custom', message: 'Editable parts cannot carry a fallback reason' });

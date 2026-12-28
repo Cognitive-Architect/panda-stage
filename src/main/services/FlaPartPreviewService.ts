@@ -453,7 +453,8 @@ function makeCandidateCollection(
       fallbackReason = 'Part source provenance exceeds a bounded Main plan field.';
       return;
     }
-    if (!graphicInstances || canImportGraphicInstance(unit)) candidates.push({
+    if (!graphicInstances || canImportGraphicInstanceAtScene(unit, target.sourceTimelineIndex ?? null,
+      target.selectedFrameIndex ?? 0, true)) candidates.push({
       unit, isolatePath: path,
       pivot: projectAffinePoint(worldTransform, ('transformationPoint' in element ? element.transformationPoint : undefined) ?? { x: 0, y: 0 }),
     });
@@ -1115,6 +1116,21 @@ function canImportGraphicInstance(unit: FlaPartPreviewUnit): boolean {
     (mode === 'loop' || mode === 'play once' || mode === 'single frame') &&
     firstFrame !== null &&
     firstFrame < frameCount;
+}
+
+/**
+ * A later Scene pose is an explicitly selected placement of a direct Graphic,
+ * not a copy of its surrounding parent timeline. The native Animation Layer's
+ * loop range starts at its firstFrame. Importing a pose with a different
+ * effective frame would reset or shorten that authored range. Fail closed.
+ * Preserve the historically supported Scene 0/F1 Part path.
+ */
+function canImportGraphicInstanceAtScene(unit: FlaPartPreviewUnit, sceneIndex: number | null,
+  selectedFrameIndex: number, directGraphicPlan: boolean): boolean {
+  if (sceneIndex === null || !canImportGraphicInstance(unit)) return false;
+  if (sceneIndex === 0 && selectedFrameIndex === 0) return true;
+  return directGraphicPlan && unit.occurrencePath.length === 1 &&
+    unit.selectedEffectiveChildFrameIndex === resolveFlaGraphicFirstFrame(unit.sourceFrame.firstFrame);
 }
 
 export interface FlaPartPreviewServiceOptions {
@@ -1940,7 +1956,7 @@ export class FlaPartPreviewService {
 
   /**
    * Build the trusted vector frames for one source-addressed Graphic instance.
-   * The preview plan remains the authority for the selected Scene0/F1
+   * The preview plan remains the authority for the selected Scene/frame
    * occurrence; child Graphic contents are flattened into SVG frame assets.
    */
   buildGraphicDefinitionFrameBatch(identity: FlaGraphicInstancePlanIdentity): Promise<FlaGraphicDefinitionFrameBatchResult> {
@@ -1960,15 +1976,12 @@ export class FlaPartPreviewService {
       return { ok: false, code: 'STALE_PLAN', message: 'The FLA Part plan expired or changed. Preview the source again.' };
     }
     const plan = held.plan;
-    if (
-      plan.target.kind !== 'scene' ||
-      plan.target.sceneIndex !== 0 ||
-      plan.target.selectedFrameIndex !== 0
-    ) {
-      return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'Only Scene 0, frame 1 instances are supported for this import.' };
+    if (plan.target.kind !== 'scene' || plan.target.sceneIndex === null) {
+      return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'Choose a source-addressed Scene occurrence; an independent definition has no author placement.' };
     }
     const unit = plan.units.find((candidate) => candidate.unitId === identity.unitId);
-    if (!unit || !canImportGraphicInstance(unit)) {
+    if (!unit || !canImportGraphicInstanceAtScene(unit, plan.target.sceneIndex,
+      plan.target.selectedFrameIndex, plan.capability === 'GRAPHIC_INSTANCES_READY')) {
       return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'This object has no safe source-addressed Graphic instance import path.' };
     }
     const session = this.flaImportService.getSession(identity.sessionId);
@@ -2948,8 +2961,8 @@ export class FlaPartPreviewService {
     let frameCount: number;
     let target: FlaRenderTarget;
     let frameResult: ReturnType<FlaStaticSnapshotDisplaySource['buildSceneFrameContext']>;
-    if (active.request.purpose === 'graphic-instance' && (sceneMatch?.index !== 0 || selectedFrameIndex !== 0)) {
-      return this.failure('TARGET_NOT_FOUND', 'Graphic instance import requires Scene 0, frame 1.', active.request);
+    if (active.request.purpose === 'graphic-instance' && !sceneMatch) {
+      return this.failure('TARGET_NOT_FOUND', 'Graphic instance import requires an explicit Scene occurrence target.', active.request);
     }
     if (sceneMatch) {
       targetKind = 'scene';
@@ -3192,7 +3205,7 @@ export class FlaPartPreviewService {
       (sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256).toLowerCase(),
       target, transform, graphicInstances, active.selectedSymbol,
     );
-    // Graphic instances always use the first Scene. List the same source occurrences as a full
+    // Graphic instances use the explicitly selected Scene frame. List the same source occurrences as a full
     // preview, without allocating a raster or storing an import plan until the artist chooses.
     const listed = graphicInstances && active.request.deferMultiple && !selectionFallbackReason && !nativePreviewWarning
       ? collect(FLA_DISPLAY_LIST_IDENTITY_MATRIX) : null;
@@ -3325,6 +3338,22 @@ export class FlaPartPreviewService {
         elapsedMs: Date.now() - startedAt,
       }, { canCreateWholeImageCharacter });
     }
+    // A named library selection does not identify one stage occurrence.
+    // Count the actual resolved symbol nodes before the compatibility filter
+    // can hide a same-name sibling (e.g. a filtered or nested occurrence).
+    if (graphicInstances && active.selectedSymbol && collection.candidates.length === 1) {
+      let matches = 0;
+      const count = (nodes: readonly FlaResolvedDisplayNode[]) => {
+        for (const node of nodes) if (node.kind === 'group') {
+          if (node.symbolLibraryItemName === active.selectedSymbol) matches++;
+          count(node.children);
+        }
+      };
+      for (const layer of nativeResolved.displayList.layers) count(layer.children);
+      if (matches > 1) return this.wholeImageOnly(active, sourceIdentity, nativeFacts, nativePreview,
+        'The same library symbol has multiple visible occurrences. Select the explicit Scene frame and source occurrence; no compatible sibling is chosen automatically.',
+        { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt });
+    }
     if (collection.candidates.length < (graphicInstances ? 1 : 2)) {
       return this.wholeImageOnly(
         active,
@@ -3332,7 +3361,11 @@ export class FlaPartPreviewService {
         nativeFacts,
         nativePreview,
         graphicInstances
-          ? projectionReason ?? FLA_NO_IMPORTABLE_GRAPHIC
+          ? projectionReason ?? (sceneIndex !== 0 || selectedFrameIndex !== 0
+            ? 'No compatible direct Graphic occurrence with its authored playback phase is available at this Scene frame. Choose a snapshot or frame sequence; parent timeline, masks, and nested placement are not converted into an independent Graphic.'
+            : active.selectedSymbol
+              ? 'No compatible direct occurrence of the exact library symbol was found in this Scene frame. Nested, later or unplaced artwork is not automatically substituted. Inspect the explicit Scene frame, or choose a snapshot, sequence or Parts preview.'
+              : FLA_NO_IMPORTABLE_GRAPHIC)
           : 'Fewer than two independently addressable visible source parts were found.',
         { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
         { canCreateWholeImageCharacter },
@@ -3428,7 +3461,7 @@ export class FlaPartPreviewService {
           sourceDefinitionFrameCount: candidate.unit.sourceDefinitionFrameCount,
           layerName: candidate.unit.layer.name,
           drawOrder: candidate.unit.drawOrder,
-          graphicInstanceImportable: canImportGraphicInstance(candidate.unit),
+          graphicInstanceImportable: canImportGraphicInstanceAtScene(candidate.unit, sceneIndex, selectedFrameIndex, graphicInstances),
           occurrencePath: candidate.unit.occurrencePath.map(step => step.sourceSymbolId ?? step.contextPath),
           pivot: candidate.pivot,
           clipping: {

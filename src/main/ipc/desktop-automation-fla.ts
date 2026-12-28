@@ -510,8 +510,11 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         ...(parts && job.targets?.has(snapshot.target.renderTargetId) ? { parts: { name: 'fla.inspect.parts',
           params: { jobId: id, candidateId: snapshot.target.renderTargetId,
             frameIndex: snapshot.target.selectedFrameIndex, purpose: 'parts' } } } : {}),
-        ...(job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
-          params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
+        ...(parts && snapshot.target.kind === 'scene' ? { graphic: { name: 'fla.inspect.parts',
+          params: { jobId: id, candidateId: snapshot.target.renderTargetId,
+            frameIndex: snapshot.target.selectedFrameIndex, purpose: 'graphic-instance' } } }
+          : job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
+            params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
       };
       return ok({ ...result.data, code: job.symbol.code, actions });
     },
@@ -980,9 +983,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { job, result } = current;
       const target = job.targets?.get(candidateId);
       if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again first.' };
-      const selectedFrameIndex = frameIndex ?? (purpose === 'graphic-instance' ? 0 : target.selectedFrameIndex ?? 0);
-      if (selectedFrameIndex >= target.frameCount || (purpose === 'graphic-instance' && (target.kind !== 'scene' || selectedFrameIndex !== 0))) {
-        return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a valid source frame; Graphic occurrences are prepared from the scene at frame zero.' };
+      const selectedFrameIndex = frameIndex ?? (purpose === 'graphic-instance' && candidateId === job.symbol?.sceneId ? 0 : target.selectedFrameIndex ?? 0);
+      if (selectedFrameIndex >= target.frameCount || (purpose === 'graphic-instance' && target.kind !== 'scene')) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Choose an exact Scene frame for source-addressed Graphic occurrences.' };
       }
       const idPreview = randomUUID();
       const generation = job.partGeneration = (job.partGeneration ?? 0) + 1;
@@ -1009,7 +1012,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       retained.set(idPreview, preview);
       const shown = job.symbol?.previewId ? job.shown?.get(job.symbol.previewId)?.snapshot.target : undefined;
       const selectedSymbol = purpose === 'graphic-instance'
-        ? candidateId === job.symbol?.sceneId ? job.symbol.libraryItemName : undefined
+        ? candidateId === job.symbol?.sceneId && selectedFrameIndex === 0 ? job.symbol.libraryItemName : undefined
         : candidateId === shown?.renderTargetId && selectedFrameIndex === shown.selectedFrameIndex
           ? shown.sourceLibraryItemName ?? undefined : undefined;
       void parts.preview({
@@ -1055,15 +1058,18 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
       const symbol = current.job.symbol;
       const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
-      const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId
+      const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId &&
+        preview.target.selectedFrameIndex === 0
         ? plan?.units.filter(item => item.sourceKind === 'graphic-symbol-occurrence' &&
           item.sourceSymbolId === shown.snapshot.target.sourceLibraryItemName && item.occurrencePath.length === 1)
         : undefined;
       const selected = matching?.length === 1 ? matching[0] : undefined;
       const canPlace = selected && selected.sourceAddress && selected.selectedEffectiveChildFrameIndex === shown?.snapshot.target.selectedFrameIndex &&
         units.some(item => item.unitId === selected.unitId && item.sourceAddress === selected.sourceAddress && item.graphicInstanceImportable);
+      const explicitScene = preview.purpose === 'graphic-instance' && !matching;
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
         plan: identity,
+        ...(explicitScene ? { selectionIssue: 'EXPLICIT_OCCURRENCE_REQUIRED' } : {}),
         ...(canPlace ? { nextCommand: { name: 'fla.graphic.import',
           params: { jobId: id, previewId, plan: { ...identity, unitId: selected.unitId } } } } : {}),
         ...(matching && !canPlace ? { selectionIssue: matching.length > 1 ? 'AMBIGUOUS_OCCURRENCE'
@@ -1075,6 +1081,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         } } : {}),
         target: response.target, units: units.map(({ image, ...part }) => ({
           ...part, width: image.width, height: image.height,
+          ...(explicitScene && part.graphicInstanceImportable === true ? { nextCommand: { name: 'fla.graphic.import',
+            params: { jobId: id, previewId, plan: { ...identity, unitId: part.unitId } } } } : {}),
           ...(includeVisibleBounds && (part.partStatus === 'ready' || !part.partStatus)
             ? { visibleBounds: visiblePartBounds(image) } : {}),
         })),

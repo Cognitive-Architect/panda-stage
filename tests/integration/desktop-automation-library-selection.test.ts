@@ -3402,3 +3402,176 @@ it('observes exact native ending and starting previews of ordered casting steps 
     expect(await readFile(path.join(library, 'scene.fla'))).toEqual(bytes);
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 }, 25_000);
+
+it('adopts an explicit duplicate occurrence at a later Scene frame, preserving its editable Graphic and refusing a shifted loop phase', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-later-graphic-')));
+  const archive = await JSZip.loadAsync(await twoActors());
+  const doc = await archive.file('DOMDocument.xml')!.async('string');
+  const instance = (first: number, x: number) => '<DOMSymbolInstance libraryItemName="乙/背面" symbolType="graphic" loop="loop" firstFrame="' + first +
+    '"><matrix><Matrix a="1" d="1" tx="' + x + '" ty="40"/></matrix></DOMSymbolInstance>';
+  // Scene 0 has a direct 乙 and another nested in 甲: name matching
+  // must not auto-pick the direct compatible sibling.
+  archive.file('DOMDocument.xml', doc.replace('<DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/>',
+    '<DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/>' + instance(0, 100))
+    .replace('</timelines>', '<DOMTimeline name="后续镜头"><layers><DOMLayer name="演员"><frames>' +
+    '<DOMFrame index="0" duration="2"><elements>' + instance(0, 10) + '</elements></DOMFrame>' +
+    '<DOMFrame index="2"><elements>' + instance(1, 20) + instance(1, 150) + '</elements></DOMFrame>' +
+    '</frames></DOMLayer></layers></DOMTimeline></timelines>'));
+  const symbolPath = 'LIBRARY/乙/背面.xml';
+  const child = (await archive.file(symbolPath)!.async('string')).replace(/<DOMFrame index="0"[^>]*>[\s\S]*?<\/DOMFrame>/gu,
+    frame => frame + frame.replace('index="0"', 'index="1"').replaceAll('#0066CC', '#990000'));
+  archive.file(symbolPath, child);
+  const wrapperPath = 'LIBRARY/甲/背面.xml';
+  archive.file(wrapperPath, (await archive.file(wrapperPath)!.async('string')).replace('<elements>',
+    '<elements>' + instance(0, 5)));
+  const original = await archive.generateAsync({ type: 'nodebuffer' });
+  const file = path.join(dir, 'later.fla');
+  await writeFile(file, original);
+  const service = inspector();
+  const { renderSvgPng } = await import('../../src/main/services/SafeImageConversionService');
+  const rasterizer = {
+    async rasterize({ svg, requestId, width, height }: {svg: string; requestId: string; width: number; height: number}) {
+      const source = path.join(dir, requestId + '.svg'), output = path.join(dir, requestId + '.png');
+      await writeFile(source, svg);
+      try {
+        const result = await renderSvgPng(source, output, Math.max(width, height));
+        return { pngBytes: await readFile(output), ...result, pixelCount: result.width * result.height };
+      } finally { await rm(source, { force: true }); await rm(output, { force: true }); }
+    }, cancel: () => false, close: () => undefined,
+  };
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: {getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    }}, rasterizer,
+  });
+  const parts = new FlaPartPreviewService({flaImportService: service, renderSession: snapshots, rasterizer});
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, parts), shelf = createArsenalShelf(dir);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const projects = new ProjectService(), target = await projects.createAt(dir, 'destination', {name:'destination'});
+  const initial = new ShotService().create(target.project, {name:'Shot', durationMs:3000}), shotId = initial.shots[0]!.id;
+  await projects.save(target.projectRoot, initial);
+  store.open(target.projectRoot, initial);
+  const graphic = new FlaGraphicInstanceCommitService({projectService:projects, partPreviewService:parts,
+    getCurrentProjectSnapshot: () => ({...store.getSnapshot()!, openInstanceId:store.getProjectInstanceId()})});
+  const senderFrame = {routingId: 13};
+  const sender = {id:13, mainFrame:senderFrame, isLoadingMainFrame:() => false, send: async (_channel:string, raw:unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw), command = request.command;
+    let result: DesktopAutomationResult;
+    if (command.name === 'query') result = queryDesktopProject(request.sessionId, command.target, command.snapshot);
+    else if (command.name === 'fla.graphic.import') result = await executeDesktopFlaGraphic(request, command,
+      {commitGraphicInstance: value => graphic.commit(value)}, async () => undefined, () => true);
+    else throw Error('Unexpected renderer command: ' + command.name);
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, {sender,senderFrame}, {requestId:request.requestId,result});
+  }};
+  const close = await startDesktopAutomation({ipcMain:ipc as unknown as IpcMain, userData:dir,
+    cliFile:path.resolve('scripts/panda-live.cjs'), appVersion:'0.1.0', getWindow:() => ({isDestroyed:() => false, webContents:sender}) as unknown as BrowserWindow,
+    flaInspection:jobs, libraryShelf:shelf});
+  try {
+    const connection = path.join(dir,(await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+    const run = await desktopAutomationSocket(connection);
+    const info = await run('session.info', {});
+    const scenes = await run('library.search',{roots:[dir],file:'later.fla',scope:'fla-scenes'});
+    const selection = scenes.data.candidates.find((row: {scene:{sourceTimelineIndex:number}}) => row.scene.sourceTimelineIndex === 1);
+    expect(selection).toBeTruthy();
+    const {data:{jobId}} = await run('library.inspect',{...selection.nextCommand.params,frameIndex:2});
+    const preview = await vi.waitFor(async () => {
+      const response = (await run('library.inspect.status',{jobId})).data;
+      expect(response).toMatchObject({status:'completed',snapshot:{target:{kind:'scene',sourceTimelineIndex:1,selectedFrameIndex:2}}});
+      return response;
+    });
+    expect(preview.actions.graphic.params).toMatchObject({frameIndex:2,candidateId:preview.snapshot.target.renderTargetId});
+    const preparation = await run(preview.actions.graphic.name,preview.actions.graphic.params);
+    const ready = await vi.waitFor(async () => {
+      const response = (await run('fla.inspect.parts.status',{jobId,previewId:preparation.data.previewId})).data;
+      expect(response).toMatchObject({status:'completed',capability:'GRAPHIC_INSTANCES_READY',selectionIssue:'EXPLICIT_OCCURRENCE_REQUIRED'});
+      return response;
+    });
+    expect(ready.nextCommand).toBeUndefined();
+    expect(ready.units).toHaveLength(2);
+    expect(new Set(ready.units.map((unit: {sourceAddress:string}) => unit.sourceAddress)).size).toBe(2);
+    expect(ready.units.map((unit: {sourceSymbolId:string}) => unit.sourceSymbolId)).toEqual(['乙/背面','乙/背面']);
+    expect(ready.units[0].nextCommand.params.plan.unitId).not.toBe(ready.units[1].nextCommand.params.plan.unitId);
+    const chosen = ready.units[1], startRevision = store.getSnapshot()!.revision;
+    const imported = await run(chosen.nextCommand.name, {...chosen.nextCommand.params,shotId,startTimeMs:0,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},expectedRevision:startRevision});
+    expect(imported.data).toMatchObject({layerId:expect.any(String),animationId:expect.any(String)});
+    const saved = (await projects.open(target.projectRoot)).project;
+    expect(saved.animations).toHaveLength(1);
+    expect(saved.shots[0]!.layers).toHaveLength(1);
+    const def = saved.animations[0]!;
+    expect(def).toMatchObject({kind:'fla-graphic',source:{sourceLibraryItemName:'乙/背面'},frames:[expect.any(Object),expect.any(Object)],structure:{frames:expect.any(Array)}});
+    const layer = saved.shots[0]!.layers[0]!;
+    expect(layer).toMatchObject({id:imported.data.layerId,animationFirstFrame:1,source:{flaOccurrence:{sourceAddress:chosen.sourceAddress,occurrenceId:chosen.occurrenceId}}});
+    expect(layer.source.kind).toBe('animation');
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project.shots[0]!.layers).toHaveLength(0);
+    expect(store.redo()).toBe(true);
+    const { LayerStore } = await import('../../src/renderer/stores/layerStore');
+    const { isFlaGraphicNodeTransformable } = await import('../../src/domain/models/flaGraphicStructure');
+    if (!('kind' in def) || def.kind !== 'fla-graphic' || !def.structure) throw Error('Expected native editable Definition');
+    const node = def.structure.frames.find(frame => frame.ordinal === 1)?.layers.flatMap(row => row.nodes).find(isFlaGraphicNodeTransformable);
+    if (!node || !isFlaGraphicNodeTransformable(node)) throw Error('Expected transformable node in imported authored frame 1');
+    const layerStore = new LayerStore(store,{getCurrentShotId:() => shotId},new LayerService());
+    const moved = {...node.localTransform,tx:node.localTransform.tx+13};
+    layerStore.updateFlaGraphicInstanceTransform(layer.id,1,[node.id],moved);
+    const overrides = () => store.getSnapshot()!.project.shots[0]!.layers[0]!.flaGraphicInstanceTransformOverrides;
+    expect(overrides()).toEqual({'1':{[JSON.stringify([node.id])]:moved}});
+    expect(store.undo()).toBe(true);
+    expect(overrides()).toBeUndefined();
+    expect(store.redo()).toBe(true);
+    expect(overrides()).toEqual({'1':{[JSON.stringify([node.id])]:moved}});
+    const edited = new LayerService().updateTransform(store.getSnapshot()!.project,shotId,layer.id,{x:99,y:81,scale:1,opacity:1,rotationDeg:0,flipX:false});
+    await projects.save(target.projectRoot,edited);
+    expect((await projects.open(target.projectRoot)).project.shots[0]!.layers[0]).toMatchObject({id:layer.id,x:99,y:81,animationFirstFrame:1,
+      flaGraphicInstanceTransformOverrides:overrides()});
+    expect((await projects.open(target.projectRoot)).project.animations).toEqual(saved.animations);
+    const shifted = await run('library.inspect.frame',{jobId,previewId:preview.previewId,frameIndex:1});
+    const inspected = await vi.waitFor(async () => {
+      const response = (await run('library.inspect.status',{jobId})).data;
+      expect(response).toMatchObject({status:'completed',previewId:shifted.data.previewId});
+      return response;
+    });
+    const unsafe = await run(inspected.actions.graphic.name,inspected.actions.graphic.params);
+    await vi.waitFor(async () => {
+      const response = (await run('fla.inspect.parts.status',{jobId,previewId:unsafe.data.previewId})).data;
+      expect(response).toMatchObject({status:'completed',capability:'WHOLE_IMAGE_ONLY',reason:expect.stringContaining('playback phase')});
+      expect(response.nextCommand).toBeUndefined();
+    });
+    const byName = (await run('library.search',{roots:[dir],file:'later.fla',scope:'fla-library',search:'乙 背面'})).data.candidates[0];
+    const nameJob = (await run(byName.nextCommand.name,byName.nextCommand.params)).data.jobId;
+    const namePreview = await vi.waitFor(async () => {
+      const response = (await run('library.inspect.status',{jobId:nameJob})).data;
+      expect(response).toMatchObject({status:'completed',snapshot:{target:{sourceLibraryItemName:'乙/背面'}}});
+      return response;
+    });
+    const ambiguous = await run(namePreview.actions.graphic.name,namePreview.actions.graphic.params);
+    await vi.waitFor(async () => {
+      const response = (await run('fla.inspect.parts.status',{jobId:nameJob,previewId:ambiguous.data.previewId})).data;
+      expect(response).toMatchObject({status:'completed',capability:'WHOLE_IMAGE_ONLY',reason:expect.stringContaining('multiple visible occurrences')});
+      expect(response.nextCommand).toBeUndefined();
+    });
+    // An explicitly selected unplaced definition still previews natively;
+    // it must not be silently substituted by any same-looking Scene actor.
+    const unplaced = (await run('library.search',{roots:[dir],file:'later.fla',scope:'fla-library',search:'空闲'})).data.candidates[0];
+    expect(unplaced.symbol).toMatchObject({libraryItemName:'道具/空闲',location:'unplaced'});
+    const unplacedJob = (await run(unplaced.nextCommand.name,unplaced.nextCommand.params)).data.jobId;
+    const unplacedPreview = await vi.waitFor(async () => {
+      const response = (await run('library.inspect.status',{jobId:unplacedJob})).data;
+      expect(response).toMatchObject({status:'completed',snapshot:{target:{kind:'graphic-symbol',sourceLibraryItemName:'道具/空闲'}}});
+      return response;
+    });
+    expect(unplacedPreview.actions.snapshot).toBeTruthy();
+    const rejected = await run(unplacedPreview.actions.graphic.name,unplacedPreview.actions.graphic.params);
+    await vi.waitFor(async () => {
+      const response = (await run('fla.inspect.parts.status',{jobId:unplacedJob,previewId:rejected.data.previewId})).data;
+      expect(response).toMatchObject({status:'completed',capability:'WHOLE_IMAGE_ONLY',reason:expect.stringContaining('not automatically substituted')});
+      expect(response.nextCommand).toBeUndefined();
+    });
+    expect(await readFile(file)).toEqual(original);
+  } finally {
+    close(); parts.close(); snapshots.close(); shelf.close(); store.clear();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
