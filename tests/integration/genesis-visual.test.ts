@@ -25,7 +25,7 @@ import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import type { GenesisVisualEdit, GenesisVisualPlanRequest } from '../../src/shared/genesis-visual-api';
+import type { GenesisVisualEdit, GenesisVisualPlanRequest, GenesisVisualPlanResponse } from '../../src/shared/genesis-visual-api';
 import { renderGenesisVisual } from '../../src/main/services/genesis-actor-art';
 
 vi.mock('node:fs/promises', async importOriginal => {
@@ -1101,8 +1101,63 @@ async function localSkinTrialFixture() {
   return {root,editor,visual,options,projects,controller,shotId,capture,sync,actor,body,rows,hand,before,saved,edit,plan};
 }
 
+async function settledLocalSkinTrialFixture() {
+  const context=await localSkinTrialFixture();
+  const {root,options,shotId,capture,body,rows,before,edit,plan}=context;
+  const a=await plan(edit);
+  expect(a).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
+  const b=await plan({...edit,skinName:'乙',parts:[rows[1]!]});
+  expect(b).toMatchObject({ok:true,localTrialBudget:{consumed:2,known:2}});
+  const final=await plan({...edit,skinName:'合并',parts:rows});
+  expect(final).toMatchObject({ok:true,localTrialBudget:{consumed:3,known:3}});
+  const {createRepairBudgetStore}=await import('../../src/main/ipc/desktop-automation-repair-budget');
+  const store=createRepairBudgetStore(options.userData!);
+  const directory=await store.locateSkinTrial({root,projectId:before.id,shotId,layerId:body.layer.id,batchId:edit.localTrialBatch!});
+  const recoveredService=new GenesisVisualService(options);
+  const recoveredA=await recoveredService.plan({...capture(),edit});
+  expect(recoveredA).toEqual({...a,localTrialBudget:{limit:3,consumed:3,known:3}});
+  return {...context, directory, a,b,final,recoveredService,recoveredA};
+}
+
+function missingCompletionProbe(probePath:string,receiptPath:string,receiptBytes:Buffer) {
+  return async (run:()=>Promise<void>, substitute=false)=>{
+    let removed=false;
+    const probe=vi.spyOn(windowsVolume,'queryWindowsFileAvailability').mockImplementation(async file=>{
+      if(!removed && file===probePath){
+        removed=true;
+        if(substitute) await writeFile(receiptPath,JSON.stringify({...JSON.parse(receiptBytes.toString('utf8')),candidateId:randomUUID()}));
+        else await rm(receiptPath);
+      }
+      return 'local';
+    });
+    try { await run(); expect(removed).toBe(true); }
+    finally { probe.mockRestore(); await writeFile(receiptPath,receiptBytes); }
+  };
+}
+
+async function assertCombinedSkinTrialAdoption(context: Awaited<ReturnType<typeof localSkinTrialFixture>> &
+  {a:GenesisVisualPlanResponse;b:GenesisVisualPlanResponse;final:GenesisVisualPlanResponse;recoveredService:GenesisVisualService}) {
+  const {projects,controller,actor,capture,sync,rows,edit,root,before,editor,a,b,final,recoveredService}=context;
+  if (!final.ok || !a.ok || !b.ok) throw new Error('missing candidate');
+  expect(await recoveredService.plan({...capture(),edit:{...edit,skinName:'合并',parts:rows}})).toEqual(final);
+  const result=await controller.startVisual({...capture(),token:final.token},sync,next=>recoveredService.commit(next));
+  expect(result.ok).toBe(true);
+  const reopened=(await projects.open(root)).project;
+  const adopted=reopened.characters.find(row=>row.id===actor.id);
+  if (adopted?.mode!=='adaptive-parts') throw new Error('missing actor');
+  expect(adopted.skins?.some(row=>row.id===a.skinId || row.id===b.skinId)).toBe(false);
+  expect(adopted.skins?.find(row=>row.id===final.skinId)?.partImages).toMatchObject({
+    [rows[0]!.partId]:{assetId:rows[0]!.operation.assetId},[rows[1]!.partId]:{assetId:rows[1]!.operation.assetId},
+  });
+  expect(reopened.shots).toEqual(before.shots);
+  expect(reopened.assets).toEqual(before.assets);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(before);
+}
+
 it('B50 accounts exact authorized local trials, pauses at three, and adopts only the combined selection with one undo', async () => {
-  const {root,editor,visual,options,projects,controller,shotId,capture,sync,actor,body,rows,hand,before,saved,edit,plan}=await localSkinTrialFixture();
+  const context=await localSkinTrialFixture();
+  const {root,visual,options,shotId,capture,sync,body,rows,hand,before,saved,edit,plan}=context;
 
   expect(await plan({...edit,parts:[{...rows[0]!,operation:{kind:'replace',assetId:hand!.asset.id,sha256:hand!.asset.sha256!}}]}))
     .toMatchObject({ok:false,message:expect.stringContaining('工程使用许可')});
@@ -1158,6 +1213,17 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   for (let index=0;index<7;index++) expect(await visual.plan({...capture(),edit:{...edit,localTrialBatch:undefined,skinName:'普通试装'+index}})).toMatchObject({ok:true});
   expect(await plan(edit)).toEqual(recoveredA);
 
+  expect(capture().project).toEqual(before);
+  expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+  await assertCombinedSkinTrialAdoption({...context,a,b,final,recoveredService});
+  // A fresh batch after adopting and undoing the exhausted batch has its
+  // own allowance, even in the same live project and Main service.
+  await sync();
+  expect(await plan({...edit,localTrialBatch:randomUUID()})).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
+});
+
+it('B50 refuses preview when a source or settled receipt changes, including exact final read races', async () => {
+  const {root,visual,options,capture,rows,before,saved,edit,directory,recoveredService,recoveredA}=await settledLocalSkinTrialFixture();
   // Exact source and donor bytes are both mandatory for a retained comparison.
   for (const assetId of [rows[0]!.sourceAssetId,rows[0]!.operation.assetId]) {
     const asset=before.assets.find(row=>row.id===assetId)!;
@@ -1183,19 +1249,7 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   expect(await new GenesisVisualService(options).plan({...capture(),edit})).toEqual(recoveredA);
   const probeAsset=before.assets.find(row=>row.id===rows[0]!.sourceAssetId)!;
   const probePath=path.join(root,probeAsset.relativePath);
-  const withMissingCompletionDuringProbe=async (run:()=>Promise<void>, substitute=false)=>{
-    let removed=false;
-    const probe=vi.spyOn(windowsVolume,'queryWindowsFileAvailability').mockImplementation(async file=>{
-      if(!removed && file===probePath){
-        removed=true;
-        if(substitute) await writeFile(receiptPath,JSON.stringify({...JSON.parse(receiptBytes.toString('utf8')),candidateId:randomUUID()}));
-        else await rm(receiptPath);
-      }
-      return 'local';
-    });
-    try { await run(); expect(removed).toBe(true); }
-    finally { probe.mockRestore(); await writeFile(receiptPath,receiptBytes); }
-  };
+  const withMissingCompletionDuringProbe=missingCompletionProbe(probePath,receiptPath,receiptBytes);
   // Delete the exact known completion while checking actual files, not merely
   // before the request starts. Neither the live cache nor cold rehydration
   // may return a stale successful candidate.
@@ -1250,6 +1304,19 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
     },false,leaf);
     expect(await recoveredService.plan({...capture(),edit})).toEqual(recoveredA);
   }
+  expect(capture().project).toEqual(before);
+  expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+});
+
+it('B50 refuses adoption when the exact chosen completion changes during native commit, then recovers safely', async () => {
+  const context=await settledLocalSkinTrialFixture();
+  const {root,options,capture,rows,before,saved,edit,directory,b,recoveredService,recoveredA}=context;
+  const receiptPath=path.join(directory,'1.result');
+  const receiptBytes=await readFile(receiptPath);
+  const probeAsset=before.assets.find(row=>row.id===rows[0]!.sourceAssetId)!;
+  const probePath=path.join(root,probeAsset.relativePath);
+  const withMissingCompletionDuringProbe=missingCompletionProbe(probePath,receiptPath,receiptBytes);
+  const actualFs=await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   // Adoption's initial lookup succeeds, then the completion disappears in
   // the native importer’s final file checks. The formal project stays intact.
   if(!recoveredA.ok)throw Error('missing recovered candidate');
@@ -1278,24 +1345,13 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   expect(await new GenesisVisualService(options).plan({...capture(),edit:secondEdit})).toEqual({...b,localTrialBudget:{limit:3,consumed:3,known:3}});
   expect(capture().project).toEqual(before);
   expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
-  if (!final.ok || !a.ok || !b.ok) throw new Error('missing candidate');
-  expect(await recoveredService.plan({...capture(),edit:{...edit,skinName:'合并',parts:rows}})).toEqual(final);
-  const result=await controller.startVisual({...capture(),token:final.token},sync,next=>recoveredService.commit(next));
-  expect(result.ok).toBe(true);
-  const reopened=(await projects.open(root)).project;
-  const adopted=reopened.characters.find(row=>row.id===actor.id);
-  if (adopted?.mode!=='adaptive-parts') throw new Error('missing actor');
-  expect(adopted.skins?.some(row=>row.id===a.skinId || row.id===b.skinId)).toBe(false);
-  expect(adopted.skins?.find(row=>row.id===final.skinId)?.partImages).toMatchObject({
-    [rows[0]!.partId]:{assetId:rows[0]!.operation.assetId},[rows[1]!.partId]:{assetId:rows[1]!.operation.assetId},
-  });
-  expect(reopened.shots).toEqual(before.shots);
-  expect(reopened.assets).toEqual(before.assets);
-  expect(editor.undo()).toBe(true);
-  expect(capture().project).toEqual(before);
+  await assertCombinedSkinTrialAdoption(context);
+});
 
-  // Another related comparison has two already admitted identities. An unrelated
-  // shot edit changes the exact snapshot but not the logical trial identities.
+it('B50 preserves admitted identities and counts across revoked permission and unrelated project edits', async () => {
+  const {editor,options,capture,sync,rows,edit,plan}=await localSkinTrialFixture();
+  // Two admitted identities belong to an exact snapshot. An unrelated shot
+  // edit changes that snapshot but does not make them fresh logical trials.
   await sync();
   const retryBatch=randomUUID(), retryA={...edit,localTrialBatch:retryBatch};
   const retryB={...retryA,skinName:'乙',parts:[rows[1]!]};
