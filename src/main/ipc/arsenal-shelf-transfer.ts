@@ -199,7 +199,14 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
         else if (action.apply) {
           // A previous cards-only restore may be supplemented. The matched
           // card's identity and current manual label are unchanged, and a
-          // local correction history is never overwritten.
+          // local correction history is never overwritten. Reuse the same
+          // last synchronous source/destination guards as the new-card path:
+          // the director may have changed only the source history while the
+          // destination hash was in flight, even returning to the old label.
+          check();
+          if (!item.cover()) { report.knowledge.conflicts++; continue; }
+          check();
+          if (!detached && !current(file, relativePath)) { report.knowledge.pending++; continue; }
           if (fillHistory.run(JSON.stringify(history), dest, present.id!, present.actor_history ?? null, present.card!).changes)
             report.knowledge.added++;
           else report.knowledge.conflicts++;

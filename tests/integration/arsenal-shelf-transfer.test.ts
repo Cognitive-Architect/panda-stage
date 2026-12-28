@@ -736,3 +736,50 @@ it('bounds standalone auxiliary knowledge and preserves valid cards when optiona
     expect(await shelf.transfer(root, { type: 'backup', file: enlarged })).toMatchObject({ total: 1, matched: 1 });
   } finally { await close(); }
 });
+
+it('revalidates the exact source correction history before supplementing an existing destination card', async () => {
+  const { root, destination, shelf, keep, close, list } = await fixture();
+  const target = path.join(destination, 'A.fla');
+  try {
+    const a = await keep('A.fla', 'actor A');
+    await keep('B.fla', 'actor B');
+    await writeFile(target, 'actor A');
+    await writeFile(path.join(destination, 'B.fla'), 'actor B');
+    await shelf.transfer(root, { type: 'relocate', destination, apply: true });
+    const destinationCards = (await list()).items;
+    const aDest = destinationCards.find(card => card.candidate.relativePath === 'A.fla')!;
+    const bDest = destinationCards.find(card => card.candidate.relativePath === 'B.fla')!;
+    await shelf.run(destination, { type: 'edit', id: aDest.id, change: { note: '本机保留批注' } }, 'director');
+
+    const action = { type: 'relocate', destination, includeKnowledge: true } as const;
+    const preview = await shelf.transfer(root, action);
+    const hash = HashService.prototype.hashFile;
+    let edited = false;
+    const gate = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, ...args) {
+      const result = await hash.call(this, file, ...args);
+      if (file === target && !edited) {
+        edited = true;
+        // Return to the same label while retaining new correction history.
+        // A card/label comparison alone cannot detect this in-flight change.
+        await shelf.run(root, { type: 'edit', id: a, change: { actor: '另一个演员' }, actorReason: '新核对' }, 'director');
+        await shelf.run(root, { type: 'edit', id: a, change: { actor: aDest.actor ?? null }, actorReason: '重新确认原名' }, 'director');
+      }
+      return result;
+    });
+    try {
+      const apply = { ...action, apply: true, expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion };
+      expect(await shelf.transfer(root, apply)).toMatchObject({ added: 0, existing: 2, knowledge: { added: 1, conflicts: 1 } });
+      expect(edited).toBe(true);
+      expect(await shelf.run(destination, { type: 'actor-impact', ids: [aDest.id], includeHistory: true }, 'director'))
+        .toMatchObject({ impact: [expect.not.objectContaining({ actorHistory: expect.any(Array) })] });
+      expect(await shelf.run(destination, { type: 'actor-impact', ids: [bDest.id], includeHistory: true }, 'director'))
+        .toMatchObject({ impact: [{ actorHistory: expect.any(Array) }] });
+      expect((await list()).items).toEqual(expect.arrayContaining([expect.objectContaining({ id: aDest.id, note: '本机保留批注', actor: aDest.actor })]));
+    } finally { gate.mockRestore(); }
+    const repinned = await shelf.transfer(root, action);
+    expect(await shelf.transfer(root, { ...action, apply: true, expectedSourceVersion: repinned.sourceVersion, expectedDestinationVersion: repinned.destinationVersion }))
+      .toMatchObject({ added: 0, existing: 2, knowledge: { added: 1, existing: 1, conflicts: 0 } });
+    expect(await shelf.run(destination, { type: 'actor-impact', ids: [aDest.id], includeHistory: true }, 'director'))
+      .toMatchObject({ impact: [{ actorHistory: expect.arrayContaining([expect.objectContaining({ reason: '重新确认原名' })]) }] });
+  } finally { await close(); }
+});
