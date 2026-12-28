@@ -2,6 +2,7 @@ import { ArsenalNoteEditSchema, type ArsenalNote, type ArsenalNoteEdit } from '.
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { captureShotInputs, changedShotInputs } from './ShotFinalService';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
 
 function locationProblem(shot: Shot, note: Pick<ArsenalNote, 'timeMs' | 'layerId'>) {
   if (note.timeMs >= shot.durationMs) return 'outside-shot';
@@ -85,4 +86,30 @@ export function restoreArsenalNotes(project: Project, historical: readonly Arsen
     return { id, status: 'eligible' } as const;
   });
   return { project: additions.length ? { ...project, arsenalNotes: [...live, ...additions] } : project, value };
+}
+
+/** Compare only persisted note identities and authored inputs. This is not a
+ * media audit, a new approval or authority to import shelf/series records. */
+export function summarizeArsenalNoteTransfer(sealed: Project, current: Project) {
+  const original = new Map((sealed.arsenalNotes ?? []).map(note => [note.id, note]));
+  const present = new Map((current.arsenalNotes ?? []).map(note => [note.id, note]));
+  let exactRetained = 0, changedLocally = 0, missingLocally = 0, localOnly = 0;
+  for (const [id, note] of original) {
+    const local = present.get(id);
+    if (!local) missingLocally++;
+    else if (stableReceiptJson(note) === stableReceiptJson(local)) exactRetained++;
+    else changedLocally++;
+  }
+  for (const id of present.keys()) if (!original.has(id)) localOnly++;
+  const shotIds = new Set([...present.values()].map(note => note.version.shotId));
+  let matching = 0, review = 0;
+  for (const shot of current.shots) {
+    if (!shotIds.has(shot.id)) continue;
+    for (const row of readArsenalNotes(current, shot)) {
+      if (row.status === 'current') matching++;
+      else if (row.status === 'review') review++;
+    }
+  }
+  return { sealed: original.size, exactRetained, changedLocally, missingLocally, localOnly,
+    current: matching, review, unavailableLocation: present.size - matching - review };
 }

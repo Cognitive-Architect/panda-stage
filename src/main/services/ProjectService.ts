@@ -1,3 +1,4 @@
+import { summarizeArsenalNoteTransfer } from '../../domain/services/ArsenalNotes';
 import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
@@ -23,6 +24,7 @@ import {
   PROJECT_ROOT_EXTENSION,
   PROJECT_TEMPLATE_EXTENSION,
   ProjectCreateMetadataSchema,
+  type PortableCreativeKnowledge,
   projectNameIssue,
   type ProjectCreateMetadata,
   type ProjectDocument,
@@ -66,6 +68,16 @@ type ReceiveRequest = Omit<ReceiveStatus['command'], 'kind'>;
 // one-time request ID stay out of the portable Project and sealed package.
 function receiveRequestDigest(request: ReceiveRequest, receiveId: string, destination: string, projectId: string) {
   return createHash('sha256').update(stableReceiptJson({ request, receiveId, destination, projectId })).digest('hex');
+}
+
+function portableCreativeKnowledge(sealed: Project, current: Project): PortableCreativeKnowledge {
+  return {
+    notes: summarizeArsenalNoteTransfer(sealed, current),
+    noteProof: 'authored-inputs-only',
+    shelf: 'separate-package-required',
+    crossWorkExperience: 'separate-local-grant-required',
+    secondPhysicalMachine: 'not-verified',
+  };
 }
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
@@ -496,6 +508,7 @@ export class ProjectService {
     const { entries, managed, splitManifest, project, progress, ...identity } = seal;
     return { ...identity, purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
       assetFiles: managed.size, shotCount: project.shots.length,
+      creativeKnowledge: portableCreativeKnowledge(project, project),
       ...(splitManifest ? { missingManagedFiles: managed.size - entries.size, dependencyState: 'missing-until-explicitly-restored' }
         : { missingManagedFiles: 0, dependencyState: 'sealed-assets-present' }),
       ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: 'sealed-manifest-digest-only',
@@ -565,6 +578,7 @@ export class ProjectService {
       const managedDependencies = base.splitManifest ? await inspectPortableManagedPage(root, project, base, request.assetOffset, managedRead) : undefined;
       return { receipt, ...('command' in input && { projectRoot: root, receiveId: input.receiveId }),
         purpose: 'editable-handoff' as const, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
+        creativeKnowledge: portableCreativeKnowledge(base.project, project),
         originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: operationId === sourceProgress?.operationId ? 'source-progress-only' : 'unknown', next: 'query-original-owner-only' })),
         ...(sourceProgress && { sourceProgress }), ...(managedDependencies && { managedDependencies }),
         notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: sourceProgress ? 'source-progress-only' : 'not-transferred',

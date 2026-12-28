@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { DesktopProjectHandoffWorkbenchRequest, PortableProjectHandoffAction } from '../../shared/desktop-automation-api';
+import { PortableCreativeKnowledgeSchema, type PortableCreativeKnowledge } from '../../shared/project-api';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { Button } from '../ui';
 import { isTopmostModalElement, trapDialogTabKey } from '../ui/dialogFocus';
@@ -35,7 +36,7 @@ const productionEvidence = {
 };
 const inspectedSchema = identity.extend({ revision: z.int().nonnegative(), authorization: z.literal('not-established'),
   assetFiles: z.int().nonnegative(), shotCount: z.int().nonnegative(), missingManagedFiles: z.int().nonnegative(),
-  format: z.literal('split-manifest').optional(), managedManifest: manifestPage.optional(), ...productionEvidence });
+  format: z.literal('split-manifest').optional(), managedManifest: manifestPage.optional(), creativeKnowledge: PortableCreativeKnowledgeSchema.optional(), ...productionEvidence });
 const receiverSchema = identity.extend({ projectRoot: z.string().min(1), projectId: z.uuid(),
   sourceRevision: z.int().nonnegative(), authorization: z.literal('not-established') });
 const comparisonStatus = z.enum(['unknown', 'unchanged', 'same-change', 'source-only', 'local-only', 'conflict']);
@@ -47,7 +48,7 @@ const comparisonSchema = z.object({
   applied: z.literal(false), authorization: z.literal('not-established'),
 });
 const receivedSchema = z.object({ comparison: comparisonSchema.optional(), receipt: identity.extend({ recipientProjectId: z.uuid(), sourceRevision: z.int().nonnegative() }),
-  managedDependencies: manifestPage.optional(), authorization: z.literal('not-established'), ...productionEvidence });
+  managedDependencies: manifestPage.optional(), authorization: z.literal('not-established'), creativeKnowledge: PortableCreativeKnowledgeSchema.optional(), ...productionEvidence });
 const receiveStatusSchema = receivedSchema.extend({ projectRoot: z.string().min(1), receiveId: z.uuid() });
 const rangeSchema = identity.extend({ kind: z.enum(['project-package', 'project-managed-asset']),
   byteOffset: z.int().nonnegative(), byteCount: z.int().nonnegative(), totalBytes: z.int().nonnegative(),
@@ -64,6 +65,16 @@ function ProductionSourceEvidence({ progress }: { progress?: z.infer<typeof sour
       unstarted: '原未开始', failed: '原失败', cancelled: '原取消',
     }[unit.state]}{unit.blockedByManagedAssets?.length ? <p>本地明确受阻素材：{unit.blockedByManagedAssets.join('、')}</p> : null}</li>)}</ul>
     <p>接收权限未建立；不自动续作。</p></details> : <p>没有转移生产进度；原操作结果未知。</p>;
+}
+
+function CreativeKnowledgeEvidence({ knowledge }: { knowledge?: PortableCreativeKnowledge }) {
+  if (!knowledge) return <p>此回执未提供创作经验核对。</p>;
+  const { notes } = knowledge;
+  return <details><summary>创作经验与待补资料</summary>
+    <p>封存场记 {notes.sealed} 条 · 原样保留 {notes.exactRetained} · 本地改写 {notes.changedLocally} · 本地缺失 {notes.missingLocally} · 本地新增 {notes.localOnly}</p>
+    <p>现有场记输入匹配 {notes.current} · 待重新核对 {notes.review} · 镜头或位置不可用 {notes.unavailableLocation}（不代表素材字节或成片验收）</p>
+    <p>此工程包不包含选集，请使用独立选集备份。跨作经验须单独取得本地授权，不继承原系列权限。第二台实体机恢复未核验。</p>
+  </details>;
 }
 
 /** This dialog retains only local choices and receipt references. All file
@@ -356,6 +367,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
           <p>原工程 <code>{inspect.originProjectId}</code> · 封存副本 <code>{inspect.sealedProjectId}</code> · 修订 {inspect.revision}</p>
           <p>{inspect.shotCount} 个镜头 · {inspect.assetFiles} 个素材文件 · 缺件 {inspect.missingManagedFiles} · 授权未建立（需接收方另核）</p>
           <ProductionSourceEvidence progress={inspect.sourceProgress} />
+          <CreativeKnowledgeEvidence knowledge={inspect.creativeKnowledge} />
           {inspect.managedManifest && <details><summary>分离素材清单（本页 {inspect.managedManifest.assets.length} / {inspect.managedManifest.assetTotal}）</summary>
             <ul>{inspect.managedManifest.assets.map(row => <li key={row.assetId}>{row.name && <strong>{row.name} · </strong>}<code>{row.assetId}</code> · {row.byteCount} 字节 · <code>{row.sha256}</code></li>)}</ul>
             {sourceOffset > 0 && <Button type="button" variant="secondary" onClick={() => void inspectPackage(Math.max(0, sourceOffset - 64))}>上一页</Button>}
@@ -386,6 +398,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
           {received && <>
             <p>接收 ID <code>{received.receipt.recipientProjectId}</code> · 原修订 {received.receipt.sourceRevision} · 权限未建立</p>
             <ProductionSourceEvidence progress={received.sourceProgress} />
+            <CreativeKnowledgeEvidence knowledge={received.creativeKnowledge} />
             {received.sourceProgress?.units.some(unit => unit.targetClaim) && <details><summary>明确授权目标工程单元续作</summary>
               <p>仅领取已证明未开始的单元，不会执行或继承原账号、权限、费用。已完成、取消或未知结果只查原回执。</p>
               <ul>{received.sourceProgress.units.filter(unit => unit.targetClaim).map(unit => <li key={unit.id}>
