@@ -2334,3 +2334,97 @@ it('ranks confirmed frames of same-named unknown FLA symbols without covers, pre
     expect(rasterize).toHaveBeenCalledTimes(priorRasters + 1);
   } finally { close(); index.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it('keeps expanded XFL trial history read-only without probing bundle members and still records an exact ZIP member', async () => {
+  const { dir, browser, jobs, shelf, close } = await rehearsalFixture(3);
+  try {
+    const root = await realpath(dir);
+    const expanded = path.join(root, 'expanded');
+    const archive = await JSZip.loadAsync(await readFile(path.join(root, 'trial.fla')));
+    for (const member of Object.values(archive.files)) {
+      if (member.dir) continue;
+      const file = path.join(expanded, member.name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, await member.async('nodebuffer'));
+    }
+    const found = await browser.read(root, { kind: 'search', search: '甲', file: 'expanded/DOMDocument.xml' });
+    if (found?.kind !== 'page' || !found.items[0]) throw Error('Missing expanded actor');
+    const { relativePath, sourceVersion, libraryItemName, archiveEntry } = found.items[0];
+    const anchor = { relativePath, sourceVersion, libraryItemName, archiveEntry };
+    expect(sourceVersion).toMatch(/^xfl:/u);
+    const preview = await browser.read(root, { kind: 'inspect', ...anchor });
+    if (preview?.kind !== 'preview') throw Error('Missing native expanded preview');
+    const selected = jobs.shelfSelection(preview.jobId, preview.previewId);
+    if (!selected?.sourceDigest) throw Error('Missing actual inspected source digest');
+    const range = { startFrameIndex: 0, endFrameIndex: 1 };
+    const trial = await browser.read(root, { kind: 'rehearse', jobId: preview.jobId, previewId: preview.previewId, clip: range });
+    // Explicit rehearsal itself remains legal; we cannot establish the
+    // complete final version of its expanded multi-file source as a receipt.
+    expect(trial).toMatchObject({ kind: 'rehearsal', receipt: 'unavailable' });
+    if (trial?.kind !== 'rehearsal') throw Error('Missing actual expanded rehearsal');
+    expect(await shelf.run(root, { type: 'actor-trials', anchor }, 'director')).toMatchObject({ items: [] });
+    // Simulate a prior installed version's historic row using the actual
+    // inspection digest and real rehearsal receipt, not inferred success.
+    shelf.close();
+    const { DatabaseSync } = await import('node:sqlite');
+    const { ActorTrialRecordSchema } = await import('../../src/shared/fla-library-api');
+    const record = ActorTrialRecordSchema.parse({ id: randomUUID(), source: { relativePath, libraryItemName, sourceVersion }, sourceDigest: selected.sourceDigest,
+      jobId: preview.jobId, previewId: preview.previewId, sequenceId: trial.sequenceId, range, outcome: 'rendered',
+      fps: trial.fps, feedback: [{ note: '此前导演实际记录', enteredBy: 'director', recordedAt: Date.now() }], recordedAt: Date.now() });
+    const db = new DatabaseSync(path.join(root, 'arsenal-choices-v1.sqlite'));
+    try {
+      db.prepare('INSERT INTO actor_trials(id,root,source_key,record) VALUES(?,?,?,?)').run(record.id, root,
+        JSON.stringify([relativePath, archiveEntry ?? null, libraryItemName]), JSON.stringify(record));
+    } finally { db.close(); }
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    const hash = vi.spyOn(HashService.prototype, 'hashFile');
+    const report = () => shelf.run(root, { type: 'actor-trials', anchor }, 'director');
+    const feedback = () => shelf.run(root, { type: 'actor-trial-feedback', anchor, id: record.id, note: '不能继承当前反馈' }, 'director');
+    try {
+      expect(await report()).toMatchObject({ items: [{ ...record, version: 'needs-recheck' }] });
+      await expect(feedback()).rejects.toThrow();
+      // A late independently mutable member does not trigger an implicit
+      // bundle scan/read just to report the historical record.
+      const member = path.join(expanded, 'LIBRARY', '甲', '背面.xml');
+      const beforeMember = await readFile(member, 'utf8');
+      const changedMember = beforeMember.replace('duration="3"', 'duration="4"');
+      expect(changedMember).not.toBe(beforeMember);
+      await writeFile(member, changedMember);
+      expect(await report()).toMatchObject({ items: [{ ...record, version: 'needs-recheck' }] });
+      await expect(feedback()).rejects.toThrow();
+      expect(await shelf.recordActorTrial(root, selected, { jobId: preview.jobId, previewId: preview.previewId,
+        sequenceId: trial.sequenceId, range, outcome: 'rendered', fps: trial.fps }, new AbortController().signal)).toBe(false);
+      expect(probe.mock.calls.some(([file]) => file === expanded || file.startsWith(expanded + path.sep))).toBe(false);
+      expect(hash.mock.calls.some(([file]) => file === expanded || file.startsWith(expanded + path.sep))).toBe(false);
+      await rm(path.join(root, relativePath));
+      expect(await report()).toMatchObject({ items: [{ ...record, version: 'needs-recheck' }] });
+      if (process.platform !== 'win32') {
+        await symlink(member, path.join(root, relativePath));
+        await expect(report()).rejects.toThrow();
+        await rm(path.join(root, relativePath));
+      }
+      await shelf.setAgentPreview(root, false);
+      await expect(shelf.run(root, { type: 'actor-trials', anchor }, 'agent')).rejects.toThrow();
+      await shelf.setAgentPreview(root, true);
+    } finally { hash.mockRestore(); probe.mockRestore(); }
+
+    const zip = new JSZip();
+    zip.file('actor.fla', await readFile(path.join(root, 'trial.fla')));
+    await writeFile(path.join(root, 'packed.zip'), await zip.generateAsync({ type: 'nodebuffer' }));
+    const packed = await browser.read(root, { kind: 'search', search: '甲', file: 'packed.zip' });
+    if (packed?.kind !== 'page' || !packed.items[0]) throw Error('Missing exact ZIP member');
+    const item = packed.items[0];
+    const packedAnchor = { relativePath: item.relativePath, sourceVersion: item.sourceVersion,
+      archiveEntry: item.archiveEntry, libraryItemName: item.libraryItemName };
+    expect(packedAnchor.sourceVersion).toMatch(/^zip:/u);
+    const packedPreview = await browser.read(root, { kind: 'inspect', ...packedAnchor });
+    if (packedPreview?.kind !== 'preview') throw Error('Missing native ZIP preview');
+    expect(await browser.read(root, { kind: 'rehearse', jobId: packedPreview.jobId, previewId: packedPreview.previewId, clip: range }))
+      .toMatchObject({ kind: 'rehearsal', receipt: 'recorded' });
+    const packedReport = await shelf.run(root, { type: 'actor-trials', anchor: packedAnchor }, 'director');
+    if (packedReport.kind !== 'actor-trials') throw Error('Missing ZIP receipt');
+    expect(packedReport.items).toMatchObject([{ version: 'current', outcome: 'rendered' }]);
+    expect(await shelf.run(root, { type: 'actor-trial-feedback', anchor: packedAnchor, id: packedReport.items[0]!.id,
+      note: '确认当前 ZIP 试演记录' }, 'director')).toMatchObject({ items: [{ version: 'current', feedback: [{ note: '确认当前 ZIP 试演记录' }] }] });
+  } finally { await close(); }
+}, 20_000);

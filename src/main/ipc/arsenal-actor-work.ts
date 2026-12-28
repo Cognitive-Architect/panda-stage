@@ -9,7 +9,7 @@ import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import type { ArsenalProjectVerifier } from './arsenal-related-use';
-import { ShelfNotice } from './arsenal-shelf-records';
+import { ShelfNotice, supportsSingleContainerActorProof } from './arsenal-shelf-records';
 
 type Action = Extract<ArsenalShelfAction, { type: 'actor-work' | 'actor-work-bind' | 'actor-work-detach' }>;
 type Select = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
@@ -25,12 +25,7 @@ export async function runActorWork(db: DatabaseSync, directory: string, action: 
   if (anchor.relativePath.split('/').some(part => !part || part === '.' || part === '..' || /[\\:\0]/u.test(part)))
     throw new ShelfNotice('素材路径无效。');
   const requested = path.join(root, anchor.relativePath);
-  // A selected FLA or ZIP member has one pinned container identity. Expanded
-  // XFL bundles instead depend on many independently mutable XML/asset files;
-  // checking the DOMDocument leaf alone cannot prove their final version.
-  const supportsBinding = (/\.fla$/iu.test(anchor.relativePath) && !anchor.archiveEntry &&
-    !anchor.sourceVersion.startsWith('xfl:') && !anchor.sourceVersion.startsWith('zip:')) ||
-    (/\.zip$/iu.test(anchor.relativePath) && !!anchor.archiveEntry && anchor.sourceVersion.startsWith('zip:'));
+  const supportsBinding = supportsSingleContainerActorProof(anchor);
   if (!supportsBinding && action.type === 'actor-work-bind')
     throw new ShelfNotice('展开的 XFL 暂不能固定完整映射版本，请明确选用 FLA 原件。');
   const access = () => allowed(path.resolve(directory)) && allowed(requested);

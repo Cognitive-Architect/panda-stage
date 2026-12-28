@@ -5,6 +5,15 @@ import { openLibraryRoot } from './desktop-automation-library';
 
 // Only fixed user-facing diagnostics may cross the command boundary.
 export class ShelfNotice extends Error {}
+// A selected FLA or exact ZIP member has one pinned container identity.
+// Expanded XFL bundles depend on multiple independently mutable members;
+// checking DOMDocument alone cannot prove their final actor record version.
+export function supportsSingleContainerActorProof(source: { relativePath: string; archiveEntry?: string; sourceVersion: string }): boolean {
+  return (/\.fla$/iu.test(source.relativePath) && !source.archiveEntry &&
+    !source.sourceVersion.startsWith('xfl:') && !source.sourceVersion.startsWith('zip:')) ||
+    (/\.zip$/iu.test(source.relativePath) && !!source.archiveEntry && source.sourceVersion.startsWith('zip:'));
+}
+
 
 // Actor membership is shared by frames, never by similar-looking names or by a replacement file.
 export { shelfSymbolKey as actorKey } from '../../shared/fla-library-api';

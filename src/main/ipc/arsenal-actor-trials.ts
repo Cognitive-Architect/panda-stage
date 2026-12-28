@@ -5,8 +5,8 @@ import { ActorTrialRecordSchema, type ActorTrialRecord, type ArsenalShelfAction 
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
-import { openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
-import { ShelfNotice } from './arsenal-shelf-records';
+import { openLibraryRoot, resolveLibraryContainedMetadata, resolveLibrarySource } from './desktop-automation-library';
+import { ShelfNotice, supportsSingleContainerActorProof } from './arsenal-shelf-records';
 
 type Action = Extract<ArsenalShelfAction, { type: 'actor-trials' | 'actor-trial-feedback' }>;
 const key = (item: Action['anchor']) => JSON.stringify([item.relativePath, item.archiveEntry ?? null, item.libraryItemName]);
@@ -21,6 +21,7 @@ export async function recordActorTrial(db: DatabaseSync, directory: string, sele
   if (!isLibraryDescendant(root, selected.sourcePath)) return false;
   const source = { relativePath: path.relative(root, selected.sourcePath).split(path.sep).join('/'),
     sourceVersion: selected.sourceVersion, archiveEntry: selected.archiveEntry, libraryItemName: selected.libraryItemName };
+  if (!supportsSingleContainerActorProof(source)) return false;
   const resolved = await resolveLibrarySource({ root, ...source, expectedSource: source.sourceVersion }, true, new HashService(), signal);
   signal.throwIfAborted();
   if (resolved.reason || resolved.kind !== 'fla' || resolved.source !== selected.sourcePath ||
@@ -45,17 +46,26 @@ export async function runActorTrials(db: DatabaseSync, directory: string, action
   // No directory scan or decode: inspect only the selected version, and never
   // infer success from a similar filename or actor label.
   const existing = db.prepare('SELECT 1 FROM actor_trials WHERE root=? AND source_key=? LIMIT 1').get(root, key(source));
-  const pin = existing || action.type === 'actor-trial-feedback' ? await resolveLibrarySource({ root, ...source,
-    expectedSource: source.sourceVersion }, true, new HashService(), signal, allowed).catch((error: unknown) => {
+  const supportsProof = supportsSingleContainerActorProof(source);
+  const needsCheck = existing || action.type === 'actor-trial-feedback';
+  const absentOnly = (error: unknown) => {
     // A removed material does not erase previously observed receipts. Other
     // failures (including unsafe symlink traversal and permission errors)
     // must not be interpreted as ordinary absent media.
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
-  }) : undefined;
+  };
+  const candidate = { root, ...source, expectedSource: source.sourceVersion };
+  const pin = supportsProof && needsCheck ? await resolveLibrarySource(candidate, true, new HashService(), signal, allowed).catch(absentOnly) : undefined;
+  // A legacy expanded receipt may still be read, but no implicit bundle
+  // availability/content read or current version proof is attempted.
+  const historical = !supportsProof && needsCheck ? await resolveLibraryContainedMetadata(candidate, allowed).catch(absentOnly) : undefined;
   if (!allowed(path.resolve(directory)) || !allowed(requested) || pin?.reason === 'AGENT_PREVIEW_DISABLED' ||
-      pin && !pin.reason && !allowed(pin.source)) throw new ShelfNotice('当前素材不可读取。');
+      pin && !pin.reason && !allowed(pin.source) || historical?.reason ||
+      historical && (!allowed(historical.source) ||
+        !matchesSelectedSourceSync(requested, selectedSourceVersion(historical.before), historical.source)))
+    throw new ShelfNotice('当前素材不可读取。');
   const digest = pin && !pin.reason && pin.kind === 'fla' &&
     matchesSelectedSourceSync(requested, selectedSourceVersion(pin.before), pin.source)
     ? splitSelectedSourceVersion(pin.selectedVersion).digest : undefined;

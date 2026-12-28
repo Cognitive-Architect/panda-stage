@@ -1,4 +1,5 @@
 import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
@@ -503,8 +504,13 @@ export async function searchDesktopLibrary(
   }
 }
 
-async function resolveLibraryFile(candidate: Preview['candidates'][number], signal: AbortSignal,
-  mayPreview?: (source: string) => boolean) {
+/** Metadata-only containment: used for historical records which cannot
+ * establish a current source proof. Do not probe leaf availability, resolve
+ * its contents, or enumerate another member of a multi-file container. */
+type ContainedMetadataFailure = { reason: 'INVALID_RELATIVE_PATH' | 'AGENT_PREVIEW_DISABLED' };
+type ContainedMetadata = { reason?: never; root: string; source: string; before: BigIntStats };
+export async function resolveLibraryContainedMetadata(candidate: Preview['candidates'][number],
+  mayPreview?: (source: string) => boolean): Promise<ContainedMetadata | ContainedMetadataFailure> {
   const parts = candidate.relativePath.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
     return { reason: 'INVALID_RELATIVE_PATH' } as const;
@@ -522,6 +528,15 @@ async function resolveLibraryFile(candidate: Preview['candidates'][number], sign
   if (mayPreview && !mayPreview(source)) return { reason: 'AGENT_PREVIEW_DISABLED' } as const;
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile() || before.isSymbolicLink()) throw new Error('Source is not a contained file.');
+  return { root, source, before };
+}
+
+async function resolveLibraryFile(candidate: Preview['candidates'][number], signal: AbortSignal,
+  mayPreview?: (source: string) => boolean) {
+  const metadata = await resolveLibraryContainedMetadata(candidate, mayPreview);
+  if (metadata.reason) return { reason: metadata.reason } as const;
+  const { root, before } = metadata;
+  let { source } = metadata;
   const availability = await queryWindowsFileAvailability(source, signal);
   if (availability === 'local') {
     source = await realpath(source);
