@@ -169,6 +169,9 @@ class PersistentWindowsNativeHelper {
     (child.stdout as unknown as { unref?: () => void }).unref?.();
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      // A retired helper may flush stdout after a replacement starts. Only
+      // the active process owns this buffer and the current pending command.
+      if (this.child !== child) return;
       this.buffer += chunk;
       const nl = this.buffer.indexOf('\n');
       if (nl < 0) return;
@@ -188,7 +191,10 @@ class PersistentWindowsNativeHelper {
       }
     });
     const onExit = () => {
-      if (this.child === child) this.child = null;
+      // Likewise, an old process exiting after dispose/restart cannot fail
+      // the unrelated request already sent to its healthy replacement.
+      if (this.child !== child) return;
+      this.child = null;
       if (this.pending) {
         const active = this.pending;
         this.pending = null;

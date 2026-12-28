@@ -80,5 +80,11 @@ it.runIf(process.platform === 'win32')('reports actual local Windows file attrib
     await writeFile(file, 'local');
     await expect(queryWindowsFileAvailability(file)).resolves.toBe('local');
     await expect(queryWindowsFileAvailability(path.join(dir, '缺失.png'))).resolves.toBe('unknown');
+    // A normal missing leaf must not disrupt the next metadata observation.
+    await expect(queryWindowsFileAvailability(file)).resolves.toBe('local');
+    await expect(Promise.all([
+      queryWindowsFileAvailability(path.join(dir, '另一缺失.png')),
+      queryWindowsFileAvailability(file),
+    ])).resolves.toEqual(['unknown', 'local']);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
