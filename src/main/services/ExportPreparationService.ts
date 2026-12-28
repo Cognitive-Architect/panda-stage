@@ -166,7 +166,11 @@ export interface FrozenExportInput {
   /** Private automatic-follow PNG capture. Does not change the full output rectangle. */
   followObservation?: true;
   /** Private to live observation. No paths, rights or pixels cross the public export API. */
-  observationBatch?: { pngs: ReadonlyMap<number, Uint8Array>; onDirectComplete(localShot: boolean): void };
+  observationBatch?: {
+    pngs: ReadonlyMap<number, Uint8Array>;
+    onPng?(frameIndex: number, bytes: Uint8Array): void;
+    onDirectComplete(localShot: boolean): void;
+  };
   candidate: ExportPreparationCandidate;
   media: FrozenExportMedia[];
 }

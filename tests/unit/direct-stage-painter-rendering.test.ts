@@ -68,6 +68,30 @@ it('retains only acknowledged, byte-identical PNG media on the same worker', asy
 });
 
 describe('DirectStagePainter media ownership', () => {
+  it('includes a newly decoded part in the next translucent composite without reloading the first one', () => {
+    const { model, assetId } = singleImageModel();
+    const layer = model.layers[0]!;
+    const part = layer.parts[0]!;
+    const face = { ...part, id: 'face', asset: { ...part.asset, id: IDS.assetChar } };
+    const frame = { ...model, layers: [{ ...layer, render: { ...layer.render, opacity: 0.5 }, parts: [part, face] }] };
+    const local = frameTarget();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext(id: string) { return id === '2d' ? local.ctx : null; }
+    });
+    const painter = new DirectStagePainter();
+    const { canvas } = frameTarget();
+    const bodyImage = bitmap() as unknown as ImageBitmap;
+    const faceImage = bitmap() as unknown as ImageBitmap;
+    const images = new Map([[assetId, bodyImage]]);
+    painter.syncBorrowedAssets(images);
+    painter.paintFrame(canvas, frame);
+    images.set(IDS.assetChar, faceImage);
+    painter.syncBorrowedAssets(images);
+    painter.paintFrame(canvas, frame);
+    expect(local.drawImage.mock.calls.map(([source]) => source)).toContain(faceImage);
+    painter.dispose();
+  });
+
   it('reuses an unchanged URL, then draws the replacement at the same ID and releases the old bitmap', async () => {
     const { model, assetId } = singleImageModel();
     const { canvas, drawImage } = frameTarget();

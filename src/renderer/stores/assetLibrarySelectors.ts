@@ -58,41 +58,69 @@ export const ASSET_LIBRARY_FILTERS = [
   label: string;
 }[];
 
+const zhCollator = new Intl.Collator('zh-CN');
+
+function buildCharacterAssetIds(characters: Project['characters']): Set<string> {
+  const ids = new Set<string>();
+  for (const character of characters) {
+    if (character.mode === 'adaptive-parts') {
+      for (const part of character.parts) {
+        const visualSource = resolveCharacterPartVisualSource(part);
+        if (visualSource.kind === 'image') ids.add(visualSource.assetId);
+      }
+      for (const expression of character.expressions ?? []) {
+        if (expression.assetId) ids.add(expression.assetId);
+      }
+      if (character.mouthOpenAssetId) ids.add(character.mouthOpenAssetId);
+    } else {
+      if (character.baseAssetId) ids.add(character.baseAssetId);
+      if (character.mode === 'composite') ids.add(character.bodyAssetId);
+      for (const expression of character.expressions) {
+        if (expression.assetId) ids.add(expression.assetId);
+      }
+      if (character.mouthOpenAssetId) ids.add(character.mouthOpenAssetId);
+    }
+  }
+  return ids;
+}
+
 export function assetCategory(
   project: Project,
   asset: Asset,
 ): AssetLibraryCategory {
   if (asset.kind === 'audio') return 'audio';
-  const characterAssetIds = new Set(
-    project.characters.flatMap((character) =>
-      character.mode === 'adaptive-parts'
-        ? [
-            ...character.parts.flatMap((part) => {
-              const visualSource = resolveCharacterPartVisualSource(part);
-              return visualSource.kind === 'image' ? [visualSource.assetId] : [];
-            }),
-            ...(character.expressions ?? []).flatMap((expression) =>
-              expression.assetId ? [expression.assetId] : [],
-            ),
-            ...(character.mouthOpenAssetId ? [character.mouthOpenAssetId] : []),
-          ]
-        : [
-            character.baseAssetId,
-            ...(character.mode === 'composite' ? [character.bodyAssetId] : []),
-            ...character.expressions.map((expression) => expression.assetId),
-            ...(character.mouthOpenAssetId
-              ? [character.mouthOpenAssetId]
-              : []),
-          ],
-    ),
-  );
-  return characterAssetIds.has(asset.id) ? 'character' : 'background';
+  return buildCharacterAssetIds(project.characters).has(asset.id) ? 'character' : 'background';
 }
 
-export function selectAssetLibraryEntries(
-  project: Project,
-  category: AssetLibraryFilter,
-): AssetLibraryEntry[] {
+interface AllEntriesCacheEntry {
+  readonly assetsLen: number;
+  readonly animations: Project['animations'];
+  readonly animationsLen: number;
+  readonly characters: Project['characters'];
+  readonly charactersLen: number;
+  readonly dependsOnShots: boolean;
+  readonly shots: Project['shots'];
+  readonly shotsLen: number;
+  readonly entries: AssetLibraryEntry[];
+  readonly itemsAll?: AssetLibraryItem[];
+}
+
+const allEntriesCache = new WeakMap<Project['assets'], AllEntriesCacheEntry>();
+
+function computeAllAssetLibraryEntries(project: Project): AllEntriesCacheEntry {
+  const cached = allEntriesCache.get(project.assets);
+  if (
+    cached &&
+    cached.assetsLen === project.assets.length &&
+    cached.animations === project.animations &&
+    cached.animationsLen === project.animations.length &&
+    cached.characters === project.characters &&
+    cached.charactersLen === project.characters.length &&
+    (!cached.dependsOnShots || (cached.shots === project.shots && cached.shotsLen === project.shots.length))
+  ) {
+    return cached;
+  }
+
   const entries: AssetLibraryEntry[] = [];
   const isolatedFallbackIds = new Set(project.animations.flatMap((animation) =>
     'kind' in animation && animation.kind === 'fla-graphic' && animation.structure
@@ -108,54 +136,60 @@ export function selectAssetLibraryEntries(
         .map((frame) => frame.assetId),
     ),
   );
+  const dependsOnShots = isolatedFallbackIds.size > 0 || sequenceCreatedAssetIds.size > 0;
   const separatelyUsedAssetIds = new Set<string>();
-  for (const character of project.characters) {
-    if (character.mode === 'adaptive-parts') {
-      character.parts.forEach((part) => {
-        const visualSource = resolveCharacterPartVisualSource(part);
-        if (visualSource.kind === 'image') {
-          separatelyUsedAssetIds.add(visualSource.assetId);
+  const characterAssetIds = buildCharacterAssetIds(project.characters);
+  if (dependsOnShots) {
+    for (const character of project.characters) {
+      if (character.mode === 'adaptive-parts') {
+        character.parts.forEach((part) => {
+          const visualSource = resolveCharacterPartVisualSource(part);
+          if (visualSource.kind === 'image') {
+            separatelyUsedAssetIds.add(visualSource.assetId);
+          }
+        });
+        for (const expression of character.expressions ?? []) {
+          if (expression.assetId) separatelyUsedAssetIds.add(expression.assetId);
         }
-      });
-      for (const expression of character.expressions ?? []) {
+        if (character.mouthOpenAssetId) {
+          separatelyUsedAssetIds.add(character.mouthOpenAssetId);
+        }
+        continue;
+      }
+      if (character.baseAssetId) separatelyUsedAssetIds.add(character.baseAssetId);
+      if (character.mode === 'composite') {
+        separatelyUsedAssetIds.add(character.bodyAssetId);
+        if (character.head) separatelyUsedAssetIds.add(character.head.assetId);
+      }
+      for (const expression of character.expressions) {
         if (expression.assetId) separatelyUsedAssetIds.add(expression.assetId);
       }
       if (character.mouthOpenAssetId) {
         separatelyUsedAssetIds.add(character.mouthOpenAssetId);
       }
-      continue;
     }
-    if (character.baseAssetId) separatelyUsedAssetIds.add(character.baseAssetId);
-    if (character.mode === 'composite') {
-      separatelyUsedAssetIds.add(character.bodyAssetId);
-      if (character.head) separatelyUsedAssetIds.add(character.head.assetId);
-    }
-    for (const expression of character.expressions) {
-      if (expression.assetId) separatelyUsedAssetIds.add(expression.assetId);
-    }
-    if (character.mouthOpenAssetId) {
-      separatelyUsedAssetIds.add(character.mouthOpenAssetId);
-    }
-  }
-  for (const shot of project.shots) {
-    for (const layer of shot.layers) {
-      if (layer.source.kind === 'asset') {
-        separatelyUsedAssetIds.add(layer.source.assetId);
+    for (const shot of project.shots) {
+      for (const layer of shot.layers) {
+        if (layer.source.kind === 'asset') {
+          separatelyUsedAssetIds.add(layer.source.assetId);
+        }
       }
     }
   }
   for (const asset of project.assets) {
     if (asset.kind === 'image' && asset.flaGraphicFrame) continue;
-    if (isolatedFallbackIds.has(asset.id) && !separatelyUsedAssetIds.has(asset.id)) continue;
-    if (
-      asset.kind === 'image' &&
-      sequenceCreatedAssetIds.has(asset.id) &&
-      !separatelyUsedAssetIds.has(asset.id)
-    ) {
-      continue;
+    if (dependsOnShots) {
+      if (isolatedFallbackIds.has(asset.id) && !separatelyUsedAssetIds.has(asset.id)) continue;
+      if (
+        asset.kind === 'image' &&
+        sequenceCreatedAssetIds.has(asset.id) &&
+        !separatelyUsedAssetIds.has(asset.id)
+      ) {
+        continue;
+      }
     }
-    const resolvedCategory = assetCategory(project, asset);
-    if (category !== 'all' && resolvedCategory !== category) continue;
+    const resolvedCategory: AssetLibraryCategory =
+      asset.kind === 'audio' ? 'audio' : characterAssetIds.has(asset.id) ? 'character' : 'background';
     if (resolvedCategory === 'audio') {
       entries.push({
         id: `audio:${asset.id}`,
@@ -248,23 +282,45 @@ export function selectAssetLibraryEntries(
       },
     });
   }
-  return entries.sort((left, right) => {
-    const byAsset = left.asset.name.localeCompare(
-      right.asset.name,
-      'zh-CN',
-    );
-    return byAsset || left.contextLabel.localeCompare(
-      right.contextLabel,
-      'zh-CN',
-    );
+  entries.sort((left, right) => {
+    const byAsset = zhCollator.compare(left.asset.name, right.asset.name);
+    return byAsset || zhCollator.compare(left.contextLabel, right.contextLabel);
   });
+  const record: AllEntriesCacheEntry = {
+    assetsLen: project.assets.length,
+    animations: project.animations,
+    animationsLen: project.animations.length,
+    characters: project.characters,
+    charactersLen: project.characters.length,
+    dependsOnShots,
+    shots: project.shots,
+    shotsLen: project.shots.length,
+    entries,
+  };
+  allEntriesCache.set(project.assets, record);
+  return record;
+}
+
+export function selectAssetLibraryEntries(
+  project: Project,
+  category: AssetLibraryFilter,
+): AssetLibraryEntry[] {
+  const all = computeAllAssetLibraryEntries(project).entries;
+  if (category === 'all') return all;
+  if (category === 'animation') return [];
+  return all.filter((entry) => entry.category === category);
 }
 
 export function selectAssetLibraryItems(
   project: Project,
   category: AssetLibraryFilter,
 ): AssetLibraryItem[] {
-  const items: AssetLibraryItem[] = selectAssetLibraryEntries(project, category)
+  const cached = computeAllAssetLibraryEntries(project);
+  if (category === 'all' && cached.itemsAll) return cached.itemsAll;
+  const entries = category === 'all' ? cached.entries
+    : category === 'animation' ? []
+    : cached.entries.filter((entry) => entry.category === category);
+  const items: AssetLibraryItem[] = entries
     .map((entry) => ({ kind: 'asset', id: entry.id, entry }));
   if (category === 'all' || category === 'animation') {
     items.push(...project.animations.map((animation) => ({
@@ -275,9 +331,13 @@ export function selectAssetLibraryItems(
   }
   const itemName = (item: AssetLibraryItem): string =>
     item.kind === 'animation' ? item.animation.name : item.entry.asset.name;
-  return items.sort((left, right) =>
-    itemName(left).localeCompare(itemName(right), 'zh-CN') || left.id.localeCompare(right.id),
+  items.sort((left, right) =>
+    zhCollator.compare(itemName(left), itemName(right)) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
   );
+  if (category === 'all') {
+    (cached as { itemsAll?: AssetLibraryItem[] }).itemsAll = items;
+  }
+  return items;
 }
 
 export function assetCategoryCounts(

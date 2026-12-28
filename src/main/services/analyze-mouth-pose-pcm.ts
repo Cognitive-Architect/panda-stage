@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { MOUTH_POSE_SAMPLE_RATE, type MouthPoseAnalysisResponse } from '../../shared/mouth-pose-analysis-api';
 
 type Segment = NonNullable<MouthPoseAnalysisResponse>[number];
@@ -31,7 +32,10 @@ function formant(samples: Float32Array, frequencies: readonly number[]) {
 }
 
 /** Acoustic draft inspired by AniCraft's bounded energy + formant approach. */
-export function analyzeMouthPosePcm(pcm: Buffer, durationMs: number): NonNullable<MouthPoseAnalysisResponse> {
+export async function analyzeMouthPosePcm(
+  pcm: Buffer, durationMs: number, signal?: AbortSignal,
+): Promise<NonNullable<MouthPoseAnalysisResponse>> {
+  signal?.throwIfAborted();
   const frameCount = Math.ceil(durationMs / FRAME_MS);
   const count = Math.min(Math.floor(pcm.length / 2), frameCount * FRAME_SAMPLES);
   const levels = new Float32Array(frameCount);
@@ -48,6 +52,8 @@ export function analyzeMouthPosePcm(pcm: Buffer, durationMs: number): NonNullabl
   const scratch = new Float32Array(FRAME_SAMPLES);
   const states: Segment['category'][] = [];
   for (let frame = 0; frame < frameCount; frame += 1) {
+    // Keep one peak and smoothing pass across the whole clip, yielding during formant analysis.
+    if (frame && frame % 64 === 0) await setImmediate(undefined, { signal });
     if (levels[frame]! <= silence) {
       states.push('rest');
       continue;
@@ -62,7 +68,8 @@ export function analyzeMouthPosePcm(pcm: Buffer, durationMs: number): NonNullabl
       states.push('closed');
     } else if (high.frequency >= 1_700 && high.power > low.power * 0.04) {
       states.push('wide');
-    } else if (low.frequency < 520 && high.frequency <= 1_300) {
+    } else if (low.frequency < 520 && (high.frequency <= 1_300 || high.power < low.power * 1e-8)) {
+      // Below -80 dB relative to F1, a pure tone's apparent F2 is resampling noise.
       states.push('round');
     } else {
       states.push('open');

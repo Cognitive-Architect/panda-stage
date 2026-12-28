@@ -24,8 +24,8 @@ export function useAssetBrowserSelection<Id extends string>(projectIdentity: str
   const visible = useMemo(() => new Set(orderedIds), [orderedIds]);
   const available = (id: Id | null | undefined): id is Id => id != null && visible.has(id);
   const current = selection?.projectIdentity === projectIdentity ? selection : null;
-  const ids = current ? eligibleSelectionIds(current.ids, visible) : [];
-  const selectedIds = new Set(ids);
+  const ids = useMemo(() => current ? eligibleSelectionIds(current.ids, visible) : [], [current, visible]);
+  const selectedIds = useMemo(() => new Set(ids), [ids]);
   const focusedId = available(current?.focused) ? current.focused : ids.at(-1) ?? null;
   const anchor = available(current?.anchor) ? current.anchor : focusedId;
 

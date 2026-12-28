@@ -9,7 +9,7 @@ describe('EditorProjectStore', () => {
     const store = new EditorProjectStore();
     const project = migrateProject(exampleProject);
     store.open('D:/capture.pandastage', project);
-    const view = vi.fn();
+    const view = vi.fn(store.isPresentingBatch);
     const off = store.subscribePresentation(view);
     vi.useFakeTimers();
     vi.stubGlobal('window', { document: { hidden: false }, setTimeout, clearTimeout,
@@ -37,11 +37,25 @@ describe('EditorProjectStore', () => {
       edit('plain');
       await vi.advanceTimersByTimeAsync(20);
       expect(view).toHaveBeenCalledTimes(4);
+      expect(view).toHaveLastReturnedWith(false);
       await vi.advanceTimersByTimeAsync(100);
       edit('spaced capture');
       store.trackSnapshotSync(Promise.resolve());
       await vi.advanceTimersByTimeAsync(20);
       expect(view).toHaveBeenCalledTimes(5);
+      for (const name of ['seven', 'eight', 'nine']) {
+        edit(name);
+        store.trackSnapshotSync(Promise.resolve());
+        await vi.advanceTimersByTimeAsync(18);
+      }
+      const latest = store.getSnapshot()!;
+      store.flushPresentationAfterCapture(latest);
+      expect(view).toHaveBeenCalledTimes(6);
+      expect(store.isPresentingBatch()).toBe(true);
+      await Promise.resolve();
+      expect(store.isPresentingBatch()).toBe(false);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(view).toHaveBeenCalledTimes(6);
     } finally {
       store.flushPresentation();
       off();

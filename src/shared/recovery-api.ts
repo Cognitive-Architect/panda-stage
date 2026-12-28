@@ -122,10 +122,14 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   dirty: z.boolean(),
   updatedAt: IsoDateTimeSchema,
   editingContext: RecoveryEditingContextSchema.optional(),
-  replacements: z.array(z.strictObject({
+  replacements: z.array(z.union([z.strictObject({
+    index: z.number().int().nonnegative(),
+    shotId: z.uuid(),
+    offsets: z.array(z.number().finite()).min(1).max(4096),
+  }), z.strictObject({
     index: z.number().int().nonnegative(),
     shot: ShotSchema,
-  })).max(AUTOSAVE_MAX_SHOT_REPLACEMENTS),
+  })])).max(AUTOSAVE_MAX_SHOT_REPLACEMENTS),
 });
 
 export const AutosaveStopRequestSchema = z

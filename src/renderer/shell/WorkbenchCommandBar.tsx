@@ -73,6 +73,11 @@ function CommandMenu({ label, children, testId, triggerRef }: {
   </Menu.Root>;
 }
 
+function WorkbenchPlayheadReadout(): React.JSX.Element {
+  const currentTimeMs = useTimelineCurrentTime();
+  return <output aria-label="播放头位置">{formatTimecode(currentTimeMs)}</output>;
+}
+
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
@@ -91,7 +96,6 @@ export function WorkbenchCommandBar({
   const {
     history, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
   } = useHistoryCommands(blocked);
-  const currentTimeMs = useTimelineCurrentTime();
   const saveTitle = saveState === 'saving' ? '保存中' : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
   const exportLabel = exportBusy || exportOpen ? '显示导出任务' : ({
     mp4: '导出视频', webm: '导出 WebM', gif: '导出 GIF',
@@ -202,7 +206,7 @@ export function WorkbenchCommandBar({
           icon={<DecorativeIcon icon={preparing ? LoaderCircle : playing ? Pause : Play} />}
           disabled={playbackDisabled} onClick={onPlaybackToggle ?? onPreview} aria-pressed={playing} aria-busy={preparing}
           data-playback-status={playbackStatus} data-task4-core="product-preview" data-testid="quick-action-play" />
-        <output aria-label="播放头位置">{formatTimecode(currentTimeMs)}</output>
+        <WorkbenchPlayheadReadout />
       </div>
       <div className="workbench-command-output">
         <IconButton variant="secondary" aria-label={saveTitle} title={saveState === 'saved' ? '保存项目（已保存）' : saveTitle} data-task4-core="save-project" aria-busy={saveState === 'saving'}

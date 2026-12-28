@@ -595,15 +595,254 @@ export const PngOffsetRequestSchema = z.object({
 export type PngOffsetRequest = z.infer<typeof PngOffsetRequestSchema>;
 export type PngBatchMessage = ExportEncodePngBatchRequest | PngOffsetRequest;
 
-export function mapPngOffsets(project: Project, map: (value: number) => number): Project {
-  return { ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
+function sameExactValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameExactValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (!sameExactValue(aRec[key], bRec[key])) return false;
+  }
+  return true;
+}
+
+function sameOffsetTrack(
+  aTrack: NonNullable<Project['shots'][number]['layers'][number]['shotMotion']>['tracks'][number],
+  bTrack: NonNullable<Project['shots'][number]['layers'][number]['shotMotion']>['tracks'][number],
+  layerId: string,
+  offsets?: number[],
+): boolean {
+  const isOffset =
+    aTrack.target.kind === 'layer' &&
+    aTrack.target.layerId === layerId &&
+    (aTrack.property === 'transform.offsetX' || aTrack.property === 'transform.offsetY');
+  if (!isOffset) return sameExactValue(aTrack, bTrack);
+  if (aTrack === bTrack) {
+    if (offsets) for (const key of bTrack.keys) offsets.push(key.value);
+    return true;
+  }
+  const aRec = aTrack as Record<string, unknown>;
+  const bRec = bTrack as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  if (aKeys.length !== Object.keys(bRec).length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (key === 'keys') continue;
+    if (!sameExactValue(aRec[key], bRec[key])) return false;
+  }
+  if (aTrack.keys.length !== bTrack.keys.length) return false;
+  for (let i = 0; i < aTrack.keys.length; i++) {
+    const aKey = aTrack.keys[i]!;
+    const bKey = bTrack.keys[i]!;
+    if (typeof bKey.value !== 'number' || !Number.isFinite(bKey.value)) return false;
+    if (aKey !== bKey) {
+      const ak = aKey as Record<string, unknown>;
+      const bk = bKey as Record<string, unknown>;
+      const akNames = Object.keys(ak);
+      if (akNames.length !== Object.keys(bk).length) return false;
+      for (const name of akNames) {
+        if (!Object.prototype.hasOwnProperty.call(bk, name)) return false;
+        if (name === 'value') continue;
+        if (!sameExactValue(ak[name], bk[name])) return false;
+      }
+    }
+    if (offsets) offsets.push(bKey.value);
+  }
+  return true;
+}
+
+function sameLayerExceptOffsets(
+  aLayer: Project['shots'][number]['layers'][number],
+  bLayer: Project['shots'][number]['layers'][number],
+  offsets?: number[],
+): boolean {
+  if (aLayer === bLayer) {
+    if (offsets) {
+      const motion = bLayer.shotMotion;
+      if (motion && !motion.graphicBasis && !motion.adaptiveBasis) {
+        for (const track of motion.tracks) {
+          if (track.target.kind === 'layer' && track.target.layerId === bLayer.id &&
+              (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')) {
+            for (const key of track.keys) offsets.push(key.value);
+          }
+        }
+      }
+    }
+    return true;
+  }
+  const aRec = aLayer as Record<string, unknown>;
+  const bRec = bLayer as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  if (aKeys.length !== Object.keys(bRec).length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (key === 'shotMotion') continue;
+    if (!sameExactValue(aRec[key], bRec[key])) return false;
+  }
+  const aMotion = aLayer.shotMotion;
+  const bMotion = bLayer.shotMotion;
+  if (!aMotion || !bMotion) return aMotion === bMotion;
+  if (aMotion.graphicBasis || aMotion.adaptiveBasis || bMotion.graphicBasis || bMotion.adaptiveBasis) {
+    return sameExactValue(aMotion, bMotion);
+  }
+  const amRec = aMotion as Record<string, unknown>;
+  const bmRec = bMotion as Record<string, unknown>;
+  const amKeys = Object.keys(amRec);
+  if (amKeys.length !== Object.keys(bmRec).length) return false;
+  for (const key of amKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bmRec, key)) return false;
+    if (key === 'tracks') continue;
+    if (!sameExactValue(amRec[key], bmRec[key])) return false;
+  }
+  if (aMotion.tracks.length !== bMotion.tracks.length) return false;
+  for (let i = 0; i < aMotion.tracks.length; i++) {
+    if (!sameOffsetTrack(aMotion.tracks[i]!, bMotion.tracks[i]!, bLayer.id, offsets)) return false;
+  }
+  return true;
+}
+
+export function sameShotExceptOffsets(
+  aShot: Project['shots'][number],
+  bShot: Project['shots'][number],
+  offsets?: number[],
+): boolean {
+  if (aShot === bShot) {
+    if (offsets) {
+      for (const layer of bShot.layers) sameLayerExceptOffsets(layer, layer, offsets);
+    }
+    return true;
+  }
+  const aRec = aShot as Record<string, unknown>;
+  const bRec = bShot as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  if (aKeys.length !== Object.keys(bRec).length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (key === 'layers') continue;
+    if (!sameExactValue(aRec[key], bRec[key])) return false;
+  }
+  if (aShot.layers.length !== bShot.layers.length) return false;
+  for (let i = 0; i < aShot.layers.length; i++) {
+    if (!sameLayerExceptOffsets(aShot.layers[i]!, bShot.layers[i]!, offsets)) return false;
+  }
+  return true;
+}
+
+/**
+ * Reference-short-circuited structural check matching `mapPngOffsets(..., () => 0)`
+ * + deep equality without cloning untouched shots, assets, or layers.
+ * When `shotId` is provided, only that shot may differ in offset key values.
+ */
+export function sameProjectExceptShotOffsets(
+  before: Project,
+  after: Project,
+  shotId?: string,
+  offsets?: number[],
+): boolean {
+  if (before === after) {
+    if (offsets) {
+      for (const shot of after.shots) {
+        if (shotId === undefined || shot.id === shotId) sameShotExceptOffsets(shot, shot, offsets);
+      }
+    }
+    return true;
+  }
+  const aRec = before as Record<string, unknown>;
+  const bRec = after as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  if (aKeys.length !== Object.keys(bRec).length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (key === 'shots') continue;
+    if (!sameExactValue(aRec[key], bRec[key])) return false;
+  }
+  if (before.shots.length !== after.shots.length) return false;
+  for (let i = 0; i < before.shots.length; i++) {
+    const aShot = before.shots[i]!;
+    const bShot = after.shots[i]!;
+    const allowOffsets = shotId === undefined || (aShot.id === shotId && bShot.id === shotId);
+    if (allowOffsets) {
+      if (!sameShotExceptOffsets(aShot, bShot, offsets)) return false;
+    } else if (!sameExactValue(aShot, bShot)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function extractPngOffsetContinuation(
+  previous: ExportEncodePngBatchRequest | undefined,
+  candidate: Omit<ExportEncodePngBatchRequest, 'requestId'>,
+  requestId: string,
+  compareBytes: (a: Uint8Array, b: Uint8Array) => number,
+): PngOffsetRequest | undefined {
+  if (!previous || candidate.frames.length !== 1) return undefined;
+  if (
+    previous.cameraMode !== candidate.cameraMode ||
+    previous.solidClear !== candidate.solidClear ||
+    !sameExactValue(previous.renderSettings, candidate.renderSettings) ||
+    !sameExactValue(previous.dialogueSilence, candidate.dialogueSilence)
+  ) {
+    return undefined;
+  }
+  if (previous.media.length !== candidate.media.length) return undefined;
+  for (let i = 0; i < previous.media.length; i++) {
+    const a = previous.media[i]!;
+    const b = candidate.media[i]!;
+    if (a.assetId !== b.assetId || a.mimeType !== b.mimeType || compareBytes(a.bytes, b.bytes) !== 0) {
+      return undefined;
+    }
+  }
+  const offsets: number[] = [];
+  if (!sameProjectExceptShotOffsets(previous.project, candidate.project, undefined, offsets)) {
+    return undefined;
+  }
+  if (offsets.length > 4096) return undefined;
+  const parsed = PngOffsetRequestSchema.safeParse({
+    previousRequestId: previous.requestId,
+    requestId,
+    jobId: candidate.jobId,
+    frames: candidate.frames,
+    offsets,
+  }, { jitless: true });
+  return parsed.success ? parsed.data : undefined;
+}
+
+export function mapShotOffsets(shot: Shot, map: (value: number) => number): Shot {
+  return { ...shot, layers: shot.layers.map(layer => {
     const motion = layer.shotMotion;
     if (!motion || motion.graphicBasis || motion.adaptiveBasis) return layer;
-    return { ...layer, shotMotion: { ...motion, tracks: motion.tracks.map(track =>
-      track.target.kind === 'layer' && track.target.layerId === layer.id &&
-        (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')
-        ? { ...track, keys: track.keys.map(key => ({ ...key, value: map(key.value) })) } : track) } };
-  }) })) };
+    const tracks = motion.tracks.map(track => {
+      if (track.target.kind !== 'layer' || track.target.layerId !== layer.id ||
+          (track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY')) return track;
+      const keys = track.keys.map(key => {
+        const value = map(key.value);
+        return Object.is(key.value, value) ? key : { ...key, value };
+      });
+      return keys.some((key, i) => key !== track.keys[i]) ? { ...track, keys } : track;
+    });
+    return tracks.some((track, i) => track !== motion.tracks[i])
+      ? { ...layer, shotMotion: { ...motion, tracks } } : layer;
+  }) };
+}
+
+export function mapPngOffsets(project: Project, map: (value: number) => number): Project {
+  return { ...project, shots: project.shots.map(shot => mapShotOffsets(shot, map)) };
 }
 
 export function applyPngOffsets(previous: ExportEncodePngBatchRequest | undefined, update: PngOffsetRequest) {

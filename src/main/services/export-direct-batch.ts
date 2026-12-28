@@ -778,6 +778,7 @@ export async function runDirectPngSequenceBatch(options: {
   readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
   readonly cleanupFrame?: (fileName: string) => Promise<void>;
   readonly observationPngs?: ReadonlyMap<number, Uint8Array>;
+  readonly onObservationPng?: (frameIndex: number, bytes: Uint8Array) => void;
   readonly signal: AbortSignal;
   readonly onProgress?: (completedFrames: number) => void;
 }): Promise<
@@ -856,6 +857,7 @@ export async function runDirectPngSequenceBatch(options: {
           if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
           await writeFrame(entry.fileName, bytes);
           writtenFiles.push(entry.fileName);
+          options.onObservationPng?.(entry.frameIndex, bytes);
           completed++;
         }
       });

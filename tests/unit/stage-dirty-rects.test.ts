@@ -188,6 +188,27 @@ describe('guarded hidden Stage dirty pixels', () => {
 
 
 describe('read-only Product Preview Stage draw ownership', () => {
+  it('draws a coalesced editor change once before the next turn, restoring normal batches on detach', async () => {
+    const { layer, drawFull } = plate();
+    const standard = layer.batchDraw;
+    let coalesced = false;
+    const detach = attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined, () => coalesced);
+    layer.batchDraw();
+    expect(standard).toHaveBeenCalledOnce();
+    coalesced = true;
+    layer.batchDraw();
+    layer.batchDraw();
+    expect(drawFull).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(drawFull).toHaveBeenCalledOnce();
+    expect(standard).toHaveBeenCalledOnce();
+    layer.batchDraw();
+    detach();
+    await Promise.resolve();
+    expect(drawFull).toHaveBeenCalledOnce();
+    expect(layer.batchDraw).toBe(standard);
+  });
+
   it('uses the unchanged Konva scene order with static chrome while leaving ordinary draw and hit ownership alone', () => {
     const label = new SceneNode('Text', { name: 'stage-preview-label', text: 'stage' }, row(7, 5, 17, 7), 4);
     const scene = plate(label);

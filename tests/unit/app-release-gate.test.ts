@@ -14,7 +14,7 @@ vi.mock('../../src/renderer/stage/CanvasStage', () => ({
     evaluatedShot,
     caption,
     onReady,
-  }: Parameters<typeof CanvasStage>[0]) {
+  }: Extract<Parameters<typeof CanvasStage>[0], { preferDirectCanvas?: false }>) {
     // Keep the real frame request, evaluation and subtitle pipeline. The canvas draw/ready
     // boundary is stubbed here; the packaged Gate A verifier compares actual pixel output.
     useLayoutEffect(() => {

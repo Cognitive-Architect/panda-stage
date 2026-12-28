@@ -30,6 +30,10 @@ import {
   mixWavAudioPlanToStereoFloat32,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
+import {
+  decodeWavMouthPosePcm,
+  detectWavSilences,
+} from './wav-audio-analysis';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -981,7 +985,10 @@ export class FFmpegAdapter {
     const outputExt = path.extname(outputPath).toLowerCase();
     if (!this.customRunner && process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO !== '0') {
       const startedInProcess = performance.now();
-      const canMixWav = !videoPath && outputExt === '.wav';
+      // The in-process writer is stereo-only. Observation WAVs must retain
+      // the mono channel layout and gain of an all-mono dialogue mix.
+      const canMixWav = !videoPath && outputExt === '.wav' &&
+        (exactStereo || audioInputs.some(input => input.channels !== 1));
       const canMixAac = Boolean(this.aacEncoder) && audioInputs.length > 0 &&
         (outputExt === '.m4a' || (outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4'))));
       if (canMixWav || canMixAac) {
@@ -1920,10 +1927,45 @@ export class FFmpegAdapter {
     if (result.code !== 0) throw Error('Audio audition failed.');
   }
 
+  get supportsInMemoryWav(): boolean {
+    return !this.customRunner;
+  }
+
+  async decodeMouthPosePcmFromWavBytes(
+    bytes: Uint8Array,
+    startMs: number,
+    durationMs: number,
+    signal: AbortSignal,
+  ): Promise<Buffer | null> {
+    if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
+        durationMs <= 0 || durationMs > MAX_MOUTH_POSE_ANALYSIS_MS) throw new Error('Invalid mouth-pose audio range.');
+    signal.throwIfAborted();
+    if (this.customRunner) return null;
+    try {
+      return await decodeWavMouthPosePcm(bytes, startMs, durationMs, signal);
+    } catch {
+      signal.throwIfAborted();
+      return null;
+    }
+  }
+
   async decodeMouthPosePcm(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal): Promise<void> {
     if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
         durationMs <= 0 || durationMs > MAX_MOUTH_POSE_ANALYSIS_MS) throw new Error('Invalid mouth-pose audio range.');
     signal.throwIfAborted();
+    if (!this.customRunner && path.extname(input).toLowerCase() === '.wav') {
+      try {
+        const bytes = await readFile(path.resolve(input));
+        signal.throwIfAborted();
+        const pcm = await decodeWavMouthPosePcm(bytes, startMs, durationMs, signal);
+        signal.throwIfAborted();
+        await writeFile(output, pcm, { flag: 'wx' });
+        return;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // Fall through to FFmpeg if the file is non-standard or mislabeled.
+      }
+    }
     const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n',
       '-ss', String(startMs / 1000), '-i', input, '-t', String(durationMs / 1000),
       '-map', '0:a:0', '-ac', '1', '-ar', String(MOUTH_POSE_SAMPLE_RATE),
@@ -1936,6 +1978,7 @@ export class FFmpegAdapter {
   async analyzeAudioTiming(
     mediaPath: string,
     signal?: AbortSignal,
+    preloadedWavBytes?: Uint8Array,
   ): Promise<AudioTimingResult> {
     const resolvedMediaPath = path.resolve(mediaPath);
     const args = [
@@ -1953,6 +1996,26 @@ export class FFmpegAdapter {
     ];
     if (signal?.aborted) {
       throw this.cancelledError(this.ffmpegPath, args, null, 'SIGTERM');
+    }
+    if (!this.customRunner && (preloadedWavBytes || path.extname(resolvedMediaPath).toLowerCase() === '.wav')) {
+      try {
+        const bytes = preloadedWavBytes ?? (await readFile(resolvedMediaPath));
+        if (signal?.aborted) {
+          throw this.cancelledError(this.ffmpegPath, args, null, 'SIGTERM');
+        }
+        const analyzed = await detectWavSilences(bytes, undefined, undefined, signal);
+        return {
+          leadingSilenceEndSeconds: analyzed.leadingSilenceEndSeconds,
+          silenceStartsSeconds: analyzed.silenceStartsSeconds,
+          silenceEndsSeconds: analyzed.silenceEndsSeconds,
+          stderr: '',
+        };
+      } catch (error) {
+        if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, null, 'SIGTERM');
+        if (error instanceof FFmpegAdapterError) throw error;
+        if (preloadedWavBytes) throw error;
+        // Fall through to FFmpeg if the .wav file is non-standard or mislabeled.
+      }
     }
     const result = await this.runProcess(this.ffmpegPath, args, { signal });
     if (signal?.aborted) {

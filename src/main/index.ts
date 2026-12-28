@@ -455,6 +455,7 @@ async function initialize(): Promise<void> {
       }
       recordForegroundInteraction();
       await exportService.interruptIdle();
+      await frameObservationJobs?.discardPreparedFrame();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
         : exportService.startFormalExport(input, assertTarget);
@@ -555,6 +556,11 @@ async function initialize(): Promise<void> {
     onSnapshotChange: (root, projectId, instanceId, revision) => {
       idleRendering?.changed(root, projectId, instanceId, revision);
       arsenalForeground.projectChanged(root, projectId, instanceId);
+      // Let the autosave acknowledgement leave first. Speculation is optional.
+      if (instanceId !== null) setImmediate(() => {
+        if (hiddenWindowManager?.getWindow()) void frameObservationJobs?.prepareRecentFrame(root).catch(() => undefined);
+      });
+      else void frameObservationJobs?.discardPreparedFrame();
     },
     coordinator: projectOperationCoordinator,
     onError: (error) => {
