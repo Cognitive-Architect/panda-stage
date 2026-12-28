@@ -107,7 +107,7 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
   const actorReceipt = crypto.randomUUID();
   let priorActors: (string | null)[] = [];
-  const invoke: Invoke = vi.fn(async op => {
+  const invoke: Invoke = vi.fn<Invoke>(async op => {
     if (op.kind === 'agent-access') {
       agentAccess = { ...op.scope, inherited: false };
       return { kind: 'shelf' as const, items: [], next: null, agentAccess };
@@ -620,7 +620,7 @@ it('undoes a mixed actor group through the Main receipt rather than the represen
     decision: 'keep', favorite: false, approved: false, note: '', tags: [],
   }));
   const receipt = crypto.randomUUID();
-  const invoke: Invoke = vi.fn(async operation => {
+  const invoke: Invoke = vi.fn<Invoke>(async operation => {
     if (operation.kind === 'shelf') {
       const action = operation.action;
       if (action.type === 'actor-impact') return { kind: 'shelf', items: [], next: null,

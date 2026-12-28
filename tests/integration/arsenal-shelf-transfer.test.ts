@@ -558,7 +558,7 @@ it('uses the exact source digest and symbol for actor conflicts even after file 
     const second = await keep('same.fla', 'one actor', 1);
     await shelf.run(root, { type: 'edit', id: second, change: { actor: '乙' } }, 'director');
     await utimes(file, new Date(0), new Date(0));
-    const transfer = { type: 'relocate', destination, ids: [second], apply: true } as const;
+    const transfer = { type: 'relocate' as const, destination, ids: [second], apply: true };
     expect(await shelf.transfer(root, transfer)).toMatchObject({ added: 0, conflicts: 1 });
     expect((await list()).items).toMatchObject([{ actor: '甲', frameIndex: 0 }]);
     const other = await keep('same.fla', 'different actor', 1);
