@@ -24,7 +24,8 @@ import './performance-notes-dialog.css';
 
 type HandoffRecipient = { episodeId: string; label: string };
 type Selection = { seriesId: string; episodeId: string; label: string; handoffRecipients?: HandoffRecipient[] };
-type Habit = { key: string; status: string; candidates: Recommendation[]; yielded: { recommendation: Recommendation; reason: string }[] };
+type Habit = { key: string; status: string; candidates: Recommendation[];
+  classifiedHints?: {kind:'genre'|'studio';label:string;usage?:'example'|'counterexample';yielded:boolean;motionAccess:'not-granted'}[]; yielded: { recommendation: Recommendation; reason: string }[] };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
 type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost;
   usageEvidence?: { scope: 'action-resource'; verifiedCount: number; status: 'recorded-checked' | 'partial' | 'not-recorded' } };
@@ -239,7 +240,7 @@ function StyleDecisionControls({ suggestion, episodeId, shotId, disabled, submit
   const [key, setKey] = useState(previous?.habit?.scope.key ?? '');
   const [start, setStart] = useState(previous?.habit ? String(previous.habit.scope.story.start) : '');
   const [end, setEnd] = useState(previous?.habit ? String(previous.habit.scope.story.end) : '');
-  const [target, setTarget] = useState<'shot'|'work'|'series'|'character'>(previous?.habit?.scope.target.kind ?? 'work');
+  const [target, setTarget] = useState<'shot'|'work'|'series'|'character'>(previous?.habit?.scope.target.kind === 'genre' || previous?.habit?.scope.target.kind === 'studio' ? 'work' : previous?.habit?.scope.target.kind ?? 'work');
   const [actor, setActor] = useState(previous?.habit?.scope.target.kind === 'character' ? previous.habit.scope.target.identityId : '');
   const ready = !disabled && !!director.trim() && !!method.trim();
   const scopedReady = ready && !!key.trim() && !!start && !!end && Number.isSafeInteger(Number(start)) &&
@@ -714,6 +715,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           <p>{({ recommended: '适用', exception: '局部例外，保留原习惯', conflict: '同级冲突，需人工处理', unverified: '来源未核对', 'no-applicable': '无适用习惯', 'opening-unverified': '开镜未核对' } as Record<string,string>)[currentRecommendations.habit.status]}</p>
           <ul>{currentRecommendations.habit.candidates.map((row, i) => <li key={i}>{row.approval.note} · {row.sourceDetails?.episodeLabel ?? row.episodeId} · {row.sourceDetails?.shotName} · {row.sourceDetails?.layerName} · {row.sourceDetails?.actionName}
               <details><summary>原记录定位（只读）</summary>{row.resourceRecordId} · 镜头 {row.approval.performance?.shotId} · 图层 {row.approval.performance?.layerId} · 事件 {row.approval.performance?.eventId} · {row.approval.performance?.startMs}–{row.approval.performance?.endMs} ms</details></li>)}
+            {currentRecommendations.habit.classifiedHints?.map((row,i)=><li key={'classified-'+i}>{row.yielded ? '较低范围让位：' : ''}{row.kind==='genre'?'题材':'工作室'}「{row.label}」 · {row.usage==='counterexample'?'避用提示':'获准经验提示'} · 未授原动作或私有依据的读取权</li>)}
             {currentRecommendations.habit.yielded.map((row, i) => <li key={i}>较低范围让位：{row.recommendation.approval.note} · {row.recommendation.sourceDetails?.episodeLabel ?? row.recommendation.episodeId} · {row.recommendation.sourceDetails?.shotName}</li>)}</ul>
         </>}
       </section>

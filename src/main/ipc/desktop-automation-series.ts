@@ -1537,6 +1537,10 @@ export function createDesktopAutomationSeries(options: {
           if ((target.kind === 'shot' || target.kind === 'work') && target.episodeId !== resource.episodeId ||
               target.kind === 'shot' && target.shotId !== reviewed.shotId)
             return reject('Habit local scope must identify the recorded occurrence or its episode.');
+          if ((target.kind === 'genre' || target.kind === 'studio') &&
+              (resource.kind !== 'character-action' || !target.members.every(member => series.episodes.some(ep =>
+                ep.episodeId === member.episodeId && ep.projectId === member.projectId))))
+            return reject('题材或工作室经验须明确列出此系列中已关联且身份一致的作品；不会按名称自动授权。');
           if (target.kind === 'character' && !exactHabitActor(saved.project, series.bindings, resource.episodeId, target.identityId, reviewed))
             return reject('Habit character must be the exact bound actor of the reviewed occurrence.');
         }
@@ -2651,7 +2655,7 @@ export function createDesktopAutomationSeries(options: {
     const habitRows: { rank: number; usage: 'example' | 'counterexample'; verified: boolean; recommendation?: Recommendation }[] = [];
     if (command.habitKey && current && command.openingShotId && storyTime !== undefined && openingResult?.habitCastVerified && openingResult.report.currentSource &&
         openingResult.report.shotId === command.openingShotId) {
-      const context = { episodeId: current.episodeId, shotId: command.openingShotId, storyTime,
+      const context = { episodeId: current.episodeId, projectId: current.projectId, shotId: command.openingShotId, storyTime,
         identityIds: new Set(openingResult.habitIdentityIds) };
       for (const resource of series.resources) for (const approval of approvalsOf(resource)) {
         if (approval.scope.kind !== 'habit' || approval.scope.key !== command.habitKey || !approval.performance) continue;
@@ -2995,14 +2999,29 @@ export function createDesktopAutomationSeries(options: {
       boundIdentityIds = [...new Set(series.bindings.filter(row => row.episodeId === command.episodeId && requested.has(row.identityId))
         .map(row => row.identityId))];
     }
+    // A classified habit is an advisory experience, not a motion handoff.
+    // For a different receiving work expose only the explicitly approved
+    // category and outcome; never the source shot, raw performance pin,
+    // reason/conditions, other recipients or the private record locator.
+    function classifiedHint(row: {recommendation?: Recommendation}, yielded: boolean) {
+      const recommendation=row.recommendation;
+      const scope=recommendation?.approval.scope;
+      if (recommendation && current && recommendation.episodeId!==current.episodeId && scope?.kind==='habit' &&
+          (scope.target.kind==='genre' || scope.target.kind==='studio')) return {
+        kind:scope.target.kind,label:scope.target.label,usage:recommendation.approval.performance?.usage,yielded,
+        motionAccess:'not-granted' as const,
+      };
+    }
     return ok({
       ...(storyEvidenceToken && { storyEvidenceToken, boundIdentityIds }),
       ...(castStyleScope && { castStyle: { scope: castStyleScope, status: castStyleShot ? 'checked' : 'source-unavailable', evidence: castStyleEvidence } }),
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
       ...(habit && { habit: { key: command.habitKey, status: habitContextCurrent ? habit.status : 'opening-unverified',
-        candidates: habit.candidates.map(row => row.recommendation),
-        yielded: habit.lower.map(row => ({ recommendation: row.recommendation, reason: 'higher-scope' })) } }),
+        candidates: habit.candidates.filter(row=>!classifiedHint(row,false)).map(row => row.recommendation),
+        yielded: habit.lower.filter(row=>!classifiedHint(row,true)).map(row => ({ recommendation: row.recommendation, reason: 'higher-scope' })),
+        classifiedHints: [...habit.candidates.flatMap(row=>classifiedHint(row,false) ?? []),
+          ...habit.lower.flatMap(row=>classifiedHint(row,true) ?? [])] } }),
       ...(command.pairContinuity && { pairContinuity: openingResult?.report,
         storyFactScope: 'selected-episode-and-story-time', storyFactsSeparateFromShotObservation: true }),
       facts, resources: visibleResources, ...(command.recommendResources ? {

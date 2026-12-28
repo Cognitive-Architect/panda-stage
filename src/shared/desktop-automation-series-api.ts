@@ -114,6 +114,12 @@ const performanceContext = performanceSelection.extend({
     purpose: label.optional(), motive: z.enum(['intentional', 'constraint']), exception: label.optional(),
   }).optional(),
 }).refine(item => item.startMs < item.endMs, 'Expected a nonempty selected range.');
+// A classified habit never grants access by name or guessed theme. The
+// author explicitly selects the exact linked work identities; additional
+// same-named works or later links do not inherit the approval.
+const classifiedMembers = z.array(z.strictObject({episodeId:id,projectId:id})).min(1).max(16)
+  .refine(rows=>new Set(rows.map(row=>row.episodeId)).size===rows.length &&
+    new Set(rows.map(row=>row.projectId)).size===rows.length,'Select distinct explicit linked works.');
 export const SeriesHabitScopeSchema = z.strictObject({
   kind: z.literal('habit'), key: label, story: SeriesTimeRangeSchema,
   target: z.discriminatedUnion('kind', [
@@ -121,6 +127,8 @@ export const SeriesHabitScopeSchema = z.strictObject({
     z.strictObject({ kind: z.literal('work'), episodeId: id }),
     z.strictObject({ kind: z.literal('character'), identityId: id }),
     z.strictObject({ kind: z.literal('series') }),
+    z.strictObject({ kind:z.literal('genre'), label, members:classifiedMembers }),
+    z.strictObject({ kind:z.literal('studio'), label, members:classifiedMembers }),
   ]),
 });
 export type SeriesHabitScope = z.infer<typeof SeriesHabitScopeSchema>;

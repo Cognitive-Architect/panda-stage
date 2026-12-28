@@ -1799,3 +1799,45 @@ it('borrows only the three actual saved camera spans of the exact approved scene
     availability.mockRestore(); close?.(); editorProjectStore.clear(); await rm(folder, { recursive: true, force: true });
   }
 }, 20_000);
+
+
+it('limits classified habits to exact explicitly selected works without sharing private reasons or restoring a revoked scope', async () => {
+  const folder=await mkdtemp(path.join(tmpdir(),'panda-classified-habits-'));
+  try {
+    const projects=new ProjectService();
+    const sourceRoot=path.join(folder,'source.pandastage'), targetRoot=path.join(folder,'target.pandastage'),
+      otherRoot=path.join(folder,'other.pandastage');
+    const source=await stagePerformance(projects,sourceRoot), target=await stagePerformance(projects,targetRoot), other=await stagePerformance(projects,otherRoot);
+    const userData=path.join(folder,'app');
+    let series=createDesktopAutomationSeries({userData});
+    const send=(command:Spec)=>series({name:'series.continuity',seriesId:'classified',...command});
+    const data=async(command:Spec)=>{const result=await send(command);if(!result.ok)throw Error(result.message);return result.data;};
+    for(const [episodeId,root,project,order] of [['src',sourceRoot,source.staged,1],['target',targetRoot,target.staged,2],['other',otherRoot,other.staged,3]] as const)
+      await data({action:'link-episode',episode:{episodeId,projectId:project.id,projectRoot:root,label:'同名作品',productionOrder:order,story:{start:0,end:200}}});
+    const selection={shotId:IDS.shot,layerId:IDS.layerChar,eventId:source.event.id,startMs:100,endMs:300};
+    await data({action:'save-resource',resource:{id:'recipe',episodeId:'src',resourceId:source.actionId,kind:'character-action',
+      status:'unused-candidate',recordedBy:'Director',suitability:'私人适合度',selection}});
+    const proof=await data({action:'review-performance',resourceRecordId:'recipe'});
+    const scope:import('../../src/shared/desktop-automation-series-api').SeriesHabitScope={kind:'habit',key:'共同节奏',story:{start:0,end:100},
+      target:{kind:'genre',label:'喜剧作品',members:[{episodeId:'target',projectId:target.staged.id}]}};
+    const approve=(scope:import('../../src/shared/desktop-automation-series-api').SeriesHabitScope):Spec=>({action:'approve-resource',resourceRecordId:'recipe',
+      expectedDefinitionHash:String(proof.definitionHash),expectedPerformanceHash:String(proof.performanceHash), approval:{director:'Director',
+        scope,note:'绝不外传的私人理由',performance:{...selection,usage:'example',reasonAuthor:'私有署名',conditions:'未来剧情秘密'}}});
+    expect(await send(approve({...scope,target:{kind:'studio',label:'工作室',members:[{episodeId:'target',projectId:other.staged.id}]}}))).toMatchObject({ok:false});
+    await data(approve(scope));
+    const query=(episodeId:string,storyTime=50)=>data({action:'query',episodeId,openingShotId:IDS.shot,storyTime,habitKey:'共同节奏',recommendResources:true});
+    const matched=await query('target');
+    expect(matched.habit).toMatchObject({status:'recommended',candidates:[],classifiedHints:[{kind:'genre',label:'喜剧作品',usage:'example',yielded:false,motionAccess:'not-granted'}]});
+    expect(JSON.stringify(matched)).not.toMatch(/绝不外传的私人理由|私有署名|未来剧情秘密/u);
+    expect(await query('other')).toMatchObject({habit:{status:'no-applicable',candidates:[],classifiedHints:[]}});
+    expect(await query('target',100)).toMatchObject({habit:{status:'no-applicable',classifiedHints:[]}});
+    expect(await send({action:'prepare-performance-handoff',episodeId:'src',recipientEpisodeId:'target',resourceRecordIds:['recipe'],shareMetadata:true})).toMatchObject({ok:true,data:{packet:null,blocked:['recipe']}});
+    const studio:typeof scope={...scope,target:{kind:'studio',label:'个人工作室',members:[{episodeId:'other',projectId:other.staged.id}]}};
+    await data(approve(studio));
+    expect(await query('other')).toMatchObject({habit:{status:'recommended',classifiedHints:[{kind:'studio',motionAccess:'not-granted'}]}});
+    await data({action:'withdraw-approval',resourceRecordId:'recipe',approvalScope:scope,performanceUsage:'example'});
+    series=createDesktopAutomationSeries({userData});
+    expect(await query('target')).toMatchObject({habit:{status:'no-applicable',classifiedHints:[]}});
+    expect(await query('other')).toMatchObject({habit:{status:'recommended',classifiedHints:[{kind:'studio'}]}});
+  } finally {await rm(folder,{recursive:true,force:true});}
+});
