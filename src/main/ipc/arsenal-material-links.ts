@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalAuthorField, ArsenalMaterialIdentity, ArsenalMaterialResultSchema, type ArsenalRelatedScope, type ArsenalMaterialAction, type ArsenalMaterialFile } from '../../shared/fla-library-api';
+import { ArsenalAuthorField, arsenalDossierFields, ArsenalRelatedUseSchema, ArsenalMaterialIdentity, ArsenalMaterialResultSchema, type ArsenalRelatedScope, type ArsenalMaterialAction, type ArsenalMaterialFile } from '../../shared/fla-library-api';
 import type { z } from 'zod';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { HashService } from '../services/HashService';
@@ -27,6 +27,11 @@ const paired = (source: string, companion: string) => isPairedPreview(source, co
 const identity = ({ relativePath, sourceVersion, archiveEntry }: ArsenalMaterialFile) =>
   JSON.stringify([relativePath, sourceVersion, archiveEntry ?? null]);
 
+function decodeMaterialIdentity(value: unknown) {
+  const [relativePath, sourceVersion, archiveEntry] = JSON.parse(String(value));
+  return ArsenalMaterialIdentity.parse({ relativePath, sourceVersion, ...(archiveEntry ? { archiveEntry } : {}) });
+}
+
 type Saved = { detached: boolean; comparisons: Comparison[] };
 function readStored(db: DatabaseSync, root: string, source: ArsenalMaterialFile, companion: ArsenalMaterialFile,
   sourceDigest: string, companionDigest: string): Saved {
@@ -45,7 +50,8 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
   allowed: (file: string) => boolean, select?: (jobId: string, previewId: string) => MaterialSelection | undefined, exactCompanion?: ArsenalMaterialFile,
   allowedLexically: (file: string) => boolean = allowed,
   relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string, paths: string[]) => Promise<ArsenalRelatedUseProof | undefined> | undefined,
-  mayReadUse?: (projectId: string, paths: string[], local: boolean) => boolean): Promise<Result> {
+  mayReadUse?: (projectId: string, paths: string[], local: boolean) => boolean,
+  enteredBy: 'director' | 'agent' = 'director'): Promise<Result> {
   const signal = new AbortController().signal;
   // All callers reach this only after local-availability and containment checks.
   // Re-read current permissions synchronously before exposing data or writing.
@@ -173,6 +179,99 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
     assertPermitted(action.file);
     return { kind: 'material-description', text };
   }
+  if (action.type === 'material-dossier' || action.type === 'material-dossier-record') {
+    const { anchor, category } = action;
+    const selected = await verify(anchor);
+    if (!identifyLibrarySource(anchor.relativePath).kind) throw new ShelfNotice('请选择正式素材。');
+    const sourceKey = JSON.stringify([anchor.relativePath, anchor.archiveEntry ?? null]);
+    const hasExact = db.prepare('SELECT 1 FROM material_dossiers WHERE root=? AND source=? AND category=? LIMIT 1')
+      .get(root, identity(anchor), category);
+    const sourceDigest = action.type === 'material-dossier-record' || hasExact ? await digest(anchor) : undefined;
+    const fields = arsenalDossierFields[category];
+    type Report = Extract<Result, { kind: 'material-dossier' }>;
+    type Record = NonNullable<Report['fields'][number]['current']>;
+    const rows = () => sourceDigest ? db.prepare('SELECT id,field,record,related_use_id FROM material_dossiers WHERE root=? AND source=? AND source_digest=? AND category=? ORDER BY rowid DESC LIMIT 65')
+      .all(root, identity(anchor), sourceDigest, category) : [];
+    async function useProof(id: string) {
+      if (!sourceDigest) return;
+      const row = db.prepare("SELECT target,target_digest,evidence FROM material_related WHERE id=? AND root=? AND source=? AND source_digest=? AND origin='used' AND rejected=0")
+        .get(id, root, identity(anchor), sourceDigest);
+      if (!row) return;
+      const target = decodeMaterialIdentity(row.target);
+      const use = ArsenalRelatedUseSchema.parse(JSON.parse(String(row.evidence)));
+      const verified = await verify(target);
+      if (!mayReadUse?.(use.projectId, [selected.target, verified.target], true) || await digest(target) !== row.target_digest) return;
+      return { id, target, targetPath: verified.target, version: verified.sourceVersion, projectId: use.projectId };
+    }
+    type Proof = NonNullable<Awaited<ReturnType<typeof useProof>>>;
+    const local = async (file: string) => allowedLexically(file) && await queryWindowsFileAvailability(file, signal) === 'local';
+    function proofCurrent(proof: Proof) {
+      try {
+        return permittedNow(proof.target) &&
+          selectedSourceVersion(lstatSync(proof.targetPath, { bigint: true })) === proof.version &&
+          !!mayReadUse?.(proof.projectId, [selected.target, proof.targetPath], true);
+      } catch { return false; }
+    }
+    function assertSource() {
+      assertPermitted(anchor);
+      if (selectedSourceVersion(lstatSync(selected.target, { bigint: true })) !== selected.sourceVersion)
+        throw new ShelfNotice('素材版本已变化，请重新核对。');
+    }
+    if (action.type === 'material-dossier-record') {
+      const proof = action.relatedUseId ? await useProof(action.relatedUseId).catch(() => undefined) : undefined;
+      if (action.relatedUseId && !proof) throw new ShelfNotice('未找到当前素材确切的已保存共用证明。');
+      if (await digest(anchor) !== sourceDigest) throw new ShelfNotice('素材版本已变化，请重新核对。');
+      const [anchorLocal, proofLocal] = await Promise.all([local(selected.target), proof ? local(proof.targetPath) : false]);
+      if (!anchorLocal || (proof && (!proofLocal || !proofCurrent(proof)))) throw new ShelfNotice('素材或共用证明当前不可读取。');
+      assertSource();
+      const existing = rows();
+      const previous = existing.find(row => row.field === action.entry.field);
+      if (previous?.id !== action.priorId) throw new ShelfNotice('当前档案已变化，请重新读取后纠正。');
+      if (existing.length >= 64) throw new ShelfNotice('当前档案已达记录上限，旧依据仍保留。');
+      const id = randomUUID();
+      const record = { id, entry: action.entry, basis: action.basis, note: action.note, enteredBy, recordedAt: Date.now(),
+        ...(action.priorId && { priorId: action.priorId }) };
+      db.prepare('INSERT INTO material_dossiers(id,root,source_key,source,source_digest,category,field,record,related_use_id) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(id, root, sourceKey, identity(anchor), sourceDigest!, category, action.entry.field, JSON.stringify(record), action.relatedUseId ?? null);
+      return { kind: 'material-dossier-recorded' };
+    }
+    const existing = rows();
+    // Historical proof pointers stay private unless both exact source and
+    // target are still accessible and current. No duplicated project data.
+    const proofs = new Map<string, Proof | undefined>();
+    for (const row of existing) if (row.related_use_id && !proofs.has(String(row.related_use_id))) {
+      const id = String(row.related_use_id);
+      proofs.set(id, await useProof(id).catch(() => undefined));
+    }
+    if (sourceDigest && await digest(anchor) !== sourceDigest) throw new ShelfNotice('素材版本已变化，请重新核对。');
+    const [anchorLocal, ...locals] = await Promise.all([local(selected.target),
+      ...[...proofs.values()].map(proof => proof ? local(proof.targetPath) : false)]);
+    if (!anchorLocal) throw new ShelfNotice('素材当前不可读取。');
+    assertSource();
+    if (rows().map(row => row.id).join(',') !== existing.map(row => row.id).join(',') ||
+        (!sourceDigest && db.prepare('SELECT 1 FROM material_dossiers WHERE root=? AND source=? AND category=? LIMIT 1')
+          .get(root, identity(anchor), category))) throw new ShelfNotice('档案已变化，请重新读取。');
+    const currentProofs = new Set([...proofs.entries()].flatMap(([id, proof], index) =>
+      proof && locals[index] && proofCurrent(proof) ? [id] : []));
+    const records: Record[] = existing.map(row => {
+      const record = JSON.parse(String(row.record));
+      const id = row.related_use_id && String(row.related_use_id);
+      return { ...record, ...(id ? (currentProofs.has(id) ? { relatedUseId: id, useEvidence: 'saved-co-use' }
+        : { useEvidence: 'unavailable' }) : {}) };
+    });
+    const previous = db.prepare('SELECT count(*) AS n FROM material_dossiers WHERE root=? AND source_key=? AND category=? AND (source<>? OR source_digest<>?)')
+      .get(root, sourceKey, category, identity(anchor), sourceDigest ?? '');
+    const previousRows = db.prepare('SELECT source,source_digest,record FROM material_dossiers WHERE root=? AND source_key=? AND category=? AND (source<>? OR source_digest<>?) ORDER BY rowid DESC LIMIT 16')
+      .all(root, sourceKey, category, identity(anchor), sourceDigest ?? '');
+    return ArsenalMaterialResultSchema.parse({ kind: 'material-dossier', category, previousVersionRecords: Number(previous?.n ?? 0),
+      previous: previousRows.map(row => ({ sourceVersion: decodeMaterialIdentity(row.source).sourceVersion,
+        sourceDigest: row.source_digest, record: JSON.parse(String(row.record)) })),
+      fields: fields.map(field => {
+        const history = records.filter(record => record.entry.field === field);
+        const [current, ...older] = history;
+        return { field, status: current?.basis ?? 'unknown', ...(current && { current }), history: older };
+      }) });
+  }
   if (action.type === 'material-related' || action.type === 'material-related-target' ||
       action.type === 'material-related-add' || action.type === 'material-related-reject') {
     const { anchor } = action;
@@ -190,17 +289,13 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
       return { kind: 'material-related-target', target };
     }
     const sourceDigest = await digest(anchor);
-    function decodeTarget(value: unknown) {
-      const [relativePath, sourceVersion, archiveEntry] = JSON.parse(String(value));
-      return ArsenalMaterialIdentity.parse({ relativePath, sourceVersion, ...(archiveEntry ? { archiveEntry } : {}) });
-    }
     const rows = () => db.prepare('SELECT * FROM material_related WHERE root=? AND source=? AND source_digest=? ORDER BY rowid LIMIT 49')
       .all(root, identity(anchor), sourceDigest);
     if (action.type === 'material-related-reject') {
       const row = db.prepare("SELECT * FROM material_related WHERE id=? AND root=? AND source=? AND source_digest=? AND origin='suggestion'")
         .get(action.id, root, identity(anchor), sourceDigest);
       if (!row) throw new ShelfNotice('只可撤回当前版本的推测搭配。');
-      const target = decodeTarget(row.target);
+      const target = decodeMaterialIdentity(row.target);
       const [sourceFinal, targetFinal] = await Promise.all([digest(anchor), digest(target)]);
       if (sourceFinal !== sourceDigest || targetFinal !== row.target_digest) throw new ShelfNotice('素材已变化，请重新核对。');
       assertPermitted(anchor, target);
@@ -277,7 +372,7 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
     const targetMetadata = new Map<string, string>();
     let incomplete = approved.length > 48;
     for (const row of approved.slice(0, 48)) {
-      const target = decodeTarget(row.target);
+      const target = decodeMaterialIdentity(row.target);
       const targetPath = path.join(root, target.relativePath);
       if (!allowedLexically(targetPath)) { incomplete = true; continue; }
       const evidence = JSON.parse(String(row.evidence));

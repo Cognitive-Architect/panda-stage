@@ -18,7 +18,7 @@ import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
   all: '',
@@ -100,6 +100,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           target TEXT NOT NULL, target_digest TEXT NOT NULL, origin TEXT NOT NULL, evidence TEXT NOT NULL,
           rejected INTEGER NOT NULL, UNIQUE(root,source,source_digest,target,target_digest,origin,evidence)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS material_dossiers (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, source TEXT NOT NULL, source_digest TEXT NOT NULL,
+          category TEXT NOT NULL, field TEXT NOT NULL, record TEXT NOT NULL,
+          related_use_id TEXT
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -167,13 +172,14 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
         action.type === 'material-detach' || action.type === 'material-attach' ||
         action.type === 'material-author' || action.type === 'material-author-record' ||
         action.type === 'material-related' || action.type === 'material-related-target' ||
-        action.type === 'material-related-add' || action.type === 'material-related-reject') {
+        action.type === 'material-related-add' || action.type === 'material-related-reject' ||
+        action.type === 'material-dossier' || action.type === 'material-dossier-record') {
       return runMaterialLinks(db, await openLibraryRoot(directory), ArsenalMaterialActionSchema.parse(action),
         file => source === 'director' || (access.canOperate(file, 2) && mayPreview(file)), select, undefined,
         file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)),
         (scope, first, second, files) => (source === 'director' || files.every(file => access.canOperate(file, 4, scope.projectId))) ?
           relatedUse?.(scope, first, second) : undefined,
-        (projectId, files, local) => source === 'director' || (local && files.every(file => access.canOperate(file, 4, projectId))));
+        (projectId, files, local) => source === 'director' || (local && files.every(file => access.canOperate(file, 4, projectId))), source);
     }
     const remembered = path.resolve(directory);
     const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? UNION ALL SELECT 1 FROM taxonomy_mappings WHERE root=? LIMIT 1')

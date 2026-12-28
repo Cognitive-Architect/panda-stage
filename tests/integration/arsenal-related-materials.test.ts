@@ -107,9 +107,26 @@ it('keeps author evidence, rejected suggestions, and actual saved-shot direct me
       expect.objectContaining({ target: other, origin: 'suggestion', reason: '外观类似，待试' }),
       expect.objectContaining({ target: sound, origin: 'used', use: expect.objectContaining({ projectId: saved.id, shotId, sourceAssetId: imageAsset!.id, targetAssetId: audioAsset!.id }) }),
     ]));
+    const usedReceipt = reportAfter.items.find(row => row.origin === 'used')!;
+    const dossier = { type: 'material-dossier-record', anchor, category: 'scene',
+      entry: { field: 'usage', value: '街景共用原画与街声' }, basis: 'trial-reported',
+      note: '人工试演观察；只附同镜头保存共用依据', relatedUseId: usedReceipt.id } as const;
+    await shelf.run(root, dossier, 'director');
+    expect(await shelf.run(root, { type: 'material-dossier', anchor, category: 'scene' }, 'director')).toMatchObject({
+      kind: 'material-dossier', fields: expect.arrayContaining([expect.objectContaining({
+        field: 'usage', status: 'trial-reported', current: expect.objectContaining({
+          enteredBy: 'director', relatedUseId: usedReceipt.id, useEvidence: 'saved-co-use',
+        }),
+      })]),
+    });
     await shelf.setAgentAccess(root, { level: 2 });
     const agent = await shelf.run(root, query, 'agent');
     expect(agent).toMatchObject({ kind: 'material-related', items: expect.not.arrayContaining([expect.objectContaining({ origin: 'used' })]) });
+    const restrictedDossier = await shelf.run(root, { type: 'material-dossier', anchor, category: 'scene' }, 'agent');
+    expect(restrictedDossier).toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({
+      field: 'usage', current: expect.objectContaining({ useEvidence: 'unavailable' }),
+    })]) });
+    expect(JSON.stringify(restrictedDossier)).not.toContain(usedReceipt.id);
     await shelf.setAgentAccess(root, { level: 5 });
     const suggestion = reportAfter.items.find(row => row.origin === 'suggestion')!;
     await shelf.run(root, { type: 'material-related-reject', anchor, id: suggestion.id, rejected: true }, 'director');
