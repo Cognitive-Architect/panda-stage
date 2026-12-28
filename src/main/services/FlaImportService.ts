@@ -33,7 +33,7 @@ import { readFlaEmbeddedVideo } from './fla-native-video';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import {
   FlaPreflightError,
-  preflightFlaBytes,
+  preflightFlaBytesAsync,
   readFlaSourceBytes,
   type FlaPreflightResult,
 } from './fla-import-preflight-service';
@@ -153,14 +153,14 @@ export class FlaImportService {
       const preflightStartedAt = startFlaProfile();
       let preflight: FlaPreflightResult;
       try {
-        preflight = preflightFlaBytes(source.bytes, source.basename, source.sourcePath);
+        preflight = await preflightFlaBytesAsync(source, abortController.signal);
         trace = {
           ...initialTrace(source),
           originalStrictResult: 'pass',
           classifierState: 'STRICT_VALID',
         };
       } catch (error) {
-        if (!(error instanceof FlaPreflightError)) throw error;
+        if (!(error instanceof FlaPreflightError) || abortController.signal.aborted) throw error;
         const library = scope === 'library' && (error.code === 'XML_LIMIT_EXCEEDED' || error.code === 'MALFORMED_ARCHIVE')
           ? await isolateLargeFlaLibrary(source.bytes, abortController.signal) : undefined;
         if (library) {
@@ -172,7 +172,9 @@ export class FlaImportService {
             recoveryReasonCode: 'LARGE_STAGE_LIBRARY_ONLY',
             postNormalizationStrictResult: 'fail',
           };
-          preflight = preflightFlaBytes(library.bytes, source.basename, source.sourcePath);
+          preflight = await preflightFlaBytesAsync({
+            bytes: library.bytes, basename: source.basename, sourcePath: source.sourcePath,
+          }, abortController.signal);
           trace = { ...trace, ingestMode: 'library-only', recoveryApplied: true, postNormalizationStrictResult: 'pass' };
         } else {
           const classification = classifyForFlaRecovery(source.bytes);
@@ -216,12 +218,11 @@ export class FlaImportService {
             // Recovery is permission to try a Panda-owned memory copy only.  The
             // exact same strict production validator must accept that copy before
             // any parser call is allowed.
-            preflight = preflightFlaBytes(
-              normalized.bytes,
-              source.basename,
-              source.sourcePath,
-            );
+            preflight = await preflightFlaBytesAsync({
+              bytes: normalized.bytes, basename: source.basename, sourcePath: source.sourcePath,
+            }, abortController.signal);
           } catch (postError) {
+            if (abortController.signal.aborted) throw postError;
             trace = {
               ...trace,
               postNormalizationStrictResult: 'fail',
@@ -317,11 +318,15 @@ export class FlaImportService {
       }
       return response;
     } catch (error) {
+      if (abortController.signal.aborted) {
+        return errorResponse('USER_CANCELLED', 'FLA inspection was cancelled', { trace });
+      }
       return operationErrorResponse(
         error,
         trace ? { ...trace, parserResult: 'failure' } : undefined,
       );
     } finally {
+      if (active.stage === 'parser' && !this.sessions.has(sessionId)) this.parserWindowManager.cancel(sessionId);
       finishFlaProfile('fla.source.inspect-total', inspectionStartedAt, {
         requestId,
         outcome: this.sessions.has(sessionId) ? 'accepted' : 'failed-or-cancelled',
@@ -459,6 +464,9 @@ export class FlaImportService {
         const result = await start(operationId);
         this.assertSessionCurrent(session);
         return result;
+      } catch (error) {
+        this.parserWindowManager.cancel(session.sessionId);
+        throw error;
       } finally {
         delete session.activeOperationId;
       }
@@ -486,7 +494,7 @@ export class FlaImportService {
           source: session.workerSource,
           bitmap,
           allowHrefLeafFallback,
-        });
+        }, session.sessionId);
         this.assertSessionCurrent(session);
         if (media.id !== mediaId || bitmapSourceKey(media) !== bitmapSourceKey(entry) ||
             media.width !== media.payload.width || media.height !== media.payload.height ||
@@ -512,8 +520,8 @@ export class FlaImportService {
     }
   }
 
-  private async decodeCompatibility(source: InspectionSession['workerSource'], sessionId: string) {
-    const decoded = await this.parserWindowManager.inspect({ sessionId, mode: 'raster-compatibility', source });
+  private async decodeCompatibility(source: InspectionSession['workerSource'], sessionId: string, inspectionId = sessionId) {
+    const decoded = await this.parserWindowManager.inspect({ sessionId, mode: 'raster-compatibility', source }, inspectionId);
     if (decoded.source.sha256 !== source.sha256 || decoded.source.byteLength !== source.byteLength ||
         decoded.source.basename !== source.basename) {
       throw new FlaParserOperationError('PARSER_CRASH', 'FLA parser returned a source identity mismatch');
@@ -526,13 +534,19 @@ export class FlaImportService {
     return this.runParser(async () => {
       signal.throwIfAborted();
       if (this.active) return [];
-      const { bytes, byteLength, basename, sha256, containsActionScript } = preflightFlaBytes(input, name);
+      const { bytes, byteLength, basename, sha256, containsActionScript } =
+        await preflightFlaBytesAsync({ bytes: input, basename: name }, signal);
+      signal.throwIfAborted();
+      if (this.active) return [];
       const id = randomUUID();
       const cancel = () => this.parserWindowManager.cancel(id);
       signal.addEventListener('abort', cancel, { once: true });
       try {
         return await this.decodeCompatibility({ bytes, byteLength, basename, sha256, containsActionScript }, id);
-      } finally { signal.removeEventListener('abort', cancel); }
+      } finally {
+        signal.removeEventListener('abort', cancel);
+        cancel();
+      }
     });
   }
 
@@ -542,7 +556,7 @@ export class FlaImportService {
     const { ir: catalog, workerSource } = session;
     if (catalog.media.length === 0) return [];
     const load = session.mediaLoad ??= this.runSessionParser(session, async (operationId) => {
-      const decoded = await this.decodeCompatibility(workerSource, operationId);
+      const decoded = await this.decodeCompatibility(workerSource, operationId, session.sessionId);
       const byReference = new Map(decoded.map((media) => [bitmapSourceKey(media), media]));
       return catalog.media.flatMap((entry) => {
         const item = byReference.get(bitmapSourceKey(entry));
@@ -562,7 +576,7 @@ export class FlaImportService {
   releaseSession(sessionId: string): void {
     const session = this.sessions.get(sessionId);
     if (!session || !this.sessions.delete(sessionId)) return;
-    if (session.activeOperationId) this.parserWindowManager.cancel(session.activeOperationId);
+    this.parserWindowManager.cancel(session.activeOperationId ?? sessionId);
     session.hydratedMedia.clear();
     delete session.mediaLoad;
     for (const listener of [...this.sessionReleasedListeners]) {

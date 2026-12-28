@@ -24,7 +24,7 @@ export interface FlaParserWindowManagerTiming {
   readyTimeoutMs: number;
   parserWallTimeMs: number;
   noProgressWatchdogMs: number;
-  cancelGraceMs: number;
+  idleTimeoutMs: number;
 }
 
 export interface FlaParserWindowFactory {
@@ -35,7 +35,7 @@ const DEFAULT_TIMING: FlaParserWindowManagerTiming = {
   readyTimeoutMs: 10_000,
   parserWallTimeMs: FLA_IMPORT_LIMITS.parserWallTimeMs,
   noProgressWatchdogMs: FLA_IMPORT_LIMITS.noProgressWatchdogMs,
-  cancelGraceMs: FLA_IMPORT_LIMITS.cancelGraceMs,
+  idleTimeoutMs: 10_000,
 };
 
 const DEFAULT_WINDOW_FACTORY: FlaParserWindowFactory = {
@@ -59,9 +59,7 @@ interface ActiveParse {
   reject: (error: FlaParserOperationError) => void;
   wallTimer: NodeJS.Timeout;
   watchdogTimer: NodeJS.Timeout;
-  destroyTimer: NodeJS.Timeout | null;
   settled: boolean;
-  cancelRequested: boolean;
 }
 
 function operationError(code: FlaImportErrorCode, message: string): FlaParserOperationError {
@@ -77,7 +75,9 @@ export class FlaParserWindowManager {
   private readyReject: ((error: Error) => void) | null = null;
   private readyTimer: NodeJS.Timeout | null = null;
   private active: ActiveParse | null = null;
-  private readonly cancelledSessionIds = new Set<string>();
+  private idleTimer: NodeJS.Timeout | null = null;
+  private inspectionId: string | null = null;
+  private starting: FlaWorkerStartRequest | null = null;
 
   constructor(
     timing: Partial<FlaParserWindowManagerTiming> = {},
@@ -103,33 +103,37 @@ export class FlaParserWindowManager {
     };
   }
 
-  async inspect(request: FlaWorkerInspectionRequest): Promise<FlaInspectionIR> {
-    const result = await this.run(request);
+  async inspect(request: FlaWorkerInspectionRequest, inspectionId = request.sessionId): Promise<FlaInspectionIR> {
+    const result = await this.run(request, inspectionId);
     if ('ir' in result) return result.ir;
     throw operationError('PARSER_CRASH', 'Expected an FLA inspection result');
   }
 
-  async hydrate(request: FlaWorkerHydrateRequest): Promise<FlaBitmapMedia> {
-    const result = await this.run(request);
+  async hydrate(request: FlaWorkerHydrateRequest, inspectionId = request.sessionId): Promise<FlaBitmapMedia> {
+    const result = await this.run(request, inspectionId);
     if ('media' in result) return result.media;
     throw operationError('PARSER_CRASH', 'Expected a hydrated FLA bitmap');
   }
 
-  private async run(request: FlaWorkerStartRequest): Promise<FlaWorkerResult> {
-    if (this.active?.settled) {
-      // A replacement inspection can arrive during the cancelled parse grace period.
-      if (this.active.destroyTimer) clearTimeout(this.active.destroyTimer);
-      this.active = null;
-      this.destroyWindow();
-    }
-    if (this.active) {
+  private async run(request: FlaWorkerStartRequest, inspectionId: string): Promise<FlaWorkerResult> {
+    if (this.active || this.starting) {
       throw operationError('PARSER_CRASH', 'The FLA parser worker is busy');
     }
-    this.cancelledSessionIds.delete(request.sessionId);
-    const window = await this.create();
-    if (this.cancelledSessionIds.delete(request.sessionId)) {
-      this.destroyWindow();
-      throw operationError('USER_CANCELLED', 'FLA inspection was cancelled');
+    // Only Main knows the inspection owner. Worker messages keep unique operation IDs.
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (this.inspectionId !== inspectionId) this.destroyWindow();
+    this.inspectionId = inspectionId;
+    this.starting = request;
+    let window: BrowserWindow;
+    try {
+      window = await this.create();
+      if (window !== this.getWindow()) throw operationError('PARSER_CRASH', 'FLA parser worker closed');
+    } catch (error) {
+      if (this.starting !== request) throw operationError('USER_CANCELLED', 'FLA inspection was cancelled');
+      throw error;
+    } finally {
+      if (this.starting === request) this.starting = null;
     }
     const promise = new Promise<FlaWorkerResult>((resolve, reject) => {
       const active: ActiveParse = {
@@ -151,32 +155,27 @@ export class FlaParserWindowManager {
             'FLA parser made no progress within the watchdog window',
           );
         }, this.timing.noProgressWatchdogMs),
-        destroyTimer: null,
         settled: false,
-        cancelRequested: false,
       };
       this.active = active;
-      if (this.cancelledSessionIds.delete(request.sessionId)) {
-        this.requestTermination(active, 'USER_CANCELLED', 'FLA inspection was cancelled');
-        return;
+      try {
+        window.webContents.send(IPC_CHANNELS.FLA_WORKER_START, request);
+      } catch {
+        this.rejectActive(active, operationError('PARSER_CRASH', 'FLA parser request failed'), true);
       }
-      window.webContents.send(IPC_CHANNELS.FLA_WORKER_START, request);
     });
     return promise;
   }
 
   cancel(sessionId: string): boolean {
     const active = this.active;
-    if (!active || active.sessionId !== sessionId || active.settled) {
-      this.cancelledSessionIds.add(sessionId);
-      const window = this.getWindow();
-      if (window) window.webContents.send(IPC_CHANNELS.FLA_WORKER_CANCEL, sessionId);
+    if (active?.sessionId === sessionId) {
+      this.requestTermination(active, 'USER_CANCELLED', 'FLA inspection was cancelled');
       return true;
     }
-    active.cancelRequested = true;
-    const window = this.getWindow();
-    if (window) window.webContents.send(IPC_CHANNELS.FLA_WORKER_CANCEL, sessionId);
-    this.requestTermination(active, 'USER_CANCELLED', 'FLA inspection was cancelled');
+    if (active || (this.starting?.sessionId ?? this.inspectionId) !== sessionId) return false;
+    this.starting = null;
+    this.destroyWindow();
     return true;
   }
 
@@ -286,7 +285,6 @@ export class FlaParserWindowManager {
     }
     this.clearReady(new Error('FLA parser worker closed'));
     this.active = null;
-    this.cancelledSessionIds.clear();
     this.destroyWindow();
   }
 
@@ -330,6 +328,7 @@ export class FlaParserWindowManager {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     window.webContents.on('render-process-gone', () => {
+      if (this.window !== window) return;
       const active = this.active;
       if (active && !active.settled) {
         this.rejectActive(
@@ -342,10 +341,9 @@ export class FlaParserWindowManager {
       }
     });
     window.once('closed', () => {
-      if (this.window === window) {
-        this.window = null;
-        this.ready = false;
-      }
+      if (this.window !== window) return;
+      this.window = null;
+      this.destroyWindow();
       const active = this.active;
       if (active && !active.settled) {
         this.rejectActive(
@@ -366,16 +364,13 @@ export class FlaParserWindowManager {
     });
 
     try {
-      if (developmentUrl) {
-        await window.loadURL(new URL('fla-parser.html', developmentUrl).toString());
-      } else {
-        await window.loadFile(path.join(__dirname, '../../../dist/renderer/fla-parser.html'));
-      }
-      await readyPromise;
+      const load = developmentUrl
+        ? window.loadURL(new URL('fla-parser.html', developmentUrl).toString())
+        : window.loadFile(path.join(__dirname, '../../../dist/renderer/fla-parser.html'));
+      await Promise.all([load, readyPromise]);
       return window;
-    } catch (error) {
-      this.clearReady(error instanceof Error ? error : new Error(String(error)));
-      this.destroyWindow();
+    } catch {
+      if (this.window === window) this.destroyWindow();
       throw operationError('PARSER_CRASH', 'FLA parser worker could not be started');
     }
   }
@@ -385,23 +380,11 @@ export class FlaParserWindowManager {
     code: FlaImportErrorCode,
     message: string,
   ): void {
-    if (active.cancelRequested === false && code === 'USER_CANCELLED') {
-      active.cancelRequested = true;
-    }
-    if (!active.settled) {
-      active.settled = true;
-      clearTimeout(active.wallTimer);
-      clearTimeout(active.watchdogTimer);
-      active.reject(operationError(code, message));
-    }
-    const window = this.getWindow();
-    if (window) window.webContents.send(IPC_CHANNELS.FLA_WORKER_CANCEL, active.sessionId);
-    if (!active.destroyTimer) {
-      active.destroyTimer = setTimeout(() => {
-        if (this.active === active) this.active = null;
-        this.destroyWindow();
-      }, this.timing.cancelGraceMs);
-    }
+    if (this.active !== active) return;
+    try {
+      this.getWindow()?.webContents.send(IPC_CHANNELS.FLA_WORKER_CANCEL, active.sessionId);
+    } catch { /* A renderer that already exited still needs cleanup. */ }
+    this.rejectActive(active, operationError(code, message), true);
   }
 
   private resolveActive(active: ActiveParse, result: FlaWorkerResult): void {
@@ -411,7 +394,7 @@ export class FlaParserWindowManager {
     clearTimeout(active.watchdogTimer);
     this.active = null;
     active.resolve(result);
-    this.destroyWindow();
+    this.idleTimer = setTimeout(() => this.destroyWindow(), this.timing.idleTimeoutMs);
   }
 
   private rejectActive(active: ActiveParse, error: FlaParserOperationError, destroy: boolean): void {
@@ -441,10 +424,13 @@ export class FlaParserWindowManager {
   }
 
   private destroyWindow(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    this.inspectionId = null;
     const window = this.getWindow();
     this.window = null;
     this.ready = false;
-    this.clearReady();
+    this.clearReady(new Error('FLA parser worker closed'));
     if (window) window.destroy();
   }
 }

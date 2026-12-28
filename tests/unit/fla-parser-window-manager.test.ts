@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserWindow } from 'electron';
+import { FLA_PARSER_COMMIT, FLA_PARSER_ENTRYPOINT, FLA_PARSER_PACKAGE } from '../../src/shared/fla-import-api';
 
 import {
   FlaParserOperationError,
@@ -98,17 +99,60 @@ afterEach(() => {
 });
 
 describe('FlaParserWindowManager lifecycle containment', () => {
+  it('isolates an immediate retry from a cancelled handshake and its late crash', async () => {
+    const manager = new FlaParserWindowManager({}, windowFactory);
+    const pending = manager.inspect(request());
+    const old = fakeState.instances[0]!;
+    expect(manager.cancel(SESSION_ID)).toBe(true);
+    expect(old.isDestroyed()).toBe(true);
+    const sessionId = crypto.randomUUID();
+    const retry = manager.inspect({ ...request(), sessionId });
+    const next = fakeState.instances[1]!;
+    manager.markReady(next.webContents.id);
+    await expectOperation(pending, 'USER_CANCELLED');
+    await settleStart();
+    old.webContents.emit('render-process-gone');
+    expect(manager.getDiagnostics().sessionId).toBe(sessionId);
+    manager.cancel(sessionId);
+    await expectOperation(retry, 'USER_CANCELLED');
+  });
+
+  it('reuses a ready window for distinct operations in one inspection, then expires it', async () => {
+    const manager = new FlaParserWindowManager({ idleTimeoutMs: 100 }, windowFactory);
+    const first = start(manager);
+    const window = fakeState.instances[0]!;
+    const ir = {
+      source: { format: 'fla', basename: 'sample.fla', byteLength: 1, sha256: 'a'.repeat(64),
+        parser: { package: FLA_PARSER_PACKAGE, entrypoint: FLA_PARSER_ENTRYPOINT, commit: FLA_PARSER_COMMIT } },
+      document: { width: 1, height: 1, frameRate: 24, backgroundColor: '#fff' },
+      media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 0, libraryOnlyMediaCount: 0 },
+    };
+    await settleStart();
+    manager.markResult(window.webContents.id, { sessionId: SESSION_ID, ir });
+    await first;
+    expect(window.isDestroyed()).toBe(false);
+    const sessionId = crypto.randomUUID();
+    const second = manager.inspect({ ...request(), sessionId, mode: 'raster-compatibility' }, SESSION_ID);
+    await settleStart();
+    expect(window.webContents.send).toHaveBeenCalledTimes(2);
+    manager.markResult(window.webContents.id, { sessionId: SESSION_ID, ir });
+    expect(manager.getDiagnostics().sessionId).toBe(sessionId);
+    manager.markResult(window.webContents.id, { sessionId, ir });
+    await second;
+    expect(fakeState.instances).toHaveLength(1);
+    await vi.waitFor(() => expect(window.isDestroyed()).toBe(true));
+    manager.close();
+  });
+
   it('turns a no-progress watchdog expiry into PARSER_TIMEOUT and destroys the worker', async () => {
     const manager = new FlaParserWindowManager({
       readyTimeoutMs: 100,
       parserWallTimeMs: 200,
       noProgressWatchdogMs: 20,
-      cancelGraceMs: 10,
     }, windowFactory);
     const promise = start(manager);
 
     await expectOperation(promise, 'PARSER_TIMEOUT');
-    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(manager.getDiagnostics()).toEqual({
       windowOpen: false,
       workerReady: false,
@@ -122,7 +166,6 @@ describe('FlaParserWindowManager lifecycle containment', () => {
       readyTimeoutMs: 100,
       parserWallTimeMs: 200,
       noProgressWatchdogMs: 200,
-      cancelGraceMs: 10,
     }, windowFactory);
     const promise = start(manager);
     await settleStart();
@@ -135,19 +178,17 @@ describe('FlaParserWindowManager lifecycle containment', () => {
     manager.close();
   });
 
-  it('cancels an active session and completes cleanup after the grace period', async () => {
+  it('cancels an active session and immediately destroys the worker', async () => {
     const manager = new FlaParserWindowManager({
       readyTimeoutMs: 100,
       parserWallTimeMs: 200,
       noProgressWatchdogMs: 200,
-      cancelGraceMs: 10,
     }, windowFactory);
     const promise = start(manager);
     await settleStart();
 
     expect(manager.cancel(SESSION_ID)).toBe(true);
     await expectOperation(promise, 'USER_CANCELLED');
-    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(manager.getDiagnostics().windowOpen).toBe(false);
     manager.close();
   });
@@ -157,7 +198,6 @@ describe('FlaParserWindowManager lifecycle containment', () => {
       readyTimeoutMs: 100,
       parserWallTimeMs: 200,
       noProgressWatchdogMs: 200,
-      cancelGraceMs: 10,
     }, windowFactory);
     const promise = start(manager);
     await settleStart();
