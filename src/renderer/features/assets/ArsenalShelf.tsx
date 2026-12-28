@@ -79,9 +79,13 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     return () => { ticket.current++; };
   }, [group, revision, invoke, query]);
 
-  async function reconnect(card: ArsenalCard) {
+  async function reconnect(card: ArsenalCard, target?: ArsenalCard['candidate']) {
     const id = ticket.current;
-    const result = await invoke({ kind: 'shelf', action: { type: 'reconnect', id: card.id } });
+    const result = await invoke({ kind: 'shelf', action: { type: 'reconnect', id: card.id,
+      ...(target && { relativePath: target.relativePath, sourceVersion: target.sourceVersion }) } }).catch(error => {
+      if (ticket.current === id) setSourceId(card.id);
+      throw error;
+    });
     const next = result?.kind === 'shelf' && result.items[0];
     if (!next || next.id !== card.id || ticket.current !== id) throw Error('请刷新选集。');
     setItems(rows => rows.map(row => row.id === card.id ? next : row));
@@ -215,7 +219,9 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         {pair ? '返回选集' : '对比 ' + compared.length}
       </Button>}
     </div>
-    {source && <ArsenalSource key={source.id} card={source} invoke={invoke} project={project} onClose={() => setSourceId(undefined)} />}
+    {source && <ArsenalSource key={JSON.stringify([source.id, source.candidate.relativePath, source.candidate.sourceVersion])}
+      card={source} invoke={invoke} project={project} locked={busy || locked} onClose={() => setSourceId(undefined)}
+      onRelink={offline ? undefined : target => onPick(source, () => reconnect(source, target))} />}
     {batch && !!selection.length && <ArsenalBatch project={project} invoke={invoke} cards={selection} actors={actors} disabled={busy || locked}
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
@@ -291,10 +297,7 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
     </button>
     <div className="arsenal-card-tools">
       <IconButton aria-label="来源与使用记录" title="来源与使用记录" icon={<History size={15} />}
-        variant="secondary" disabled={locked} onClick={event => {
-          showSource();
-          event.currentTarget.closest('.arsenal-shelf')?.scrollTo?.({ top: 0 });
-        }} />
+        variant="secondary" disabled={locked} onClick={showSource} />
       {relink && <IconButton aria-label="重连原件" title="重连原件" variant="secondary" icon={<Link2 size={15} />}
         onClick={relink} disabled={locked} />}
       {([

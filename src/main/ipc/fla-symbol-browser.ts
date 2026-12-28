@@ -240,7 +240,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         throw error;
       } finally { thumbnails.delete(request); }
     }
-    if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
+    if (operation.kind === 'search' && operation.preservePreview) {
+      if (controller) throw Error('当前预览正在处理，稍后再查找。');
+    } else if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
     else if (operation.kind !== 'visual' && operation.kind !== 'profile' && operation.kind !== 'media' &&
         operation.kind !== 'media-preview' && (active?.id !== operation.jobId || active.directory !== directory)) {
       throw Error('请选择当前目录中的元件。');

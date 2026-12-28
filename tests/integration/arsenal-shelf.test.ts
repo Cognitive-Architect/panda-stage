@@ -126,6 +126,12 @@ it('reconnects only the same inspected contents after a change of timestamp or f
     const renamed = path.join(root, 'new.fla');
     await rename(file, renamed);
     const updated = await version('new.fla');
+    await writeFile(path.join(root, 'different.fla'), 'other drawing');
+    await expect(db.run(root, { ...action, relativePath: 'different.fla',
+      sourceVersion: await version('different.fla') }, 'director')).rejects.toThrow(/内容/u);
+    expect(await db.run(root, { type: 'list' }, 'director')).toMatchObject({
+      items: [{ id, candidate: { relativePath: 'old.fla' }, note: '不要替换' }],
+    });
     expect(await db.run(root, { ...action, relativePath: 'new.fla' }, 'agent')).toMatchObject({ items: [{
       id, candidate: { relativePath: 'new.fla', sourceVersion: updated }, tags: ['老版'],
     }] });

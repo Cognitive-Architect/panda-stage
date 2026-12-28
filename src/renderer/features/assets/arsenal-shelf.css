@@ -26,6 +26,7 @@
   overflow: auto;
 }
 .arsenal-source > button:first-child { float: right; }
+.arsenal-source > div > button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .arsenal-shelf-list {
   display: grid;
   align-items: start;

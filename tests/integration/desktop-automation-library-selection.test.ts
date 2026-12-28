@@ -414,6 +414,8 @@ it('carries the full library path from stage search through inspection to an ind
     const { relativePath, sourceVersion, libraryItemName } = found.items[0]!;
     const item = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName }));
     if (item.kind !== 'preview') throw Error('Expected preview.');
+    const relocationSearch = FlaLibraryOperationSchema.parse({ kind: 'search', search: '背面', preservePreview: true, includeLibrary: true });
+    expect(await browser.read(dir, relocationSearch)).toMatchObject({ kind: 'page' });
     const companion = found.items[0]!.companions![0]!;
     expect(companion).toEqual({ relativePath: 'batch-id.PNG', sourceVersion: expect.any(String) });
     expect(generate).not.toHaveBeenCalled();

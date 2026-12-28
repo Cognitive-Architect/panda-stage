@@ -195,7 +195,13 @@ it('restores selected cards only after a native preview and keeps unavailable fr
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
   const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'search') return { kind: 'page' as const, next: null, skipped: 0, scanned: 3,
+      items: ['港口/新版.fla', '外滩/岸边.fla', '陌生人.fla'].map((relativePath, i) => ({
+        ...card.candidate, relativePath, sourceVersion: 'v' + i, libraryItemName: i === 2 ? '另一个人' : '守夜人',
+      })) };
     if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: [{ id, cards: 1, confirmed: 1, sourceSha256: 'a'.repeat(64) }] };
     if (op.action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
     return { kind: 'shelf' as const, items: restored ? [card] : [], next: null };
   });
@@ -223,5 +229,17 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(onPick).toHaveBeenCalledWith(card, undefined);
     await press('重连原件');
     expect(onPick).toHaveBeenLastCalledWith(card, expect.any(Function));
+    await press('来源与使用记录');
+    await press('查找原件');
+    const area = el.querySelector('[aria-label=素材来源]')!;
+    expect(area.textContent).toContain('港口/新版.fla');
+    expect(area.textContent).toContain('外滩/岸边.fla');
+    expect(area.textContent).not.toContain('陌生人.fla');
+    expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+    await press('外滩/岸边.fla');
+    await act(async () => { await onPick.mock.lastCall![1](); });
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: {
+      type: 'reconnect', id, relativePath: '外滩/岸边.fla', sourceVersion: 'v1',
+    } });
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
