@@ -423,8 +423,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -1847,6 +1847,10 @@ export async function startDesktopAutomation(options: {
         return;
       }
       const { command, stream } = parsed.data;
+      if (stream?.waitForObservationMs && command.name !== 'job.status') {
+        socket.end(`${JSON.stringify({ id: stream.id, result: failure('INVALID_REQUEST', 'Only job.status may wait for an observation.') })}\n`);
+        return;
+      }
       const captureFrameSnapshot = command.name === 'observe.frames';
       if (persistent && !stream) {
         socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Expected a correlated request on this connection.'))}\n`);
@@ -1885,14 +1889,20 @@ export async function startDesktopAutomation(options: {
           socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         }
         const now = performance.now();
+        const observation = authenticated !== undefined && command.name === 'job.status' && result.ok
+          ? options.frameObservation?.observationTiming?.(command.jobId) : undefined;
+        const observationWait = command.name === 'job.status' && result.ok &&
+          result.data.kind === 'frame-observation' && result.data.status === 'running' &&
+          options.frameObservation?.has(command.jobId);
         const timing = authenticated === undefined ? undefined : {
+          ...(observation && { observation }),
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
           ...(Object.keys(rehearsalPhasesMs).length ? { rehearsalPhasesMs } : {}),
           ...(dispatched === undefined ? {} : { beforeRendererMs: dispatched - received, mainDispatchMs: dispatched - authenticated,
             ...(rendererReceipt === undefined ? { rendererAwaitMs: now - dispatched } :
               { rendererRoundTripMs: rendererReceipt - dispatched, mainReceiptMs: now - rendererReceipt }) }),
         };
-        socket.write(`${JSON.stringify({ id: stream.id, result, ...(timing ? { timing } : {}) })}\n`, error => {
+        socket.write(`${JSON.stringify({ id: stream.id, result, ...(observationWait && { observationWait }), ...(timing ? { timing } : {}) })}\n`, error => {
           if (error || socket.destroyed) { socket.destroy(); return; }
           socket.on('data', parseLine);
           socket.resume();
@@ -2109,6 +2119,29 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'job.status' || command.name === 'job.cancel') {
         if (options.frameObservation?.has(command.jobId)) {
           const jobs = options.frameObservation;
+          // Hold one correlated read until publication, not the native encoder's earlier completion.
+          // A disconnected watcher releases its read only. It never cancels the underlying job.
+          if (command.name === 'job.status' && stream?.waitForObservationMs) {
+            const settled = jobs.whenSettled(command.jobId);
+            if (settled) {
+              const pipelined = () => { socket.destroy(); };
+              const timeout = stream.waitForObservationMs;
+              socket.setTimeout(timeout + 1_000);
+              socket.once('data', pipelined);
+              socket.resume();
+              let wake!: () => void;
+              const disconnected = new Promise<void>(resolve => { wake = resolve; });
+              const timer = setTimeout(wake, timeout);
+              socket.once('close', wake);
+              await Promise.race([settled, disconnected]).catch(() => undefined);
+              clearTimeout(timer);
+              socket.off('close', wake);
+              socket.pause();
+              socket.off('data', pipelined);
+              if (socket.destroyed) return;
+              socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+            }
+          }
           reply(jobs.inspectAuthorized ? await jobs.inspectAuthorized(command, async ({ session, revision, root, dirty }) => {
             // A CLI edit can finish just before the autosave snapshot arrives.
             // Reuse the workbench's live scope check for a completed silhouette.

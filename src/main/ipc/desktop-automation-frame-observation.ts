@@ -390,7 +390,7 @@ type Job = {
   recordMotionFrames?: true;
   motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
-  timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
+  timing?: { queuedMs?: number; elapsedMs?: number; prepareMs?: number; acquireMs?: number; pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   silhouetteStageSize?: { width: number; height: number };
@@ -1734,11 +1734,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (loan) job.snapshotId = loan.snapshotId;
         if (job.cancelling) return;
         if (!job.snapshotId) {
+          const prepareStart = performance.now();
           const prepared = await workspace.prepare({
             selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
             revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode: cmd.cameraMode ?? 'static',
             scope, output: job.renderSettings,
           });
+          if (job.timing) job.timing.prepareMs = performance.now() - prepareStart;
           if (prepared.status !== 'PREPARATION_READY') {
             if (prepared.status === 'BLOCK') {
               job.issues = prepared.issues;
@@ -1749,7 +1751,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           job.snapshotId = prepared.candidate.snapshotId;
         }
         if (job.cancelling) return;
-        return workspace.acquireCandidateForExport(job.snapshotId);
+        const acquireStart = performance.now();
+        const candidate = await workspace.acquireCandidateForExport(job.snapshotId);
+        if (job.timing) job.timing.acquireMs = performance.now() - acquireStart;
+        return candidate;
       };
       const frozen = await acquire(priorFreeze).catch(async error => {
         // This is an optimization, not a new preparation gate. Rebuild from
@@ -2161,7 +2166,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Pin the exact base from admission through cancellation or settlement,
       // not just during the synchronous receipt capacity check.
       if (prior) comparisonUses.set(prior, (comparisonUses.get(prior) ?? 0) + 1);
+      const admittedAt = performance.now();
       const completion = enqueueRender(job, async () => {
+        if (!saved) job.timing = { queuedMs: performance.now() - admittedAt };
         if ((!saved && !sameSnapshot(getIdentity(projectRoot), snapshot)) ||
             (prior && jobs.get(prior.id) !== prior)) {
           job.status = 'failed';
@@ -2174,6 +2181,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         await run(job, projectRoot, snapshot, cmd, times, prior);
       });
       job.completion = completion.finally(() => {
+        if (job.timing) job.timing.elapsedMs = performance.now() - admittedAt;
         if (prior) releaseComparisonSource(prior);
         if (job.stillSource) {
           const source = job.stillSource;
@@ -4535,6 +4543,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       } finally { clearTimeout(timer); }
     },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
+    observationTiming(jobId: string) {
+      const job = jobs.get(jobId);
+      return job?.status === 'completed' && !job.savedVersion && !job.authorization ? job.timing : undefined;
+    },
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion ?? accessibleBatch(jobId)?.completion; },
     request,
     requestRehearsal,

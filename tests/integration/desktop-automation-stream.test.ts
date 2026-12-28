@@ -1096,6 +1096,39 @@ it('does not present a mismatched wire receipt as the current stream result', as
   }
 });
 
+it('delivers the authorized observation as soon as its files settle, even across watch registration', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-observe-notify-'));
+  const jobId = randomUUID();
+  let finish!: () => void;
+  const complete = new Promise<void>(resolve => { finish = resolve; });
+  const jobs = createDesktopFrameObservationJobs({
+    getActiveJobId: () => null, getJob: () => null, cancelJob: () => false, startPngSequenceExport: () => { throw Error('No replay'); },
+  }, () => null, dir);
+  let ready = false;
+  const wire = await openWire(dir, () => { throw Error('No editor dispatch'); }, undefined, undefined, undefined, undefined, undefined, {
+    ...jobs, has: id => id === jobId, whenSettled: id => id === jobId ? complete : undefined,
+    inspectAuthorized: async () => ({ ok: true, data: { kind: 'frame-observation', jobId,
+      status: ready ? 'completed' : 'running', ...(ready && { frames: [{ path: 'verified.png' }] }) } }),
+  });
+  const client = startClient(wire.file);
+  const watch = () => client.send({ name: 'watch', status: { name: 'job.status', jobId }, intervalMs: 10_000, timeoutMs: 1_500 });
+  try {
+    const { id } = await watch();
+    expect(await client.event()).toMatchObject({ id, state: 'progress', sequence: 1 });
+    ready = true;
+    finish();
+    expect(await client.event()).toMatchObject({ id, state: 'settled', sequence: 2,
+      result: { data: { status: 'completed', frames: [{ path: 'verified.png' }] } } });
+    const again = await watch();
+    expect(await client.event()).toMatchObject({ id: again.id, state: 'settled', sequence: 1 });
+  } finally {
+    finish();
+    client.stop();
+    wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('sends correlated changes from formal receipt reads without blocking foreground commands or replaying any write', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-watch-'));
   const jobId = randomUUID(), failedId = randomUUID(), ongoingId = randomUUID(), projectId = randomUUID();

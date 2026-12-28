@@ -35,7 +35,7 @@ function call(port, request, timeout = commandTimeoutMs(request.command.name, re
 
 // The installed bootstrap stays alive; each request still uses the formal local dispatcher.
 function streamTransport(descriptor) {
-  let socket, active;
+  let socket, active, observationWait = false;
   let chunks = [], bytes = 0;
   const clear = () => { chunks = []; bytes = 0; };
   function disconnect(link, error) {
@@ -70,6 +70,7 @@ function streamTransport(descriptor) {
         chunks.push(chunk.subarray(0, end));
         const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
+        observationWait = frame.observationWait === true;
         const { id, resolve, timer, started, connected, connectMs } = active;
         active = undefined;
         clearTimeout(timer);
@@ -84,9 +85,10 @@ function streamTransport(descriptor) {
   }
 
   return {
-    send(command, timings) {
+    get observationWait() { return observationWait; },
+    send(command, timings, waitForObservationMs) {
       const id = randomUUID();
-      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings }, command });
+      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings, waitForObservationMs }, command });
       if (Buffer.byteLength(frame) + 1 > 64 * 1024) return Promise.resolve({
         result: { ok: false, code: 'INVALID_REQUEST', message: 'Request exceeds the local command size limit.' },
       });
@@ -95,7 +97,7 @@ function streamTransport(descriptor) {
       const connected = Boolean(socket);
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), commandTimeoutMs(command.name, command.action));
+        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), waitForObservationMs ? waitForObservationMs + 3000 : commandTimeoutMs(command.name, command.action));
         active = { id, resolve, reject, timer, started, connected, timings };
         link.write(frame + '\n');
       });
@@ -156,7 +158,7 @@ const watchedReceiptCommands = new Set(['job.status', 'production.status']);
 const activeReceiptStatuses = new Set(['pending', 'running', 'cancelling']);
 const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'partial', 'unknown']);
 
-function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release) {
+function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, timings) {
   const transport = streamTransport(descriptor);
   let paused, deadline, stopped = false, last, sequence = 0;
   function stop() {
@@ -167,14 +169,14 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
     transport.close();
     release();
   }
-  async function notify(state, result) {
+  async function notify(state, result, timing) {
     if (stopped) return;
     if (state !== 'progress') stop();
-    await emit({ id, event: 'receipt', state, sequence: ++sequence, result });
+    await emit({ id, event: 'receipt', state, sequence: ++sequence, result, ...(timings && timing && { timing }) });
   }
   async function poll() {
     try {
-      const { result } = await transport.send(command, false);
+      const { result, timing } = await transport.send(command, timings, transport.observationWait ? timeoutMs : undefined);
       if (stopped) return;
       const status = result.data?.status;
       if (!result.ok) return await notify('unavailable', result);
@@ -183,7 +185,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       if (command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) {
         return await notify('interrupted', result);
       }
-      if (settledReceiptStatuses.has(status)) return await notify('settled', result);
+      if (settledReceiptStatuses.has(status)) return await notify('settled', result, timing);
       if (!activeReceiptStatuses.has(status)) return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
         message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });
       const snapshot = JSON.stringify(result);
@@ -191,7 +193,9 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
         last = snapshot;
         await notify('progress', result);
       }
-      if (!stopped) paused = setTimeout(() => void poll(), intervalMs);
+      if (stopped) return;
+      if (transport.observationWait) void poll();
+      else paused = setTimeout(() => void poll(), intervalMs);
     } catch {
       if (stopped) return;
       await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
@@ -491,7 +495,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
                 (status.name === 'production.status' && 'unit' in status)) {
               throw new Error('watch status only accepts a formal job.status or production.status summary.');
             }
-            const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
+            const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id), parsed.timings === true);
             watches.set(id, watch);
             startWatch = watch.start;
             answer = { result: { ok: true, data: { watching: id, kind: 'receipt', sequence: 0 } } };
@@ -795,10 +799,17 @@ async function runStoryboard(descriptor, input, folder) {
         samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
       const deadline = Date.now() + 90_000;
-      while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 250));
-        current = await command(descriptor, 'job.status', { jobId });
-      }
+      const observer = current.ok && current.data.kind === 'frame-observation' ? streamTransport(descriptor) : undefined;
+      try {
+        let first = true;
+        while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
+          const wait = observer?.observationWait ? Math.max(1, deadline - Date.now()) : undefined;
+          if (!wait && !(first && observer)) await new Promise(resolve => setTimeout(resolve, 250));
+          first = false;
+          current = observer ? (await observer.send({ name: 'job.status', jobId }, false, wait)).result
+            : await command(descriptor, 'job.status', { jobId });
+        }
+      } finally { observer?.close(); }
       if (!current.ok) {
         record.code = current.code;
         throw new Error(current.message);
