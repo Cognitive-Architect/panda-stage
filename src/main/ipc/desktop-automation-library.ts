@@ -39,7 +39,7 @@ type Preview = LibraryPreview & { mode?: 'preview' | 'select';
 type FlaInspectionLookup = {
   castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
-type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'DOWNLOAD_PENDING' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE'; archiveEntry?: string };
+type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'DOWNLOAD_PENDING' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE' | 'ZIP_NESTED_UNSUPPORTED'; archiveEntry?: string; count?: number };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
@@ -434,8 +434,9 @@ export async function searchDesktopLibrary(
         try {
           const stat = await checkedFile(root, source);
           if (!stat) throw Error('Invalid ZIP.');
-          const { members, skipped } = await directoryIndex.readArchive(source, selectedSourceVersion(stat), signal);
+          const { members, skipped, nestedArchiveCount } = await directoryIndex.readArchive(source, selectedSourceVersion(stat), signal);
           if (skipped) report({ root, relativePath, code: 'ZIP_INCOMPLETE' });
+          if (nestedArchiveCount) report({ root, relativePath, code: 'ZIP_NESTED_UNSUPPORTED', count: nestedArchiveCount });
           for (const member of members) {
             signal.throwIfAborted();
             yield { directory, relativePath, name: entry.name, extension: entry.extension, kind: 'fla', member,
