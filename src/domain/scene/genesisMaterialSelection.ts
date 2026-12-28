@@ -51,7 +51,7 @@ export function genesisMaterialSelection(plan: ScriptPerformancePlan, scene: Pla
   const scoped = scene.issues.filter(row => row.scope === kind && (kind === 'background' || row.itemIndex === index));
   const messages = [...new Set([match.message, ...scoped.map(row => row.message),
     retainedAppearance ? '原角色身份仍在镜头，外观候选不等于更换角色；请核对实际造型与表演。' :
-      layer && !placed ? '实际保留图层与拟选素材不一致，未证明该候选已布置。' : undefined].filter(Boolean))] as string[];
+      layer && !placed && !scoped.length ? '已保留原图层，请重新选择素材。' : undefined].filter(Boolean))] as string[];
   const intentionallyEmpty = !layer && (override === 'skip' ||
     (override && 'kind' in override && override.kind === 'empty') ||
     (match.status === 'empty' && intended && 'kind' in intended && intended.kind === 'empty'));

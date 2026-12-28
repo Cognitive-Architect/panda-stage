@@ -32,7 +32,8 @@ function buildGenesisPlanBlock(plan: ScriptPerformancePlan, base: Project, block
       actor?.mode === 'single-image' && source?.kind === 'character' ? actor.expressions.find(row => row.id === source.expressionId)?.assetId : undefined;
     const image = assetId ? candidate?.assets.find(row => row.id === assetId && row.kind === 'image') : undefined;
     const usable = match.candidates.filter(row => row.usable);
-    const alternatives: Slot['alternatives'] = match.queryName && unresolved ? {
+    // A retained layer may need a different selection, but it is not a missing part.
+    const alternatives: Slot['alternatives'] = match.queryName && unresolved && !layer ? {
       basis: 'registered-candidates', message, candidateCount: usable.length,
       candidates: usable.slice(0, 6).map(row => ({ name: row.name, ref: row.ref })),
       options: [

@@ -1895,6 +1895,10 @@ it('keeps failed locked template replacements distinct from the actual selected 
       message: expect.stringContaining('保留原道具') }),
     expect.objectContaining({ kind: 'cast', index: 0, selectedName: '李四', actualName: '张三', basis: 'manual', placed: false, unresolved: true }),
   ]));
+  const retained = comparison.b.slots.find(row => row.kind === 'prop' && row.index === 0)!;
+  expect(retained.alternatives).toBeUndefined();
+  expect(retained.message).toContain('解锁');
+  expect(comparison.b.slots.find(row => row.kind === 'cast' && row.index === 0)?.alternatives).toBeUndefined();
   const accepted = await controller.startScript({ ...input, token: second.token, allowPartialConfirm: true },
     sync, request => scripts.commit(request), '保存合法模板部分', () => true);
   if (!accepted.ok) throw Error(accepted.message);
