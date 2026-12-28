@@ -2079,7 +2079,8 @@ export async function startDesktopAutomation(options: {
           : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity)
           : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf, jobs)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview);
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview,
+            source => libraryShelf.canOperateLexical(source, 2));
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {

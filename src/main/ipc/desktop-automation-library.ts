@@ -25,7 +25,7 @@ import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 import { atlasActionPage, readSequencePage, siblingSequences, spriteGridPage } from './library-image-sequences';
-import type { ImageSequenceSummary } from '../../shared/library-image-sequence-api';
+import type { ImageSequencePage, ImageSequenceSummary } from '../../shared/library-image-sequence-api';
 import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
 import { readFlaStageSymbols, StageDocumentTooLarge, stageSymbolMatcher, type StageSymbol, type StageScene } from '../services/fla-stage-symbols';
@@ -893,7 +893,7 @@ function previewLevels(row: {
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
-  video?: LibraryVideoReader, mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  video?: LibraryVideoReader, mayPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean): Promise<DesktopAutomationResult> {
   if (command.candidates.some(item => item.verifyVideo || item.verifyAudio) && (command.candidates.length !== 1 ||
       (command.candidates[0]?.verifyVideo && command.candidates[0]?.verifyAudio) ||
       command.mode === 'retrieve' || command.mode === 'select' || !command.candidates[0]?.expectedSource)) {
@@ -904,6 +904,43 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     return { ok: false, code: 'INVALID_REQUEST', message: 'Retrieve only one explicitly selected source.' };
   }
   const checkedSources: string[] = [];
+  type AtlasPin = { lexical: string; canonical: string; version: string; digest: string; grid: ImageSequencePage };
+  const atlasPins: Array<AtlasPin | undefined> = [];
+  const allowedAtlas = (lexical: string, canonical: string) =>
+    (!mayPreview || mayPreview(lexical) && mayPreview(canonical)) &&
+    (!atlasAccess || atlasAccess(lexical) && atlasAccess(canonical));
+  async function readAtlas(lexical: string, canonical: string, expectedVersion?: string) {
+    const access = () => {
+      signal.throwIfAborted();
+      if (!allowedAtlas(lexical, canonical)) throw Error('ATLAS_TABLE_UNAVAILABLE');
+    };
+    access();
+    const stat = await lstat(canonical, { bigint: true });
+    const version = selectedSourceVersion(stat);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1_048_576n ||
+      (expectedVersion && expectedVersion !== version)) throw Error('ATLAS_TABLE_CHANGED');
+    access();
+    if (await queryWindowsFileAvailability(canonical, signal) !== 'local') throw Error('ATLAS_TABLE_UNAVAILABLE');
+    // Check again after the asynchronous local-availability owner settles,
+    // before opening or reading any author table. Do not realpath a cloud leaf.
+    access();
+    if (!matchesSelectedSourceSync(lexical, version, canonical)) throw Error('ATLAS_TABLE_CHANGED');
+    const file = await open(canonical, 'r');
+    let bytes: Buffer;
+    try {
+      if (selectedSourceVersion(await file.stat({ bigint: true })) !== version) throw Error('ATLAS_TABLE_CHANGED');
+      access();
+      bytes = Buffer.alloc(Number(stat.size));
+      if ((await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length) throw Error('ATLAS_TABLE_CHANGED');
+      access();
+      if (selectedSourceVersion(await file.stat({ bigint: true })) !== version) throw Error('ATLAS_TABLE_CHANGED');
+    } finally { await file.close(); }
+    access();
+    if (!matchesSelectedSourceSync(lexical, version, canonical)) throw Error('ATLAS_TABLE_CHANGED');
+    return { bytes, version, digest: hash('sha256', bytes) };
+  }
+  const unavailableAtlas = (page: ImageSequencePage): ImageSequencePage =>
+    ({ ...page, atlas: { actions: [], issue: 'table-unavailable' } });
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
   let scratch: Promise<string> | undefined;
@@ -912,6 +949,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       signal.throwIfAborted();
       const candidate: Preview['candidates'][number] = command.candidates[index]!;
       let resolvedSource = false;
+      atlasPins[index] = undefined;
       try {
         if (command.mode === 'retrieve') return await retrieveLibrarySource(candidate, hashes, signal, mayPreview);
         const verify = candidate.verifyVideo || candidate.verifyAudio;
@@ -949,28 +987,19 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             if (!width || !height || width * height > MAX_IMAGE_PIXELS) throw Error('请检查图集尺寸。');
             const page = spriteGridPage(candidate.relativePath, selectedVersion, width, height, sheet, candidate.sequence!);
             const sidecar = source.slice(0, -path.extname(source).length) + '.json';
-            if (mayPreview && !mayPreview(sidecar)) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
-            const checked = await checkedFile(root, sidecar, signal);
-            if (!checked || checked.availability !== 'local') return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
-            const stat = checked.stat;
-            // Read only the nominated PNG's same-stem, bounded JSON. It is data,
-            // never a trusted path, command, or executable instruction.
+            const lexical = path.resolve(candidate.root, candidate.relativePath.slice(0, -path.extname(candidate.relativePath).length) + '.json');
+            if (!allowedAtlas(lexical, sidecar)) return candidate.sequence?.atlasAction ? unavailableAtlas(page) : page;
+            // Only the selected PNG's same-stem, bounded JSON; never text as
+            // instructions, and never an implicit cloud fetch.
             try {
-              if (stat.size > 1_048_576n) throw Error('ATLAS_TABLE_TOO_LARGE');
-              const file = await open(sidecar, 'r');
-              try {
-                const version = selectedSourceVersion(stat);
-                if (selectedSourceVersion(await file.stat({ bigint: true })) !== version) throw Error('ATLAS_TABLE_CHANGED');
-                const bytes = Buffer.alloc(Number(stat.size));
-                if ((await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length ||
-                    !await matchesSelectedSource(sidecar, version)) throw Error('ATLAS_TABLE_CHANGED');
-                signal.throwIfAborted();
-                if (mayPreview && !mayPreview(sidecar)) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
-                return atlasActionPage(page, candidate.relativePath, selectedVersion, sheet, width, height, candidate.sequence!, JSON.parse(bytes.toString('utf8')));
-              } finally { await file.close(); }
-            } catch {
+              const pin = await readAtlas(lexical, sidecar);
+              const sequence = atlasActionPage(page, candidate.relativePath, selectedVersion, sheet, width, height,
+                candidate.sequence!, JSON.parse(pin.bytes.toString('utf8')));
+              atlasPins[index] = { lexical, canonical: sidecar, version: pin.version, digest: pin.digest, grid: page };
+              return sequence;
+            } catch (error) {
               signal.throwIfAborted();
-              return { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } };
+              return !candidate.sequence?.atlasAction && (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? page : unavailableAtlas(page);
             }
           })() : await readSequencePage(source, candidate.relativePath, candidate.sequence, async file => {
             if (mayPreview && !mayPreview(file)) throw Object.assign(Error('Preview disabled.'), { code: 'AGENT_PREVIEW_DISABLED' });
@@ -1209,11 +1238,27 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   // scratch cleanup has settled. Revocation or cancellation must not disclose
   // already-prepared media or its selected import command.
   signal.throwIfAborted();
+  // Each selected table is at most 1 MiB. Revalidate its exact bytes after
+  // later page work has settled; an outdated action table must not nominate
+  // old cells or issue an import command. Ordinary grid selection is separate.
+  const validAtlas = await Promise.all(atlasPins.map(async pin => {
+    if (!pin) return false;
+    try { return (await readAtlas(pin.lexical, pin.canonical, pin.version)).digest === pin.digest; }
+    catch { signal.throwIfAborted(); return false; }
+  }));
+  signal.throwIfAborted();
   return { ok: true, data: { results: results.map((row, i) => {
     const source = checkedSources[i];
     if (source && mayPreview && !mayPreview(source)) {
       const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
       return { ...denied, levels: previewLevels(denied) };
+    }
+    const pin = atlasPins[i];
+    if (pin && row.status === 'ready' && 'sequence' in row && (!validAtlas[i] || !allowedAtlas(pin.lexical, pin.canonical) ||
+      !matchesSelectedSourceSync(pin.lexical, pin.version, pin.canonical))) {
+      const downgraded = { ...row, sequence: unavailableAtlas(pin.grid) };
+      if (command.candidates[i]!.sequence?.atlasAction) Reflect.deleteProperty(downgraded, 'nextCommand');
+      return { ...downgraded, levels: previewLevels(downgraded) };
     }
     const recovery = 'reason' in row && previewRecovery(row.reason, command.candidates[i]!, command.mode);
     return { ...row, ...(recovery && { recovery }), levels: previewLevels(row) };
