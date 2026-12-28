@@ -115,7 +115,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     };
     check();
     pin?.(sourceVersion, source);
-    const method = encoder.modelVersion ? encoder.method + ':' + encoder.modelVersion : encoder.method;
+    const method = encoder.modelVersion ? encoder.method + ':' + encoder.modelVersion + (encoder.executionProvider === 'dml' ? ':dml' : '') : encoder.method;
     const entry = cache.entry(source, sourceVersion, method, framing, ref.region);
     const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
     if (stored) return { feature: stored, sourceVersion, reused: true };
@@ -191,7 +191,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     // whole-library image scan or semantic claim when no frame is renderable.
     if (explicitFla && references.some(ref => ref.candidateRegion)) return structureOnly('FLA_CANDIDATE_REGION_UNAVAILABLE');
     if (explicitFla && !flaJobs?.hasSnapshotPreview) return structureOnly('FLA_INSPECTION_UNAVAILABLE');
-    const encoder = await (explicitFla || command.method === 'color-layout' || layoutOnly ? basic : model).acquire(!!text);
+    const useModel = !(explicitFla || command.method === 'color-layout' || layoutOnly);
+    const preference = policy?.visualDevicePreference ?? 'cpu';
+    const encoder = await (useModel ? model.acquire(!!text, preference) : basic.acquire(!!text));
     // A failed model invalidates the ranking, not the image. Re-run the same
     // bounded query with basic features. Admission is charged once per path and
     // every source already observed is pinned to its first-attempt version.
@@ -256,12 +258,34 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }
     let finalizeVisualProgress: (() => object) | undefined;
     let response: DesktopAutomationResult;
+    let selected = encoder;
+    let gpuFallback = useModel && preference === 'gpu-preferred' && encoder.executionProvider !== 'dml';
+    const tryRanking = async (): Promise<DesktopAutomationResult> => {
+      try { return await attempt(selected, false); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof VisualInferenceError && selected.executionProvider === 'dml') {
+          // Don't publish a mixed accelerator/CPU ranking. Replay the same
+          // admitted paths and pinned references on CPU, without a second
+          // permission charge or new source window.
+          gpuFallback = true;
+          const current = await resources?.refresh();
+          signal.throwIfAborted();
+          if (current?.visualFileLimit === 0) return { ok: false as const, code: 'UNAVAILABLE', message:
+            current.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED' };
+          selected = await model.acquire(!!text, preference, true);
+          return attempt(selected, false);
+        }
+        throw error;
+      }
+    };
     try {
-      response = await attempt(encoder, false);
+      response = await tryRanking();
     } catch (error) {
       signal.throwIfAborted();
-      if (!(error instanceof VisualInferenceError) || error.kind !== 'image' || encoder.method === 'color-layout') throw error;
-      response = await attempt(await basic.acquire(false), true);
+      if (!(error instanceof VisualInferenceError) || error.kind !== 'image' || selected.method === 'color-layout') throw error;
+      selected = await basic.acquire(false);
+      response = await attempt(selected, true);
     } finally { await sourceWalk.return(undefined); }
     signal.throwIfAborted();
     if (!referencesAllowed()) return deniedReference;
@@ -327,6 +351,13 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       if (!referencesAllowed()) return deniedReference;
     }
     if (response.ok && finalizeVisualProgress) response.data.visualProgress = finalizeVisualProgress();
+    if (response.ok && useModel) {
+      // Cached features need not execute inference in this window. This is
+      // the configured provider of the ranking, not GPU utilization evidence.
+      response.data.execution = { requestedDevice: preference, configuredProvider: selected.executionProvider ?? null,
+        physicalDeviceVerified: false, gpuFallback };
+      response.data.elapsedMs = Math.round(performance.now() - started);
+    }
     return response;
 
     async function rankExplicitFla(selected: FlaVisualCandidate[], encoder: VisualEncoder, terms: VisualTerm[], evidence: object[],
@@ -423,7 +454,11 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           terms.push({ feature: await encoder.text(text), weight: 1 });
           evidence.push({ kind: 'text' });
           details.push({ kind: 'text', weight: 1, avoid: false, basis: 'text-model' });
-        } catch { signal.throwIfAborted(); limitations.push('TEXT_MODEL_FAILED'); }
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof VisualInferenceError && encoder.executionProvider === 'dml') throw error;
+          limitations.push('TEXT_MODEL_FAILED');
+        }
       } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
       if (pixels) {
         signal.throwIfAborted();
@@ -487,10 +522,14 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         const wasAdmitted = admitted.has(file);
         // Finish the admitted window (including a model-failure replay) but
         // stop before charging or decoding an additional source.
-        const now = !replay ? await resources?.refresh() : undefined;
+        const now = await resources?.refresh();
         signal.throwIfAborted();
         if (!referencesAllowed()) return deniedReference;
         if (now?.visualFileLimit === 0) {
+          // A partially replayed failed ranking cannot move its continuation
+          // past sources it has not compared in the replacement feature space.
+          if (replay) return { ok: false, code: 'UNAVAILABLE', message:
+            now.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED' };
           limitations.push(now.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED');
           scan.nextFileOffset = fileOffset + visited.length;
           break;
@@ -630,6 +669,6 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function close() { cache.close(); await model.close(); }
-  async function status() { return { ...settings, ...await model.status(), ...await resources?.refresh() }; }
+  async function status() { const policy = await resources?.refresh(); return { ...settings, ...await model.status(policy?.visualDevicePreference), ...policy }; }
   return { search, browse, related, close, status };
 }

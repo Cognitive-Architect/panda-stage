@@ -96,6 +96,7 @@ it('compares the chosen aspect independently for references with the same colors
 // directory, so a late inference cannot consume the next test's mock.
 type FixtureCreate = (file: string, ...args: unknown[]) => Promise<unknown>;
 const modelFixtures = vi.hoisted(() => new Map<string, ReturnType<typeof vi.fn<FixtureCreate>>>());
+const supportedBackends = vi.hoisted(() => vi.fn(() => [{ name: 'cpu', bundled: true }]));
 const actualModelSizeFixtures = vi.hoisted(() => new Set<string>());
 const modelManifestOpens = vi.hoisted(() => new Map<string, number>());
 const modelVocabularyReads = vi.hoisted(() => new Map<string, number>());
@@ -106,6 +107,7 @@ vi.mock('onnxruntime-node', () => ({
     return create(file, ...args);
   } },
   Tensor: class {},
+  listSupportedBackends: supportedBackends,
 }));
 function fakeModelRuntime(directory: string) {
   const create = vi.fn<FixtureCreate>(), run = vi.fn(), release = vi.fn();
@@ -592,5 +594,117 @@ it('switches an explicit compatible offline package as a unit and does not reuse
   } finally {
     try { await encoder.close(); await rm(profile, { recursive: true, force: true }); }
     finally { actualModelSizeFixtures.delete(models); modelManifestOpens.delete(manifestFile); modelVocabularyReads.delete(vocabularyFile); localityFixtures.delete(models); fakeOrt.dispose(); }
+  }
+});
+
+
+it('configures only a bundled DirectML backend, invalidates sessions on device switch and falls back on load failure', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-model-device-'));
+  const runtime = fakeModelRuntime(root);
+  const encoder = createLibraryEncoder(root);
+  const pixels = new Uint8Array(224 * 224 * 4);
+  try {
+    await writeFile(path.join(root, 'visual.onnx'), 'local weights');
+    runtime.create.mockImplementation(async () => ({ run: runtime.run, release: runtime.release }));
+    runtime.release.mockResolvedValue(undefined);
+    runtime.run.mockResolvedValue({ embedding: { data: new Float32Array(512).fill(1) } });
+    supportedBackends.mockReturnValue([{ name: 'cpu', bundled: true }, { name: 'dml', bundled: false }]);
+    const unavailable = await encoder.acquire(false, 'gpu-preferred');
+    expect(unavailable.executionProvider).toBe('cpu');
+    expect(runtime.create.mock.calls[0]?.[1]).toMatchObject({ executionProviders: ['cpu'] });
+    await encoder.close();
+    supportedBackends.mockReturnValue([{ name: 'cpu', bundled: true }, { name: 'dml', bundled: true }]);
+    runtime.create.mockRejectedValueOnce(Error('DirectML device initialization failed'));
+    const fallback = await encoder.acquire(false, 'gpu-preferred');
+    expect(fallback.executionProvider).toBe('cpu');
+    expect(runtime.create.mock.calls.slice(1).map(call => call[1])).toMatchObject([
+      { executionProviders: ['dml', 'cpu'], executionMode: 'sequential', enableMemPattern: false },
+      { executionProviders: ['cpu'] },
+    ]);
+    await encoder.close();
+    const selected = await encoder.acquire(false, 'gpu-preferred');
+    expect(selected.executionProvider).toBe('dml');
+    await selected.image(pixels);
+    expect(await encoder.status('gpu-preferred')).toMatchObject({ device: 'unknown', executionProvider: 'dml',
+      physicalDeviceVerified: false, runtimeMemoryBytes: null, inference: { image: 'passed' } });
+    expect(await encoder.status('cpu')).toMatchObject({ inference: { image: 'not-tested' } });
+    await encoder.close();
+    const cpu = await encoder.acquire(false, 'cpu');
+    expect(cpu.executionProvider).toBe('cpu');
+    expect(cpu.modelVersion).toBe(selected.modelVersion);
+    await expect(selected.image(pixels)).rejects.toThrow('Model changed');
+    expect(await encoder.status()).toMatchObject({ executionProvider: 'cpu', inference: { image: 'not-tested' } });
+  } finally {
+    try { await encoder.close(); await rm(root, { recursive: true, force: true }); }
+    finally { supportedBackends.mockReset(); runtime.dispose(); }
+  }
+});
+
+it('isolates CPU and DirectML cached features and replays a failed GPU text/crop query once on CPU', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-device-ranking-')));
+  const models = path.join(profile, 'models', 'chinese-clip-vit-b-16'), root = path.join(profile, 'library');
+  const runtime = fakeModelRuntime(models), availability = localFixtureProbe(root);
+  const index = createDesktopLibraryDirectoryIndex(profile);
+  let preference: 'cpu' | 'gpu-preferred' = 'cpu', failGpu = false;
+  const decode = vi.fn(async (_file: string, side: number) => Buffer.alloc(side * side * 4, 255));
+  const policy = { refresh: async () => ({ diskPressure: 'normal' as const, diskAvailableBytes: 2 * 1024 ** 3,
+    visualFileLimit: 1000, visualWorkload: 'normal' as const, visualDevicePreference: preference }), canWrite: () => true };
+  const engine = createLibraryVisualSearch(profile, index, decode, undefined, undefined, profile, undefined, undefined, policy);
+  const takeVisual = vi.fn().mockReturnValue(true);
+  const access = { mayPreview: () => true, takeVisual };
+  const signal = new AbortController().signal;
+  try {
+    await Promise.all([mkdir(models, { recursive: true }), mkdir(root)]);
+    await Promise.all(['actor.png', 'other.png'].map(name => copyFile('tests/fixtures/fla-object-motion/animate-5.png', path.join(root, name))));
+    await writeFile(path.join(models, 'visual.onnx'), 'v1');
+    await writeFile(path.join(models, 'text.onnx'), 'text');
+    await writeFile(path.join(models, 'vocab.txt'), '[PAD]\n[UNK]\n[CLS]\n[SEP]');
+    supportedBackends.mockReturnValue([{ name: 'cpu', bundled: true }, { name: 'dml', bundled: true }]);
+    let gpuRuns = 0;
+    runtime.create.mockImplementation(async (_file, options) => ({
+      run: async () => {
+        const dml = (options as { executionProviders: string[] }).executionProviders.includes('dml');
+        if (dml && failGpu && ++gpuRuns === 3) throw Error('GPU lost');
+        return { embedding: { data: new Float32Array(512).fill(1) } };
+      },
+      release: runtime.release,
+    }));
+    const query = { name: 'library.visual' as const, roots: [root], text: '甲',
+      references: [{ root, relativePath: 'actor.png' }] };
+    expect(await engine.search(query, signal, undefined, undefined, access)).toMatchObject({ ok: true, data: {
+      execution: { requestedDevice: 'cpu', configuredProvider: 'cpu', physicalDeviceVerified: false, gpuFallback: false },
+      scan: { filesScanned: 2, reusedFiles: 1 },
+    } });
+    const initialDecode = decode.mock.calls.length;
+    preference = 'gpu-preferred';
+    const accelerated = await engine.search(query, signal);
+    expect(accelerated).toMatchObject({ ok: true, data: { execution: { configuredProvider: 'dml',
+      physicalDeviceVerified: false, gpuFallback: false }, elapsedMs: expect.any(Number) } });
+    expect(decode.mock.calls.length).toBeGreaterThan(initialDecode);
+    const warmDecode = decode.mock.calls.length;
+    expect(await engine.search(query, signal)).toMatchObject({ data: { scan: { reusedFiles: 2 } } });
+    expect(decode.mock.calls.length).toBe(warmDecode);
+    const { createFlaSymbolBrowser } = await import('../../src/main/ipc/fla-symbol-browser');
+    const { FlaLibraryResultSchema } = await import('../../src/shared/fla-library-api');
+    const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual: engine });
+    try {
+      expect(FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'visual', text: '甲' })))
+        .toMatchObject({ kind: 'pictures', method: 'chinese-clip-vit-b-16',
+          execution: { configuredProvider: 'dml', physicalDeviceVerified: false }, elapsedMs: expect.any(Number), reusedFiles: 0 });
+      expect(FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'visual', text: '甲' })))
+        .toMatchObject({ kind: 'pictures', execution: { configuredProvider: 'dml' }, reusedFiles: 2 });
+    } finally { browser.close(); }
+    failGpu = true;
+    takeVisual.mockClear();
+    const crop = { x: .1, y: .1, width: .5, height: .5 };
+    expect(await engine.search({ ...query, references: [{ ...query.references[0]!, region: crop, candidateRegion: crop }] },
+      signal, undefined, undefined, access)).toMatchObject({ ok: true, data: {
+      execution: { requestedDevice: 'gpu-preferred', configuredProvider: 'cpu', gpuFallback: true, physicalDeviceVerified: false },
+      method: 'chinese-clip-vit-b-16', evidence: expect.arrayContaining([{ kind: 'text' }]), scan: { filesScanned: 2 },
+    } });
+    expect(takeVisual).toHaveBeenCalledTimes(2);
+  } finally {
+    try { await engine.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { supportedBackends.mockReset(); availability.dispose(); runtime.dispose(); }
   }
 });

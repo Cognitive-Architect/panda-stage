@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowLeft, ArchiveRestore, FolderSync, Save } from 'lucide-react';
-import type { ArsenalVisualWorkload, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
+import type { ArsenalVisualDevicePreference, ArsenalVisualWorkload, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
 import { Button, IconButton } from '../../ui';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
@@ -55,11 +55,11 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       setError(e instanceof Error ? e.message : '请重新选择文件。');
     } finally { setBusy(false); }
   }
-  async function cacheOperation(action: Extract<ResourceLibraryNativeRequest, { kind: 'arsenal-cache' }>['action'], budgetMiB?: number, visualWorkload?: ArsenalVisualWorkload) {
+  async function cacheOperation(action: Extract<ResourceLibraryNativeRequest, { kind: 'arsenal-cache' }>['action'], budgetMiB?: number, visualWorkload?: ArsenalVisualWorkload, visualDevicePreference?: ArsenalVisualDevicePreference) {
     setBusy(true);
     setError('');
     try {
-      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'arsenal-cache', action, budgetMiB, libraryToken, ...(visualWorkload ? { visualWorkload } : {}) });
+      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'arsenal-cache', action, budgetMiB, libraryToken, ...(visualWorkload ? { visualWorkload } : {}), ...(visualDevicePreference ? { visualDevicePreference } : {}) });
       if (reply.status === 'error') throw Error(reply.message);
       if (reply.status === 'arsenal-cache') setCache(reply);
     } catch (e) { setError(e instanceof Error ? e.message : '无法保存缓存设置。'); }
@@ -196,7 +196,12 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
           <option value="light">少量（每批最多 100 件）</option>
           <option value="paused">暂停（仍可按名称查找）</option>
         </select></label>
-        <div>当前设备：CPU（暂无受支持显卡后端）</div>
+        <label>识图设备 <select value={cache.visualDevicePreference ?? 'cpu'} disabled={busy}
+          onChange={e => void cacheOperation('configure', undefined, undefined, e.target.value as ArsenalVisualDevicePreference)}>
+          <option value="cpu">CPU</option>
+          <option value="gpu-preferred">优先尝试显卡（DirectML）</option>
+        </select></label>
+        <div>{cache.visualDevicePreference === 'gpu-preferred' ? '实际后端见本次识图结果；不可用时回退 CPU，不安装驱动。' : '使用 CPU；下次识图应用设备设置。'}</div>
         {cache.diskAvailableBytes !== undefined && cache.diskAvailableBytes !== null && <div>缓存与临时盘可用空间：{size(cache.diskAvailableBytes)}</div>}
         {cache.diskPressure === 'low' ? <span role="status">可用空间不足，暂缓识图和新增缓存；名称查找仍可用。</span>
           : cache.diskPressure === 'unknown' ? <span role="status">可用空间待核对。</span> : null}

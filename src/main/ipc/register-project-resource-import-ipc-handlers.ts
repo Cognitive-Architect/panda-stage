@@ -129,7 +129,7 @@ export function registerProjectResourceImportIpcHandlers(
             return contract.response.parse({ status: 'cancelled' });
           if (action === 'status') await cache.storage.resources.refresh(true);
           if (kind) await cache.storage.changeDurable(kind, current.directory, directory);
-          else if (action !== 'status') await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload,
+          else if (action !== 'status') await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload, visualDevicePreference: request.visualDevicePreference,
             clear: action === 'clear', cancelClear: action === 'cancel-clear' });
           const status = cache.storage.status(current.directory);
           return contract.response.parse({ status: 'arsenal-cache', ...status });

@@ -220,8 +220,8 @@ it('suspends heavy visual work and persistent cache growth on simulated low disk
     expect((await projects.open(project.projectRoot)).project.name).toBe('继续创作');
     available = 2 * 1024 ** 3;
     await storage.resources.refresh(true);
-    await storage.change({ visualWorkload: 'light' });
-    expect(storage.status()).toMatchObject({ diskPressure: 'normal', visualWorkload: 'light', visualFileLimit: 100 });
+    await storage.change({ visualWorkload: 'light', visualDevicePreference: 'gpu-preferred' });
+    expect(storage.status()).toMatchObject({ diskPressure: 'normal', visualWorkload: 'light', visualFileLimit: 100, visualDevicePreference: 'gpu-preferred', visualDevice: 'unknown' });
     expect(await listing()).toMatchObject({ ok: true });
     expect((await stat(path.join(profile, 'desktop-library-index-v1.json'))).size).toBeGreaterThan(0);
     expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref],
@@ -233,7 +233,7 @@ it('suspends heavy visual work and persistent cache growth on simulated low disk
     expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref] }, signal))
       .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     const reopened = await createArsenalStorage(profile, async () => available);
-    expect(reopened.status()).toMatchObject({ visualWorkload: 'paused', visualFileLimit: 0 });
+    expect(reopened.status()).toMatchObject({ visualWorkload: 'paused', visualFileLimit: 0, visualDevicePreference: 'gpu-preferred' });
   } finally {
     await visual.close(); index.close(); await rm(root, { recursive: true, force: true });
   }

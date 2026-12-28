@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, realpath, statfs, writeFile } from 'node:fs/prom
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { ArsenalVisualWorkloadSchema, type ArsenalVisualWorkload } from '../../shared/resource-library-api';
+import { ArsenalVisualDevicePreferenceSchema, ArsenalVisualWorkloadSchema, type ArsenalVisualDevicePreference, type ArsenalVisualWorkload } from '../../shared/resource-library-api';
 import { LOW_IDLE_DISK_BYTES } from './IdleRenderService';
 import { z } from 'zod';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
@@ -13,7 +13,7 @@ import { ArsenalDurablePlacements, openArsenalDurablePlacements, type ArsenalPla
 
 const Location = z.strictObject({ directory: z.string().min(1).max(32767), owner: z.uuid().optional(),
   directoryId: z.string().regex(/^\d+:\d+$/).optional() }).refine(x => !!x.owner === !!x.directoryId);
-const Settings = z.strictObject({ location: Location, cacheMiB: z.int().min(16).max(192), visualWorkload: ArsenalVisualWorkloadSchema.default('normal'), clear: Location.optional(), durable: ArsenalDurablePlacements.optional() });
+const Settings = z.strictObject({ location: Location, cacheMiB: z.int().min(16).max(192), visualWorkload: ArsenalVisualWorkloadSchema.default('normal'), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.default('cpu'), clear: Location.optional(), durable: ArsenalDurablePlacements.optional() });
 const maxBytes = 128 * 1024;
 const marker = '.panda-arsenal-cache.json';
 const cacheNames = ['desktop-library-index-v1.json', 'desktop-library-symbols-v1.sqlite', 'desktop-library-visual-v1.sqlite'];
@@ -50,7 +50,7 @@ function valid(location: Location, profile: string) {
 // Knowledge, original files and project outputs never resolve through here.
 type ResourceSample = { diskPressure: 'normal' | 'low' | 'unknown'; diskAvailableBytes: number | null };
 export type ArsenalResourcePolicy = {
-  refresh(force?: boolean): Promise<ResourceSample & { visualFileLimit: number; visualWorkload: ArsenalVisualWorkload }>;
+  refresh(force?: boolean): Promise<ResourceSample & { visualFileLimit: number; visualWorkload: ArsenalVisualWorkload; visualDevicePreference: ArsenalVisualDevicePreference }>;
   canWrite(): boolean;
 };
 async function freeDisk(directory: string) {
@@ -62,7 +62,7 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
   const profile = await realpath(await mkdir(userData, { recursive: true }).then(() => userData));
   const targetPath = path.join(profile, 'arsenal-cache-settings-v1.json');
   const fallback: Location = { directory: profile };
-  let settings: z.infer<typeof Settings> = { location: fallback, cacheMiB: 192, visualWorkload: 'normal' };
+  let settings: z.infer<typeof Settings> = { location: fallback, cacheMiB: 192, visualWorkload: 'normal', visualDevicePreference: 'cpu' };
   let warning = false, settingsUnreadable = false, closed = false;
   // The installed app keeps the same OS lease for the lifetime of all native
   // shelf/result/queue owners. The kernel releases it on a normal exit/crash.
@@ -194,7 +194,7 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
         }).finally(() => { checking = undefined; });
       }
       await checking;
-      return { ...pressure, visualFileLimit: visualFileLimit(), visualWorkload: settings.visualWorkload };
+      return { ...pressure, visualFileLimit: visualFileLimit(), visualWorkload: settings.visualWorkload, visualDevicePreference: settings.visualDevicePreference };
     },
     canWrite: () => pressure.diskPressure !== 'low',
   };
@@ -232,12 +232,13 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
       restartRequired: durable.restartRequired(source) || settings.location.directory !== active.directory || settings.cacheMiB !== active.cacheMiB || !!settings.clear,
       clearPending: !!settings.clear, clearDirectory: settings.clear?.directory,
       ...durable.status(source), ...pressure, visualWorkload: settings.visualWorkload,
-      visualFileLimit: visualFileLimit(), visualDevice: 'cpu' as const,
+      visualFileLimit: visualFileLimit(), visualDevicePreference: settings.visualDevicePreference,
+      visualDevice: settings.visualDevicePreference === 'cpu' ? 'cpu' as const : 'unknown' as const,
     };
   }
 
   let changing = false;
-  async function change(request: { directory?: string; cacheMiB?: number; visualWorkload?: ArsenalVisualWorkload; clear?: boolean; cancelClear?: boolean }) {
+  async function change(request: { directory?: string; cacheMiB?: number; visualWorkload?: ArsenalVisualWorkload; visualDevicePreference?: ArsenalVisualDevicePreference; clear?: boolean; cancelClear?: boolean }) {
     if (changing) throw Error('正在保存缓存设置，请稍后重试。');
     changing = true;
     try {
@@ -252,7 +253,7 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
         await writeFile(path.join(created, marker), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
         location = { directory: await realpath(created), owner, directoryId: directoryId(created) };
       }
-      await save(Settings.parse({ ...settings, location, cacheMiB: request.cacheMiB ?? settings.cacheMiB, visualWorkload: request.visualWorkload ?? settings.visualWorkload,
+      await save(Settings.parse({ ...settings, location, cacheMiB: request.cacheMiB ?? settings.cacheMiB, visualWorkload: request.visualWorkload ?? settings.visualWorkload, visualDevicePreference: request.visualDevicePreference ?? settings.visualDevicePreference,
         clear: request.cancelClear ? undefined : request.clear ? bound.location : settings.clear }));
       await resources.refresh(true);
       return status();

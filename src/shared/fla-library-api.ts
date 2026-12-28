@@ -517,6 +517,10 @@ export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
 const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape.frameCount,
   durationMs: LibraryMediaPreview.shape.durationMs, playCount: LibraryMediaPreview.shape.playCount,
   animatedImage: LibraryMediaPreview.shape.animatedImage };
+export const LibraryVisualExecutionSchema = z.strictObject({
+  requestedDevice: z.enum(['cpu', 'gpu-preferred']),
+  configuredProvider: z.enum(['cpu', 'dml']).nullable(), physicalDeviceVerified: z.literal(false), gpuFallback: z.boolean(),
+});
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
@@ -544,6 +548,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
+    execution: LibraryVisualExecutionSchema.optional(), elapsedMs: z.int().nonnegative().optional(), reusedFiles: z.int().nonnegative().optional(),
     limitations: z.array(LibraryVisualLimitationSchema).optional(),
     partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
     items: z.array(Picture).max(48), visualProgress: LibraryVisualProgressSchema.optional(), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),

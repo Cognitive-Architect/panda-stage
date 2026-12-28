@@ -64,6 +64,10 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
         status: 'arsenal-cache', visualWorkload: 'paused', visualFileLimit: 0, visualDevice: 'cpu',
       });
       await expect(handle(event, { ...request, action: 'configure', visualWorkload: 'gpu' })).rejects.toThrow();
+      await expect(handle(event, { ...request, action: 'configure', visualDevicePreference: 'gpu-preferred' })).resolves.toMatchObject({
+        status: 'arsenal-cache', visualDevicePreference: 'gpu-preferred', visualDevice: 'unknown', visualWorkload: 'paused', visualFileLimit: 0,
+      });
+      await expect(handle(event, { ...request, action: 'configure', visualDevicePreference: 'cuda' })).rejects.toThrow();
       await expect(handle(event, { ...request, action: 'choose' })).resolves.toMatchObject({ status: 'arsenal-cache', cacheDirectory: expect.stringContaining('panda-arsenal-cache-') });
       await handle(event, { kind: 'choose' });
       await expect(handle(event, { ...request, action: 'clear' })).resolves.toMatchObject({ status: 'error' });

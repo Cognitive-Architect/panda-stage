@@ -125,11 +125,13 @@ const MediaScope = ProjectResourceImportChooseRequestSchema.pick({ projectRoot: 
   .required().extend({ projectId: z.uuid() });
 export const ArsenalVisualWorkloadSchema = z.enum(['normal', 'light', 'paused']);
 export type ArsenalVisualWorkload = z.infer<typeof ArsenalVisualWorkloadSchema>;
+export const ArsenalVisualDevicePreferenceSchema = z.enum(['cpu', 'gpu-preferred']);
+export type ArsenalVisualDevicePreference = z.infer<typeof ArsenalVisualDevicePreferenceSchema>;
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
   z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear', 'choose-knowledge', 'cancel-knowledge', 'choose-results', 'cancel-results']),
-    budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional() }),
+    budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.optional() }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
     plan: z.uuid().optional(), apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), knowledgeOnly: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
@@ -169,7 +171,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
     resultPending: z.string().optional(), resultUnavailable: z.boolean().optional(), resultFailure: z.string().optional(), resultResidual: z.string().optional(),
     budgetMiB: z.int(), activeBudgetMiB: z.int(), existingBytes: z.int().nonnegative().nullable(), overBudget: z.boolean(), unavailable: z.boolean(), restartRequired: z.boolean(), clearPending: z.boolean(), clearDirectory: z.string().optional(),
     diskPressure: z.enum(['normal', 'low', 'unknown']).optional(), diskAvailableBytes: z.int().nonnegative().nullable().optional(),
-    visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualFileLimit: z.int().nonnegative().optional(), visualDevice: z.literal('cpu').optional() }),
+    visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualFileLimit: z.int().nonnegative().optional(), visualDevice: z.enum(['cpu', 'unknown']).optional(), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.optional() }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)

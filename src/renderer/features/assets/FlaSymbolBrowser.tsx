@@ -253,9 +253,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       // Scores from different methods or installed model identities are not
       // comparable. Keep the previous choices visible and ask for a new search.
       if (request.fileOffset && gallery && (gallery.method !== page.method ||
-          gallery.modelVersion !== page.modelVersion || gallery.textModelVersion !== page.textModelVersion)) {
+          gallery.modelVersion !== page.modelVersion || gallery.textModelVersion !== page.textModelVersion ||
+          gallery.execution?.configuredProvider !== page.execution?.configuredProvider || gallery.execution?.requestedDevice !== page.execution?.requestedDevice)) {
         setGallery({ ...gallery, next: null });
-        setError('查找方式或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
+        setError('查找方式、识图设备或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
         return;
       }
       let updated: Pictures = { ...page, aspect: request.aspect };

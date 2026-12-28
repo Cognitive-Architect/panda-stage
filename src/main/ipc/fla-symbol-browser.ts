@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryScanCoverageSchema, LibraryVisualProgressSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryScanCoverageSchema, LibraryVisualProgressSchema, LibraryVisualExecutionSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -55,11 +55,12 @@ const Pictures = z.object({
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
+  execution: LibraryVisualExecutionSchema.optional(), elapsedMs: z.int().nonnegative().optional(),
   limitations: z.array(LibraryVisualLimitationSchema).optional(),
   visualProgress: LibraryVisualProgressSchema.optional(),
   partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
-  scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
+  scan: z.object({ filesScanned: z.int(), reusedFiles: z.int().nonnegative().optional(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
     unavailableDirectories: z.int() }).optional(),
 });
 async function findPictures(visual: PictureServices['visual'], directory: string,
@@ -81,7 +82,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
         expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect, access)
     : await visual.browse(directory, fileOffset, signal);
-  const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount, visualProgress } = Pictures.parse(data(result));
+  const { candidates, method, modelVersion, textModelVersion, execution, elapsedMs, limitations, partSuggestions, scan, nextOffset, diagnosticCount, visualProgress } = Pictures.parse(data(result));
   const key = ({ relativePath, sourceVersion }: { relativePath: string; sourceVersion: string }) => JSON.stringify([relativePath, sourceVersion]);
   const items = [];
   for (const { root, ...candidate } of candidates) {
@@ -104,6 +105,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
     ? { ...part, candidate: null } : part) : partSuggestions;
   const visibleItems = current ? items.filter(item => current.has(key(item))) : items;
   return { kind: 'pictures', method: method ?? 'browse',
+    ...(execution ? { execution, elapsedMs, reusedFiles: scan?.reusedFiles } : {}),
     ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
     ...(visibleParts ? { partSuggestions: visibleParts } : {}), ...(visualProgress && !current && { visualProgress }), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,

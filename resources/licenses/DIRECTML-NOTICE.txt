@@ -1,0 +1,14 @@
+Microsoft DirectX Machine Learning (DirectML) redistributable 1.15.4
+Copyright Microsoft Corporation. All rights reserved.
+
+The unmodified Windows x64 DirectML.dll is supplied by onnxruntime-node@1.31.1.
+DirectML is separately licensed under Microsoft Software License Terms, not the ONNX Runtime MIT license.
+Official version-specific terms and redistributable package:
+https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4/License
+https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4
+Microsoft documentation and privacy statement:
+https://learn.microsoft.com/windows/ai/directml/
+https://aka.ms/privacy
+
+Panda Stage uses DirectML only as an opt-in local visual inference provider.
+No driver or model download is initiated by the provider selection.

@@ -321,21 +321,22 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - Packaged binary distribution notice: `resources/licenses/EARCUT-NOTICE.txt`
   (copied into packaged Windows builds under `licenses/` by `electron-builder.yml`)
 
-## Local CPU ONNX Runtime & Pose Model (Project AutoRig V2/V4, #1718 R011)
+## Local ONNX Runtime & Pose Model (Project AutoRig V2/V4, #1718 R011)
 
 - **ONNX Runtime (`onnxruntime-node`)**:
   - Upstream: https://github.com/microsoft/onnxruntime
   - Pinned version: `onnxruntime-node@1.31.1`
   - License: MIT
-  - Panda implementation: `src/main/services/autorig/LocalOnnxRuntimeService.ts`
-  - Packaged binary distribution notice: `resources/licenses/ONNXRUNTIME-MIT.txt` (unpacked win32-x64 CPU binding only in `electron-builder.yml`)
+  - Panda implementation: `src/main/services/autorig/LocalOnnxRuntimeService.ts` and `src/main/services/library-visual-encoder.ts`
+  - Packaged binary distribution notice: `resources/licenses/ONNXRUNTIME-MIT.txt` (unpacked win32-x64 binding in `electron-builder.yml`)
+- **DirectML 1.15.4 redistributable**: unmodified `DirectML.dll` already supplied by the pinned Windows x64 ONNX Runtime package. Separate [Microsoft DirectML license terms](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4/License), including Windows ML application redistribution rights; see [packaged notice](../resources/licenses/DIRECTML-NOTICE.txt). Only used if the creator opts into the bundled, available DirectML execution provider for the optional image/text model. The application does not install drivers or fetch models or enable WebGPU/CUDA; physical GPU use is not certified by session configuration.
 - **MoveNet SinglePose Lightning v4 (`resources/models/pose-lite.onnx`)**:
   - Upstream model: Google TensorFlow Hub MoveNet SinglePose Lightning v4 (17 COCO keypoints, 192×192 RGB `int32` input)
   - ONNX conversion source: https://github.com/Kazuhito00/MoveNet-Python-Example (`onnx/movenet_singlepose_lightning_4.onnx`, 9,466,715 bytes)
   - License: Apache-2.0
   - Packaged model path: `resources/models/pose-lite.onnx` (bundled via `electron-builder.yml` `extraResources` into `models/pose-lite.onnx`)
   - Packaged binary distribution notice: `resources/licenses/MOVENET-APACHE-2.0.txt`
-- Usage note: strictly local CPU inference; zero external model APIs, zero cloud uploads, and zero Python/CUDA requirements. If the model file or native binding is absent, Panda Stage degrades transparently to its built-in deterministic `silhouette-cv` analyzer.
+- Pose-model usage note: strictly local CPU inference; zero external model APIs, zero cloud uploads, and zero Python/CUDA requirements. If the model file or native binding is absent, Panda Stage degrades transparently to its built-in deterministic `silhouette-cv` analyzer.
 
 ## Paper.js 0.12.18
 
