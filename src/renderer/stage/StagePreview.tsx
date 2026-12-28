@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { evaluateShotAtTime } from '../../domain';
+import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { PROBE_PROJECT, PROBE_SHOT, PROBE_SUBTITLE_CUES } from '../../shared/probe/probe-project';
 import { evaluateSubtitleAtTime } from '../../shared/preview/subtitle-engine';
 import { CanvasStage } from './CanvasStage';
@@ -39,7 +39,11 @@ export function StagePreview(): React.JSX.Element {
       setRequest({ timeMs, token });
     };
     window.addEventListener(GATE_PREVIEW_EVENT, receiveRequest);
-    return () => window.removeEventListener(GATE_PREVIEW_EVENT, receiveRequest);
+    document.documentElement.dataset.gatePreviewListening = 'true';
+    return () => {
+      delete document.documentElement.dataset.gatePreviewListening;
+      window.removeEventListener(GATE_PREVIEW_EVENT, receiveRequest);
+    };
   }, []);
 
   const timeMs = request?.timeMs ?? 0;

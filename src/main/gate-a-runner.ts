@@ -45,13 +45,29 @@ interface PreviewFrameEvidence {
   source: 'StagePreview/CanvasStage main-window canvas';
 }
 
-async function waitForPreviewFrame(
+async function requestPreviewFrame(
   previewWindow: BrowserWindow,
   token: string,
   timeMs: number,
 ): Promise<void> {
   const deadline = Date.now() + PREVIEW_READY_TIMEOUT_MS;
+  // loadFile can finish before the lazy preview installs its listener.
+  // Include startup in the same frame deadline and send each token only once.
+  let sent = false;
   while (Date.now() < deadline) {
+    if (!sent) {
+      sent = await previewWindow.webContents.executeJavaScript(
+        `document.documentElement.dataset.gatePreviewListening === 'true' &&
+          window.dispatchEvent(new CustomEvent('panda-stage:gate-preview-time', {
+            detail: ${JSON.stringify({ timeMs, token })}
+          }))`,
+        true,
+      );
+      if (!sent) {
+        await delay(25);
+        continue;
+      }
+    }
     const ready = await previewWindow.webContents.executeJavaScript(
       `(() => {
         const panel = document.querySelector('[data-testid="preview-panel"]');
@@ -78,13 +94,7 @@ async function captureMainPreviewFrames(
   for (const frameIndex of KEY_FRAMES) {
     const timeMs = frameTimeMs(frameIndex);
     const token = `gate-a-main-preview-${frameIndex}-${timeMs}`;
-    await previewWindow.webContents.executeJavaScript(
-      `window.dispatchEvent(new CustomEvent('panda-stage:gate-preview-time', {
-        detail: ${JSON.stringify({ timeMs, token })}
-      }))`,
-      true,
-    );
-    await waitForPreviewFrame(previewWindow, token, timeMs);
+    await requestPreviewFrame(previewWindow, token, timeMs);
     const capture = (await previewWindow.webContents.executeJavaScript(
       `(() => {
         const canvas = document.querySelector(
