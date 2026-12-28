@@ -188,6 +188,7 @@ function canonicalTopic(topic: string): string {
     case '比例': return 'scale';
     case 'attachment': case '父子关系': return 'parent';
     case '外观': return 'appearance';
+    case '画风': case '美术风格': case 'art-style': return 'visual-style';
     default: return normalized;
   }
 }
@@ -2265,6 +2266,26 @@ export function createDesktopAutomationSeries(options: {
     const byEpisode = new Map(series.episodes.map(item => [item.episodeId, item]));
     const topic = command.topic && canonicalTopic(command.topic);
     const storyTime = command.storyTime ?? (command.openingShotId ? current?.story.start : undefined);
+    // A graphic-style declaration is authored evidence, not image recognition
+    // or a director pacing/composition preset. Shot scope is restricted to
+    // unambiguous actual cast bindings; episode scope to this work; series
+    // scope to linked declarations valid at this exact story time.
+    const castStyleScope = command.castStyleScope;
+    const castStyleSource = openingResult?.castStyleSource;
+    const castStyleBindings = new Set(series.bindings.filter(row => row.episodeId === current?.episodeId &&
+      identities.has(row.identityId)).map(row => row.identityId));
+    const castStyleShot = castStyleSource?.status === 'verified' && openingResult?.report.shotId === command.openingShotId;
+    const castStyleEvidence = castStyleScope && castStyleShot && storyTime !== undefined ? [...castStyleBindings].map(identityId => {
+      const applicable = (castStyleScope !== 'shot' || openingResult?.presentIdentityIds.includes(identityId)) ?
+        series.facts.filter(row => !row.identityReview && row.state.kind === 'story-declaration' &&
+          row.context.identityId === identityId && canonicalTopic(row.context.topic) === 'visual-style' &&
+          (castStyleScope === 'series' || row.context.episodeId === current?.episodeId) &&
+          row.context.story.start <= storyTime && storyTime < row.context.story.end) : [];
+      const values = [...new Set(applicable.flatMap(row => row.state.kind === 'story-declaration' ? [row.state.value] : []))];
+      // Conflicting style declarations do not rank a candidate.
+      return { identityId, status: values.length === 1 ? 'declared' : values.length > 1 ? 'conflicting' : 'unknown',
+        ...(values.length === 1 && { value: values[0], factIds: applicable.map(row => row.id).sort() }) };
+    }) : [];
     const relevant = series.facts.filter(({ context, identityReview }) =>
       !identityReview && ((!current && !command.identityIds) || identities.has(context.identityId)) &&
       (!topic || canonicalTopic(context.topic) === topic) &&
@@ -2951,7 +2972,8 @@ export function createDesktopAutomationSeries(options: {
       // against one final store snapshot and its saved-source versions, rather
       // than relying on the older presentation barrier. No new media is read.
       const habitRoot = habitContextCurrent && current ? openingResult?.habitOpeningRoot : undefined;
-      const final = await currentPresentationSnapshot(presentationProofs, habitRoot ? [habitRoot] : []);
+      const styleRoot = castStyleSource?.status === 'verified' ? castStyleSource.root : undefined;
+      const final = await currentPresentationSnapshot(presentationProofs, [...new Set([habitRoot, styleRoot].filter((root): root is string => !!root))]);
       const latest = final?.latest.series.find(row => row.id === series.id);
       const lostProof = [...(valid ?? []), ...(finalRecommendationSources ?? [])].some(row => !final?.valid.has(row));
       const liveOpening = habitRoot && command.openingSession;
@@ -2960,7 +2982,8 @@ export function createDesktopAutomationSeries(options: {
         final.versions.get(habitRoot) !== opening?.habitOpeningVersion ||
         (liveOpening && (!editor || editor.project.id !== liveOpening.projectId || editor.revision !== liveOpening.expectedRevision ||
           editor.openInstanceId !== liveOpening.instanceId)));
-      if (!latest || proof(latest) !== captured || lostProof || staleHabit || (habitContextCurrent &&
+      const staleCastStyle = castStyleSource?.status === 'verified' && final?.versions.get(castStyleSource.root) !== castStyleSource.version;
+      if (!latest || proof(latest) !== captured || lostProof || staleHabit || staleCastStyle || (habitContextCurrent &&
           (fingerprint(latest.bindings) !== fingerprint(series.bindings) || fingerprint(latest.resources) !== fingerprint(series.resources))) ||
           (style && (fingerprint(latest.styleDecisions ?? []) !== fingerprint(series.styleDecisions ?? []) ||
             fingerprint(latest.styleRejections ?? []) !== fingerprint(series.styleRejections ?? []))))
@@ -2971,6 +2994,7 @@ export function createDesktopAutomationSeries(options: {
     }
     return ok({
       ...(storyEvidenceToken && { storyEvidenceToken, boundIdentityIds }),
+      ...(castStyleScope && { castStyle: { scope: castStyleScope, status: castStyleShot ? 'checked' : 'source-unavailable', evidence: castStyleEvidence } }),
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
       ...(habit && { habit: { key: command.habitKey, status: habitContextCurrent ? habit.status : 'opening-unverified',
@@ -2992,8 +3016,9 @@ export function createDesktopAutomationSeries(options: {
     let habitIdentityIds: string[] = [];
     let habitCastVerified = false;
     let habitOpeningRoot: string | undefined;
-    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds, habitIdentityIds, habitCastVerified, habitOpeningRoot });
-    const saved = command.habitKey ? await pinnedPerformanceEpisode(current) : await verify(current);
+    const styleSource = command.castStyleScope ? await pinnedPerformanceEpisode(current) : undefined;
+    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds, habitIdentityIds, habitCastVerified, habitOpeningRoot, castStyleSource: styleSource });
+    const saved = styleSource ?? (command.habitKey ? await pinnedPerformanceEpisode(current) : await verify(current));
     if (saved.status !== 'verified') return wrap({ status: saved.status });
     if (command.habitKey) habitOpeningRoot = saved.root;
     const live = command.openingSession;

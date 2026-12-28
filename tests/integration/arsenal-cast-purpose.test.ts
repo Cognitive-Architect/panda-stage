@@ -24,11 +24,16 @@ async function stage(labels: string[]) {
 
 it('accepts the new story evidence pin without dropping existing closeout commands at the actual command boundary', () => {
   const base = { name: 'series.continuity' as const, seriesId: 's', episodeId: 'e1' };
+  const liveQuery = { ...base, action: 'query' as const, openingShotId: randomUUID(), storyEvidencePin: true as const,
+    identityIds: ['cast'], storyTime: 0, openingSession: { sessionId: randomUUID(), projectId: randomUUID(), instanceId: 1, expectedRevision: 7 } };
+  const savedQuery = { ...liveQuery, openingSession: undefined };
   for (const request of [
     { ...base, action: 'suggest-closeout' },
     { ...base, action: 'decide-closeout', shotId: randomUUID(), token: 'f'.repeat(64), decision: 'keep', recordedBy: 'director' },
     { ...base, action: 'query', storyEvidencePin: true, identityIds: ['cast'], storyTime: 0 },
+    liveQuery, { ...savedQuery, castStyleScope: 'shot' },
   ]) expect(DesktopSeriesCommandSchema.parse(request)).toEqual(request);
+  expect(DesktopSeriesCommandSchema.safeParse({ ...liveQuery, castStyleScope: 'shot' }).success).toBe(false);
 });
 
 it('orders same and variant profiles differently and presents distinct name/source groups for exploration', async () => {
@@ -147,7 +152,8 @@ it('uses real saved series story declarations and explicit prior time for weak n
     const placed = new LayerService().createFromAsset(withShot, shotId, { version: 2, type: 'character-expression',
       characterId: actor.id, expressionId: actor.defaultExpressionId, assetId, position: { x: 120, y: 180 } });
     const saved = await projects.save(root, placed.project);
-    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'data'), projectService: projects });
+    const readLiveOpeningSnapshot = vi.fn(() => ({ project: saved.project, revision: 7, openInstanceId: 1, dirty: true }));
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'data'), projectService: projects, readLiveOpeningSnapshot });
     type Action = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
     const send = async (action: Action) => {
       const result = await series({ name: 'series.continuity', seriesId: 'story', ...action });
@@ -227,6 +233,57 @@ it('uses real saved series story declarations and explicit prior time for weak n
     expect(fresh).toMatchObject({ ok: true, data: { storyContext: { current: expect.arrayContaining([
       expect.objectContaining({ id: '伤势-new', state: expect.objectContaining({ value: '康复' }) }),
     ]) } } });
+
+    // The same candidate pool can now switch scoped style evidence without
+    // converting author labels into observed art or plot facts.
+    for (const [factId, value, start, end] of [['style-early', '水墨', 0, 150], ['style-current', '像素', 150, 500]] as const) {
+      await send({ action: 'record', factId, kind: 'story-declaration', declaredBy: '导演', value,
+        context: { identityId: 'hero', episodeId: 'ep', topic: '画风', story: { start, end } } });
+    }
+    const otherRoot = path.join(folder, 'other.pandastage');
+    const other = await projects.create(otherRoot, { name: '另一集' });
+    await copyFile('tests/fixtures/fla-object-motion/animate-5.png', path.join(otherRoot, 'assets', 'actor.png'));
+    const otherActorProject = new CharacterService().create({ ...other.project, assets: assetProject.assets },
+      { name: '剑客', expressions: [{ name: '默认', assetId }] });
+    await projects.save(otherRoot, otherActorProject);
+    await send({ action: 'link-episode', episode: { episodeId: 'others', projectId: other.project.id,
+      projectRoot: path.join(folder, 'other.pandastage'), label: '另一集', productionOrder: 2, story: { start: 150, end: 900 } } });
+    await send({ action: 'bind', binding: { identityId: 'hero', label: '剑客', kind: 'character', episodeId: 'others', objectId: otherActorProject.characters[0]!.id } });
+    await send({ action: 'record', factId: 'series-conflict', kind: 'story-declaration', declaredBy: '导演', value: '水墨',
+      context: { identityId: 'hero', episodeId: 'others', topic: '美术风格', story: { start: 150, end: 900 } } });
+    await writeFile(path.join(folder, 'candidate.fla'), await stage(['剑客 水墨', '剑客 像素', '剑客 非像素']));
+    const liveQuery = { name: 'series.continuity' as const, action: 'query' as const, seriesId: 'story', episodeId: 'ep',
+      storyEvidencePin: true as const, identityIds: ['hero'], storyTime: 200, openingShotId: shotId,
+      openingSession: { sessionId: randomUUID(), projectId: saved.project.id, instanceId: 1, expectedRevision: 7 } };
+    for (const scope of ['shot', 'episode', 'series'] as const) {
+      expect(await series({ ...liveQuery, castStyleScope: scope })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    }
+    expect(readLiveOpeningSnapshot).not.toHaveBeenCalled();
+    expect(await series(liveQuery)).toMatchObject({ ok: true, data: { opening: { currentSource: { kind: 'live', revision: 7 } } } });
+    expect(readLiveOpeningSnapshot).toHaveBeenCalled();
+    const scoped = async (styleScope: 'shot' | 'episode' | 'series', storyTime = 200, openingShotId = shotId) =>
+      castDesktopLibrary({ ...cmd, continuityContext: { ...cmd.continuityContext!, styleScope, storyTime, openingShotId,
+        priorStoryTime: undefined } }, new AbortController().signal, index, undefined, undefined, series);
+    const first = (result: Awaited<ReturnType<typeof scoped>>) => {
+      if (!result.ok) throw Error(result.message);
+      const groups = (result.data.roles as Array<{ groups: Array<{ continuity: string; choices: Array<{ libraryItemName: string; styleNameHint: unknown }> }> }>)[0]!.groups;
+      expect(groups).toHaveLength(3);
+      expect(groups.every(group => group.continuity === 'unverified')).toBe(true);
+      return groups[0]!.choices[0];
+    };
+    for (const scope of ['shot', 'episode'] as const) expect(first(await scoped(scope))).toMatchObject({
+      libraryItemName: '剑客 像素', styleNameHint: { status: 'declared-style-name-support', basis: 'authored-name-only', scope, factIds: ['style-current'] },
+    });
+    expect(first(await scoped('series'))).toMatchObject({ libraryItemName: '剑客 水墨', styleNameHint: { status: 'unknown' } });
+    expect(first(await scoped('shot', 100))).toMatchObject({ libraryItemName: '剑客 水墨',
+      styleNameHint: { status: 'declared-style-name-support', factIds: ['style-early'] } });
+    expect(first(await scoped('shot', 200, randomUUID()))).toMatchObject({ styleNameHint: { status: 'unknown' } });
+    const free = await castDesktopLibrary({ ...cmd, continuityContext: undefined, roles: [{ id: 'lead', must: ['剑客'] }] },
+      new AbortController().signal, index, undefined, undefined, series);
+    expect(first(free)).toMatchObject({ libraryItemName: '剑客 水墨' });
+    expect(first(free)?.styleNameHint).toBeUndefined();
+    await send({ action: 'withdraw', factId: 'style-current' });
+    expect(first(await scoped('episode'))).toMatchObject({ styleNameHint: { status: 'unknown' } });
 
   } finally { index.close(); await rm(folder, { recursive: true, force: true }); }
 });

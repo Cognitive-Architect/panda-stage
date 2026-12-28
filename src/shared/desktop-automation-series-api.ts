@@ -350,12 +350,15 @@ const query = z.strictObject({
   habitKey: label.optional(), topic: label.optional(), resourceRecordId: id.optional(), recommendResources: z.boolean().optional(), recommendationStyle: label.optional(), resourceStatus: z.enum(['unused-candidate', 'used', 'director-approved']).optional(), storyTime: clock.optional(), offset: clock.optional(),
   limit: z.number().int().min(1).max(24).optional(), retainedOffset: clock.optional(), includeMethodReferences: z.literal(true).optional(), ...recommendationIntentFields,
   storyEvidencePin: z.literal(true).optional(),
+  castStyleScope: z.enum(['shot', 'episode', 'series']).optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.')
   .refine(row => !row.habitKey || Boolean(row.episodeId && row.openingShotId && row.storyTime !== undefined),
     'Habit lookup requires a selected opening Shot and explicit story time.')
   .refine(row => !row.storyEvidencePin || (!!row.episodeId && !!row.identityIds?.length && row.storyTime !== undefined),
     'Story evidence pin requires explicit episode, identities and story time.')
+  .refine(row => !row.castStyleScope || (!!row.storyEvidencePin && !!row.openingShotId), 'Scoped casting style requires pinned story evidence and an explicit Shot.')
+  .refine(row => !(row.castStyleScope && row.openingSession), 'Scoped casting style requires a saved Shot, not a live opening session.')
   .refine(validRecommendationIntent, 'Recommendation intent requires a receiving work; intentional echo requires an exact reference.');
 export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, SeriesAssemblyHandRepair, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, suggestCloseout, decideCloseout, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, prepareFlashback, locateResource, assetReferences, query, rejectStyleSuggestion, decideStyleSuggestion, withdrawStyleDecision, inspectMethodEvidence, previewMethodEvidence, confirmMethodEvidence, prepareHandoff, previewHandoff, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;

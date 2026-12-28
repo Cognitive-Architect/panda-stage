@@ -2194,6 +2194,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     roles: z.array(CastRole).min(1).max(16), limit: z.int().min(1).max(12).optional(),
     continuityContext: z.strictObject({ seriesId: z.string().min(1).max(128), episodeId: z.string().min(1).max(128),
       openingShotId: z.string().min(1).max(128), storyTime: TimeMsSchema, priorStoryTime: TimeMsSchema.optional(),
+      styleScope: z.enum(['shot', 'episode', 'series']).optional(),
     }).refine(context => context.priorStoryTime === undefined || context.priorStoryTime < context.storyTime).optional(),
     detail: z.enum(['summary', 'standard', 'full']).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
