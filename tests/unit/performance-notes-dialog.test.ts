@@ -21,7 +21,9 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') {
       return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [
-        { episodeId: 'e2', label: '开场 · 制作顺序 2' }, { episodeId: 'e3', label: '开场 · 制作顺序 3' }] }] } };
+        { episodeId: 'e2', label: '开场 · 制作顺序 2' }, { episodeId: 'e3', label: '开场 · 制作顺序 3' }],
+        habitRecipients: [{ episodeId: 'e2', projectId:'project-2', label: '开场 · 制作顺序 2' },
+          { episodeId: 'e3', projectId:'project-3', label: '开场 · 制作顺序 3' }] }] } };
     }
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'query') return { ok: true, data: {
@@ -161,7 +163,36 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     const directed = calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1);
     expect(directed).toMatchObject({ approval: { scope: { kind: 'work-motion', episodeId: 'e3' } } });
     expect(directed).not.toHaveProperty('expectedSceneContextHash');
+    await select('范围', 'habit');
+    await select('适用范围', 'genre');
+    await setText('习惯键（试演和开镜查询用同一键）', '共同节奏');
+    await setText('题材名称', '喜剧');
+    await setText('故事时间起（含）', '0');
+    await setText('故事时间止（不含）', '100');
+    const classifiedChecks = () => [...host.querySelectorAll('fieldset label')].filter(label => label.textContent?.includes('开场'));
+    const approvalButton = () => [...host.querySelectorAll('button')].find(item => item.textContent === '认可本段')!;
+    expect(classifiedChecks().map(label => label.textContent?.trim())).toEqual(['开场 · 制作顺序 2', '开场 · 制作顺序 3']);
+    expect(classifiedChecks().every(label => !label.querySelector('input')!.checked)).toBe(true);
+    expect(approvalButton().disabled).toBe(true);
+    await act(async () => classifiedChecks()[1]!.querySelector('input')!.click());
+    await press('认可本段');
+    const classified = calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1);
+    expect(classified).toMatchObject({ approval: { scope: { kind: 'habit', target: {
+      kind: 'genre', label: '喜剧', members: [{ episodeId: 'e3', projectId: 'project-3' }],
+    } } } });
+    expect(classified).not.toHaveProperty('expectedSceneContextHash');
+    expect(classified).not.toHaveProperty('approval.retainMethodText');
+    await select('适用范围', 'studio');
+    await setText('工作室名称', '工作室');
+    expect(approvalButton().disabled).toBe(true);
+    await act(async () => classifiedChecks()[0]!.querySelector('input')!.click());
+    await press('认可本段');
+    expect(calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1))
+      .toMatchObject({ approval: { scope: { kind: 'habit', target: {
+        kind: 'studio', label: '工作室', members: [{ episodeId: 'e2', projectId: 'project-2' }],
+      } } } });
     await render('action-a', 3);
+    expect(classifiedChecks().every(label => !label.querySelector('input')!.checked)).toBe(true);
     expect(host.textContent).toContain('保留 A 的场记');
   } finally {
     await act(async () => root.unmount());

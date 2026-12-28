@@ -1809,11 +1809,21 @@ it('limits classified habits to exact explicitly selected works without sharing 
       otherRoot=path.join(folder,'other.pandastage');
     const source=await stagePerformance(projects,sourceRoot), target=await stagePerformance(projects,targetRoot), other=await stagePerformance(projects,otherRoot);
     const userData=path.join(folder,'app');
-    let series=createDesktopAutomationSeries({userData});
+    let series=createDesktopAutomationSeries({userData,readLiveOpeningSnapshot:()=>({project:source.staged,revision:1,openInstanceId:1,dirty:false})});
     const send=(command:Spec)=>series({name:'series.continuity',seriesId:'classified',...command});
     const data=async(command:Spec)=>{const result=await send(command);if(!result.ok)throw Error(result.message);return result.data;};
     for(const [episodeId,root,project,order] of [['src',sourceRoot,source.staged,1],['target',targetRoot,target.staged,2],['other',otherRoot,other.staged,3]] as const)
       await data({action:'link-episode',episode:{episodeId,projectId:project.id,projectRoot:root,label:'同名作品',productionOrder:order,story:{start:0,end:200}}});
+    const contextCommand={name:'series.continuity' as const,seriesId:'classified',action:'performance-context' as const,projectId:source.staged.id};
+    const context=await series(contextCommand,{projectRoot:sourceRoot,projectId:source.staged.id,revision:1,openInstanceId:1});
+    expect(context).toMatchObject({ok:true,data:{links:[{habitRecipients:[
+      {episodeId:'src',projectId:source.staged.id,label:'同名作品 · 制作顺序 1'},
+      {episodeId:'target',projectId:target.staged.id,label:'同名作品 · 制作顺序 2'},
+      {episodeId:'other',projectId:other.staged.id,label:'同名作品 · 制作顺序 3'},
+    ]}]}});
+    expect(await series(contextCommand)).toMatchObject({ok:true,data:{links:[{episodeId:'src'}]}});
+    const publicContext=await series(contextCommand);
+    if(publicContext.ok) expect(publicContext.data.links).not.toContainEqual(expect.objectContaining({habitRecipients:expect.anything()}));
     const selection={shotId:IDS.shot,layerId:IDS.layerChar,eventId:source.event.id,startMs:100,endMs:300};
     await data({action:'save-resource',resource:{id:'recipe',episodeId:'src',resourceId:source.actionId,kind:'character-action',
       status:'unused-candidate',recordedBy:'Director',suitability:'私人适合度',selection}});
