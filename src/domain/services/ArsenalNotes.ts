@@ -50,3 +50,21 @@ export function editArsenalNote(project: Project, shotId: string, raw: ArsenalNo
   }
   return { project: { ...project, arsenalNotes: found ? notes.map(row => row.id === id ? note : row) : [...notes, note] }, value: id };
 }
+
+/** Preserve the exact old authored evidence. A same-ID current note, even if
+ * rewritten, is never overwritten; absent locations are not resurrected. */
+export function restoreArsenalNotes(project: Project, historical: readonly ArsenalNote[], selectedIds: readonly string[]) {
+  const live = project.arsenalNotes ?? [];
+  const additions: ArsenalNote[] = [];
+  const value = [...new Set(selectedIds)].map(id => {
+    const note = historical.find(item => item.id === id);
+    const existing = live.find(item => item.id === id);
+    if (!note) return { id, status: 'missing-source' } as const;
+    if (existing) return { id, status: JSON.stringify(existing) === JSON.stringify(note) ? 'already-present' : 'conflict' } as const;
+    const shot = project.shots.find(item => item.id === note.version.shotId);
+    if (!shot || locationProblem(shot, note)) return { id, status: 'missing-location' } as const;
+    additions.push(note);
+    return { id, status: 'eligible' } as const;
+  });
+  return { project: additions.length ? { ...project, arsenalNotes: [...live, ...additions] } : project, value };
+}

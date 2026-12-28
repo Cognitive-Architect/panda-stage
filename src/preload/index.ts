@@ -236,6 +236,7 @@ const pandaStageApi = {
     restore: invokeContract(recoveryInvoke.restore),
     ignore: invokeContract(recoveryInvoke.ignore),
     discard: invokeContract(recoveryInvoke.discard),
+    historicalNotes: invokeContract(recoveryInvoke.historicalNotes),
     copyProtected: invokeContract(recoveryInvoke.copyProtected),
   },
   export: {

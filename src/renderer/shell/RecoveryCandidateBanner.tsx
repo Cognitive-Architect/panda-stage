@@ -2,6 +2,7 @@ import { Ellipsis, TriangleAlert, X } from 'lucide-react';
 import type { RecoveryCandidate } from '../../shared/recovery-api';
 import { STALE_RECOVERY_MESSAGE, type FormattedRecoveryError } from '../features/recovery/recoveryErrorMessages';
 import { Button, DecorativeIcon, IconButton } from '../ui';
+import { HistoricalNoteRecovery } from './HistoricalNoteRecovery';
 
 export interface RecoveryCandidateBannerProps {
   candidate: RecoveryCandidate;
@@ -154,6 +155,10 @@ export function RecoveryCandidateBanner({
             <code className="recovery-path">
               {candidate.recoveryFilePath}
             </code>
+            {candidate.snapshotSha256 && <HistoricalNoteRecovery
+              key={candidate.recoveryFilePath + candidate.snapshotSha256} disabled={secondaryDisabled}
+              target={{ projectRoot: candidate.projectRoot, projectId: candidate.projectId, recoveryFilePath: candidate.recoveryFilePath,
+                savedAtMs: candidate.savedAtMs, snapshotSha256: candidate.snapshotSha256 }} />}
             {candidate.protectedVersions?.length ? (
               <div data-testid="recovery-protected-versions">
                 <strong>已保留的重要恢复快照（{candidate.protectedVersions.length}）</strong>
@@ -161,6 +166,10 @@ export function RecoveryCandidateBanner({
                   <div key={version.recoveryFilePath}>
                     <span>{formatRecoveryTime(version.savedAtMs)}{version.staleAgainstFormal ? ' · 历史，禁止覆盖当前正式工程' : ''}</span>
                     <code className="recovery-path">{version.recoveryFilePath}</code>
+                    {version.snapshotSha256 && version.recoveryFilePath !== candidate.recoveryFilePath &&
+                      <HistoricalNoteRecovery key={version.snapshotSha256} disabled={secondaryDisabled}
+                        target={{ projectRoot: candidate.projectRoot, projectId: candidate.projectId, recoveryFilePath: version.recoveryFilePath,
+                          savedAtMs: version.savedAtMs, snapshotSha256: version.snapshotSha256 }} />}
                     {version.snapshotSha256 && onCopyProtected ? (
                       <Button disabled={secondaryDisabled} onClick={() => onCopyProtected(version)} type="button" variant="secondary">
                         保存独立副本

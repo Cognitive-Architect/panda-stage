@@ -149,6 +149,7 @@ export interface PandaStageBridge {
     restore: ContractInvoke<typeof recoveryInvoke.restore>;
     ignore: ContractInvoke<typeof recoveryInvoke.ignore>;
     discard: ContractInvoke<typeof recoveryInvoke.discard>;
+    historicalNotes: ContractInvoke<typeof recoveryInvoke.historicalNotes>;
     copyProtected: ContractInvoke<typeof recoveryInvoke.copyProtected>;
   };
   readonly export: {
