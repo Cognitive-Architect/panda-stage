@@ -2020,7 +2020,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     input: KneeAuditionSchema, placeholder: KneePlaceholderSchema.optional() }),
   z.strictObject({ name: z.literal('character.autorig.import.psd'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), sourcePath: z.string().trim().min(1).max(32_767),
-    expectedSourceVersion: SelectedSourceVersionSchema.optional(), layerPaths: PsdLayerPathsSchema.optional(), characterName: z.string().trim().min(1).max(48).optional(), operationId: z.uuid() }),
+    expectedSourceVersion: SelectedSourceVersionSchema.optional(), layerPaths: PsdLayerPathsSchema.optional(), appendLayerId: z.uuid().optional(), characterName: z.string().trim().min(1).max(48).optional(), operationId: z.uuid() }),
   z.strictObject({ name: z.literal('character.autorig.prepare'), ...Scene, operation: AutoRigPrepareOperationSchema }),
   z.strictObject({ name: z.literal('character.autorig.inspect'), ...Scene, operation: AutoRigInspectOperationSchema }),
   z.strictObject({ name: z.literal('character.autorig.edit'), ...Scene, expectedRevision: TimeMsSchema, operation: AutoRigEditOperationSchema }),

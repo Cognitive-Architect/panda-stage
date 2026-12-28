@@ -26,9 +26,10 @@ it('previews the chosen PSD layers and sends only their original paths from the 
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
   });
   const project = buildProject();
-  const importLayeredPsd = vi.fn(async (req: { operationId: string }) => ({
-    ok: true, savedRevision: 1, operationId: req.operationId, project: { ...project, name: '试灯' },
-    layerId: crypto.randomUUID(), characterId: crypto.randomUUID(), matchedSlots: [], skinPartIds: [], warnings: [], omitted: [],
+  const layerId = crypto.randomUUID(), characterId = crypto.randomUUID();
+  const importLayeredPsd = vi.fn(async (req: { operationId: string; baseRevision: number; appendLayerId?: string }) => ({
+    ok: true, savedRevision: req.baseRevision + 1, operationId: req.operationId, project: { ...project, name: req.appendLayerId ? '试灯追加' : '试灯' },
+    layerId, characterId, matchedSlots: [], skinPartIds: [], warnings: [], omitted: [],
   }));
   vi.stubGlobal('pandaStage', { projectResourceImport: { library }, autorig: { importLayeredPsd } });
   editorProjectStore.open('D:/test.pandastage', project);
@@ -64,6 +65,12 @@ it('previews the chosen PSD layers and sends only their original paths from the 
       shotId: IDS.shot, layerPaths: [[1, 0]], librarySource: { libraryToken: 'token', ...item }, name: '灯笼',
     }));
     expect(importLayeredPsd.mock.calls[0]![0]).not.toHaveProperty('sourcePath');
+    expect(editorProjectStore.getSnapshot()!.project.name).toBe('试灯');
+    await click('只选 前景 / 灯面');
+    await click('追加到原分层组');
+    expect(importLayeredPsd.mock.calls[1]![0]).toMatchObject({ appendLayerId: layerId, layerPaths: [[0,0]], librarySource: { libraryToken: 'token', ...item } });
+    expect(editorProjectStore.getSnapshot()!.project.name).toBe('试灯追加');
+    expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.name).toBe('试灯');
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.name).toBe(project.name);

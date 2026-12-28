@@ -199,7 +199,7 @@ export async function runDesktopAutoRigCommand(
         baseRevision: current.revision, openInstanceId, operationId: command.operationId,
         shotId: command.shotId, sourcePath: command.sourcePath,
         ...(command.expectedSourceVersion ? { expectedSourceVersion: command.expectedSourceVersion } : {}),
-        ...(command.layerPaths ? { layerPaths: command.layerPaths } : {}), ...(command.characterName ? { name: command.characterName } : {}),
+        ...(command.layerPaths ? { layerPaths: command.layerPaths } : {}), ...(command.appendLayerId ? { appendLayerId: command.appendLayerId } : {}), ...(command.characterName ? { name: command.characterName } : {}),
       });
       if (!answer) return fail('COMMAND_FAILED', 'PSD import was canceled.');
       if (!answer.ok) return { ok: false, code: 'COMMAND_FAILED', message: answer.message,
