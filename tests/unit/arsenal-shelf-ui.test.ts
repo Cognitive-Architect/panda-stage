@@ -243,3 +243,36 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     } });
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('uses distinct native classification lookup modes and displays the registered relationship source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const mapping = { id: crypto.randomUUID(), category: '机甲', term: '机器人', relation: 'related' as const };
+  let added = false;
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'taxonomy-add') added = true;
+    if (op.action.type === 'taxonomy-remove') added = false;
+    return { kind: 'shelf' as const, items: [], next: null, taxonomy: added ? [mapping] : [],
+      ...(op.action.type === 'list' && op.action.lookup === 'related' ? { expansions: added ? ['机器人'] : [] } : {}) };
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '机甲', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '分类词表')!.click());
+    const form = el.querySelector('[aria-label="分类词表编辑"] form')!;
+    form.querySelector<HTMLInputElement>('[name=category]')!.value = '机甲';
+    form.querySelector<HTMLInputElement>('[name=term]')!.value = '机器人';
+    form.querySelector<HTMLSelectElement>('[name=relation]')!.value = 'related';
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'taxonomy-add', mapping: { category: '机甲', term: '机器人', relation: 'related' } } });
+    const select = el.querySelector<HTMLSelectElement>('[aria-label="分类词检索方式"]')!;
+    select.value = 'related';
+    await act(async () => select.dispatchEvent(new Event('change', { bubbles: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '机甲', lookup: 'related' } });
+    expect(el.textContent).toContain('匹配已标记分类：机器人');
+    await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '移除关系')!.click());
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'taxonomy-remove', id: mapping.id } });
+    expect(el.textContent).toContain('没有登记此词的直接关系');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});

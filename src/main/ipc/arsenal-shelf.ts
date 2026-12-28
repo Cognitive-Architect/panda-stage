@@ -12,6 +12,7 @@ import { isLibraryDescendant } from './desktop-automation-library-index';
 import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
+import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
 import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
@@ -83,6 +84,10 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           root TEXT NOT NULL, source TEXT NOT NULL, companion TEXT NOT NULL, source_digest TEXT NOT NULL, companion_digest TEXT NOT NULL,
           detached INTEGER NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(root,source,companion,source_digest,companion_digest)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS taxonomy_mappings (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, term TEXT NOT NULL, relation TEXT NOT NULL,
+          UNIQUE(root,category,term,relation)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -153,8 +158,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
     }
     const remembered = path.resolve(directory);
-    const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? LIMIT 1')
-      .get(remembered, remembered);
+    const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? UNION ALL SELECT 1 FROM taxonomy_mappings WHERE root=? LIMIT 1')
+      .get(remembered, remembered, remembered);
     // A shelf cover and feedback belong to the local database. Avoid touching
     // a disconnected drive for every visible card when the canonical key matches.
     const local = action.type !== 'list' && action.type !== 'keep' && action.type !== 'reconnect';
@@ -172,13 +177,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     }
     if (action.type === 'access') return { kind: 'shelf', items: [], next: null,
       agentPreview: previewAccess(root), agentAccess: access.agentAccess(root) };
-    const required = action.type === 'batch' || (action.type === 'edit' && action.change.actor !== undefined) ? 5 : 2;
+    const required = action.type === 'batch' || action.type === 'taxonomy-add' || action.type === 'taxonomy-remove' || (action.type === 'edit' && action.change.actor !== undefined) ? 5 : 2;
     const checkWrite = (file: string) => {
       if (source === 'agent' && !access.canOperate(file, required)) throw new ShelfNotice('AGENT_ACCESS_REQUIRED_L' + required);
     };
     if (!['list', 'actor-impact', 'cover'].includes(action.type)) checkWrite(root);
     const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
       .all(root).map(row => ({ id: String(row.id), group: row.category as ArsenalFilter['group'], query: String(row.query) }));
+    if (action.type === 'taxonomy-add' || action.type === 'taxonomy-remove') {
+      return { kind: 'shelf', items: [], next: null, taxonomy: changeTaxonomy(db, root, action) };
+    }
     if (action.type === 'save-filter' || action.type === 'remove-filter') {
       if (action.type === 'save-filter') {
         db.prepare('INSERT OR IGNORE INTO saved_filters(id,root,category,query) VALUES(?,?,?,?)')
@@ -197,12 +205,21 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           ' #' || json_extract(card,'$.candidate.code') || ' ' || json_extract(card,'$.note') ||
           ' ' || (SELECT coalesce(group_concat(value,' '),'') FROM json_each(card,'$.tags'))
         ), lower(term.value))=0)` : '';
-      const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + match + ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
-        .all(root, ...(terms.length ? [JSON.stringify(terms)] : []), offset);
+      const taxonomy = taxonomyMappings(db, root);
+      const lookup = action.lookup ?? 'literal';
+      const expansions = lookup === 'literal' ? [] : taxonomyExpansions(taxonomy, action.query ?? '', lookup);
+      // Mapped lookups use exact saved classification labels only, not free-text
+      // guesses. This preserves original categories and permits one-hop lookup.
+      const mapped = lookup !== 'literal';
+      const expansionMatch = ` AND EXISTS (SELECT 1 FROM json_each(card,'$.tags') tag
+        WHERE lower(trim(tag.value)) IN (SELECT value FROM json_each(?)))`;
+      const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + (mapped ? expansionMatch : match) +
+        ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
+        .all(root, ...(mapped ? [JSON.stringify(expansions.map(x => x.replace(/[A-Z]/gu, c => c.toLowerCase())))] : terms.length ? [JSON.stringify(terms)] : []), offset);
       const names = new Map<string, number>();
       if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
-        ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
+        ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), taxonomy, actors: Array.from(names, ([label, count]) => ({ label, count })) }), ...(mapped ? { expansions } : {}), next: rows.length > 48 ? offset + 48 : null };
     }
     if (action.type === 'actor-impact') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');

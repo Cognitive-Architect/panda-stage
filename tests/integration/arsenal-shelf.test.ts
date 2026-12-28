@@ -290,3 +290,57 @@ it('keeps the original picker distinct from both voters, including reopen and un
     expect(await db.run(root, { type: 'list', group: 'avoided' }, 'agent')).toMatchObject({ items: [] });
   } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('keeps explicit same-word and near-word classification lookups separate and reversible after reopen', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-taxonomy-'));
+  const root = await realpath(profile);
+  const other = path.join(root, 'other');
+  await mkdir(other);
+  let shelf = createArsenalShelf(profile, async s => Buffer.from(s, 'base64'));
+  const labels = ['机甲', '机器人', '星舰', '机动装甲'];
+  const list = async (query: string, lookup: 'literal' | 'synonym' | 'related' = 'literal', directory = root) => {
+    const action = { type: 'list', query, lookup } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root: directory, action }).success).toBe(true);
+    const result = await shelf.run(directory, action, 'agent');
+    if (result.kind !== 'shelf') throw Error('Missing shelf result');
+    return { labels: result.items.map(c => c.tags[0]), expansions: result.expansions, taxonomy: result.taxonomy };
+  };
+  try {
+    for (const [index, label] of labels.entries()) {
+      const file = path.join(root, `sample-${index}.fla`);
+      await writeFile(file, `original-${index}`);
+      const selection = () => ({ sourcePath: file, sourceVersion: 'v1', archiveEntry: undefined, code: `0000000${index}`,
+        libraryItemName: label, frameIndex: 0, frameCount: 1, pngBase64: 'AAAA' });
+      const saved = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', selection);
+      if (saved.kind !== 'shelf') throw Error('Missing kept card');
+      await shelf.run(root, { type: 'edit', id: saved.items[0]!.id, change: { tags: [label] } }, 'director');
+    }
+    const add = async (category: string, term: string, relation: 'synonym' | 'related') => {
+      const action = { type: 'taxonomy-add', mapping: { category, term, relation } } as const;
+      expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action }).success).toBe(true);
+      return shelf.run(root, action, 'agent');
+    };
+    await shelf.setAgentAccess(root, { level: 2 });
+    await expect(add('机甲', '机器人', 'related')).rejects.toThrow('L5');
+    await shelf.setAgentAccess(root, { level: 5 });
+    await add('机甲', '机器人', 'related');
+    await add('机甲', '机动装甲', 'synonym');
+    await add('机器人', '星舰', 'related');
+    await expect(add('机器人', '机甲', 'synonym')).rejects.toThrow('词义');
+    shelf.close();
+    shelf = createArsenalShelf(profile, async s => Buffer.from(s, 'base64'));
+    expect(await list('机甲')).toMatchObject({ labels: ['机甲'] });
+    expect(await list('机甲', 'synonym')).toMatchObject({ labels: ['机动装甲'], expansions: ['机动装甲'] });
+    const near = await list('机甲', 'related');
+    expect(near).toMatchObject({ labels: ['机器人'], expansions: ['机器人'] });
+    expect(await list('机甲', 'related', other)).toMatchObject({ labels: [], expansions: [] });
+    expect(await list('机动装甲', 'synonym')).toMatchObject({ labels: ['机甲'] });
+    expect(await list('机动装甲', 'related')).toMatchObject({ labels: [], expansions: [] });
+    const mapping = near.taxonomy!.find(row => row.category === '机甲' && row.relation === 'related')!;
+    await shelf.run(root, { type: 'taxonomy-remove', id: mapping.id }, 'director');
+    expect(await list('机甲', 'related')).toMatchObject({ labels: [], expansions: [] });
+    expect(await list('机器人')).toMatchObject({ labels: ['机器人'] });
+    expect(await list('星舰')).toMatchObject({ labels: ['星舰'] });
+    expect(await list('机甲')).toMatchObject({ labels: ['机甲'] });
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
+});

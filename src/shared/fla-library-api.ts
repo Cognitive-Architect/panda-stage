@@ -78,6 +78,12 @@ export const ArsenalTransferReportSchema = z.strictObject({
   next: z.int().nonnegative().nullable(),
 });
 export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
+export const ArsenalTaxonomyMappingSchema = z.strictObject({ id: z.uuid(),
+  category: z.string().trim().min(1).max(80), term: z.string().trim().min(1).max(80),
+  relation: z.enum(['synonym', 'related']),
+});
+export type ArsenalTaxonomyMapping = z.infer<typeof ArsenalTaxonomyMappingSchema>;
+const TaxonomyLookup = z.enum(['literal', 'synonym', 'related']);
 const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
 // A companion is a suggested file relation, not proof of matching content.
 export const ArsenalMaterialIdentity = z.strictObject({ ...FileIdentity,
@@ -110,7 +116,9 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   ...ArsenalMaterialActionSchema.options,
   z.strictObject({ type: z.literal('access') }),
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
-    offset: z.int().nonnegative().optional() }),
+    offset: z.int().nonnegative().optional(), lookup: TaxonomyLookup.optional() }),
+  z.strictObject({ type: z.literal('taxonomy-add'), mapping: ArsenalTaxonomyMappingSchema.omit({ id: true }) }),
+  z.strictObject({ type: z.literal('taxonomy-remove'), id: z.uuid() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
   z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48) }),
@@ -248,7 +256,8 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     impact: z.array(z.strictObject({ id: z.uuid(), cards: z.int().positive(), confirmed: z.int().nonnegative(),
       sourceSha256: z.hash('sha256').optional() })).max(48).optional(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
-    filters: z.array(ArsenalFilterSchema).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
+    filters: z.array(ArsenalFilterSchema).optional(), taxonomy: z.array(ArsenalTaxonomyMappingSchema).max(128).optional(),
+    expansions: z.array(z.string().max(80)).max(128).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),

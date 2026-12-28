@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
 import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
-import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction } from '../../../shared/fla-library-api';
+import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
@@ -37,6 +37,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const [actors, setActors] = useState<Array<{ label: string; count: number }>>([]);
   const [filters, setFilters] = useState<ArsenalFilter[]>([]);
   const [batch, setBatch] = useState(false);
+  const [lookup, setLookup] = useState<'literal' | 'synonym' | 'related'>('literal');
+  const [taxonomy, setTaxonomy] = useState<ArsenalTaxonomyMapping[]>([]);
+  const [expansions, setExpansions] = useState<string[]>([]);
+  const [showTaxonomy, setShowTaxonomy] = useState(false);
   const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
   const ticket = useRef(0);
   const [sourceId, setSourceId] = useState<string>();
@@ -54,7 +58,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     setBusy(true);
     setError('');
     try {
-      const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim() } : {}) } });
+      const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim(), ...(lookup === 'literal' ? {} : { lookup }) } : {}) } });
       if (ticket.current !== id || response?.kind !== 'shelf') return;
       setOffline(!!response.offline);
       if (!offset) {
@@ -62,6 +66,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         setScope(response.agentAccess);
       }
       if (response.filters) setFilters(response.filters);
+      if (!offset) setTaxonomy(response.taxonomy ?? []);
+      setExpansions(response.expansions ?? []);
       if (response.actors) setActors(response.actors);
       setItems(old => offset ? [...old, ...response.items] : response.items);
       setNext(response.next);
@@ -71,6 +77,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   }
   useEffect(() => {
     setItems([]);
+    setExpansions([]);
     setSourceId(undefined);
     setBatch(false);
     setNext(null);
@@ -78,7 +85,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     setCompared([]);
     void read();
     return () => { ticket.current++; };
-  }, [group, revision, invoke, query]);
+  }, [group, revision, invoke, query, lookup]);
 
   async function reconnect(card: ArsenalCard, target?: ArsenalCard['candidate']) {
     const id = ticket.current;
@@ -132,6 +139,21 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     } finally { if (ticket.current === id) setBusy(false); }
   }
 
+  async function editTaxonomy(action: Extract<ArsenalShelfAction, { type: 'taxonomy-add' | 'taxonomy-remove' }>) {
+    const id = ++ticket.current;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await invoke({ kind: 'shelf', action });
+      if (ticket.current !== id) return;
+      if (response?.kind !== 'shelf' || !response.taxonomy) throw Error('未能更新分类词关系。');
+      setTaxonomy(response.taxonomy);
+      await read();
+    } catch (error) {
+      if (ticket.current === id) setError(error instanceof Error ? error.message : '未能更新分类词关系。');
+    } finally { if (ticket.current === id) setBusy(false); }
+  }
+
   async function saveFilter() {
     setBusy(true);
     setError('');
@@ -182,7 +204,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     <div className="arsenal-shelf-bar">
       <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
         const filter = filters.find(item => item.id === e.target.value);
-        if (filter) { setGroup(filter.group); onQuery?.(filter.query); }
+        if (filter) { setLookup('literal'); setGroup(filter.group); onQuery?.(filter.query); }
         else {
           if (saved) onQuery?.('');
           setGroup(e.target.value as Group);
@@ -193,7 +215,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
           {filters.map(filter => <option key={filter.id} value={filter.id}>{filter.query} · {groups[filter.group]}</option>)}
         </optgroup>}
       </select>
-      {!!query.trim() && <IconButton aria-label={saved ? '移除智能集合' : '保存智能集合'}
+      {!!query.trim() && lookup === 'literal' && <IconButton aria-label={saved ? '移除智能集合' : '保存智能集合'}
         title={saved ? '移除智能集合' : '保存智能集合'} variant="secondary" disabled={busy}
         icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}
       {preview && <IconButton aria-label={previewLabel} title={previewLabel} variant="secondary"
@@ -220,6 +242,29 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         {pair ? '返回选集' : '对比 ' + compared.length}
       </Button>}
     </div>
+    <div className="arsenal-shelf-bar">
+      <Button variant={showTaxonomy ? 'primary' : 'secondary'} disabled={busy || locked} onClick={() => setShowTaxonomy(!showTaxonomy)}>分类词表</Button>
+      {!!query.trim() && <select aria-label="分类词检索方式" value={lookup} disabled={busy} onChange={e => setLookup(e.target.value as typeof lookup)}>
+        <option value="literal">原词匹配</option><option value="synonym">明确同义</option><option value="related">相关近义（不合并）</option>
+      </select>}
+      {!!query.trim() && lookup !== 'literal' && !busy && <span role="status">{expansions.length ? `匹配已标记分类：${expansions.join('、')}` : '没有登记此词的直接关系'}</span>}
+    </div>
+    {showTaxonomy && <div aria-label="分类词表编辑">
+      <form onSubmit={event => {
+        event.preventDefault();
+        const form = new FormData(event.currentTarget);
+        const category = String(form.get('category') ?? '').trim(), term = String(form.get('term') ?? '').trim();
+        const relation = form.get('relation') === 'related' ? 'related' : 'synonym';
+        if (category && term) void editTaxonomy({ type: 'taxonomy-add', mapping: { category, term, relation } });
+      }}>
+        <input name="category" aria-label="原分类词" placeholder="原分类词" maxLength={80} required disabled={busy || locked} />
+        <input name="term" aria-label="关联分类词" placeholder="关联分类词" maxLength={80} required disabled={busy || locked} />
+        <select name="relation" aria-label="分类词关系" disabled={busy || locked}><option value="synonym">同义</option><option value="related">近义</option></select>
+        <Button type="submit" disabled={busy || locked}>添加关系</Button>
+      </form>
+      {taxonomy.map(row => <div key={row.id}>{row.category} · {row.relation === 'synonym' ? '同义' : '近义'} · {row.term}
+        <Button variant="secondary" disabled={busy || locked} onClick={() => void editTaxonomy({ type: 'taxonomy-remove', id: row.id })}>移除关系</Button></div>)}
+    </div>}
     {source && <ArsenalSource key={JSON.stringify([source.id, source.candidate.relativePath, source.candidate.sourceVersion])}
       card={source} invoke={invoke} project={project} locked={busy || locked} onClose={() => setSourceId(undefined)}
       onRelink={offline ? undefined : target => onPick(source, () => reconnect(source, target))} />}
