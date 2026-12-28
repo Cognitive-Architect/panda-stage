@@ -2,11 +2,36 @@
 
 ## 可选的中文模型
 
-基础检索可离线使用。需要中文看图时，在 Windows 终端中运行 `./scripts/install-arsenal-vision.ps1`。此命令由用户主动运行，约下载 719 MiB，目标为 `%APPDATA%\Panda Stage Arsenal\models\chinese-clip-vit-b-16`。其他开发或安装目录可用 `-Destination` 指向相应用户数据目录下的同一子目录。已有离线包时用 `-FromDirectory` 指向含有 visual.onnx、text.onnx、vocab.txt 的文件夹，安装过程也不会联网。脚本核对这三份文件的校验值，遇到不同版本会停止，保留原文件。安装中断后可用同一参数重跑，已核对通过的整件不用重传，未完成的单件从头补做。当前只支持下列固定模型版本，不自动替换不同版本。
+基础检索可离线使用。需要中文看图时，在 Windows 终端中运行 `./scripts/install-arsenal-vision.ps1`。此命令由用户主动运行，约下载 719 MiB，目标为 `%APPDATA%\Panda Stage Arsenal\models\chinese-clip-vit-b-16`。其他开发或安装目录可用 `-Destination` 指向相应用户数据目录下的同一子目录。已有离线包时用 `-FromDirectory` 指向含有 visual.onnx、text.onnx、vocab.txt 的文件夹，安装过程也不会联网。脚本核对这三份文件的大小和 SHA256，先准备完整同盘暂存目录，逐件只读锁定校验并在切换前复核同一版本；已存在并核对通过的文件无需重传。遇到不同版本会停止，只有明确加 `-Replace` 才替换，旧目录改名为备份并保留。安装或校验失败不会把部分新文件放进现有目录。请先退出 Panda Stage；如果进程恰在两次目录改名之间被强制中断，旧版本仍在旁边的 `.backup-…` 目录，可按下面方式重新安装，基础查找不依赖模型。只有需要激活完整安装包或卸载时才移动原模型目录，不触及素材、选集、人工修正和特征缓存。如果目标目录含三件模型文件、版本清单以外的任何文件或子目录，即使指定替换或卸载也会拒绝移动；请选择专用目录。
 
-程序按需在 CPU 上运行已安装的 ONNX Runtime，空闲约两分钟卸载模型。图片和检索词均留在本机。关闭应用后移走上述目录里的三份模型文件即可停用。未安装、文件不完整或本机推理不可用时仍可按名称和参考图的配色布局找素材。没有文本模型时会注明限制。图像模型推理失败时，整段结果改用基础配色布局（IMAGE_MODEL_FAILED），不会混排模型分数、重复扣减同一素材的视觉额度；回退时先补完原检索窗口（包括不可读取或额度不足的路径），再按原截止时间继续未查部分，续查不会跳回已扣减的路径。只有文字时回退文件名查找。桌面结果会注明实际方法和回退原因。
+### 离线兼容版本替换
 
-用 `capabilities`（`prefix: "library"`）查看 `library.visual`：`files-present` 仅表示文件尺寸符合预期，`loaded` 表示对应推理会话已加载；`load` 另记加载成功、失败或尚未尝试；`inference` 中的 `passed / failed / not-tested` 才表示当前文件版本的最近推理证据。返回各文件预期和实际字节、支持的安装版本、设备（当前 CPU）及磁盘占用；运行时内存未单独测量，返回 null。支持的安装版本不代表程序再次认证了文件字节，安装脚本另行校验 SHA256。正常换版/移走文件后，下次检索不会继续使用旧模型会话。视觉检索回执带实际使用的模型文件元数据版本，不会将旧版特征作为新版特征命中；按需重建，无需删除选集、人工修正或原件。桌面结果标题悬停可见模型版本；继续翻页时如模型或算法已变化，保留旧结果并提示从头搜索，不混排分数。
+默认仍只下载下面的固定版本，不自动探测或下载其他模型。用户已另行取得并授权可信、独立完整的 **Chinese-CLIP ViT-B/16 兼容 ONNX 导出包** 时，可明确选择本地三件套和供应方提供、独立核对的版本清单。例如：
+
+```powershell
+./scripts/install-arsenal-vision.ps1 -FromDirectory D:\trusted-clip -PackageManifest D:\trusted-clip\arsenal-vision-package.json -Replace
+./scripts/install-arsenal-vision.ps1 -Uninstall
+```
+
+清单格式为 `panda-stage-chinese-clip-onnx-v1`；revision 为 1–100 字符（ASCII 字母、数字、点、横线或下划线，首字符为字母或数字），files **正好**含三个文件名，每个对象含实际字节数及小写 64 位 SHA256。例如结构（数值和摘要仅示意，必须替换为可信包的真实值）：
+
+```json
+{
+  "format": "panda-stage-chinese-clip-onnx-v1",
+  "revision": "local-export-v2",
+  "files": {
+    "visual.onnx": { "bytes": 344958414, "sha256": "<visual SHA256>" },
+    "text.onnx": { "bytes": 408498740, "sha256": "<text SHA256>" },
+    "vocab.txt": { "bytes": 109540, "sha256": "<vocab SHA256>" }
+  }
+}
+```
+
+不支持任意架构、外部权重、额外运行时或由素材自动指定的模型。两份 ONNX 必须是同一特征空间：视觉 `pixel_values`（float32 [1,3,224,224]），文本 `input_ids`、`attention_mask`、`token_type_ids`（int64 [1,52]），输出 `embedding` 为 512 个 float32；文字采用 BERT WordPiece，PAD 为 0，含 UNK/CLS/SEP。ONNX 单件最多 2 GiB，词表最多 16 MiB。仅选择已核实出处、授权和兼容性的包；用户提供的清单是声明和校验值而非程序认证，是否适用以实际加载及推理为准。校验通过不代表推理正确。不兼容时程序退回基础方法。需要恢复旧版本时，以脚本返回的备份目录作为 `-FromDirectory`，若备份含版本清单则一并传入 `-PackageManifest`，存在现用版本时明确 `-Replace`。卸载只改名保存旧目录，确认不再需要后可自行删除备份释放空间。
+
+程序按需在 CPU 上运行已安装的 ONNX Runtime，空闲约两分钟卸载模型。图片和检索词均留在本机。关闭应用后用上述 `-Uninstall` 可以停用并保留备份。未安装、文件不完整或本机推理不可用时仍可按名称和参考图的配色布局找素材。没有文本模型时会注明限制。图像模型推理失败时，整段结果改用基础配色布局（IMAGE_MODEL_FAILED），不会混排模型分数、重复扣减同一素材的视觉额度；回退时先补完原检索窗口（包括不可读取或额度不足的路径），再按原截止时间继续未查部分，续查不会跳回已扣减的路径。只有文字时回退文件名查找。桌面结果会注明实际方法和回退原因。
+
+用 `capabilities`（`prefix: "library"`）查看 `library.visual`：`files-present` 仅表示文件尺寸符合预期，`loaded` 表示对应推理会话已加载；`load` 另记加载成功、失败或尚未尝试；`inference` 中的 `passed / failed / not-tested` 才表示当前文件版本的最近推理证据。返回各文件预期和实际字节、内置支持版本 `supportedRevision`、当前声明版本 `packageRevision`、`packageState`（无清单沿用原固定版 `legacy`，有清单且尺寸完整 `declared`，缺件 `incomplete`、声明无法安全读取 `unavailable` 或声明无效 `invalid`）、设备（当前 CPU）及磁盘占用；运行时内存未单独测量，返回 null。有清单的包必须完整，不混入固定版文件；云端占位或可用性未知时，不会被动读取清单或主动加载这些权重和词表；清单不代表程序再次认证了文件字节，安装脚本另行校验 SHA256。正常换版/移走文件后，下次检索不会继续使用旧模型会话。视觉检索回执带实际使用的模型文件元数据版本，不会将旧版特征作为新版特征命中；按需重建，无需删除选集、人工修正或原件。桌面结果标题悬停可见模型版本；继续翻页时如模型或算法已变化，保留旧结果并提示从头搜索，不混排分数。
 
 - [Chinese-CLIP ViT-B/16](https://github.com/OFA-Sys/Chinese-CLIP) 的 [ONNX 转换版](https://huggingface.co/i-dj/chinese-clip-onnx/tree/18ab3f78a52163f81ecdb700f2d26eb3a01b3b7b/chinese-clip-vit-b-16) 标注 MIT，由用户另行获取，安装包及源码仓库均不含权重。
 - 文本输入按原项目的 [BERT 分词方式](https://github.com/OFA-Sys/Chinese-CLIP/blob/master/cn_clip/clip/bert_tokenizer.py) 实现，取前 50 个内容词片。建议使用简短、具体的视觉描述。

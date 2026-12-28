@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, realpath, rm, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -95,6 +96,9 @@ it('compares the chosen aspect independently for references with the same colors
 // directory, so a late inference cannot consume the next test's mock.
 type FixtureCreate = (file: string, ...args: unknown[]) => Promise<unknown>;
 const modelFixtures = vi.hoisted(() => new Map<string, ReturnType<typeof vi.fn<FixtureCreate>>>());
+const actualModelSizeFixtures = vi.hoisted(() => new Set<string>());
+const modelManifestOpens = vi.hoisted(() => new Map<string, number>());
+const modelVocabularyReads = vi.hoisted(() => new Map<string, number>());
 vi.mock('onnxruntime-node', () => ({
   InferenceSession: { create: (file: string, ...args: unknown[]) => {
     const create = modelFixtures.get(path.dirname(file));
@@ -113,10 +117,23 @@ vi.mock('node:fs/promises', async importOriginal => {
   // Small deterministic files stand in for the optional large ONNX weights;
   // preserve real file identity and change timestamps from the filesystem.
   const sizes: Record<string, number> = { 'visual.onnx': 344958414, 'text.onnx': 408498740, 'vocab.txt': 109540 };
-  return { ...fs, lstat: async (file: string, options?: { bigint?: boolean }) => {
+  return { ...fs,
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const file = args[0];
+      if (typeof file === 'string' && modelManifestOpens.has(file))
+        modelManifestOpens.set(file, modelManifestOpens.get(file)! + 1);
+      return fs.open(...args);
+    },
+    readFile: async (...args: Parameters<typeof fs.readFile>) => {
+      const file = args[0];
+      if (typeof file === 'string' && modelVocabularyReads.has(file))
+        modelVocabularyReads.set(file, modelVocabularyReads.get(file)! + 1);
+      return fs.readFile(...args);
+    },
+    lstat: async (file: string, options?: { bigint?: boolean }) => {
     const stat = options?.bigint ? await fs.lstat(file, { bigint: true }) : await fs.lstat(file);
     const size = sizes[file.split(/[\\/]/u).at(-1)!];
-    if (size && stat.isFile() && Number(stat.size) > 0) Object.assign(stat, { size: options?.bigint ? BigInt(size) : size });
+    if (size && !actualModelSizeFixtures.has(path.dirname(file)) && stat.isFile() && Number(stat.size) > 0) Object.assign(stat, { size: options?.bigint ? BigInt(size) : size });
     return stat;
   } };
 });
@@ -224,7 +241,7 @@ it('keeps a late model inference isolated from a separate fixture failure', asyn
 // already substitute the optional ONNX runtime. Keep the real file, version,
 // budget and fallback contracts without depending on the Windows ATTR
 // helper's cold startup; windows-volume.test.ts covers the native boundary.
-const localityFixtures = vi.hoisted(() => new Map<string, (file: string, signal?: AbortSignal) => Promise<'local' | 'unknown'>>());
+const localityFixtures = vi.hoisted(() => new Map<string, (file: string, signal?: AbortSignal) => Promise<'local' | 'unknown' | 'cloud-only'>>());
 vi.mock('../../src/main/services/windows-volume', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/main/services/windows-volume')>();
   return { ...actual, queryWindowsFileAvailability: (file: string, signal?: AbortSignal) => {
@@ -488,5 +505,92 @@ it('carries the actual basic method and typed fallback reason through the native
   } finally {
     try { browser.close(); await visual.close(); index.close(); await rm(profile, { recursive: true, force: true }); }
     finally { availability.dispose(); fakeOrt.dispose(); }
+  }
+});
+
+it('switches an explicit compatible offline package as a unit and does not reuse a prior package score identity', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-package-'));
+  const models = path.join(profile, 'models');
+  const fakeOrt = fakeModelRuntime(models);
+  const encoder = createLibraryEncoder(models);
+  const manifestFile = path.join(models, 'arsenal-vision-package.json');
+  const contents = { 'visual.onnx': 'visual export', 'text.onnx': 'text export', 'vocab.txt': '[PAD]\n[UNK]\n[CLS]\n[SEP]' };
+  actualModelSizeFixtures.add(models);
+  modelManifestOpens.set(manifestFile, 0);
+  const vocabularyFile = path.join(models, 'vocab.txt');
+  modelVocabularyReads.set(vocabularyFile, 0);
+  let unavailable: string | undefined;
+  const locality = vi.fn(async (file: string) => file === unavailable ? 'cloud-only' as const : 'local' as const);
+  localityFixtures.set(models, locality);
+  const packageManifest = (revision: string) => ({
+    format: 'panda-stage-chinese-clip-onnx-v1', revision,
+    files: Object.fromEntries(Object.entries(contents).map(([name, value]) => [name, {
+      bytes: Buffer.byteLength(value), sha256: createHash('sha256').update(value).digest('hex'),
+    }])),
+  });
+  try {
+    await mkdir(models);
+    await Promise.all(Object.entries(contents).map(([name, value]) => writeFile(path.join(models, name), value)));
+    await writeFile(manifestFile, JSON.stringify(packageManifest('local-v1')));
+    fakeOrt.create.mockImplementation(async () => ({ run: fakeOrt.run, release: fakeOrt.release }));
+    fakeOrt.release.mockResolvedValue(undefined);
+    fakeOrt.run.mockResolvedValue({ embedding: { data: new Float32Array(512).fill(1) } });
+    unavailable = manifestFile;
+    expect(await encoder.status()).toMatchObject({ packageState: 'unavailable', image: 'unavailable' });
+    expect((await encoder.acquire(true)).method).toBe('color-layout');
+    expect(modelManifestOpens.get(manifestFile)).toBe(0);
+    expect(fakeOrt.create).not.toHaveBeenCalled();
+    unavailable = path.join(models, 'visual.onnx');
+    expect((await encoder.acquire(true)).method).toBe('color-layout');
+    expect(fakeOrt.create).not.toHaveBeenCalled();
+    unavailable = path.join(models, 'vocab.txt');
+    const imageOnly = await encoder.acquire(true);
+    expect(imageOnly.method).toBe('chinese-clip-vit-b-16');
+    expect(imageOnly.text).toBeUndefined();
+    expect(modelVocabularyReads.get(vocabularyFile)).toBe(0);
+    expect(fakeOrt.create).toHaveBeenCalledTimes(1);
+    unavailable = path.join(models, 'text.onnx');
+    expect((await encoder.acquire(true)).text).toBeUndefined();
+    expect(fakeOrt.create).toHaveBeenCalledTimes(1);
+    unavailable = undefined;
+    await encoder.close();
+    expect(await encoder.status()).toMatchObject({ packageRevision: 'local-v1', packageState: 'declared', image: 'files-present', text: 'files-present' });
+    const first = await encoder.acquire(true);
+    await first.image(new Uint8Array(224 * 224 * 4));
+    await first.text!('甲');
+    expect(await encoder.status()).toMatchObject({ inference: { image: 'passed', text: 'passed' } });
+
+    // A new package is a different feature space even when the weight file
+    // metadata has not changed (e.g. a revised local export/version contract).
+    await writeFile(manifestFile, JSON.stringify(packageManifest('local-v2')));
+    expect(await encoder.status()).toMatchObject({ packageRevision: 'local-v2', image: 'files-present',
+      inference: { image: 'not-tested', text: 'not-tested' } });
+    const second = await encoder.acquire(true);
+    expect(second.modelVersion).not.toBe(first.modelVersion);
+    expect(second.textModelVersion).not.toBe(first.textModelVersion);
+    await expect(first.image(new Uint8Array(224 * 224 * 4))).rejects.toThrow('Model changed');
+    await expect(first.text!('甲')).rejects.toThrow('Model changed');
+
+    // A partial explicit package must not borrow a legacy/default file or
+    // expose a loaded image from another revision.
+    await rm(path.join(models, 'text.onnx'));
+    expect(await encoder.status()).toMatchObject({ packageRevision: 'local-v2', packageState: 'incomplete', image: 'unavailable', text: 'unavailable' });
+    expect((await encoder.acquire(true)).method).toBe('color-layout');
+    await writeFile(path.join(models, 'text.onnx'), contents['text.onnx']);
+    await writeFile(manifestFile, JSON.stringify(packageManifest('local-v3')));
+    fakeOrt.create.mockImplementation(async file => {
+      if (file.endsWith('text.onnx')) await writeFile(manifestFile, JSON.stringify(packageManifest('local-v4')));
+      return { run: fakeOrt.run, release: fakeOrt.release };
+    });
+    // A package changing between creation of the image and text sessions must
+    // not publish either session under the new version's identity.
+    expect((await encoder.acquire(true)).method).toBe('color-layout');
+    expect(await encoder.status()).toMatchObject({ packageRevision: 'local-v4', image: 'files-present', text: 'files-present' });
+    await writeFile(manifestFile, JSON.stringify({ ...packageManifest('bad'), extras: ['../../private'] }));
+    expect(await encoder.status()).toMatchObject({ packageState: 'invalid', image: 'unavailable' });
+    expect((await encoder.acquire(true)).method).toBe('color-layout');
+  } finally {
+    try { await encoder.close(); await rm(profile, { recursive: true, force: true }); }
+    finally { actualModelSizeFixtures.delete(models); modelManifestOpens.delete(manifestFile); modelVocabularyReads.delete(vocabularyFile); localityFixtures.delete(models); fakeOrt.dispose(); }
   }
 });
