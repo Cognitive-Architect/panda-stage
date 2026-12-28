@@ -1,7 +1,7 @@
 # Panda Stage 整机 100× 性能优化续推进交接文档（Phase C-Tail / D 已落盘，待 PR #2482 复审 + Phase E）
 
 > **交接时间**：2026-12-28 18:37 (+08:00)\
-> **工作树路径**：`C:\Users\admin\.gemini\antigravity\worktrees\panda-stage-main\export_performance_first_principles`\
+> **工作树定位**　运行 `git worktree list`，查找下方分支对应的目录。\
 > **当前分支**：`perf/app-100x-phase-cd`（base：`origin/main` @ `836ea08b`）\
 > **活跃 Draft PR 1**：[#2482](https://github.com/Cognitive-Architect/panda-stage/pull/2482)（`perf/app-100x-phase-cd` → `main`，保持 Draft，绝不擅自 Ready / Merge / Close）\
 > **计划堆叠 Draft PR 2**：`perf/app-100x-phase-e`（待从 `perf/app-100x-phase-cd` 切出，base 设为 `perf/app-100x-phase-cd`，覆盖 Phase E1–E4 + 最终双轴复审与全量验收）
@@ -38,7 +38,7 @@
    pnpm build:electron
    ```
    （注：D3/D4 仅改了 renderer 代码，尚未在 D3/D4 后重跑全仓 `pnpm typecheck` 与 `pnpm build:electron`。）
-2. **两轴独立 `code-review`**（务必先读取 `C:\Users\admin\.agents\skills\code-review\SKILL.md`）：
+2. **两轴独立 `code-review`**。先在本机技能清单中找到 `code-review`，将其上级技能目录记作 `$SKILLS_HOME`，读取 `$SKILLS_HOME/code-review/SKILL.md`。
    - 固定基点：`origin/main`（`836ea08b`），评审范围 `origin/main..HEAD`。
    - 并行启动 2 个 `research` 子代理：
      - **Standards Reviewer**：依据 `AGENTS.md`、`DESIGN.md`、`docs/ipc.md` + Fowler 异味基线。
@@ -110,13 +110,13 @@ git checkout -b perf/app-100x-phase-e perf/app-100x-phase-cd
    - `tests/unit/editor-project-store.test.ts`：保留 80 ms / 2-frame 合并呈现契约。
    - `window.Konva.stages`：编辑器切直绘时绝不卸载 Konva `<Stage>`（仅通过 `visibility: hidden` + 跳过 `project-artwork` 子树），保证 `verify-workbench.cjs` 与暂停态交互 100% 兼容。
    - **已否决路线（勿重踩）**：单帧 `observe.frames` 传 921 KB `rawRgba` 回 Main 再 `deflateSync` 在实机上比 Worker `OffscreenCanvas.convertToBlob` 更慢且体积大 6 倍，已彻底回退。
-3. **现成实机基准与验证脚本**（位于本会话持久化 scratch 目录，可直接复用）：
-   - `C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\launch-isolated-app.cjs`（已含 `/marks`、`/eval`、`/cpu-start`、`/cpu-stop`、`/probe-konva-start`、`/probe-konva-stop`、`/profile-renderer`、`/quit` 及 `consoleLogs` 捕获）
-   - `C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-c-tail.cjs`（间隔/密集编辑+取图实机基准）
-   - `C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-domain-io.cjs`（领域/IO 微基准）
-   - `C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-electron-live.cjs`（整机冷启 / CLI / 编辑 / 观察 / 回放基准）
-   - `C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\profile-d4-playback.cjs`（编辑器回放 V8 CPU + Blink Trace 剖析）
-   - `C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\verify-d3-d4-parity.cjs`（Konva vs DirectStagePainter 同分辨率 SSIM/PSNR 对拍 + 成片预览 FPS 验证）
+3. **现成实机基准与验证脚本**。在本机历史会话的 `scratch` 目录中查找 `bench-c-tail.cjs`，将下列脚本所在目录记作 `$BENCH_DIR`。这些脚本未随仓库发布。
+   - `$BENCH_DIR/launch-isolated-app.cjs`（已含 `/marks`、`/eval`、`/cpu-start`、`/cpu-stop`、`/probe-konva-start`、`/probe-konva-stop`、`/profile-renderer`、`/quit` 及 `consoleLogs` 捕获）
+   - `$BENCH_DIR/bench-c-tail.cjs`（间隔/密集编辑+取图实机基准）
+   - `$BENCH_DIR/bench-app-domain-io.cjs`（领域/IO 微基准）
+   - `$BENCH_DIR/bench-app-electron-live.cjs`（整机冷启 / CLI / 编辑 / 观察 / 回放基准）
+   - `$BENCH_DIR/profile-d4-playback.cjs`（编辑器回放 V8 CPU + Blink Trace 剖析）
+   - `$BENCH_DIR/verify-d3-d4-parity.cjs`（Konva vs DirectStagePainter 同分辨率 SSIM/PSNR 对拍 + 成片预览 FPS 验证）
 4. **注意 1:1 屏幕像素直绘与 `verify-d3-d4-parity.cjs`**：
    - `CanvasStage` 回放态在 `fit` 视图下按 `Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))` 渲染（1:1 物理屏幕像素，避免在 CPU 软件渲染器上浪费 5–8× 过采样）；在 `actual`（100%）视图下自动回升至完整 `editorCanvasPixelRatio`（实测同分辨率对拍 Konva **SSIM 0.999976 / PSNR 56.53 dB**）。
    - 本机无独立 GPU（`Microsoft Basic Render Driver`），软件 Viz 合成器在全窗口定时重绘时存在约 ~65 ms 系统级背压，因此编辑器可见回放的渲染主线程 `BeginMainFrame` 已压到 **25.8–29.3 ms**（较 140.7–218.8 ms 提速 ~5–7×），成片预览独立叠加层已跑满 **60 fps（`rafP50 = 15.7 ms`）**。
