@@ -30,7 +30,7 @@ import { renderGenesisVisual } from '../../src/main/services/genesis-actor-art';
 
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, open: vi.fn(actual.open) };
+  return { ...actual, open: vi.fn(actual.open), readFile: vi.fn(actual.readFile) };
 });
 const folders: string[] = [];
 afterEach(async () => { vi.unstubAllGlobals(); editorProjectStore.clear(); await Promise.all(folders.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
@@ -1101,6 +1101,21 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
     .toMatchObject({ok:false,message:expect.stringContaining('工程使用许可')});
   const a=await plan(edit);
   expect(a).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
+  // A missing request index cannot turn an already claimed exact trial
+  // into a fresh request; test before this batch reaches its limit.
+  const { createRepairBudgetStore } = await import('../../src/main/ipc/desktop-automation-repair-budget');
+  const store=createRepairBudgetStore(options.userData!);
+  const directory=await store.locateSkinTrial({root,projectId:before.id,shotId,layerId:body.layer.id,batchId:edit.localTrialBatch!});
+  const firstClaim=JSON.parse(await readFile(path.join(directory,'1.claim'),'utf8'));
+  const firstRequestPath=path.join(directory,firstClaim.attemptId.toLowerCase()+'.request');
+  const firstRequestBytes=await readFile(firstRequestPath);
+  await rm(firstRequestPath);
+  try {
+    expect(await plan(edit)).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:1,known:1}});
+    expect(await new GenesisVisualService(options).plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:1,known:1}});
+    expect(await store.read(directory)).toMatchObject({consumed:1,known:1});
+    expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+  } finally { await writeFile(firstRequestPath,firstRequestBytes); }
   expect(await plan(edit)).toEqual(a);
   const b=await plan({...edit,skinName:'乙',parts:[rows[1]!]});
   expect(b).toMatchObject({ok:true,localTrialBudget:{consumed:2,known:2}});
@@ -1149,9 +1164,6 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
     expect(await new GenesisVisualService(options).plan({...capture(),edit})).toEqual(recoveredA);
   }
   // Missing completion evidence must stay uncertain rather than replaying the attempt.
-  const { createRepairBudgetStore } = await import('../../src/main/ipc/desktop-automation-repair-budget');
-  const store=createRepairBudgetStore(options.userData!);
-  const directory=await store.locateSkinTrial({root,projectId:before.id,shotId,layerId:body.layer.id,batchId:edit.localTrialBatch!});
   const receiptPath=path.join(directory,'1.result');
   const receiptBytes=await readFile(receiptPath);
   await rm(receiptPath);
@@ -1190,6 +1202,47 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
     },true);
     expect(await owner.plan({...capture(),edit})).toEqual(recoveredA);
   }
+  // Intercept the exact LAST result bytes (after lookup, count, and PNG checks),
+  // not the earlier probe. A returned Buffer is no longer an owner witness
+  // if its pathname is moved/replaced before the async read returns.
+  const actualFs=await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const withChangedCompletionRead=async (nth:number,run:()=>Promise<void>, substitute=false, target=receiptPath)=>{
+    const originalBytes=await actualFs.readFile(target);
+    let reads=0, changed=false;
+    const reader=vi.mocked(fsPromises.readFile);
+    reader.mockImplementation((async (...args: Parameters<typeof fsPromises.readFile>)=>{
+      const bytes=await actualFs.readFile(...args);
+      if(args[0]===receiptPath && ++reads===nth){
+        changed=true;
+        await rm(target);
+        if(substitute) await writeFile(target,JSON.stringify({...JSON.parse(originalBytes.toString('utf8')),candidateId:randomUUID()}));
+      }
+      return bytes;
+    }) as typeof fsPromises.readFile);
+    try { await run(); expect(changed).toBe(true); }
+    finally { reader.mockImplementation(actualFs.readFile); await writeFile(target,originalBytes); }
+  };
+  for(const owner of [recoveredService,new GenesisVisualService(options)]){
+    await withChangedCompletionRead(3,async()=>{
+      expect(await owner.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:2}});
+    });
+    expect(await owner.plan({...capture(),edit})).toEqual(recoveredA);
+    await withChangedCompletionRead(3,async()=>{
+      expect(await owner.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:3}});
+    },true);
+    expect(await owner.plan({...capture(),edit})).toEqual(recoveredA);
+  }
+  // Earlier owner leaves are part of the same witnessed generation. Even if
+  // the final result bytes are intact, losing its request or matching claim
+  // during that read cannot yield a successful preview.
+  const claimPath=path.join(directory,'1.claim');
+  const requestPath=path.join(directory,JSON.parse(await readFile(claimPath,'utf8')).attemptId.toLowerCase()+'.request');
+  for (const leaf of [claimPath,requestPath]) {
+    await withChangedCompletionRead(3,async()=>{
+      expect(await recoveredService.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true});
+    },false,leaf);
+    expect(await recoveredService.plan({...capture(),edit})).toEqual(recoveredA);
+  }
   // Adoption's initial lookup succeeds, then the completion disappears in
   // the native importer’s final file checks. The formal project stays intact.
   if(!recoveredA.ok)throw Error('missing recovered candidate');
@@ -1198,6 +1251,24 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
     expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
   });
   expect(await new GenesisVisualService(options).plan({...capture(),edit})).toEqual(recoveredA);
+  const secondReceiptPath=path.join(directory,'2.result');
+  const secondReceiptBytes=await readFile(secondReceiptPath);
+  const secondEdit={...edit,skinName:'乙',parts:[rows[1]!]};
+  const second=await recoveredService.plan({...capture(),edit:secondEdit});
+  if(!second.ok)throw Error('missing original second candidate');
+  let readCount=0, changedSecond=false;
+  const reader=vi.mocked(fsPromises.readFile);
+  reader.mockImplementation((async (...args: Parameters<typeof fsPromises.readFile>)=>{
+    const bytes=await actualFs.readFile(...args);
+    if(args[0]===secondReceiptPath && ++readCount===2){changedSecond=true;await rm(secondReceiptPath);}
+    return bytes;
+  }) as typeof fsPromises.readFile);
+  try {
+    expect(await recoveredService.commit({...capture(),token:second.token})).toMatchObject({ok:false});
+    expect(changedSecond).toBe(true);
+    expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+  } finally { reader.mockImplementation(actualFs.readFile); await writeFile(secondReceiptPath,secondReceiptBytes); }
+  expect(await new GenesisVisualService(options).plan({...capture(),edit:secondEdit})).toEqual({...b,localTrialBudget:{limit:3,consumed:3,known:3}});
   expect(capture().project).toEqual(before);
   expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
   if (!final.ok || !a.ok || !b.ok) throw new Error('missing candidate');

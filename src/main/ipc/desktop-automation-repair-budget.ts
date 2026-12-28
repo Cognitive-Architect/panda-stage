@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { RepairCurveFingerprintSchema, RepairDirectorStopSchema, type RepairDirectorStop, type DurableRepairStop } from '../../shared/rehearsal-repair-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
+import { matchesSelectedSourceSync, selectedSourceVersion } from '../services/selected-source-version';
 
 const Slot = z.strictObject({ attemptId: z.uuid(), requestFingerprint: z.string().regex(/^[0-9a-f]{64}$/u).optional() });
 export class RepairRequestIdentityConflict extends Error {
@@ -64,21 +66,74 @@ export function createRepairBudgetStore(userData: string) {
   const slot = (directory: string, index: number) => path.join(directory, String(index) + '.claim');
   const done = (directory: string, index: number) => path.join(directory, String(index) + '.result');
   const reviewed = (directory: string, index: number) => path.join(directory, String(index) + '.review');
-  async function lookup(directory: string, request: RequestIdentity) {
-    const claim = await readBoundedJsonFile(path.join(directory, request.attemptId.toLowerCase() + '.request'), 512, Slot, 'Local repair request');
+  async function lookup(directory: string, request: RequestIdentity, read = readBoundedJsonFile) {
+    const claim = await read(path.join(directory, request.attemptId.toLowerCase() + '.request'), 512, Slot, 'Local repair request');
     if (!claim) return null;
     if (claim.requestFingerprint !== request.requestFingerprint) throw new RepairRequestIdentityConflict();
     for (const index of [1, 2, 3]) {
-      const item = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local repair reservation');
+      const item = await read(slot(directory, index), 512, Slot, 'Local repair reservation');
       if (item?.attemptId !== claim.attemptId) continue;
       if (item.requestFingerprint !== claim.requestFingerprint) throw new Error('Repair request reservation mismatch.');
-      const result = await readBoundedJsonFile(done(directory, index), 512, Known, 'Local repair result');
+      const result = await read(done(directory, index), 512, Known, 'Local repair result');
       if (result && (result.attemptId !== item.attemptId || result.requestFingerprint !== item.requestFingerprint)) throw new Error('Repair result reservation mismatch.');
       return { outcome: result?.outcome ?? 'unknown', candidateId: result?.candidateId, admission: result?.admission,
         candidateAt: result?.candidateAt };
     }
     return { outcome: 'unknown' as const };
   }
+  // A missing request index does not release its numbered skin-trial claim.
+  // The claim is the independently durable evidence that a logical attempt
+  // was admitted; only restoration of the request can make it recoverable.
+  async function lookupSkinTrial(directory: string, request: RequestIdentity) {
+    const indexed = await lookup(directory, request);
+    if (indexed) return indexed;
+    let claimed = false;
+    for (const index of [1, 2, 3]) {
+      const item = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local skin trial reservation');
+      if (item?.attemptId !== request.attemptId) continue;
+      if (item.requestFingerprint !== request.requestFingerprint) throw new RepairRequestIdentityConflict();
+      claimed = true;
+    }
+    return claimed ? { outcome: 'unknown' as const } : null;
+  }
+
+  // Only the local visual trial publication path requires a synchronous
+  // witness of the three durable owner leaves after the asynchronous read.
+  // Ordinary repair lookup/accounting retains its existing semantics.
+  async function lookupSkinTrialCompletion(directory: string, request: RequestIdentity) {
+    const changed = () => new Error('原候选结算凭证在核对期间已变化。');
+    const canonical = await realpath(directory);
+    const owner = lstatSync(canonical, { bigint: true });
+    if (!owner.isDirectory() || owner.isSymbolicLink()) throw changed();
+    const fold = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
+    const pins: (() => boolean)[] = [];
+    const assertCurrent = () => {
+      try {
+        const current = lstatSync(canonical, { bigint: true });
+        if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== owner.dev || current.ino !== owner.ino ||
+            fold(realpathSync.native(directory)) !== fold(canonical) || !pins.every(pin => pin())) throw changed();
+      } catch { throw changed(); }
+    };
+    const read = async <T>(file: string, maxBytes: number, schema: z.ZodType<T>, label: string): Promise<T | null> => {
+      const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!before) return null;
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(maxBytes)) throw changed();
+      const version = selectedSourceVersion(before);
+      const leaf = path.join(canonical, path.basename(file));
+      const pin = () => matchesSelectedSourceSync(file, version, leaf);
+      if (!pin()) throw changed();
+      const parsed = await readBoundedJsonFile(file, maxBytes, schema, label);
+      if (!parsed || !pin()) throw changed();
+      pins.push(pin);
+      return parsed;
+    };
+    const receipt = await lookup(directory, request, read);
+    // Re-check every participating leaf together: an earlier request/claim
+    // cannot disappear or be substituted while the later result is read.
+    assertCurrent();
+    return { receipt, assertCurrent };
+  }
+
   async function readCurrent(directory: string) {
     const claims = await Promise.all([1, 2, 3].map(async index => {
       const claim = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local repair reservation');
@@ -105,31 +160,36 @@ export function createRepairBudgetStore(userData: string) {
     return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-skin-trial',
       hash([key.shotId.toLowerCase(), key.layerId.toLowerCase(), key.batchId.toLowerCase()]));
   };
+  async function reserveCurrent(directory: string, limit: number, request?: RequestIdentity, skinTrial = false) {
+    const status = await readCurrent(directory);
+    if (status.stopped || status.consumed >= limit) return null;
+    // Recheck inside the same serialized admission gate, even if a prior
+    // caller lookup saw no index. A lost index must never consume another slot.
+    if (skinTrial && request && await lookupSkinTrial(directory, request)) return null;
+    if (request) {
+      try { await insert(Slot.parse(request), path.join(directory, request.attemptId.toLowerCase() + '.request')); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null;
+        throw error;
+      }
+    }
+    for (let index = 1; index <= limit; index++) {
+      const claim = request ?? { attemptId: randomUUID() };
+      try { await insert(claim, slot(directory, index)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
+      return { claim, index, budget: await readCurrent(directory) };
+    }
+    return null;
+  }
   return { locate, locateSkinTrial, read: (directory: string) => serialized(directory, () => readCurrent(directory)),
     lookup: (directory: string, request: RequestIdentity) => serialized(directory, () => lookup(directory, request)),
-    reserve(directory: string, limit: number, request?: RequestIdentity) {
-      return serialized(directory, async () => {
-        const status = await readCurrent(directory);
-        if (status.stopped || status.consumed >= limit) return null;
-        if (request) {
-          try { await insert(Slot.parse(request), path.join(directory, request.attemptId.toLowerCase() + '.request')); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null;
-            throw error;
-          }
-        }
-        for (let index = 1; index <= limit; index++) {
-          const claim = request ?? { attemptId: randomUUID() };
-          try { await insert(claim, slot(directory, index)); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
-            throw error;
-          }
-          return { claim, index, budget: await readCurrent(directory) };
-        }
-        return null;
-      });
-    },
+    lookupSkinTrialCompletion: (directory: string, request: RequestIdentity) => serialized(directory, () => lookupSkinTrialCompletion(directory, request)),
+    lookupSkinTrial: (directory: string, request: RequestIdentity) => serialized(directory, () => lookupSkinTrial(directory, request)),
+    reserve: (directory: string, limit: number, request?: RequestIdentity) => serialized(directory, () => reserveCurrent(directory, limit, request)),
+    reserveSkinTrial: (directory: string, limit: number, request: RequestIdentity) => serialized(directory, () => reserveCurrent(directory, limit, request, true)),
     settle(directory: string, reservation: LocalRepairReservation, result: Omit<z.infer<typeof Known>, 'attemptId'>) {
       return serialized(directory, async () => {
         await insert(Known.parse({ ...reservation.claim, ...result }), done(directory, reservation.index));

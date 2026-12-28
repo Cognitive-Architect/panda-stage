@@ -88,11 +88,13 @@ export class GenesisVisualService {
 
   private async requireTrialCompletion(directory: string, identity: ReturnType<GenesisVisualService['trialIdentity']>,
     token: string, expected?: { candidateAt?: string }) {
-    const exact = await this.trialBudget?.lookup(directory, identity);
-    if (exact?.outcome !== 'candidate' || exact.candidateId !== token ||
+    const witness = await this.trialBudget?.lookupSkinTrialCompletion(directory, identity);
+    const exact = witness?.receipt;
+    if (!witness || exact?.outcome !== 'candidate' || exact.candidateId !== token ||
         (expected && exact.candidateAt !== expected.candidateAt))
       throw new Error('原候选结算结果待核对。');
-    return exact;
+    witness.assertCurrent();
+    return { ...exact, assertCurrent: witness.assertCurrent };
   }
 
   private assertTrialPinsCurrent(pins: LocalPropPngPin[]) {
@@ -125,14 +127,15 @@ export class GenesisVisualService {
         // Counts alone cannot prove THIS candidate. Re-read the exact immutable
         // completion after all long-running file/owner checks, and immediately
         // recheck byte pins and the active snapshot before publishing success.
-        await this.requireTrialCompletion(directory, identity, token, expected);
+        const completion = await this.requireTrialCompletion(directory, identity, token, expected);
         this.assertTrialPinsCurrent(pins);
         this.exactTrialScope(request);
+        completion.assertCurrent();
         return budget;
       };
       const retained = async () : Promise<GenesisVisualPlanResponse | undefined> => {
-        let existing: Awaited<ReturnType<typeof store.lookup>>;
-        try { existing = await store.lookup(directory, identity); }
+        let existing: Awaited<ReturnType<typeof store.lookupSkinTrial>>;
+        try { existing = await store.lookupSkinTrial(directory, identity); }
         catch (error) {
           if (!(error instanceof RepairRequestIdentityConflict)) return uncertain(error);
           return { ok: false, message: '该次试装对应的工程版本已变化，旧额度仍保留，未再次执行；请明确选择新的候选。', localTrialBudget: await receipt(), localTrialVersionConflict: true };
@@ -175,7 +178,12 @@ export class GenesisVisualService {
       if (old) return old;
       this.assertTrialRights(this.exactTrialScope(request), edit);
       await verifyOwner();
-      const reservation = await store.reserve(directory, 3, identity);
+      let reservation: Awaited<ReturnType<typeof store.reserveSkinTrial>>;
+      try { reservation = await store.reserveSkinTrial(directory, 3, identity); }
+      catch (error) {
+        if (error instanceof RepairRequestIdentityConflict) return await retained() ?? uncertain(error);
+        throw error;
+      }
       if (!reservation) return await retained() ?? { ok: false, message: '该组本地试装额度已用尽，其他操作不受影响。', localTrialBudget: await receipt() };
       const result = await this.planUnbudgeted(request);
       if (result.ok) {
@@ -423,7 +431,7 @@ export class GenesisVisualService {
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {
       return { ok: false, message: '工程已变更，请重新预演。' };
     }
-    let recheckTrialCompletion: (() => Promise<unknown>) | undefined;
+    let recheckTrialCompletion: (() => ReturnType<GenesisVisualService['requireTrialCompletion']>) | undefined;
     if (captured.edit.kind === 'skin-recolor' && captured.edit.localTrialBatch) {
       try {
         const store = this.trialBudget;
@@ -435,9 +443,10 @@ export class GenesisVisualService {
         const identity = this.trialIdentity(captured, edit);
         const receipt = await this.requireTrialCompletion(directory, identity, request.token);
         if (receipt.candidateAt && receipt.candidateAt !== result.project.updatedAt) throw new Error('候选时间与已结算请求不一致。');
+        receipt.assertCurrent();
         recheckTrialCompletion = async () => {
           if (await locate() !== directory) throw new Error('试装所属工程位置已变化。');
-          await this.requireTrialCompletion(directory, identity, request.token, receipt);
+          return this.requireTrialCompletion(directory, identity, request.token, receipt);
         };
       } catch (error) {
         return { ok: false, message: error instanceof Error ? error.message : '试装结算记录不可用。', uncertain: true };
@@ -588,9 +597,10 @@ export class GenesisVisualService {
                   for (const reference of references.values()) await readLocalPropPng(request.projectRoot, reference);
                   if (trialPins) {
                     await this.verifyTrialPins(trialPins);
-                    await recheckTrialCompletion!();
+                    const completion = await recheckTrialCompletion!();
                     this.assertTrialPinsCurrent(trialPins);
                     this.exactTrialScope(captured);
+                    completion.assertCurrent();
                   }
                   return saveRecoloredSkin(base, captured.edit, result.skinId!, images).project;
                 }
