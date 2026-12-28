@@ -1,6 +1,7 @@
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
 import { trackDrawingProgress } from './drawing-progress';
 import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
@@ -469,7 +470,17 @@ export class ExportService {
         removedBytes: result.removedBytes + (clear ? pixels : 0) };
     };
     if (action.kind === 'inspect') return run();
-    const pending = this.cacheChange = run();
+    return this.changeCache(run());
+  }
+
+  async reclaimIdlePixels(canContinue: () => boolean) {
+    const idle = () => !this.activeJob && !this.foregroundOwnsRenderer && !this.foregroundRequest && canContinue();
+    if (this.cacheChange || !this.visualIntermediate || !idle()) return 0;
+    return this.changeCache(this.visualIntermediate.reclaimPublishedPixels(idle));
+  }
+
+  private async changeCache<T>(pending: Promise<T>) {
+    this.cacheChange = pending;
     try { return await pending; }
     finally {
       this.cacheChange = undefined;
@@ -1111,6 +1122,16 @@ export class ExportService {
     return first?.sourceTimeMs ?? first?.timeMs ?? 0;
   }
 
+  private pngVisualReuse(input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>, solidClear: boolean,
+    payload: 'png' | 'rgba' = 'png') {
+    // Editorial dissolves and repeated takes depend on both appearances and
+    // sequence time. A Shot/local-frame key cannot certify the output pixels.
+    if (input.candidate.project.activeEditorialSequenceId || input.candidate.stageSize ||
+        this.renderer.directTargetOutput || schedule.selectedLayer) return;
+    return prepareFrozenVisualReuse(input, schedule.shots, payload, solidClear, this.publishedVisuals,
+      this.visualIntermediate, () => this.renderer.visualCacheIdentity);
+  }
+
   private async renderPngExportFrames(
     active: ActiveJob,
     record: ExportJobRecord,
@@ -1131,11 +1152,7 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    // Editorial dissolves and repeated takes depend on both appearances and
-    // sequence time. A Shot/local-frame key cannot certify the output pixels.
-    const visualReuse = !input.candidate.project.activeEditorialSequenceId && !input.candidate.stageSize &&
-      !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
-      ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
+    const visualReuse = observationRegion ? undefined : this.pngVisualReuse(input, schedule, solidClear);
     const sourceProject = this.pngSourceProject(input, project);
     const render = await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -1182,8 +1199,7 @@ export class ExportService {
       const scopedProject = { ...input.candidate.project, shots: schedule.shots };
       const solidClear = !(input.candidate.pngSequence?.transparent ||
         ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity);
+      const visualReuse = this.pngVisualReuse(input, schedule, solidClear);
       const sourceProject = this.pngSourceProject(input, scopedProject);
       record.phase = 'preparing';
       this.emit(record);
@@ -1388,16 +1404,7 @@ export class ExportService {
         : undefined;
       // Packed atlas composition has no explicit solidClear (unlike the
       // legacy grid). Share the decoded-frame input only for matching pixels.
-      const visualReuse = input.candidate.stageSize || this.renderer.directTargetOutput || schedule.selectedLayer ? undefined :
-        prepareFrozenVisualReuse(
-          input,
-          schedule.shots,
-          rawRgbaAttemptId ? 'rgba' : 'png',
-          false,
-          this.publishedVisuals,
-          this.visualIntermediate,
-          () => this.renderer.visualCacheIdentity,
-        );
+      const visualReuse = this.pngVisualReuse(input, schedule, false, rawRgbaAttemptId ? 'rgba' : 'png');
       const sourceProject = this.pngSourceProject(input, scopedProject);
       const anchor =
         atlasOptions.anchor ??
@@ -1521,7 +1528,7 @@ export class ExportService {
       const animationName =
         atlasOptions.animationName?.trim() ||
         schedule.selectedLayer?.name.trim() ||
-        schedule.shot.name.trim() ||
+        (schedule.shots.length > 1 ? input.candidate.project.name : schedule.shot.name).trim() ||
         'clip';
       const targetMeta = schedule.selectedLayer
         ? {
@@ -2639,15 +2646,18 @@ export class ExportService {
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const editorialSegments = !idle && segmentPreference !== '0' && editorialScope &&
-        !videoSupply && 'format' in settings && settings.format === 'mp4';
+        'format' in settings && settings.format === 'mp4';
       // Straight editorial cuts can pass the same resolved canvas as ordinary
       // MP4 shots. Blends and editorial text retain the composed PNG path.
+      // Empty explicit subtitles still suppress dialogue captions. Keep their
+      // composition route stable when the last cue is removed.
       const editorialRaw = editorialSegments && !!rgbaAttemptId && hasSimpleEditorialCuts(project) &&
+        editorialSequence(project)?.subtitleCues === undefined &&
         (exportScope?.kind !== 'sequence' || exportScope.sequenceId === project.activeEditorialSequenceId);
       const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!segmented && !idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
+      if (!segmented && !idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments || editorialSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || mixedSegments || editorialSegments || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && (webmSegments || (adapter.encodeIndependentMp4Segment &&
@@ -2662,7 +2672,7 @@ export class ExportService {
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath, ...(editorialRaw ? [packed ? 'rgb24' : 'rgba'] : [])]);
         const plan = encoder ? editorialSegments
           ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
-            this.visualIntermediate.subtitleEnvironment, audioMixPlan)
+            this.visualIntermediate.subtitleEnvironment, audioMixPlan, videoSupply)
           : webmSegments
           ? await planIndependentWebmSegments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment) : mixedSegments
@@ -2720,7 +2730,8 @@ export class ExportService {
                 joinIndependentMp4Segments: adapter.joinIndependentMp4Segments!.bind(adapter),
               },
               fs: this.fileSystem, signal, render: io => renderAttempt(io, schedule.frames),
-              verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
+              verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity &&
+                (!editorialSegments || !videoSupply?.getDiagnostics().length),
             });
             const first = schedule.layout[0];
             if (webm) {

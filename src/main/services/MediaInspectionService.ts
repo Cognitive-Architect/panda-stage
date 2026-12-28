@@ -202,6 +202,19 @@ export class MediaInspectionService {
     }
   }
 
+  // Some cover packs contain WebP bytes under .png names. Only a read-only
+  // preview may use the actual codec instead of the declared import format.
+  async inspectForPreview(sourcePath: string, declaredMimeType: string): Promise<InspectedMedia> {
+    try {
+      return await this.inspect(sourcePath, declaredMimeType);
+    } catch (error) {
+      if (!(error instanceof MediaInspectionError) || error.code !== 'ASSET_IMPORT_INVALID_CONTENT' ||
+          (declaredMimeType !== 'image/png' && declaredMimeType !== 'image/jpeg')) throw error;
+      const dimensions = inspectWebpDimensions(await this.readRange(sourcePath, 0, 64));
+      return { kind: 'image', extension: '.webp', mimeType: 'image/webp', ...dimensions, requiresDerivedPngConversion: true };
+    }
+  }
+
   private async inspectPng(
     sourcePath: string,
   ): Promise<{ width: number; height: number }> {

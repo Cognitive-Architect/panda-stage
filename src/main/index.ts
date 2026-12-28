@@ -27,6 +27,10 @@ import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/ex
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
+import { createArsenalMotion } from './ipc/arsenal-motion';
+import { createArsenalShelf } from './ipc/arsenal-shelf';
+import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
+import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
 import { startDesktopAutomation } from './ipc/desktop-automation';
 import { registerExportPreparationIpcHandlers } from './ipc/register-export-preparation-ipc-handlers';
 import { ExportService, type FullProbeExportResult } from './services/ExportService';
@@ -35,6 +39,7 @@ import { startVisualReuse } from './services/visual-reuse-startup';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
+import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
@@ -62,6 +67,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { createFlaSymbolBrowser } from './ipc/fla-symbol-browser';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
 import { castApprovedTrials } from './services/SeriesApprovedTrialCasting';
 import { LocalResourceLibraryService } from './services/LocalResourceLibraryService';
@@ -115,7 +121,7 @@ import { ExportPreparationService, type ExportPreparationServiceOptions } from '
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
 import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
-import { idleRenderer, IdleRenderService } from './services/IdleRenderService';
+import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
@@ -669,20 +675,24 @@ async function initialize(): Promise<void> {
   };
   exportPreparationService = new ExportPreparationService({ ...preparationOptions, borrowForComparison });
   if (visualIntermediate) {
+    const cacheVolume = path.dirname(path.dirname(visualIntermediate.checkpointDirectory));
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
         (mode !== 'quiet' || !powerMonitor.isOnBatteryPower())), preparationOptions.getCurrentProjectSnapshot, async () => {
-      const volumes = await Promise.all([tmpdir(), path.dirname(path.dirname(visualIntermediate.checkpointDirectory))]
+      const volumes = await Promise.all([tmpdir(), cacheVolume]
         .map(directory => statfs(directory).catch(() => undefined)));
       const diskBytes = volumes.every(volume => volume !== undefined)
         ? Math.min(...volumes.map(volume => volume!.bavail * volume!.bsize)) : null;
       return { diskBytes, memoryBytes: freemem() };
     }, async ({ root, projectId }, canContinue) => {
-      // Reuse only the existing process-owned frozen candidate lifecycle.
-      // Encoded slots have no exclusive cross-process removal proof.
-      return { expiredCandidates: await exportPreparationService?.reclaimExpiredPressureCandidates(root, projectId, canContinue) ?? 0 };
-    });
+      const expiredCandidates = await exportPreparationService?.reclaimExpiredPressureCandidates(root, projectId, canContinue) ?? 0;
+      // Only a snapshot written here can be removed. Encoded slots and resume journals stay intact.
+      const volume = canContinue() && await statfs(cacheVolume).catch(() => undefined);
+      const cacheBytes = volume && volume.bavail * volume.bsize < LOW_IDLE_DISK_BYTES
+        ? await exportService?.reclaimIdlePixels(canContinue) ?? 0 : 0;
+      return { expiredCandidates, cacheBytes };
+    }, visualReuse);
   }
   try {
     const profile = app.getPath('userData');
@@ -878,8 +888,50 @@ async function initialize(): Promise<void> {
     },
     readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
   };
-  removeProjectResourceImportIpcHandlers =
+  const libraryMedia = {
+    probeReferenceVideo: ffmpegAdapter.probeReferenceVideo.bind(ffmpegAdapter),
+    decodeFlaVideoFramesSequential: ffmpegAdapter.decodeFlaVideoFramesSequential.bind(ffmpegAdapter),
+    writeMotionPreview: ffmpegAdapter.writeMotionPreview.bind(ffmpegAdapter),
+    extractFlaVideoAudioTrack: ffmpegAdapter.extractFlaVideoAudioTrack.bind(ffmpegAdapter),
+    probeAudioFile: ffmpegAdapter.probeAudioFile.bind(ffmpegAdapter),
+    writeAudioAudition: ffmpegAdapter.writeAudioAudition.bind(ffmpegAdapter),
+    readAnimatedImage: createAnimatedImageReader(() => mainWindow?.webContents),
+  };
+  const importAssets = createDesktopAutomationAssetImporter(assetImportService,
+    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, libraryMedia);
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
+  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
+  const libraryShelf = createArsenalShelf(app.getPath('userData'));
+  const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
+  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia);
+  const resourceImportHandlers =
     registerProjectResourceImportIpcHandlers({
+      importAssets,
+      shelfTools: {
+        transfer: libraryShelf.transfer,
+        chooseFile: async (window, mode, directory) => {
+          const filters = [{ name: '百宝阁选集', extensions: ['arsenal'] }];
+          if (mode === 'backup') {
+            const picked = await dialog.showSaveDialog(window, { title: '备份选集', filters,
+              defaultPath: directory + '.arsenal', buttonLabel: '预览备份' });
+            return picked.canceled ? null : picked.filePath ?? null;
+          }
+          const picked = await dialog.showOpenDialog(window, { title: '恢复选集', filters,
+            buttonLabel: '预览选集', properties: ['openFile'] });
+          return picked.canceled ? null : picked.filePaths[0] ?? null;
+        },
+      },
+      flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
+        { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf, media: libraryMedia,
+          shrink(bytes, edge) {
+            const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+            const { width, height } = image.getSize();
+            if (!width || !height) throw Error('无法读取动画帧。');
+            if (Math.max(width, height) <= edge) return Buffer.from(bytes).toString('base64');
+            return image.resize(width >= height ? { width: edge } : { height: edge }).toPNG().toString('base64');
+          },
+          motion: createArsenalMotion(flaSnapshotWindowManager, flaImportService.readPreviewMedia.bind(flaImportService)) }),
       getMainWindow: () => mainWindow,
       projectResourceImportService,
       resourceLibrary: { ...resourceLibrary, chooseDirectory: async window => {
@@ -890,6 +942,7 @@ async function initialize(): Promise<void> {
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
+  removeProjectResourceImportIpcHandlers = resourceImportHandlers;
   const genesisOptions: ConstructorParameters<typeof GenesisScriptService>[0] = {
     projects: projectService,
     importer: assetImportService,
@@ -945,6 +998,7 @@ async function initialize(): Promise<void> {
   });
   const autoRigJobService = new AutoRigJobService();
   removeAutoRigIpcHandlers = registerAutoRigIpcHandlers({
+    resolveLibraryPsd: resourceImportHandlers.resolvePsd,
     projectService,
     getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
     getMainWindow: () => mainWindow,
@@ -955,13 +1009,9 @@ async function initialize(): Promise<void> {
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
-  const thumbnailGenerator = new NativeImageThumbnailGenerator(
-    new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
-    nativeImage,
-  );
   const thumbnailService = new ThumbnailService(
     thumbnailCache,
-    thumbnailGenerator,
+    new NativeImageThumbnailGenerator(thumbnailGenerator, nativeImage),
   );
   const assetMetadataService = new AssetMetadataService({
     projectService,
@@ -974,6 +1024,8 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     assetMetadataService,
   });
+  const localDialogueRecognition = app.isPackaged
+    ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined;
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
     readCandidateImage: request => genesisVisual.readCandidateImage(request) ?? genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,
@@ -1001,6 +1053,9 @@ async function initialize(): Promise<void> {
       })),
     })),
     assetPreviewAudioService: new AssetPreviewAudioService({
+      localDialogueRecognition,
+      getCurrentProjectSnapshot: (projectRoot) =>
+        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       borrowValidatedProject: (projectRoot) =>
         autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       enableValidatedHashIndex: true,
@@ -1136,7 +1191,8 @@ async function initialize(): Promise<void> {
         const catalog = await buildRenderableTargetCatalog(
           bytes,
           createFlaStaticSnapshotBitmapMediaLookup(session.ir.media),
-          { metadataOnlyBitmaps: Boolean(session.loadMedia), includeAuthoredStates },
+          { metadataOnlyBitmaps: Boolean(session.loadMedia), includeAuthoredStates,
+            sequenceTargetId: includeAuthoredStates ? undefined : renderTargetId },
         );
         return catalog.ok ? catalog.entries.find(entry => entry.target.renderTargetId === renderTargetId)?.target : undefined;
       };
@@ -1310,6 +1366,11 @@ async function initialize(): Promise<void> {
       onNativeCloseSyncResponse,
     );
 
+  const libraryInspection = createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
+    flaFrameSequenceService ? {
+      store: flaFrameSequenceService,
+      render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
+    } : undefined, flaEmbeddedVideoService ?? undefined);
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
       (root, usage) => usage === 'compare' ? borrowForComparison(root) : preparationOptions.getCurrentProjectSnapshot(root),
@@ -1317,6 +1378,7 @@ async function initialize(): Promise<void> {
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
+      libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
@@ -1325,21 +1387,17 @@ async function initialize(): Promise<void> {
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
       directorReviews: performances,
-      importAssets: createDesktopAutomationAssetImporter(assetImportService,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
+      importAssets,
       thumbnailGenerator,
       libraryAudioProbe: ffmpegAdapter,
-      localDialogueRecognition: app.isPackaged ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined,
+      libraryVideo: libraryMedia,
+      localDialogueRecognition,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
       seriesDelivery,
       readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
-      flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
-        flaFrameSequenceService ? {
-          store: flaFrameSequenceService,
-          render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
-        } : undefined, flaEmbeddedVideoService ?? undefined),
+      flaInspection: libraryInspection,
       frameObservation: frameObservationJobs ?? undefined,
       openRehearsalObservation: openRehearsalPlayer,
       idleRenderer: idleRendering,
@@ -1357,7 +1415,12 @@ async function initialize(): Promise<void> {
   } catch (error) {
     console.error('Desktop automation could not start.', error);
     ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
-    stopDesktopAutomation = () => ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    stopDesktopAutomation = () => {
+      libraryShelf.close();
+      void libraryVisualSearch.close();
+      libraryDirectoryIndex.close();
+      ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    };
   }
   await createApplicationWindows();
   void visualReuse.retryAfterWindowLoad();

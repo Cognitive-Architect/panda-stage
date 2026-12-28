@@ -16,7 +16,8 @@ import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliverySer
 import { resolveMediaToolPaths } from '../../src/main/services/production-resources';
 import type { QueueItem } from '../../src/shared/export-queue';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
+import { SeriesArtifactInspectionSchema, SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
+import { resolveSavedSeriesScene } from '../../src/shared/series-saved-scene';
 
 const exec = promisify(execFile);
 
@@ -104,11 +105,27 @@ it('keeps real local film and editable project verification separate for each fr
           soundListened: false, subtitlesChecked: false, cutsChecked: false },
         { occurrenceId: draft.second, startFrame: 24, endFrame: 30, note: '保留待决乙', disposition: 'unresolved', pictureViewed: true,
           soundListened: false, subtitlesChecked: false, cutsChecked: false },
+        { occurrenceId: draft.second, startFrame: 36, endFrame: 42, note: '同一出镜另一处待决', disposition: 'unresolved', pictureViewed: false,
+          soundListened: false, subtitlesChecked: false, cutsChecked: false },
       ] } });
     expect(await inspect(draft.row)).toMatchObject({ value: { handback: { frozenCoverage: { status: 'frozen', coverage: {
-      rangeTotal: 2, ranges: [{ declaration: { note: '保留待决甲' }, position: { occurrenceId: draft.first, frameIndex: 0 } },
-        { declaration: { note: '保留待决乙' }, position: { occurrenceId: draft.second, frameIndex: 24, sourceTimeMs: 1000 } }],
+      rangeTotal: 3, ranges: [{ declaration: { note: '保留待决甲' }, position: { occurrenceId: draft.first, frameIndex: 0 } },
+        { declaration: { note: '保留待决乙' }, position: { occurrenceId: draft.second, frameIndex: 24, sourceTimeMs: 1000 } },
+        { declaration: { note: '同一出镜另一处待决' }, position: { occurrenceId: draft.second, frameIndex: 36, sourceTimeMs: 1500 } }],
     } } } } });
+    const targets = async () => SeriesArtifactInspectionSchema.parse(await service.command({
+      kind: 'inspect-artifact', jobId: draft.row.jobId,
+    })).handback?.reviewTargets;
+    const located = await targets();
+    expect(located?.map(item => item.rangeIndex)).toEqual([0, 1, 2]);
+    const reopened = { ...await projects.openReadOnly(draft.root), dirty: false };
+    expect(located?.map(({ scene }) => resolveSavedSeriesScene(reopened, scene)?.projectTimeMs)).toEqual([0, 1000, 1500]);
+    const late = located![2]!.scene;
+    expect(resolveSavedSeriesScene(reopened, { ...late, occurrenceId: draft.first })).toBeUndefined();
+    expect(resolveSavedSeriesScene(reopened, { ...late, reviewPosition: { ...late.reviewPosition, sourceTimeMs: 0 } })).toBeUndefined();
+    liveDirty = true;
+    expect(await targets()).toBeUndefined();
+    liveDirty = false;
     expect(await inspect(master.row)).toMatchObject({ value: { handback: { frozenCoverage: { status: 'frozen', coverage: { rangeTotal: 0 } } } } });
     expect(await inspect(draft.row)).toMatchObject({ ok: true, value: { verification: 'verified', handback: {
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: false }, disposition: 'rough-cut',

@@ -13,6 +13,7 @@ import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { resolveSavedSeriesScene, savedReviewTargets } from '../../src/shared/series-saved-scene';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../src/shared/preview/dialogue-subtitle';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -44,6 +45,22 @@ function visibleCaptions(project: Project, timeMs: number) {
 }
 
 describe('editorial subtitle interchange and packaging', () => {
+  it('reopens a review point after the exact saved intro without shifting the original take', () => {
+    const project = seed();
+    const root = 'D:/包装.pandastage';
+    const [target] = savedReviewTargets(project, root, seq, { rangeOffset: 64, ranges: [{
+      status: 'bound', sound: 'unverified',
+      declaration: { startFrame: 18, endFrame: 21, occurrenceId: id('4'), note: '开口', disposition: 'unresolved',
+        pictureViewed: true, soundListened: false, subtitlesChecked: false, cutsChecked: false },
+      position: { frameIndex: 18, outputFrameMs: 750, sequenceTimeMs: 750, sourceTimeMs: 250,
+        occurrenceId: id('4'), shotId: IDS.shot, role: 'single' },
+    }] }, profile);
+    expect(target?.rangeIndex).toBe(64);
+    const reopened = { project, projectRoot: root, dirty: false };
+    expect(resolveSavedSeriesScene(reopened, target!.scene)).toMatchObject({ projectTimeMs: 750, shotLocalTimeMs: 250 });
+    expect(resolveSavedSeriesScene(reopened, { ...target!.scene, profileId: id('99') })).toBeUndefined();
+  });
+
   it('roundtrips ordinary SRT, shifts picture, music and captions when a head is inserted, and never changes the source', () => {
     const original = seed();
     const parsed = inspectSrt(sample, 3000, IDS.subtitle);

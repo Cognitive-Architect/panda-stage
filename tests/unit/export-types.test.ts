@@ -204,6 +204,17 @@ describe('export frame schedule', () => {
 });
 
 describe('RF-P7.2 unified output contract', () => {
+  it('samples the next shot at an exact 25 fps cut after a trimmed start', () => {
+    const base = buildProject();
+    const first = { ...base.shots[0]!, durationMs: 9000 };
+    const second = { ...first, id: '13b82c46-40e1-4b17-9da7-6776ec401e13' };
+    const plan = planPngSequenceFrames({ ...base, shots: [first, second] },
+      { shotId: first.id, transparent: true, spriteSheet: true }, { kind: 'range', startMs: 960, endMs: 9040 }, 25);
+    expect([...plan.frames()].at(-1)).toMatchObject({
+      frameIndex: 201, timeMs: 8040, sourceTimeMs: 9000, shotId: second.id, shotLocalTimeMs: 0,
+    });
+  });
+
   it('samples from a non-frame-aligned in point and maps across contiguous shots', () => {
     const base = buildProject();
     const first = { ...base.shots[0]!, durationMs: 1001 };

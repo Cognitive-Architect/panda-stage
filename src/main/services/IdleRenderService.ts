@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../../domain/models';
 import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
+import type { ExportIdleStatus } from '../../shared/export-resources';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
 import type { RetainedIdleSegment } from './export-independent-mp4';
@@ -26,6 +27,7 @@ type AttemptTiming = {
 };
 type Prediction = { pending: Map<number, IdlePredictionEvent>; hitSlots: number; hitFrames: number; unusedSlots: number; unusedFrames: number };
 type PressureSample = { memoryBytes: number | null; diskBytes: number | null };
+export const LOW_IDLE_DISK_BYTES = 512 * 1024 ** 2;
 type PressureState = 'normal' | 'low-memory' | 'low-disk' | 'unknown' | 'recovering';
 type Task = Work & {
   pressure?: PressureSample & { state: PressureState };
@@ -33,7 +35,7 @@ type Task = Work & {
   lastPressureAt?: number;
   pressureChecking?: boolean;
   pressureReclaimed?: boolean;
-  reclaimed?: { expiredCandidates: number; cacheBytes: 0; cacheStatus: 'unsupported-no-exclusive-owner' };
+  reclaimed?: ExportIdleStatus['reclaimed'];
   pressureSequence?: number;
   prediction?: Prediction;
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
@@ -43,6 +45,8 @@ type Task = Work & {
 const sealedFrameCount = (task: Task) => task.sealedSegments?.reduce((sum, range) =>
   sum + range.endFrameExclusive - range.fromFrame, 0) ?? 0;
 const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
+const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames: 0,
+  renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0, elapsedMs: 0 });
 
 const same = (a: Identity, b: Identity) =>
   a.root === b.root && a.projectId === b.projectId && a.instanceId === b.instanceId;
@@ -60,7 +64,8 @@ export class IdleRenderService {
     private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean,
     private readonly getSnapshot?: ExportPreparationServiceOptions['getCurrentProjectSnapshot'],
     private readonly samplePressure?: () => Promise<PressureSample>,
-    private readonly reclaimPressure?: (target: Identity, canContinue: () => boolean) => Promise<{ expiredCandidates: number } | undefined>) {}
+    private readonly reclaimPressure?: (target: Identity, canContinue: () => boolean) => Promise<{ expiredCandidates: number; cacheBytes?: number } | undefined>,
+    private readonly visualReuse?: { readonly invalidated: boolean }) {}
 
   private scopeEvidence(work: Work, revision: number): ScopeEvidence | undefined {
     const { scope, edition } = work.plan;
@@ -203,7 +208,7 @@ export class IdleRenderService {
   // observed benefit; it doesn't assert the underlying bytes were deleted.
   private predictionLimit(task: Task) {
     const prediction = task.prediction;
-    if (!prediction || task.pressureHeld) return 0;
+    if (!prediction || task.pressureHeld || this.visualReuse?.invalidated) return 0;
     const excess = Math.max(0, prediction.unusedSlots - prediction.hitSlots);
     return excess >= 2 ? 0 : excess === 1 ? 1 : 2;
   }
@@ -284,7 +289,7 @@ export class IdleRenderService {
     const memoryBytes = valid(observed.memoryBytes), diskBytes = valid(observed.diskBytes);
     const MiB = 1024 * 1024;
     const state: PressureState = memoryBytes === null || diskBytes === null ? 'unknown'
-      : diskBytes < 512 * MiB ? 'low-disk' : memoryBytes < 512 * MiB ? 'low-memory'
+      : diskBytes < LOW_IDLE_DISK_BYTES ? 'low-disk' : memoryBytes < 512 * MiB ? 'low-memory'
       : task.pressureHeld && (diskBytes < 768 * MiB || memoryBytes < 768 * MiB) ? 'recovering' : 'normal';
     task.pressure = { memoryBytes, diskBytes, state };
     task.pressureHeld = state !== 'normal';
@@ -305,8 +310,12 @@ export class IdleRenderService {
     try {
       const result = await this.reclaimPressure(task, canContinue);
       if (result) {
+        const cacheBytes = (task.reclaimed?.cacheBytes ?? 0) + (result.cacheBytes ?? 0);
         task.reclaimed = { expiredCandidates: (task.reclaimed?.expiredCandidates ?? 0) + result.expiredCandidates,
-          cacheBytes: 0, cacheStatus: 'unsupported-no-exclusive-owner' };
+          cacheBytes, cacheStatus: cacheBytes ? 'removed-owned-pixels' :
+            result.cacheBytes === undefined ? 'unsupported-no-exclusive-owner' : 'not-removed' };
+        // User input can preempt cleanup between the expired candidates and the pixels.
+        if (!result.cacheBytes && !canContinue()) task.pressureReclaimed = false;
       } else task.pressureReclaimed = false;
     } catch { /* No verified cleanup result; do not endlessly retry disk work. */ }
     finally { this.reclaiming = false; }
@@ -317,6 +326,13 @@ export class IdleRenderService {
     if (!task || this.running || this.reclaiming || task.phase !== 'waiting' ||
         (this.foreground && same(this.foreground, task))) return;
     clearTimeout(this.timer);
+    // A lost GPU disables the persistent raster cache for this session.
+    // Skip before staging media. An unfinished startup probe can still recover.
+    if (this.visualReuse?.invalidated) {
+      task.phase = 'skipped';
+      task.result = skip('gpu-lost');
+      return;
+    }
     const mode = task.plan.mode ?? 'balanced';
     this.timer = setTimeout(() => {
       this.timer = undefined;
@@ -421,8 +437,6 @@ export class IdleRenderService {
 export function idleRenderer(options: ExportPreparationServiceOptions, service: Pick<ExportService, 'renderIdle'>): Render {
   return async ({ root, projectId, instanceId, revision, plan, predictionLimit }, signal, progress) => {
     const snapshot = options.getCurrentProjectSnapshot(root);
-    const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames: 0,
-      renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0, elapsedMs: 0 });
     if (!snapshot || snapshot.project.id !== projectId || snapshot.openInstanceId !== instanceId ||
         snapshot.revision !== revision) return skip('stale-project');
     signal.throwIfAborted();

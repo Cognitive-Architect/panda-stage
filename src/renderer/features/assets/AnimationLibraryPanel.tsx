@@ -9,7 +9,7 @@ import {
   type Project,
   type TalkingAnimationPlayback,
 } from '../../../domain';
-import { resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
+import { resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline, timedPlaybackFrames } from '../../../domain/selectors/animationSourceTimeline';
 import {
   createAnimationPlaybackTimeline,
   markAnimationPlaybackFrameVisible,
@@ -961,11 +961,12 @@ export function AnimationPreview({
       totalPreviewFrames,
       performance.now(),
       fromIndex,
+      stillFrame === undefined ? timedPlaybackFrames(animation, playback) : undefined,
     );
     pendingFrameIndexRef.current = null;
     playingRef.current = true;
     setPlaying(true);
-  }, [previewTimelineSpec.fps, totalPreviewFrames]);
+  }, [animation, playback, previewTimelineSpec.fps, stillFrame, totalPreviewFrames]);
 
   const pausePlayback = (): void => {
     playingRef.current = false;
@@ -1013,7 +1014,7 @@ export function AnimationPreview({
       // Choose the pose with the same clock used to accept the finished frame.
       const sample = sampleAnimationPlaybackTimeline(timeline, performance.now());
       const nextIndex = repeats
-        ? sampleLoopingAnimationFrameIndex(sample.elapsedMs, timeline.sourceFps, timeline.frameCount)
+        ? sampleLoopingAnimationFrameIndex(sample.elapsedMs, timeline.sourceFps, timeline.frameCount, timeline.holds)
         : sample.frameIndex;
       if (!repeats && sample.complete) {
         stop();
@@ -1029,7 +1030,7 @@ export function AnimationPreview({
           const currentTimeline = playbackTimelineRef.current;
           return activeRef.current && playingRef.current && currentTimeline !== null &&
             (repeats
-              ? sampleLoopingAnimationFrameIndex(performance.now() - currentTimeline.startedAtMs, currentTimeline.sourceFps, currentTimeline.frameCount)
+              ? sampleLoopingAnimationFrameIndex(performance.now() - currentTimeline.startedAtMs, currentTimeline.sourceFps, currentTimeline.frameCount, currentTimeline.holds)
               : sampleAnimationPlaybackTimeline(currentTimeline, performance.now()).frameIndex) === requestedIndex;
         }).then((result) => {
           if (pendingFrameIndexRef.current === requestedIndex) {

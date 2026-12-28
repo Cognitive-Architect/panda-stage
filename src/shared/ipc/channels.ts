@@ -1,5 +1,6 @@
 export const IPC_CHANNELS = Object.freeze({
   APP_PING: 'app:ping',
+  ARSENAL_ANIMATED_IMAGE: 'arsenal:decode-animated-image',
   HIDDEN_READY: 'hidden:ready',
   EXPORT_LOAD_PROBE: 'export:load-probe',
   EXPORT_PROBE_LOADED: 'export:probe-loaded',
@@ -69,6 +70,7 @@ export const IPC_CHANNELS = Object.freeze({
   ASSET_CANVAS_IMAGE_SOURCE_CHANGES: 'asset-canvas-image:source-changes',
   ASSET_PREVIEW_AUDIO_READ: 'asset-preview-audio:read',
   ASSET_PREVIEW_AUDIO_INFO: 'asset-preview-audio:info',
+  ASSET_DIALOGUE_RECOGNITION: 'asset-preview-audio:dialogue-recognition',
   ASSET_MOUTH_POSE_ANALYSIS: 'asset-preview-audio:mouth-pose-analysis',
   ASSET_MOUTH_POSE_CANCEL: 'asset-preview-audio:mouth-pose-cancel',
   ASSET_DIALOGUE_SILENCE: 'asset-preview-audio:dialogue-silence',

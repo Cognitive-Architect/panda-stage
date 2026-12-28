@@ -997,7 +997,18 @@ function planScriptPerformanceStyle(
   const excludedSet = new Set(overrides.excludedDirectiveIds ?? []);
   const plannedPerformances: PlannedPerformanceRow[] = [];
 
-  for (const directive of parsed.performances) {
+  // Measure the actual staged motion even when the author wrote the camera beat first.
+  const followBlocks = new Set(parsed.performances.filter(row =>
+    row.cameraPreset === 'follow' && !excludedSet.has(row.directiveId)).map(row => row.blockIndex));
+  const cameraTime = (row: ParsedPerformanceDirective) => {
+    if (row.action !== 'camera-motion') return -Infinity;
+    const draft = row.dialogueOrdinal !== null && draftRowIdByOrdinal.get(row.dialogueOrdinal);
+    const line = draft ? plannedDialogueByDraftRowId.get(draft) : undefined;
+    return (row.shotTimeMs ?? (row.anchor === 'end' ? line?.endMs : line?.startMs) ?? 0) + row.offsetMs;
+  };
+  const directives = followBlocks.size ? [...parsed.performances].sort((a, b) =>
+    a.blockIndex - b.blockIndex || (followBlocks.has(a.blockIndex) ? cameraTime(a) - cameraTime(b) : 0)) : parsed.performances;
+  for (const directive of directives) {
     const resolvedDraftRowId =
       directive.dialogueOrdinal !== null
         ? (draftRowIdByOrdinal.get(directive.dialogueOrdinal) ?? null)
@@ -1101,7 +1112,13 @@ function planScriptPerformanceStyle(
     };
 
     if (directive.action === 'camera-motion') {
-      if (directive.targetSlot?.draftRelative) {
+      const followLayerId = directive.cameraPreset === 'follow' && directive.targetSlot?.kind === 'cast'
+        ? resolveSlot(directive.targetSlot) : null;
+      if (directive.cameraPreset === 'follow' && !followLayerId) {
+        pushIssue('TARGET_LAYER_UNRESOLVED', '当前镜头找不到指定的跟拍角色，请检查出场列表。');
+        continue;
+      }
+      if (directive.targetSlot?.draftRelative && !followLayerId) {
         pushIssue('TARGET_LAYER_UNRESOLVED', '运镜作用于镜头，不能指定角色或道具作为写入目标。');
         continue;
       }
@@ -1150,6 +1167,7 @@ function planScriptPerformanceStyle(
       try {
         const presetInput = {
           preset: directive.cameraPreset ?? 'push-in',
+          ...(followLayerId && { targetLayerId: followLayerId }),
           startTimeMs: cameraStartMs,
           durationMs: cameraDurationMs,
           ...(directive.cameraAmplitude !== undefined
@@ -1180,6 +1198,13 @@ function planScriptPerformanceStyle(
           cameraShot.id,
           presetInput,
         );
+        if (followBlocks.has(directive.blockIndex) && plannedPerformances.some(row =>
+          row.shotId === cameraShot.id && row.status === 'ready' && row.property === 'camera' &&
+          (row.cameraPreset === 'follow' || followLayerId) && row.endMs !== null && row.endMs > presetPlan.startTimeMs)) {
+          pushIssue('PROPERTY_CONFLICT', '跟拍时段与已有运镜重叠，请错开两段运镜。',
+            { shotId: cameraShot.id, startMs: presetPlan.startTimeMs, endMs: presetPlan.rangeEndMs, property: 'camera' });
+          continue;
+        }
         const requiredShotDurationMs = Math.max(
           cameraShot.durationMs,
           presetPlan.rangeEndMs,
@@ -1257,7 +1282,7 @@ function planScriptPerformanceStyle(
           dialogueId: targetDialogue?.dialogueId ?? null,
           shotId: cameraShot.id,
           shotName: sceneBlock.shotName ?? null,
-          layerId: null,
+          layerId: followLayerId,
           characterId: null,
           speakerName: null,
           action: directive.action,
@@ -1872,6 +1897,10 @@ function planScriptPerformanceStyle(
     });
   }
 
+  if (followBlocks.size) {
+    const order = new Map(parsed.performances.map((row, i) => [row.directiveId, i]));
+    plannedPerformances.sort((a, b) => order.get(a.directiveId)! - order.get(b.directiveId)!);
+  }
   const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
   const anchorCoverage = new Map<string, ScriptAnchorCoverage>();
   let directorAffectedActorIds: string[] | undefined;

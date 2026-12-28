@@ -32,6 +32,7 @@ import { ReferencePhaseControls } from './ReferencePhaseControls';
 import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkControls';
 import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
+import { faceRepairTargetsAt } from '../../domain/services/RehearsalFaceRepairPolicy';
 import { ActorStanceRehearsalControls } from './ActorStanceRehearsalControls';
 import { type ComponentProps, type Dispatch, type SetStateAction, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
@@ -1022,6 +1023,69 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         </div>;
       })}
     </section>}
+    {visible && currentProject?.id === projectId && faceRepairTargetsAt(currentProject, shot.id, currentTimeMs).map(({ scope, label, choices }) =>
+      <form key={scope.expressionEventId + revision} className="rehearsal-workbench-row" onSubmit={event => {
+        event.preventDefault();
+        if (!session) return;
+        const form = new FormData(event.currentTarget);
+        const approved = form.has('approve');
+        const choice = form.get('appearance');
+        const selected = choice ? choices[Number(choice)] : undefined;
+        if (choices.length && !selected) return;
+        event.currentTarget.reset();
+        const { visibilityEpoch } = currentScope.current;
+        const active = () => currentScope.current.visible && currentScope.current.visibilityEpoch === visibilityEpoch &&
+          currentScope.current.session === session && currentScope.current.revision === revision && shotStore.getCurrentShotId() === shot.id;
+        handle(async run => {
+          const opened = await run({ kind: 'repair-start', expectedRevision: revision,
+            scope: { ...scope, ...(selected && { occurrence: { sequenceId: selected.sequenceId, occurrenceId: selected.occurrenceId } }),
+              ...(approved && { allowVerifiedRestore: true as const }) } });
+          if (!active()) return;
+          const id = String(opened.setId);
+          const attempt = await run({ kind: 'repair-derive', setId: id, expectedRevision: revision,
+            attemptId: crypto.randomUUID(), attempt: { cause: 'restore-original-face' } });
+          if (!active()) return;
+          if (attempt.status !== 'repair-candidate') {
+            setNotice(attempt.reason === 'no-gain' ? '这段已核对，画面没有改善。' : '试修已停止，原版未改动。');
+            return;
+          }
+          const candidate = attempt.candidate as Candidate;
+          showCandidates(id, [...opened.candidates as Candidate[], candidate]);
+          setRepairReadOnly(true);
+          if (!approved) return;
+          if (!attempt.faceComparison) {
+            setNotice('剪辑后的出场无法逐帧核对，保留原版和试修。');
+            return;
+          }
+          const request = attempt.faceComparison as Extract<Action, { kind: 'observe' }>;
+          const admitted = await run(request);
+          if (admitted.jobId !== request.jobId) throw Error('取景任务已变化，保留原版和试修。');
+          const started = Date.now();
+          while (active() && Date.now() - started < scope.maxElapsedMs) {
+            const reply = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
+              operation: 'status', jobId: request.jobId, session, expectedRevision: revision });
+            if (!active()) return;
+            if (!reply.ok || reply.data.jobId !== request.jobId || reply.data.revision !== revision) break;
+            if (reply.data.status === 'completed') {
+              const result = await run({ kind: 'confirm', setId: id, candidateId: candidate.id, expectedRevision: revision,
+                repairApproval: true, faceComparisonJobId: request.jobId });
+              if (result.reason === 'no-gain') setNotice('画面没有改善，已停止试修。');
+              else reportConfirmation(result, '已恢复这段原脸，可撤销。');
+              return;
+            }
+            if (reply.data.status !== 'running') break;
+            await new Promise(resolve => setTimeout(resolve, 300));
+          }
+          if (active()) setNotice('画面或声音尚未核实，保留原版和试修。');
+        });
+      }}>
+        {choices.length > 0 && <select aria-label="试修出场" name="appearance" disabled={pending} required defaultValue={choices.length === 1 ? '0' : ''}>
+          {choices.length > 1 && <option value="">选择出场</option>}
+          {choices.map((row, index) => <option key={row.sequenceId + row.occurrenceId} value={index}>{row.label}</option>)}
+        </select>}
+        <Button type="submit" disabled={!session || pending}>试修{label}缺失的原脸 · F{scope.range.startFrame}–{scope.range.endFrame}</Button>
+        <label><input name="approve" type="checkbox" disabled={pending} />核实改善后自动采纳</label>
+      </form>)}
     <FootContactRehearsalControls shot={shot} characters={characters} disabled={!session || pending}
       start={operation => handle(async run => {
         const proposal = await run({ kind: 'start', goal: '只调整这一次抬跟', shotIds: [shot.id], expectedRevision: revision,

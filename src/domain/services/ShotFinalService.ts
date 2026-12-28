@@ -17,7 +17,7 @@ function withoutReviewInk(shot: Shot | undefined) {
 
 // Capture only the referenced catalogue, including media that cannot be
 // copied between projects. This is a record of authored inputs, not a file audit.
-function sign(project: Project, shot: Shot) {
+export function captureShotInputs(project: Project, shot: Shot) {
   const assets: Project['assets'] = [];
   const dependencies = collectProjectResourceClosure(project, [{ kind: 'whole-shot', id: shot.id }],
     asset => assets.push(asset));
@@ -45,6 +45,11 @@ function sign(project: Project, shot: Shot) {
   };
 }
 
+type ShotInputs = ReturnType<typeof captureShotInputs>;
+export function changedShotInputs(record: ShotInputs, live: ShotInputs) {
+  return inputs.filter(key => record[key] !== live[key]);
+}
+
 const approvals = new WeakMap<Project, Map<string, ShotApproval>>();
 
 export function shotApproval(project: Project, shotId: string): ShotApproval | undefined {
@@ -56,8 +61,8 @@ export function shotApproval(project: Project, shotId: string): ShotApproval | u
   if (prior) return prior;
   const shot = project.shots.find(s => s.id === shotId);
   if (!shot) return undefined;
-  const live = sign(project, shot);
-  const changed = inputs.filter(key => record[key] !== live[key]);
+  const live = captureShotInputs(project, shot);
+  const changed = changedShotInputs(record, live);
   const result: ShotApproval = { status: changed.length ? 'review' : 'approved', changed };
   cached.set(shotId, result);
   return result;
@@ -70,7 +75,7 @@ export function editShotApproval(project: Project, shotId: string, kind: 'finali
   const result = { ...project };
   if (kind === 'finalize') {
     if (shotApproval(project, shotId)?.status === 'approved') return project;
-    result.shotFinals = [...others, sign(project, shot)];
+    result.shotFinals = [...others, captureShotInputs(project, shot)];
   } else if (others.length) result.shotFinals = others;
   else delete result.shotFinals;
   return result;

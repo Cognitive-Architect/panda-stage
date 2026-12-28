@@ -1,4 +1,5 @@
 import type { ActionPresetId } from '../../../domain';
+import { dropTrial, hasTrialDrag } from '../assets/arsenalDrag';
 import { hasActionPresetDrag, readActionPresetDrag } from '../actions/actionWorkbench';
 import {
   useState,
@@ -141,7 +142,10 @@ export function useCanvasDrop({
     dragOver,
     onDragEnter: (event) => {
       if (disabled) return;
-      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) { event.preventDefault(); return; }
+      if (hasTrialDrag(event.dataTransfer) || (onActionDrop && hasActionPresetDrag(event.dataTransfer))) {
+        event.preventDefault();
+        return;
+      }
       if (!hasAssetType(event) && !(characterDrag(event) && !interactionDisabled)) return;
       event.preventDefault();
       setDragOver(true);
@@ -159,7 +163,7 @@ export function useCanvasDrop({
     },
     onDragOver: (event) => {
       if (disabled) return;
-      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) {
+      if (hasTrialDrag(event.dataTransfer) || (onActionDrop && hasActionPresetDrag(event.dataTransfer))) {
         event.preventDefault();
         event.dataTransfer.dropEffect = 'copy';
         return;
@@ -172,6 +176,15 @@ export function useCanvasDrop({
     },
     onDrop: (event) => {
       if (disabled) return;
+      if (hasTrialDrag(event.dataTransfer)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const point = pointFor(event);
+        if (!point || !dropTrial(event.dataTransfer, animationDropTarget, point)) {
+          onError('请从百宝阁重新拖入当前画布。');
+        }
+        return;
+      }
       if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) {
         event.preventDefault();
         event.stopPropagation();

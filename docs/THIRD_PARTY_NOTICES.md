@@ -4,6 +4,20 @@ This file records upstream sources that materially informed Panda Stage code.
 It is intentionally small: only sources with a concrete implementation or
 compatibility relationship belong here.
 
+## FLA stage search
+
+Main uses [yauzl 3.4.0](https://github.com/thejoshwolfe/yauzl) and pend 1.2.0
+(MIT) for on-demand ZIP entry reading. [saxes 6.0.0](https://github.com/lddubeau/saxes/tree/211fa0ebec9b628affc09219199639887174bfc3)
+(ISC) and xmlchars 2.2.0 (MIT) parse the stage XML stream. The
+[notices](../resources/licenses/FLA-STAGE-SEARCH-NOTICES.txt) ship with the desktop app.
+
+## @resvg/resvg-wasm 2.6.2
+
+Main renders local SVG thumbnails and adopted PNGs with the unmodified WebAssembly
+package. The desktop app includes the [Mozilla Public License 2.0](../resources/licenses/RESVG-WASM-MPL-2.0.txt)
+and the location of the [corresponding source and build instructions](https://github.com/thx/resvg-js/tree/v2.6.2).
+For drawings containing text, the host can use an installed fallback font.
+
 ## ag-psd 34.2.3
 
 [Upstream source](https://github.com/Agamnentzar/ag-psd) (MIT), pinned in the
@@ -356,3 +370,13 @@ and runtime are shipped together as trusted application resources; do not
 accept a manifest from a project or Renderer. Until these release artifacts
 are approved and staged the recognizer is unavailable; no download or
 network fallback occurs.
+
+Local verification used the publisher's [v1.13.8 Windows x64 shared MD CPU
+build without TTS](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8)
+([Apache-2.0](https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.8/LICENSE)),
+the model release above including its bundled tokens.txt, and its sample speech.
+The byte order for comparing Zipformer token pieces with the recognized text
+follows the [sherpa-onnx byte alphabet generator](https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.8/scripts/bbpe/generate_bbpe_table.py).
+The runtime archive includes [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)
+(MIT). These test files remain outside the repository and the application package.
+Testing this combination does not provision a distributable runtime.

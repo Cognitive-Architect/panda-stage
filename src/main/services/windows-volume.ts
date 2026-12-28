@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import { access, readFile, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,17 @@ const execFileAsync = promisify(execFile);
 const HELPER_IDLE_MS = 30_000;
 const HELPER_REQUEST_TIMEOUT_MS = 5_000;
 const FONT_CACHE_TTL_MS = 60_000;
+
+/** A separate, optional operation of the packaged helper. A path-only unlink
+ * cannot prove there are no readers or that a racing replacement is ours. */
+export async function removeExclusivePixelSnapshot(directory: string, info: BigIntStats, checksum: string,
+  resources = process.resourcesPath) {
+  if (process.platform !== 'win32' || !resources) return false;
+  const result = await runProbe(path.join(resources, 'volume-probe.exe'), [
+    '--reclaim-pixels', String(info.dev), String(info.ino), String(info.size), String(info.mtimeNs / 100n + 116444736000000000n), checksum,
+  ], directory);
+  return result.trim() === 'removed';
+}
 
 async function runProbe(exe: string, args: string[], directory: string) {
   const { stdout } = await execFileAsync(exe, args, {

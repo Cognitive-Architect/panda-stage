@@ -41,8 +41,9 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
   const getSnapshot = (projectRoot: string) => snapshots.get(projectRoot) ?? null;
   const captures: Uint8Array[] = [];
   let loaded: ExportLoadFormalRequest;
+  let renderPath: string | undefined = 'fixture-composed-png';
   const renderer: FrameRenderer = {
-    visualCacheIdentity: 'fixture-composed-png',
+    get visualCacheIdentity() { return renderPath; },
     loadProbe: async () => { throw new Error('Expected formal renderer load only.'); },
     loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
@@ -83,6 +84,11 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
         rasterDecisions: { 'matching-raster': 1, 'same-job-held': 11 } });
       if (label === 'smaller-output' || label === 'replaced-output') expect(stats).toMatchObject({
         renderedFrames: 1, visualReuseFrames: 11, rasterDecisions: { [label === 'smaller-output' ? 'dimensions' : 'source']: 1, 'same-job-held': 11 },
+      });
+      if (label.endsWith('-second')) expect(stats).toMatchObject({
+        renderedFrames: 1, visualReuseFrames: 11, rasterDecisions: {
+          [label === 'placeholder-second' ? 'placeholder' : 'scope-unverified']: 1, 'same-job-held': 11,
+        },
       });
       const names = Array.from({ length: 12 }, (_, i) => 'frame_' + String(i).padStart(6, '0') + '.png');
       expect((await readdir(output)).sort()).toEqual(names);
@@ -129,6 +135,25 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
     snapshots.set(other, copy);
     await exportSequence(other, 'different-root-output');
     expect(captures).toHaveLength(5);
+
+    // A guide painted on the observation copy is never a formal raster.
+    snapshots.set(root, await makeSnapshot(root, 30, 1, 4));
+    const marked = decodeRgbaPng(observed);
+    marked.data.fill(255, 16 * 4 * 8, 16 * 4 * 9);
+    await writeFile(observedPath, encodeRgbaPng(marked));
+    expect(await readFile(observedPath)).not.toEqual(observed);
+    expect(await exportSequence(root, 'with-guide')).toEqual(Array(12).fill(observed));
+
+    const temporary = await makeSnapshot(root, 30, 2, 4);
+    temporary.project.shots[0]!.layers[0]!.visualPlaceholder = true;
+    snapshots.set(root, temporary);
+    await exportSequence(root, 'placeholder-first');
+    await exportSequence(root, 'placeholder-second');
+
+    renderPath = undefined;
+    snapshots.set(root, await makeSnapshot(root, 30, 3, 4));
+    await exportSequence(root, 'unknown-first');
+    await exportSequence(root, 'unknown-second');
   } finally { observer.cancelActiveCapture(); await rm(temp, { recursive: true, force: true }); }
 });
 
@@ -150,11 +175,13 @@ it('withholds observation leases during cache clearing, then grants the next non
     cancelJob: () => true,
   };
   const exporter = new ExportService(renderer, new FileSystemService(temp), undefined, storage);
+  const reclaim = vi.spyOn(storage, 'reclaimPublishedPixels').mockResolvedValue(1234);
   const clearing = exporter.manageExportCache({ kind: 'clear', scope: 'all', confirm: true }, temp, randomUUID());
   const first = new AbortController();
   const next = new AbortController();
   try {
     await inspecting;
+    expect(await exporter.reclaimIdlePixels(() => true)).toBe(0);
     const cancelled = exporter.acquireForegroundRenderer(first.signal);
     const rejected = expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
     first.abort();
@@ -171,7 +198,12 @@ it('withholds observation leases during cache clearing, then grants the next non
     await clearing;
     const release = await waiting;
     expect(granted).toBe(true);
+    expect(await exporter.reclaimIdlePixels(() => true)).toBe(0);
     release();
+    expect(await exporter.reclaimIdlePixels(() => false)).toBe(0);
+    expect(reclaim).not.toHaveBeenCalled();
+    expect(await exporter.reclaimIdlePixels(() => true)).toBe(1234);
+    expect(reclaim).toHaveBeenCalledTimes(1);
   } finally {
     first.abort(); next.abort(); allowClear();
     await clearing;

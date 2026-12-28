@@ -1,0 +1,38 @@
+.arsenal-psd {
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) minmax(188px, 32%);
+  gap: var(--ui-space-3);
+  min-width: 0;
+  min-height: 0;
+}
+.arsenal-psd-picture svg { width: 100%; height: 100%; min-height: 0; }
+.arsenal-psd-panel { display: flex; flex-direction: column; min-height: 0; }
+.arsenal-psd .fla-symbol-adopt { grid-column: 1 / -1; }
+.arsenal-psd .fla-symbol-adopt input { min-width: 0; flex: 1; }
+.arsenal-psd-list { overflow-y: auto; min-height: 0; }
+.arsenal-psd-count, .arsenal-psd-list > div, .arsenal-psd label, .arsenal-psd-count span {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--ui-space-1);
+}
+.arsenal-psd label { flex: 1; cursor: pointer; gap: var(--ui-space-2); }
+.arsenal-psd-count { padding: var(--ui-space-1); font-variant-numeric: tabular-nums; }
+.arsenal-psd-count span { color: var(--ui-color-text-muted); cursor: help; }
+.arsenal-psd-list > div { padding: var(--ui-space-1); border-radius: var(--ui-radius-small); }
+.arsenal-psd-list > div:hover, .arsenal-psd-list > div:focus-within { background: var(--ui-color-surface-overlay); }
+.arsenal-psd-list > div[data-picked=false] img { opacity: 0.35; }
+.arsenal-psd-list img { width: 28px; height: 28px; object-fit: contain; flex-shrink: 0; }
+.arsenal-psd-list span, .arsenal-psd-list small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.arsenal-psd-list small, .arsenal-psd [role=status] { color: var(--ui-color-text-secondary); }
+.arsenal-psd input[type=checkbox] { accent-color: var(--ui-color-action-primary); flex: none; }
+.arsenal-dock .arsenal-psd {
+  grid-template: minmax(90px, 1fr) auto / minmax(0, 1fr) minmax(146px, 55%);
+  gap: var(--ui-space-1);
+  overflow: auto;
+}
+.arsenal-dock .arsenal-psd-list img { display: none; }
+.arsenal-dock .arsenal-psd-count span { font-size: 0; }
+.arsenal-dock .arsenal-psd .fla-symbol-image { padding: 0; }
+.arsenal-dock .arsenal-psd-list label { gap: var(--ui-space-1); }
+.arsenal-dock .arsenal-psd-list > div { padding: 0; }

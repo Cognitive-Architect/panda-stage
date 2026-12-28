@@ -383,6 +383,22 @@ describe('Product Preview bounded-original image session — Phase 2 gate C', ()
     });
   });
 
+  it('prepares the next visible image during a long first hold in a timed clip', () => {
+    const base = animationPreviewProject([{ id: IDS.animationLayer, startTimeMs: 0, mode: 'loop', endBehavior: 'hold' }]);
+    const animation = base.animations[0]!;
+    const project = ProjectSchema.parse({ ...base, animations: [{
+      ...animation, source: { ...animation.source, targetKind: 'video-frames', mediaRange: { startMs: 500, endMs: 900 } },
+      frames: animation.frames.map((frame, i) => ({ ...frame,
+        startMs: [0, 250, 300, 350][i], durationMs: i === 0 ? 250 : 50,
+      })),
+    }] });
+    const shot = project.shots[0]!;
+    const plan = buildProductPreviewImagePlan(project, shot, evaluateShotAtTime(shot, 225, project));
+    expect(plan.requiredAssetIds).toContain(ANIMATION_FRAME_A_ID);
+    expect(plan.recentAnimationAssetIds[0]).toBe(ANIMATION_FRAME_B_ID);
+    expect(plan.retainedAnimationAssetIds?.[0]).toBe(ANIMATION_FRAME_A_ID);
+  });
+
   it('warms a small upcoming animation window using each instance clock and playback mode', () => {
     const project = animationPreviewProject([
       {

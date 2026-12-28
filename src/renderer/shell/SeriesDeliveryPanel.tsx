@@ -267,9 +267,10 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
       const pending = handback?.temporaryDecision;
       const actual = pending?.originalAppearance;
       const sample = series?.temporaryTake;
-      const located = inspection?.verification === 'verified' && handback?.savedProject.status === 'frozen-version' &&
-        handback.savedProject.editorHasUnsavedChanges === false && pending && actual && sample && receipt &&
-        inspection.series.batchId === series?.batchId && inspection.series.requestFingerprint === series?.requestFingerprint &&
+      const verifiedSource = inspection?.verification === 'verified' && handback?.savedProject.status === 'frozen-version' &&
+        handback.savedProject.editorHasUnsavedChanges === false && receipt && series &&
+        inspection.series.batchId === series.batchId && inspection.series.requestFingerprint === series.requestFingerprint;
+      const located = verifiedSource && pending && actual && sample &&
         actual.projectId === receipt.projectId && actual.projectRoot === series?.projectRoot &&
         actual.sequenceId === series?.sequenceId && actual.occurrenceId === sample.occurrenceId && actual.shotId === sample.shotId &&
         pending.sampleTakeId === sample.takeId && pending.sampleTakeName === sample.takeName && pending.reason === sample.reason ? pending : undefined;
@@ -379,9 +380,24 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             <p>冻结 {coverage.expectedFrames} 帧；实际记录 {coverage.recordedFrames ?? '未知'} 帧。核验为人工声明及媒体探测，不代表整片签收。</p>
             {coverage.occurrences.map(entry => <div key={entry.occurrenceId}>出镜 {entry.index + 1} · {entry.shotName} ·
               {' '}画面 {entry.unchecked.picture.length}、声音 {entry.unchecked.sound.length}、字幕 {entry.unchecked.subtitles.length}、切口 {entry.unchecked.cuts.length} 段未核</div>)}
-            {coverage.ranges.map((entry, index) => <p key={coverage.rangeOffset + index}>
-              {entry.declaration.disposition === 'unresolved' ? '待决' : entry.declaration.disposition === 'intentional' ? '有意留白' : '已有过渡'} · {entry.declaration.note} ·
-              {entry.status === 'bound' && entry.position ? ` 成片第 ${entry.position.frameIndex + 1} 帧（${entry.position.outputFrameMs} ms），原镜 ${entry.position.sourceTimeMs} ms` : ' 未定位'}</p>)}
+            {coverage.ranges.map(({ declaration, status, position }, index) => {
+              const rangeIndex = coverage.rangeOffset + index;
+              const scene = handback.reviewTargets?.find(item => item.rangeIndex === rangeIndex)?.scene;
+              const canOpen = verifiedSource && scene && status === 'bound' && position && declaration.disposition === 'unresolved' &&
+                scene.projectId === receipt.projectId && scene.projectRoot === series.projectRoot && scene.savedAt === series.sourceUpdatedAt &&
+                scene.sequenceId === series.sequenceId && scene.profileId === series.profileId &&
+                scene.occurrenceId === declaration.occurrenceId && position.frameIndex === declaration.startFrame &&
+                scene.occurrenceId === position.occurrenceId && scene.shotId === position.shotId &&
+                scene.takeId === position.takeId && scene.reviewPosition.sequenceTimeMs === position.sequenceTimeMs &&
+                scene.reviewPosition.sourceTimeMs === position.sourceTimeMs;
+              return <p key={rangeIndex}>
+                {declaration.disposition === 'unresolved' ? '待决' : declaration.disposition === 'intentional' ? '有意留白' : '已有过渡'} · {declaration.note} ·
+                {status === 'bound' && position ? <>
+                  {canOpen && onOpenScene ? <button type="button" disabled={busy} onClick={() => onOpenScene(scene)}>
+                    回看第 {position.frameIndex + 1} 帧</button> : ` 成片第 ${position.frameIndex + 1} 帧`}
+                  {`（${position.outputFrameMs} ms），原镜 ${position.sourceTimeMs} ms`}
+                </> : ' 未定位'}</p>;
+            })}
             <button type="button" disabled={busy || coverage.rangeOffset === 0} onClick={() => inspect(undefined, Math.max(0, coverage.rangeOffset - DELIVERY_REVIEW_RANGE_PAGE))}>上一页核验声明</button>
             <button type="button" disabled={busy || coverage.rangeOffset + coverage.ranges.length >= coverage.rangeTotal} onClick={() => inspect(undefined, coverage.rangeOffset + DELIVERY_REVIEW_RANGE_PAGE)}>下一页核验声明</button>
           </details> : frozenCoverage && <p>冻结成片范围证据未知；不继承其他影片的记录。</p>}
@@ -391,7 +407,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             {onOpenScene && <button type="button" disabled={busy} onClick={() => onOpenScene(located.originalAppearance)}>
               回到原出镜并暂停（不选版）
             </button>}
-          </div> : <p>待决项未获得可定位的确切保存版凭证；请回原工程核对。</p>}
+          </div> : sample && <p>待决项未获得可定位的确切保存版凭证；请回原工程核对。</p>}
         </div>}
         {inspection?.audioWindow && <p>影片 {inspection.audioWindow.startMs}–{inspection.audioWindow.endMs} ms：
           {{ signal: '解码检测到达到或超过阈值的声音', 'below-threshold': '完整实测样本低于静音阈值',

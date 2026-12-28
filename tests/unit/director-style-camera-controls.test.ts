@@ -128,10 +128,10 @@ it('selects a matching sound receipt only for the same cue, anchor and segment a
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
-it('chooses a read-only approved scene reference and submits exact segment and authored reaction rule to the sound blind trial', async () => {
+it.each([[false, true], [true, true], [false, false]])('chooses approved scene reference and authored sound with private occurrence=%s, sequence active=%s', async (privateTake, active) => {
   const base = buildProject(), shot = base.shots[0]!, lineId = randomUUID(), voiceId = randomUUID(), sfxId = randomUUID(), audioId = randomUUID();
   const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
-  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: active ? sequenceId : undefined,
     editorialSequences: [{ id: sequenceId, name: '重复出镜', occurrences: [first, second].map(id =>
       ({ id, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1600 })) }],
     directorStyles: [{ id: 'author', name: '作者规则', pace: 1, spacing: 1, cameraZoom: 1.2, reactionMs: 150,
@@ -180,8 +180,11 @@ it('chooses a read-only approved scene reference and submits exact segment and a
     expect(host.textContent).not.toContain('借这段旧造型和动作拍回忆');
     await click('选为本段风格对照');
     await select('本次取舍', 'avoid-repeat'); await fill('本次与旧戏的区别', '延迟，不再突然特写');
+    expect([...host.querySelectorAll('button')].find(row => row.textContent === '生成局部反应声盲比')?.disabled).toBe(true);
+    await select('试演范围', privateTake ? second : 'source');
     await click('生成局部反应声盲比');
     expect(run).toHaveBeenCalledWith({ kind: 'style-sound-start', expectedRevision: 8, shotId: shot.id, dialogueId: lineId, clipId: sfxId,
+      ...(privateTake && { privateOccurrence: { sequenceId, occurrenceId: second, takeId: null } }),
       segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500,
       comparison: { selection: { seriesId: 'series', resourceRecordId: locator.resourceRecordId, shotId: locator.shotId, layerId: locator.layerId,
         eventId: locator.eventId, startMs: 50, endMs: 350 }, token: locator.token, relationship: 'avoid-repeat', note: '延迟，不再突然特写' } });
@@ -190,19 +193,22 @@ it('chooses a read-only approved scene reference and submits exact segment and a
     await click('原速盲看'); await fill('观众先注意到了什么？', '咽口水');
     await fill('哪里不清楚？', '不确定原因'); await click('记下盲看感受');
     await click('揭示反应声方案'); await fill('导演采纳理由', '保留宽镜');
-    await select('风格采纳范围', second);
-    expect(host.textContent).toContain('确切出镜：出镜 2');
-    expect(host.textContent).toContain('反应声「咽口水」1200–1300 ms');
-    expect(host.textContent).toContain('锚定对白「你先吃」');
-    expect([...host.querySelectorAll('button')].find(row => row.textContent === '采纳此版')?.disabled).toBe(true);
-    await select('风格采纳范围', '');
+    if (active) {
+      if (!privateTake) await select('风格采纳范围', second);
+      expect(host.textContent).toContain('确切出镜：出镜 2');
+      expect(host.textContent).toContain('反应声「咽口水」1200–1300 ms');
+      expect(host.textContent).toContain('锚定对白「你先吃」');
+      expect([...host.querySelectorAll('button')].find(row => row.textContent === '采纳此版')?.disabled).toBe(!privateTake);
+      if (!privateTake) await select('风格采纳范围', '');
+    }
     await click('采纳此版');
-    expect(run).toHaveBeenLastCalledWith({ kind: 'confirm', setId: 'group', candidateId: 'first', expectedRevision: 8, directorNote: '保留宽镜' });
+    expect(run).toHaveBeenLastCalledWith({ kind: 'confirm', setId: 'group', candidateId: 'first', expectedRevision: 8, directorNote: '保留宽镜',
+      ...(privateTake ? { reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId: second } } : { styleSourceWide: true }) });
 
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
-it.each([false, true])('selects native gaze actor, local scene segment and saved timing, with sound=%s, without revealing trial names', async (scene) => {
+it.each([[false, false], [true, false], [false, true], [true, true]])('selects native gaze actor, local scene segment and saved timing, with sound=%s and switch=%s, without revealing trial names', async (scene, replace) => {
   const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
   const f = buildBoneFixture();
   const [, head] = f.partIds;
@@ -221,9 +227,17 @@ it.each([false, true])('selects native gaze actor, local scene segment and saved
   const run: Run = vi.fn(async () => ({ setId: 'group', candidates: [{ id: 'first', label: '盲看 1', changed: 0 }] }));
   let pending: Promise<void> | undefined;
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 7 }, reviewId = randomUUID();
+  const previous = replace ? { replaceReviewId: reviewId } : {};
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: vi.fn(async () => ({ ok: true, data: { reviews: [
+    { reviewId, title: '旧选择', styleChoice: { mode: scene ? 'style-scene' : 'style-gaze', shotId: f.shotId,
+      startMs: 0, endMs: 1600, gazeLocation: { layerId: f.layerId, targetLayerId: IDS.layerAsset,
+        originPartId: head, headPartIds: [head], eyePartIds: [], cueFrame: 4 },
+      ...(scene && { soundLocation: { clipId, anchorDialogueId: lineId } }) } },
+  ] } })) } });
   try {
     await act(() => root.render(createElement(DirectorIntentControls, { shot: project.shots[0]!, characters: project.characters, assets: project.assets,
-      directorStyles: project.directorStyles, revision: 8, blocked: false, dispatch: task => { pending = task(run); } })));
+      directorStyles: project.directorStyles, session: replace ? session : undefined, revision: 8, blocked: false, dispatch: task => { pending = task(run); } })));
     const label = (text: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!;
     const select = (name: string, value: string) => { const node = label(name).querySelector('select')!;
       act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
@@ -233,6 +247,10 @@ it.each([false, true])('selects native gaze actor, local scene segment and saved
     if (scene) { select('反应所依据的对白录音', lineId); select('局部反应声', clipId); }
     select('目光演员', f.layerId); select('目光目标', IDS.layerAsset); select('头部参考', head);
     fill('反应线索', '4'); fill('目光停留', '6'); fill('局部戏段起点', '0'); fill('局部戏段终点', '1600'); fill('破例反应延迟', '500');
+    if (replace) {
+      await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '读取已采纳风格')!.click());
+      select('旧风格', reviewId);
+    }
     const submit = [...host.querySelectorAll('button')].find(row => row.textContent === (scene ? '生成同段声画盲比' : '生成局部目光盲比'))!;
     expect(submit.disabled).toBe(false);
     await act(async () => { submit.click(); await pending; });
@@ -240,7 +258,7 @@ it.each([false, true])('selects native gaze actor, local scene segment and saved
     const gaze = { ...common, layerId: f.layerId, targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [],
       cueFrame: 4, holdFrames: 6, headTravel: 8, eyeTravel: 4 };
     expect(run).toHaveBeenCalledWith(scene ? { kind: 'style-scene-start', expectedRevision: 8, shotId: f.shotId,
-      sound: { ...common, dialogueId: lineId, clipId }, gaze } : { kind: 'style-gaze-start', expectedRevision: 8, ...gaze });
+      sound: { ...common, dialogueId: lineId, clipId }, gaze, ...previous } : { kind: 'style-gaze-start', expectedRevision: 8, ...gaze, ...previous });
     expect(host.textContent).toContain('盲看 1');
     expect(host.textContent).not.toContain('作者规则');
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }

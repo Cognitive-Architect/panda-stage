@@ -1,0 +1,47 @@
+.arsenal-notes {
+  width: min(660px, 92vw);
+  max-height: min(660px, 78vh);
+  padding: var(--ui-space-4);
+  color: var(--ui-color-text-primary);
+  font: var(--ui-font-body);
+  background: var(--ui-color-surface-overlay);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-large);
+}
+.arsenal-notes::backdrop { background: rgb(6 10 14 / 58%); }
+.arsenal-notes[open], .arsenal-note-editor { display: flex; flex-direction: column; gap: var(--ui-space-3); }
+.arsenal-notes :is(header, footer), .arsenal-note-meta, .arsenal-note-tools {
+  display: flex;
+  gap: var(--ui-space-2);
+  align-items: center;
+}
+.arsenal-notes header strong { font: var(--ui-font-section-heading); white-space: nowrap; }
+.arsenal-notes header select { min-width: 0; flex: 1; margin: 0 var(--ui-space-1); }
+.arsenal-notes footer button:last-child { margin-left: auto; }
+.arsenal-notes :is(input, select, textarea) {
+  font: inherit;
+  background: var(--ui-color-surface-panel);
+  color: inherit;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  min-height: var(--ui-touch-regular);
+  padding: var(--ui-space-1) var(--ui-space-2);
+}
+.arsenal-notes textarea { resize: vertical; max-height: 34vh; line-height: 1.65; }
+.arsenal-notes ul { list-style: none; padding: 0; margin: 0; overflow-y: auto; }
+.arsenal-notes li {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--ui-space-3);
+  padding: var(--ui-space-3) var(--ui-space-1);
+}
+.arsenal-notes li + li { border-top: 1px solid var(--ui-color-separator); }
+.arsenal-notes .arsenal-notes-empty { display: flex; align-items: center; flex-wrap: wrap; color: var(--ui-color-text-secondary); }
+.arsenal-notes li > button { font-variant-numeric: tabular-nums; }
+.arsenal-note-meta { color: var(--ui-color-text-secondary); font: var(--ui-font-secondary); flex-wrap: wrap; }
+.arsenal-note-meta strong { color: var(--ui-color-action-primary); }
+.arsenal-note-meta em, .arsenal-notes [role=alert] { color: var(--ui-color-error-text); font-style: normal; }
+.arsenal-note-meta span:empty { display: none; }
+.arsenal-note-meta span, .arsenal-note-tools span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arsenal-notes p { margin: var(--ui-space-1) 0 0; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }

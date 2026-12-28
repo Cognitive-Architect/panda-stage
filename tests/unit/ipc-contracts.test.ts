@@ -46,6 +46,7 @@ describe('IPC channel registry', () => {
     expect(new Set(channels).size).toBe(channels.length);
     expect(channels).toEqual([
       'app:ping',
+      'arsenal:decode-animated-image',
       'hidden:ready',
       'export:load-probe',
       'export:probe-loaded',
@@ -115,6 +116,7 @@ describe('IPC channel registry', () => {
       'asset-canvas-image:source-changes',
       'asset-preview-audio:read',
       'asset-preview-audio:info',
+      'asset-preview-audio:dialogue-recognition',
       'asset-preview-audio:mouth-pose-analysis',
       'asset-preview-audio:mouth-pose-cancel',
       'asset-preview-audio:dialogue-silence',

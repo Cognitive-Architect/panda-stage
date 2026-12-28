@@ -682,11 +682,13 @@ export class TimelineEventBatchService {
     const eventIds = [...new Set(input.eventIds ?? [])];
     const uniqueSpans = new Map<string, BatchLayerMotionSpanRef>();
     for (const span of input.layerMotionSpans ?? []) {
+      // Parts on one actor often share every beat. Only collapse selections of the same target.
+      const targetId = animationTargetIdentity(span.trackTarget ?? { kind: 'layer', layerId: span.layerId });
       const selectionKey = span.keyTimesMs
-        ? `${span.layerId}:keys:${[...new Set(span.keyTimesMs)]
+        ? `${span.layerId}:${targetId}:keys:${[...new Set(span.keyTimesMs)]
             .sort((left, right) => left - right)
             .join(',')}`
-        : `${span.layerId}:range:${span.startMs}:${span.endMs}`;
+        : `${span.layerId}:${targetId}:range:${span.startMs}:${span.endMs}`;
       if (!uniqueSpans.has(selectionKey)) uniqueSpans.set(selectionKey, span);
     }
     const spans = [...uniqueSpans.values()];

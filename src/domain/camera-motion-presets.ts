@@ -1,4 +1,5 @@
 import { solveCameraCenterForWorldPoint } from './camera-projection';
+import { planActorCameraKeys } from './actor-camera-framing';
 import { sliceAnimationCurve } from './evaluate-animation-core';
 import { evaluateShotAtTime } from './evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from './layer-parent-space';
@@ -256,7 +257,7 @@ function resolveBaseStartPose(
 export function planCameraMotionPreset(
   project: Project,
   shotId: string,
-  input: ApplyCameraMotionPresetInput,
+  input: Omit<ApplyCameraMotionPresetInput, 'preset'> & { preset: CameraMotionPresetId | 'follow' },
 ): CameraMotionPresetPlan {
   const shot = project.shots.find((entry) => entry.id === shotId);
   if (!shot) throw new Error('找不到当前镜头。');
@@ -415,7 +416,7 @@ export function planCameraMotionPreset(
   const easing: AnimationInterpolation = input.easing ?? 'ease-in-out';
   const returnEasing: AnimationInterpolation = input.returnEasing ?? easing;
 
-  const keysToWrite: ShotCameraKey[] = [
+  let keysToWrite: ShotCameraKey[] = [
     {
       ...startPose,
       timeMs: startTimeMs,
@@ -429,6 +430,28 @@ export function planCameraMotionPreset(
       ...(returnToStart && input.returnCurveToNext ? { curveToNext: input.returnCurveToNext } : {}),
     },
   ];
+  if (input.preset === 'follow') {
+    if (!input.targetLayerId || input.amplitude !== undefined || returnToStart) throw new Error('跟拍须指定一位演员，按实际动作取景。');
+    if (startPose.rotationDeg !== 0) throw new Error('保留手调旋转机位，请另选跟拍时段。');
+    const before = shot.camera?.keys.filter(key => key.timeMs < startTimeMs).at(-1);
+    const after = shot.camera?.keys.find(key => key.timeMs > endTimeMs);
+    if (before && after && before.interpolationToNext !== 'step' &&
+        (before.centerX !== after.centerX || before.centerY !== after.centerY ||
+         before.zoom !== after.zoom || before.rotationDeg !== after.rotationDeg)) {
+      throw new Error('跟拍时段跨入已有运镜，保留原构图，请另选时段。');
+    }
+    const follow = planActorCameraKeys(project, shot, {
+      actorLayerId: input.targetLayerId, startMs: startTimeMs, endMs: endTimeMs,
+      framing: 'close', horizontal: 'center', followDelayFrames: 0, keepOnStage: true,
+    }, false);
+    keysToWrite = follow.keys.filter(key => key.timeMs >= startTimeMs);
+    // The hold belongs to this follow, so it can be re-timed with the cut
+    // without changing another author's key. The 0 ms baseline stays separate.
+    if (before && before.interpolationToNext !== 'step') {
+      const hold = frameTimeMs(Math.round(startTimeMs * TIMELINE_FPS / 1000) - 1);
+      if (before.timeMs < hold) keysToWrite.unshift({ ...startPose, timeMs: hold, interpolationToNext: 'step' });
+    }
+  }
   if (returnToStart && returnTimeMs !== null) {
     keysToWrite.push({
       ...startPose,
@@ -473,7 +496,7 @@ export function planCameraMotionPreset(
 export function applyCameraMotionPreset(
   project: Project,
   shotId: string,
-  input: ApplyCameraMotionPresetInput,
+  input: Parameters<typeof planCameraMotionPreset>[2],
   options: { createId?: () => string } = {},
 ): Project {
   const plan = planCameraMotionPreset(project, shotId, input);
@@ -492,10 +515,13 @@ export function applyCameraMotionPreset(
   const keysAfter = originalKeys
     .filter((key) => key.timeMs > plan.rangeEndMs)
     .map((key) => ({ ...key }));
+  if (input.preset === 'follow' && plan.startTimeMs > 0 && keysBefore.length === 0) {
+    keysBefore.push({ ...plan.startPose, timeMs: 0, interpolationToNext: 'step' });
+  }
 
   // Preserve incoming segment curve when inserting startTimeMs inside an existing segment.
   const prevBeforeStart = keysBefore.at(-1);
-  if (prevBeforeStart) {
+  if (prevBeforeStart && input.preset !== 'follow') {
     const origAfterPrev = originalKeys.find((key) => key.timeMs > prevBeforeStart.timeMs);
     if (origAfterPrev && origAfterPrev.timeMs > plan.startTimeMs) {
       const split = (plan.startTimeMs - prevBeforeStart.timeMs) / (origAfterPrev.timeMs - prevBeforeStart.timeMs);

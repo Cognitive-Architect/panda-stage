@@ -39,6 +39,7 @@ export const ProjectResourceImportSelectionSchema = z
     id: IdSchema,
     templateMode: z.enum(['instantiate', 'retain']).optional(),
     gaitRhythmSource: GaitRhythmSourceSchema.optional(),
+    motionOnly: z.boolean().optional(),
     dialogueOverrides: z.array(z.strictObject({
       dialogueId: IdSchema, text: z.string().trim().min(1).max(10_000),
       voice: z.enum(['keep', 'clear']),
@@ -53,6 +54,8 @@ export const ProjectResourceImportSelectionSchema = z
     'templateMode applies only to Shot templates.')
   .refine(item => item.gaitRhythmSource === undefined || item.kind === 'character-action',
     'gaitRhythmSource applies only to Character Actions.')
+  .refine(item => item.motionOnly === undefined || item.kind === 'character-action',
+    'motionOnly applies only to Character Actions.')
   .refine(item => item.dialogueOverrides === undefined || item.kind === 'whole-shot',
     'dialogueOverrides applies only to complete Shots.')
   .refine(item => item.actorOverrides === undefined || item.kind === 'whole-shot',

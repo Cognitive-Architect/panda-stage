@@ -738,6 +738,7 @@ export function planAutoScenes(
         const appliedStanding = applyStandingPlacement(candidate, {
           shotId,
           layerIds: standingLayerIds,
+          fitOversizedCast: true,
           timeMs: 0,
           autoKey: false,
           ...standingOptions,

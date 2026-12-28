@@ -14,6 +14,7 @@ import type { CharacterPart } from '../../../domain/models/character';
 import type { Project } from '../../../domain/models/project';
 import type { AssetImportCompletion, AssetImportRevisionSnapshot, AssetImportService } from '../AssetImportService';
 import type { AutoRigJobService } from './AutoRigJobService';
+import { selectedSourceVersion, splitSelectedSourceVersion } from '../selected-source-version';
 import { encodeRgbaToPngBuffer } from './RgbaImageCodec';
 
 const maxFileBytes = 32 * 1024 * 1024;
@@ -26,7 +27,8 @@ initializeCanvas(() => { throw new Error('PSD adapter only decodes raw raster da
     }
     return { width, height, colorSpace: 'srgb', data: new Uint8ClampedArray(width * height * 4) };
   });
-type Cut = { name: string; layerPath: number[]; left: number; top: number; width: number; height: number; bytes: Buffer };
+type Cut = { name: string; groups: string[]; layerPath: number[]; left: number; top: number;
+  width: number; height: number; data: Uint8ClampedArray };
 type Omission = { name: string; reason: string };
 
 function inspectRasterLayer(layer: PsdLayer) {
@@ -38,7 +40,7 @@ function inspectRasterLayer(layer: PsdLayer) {
 
 /** Thin read-only adapter. ag-psd owns structure and RGB/RLE decoding; reject
  * unknown authoring effects instead of calling unsupported content editable. */
-export function readLayeredPsd(bytes: Buffer) {
+export function decodePsdLayers(bytes: Buffer) {
   if (bytes.length < 26 || bytes.length > maxFileBytes || bytes.toString('ascii', 0, 4) !== '8BPS' ||
     bytes.readUInt16BE(4) !== 1 || bytes.readUInt16BE(22) !== 8 || bytes.readUInt16BE(24) !== 3 ||
     bytes.readUInt16BE(12) < 3 || bytes.readUInt16BE(12) > 4) {
@@ -52,7 +54,7 @@ export function readLayeredPsd(bytes: Buffer) {
     skipThumbnail: true, skipLinkedFilesData: true, imageResourcesWhitelist: [], totalMemoryLimit: maxPixels * 4 });
   const skipped: Omission[] = [], cuts: Cut[] = [];
   let totalPixels = 0, count = 0;
-  function visit(layer: PsdLayer, layerPath: number[]) {
+  function visit(layer: PsdLayer, layerPath: number[], groups: string[] = []) {
     if (++count > 160 || layerPath.length > 13) throw new Error('PSD 图层或组深度过多，请在原稿副本精简。');
     const name = (layer.name?.trim() || '未命名图层').slice(0, 64);
     if (layer.hidden || layer.opacity === 0) { skipped.push({ name, reason: '隐藏图层/组未导入' }); return; }
@@ -60,7 +62,7 @@ export function readLayeredPsd(bytes: Buffer) {
       skipped.push({ name, reason: '含蒙版、文字、智能对象、混合或效果；先在副本栅格化此层，未用合成图冒充拆件' });
       return;
     }
-    if (layer.children) { layer.children.map((child, i) => ({ child, i })).reverse().forEach(({ child, i }) => visit(child, [...layerPath, i])); return; }
+    if (layer.children) { layer.children.map((child, i) => ({ child, i })).reverse().forEach(({ child, i }) => visit(child, [...layerPath, i], [...groups, name])); return; }
     const left = layer.left ?? 0, top = layer.top ?? 0;
     const w = (layer.right ?? 0) - left, h = (layer.bottom ?? 0) - top;
     if (left < 0 || top < 0 || left + w > width || top + h > height || w <= 0 || h <= 0 ||
@@ -81,7 +83,7 @@ export function readLayeredPsd(bytes: Buffer) {
       opaque ||= rgba[i]! > 0;
     }
     if (!opaque) { skipped.push({ name, reason: '全透明图层没有可绑定部件' }); return; }
-    cuts.push({ name, layerPath, left, top, width: w, height: h, bytes: encodeRgbaToPngBuffer({ width: w, height: h, data: rgba }) });
+    cuts.push({ name, groups, layerPath, left, top, width: w, height: h, data: rgba });
   }
   // Photoshop and ag-psd list siblings top-first. Painter draws bottom-first.
   (document.children ?? []).map((layer, i) => ({ layer, i })).reverse().forEach(({ layer, i }) => visit(layer, [i]));
@@ -89,8 +91,34 @@ export function readLayeredPsd(bytes: Buffer) {
   return { cuts, skipped, width, height };
 }
 
+function cutCenter(cuts: Cut[]) {
+  return {
+    x: (Math.min(...cuts.map(cut => cut.left)) + Math.max(...cuts.map(cut => cut.left + cut.width))) / 2,
+    y: (Math.min(...cuts.map(cut => cut.top)) + Math.max(...cuts.map(cut => cut.top + cut.height))) / 2,
+  };
+}
+
+export function readLayeredPsd(bytes: Buffer, layerPaths?: number[][]) {
+  const decoded = decodePsdLayers(bytes);
+  const full = cutCenter(decoded.cuts);
+  if (layerPaths) {
+    const wanted = new Set(layerPaths.map(indices => indices.join('/')));
+    const selected = decoded.cuts.filter(cut => wanted.has(cut.layerPath.join('/')));
+    if (!selected.length || selected.length !== wanted.size) throw Error('选中的 PSD 图层已变化或无法拆出，请重新选择。');
+    decoded.cuts = selected;
+  }
+  // Center-anchored layers use their own source bounds. Offset just the new layer
+  // so a subset occupies the same pixels as it would in a full PSD import.
+  const center = cutCenter(decoded.cuts);
+  return { ...decoded, offset: { x: center.x - full.x, y: center.y - full.y }, cuts: decoded.cuts.map(({ data, ...cut }) => ({
+    ...cut, bytes: encodeRgbaToPngBuffer({ width: cut.width, height: cut.height, data }),
+  })) };
+}
+
 export interface LayeredPsdImportInput {
   readonly sourcePath: string;
+  readonly expectedSourceVersion?: string;
+  readonly layerPaths?: number[][];
   readonly projectRoot: string;
   readonly project: Project;
   readonly shotId: string;
@@ -113,36 +141,46 @@ export function assertPsdImportScope(input: Pick<LayeredPsdImportInput, 'project
 
 export type PsdImportReceipt = { characterId: string; layerId: string; matchedSlots: string[]; warnings: string[]; skinPartIds: string[]; omitted: Omission[] };
 
-export async function importLayeredPsd(input: LayeredPsdImportInput, assets: AssetImportService,
-  settleRecoveredSave: AssetImportCompletion['settleRecoveredSave'],
-  readScope: (root: string) => AssetImportRevisionSnapshot | null, autoRig?: Pick<AutoRigJobService, 'generateAndAttachBitmapSkin'>,
-  lifecycle: { capture?: (receipt: PsdImportReceipt) => void; removeTemporary?: typeof rm } = {}) {
-  assertPsdImportScope(input, readScope);
-  if (!path.isAbsolute(input.sourcePath) || path.extname(input.sourcePath).toLowerCase() !== '.psd') {
+export async function readPsdFile(sourcePath: string, expectedVersion?: string, beforeRead?: () => void) {
+  if (!path.isAbsolute(sourcePath) || path.extname(sourcePath).toLowerCase() !== '.psd') {
     throw new Error('需要明确选择本机的 .psd 文件。');
   }
-  const selected = await lstat(input.sourcePath);
+  const selected = await lstat(sourcePath, { bigint: true });
   if (!selected.isFile()) throw new Error('请选择本机的普通 PSD 文件，不读取链接、设备或管道。');
-  assertPsdImportScope(input, readScope);
-  const source = await open(input.sourcePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-  let decoded: ReturnType<typeof readLayeredPsd>;
-  let sourceSha256: string;
+  const version = selectedSourceVersion(selected);
+  if (expectedVersion && version !== splitSelectedSourceVersion(expectedVersion).metadata) {
+    throw Error('PSD 原稿已变化，请重新选择。');
+  }
+  beforeRead?.();
+  const source = await open(sourcePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
   try {
-    const status = await source.stat();
-    if (!status.isFile() || status.dev !== selected.dev || status.ino !== selected.ino || status.size < 26 || status.size > maxFileBytes) throw new Error('PSD 文件大小或格式不受支持。');
-    const bytes = Buffer.alloc(status.size);
+    const status = await source.stat({ bigint: true });
+    if (!status.isFile() || selectedSourceVersion(status) !== version || status.size < 26 || status.size > maxFileBytes) {
+      throw new Error('PSD 文件发生变化或大小不受支持。');
+    }
+    const bytes = Buffer.alloc(Number(status.size));
     let cursor = 0;
     while (cursor < bytes.length) {
       const progress = await source.read(bytes, cursor, bytes.length - cursor, cursor);
       if (!progress.bytesRead) throw new Error('读取时图稿发生变化，请重试。');
       cursor += progress.bytesRead;
     }
-    const after = await source.stat();
-    if (after.size !== status.size || after.mtimeMs !== status.mtimeMs) throw new Error('读取时图稿发生变化，请重试。');
-    assertPsdImportScope(input, readScope);
-    sourceSha256 = createHash('sha256').update(bytes).digest('hex');
-    decoded = readLayeredPsd(bytes);
+    if (selectedSourceVersion(await source.stat({ bigint: true })) !== version) throw new Error('读取时图稿发生变化，请重试。');
+    return bytes;
   } finally { await source.close(); }
+}
+
+export async function importLayeredPsd(input: LayeredPsdImportInput, assets: AssetImportService,
+  settleRecoveredSave: AssetImportCompletion['settleRecoveredSave'],
+  readScope: (root: string) => AssetImportRevisionSnapshot | null, autoRig?: Pick<AutoRigJobService, 'generateAndAttachBitmapSkin'>,
+  lifecycle: { capture?: (receipt: PsdImportReceipt) => void; removeTemporary?: typeof rm } = {}) {
+  assertPsdImportScope(input, readScope);
+  const bytes = await readPsdFile(input.sourcePath, input.expectedSourceVersion, () => assertPsdImportScope(input, readScope));
+  assertPsdImportScope(input, readScope);
+  const sourceSha256 = createHash('sha256').update(bytes).digest('hex');
+  const digest = input.expectedSourceVersion && splitSelectedSourceVersion(input.expectedSourceVersion).digest;
+  if (digest && digest !== sourceSha256) throw Error('PSD 原稿已变化，请重新选择。');
+  const decoded = readLayeredPsd(bytes, input.layerPaths);
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-'));
   let receipt: PsdImportReceipt | undefined;
   try {
@@ -211,7 +249,7 @@ export async function importLayeredPsd(input: LayeredPsdImportInput, assets: Ass
           }
         }
         const placed = new LayerService().createFromAdaptiveCharacter(rigged, input.shotId, characterId,
-          { x: imported.width / 2, y: imported.height / 2 });
+          { x: imported.width / 2 + decoded.offset.x, y: imported.height / 2 + decoded.offset.y });
         receipt = { characterId, layerId: placed.layer.id, matchedSlots, warnings, skinPartIds, omitted: decoded.skipped };
         lifecycle.capture?.(receipt);
         return placed.project;

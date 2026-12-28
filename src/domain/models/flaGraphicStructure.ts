@@ -119,6 +119,7 @@ export type FlaGraphicStructureNode =
       localTransform: z.infer<typeof FlaStructureMatrixV1Schema>;
       clipPaths?: z.infer<typeof FlaStructureClipPathV1Schema>[];
       groupId: string;
+      opacity?: number;
       children: FlaGraphicStructureNode[];
     }
   | {
@@ -200,6 +201,7 @@ const FlaGraphicStructureNodeV1Schema: z.ZodType<FlaGraphicStructureNode> = z.la
         ...NodeBase,
         type: z.literal('group'),
         groupId: SourceTextSchema,
+        opacity: FiniteNumber.min(0).max(1).optional(),
         children: z.array(FlaGraphicStructureNodeV1Schema).max(FLA_GRAPHIC_STRUCTURE_MAX_NODES),
       })
       .strict(),
@@ -503,6 +505,17 @@ export interface ReconstructedFlaStructureNode {
   readonly worldTransform: AffineMatrix2D;
 }
 
+/** Incomplete fallback images are still referenced for deletion, but have no drawable region to copy or validate. */
+export function flaGraphicImageReference(node: FlaGraphicStructureNode) {
+  if (node.type === 'bitmap' && node.assetId !== undefined) {
+    return { field: 'assetId', id: node.assetId, drawable: true } as const;
+  }
+  if (node.type === 'opaque' && node.fallbackAssetId !== undefined) {
+    return { field: 'fallbackAssetId', id: node.fallbackAssetId, drawable: Boolean(node.fallbackScope && node.fallbackViewBox) } as const;
+  }
+  return undefined;
+}
+
 /**
  * Resolve a symbol node's authored children from `symbolDefinitions` when
  * normalized, falling back to inline `children` for legacy structures or `[]`
@@ -613,6 +626,7 @@ function canonicalizeStructureNode(node: FlaGraphicStructureNode): unknown {
     return {
       ...base,
       groupId: node.groupId,
+      ...(node.opacity !== undefined ? { opacity: node.opacity } : {}),
       children: node.children.map(canonicalizeStructureNode),
     };
   }

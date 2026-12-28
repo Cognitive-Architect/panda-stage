@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { readShotTake } from '../../domain/services/RehearsalChanges';
 import type { z } from 'zod';
 import type { CharacterActionEvent, Project, Shot } from '../../domain/models';
 import { DirectorIntentLabels, type DirectorStyleComparison, type IntentInput } from '../../shared/director-intent-rehearsal-api';
@@ -7,7 +8,7 @@ import { resolveEffectiveRig, activeRiglessAppearance } from '../../domain/selec
 import { Button } from '../ui';
 import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
-import { captureStyleOccurrence, locateStyleOccurrence, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { captureStyleOccurrence, locateStyleOccurrence, needsExplicitStyleScope, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { editorialReviewOccurrences } from '../../shared/rehearsal-editorial-observation';
 
@@ -49,7 +50,7 @@ function DirectorStyleReference({ scope, choose }: { scope: WorkbenchPerformance
   </>;
 }
 
-export function DirectorIntentControls({ project, shot, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch, session }: {
+export function DirectorIntentControls({ project, shot: native, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch, session }: {
   session?: { sessionId: string; projectId: string; instanceId: number };
   project?: Project; shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; comparisonScope?: WorkbenchPerformanceScope; revision: number; blocked: boolean;
   dispatch: (task: (run: (action: Action) => Promise<Record<string, unknown>>) => Promise<void>) => void;
@@ -88,6 +89,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   const [gazeReferenceNote, setGazeReferenceNote] = useState('');
   const [gazeRelationship, setGazeRelationship] = useState<'callback' | 'avoid-repeat'>('callback');
   const [referenceChecked, setReferenceChecked] = useState(false);
+  const [keptChannel, setKeptChannel] = useState<'gaze' | 'sound'>();
 
   const [rows, setRows] = useState<Partial<Record<Reading, InputRow>>>({});
   const [start, setStart] = useState('');
@@ -103,6 +105,20 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   const [reason, setReason] = useState('');
   const [receipt, setReceipt] = useState('');
   const [reviewOccurrenceId, setReviewOccurrenceId] = useState('');
+  const [startOccurrenceId, setStartOccurrenceId] = useState('');
+  const reviewSequence = project && editorialSequence(project);
+  const appearances = useMemo(() => mode.startsWith('style-') && project && reviewSequence
+    ? editorialReviewOccurrences(project, native.id) : [], [mode, project, reviewSequence, native.id]);
+  const takes = project?.shotTakes?.find(row => row.shotId === native.id);
+  const chooseScope = mode.startsWith('style-') && project && needsExplicitStyleScope(project, native.id);
+  const target = chooseScope ? appearances.find(row => row.id === startOccurrenceId) : undefined;
+  const privateOccurrence = target && reviewSequence && { sequenceId: reviewSequence.id, occurrenceId: target.id,
+    takeId: target.takeId ?? takes?.activeId ?? null };
+  const scopeReady = !chooseScope || startOccurrenceId === 'source' || !!privateOccurrence;
+  const shot = useMemo(() => {
+    const take = target?.takeId && takes?.takes.find(row => row.id === target.takeId);
+    return take ? readShotTake(native, take.overrides) : native;
+  }, [target, takes, native]);
   const event = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === selectedEvent);
   const layer = shot.layers.find(row => row.id === event?.layerId && row.source.kind === 'character' && !row.locked);
   const actorId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -123,7 +139,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
   // Use the same durable director-review list as the history workbench. No
   // user-supplied receipt body enters the renderer or the formal style switch.
   useEffect(() => {
-    if (!(styleCamera || mode === 'style-sound') || !loadReviews || !session) return;
+    if (!mode.startsWith('style-') || !loadReviews || !session) return;
     let live = true;
     const afterReviewId = oldStyleCursor;
     if (afterReviewId === null) return;
@@ -133,31 +149,38 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
       setLoadReviews(false);
       if (!result.ok) { setOldStyleError(result.message); return; }
       const rows = (result.data.reviews as typeof oldStyles | undefined) ?? [];
-      setOldStyles(current => [...current, ...rows.filter(row => (row.styleChoice?.mode === 'style-camera' || row.styleChoice?.mode === 'style-sound') &&
-        row.styleChoice.shotId === shot.id && !current.some(old => old.reviewId === row.reviewId))]);
+      setOldStyles(current => [...current, ...rows.filter(row => row.styleChoice?.shotId === shot.id &&
+        !current.some(old => old.reviewId === row.reviewId))]);
       setOldStyleCursor(typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : null);
       setOldStyleError('');
     }).catch(() => { if (live) { setLoadReviews(false); setOldStyleError('无法读取旧风格。'); } });
     return () => { live = false; };
-  }, [mode, styleCamera, loadReviews, session, revision, oldStyleCursor, shot.id]);
-  const previousStyleOptions = oldStyles.filter(row => row.styleChoice.shotId === shot.id && row.styleChoice.mode === mode &&
-    (styleCamera ? row.styleChoice.startMs === Number(cameraTime) && row.styleChoice.endMs === Number(cameraTime) :
-      mode === 'style-sound' && row.styleChoice.startMs === Number(reactionStart) && row.styleChoice.endMs === Number(reactionEnd) &&
-      row.styleChoice.soundLocation?.clipId === reactionClip && row.styleChoice.soundLocation?.anchorDialogueId === reactionLine));
-  const previousStyle = previousStyleOptions.find(row => row.reviewId === replaceReviewId);
+  }, [mode, loadReviews, session, revision, oldStyleCursor, shot.id]);
 
   const styleScene = mode === 'style-scene';
   const styleSound = mode === 'style-sound' || styleScene, styleGaze = mode === 'style-gaze' || styleScene, styleBlind = styleCamera || styleSound || styleGaze;
-  const reviewSequence = project && editorialSequence(project);
   const styleScope = { shotId: shot.id, startMs: Number(styleCamera ? cameraTime : reactionStart),
     endMs: Number(styleCamera ? cameraTime : reactionEnd) };
+  const previousStyleOptions = oldStyles.filter(({ styleChoice: choice }) => {
+    if (choice.shotId !== shot.id || choice.mode !== mode || choice.startMs !== styleScope.startMs ||
+        choice.endMs !== styleScope.endMs) return false;
+    const at = choice.occurrence;
+    if (privateOccurrence ? !at || at.sequenceId !== privateOccurrence.sequenceId || at.occurrenceId !== privateOccurrence.occurrenceId ||
+      at.takeId !== privateOccurrence.takeId || at.takeId === at.nativeTakeId : at?.takeId && at.takeId !== at.nativeTakeId) return false;
+    const gaze = choice.gazeLocation, sound = choice.soundLocation;
+    if (styleGaze && (!gaze || gaze.layerId !== gazeLayer || gaze.targetLayerId !== gazeTarget ||
+        gaze.originPartId !== gazeOrigin || gaze.cueFrame !== Number(gazeCue))) return false;
+    return !styleSound || (styleScene && !sound) || sound?.clipId === reactionClip && sound.anchorDialogueId === reactionLine;
+  });
+  const previousStyle = previousStyleOptions.find(row => row.reviewId === replaceReviewId);
   const occurrenceOptions = project && reviewSequence && styleBlind && choices && revealed
-    ? editorialReviewOccurrences(project, shot.id).flatMap(row => {
+    ? appearances.flatMap(row => {
       const requested = { shotId: shot.id, sequenceId: reviewSequence.id, occurrenceId: row.id };
+      if (privateOccurrence) return row.id === privateOccurrence.occurrenceId ? [{ ...row, requested, canAdopt: true }] : [];
       const location = locateStyleOccurrence(project, styleScope, requested);
-      return location ? [{ ...row, requested, location, canAdopt: !!captureStyleOccurrence(project, styleScope, requested) }] : [];
+      return location ? [{ ...row, requested, canAdopt: !!captureStyleOccurrence(project, styleScope, requested) }] : [];
     }) : [];
-  const reviewOccurrence = occurrenceOptions.find(row => row.id === reviewOccurrenceId);
+  const reviewOccurrence = occurrenceOptions.find(row => row.id === (privateOccurrence?.occurrenceId ?? reviewOccurrenceId));
   const soundTarget = shot.audioClips.find(row => row.id === reactionClip);
   const soundAnchor = shot.dialogues.find(row => row.id === reactionLine);
   const gazeActors = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character' &&
@@ -193,6 +216,13 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
       <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : e.target.value === 'style-sound' ? 'style-sound' : e.target.value === 'style-gaze' ? 'style-gaze' : e.target.value === 'style-scene' ? 'style-scene' : 'intent')}>
         <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option>
         <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option><option value="style-gaze">局部目光：自由、继承、破例</option><option value="style-scene">同段声画：逐项取舍</option></select></label>
+      {chooseScope && <label>试演范围<select value={startOccurrenceId} onChange={event => {
+        setStartOccurrenceId(event.target.value); setReplaceReviewId('');
+      }}>
+        <option value="">选择出场</option>
+        {appearances.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+        <option value="source">源镜头（所有引用）</option>
+      </select></label>}
       {styleCamera ? <>
         <label>手动机位关键帧<select value={cameraTime} onChange={e => { setCameraTime(e.target.value); setReplaceReviewId(''); }}>
           <option value="">选择不带对白锚点的关键帧</option>
@@ -217,8 +247,9 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
           <label>继承倍率<input type="number" min="0.01" step="0.05" max="20" value={inheritedZoom} onChange={e => setInheritedZoom(e.target.value)} /></label>}
         <label>破例倍率<input type="number" min="0.01" step="0.05" max="20" value={exceptionZoom} onChange={e => setExceptionZoom(e.target.value)} /></label>
         <p>只试这一关键帧的倍率及其相邻插值。台词、声音和表演保持原样。</p>
-        <Button disabled={blocked || !cameraReady} onClick={() => dispatch(async run => {
+        <Button disabled={blocked || !scopeReady || !cameraReady} onClick={() => dispatch(async run => {
           const data = await run({ kind: 'style-camera-start', expectedRevision: revision, shotId: shot.id,
+            ...(privateOccurrence && { privateOccurrence }),
             timeMs: Number(cameraTime), inheritedZoom: zooms[0]!, exceptionZoom: zooms[1]!,
             ...(inheritedStyle && { inheritedStyleId: inheritedStyle.id }), ...(previousStyle && { replaceReviewId: previousStyle.reviewId }) });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0);
@@ -258,16 +289,17 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
         </>}
         <label>局部戏段起点 (ms)<input type="number" min={0} value={reactionStart} onChange={event => setReactionStart(event.target.value)} /></label>
         <label>局部戏段终点 (ms)<input type="number" min={0} max={shot.durationMs} value={reactionEnd} onChange={event => setReactionEnd(event.target.value)} /></label>
-        {mode === 'style-sound' && session && reactionLine && reactionClip && <details><summary>切换已采纳的反应声风格（保留后手修）</summary>
+        {session && (!styleSound || reactionLine && reactionClip) && (!styleGaze || gazeLayer && gazeTarget) && <details>
+          <summary>{styleGaze ? '切换已采纳风格' : '切换已采纳的反应声风格（保留后手修）'}</summary>
           <Button disabled={blocked || loadReviews || oldStyleCursor === null} onClick={() => setLoadReviews(true)}>
             {oldStyles.length ? '读更多正式回执' : '读取已采纳风格'}
           </Button>
           {oldStyleError && <p role="alert">{oldStyleError}</p>}
-          <label>旧风格<select aria-label="旧反应声风格" value={previousStyle?.reviewId ?? ''} onChange={event => setReplaceReviewId(event.target.value)}>
+          <label>旧风格<select aria-label={styleScene ? '旧声画风格' : styleGaze ? '旧目光风格' : '旧反应声风格'} value={previousStyle?.reviewId ?? ''} onChange={event => setReplaceReviewId(event.target.value)}>
             <option value="">新试演，不切换旧风格</option>
             {previousStyleOptions.map(row => <option key={row.reviewId} value={row.reviewId}>{row.title} · {row.styleChoice.label}</option>)}
           </select></label>
-          {previousStyle && <p>仅切换旧反应声拥有的时点；冲突时不改后手修或原录音。</p>}
+          {previousStyle && !styleGaze && <p>仅切换旧反应声拥有的时点；冲突时不改后手修或原录音。</p>}
         </details>}
         <label>破例反应延迟 (ms)<input type="number" min={0} max={3000} value={exceptionDelay} onChange={event => setExceptionDelay(event.target.value)} /></label>
         {comparisonScope && <DirectorStyleReference scope={comparisonScope} choose={value => { setReference(value); setReferenceNote(''); }} />}
@@ -290,7 +322,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
         {styleScene ? <p>同段试演原版、完整继承、只改变一个节拍、只保留目光或只保留声音。选择已盲看的实际版本，不会改原机位、演员定义或长期规则。</p>
           : styleGaze ? <p>只借所选规则的反应延迟，以选定线索帧安排局部目光，保持原机位、声音和其他表演不动。</p>
           : <p>只借所选规则的反应延迟，从原声实际退出点移动一个已有音效，保持宽窄机位、原声和其他表演不动。</p>}
-        <Button disabled={blocked || !(styleScene ? gazeReady && soundReady && (!gazeReference || !!gazeReferenceNote.trim()) : styleGaze ? gazeReady : soundReady)} onClick={() => dispatch(async run => {
+        <Button disabled={blocked || !scopeReady || !(styleScene ? gazeReady && soundReady && (!gazeReference || !!gazeReferenceNote.trim()) : styleGaze ? gazeReady : soundReady)} onClick={() => dispatch(async run => {
           if (!inheritedStyle) return;
           const comparison = reference && { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() };
           const gazeComparison = styleScene && gazeReference ? { selection: gazeReference.selection, token: gazeReference.token, relationship: gazeRelationship, note: gazeReferenceNote.trim() } : comparison;
@@ -300,12 +332,14 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
             cueFrame: Number(gazeCue), holdFrames: Number(gazeHold), headTravel: Number(gazeTravel), eyeTravel: Number(gazeEyeTravel),
             ...(gazeComparison && { comparison: gazeComparison }) };
           const sound = { ...common, dialogueId: reactionLine, clipId: reactionClip, ...(comparison && { comparison }) };
-          const data = await run(styleScene ? { kind: 'style-scene-start', expectedRevision: revision, shotId: shot.id, sound, gaze }
-            : styleGaze ? { kind: 'style-gaze-start', expectedRevision: revision, ...gaze }
-            : { kind: 'style-sound-start', expectedRevision: revision, ...sound, ...(previousStyle && { replaceReviewId: previousStyle.reviewId }) });
+          const replace = { ...(previousStyle && { replaceReviewId: previousStyle.reviewId }), ...(privateOccurrence && { privateOccurrence }) };
+          const data = await run(styleScene ? { kind: 'style-scene-start', expectedRevision: revision, shotId: shot.id, sound, gaze, ...replace }
+            : styleGaze ? { kind: 'style-gaze-start', expectedRevision: revision, ...gaze, ...replace }
+            : { kind: 'style-sound-start', expectedRevision: revision, ...sound, ...replace });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0); setOpened(''); setRest();
-          if (mode === 'style-sound' && previousStyle?.styleChoice.occurrence) setReviewOccurrenceId(previousStyle.styleChoice.occurrence.occurrenceId);
+          if (previousStyle?.styleChoice.occurrence) setReviewOccurrenceId(previousStyle.styleChoice.occurrence.occurrenceId);
           setReferenceChecked(data.comparisonStatus === 'approved-scene-checked');
+          setKeptChannel(data.keptStyleChannel === 'sound' || data.keptStyleChannel === 'gaze' ? data.keptStyleChannel : undefined);
         })}>{styleScene ? '生成同段声画盲比' : styleGaze ? '生成局部目光盲比' : '生成局部反应声盲比'}</Button>
       </> : <>
       <label>固定录音<select value={dialogue} onChange={e => setDialogue(e.target.value)}>
@@ -368,13 +402,14 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
     </> : <>
       <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : styleBlind ?
         '只隐藏版本名，保留原声和字幕。看完再写观察。' : '隐藏版本名、提示、字幕与声音。看完再写观察。'}</p>
+      {styleScene && keptChannel && <p role="status">{keptChannel === 'sound' ? '声音已手修，仅比较目光' : '目光已手修，仅比较声音'}</p>}
       {revealed && styleScene && gazeReference && <p>{referenceChecked ? '已核对目光来源 ' + gazeReference.label + ' · ' + gazeReferenceNote : '目光来源未核对'}</p>}
       {revealed && (styleSound || styleGaze) && <p>{referenceChecked && reference ? (styleScene && gazeReference ? '已核对声音来源 ' : '已核对原戏 ') + reference.label + ' · ' +
         (relationship === 'callback' ? '有意回扣' : '避免重复') + ' · ' + referenceNote : styleScene && gazeReference ?
           '声音仅使用本地反应节拍，未选声音旧戏。' : '本次只有本地反应节拍，未核对旧戏。'}</p>}
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}
-      {revealed && styleBlind && occurrenceOptions.length > 0 && <label>风格采纳范围<select aria-label="风格采纳出镜" value={reviewOccurrenceId}
+      {revealed && styleBlind && !privateOccurrence && occurrenceOptions.length > 0 && <label>风格采纳范围<select aria-label="风格采纳出镜" value={reviewOccurrenceId}
         disabled={blocked || !!receipt || !!(styleCamera && previousStyle)} onChange={event => setReviewOccurrenceId(event.target.value)}>
         <option value="">采纳源镜头（适用所有引用）</option>
         {occurrenceOptions.map(row => <option key={row.id} value={row.id}>{row.label} · {row.canAdopt ? '可指定采纳' : '仅定位，重复出镜'}</option>)}
@@ -382,7 +417,7 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
       {reviewOccurrence && <p>确切出镜：{reviewOccurrence.label} · 源戏段 {styleScope.startMs}–{styleScope.endMs} ms
         {styleSound && soundTarget && <> · 反应声「{soundTarget.name}」{soundTarget.startMs}–{soundTarget.endMs} ms
           {soundAnchor && <> · 锚定对白「{soundAnchor.text}」{soundAnchor.voiceSplice && <> · {soundAnchor.voiceSplice.clips.length} 段原声</>}</>}</>}
-        {!reviewOccurrence.canAdopt && '；仅供核对，独立出镜采纳尚不支持。选择源镜头才会明确影响所有引用。'}</p>}
+        {!reviewOccurrence.canAdopt && '。仅改这次出场，请在试演前指定范围。'}</p>}
       {choices.map(row => {
         const answer = notes[row.id] ?? { saw: '', unclear: '' };
         return <fieldset key={row.id}><legend>{revealed && row.blindLabel ? row.blindLabel + ' · ' + row.label : row.label}</legend>
@@ -403,7 +438,8 @@ export function DirectorIntentControls({ project, shot, characters, assets, dire
           {revealed && <>
             <p>{row.observation?.saw}；不清楚：{row.observation?.unclear}</p>
             <Button disabled={blocked || !reason.trim() || !row.changed || !!receipt || !!reviewOccurrenceId && !reviewOccurrence?.canAdopt && !(styleCamera && previousStyle?.styleChoice.occurrence?.occurrenceId === reviewOccurrenceId)} onClick={() => dispatch(async run => {
-              const result = await run({ kind: 'confirm', setId, candidateId: row.id, expectedRevision: revision, directorNote: reason, ...(styleCamera && previousStyle?.styleChoice.occurrence
+              const result = await run({ kind: 'confirm', setId, candidateId: row.id, expectedRevision: revision, directorNote: reason,
+                ...(chooseScope && startOccurrenceId === 'source' && { styleSourceWide: true as const }), ...(styleCamera && previousStyle?.styleChoice.occurrence
                   ? { reviewOccurrence: { shotId: shot.id, sequenceId: previousStyle.styleChoice.occurrence.sequenceId, occurrenceId: previousStyle.styleChoice.occurrence.occurrenceId } }
                   : reviewOccurrence?.canAdopt && { reviewOccurrence: reviewOccurrence.requested }) });
               setReceipt(result.status === 'retention-incomplete' ? '保存候选证据不完整，未采纳。' : result.changed ? '已采纳到可编辑镜头。' : '本次没有写入正式镜头。');

@@ -149,12 +149,13 @@ export function executeDesktopFlaSnapshot(
   sync: Sync,
   canStart: () => boolean,
 ): Promise<DesktopAutomationResult> {
-  return executeGuardedFlaImport(request, command, sync, canStart, async before => {
+  return executeGuardedFlaImport(request, command, sync, canStart, async (before, lease) => {
     if (command.snapshot.target.selectedFrameIndex === undefined) return fail('INVALID_REQUEST', 'An exact previewed source frame is required.');
     const response = await api.staticSnapshotCommit({
       ...command.snapshot, format: 'fla-static-snapshot-commit', version: 1, projectRoot: before.projectRoot,
       project: before.project, baseRevision: before.revision, confirmed: true,
       sessionId: command.inspectionSessionId, confirmedPreviewRequestId: command.previewId,
+      ...(command.placement ? { placement: command.placement } : {}),
     });
     if (!response.ok) {
       const { code, residualPaths, message } = response.error;
@@ -166,10 +167,15 @@ export function executeDesktopFlaSnapshot(
         : code === 'SESSION_NOT_FOUND' || code === 'STALE_PREVIEW' ? 'NOT_FOUND' : 'COMMAND_FAILED', message);
     }
     const sameInstance = editorProjectStore.getProjectInstanceId() === command.session.instanceId;
-    const editorSynced = sameInstance && (!response.projectChanged ||
+    if (response.placement) {
+      if (!sameInstance || editorProjectStore.getSnapshot()?.revision !== response.baseRevision) return uncertainSnapshotCommit();
+      editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '放入 FLA 静帧');
+    }
+    const editorSynced = sameInstance && (Boolean(response.placement) || !response.projectChanged ||
       applyFlaStaticSnapshotCommitResponse(response, editorProjectStore).applied);
     return { ok: true, data: { changed: response.projectChanged, editorSynced, savedRevision: response.savedRevision,
       revision: sameInstance ? editorProjectStore.getSnapshot()?.revision ?? null : null,
+      ...response.placement,
       assetId: response.result.assetId, status: response.result.status, targetFileName: response.result.targetFileName } };
   });
 }
@@ -190,11 +196,12 @@ export function executeDesktopFlaSequence(
   if (!manifest || manifest.sequence.requestId !== command.sequenceId) {
     return Promise.resolve(fail('NOT_FOUND', 'A verified sequence from the desktop session is required.'));
   }
-  return executeGuardedFlaImport(request, command, sync, canStart, async before => {
+  return executeGuardedFlaImport(request, command, sync, canStart, async (before, lease) => {
     const response = await api.frameSequenceCommit({
       ...manifest, format: 'fla-frame-sequence-commit', version: 1, projectRoot: before.projectRoot,
       project: before.project, baseRevision: before.revision, confirmed: true,
       confirmedSequenceRequestId: command.sequenceId, importAsAnimation: command.mode === 'animation',
+      ...(command.placement ? { placement: command.placement } : {}),
       ...(command.animationName !== undefined ? { animationName: command.animationName } : {}),
     });
     if (!response.ok) {
@@ -208,13 +215,15 @@ export function executeDesktopFlaSequence(
     }
     if (editorProjectStore.getProjectInstanceId() !== command.session.instanceId ||
         editorProjectStore.getSnapshot()?.revision !== response.baseRevision) return uncertainSequenceCommit();
-    applyFlaFrameSequenceCommitResponse(response, editorProjectStore);
+    if (response.placement) {
+      editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '放入 FLA 逐帧动画');
+    } else applyFlaFrameSequenceCommitResponse(response, editorProjectStore);
     const priorIds = new Set(before.project.animations.map(animation => animation.id));
     const animationId = command.mode === 'animation'
       ? response.project.animations.find(animation => !priorIds.has(animation.id))?.id : undefined;
     return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
       editorSynced: editorProjectStore.getSnapshot()?.revision === response.savedRevision,
-      ...(animationId ? { animationId } : {}), summary: response.result.summary,
+      ...response.placement, ...(animationId ? { animationId } : {}), summary: response.result.summary,
       frames: response.result.items.map(({ frameIndex, assetId, status }) => ({ frameIndex, assetId, status })),
     } };
   });

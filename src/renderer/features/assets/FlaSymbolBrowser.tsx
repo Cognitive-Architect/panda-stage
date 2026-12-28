@@ -1,0 +1,740 @@
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
+import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
+import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { shotStore } from '../../stores/shotStore';
+import { Button, IconButton } from '../../ui';
+import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
+import { ArsenalSpriteSheet } from './ArsenalSpriteSheet';
+import { PlaceEditableSvg } from './ArsenalSvg';
+import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
+import { ResourceBrowserDivider } from './ResourceBrowserDivider';
+import { ArsenalShelf } from './ArsenalShelf';
+import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
+import { AdoptMedia, ArsenalMedia, MotionPreview, type MediaItem, type MediaSearch } from './ArsenalMedia';
+import { ArsenalActor } from './ArsenalActor';
+import { beginTrialDrag } from './arsenalDrag';
+import { ArsenalStage, type ShotTrial } from './ArsenalStage';
+import { trialPlacement, type TrialBox } from './arsenalStaging';
+import { timelineUiStore } from '../timeline/timelineUiStore';
+import { ArsenalPreview } from './ArsenalPreview';
+import './fla-symbol-browser.css';
+
+type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
+type Companion = Extract<FlaLibraryResult, { kind: 'companion' }> & { relativePath: string; sourceVersion: string };
+const companionLabel = (file: string) => '同名 ' + file.split('.').pop()!.toUpperCase();
+type Mode = Preview['modes'][number];
+const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidate) =>
+  !!selected && selected.relativePath === item.relativePath && selected.sourceVersion === item.sourceVersion &&
+  selected.archiveEntry === item.archiveEntry && selected.libraryItemName === item.libraryItemName &&
+  selected.sourceTimelineIndex === item.sourceTimelineIndex;
+const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧动画', snapshot: '当前静帧' };
+const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
+const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
+
+export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf, onOpenShelf }: {
+  onOpenShelf?(plan: string): void;
+  initialShelf?: boolean;
+  docked?: boolean;
+  onExpand?(): void;
+  directory: string;
+  libraryToken: string;
+  snapshot: EditorProjectSnapshot;
+  onPlace?: PlaceLibrarySymbol;
+  onClose(): void;
+  setBusy(value: boolean): void;
+  lastSearch: { current: { phrase: string; deep: boolean; scenes?: boolean } };
+}) {
+  const [actorQuery, setActorQuery] = useState('');
+  const [actor, setActor] = useState<{ anchor: FlaLibraryCandidate; frame: number }>();
+  function closeActor() {
+    setActor(undefined);
+    input.current?.closest('.fla-symbol-browser')?.querySelector<HTMLElement>('[aria-label="演员档案"]')?.focus();
+  }
+  const [trial, setTrial] = useState<ShotTrial & { snapshot: EditorProjectSnapshot; time: number }>();
+  const [quick, setQuick] = useState<'view' | 'crop'>();
+  const [reference, setReference] = useState<ReferenceFrame>();
+  const referenceInput = useRef<HTMLInputElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [view, setView] = useState(initialView);
+  const [leftWidth, setLeftWidth] = useState(14);
+  const [rightWidth, setRightWidth] = useState(29);
+  const [shelf, setShelf] = useState(!!initialShelf);
+  const [savedStill, setSavedStill] = useState<string>();
+  const [shelfQuery, setShelfQuery] = useState('');
+  const [shelfRevision, setShelfRevision] = useState(0);
+  const [kept, setKept] = useState<string>();
+  const [media, setMedia] = useState<MediaSearch>();
+  const [mediaChoice, setMediaChoice] = useState<MediaItem>();
+  const layered = media?.filter === 'psd';
+  const dockMedia = docked && media && mediaChoice;
+  const [mediaText, setMediaText] = useState('');
+  const [mediaBusy, setMediaBusy] = useState(false);
+  const mediaScope = { libraryToken, locked: mediaBusy, onBusy(value: boolean) { setMediaBusy(value); setBusy(value); } };
+  const [pictures, setPictures] = useState(false);
+  const [gallery, setGallery] = useState<Pictures>();
+  const [chosen, setChosen] = useState<FlaLibraryPicture>();
+  const [sheet, setSheet] = useState(false);
+  const [picturePreview, setCover] = useState<Extract<FlaLibraryResult, { kind: 'thumbnail' }>>();
+  const cover = picturePreview?.pngBase64;
+  const editableSvg = !!chosen && /\.svg$/iu.test(chosen.relativePath);
+  const [description, setDescription] = useState('');
+  const [source, setSource] = useState<string>();
+  const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
+  const pictureRequest = useRef<PictureRequest>({ kind: 'visual' });
+  const [search, setSearch] = useState(lastSearch.current.phrase);
+  const [deep, setDeep] = useState(lastSearch.current.deep);
+  const [scenes, setScenes] = useState(!!lastSearch.current.scenes);
+  const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
+  const [next, setNext] = useState<FlaLibraryCursor | null>(null);
+  const [skipped, setSkipped] = useState(0);
+  const [selected, setSelected] = useState<FlaLibraryCandidate>();
+  const [preview, setPreview] = useState<Preview>();
+  const [paired, setPaired] = useState<Companion>();
+  const [frame, setFrame] = useState(0);
+  const [mode, setMode] = useState<Mode>('graphic');
+  const [clip, setClip] = useState<FlaLibraryClip>();
+  const invalidClip = mode === 'sequence' && !!clipIssue(clip, preview);
+  const [shotId, setShotId] = useState(() => shotStore.getCurrentShotId() ?? snapshot.project.shots[0]?.id ?? '');
+  const [activity, setActivity] = useState<keyof typeof activities>();
+  const [error, setError] = useState('');
+  const generation = useRef(0);
+  const queuedScope = useRef<string | undefined>(undefined);
+  const input = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
+  const api = window.pandaStage.projectResourceImport.library!;
+  const invoke = useCallback(async (operation: FlaLibraryOperation) => {
+    const reply = await api({ kind: 'fla-symbols', libraryToken, operation });
+    if (reply.status === 'error') throw Error(reply.message);
+    return reply.status === 'fla-symbols' ? reply.result : null;
+  }, [api, libraryToken]);
+  const restart = (kind: keyof typeof activities) => {
+    setError('');
+    queuedScope.current = undefined;
+    setActivity(kind);
+    return ++generation.current;
+  };
+  const failed = (e: unknown, id: number) => {
+    if (generation.current === id) setError(e instanceof Error ? e.message : '未能读取元件。');
+  };
+  const finish = (id: number) => {
+    if (generation.current !== id) return;
+    setActivity(undefined);
+    const next = queuedScope.current;
+    queuedScope.current = undefined;
+    if (next) openScope(next);
+  };
+
+  async function look(request: PictureRequest) {
+    const id = restart('search');
+    pictureRequest.current = request;
+    if (!request.fileOffset) {
+      setGallery(undefined);
+      setChosen(undefined);
+      setCover(undefined);
+    }
+    try {
+      const page = await invoke(request);
+      if (id !== generation.current || page?.kind !== 'pictures') return;
+      setGallery(previous => {
+        if (!previous || !request.fileOffset) return { ...page, aspect: request.aspect };
+        const files = new Map([...previous.items, ...page.items].map(row => [pictureKey(row), row]));
+        const items = [...files.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+        return { ...page, items, aspect: request.aspect, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
+      });
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  function openMedia(psd = false) {
+    setMediaChoice(undefined);
+    setActor(undefined);
+    setShelf(false);
+    setPictures(false);
+    setExpanded(true);
+    setError('');
+    if (psd !== layered) setMediaText('');
+    setMedia({ search: psd === layered ? mediaText.trim() : '', ...(psd ? { filter: 'psd' } : {}) });
+  }
+
+  function switchTo(nextPictures: boolean) {
+    setMedia(undefined);
+    setActor(undefined);
+    setShelf(false);
+    setPictures(nextPictures);
+    setExpanded(true);
+    setError('');
+    if (nextPictures && !gallery) void look({ kind: 'visual' });
+  }
+
+  async function pick(item: FlaLibraryPicture) {
+    const id = restart('preview');
+    setChosen(item);
+    setSheet(false);
+    setCover(undefined);
+    try {
+      const result = await invoke({ kind: 'thumbnail', ...pictureFile(item), large: true });
+      if (generation.current === id && result?.kind === 'thumbnail') setCover(result);
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  function scopeTo(file?: string) {
+    setMedia(undefined);
+    setMediaChoice(undefined);
+    setPictures(false);
+    setShelf(false);
+    setSource(file);
+    setSearch('');
+    void find(undefined, deep, file ?? '', '', file ? 'auto' : scenes);
+  }
+
+  function browseTimelines(whole: boolean) {
+    switchTo(false);
+    if (scenes !== whole) void find(undefined, false, source, search.trim(), whole);
+  }
+
+  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim(), whole: boolean | 'auto' = scenes) {
+    setActor(undefined);
+    const id = restart('search');
+    const phrase = cursor ? lastSearch.current.phrase : query;
+    let sceneSearch = whole === true;
+    if (!cursor) {
+      setScenes(sceneSearch);
+      setDeep(includeLibrary);
+      lastSearch.current = { phrase, deep: includeLibrary, scenes: sceneSearch };
+      setItems([]);
+      setSkipped(0);
+      if (results.current) results.current.scrollTop = 0;
+    }
+    setSelected(undefined);
+    setPaired(undefined);
+    setPreview(undefined);
+    setNext(null);
+    try {
+      let current = cursor;
+      for (;;) {
+        const page = await invoke({ kind: 'search', search: phrase, ...(file ? { file } : {}),
+          ...(sceneSearch ? { scenes: true } : includeLibrary ? { includeLibrary } : {}),
+          ...(current ? { cursor: current } : {}) });
+        if (id !== generation.current || page?.kind !== 'page') return;
+        setSkipped(n => n + page.skipped);
+        setNext(page.next);
+        if (page.items.length) {
+          setItems(previous => [...previous, ...page.items]);
+          break;
+        }
+        current = page.next ?? undefined;
+        if (current) continue;
+        if (whole !== 'auto' || sceneSearch || !file || phrase) break;
+        // A drawing without symbol instances can still contain stage artwork.
+        sceneSearch = true;
+        setScenes(true);
+        setDeep(false);
+        setSkipped(0);
+        lastSearch.current = { phrase, deep: false, scenes: true };
+      }
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  useEffect(() => {
+    input.current?.focus();
+    if (!initialShelf) void find();
+    return () => {
+      generation.current++;
+      void invoke({ kind: 'cancel' }).catch(() => undefined);
+    };
+    // Remounting for a different library token starts a fresh, bounded search.
+  }, [libraryToken]);
+
+  async function showStored(item: FlaLibraryCandidate, cardId: string, savedFrame: number) {
+    const id = restart('preview');
+    setSelected(item);
+    setPreview(undefined);
+    setPaired(undefined);
+    setSavedStill(undefined);
+    setFrame(savedFrame);
+    try {
+      const cover = await invoke({ kind: 'shelf', action: { type: 'cover', id: cardId } });
+      if (id === generation.current && cover?.kind === 'thumbnail') setSavedStill(cover.pngBase64);
+    } catch (error) { failed(error, id); }
+    finally { finish(id); }
+  }
+
+  async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number,
+    reconnect?: () => Promise<FlaLibraryCandidate>) {
+    const id = restart('preview');
+    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); }
+    try {
+      if (reconnect) {
+        setFrame(savedFrame ?? 0);
+        item = await reconnect();
+        if (generation.current !== id) return;
+        setSelected(item);
+      }
+      const { relativePath, sourceVersion, libraryItemName, archiveEntry, sourceTimelineIndex } = item;
+      const result = await invoke(index !== undefined && preview
+        ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
+        : { kind: 'inspect', relativePath, sourceVersion,
+          ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
+          ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}) });
+      if (generation.current !== id || result?.kind !== 'preview') return;
+      const sameTarget = sourceTimelineIndex === undefined ? result.target.sourceLibraryItemName === libraryItemName
+        : result.target.kind === 'scene' && result.target.sourceTimelineIndex === sourceTimelineIndex;
+      if (result.code !== item.code || !sameTarget ||
+          (savedFrame !== undefined && result.target.selectedFrameIndex !== savedFrame)) throw Error('来源已变化，请重新搜索。');
+      setFrame(result.target.selectedFrameIndex ?? 0);
+      const insideLibrary = sourceTimelineIndex !== undefined || (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
+      const preferred: Mode[] = index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
+        ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
+      if (index === undefined || (preview?.suggestedClip && clip === preview.suggestedClip)) setClip(result.suggestedClip);
+      setMode(current => (trial || (index !== undefined && clip && current === 'sequence')) && result.modes.includes(current) ? current :
+        preferred.find(option => result.modes.includes(option)) ?? 'snapshot');
+      setPreview(result);
+      if (index === undefined) setRecent(rows => [item, ...rows.filter(row =>
+        row.relativePath !== item.relativePath || row.libraryItemName !== item.libraryItemName ||
+        row.archiveEntry !== item.archiveEntry || row.sourceTimelineIndex !== item.sourceTimelineIndex)].slice(0, 16));
+    } catch (e) {
+      if (id === generation.current) setPreview(undefined);
+      failed(e, id);
+    } finally { finish(id); }
+  }
+  async function compare(relativePath?: string) {
+    const file = selected?.companions?.find(item => item.relativePath === relativePath);
+    setPaired(undefined);
+    if (!file || !preview || activity) return;
+    const id = restart('preview');
+    try {
+      const result = await invoke({ kind: 'companion', jobId: preview.jobId, previewId: preview.previewId, ...file });
+      if (generation.current === id && result?.kind === 'companion') {
+        setPaired({ ...file, ...result });
+      }
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  const seek = (index: number) => {
+    if (!selected || !preview || activity || index === preview.target.selectedFrameIndex) return;
+    void show(selected, index);
+  };
+  const cancel = () => {
+    generation.current++;
+    queuedScope.current = undefined;
+    setActivity(undefined);
+    setPreview(undefined);
+    setSelected(undefined);
+    setError('');
+    void invoke({ kind: 'cancel' }).catch(() => undefined);
+  };
+  function openTrial(start?: TrialBox['position']) {
+    const shot = snapshot.project.shots.find(item => item.id === shotStore.getCurrentShotId());
+    if (!shot) { setError('请先打开镜头。'); return; }
+    try {
+      const camera = document.getElementById('project-canvas-stage')?.dataset.cameraView;
+      previousFocus.current = document.activeElement as HTMLElement | null;
+      setTrial({ shotId: shot.id, name: shot.name, png: stageReference(), snapshot, start,
+        time: timelineUiStore.getSnapshot().currentTimeMs, camera: camera ? JSON.parse(camera) : undefined });
+      setError('');
+    } catch (e) { failed(e, generation.current); }
+  }
+  function closeTrial() {
+    if (activity === 'commit') return;
+    if (activity) cancel();
+    setTrial(undefined);
+    if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
+    else input.current?.focus();
+  }
+  async function place(box?: TrialBox) {
+    const target = trial?.shotId ?? shotId;
+    if (!preview || !target || !onPlace || activity || invalidClip) return;
+    const id = restart('prepare');
+    const before = editorProjectStore.getSnapshot();
+    try {
+      const verifyShot = () => {
+        if (trial && (trial.snapshot !== before || trial.shotId !== shotStore.getCurrentShotId() ||
+          trial.time !== timelineUiStore.getSnapshot().currentTimeMs)) throw Error('镜头已变化，请退出后重新试摆。');
+      };
+      if (!before || before !== snapshot) throw Error('工程已变化，请重新确认。');
+      verifyShot();
+      const placement = box && trialPlacement(snapshot.project, box, trial?.camera);
+      const result = await invoke({ kind: 'prepare', mode, jobId: preview.jobId, previewId: preview.previewId,
+        ...(mode === 'sequence' && clip ? { clip } : {}) });
+      if (generation.current !== id || result?.kind !== 'ready') return;
+      if (result.prepared.mode !== mode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
+      verifyShot();
+      setBusy(true);
+      setActivity('commit');
+      if (placement) await onPlace(result.prepared, target, before, placement);
+      else await onPlace(result.prepared, target, before);
+      onClose();
+    } catch (e) { failed(e, id); }
+    finally { if (id === generation.current) setBusy(false); finish(id); }
+  }
+  async function keep() {
+    if (!preview || activity) return;
+    const id = restart('prepare');
+    try {
+      const result = await invoke({ kind: 'shelf', action: { type: 'keep', jobId: preview.jobId, previewId: preview.previewId } });
+      if (id !== generation.current || result?.kind !== 'shelf') return;
+      const saved = result.items[0];
+      if (saved?.decision !== 'keep' && saved?.decision !== 'locked') {
+        setError('该帧已有选集决定，请在选集中恢复。');
+        return;
+      }
+      setKept(preview.previewId);
+      setShelfRevision(n => n + 1);
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+  const companions = selected?.companions ?? [];
+  const locked = mediaBusy || activity === 'commit' || activity === 'prepare';
+  const wide = expanded && !docked;
+  const viewingShelf = shelf;
+  const viewingPictures = pictures && !viewingShelf;
+  useEffect(() => { input.current?.focus({ preventScroll: true }); }, [docked]);
+  const viewingSymbols = !viewingPictures && !viewingShelf && !media;
+  const openQuick = (kind: 'view' | 'crop' = 'view', frame?: ReferenceFrame) => {
+    setReference(frame);
+    previousFocus.current = document.activeElement as HTMLElement | null;
+    setQuick(kind);
+  };
+  const closeQuick = () => {
+    setQuick(undefined);
+    setReference(undefined);
+    if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
+    else input.current?.focus();
+  };
+  const move = (step: number, target?: HTMLElement) => {
+    if (locked || (activity && activity !== 'preview')) return;
+    const list = viewingPictures ? '.arsenal-tiles' : '.fla-symbol-list';
+    const buttons = [...input.current!.closest('.fla-symbol-browser')!.querySelectorAll<HTMLElement>(
+      actor ? '.arsenal-actor .arsenal-shelf-item' : viewingShelf ? '.arsenal-shelf-item' : list + ' > button[aria-pressed]')];
+    const index = target ? buttons.indexOf(target) : buttons.findIndex(el => el.getAttribute('aria-pressed') === 'true');
+    const dest = index === -1 ? 0 : index + step;
+    const nextButton = buttons[dest];
+    if (!nextButton) return;
+    if (quick || trial) previousFocus.current = nextButton;
+    else nextButton.focus({ preventScroll: true });
+    nextButton.scrollIntoView({ block: 'nearest' });
+    nextButton.click();
+  };
+  const draggable = !!(docked && onPlace && !activity && !quick && !trial);
+  const stopDrag = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => stopDrag.current?.(), [libraryToken, docked]);
+  const scopeLocked = locked || activity === 'search';
+  function selectScope(next: string) {
+    // A frame request changes the active preview id. Finish it before a new
+    // directory query can abort the response and leave a stale selection.
+    if (activity === 'preview') queuedScope.current = next;
+    else openScope(next);
+  }
+  function openScope(next: string) {
+    setActor(undefined);
+    if (next === 'media' || next === 'psd') openMedia(next === 'psd');
+    else if (next === 'shelf') { setMedia(undefined); setPictures(false); setShelf(true); setKept(undefined); setError(''); }
+    else if (next === 'pictures') switchTo(true);
+    else browseTimelines(next === 'scenes');
+  }
+  const chooseMode = <div className="arsenal-modes">
+    <Button variant={viewingSymbols && !scenes ? 'primary' : 'secondary'} aria-label="查找元件列表" disabled={scopeLocked}
+      aria-pressed={viewingSymbols && !scenes} onClick={() => selectScope('symbols')}><FileStack size={16} />元件</Button>
+    <Button variant={viewingSymbols && scenes ? 'primary' : 'secondary'} aria-label="整场" disabled={scopeLocked}
+      aria-pressed={viewingSymbols && scenes} onClick={() => selectScope('scenes')}><Clapperboard size={16} />整场</Button>
+    <Button variant={viewingPictures ? 'primary' : 'secondary'} aria-label="浏览图片" disabled={scopeLocked}
+      aria-pressed={viewingPictures} onClick={() => selectScope('pictures')}><Images size={16} />图片</Button>
+    <Button variant={layered ? 'primary' : 'secondary'} aria-label="分层" title="分层 PSD" disabled={scopeLocked}
+      aria-pressed={layered} onClick={() => selectScope('psd')}><Layers size={16} />分层</Button>
+    <Button variant={media && !layered ? 'primary' : 'secondary'} aria-label="影音" disabled={scopeLocked}
+      aria-pressed={!!media && !layered} onClick={() => selectScope('media')}><Film size={16} />影音</Button>
+    <Button variant={viewingShelf ? 'primary' : 'secondary'} aria-label="选集" disabled={scopeLocked}
+      aria-pressed={viewingShelf} onClick={() => selectScope('shelf')}>
+      <ListChecks size={16} />选集</Button>
+  </div>;
+  return <div className="fla-symbol-browser" data-wide={wide} data-docked={!!docked}
+    onDragStart={event => {
+      const source = (event.target as HTMLElement).closest<HTMLButtonElement>('.arsenal-shelf-item, .fla-symbol-list > button[aria-pressed]');
+      if (!source || !draggable || !source.draggable) return;
+      const current = shotStore.getCurrentShotId();
+      const instance = editorProjectStore.getProjectInstanceId();
+      if (!current || instance === null) { event.preventDefault(); return; }
+      stopDrag.current = beginTrialDrag(event.dataTransfer, { projectId: snapshot.project.id,
+        projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, point => {
+        if (!source.isConnected || snapshot !== editorProjectStore.getSnapshot() || current !== shotStore.getCurrentShotId()) return;
+        if (!preview || source.getAttribute('aria-pressed') !== 'true') source.click();
+        openTrial(point);
+      });
+    }}
+    onDragEnd={() => stopDrag.current?.()}
+    onPaste={event => {
+    if (media || mediaBusy || activity || trial || quick || (event.target as HTMLElement).closest('textarea, [contenteditable=true]')) return;
+    const file = Array.from(event.clipboardData.files).find(f => f.type.startsWith('image/'));
+    if (!file) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openQuick('crop', { label: '粘贴的图片', file });
+  }} onKeyDown={event => {
+    if (dockMedia && event.key === 'Escape' && !locked) { event.stopPropagation(); setMediaChoice(undefined); return; }
+    if (trial || media) return;
+    if (event.key === 'Escape' && activity && activity !== 'commit') { event.stopPropagation(); cancel(); return; }
+    if (actor && !quick && event.key === 'Escape' && !locked) { event.stopPropagation(); closeActor(); return; }
+    if (locked || quick || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target as HTMLElement;
+    const row = target.closest<HTMLElement>('.arsenal-tiles > button, .fla-symbol-list > button[aria-pressed], .arsenal-shelf-item');
+    if (!row && (target !== input.current || event.key !== 'ArrowDown')) return;
+    if (event.key === ' ' && row) {
+      if (row.getAttribute('aria-pressed') !== 'true') row.click();
+      openQuick();
+    } else if (['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'].includes(event.key)) {
+      const down = event.key === 'ArrowDown';
+      const columns = row && viewingPictures && view.layout === 'grid' && (down || event.key === 'ArrowUp')
+        ? Math.max(1, getComputedStyle(row.parentElement!).gridTemplateColumns.split(' ').length) : 1;
+      move(row ? (down || event.key === 'ArrowRight' ? columns : -columns) : 1, row ?? target);
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }}>
+    <form className="fla-symbol-search" onSubmit={event => {
+      event.preventDefault();
+      if (locked) return;
+      if (actor || viewingShelf) return;
+      if (media) setMedia({ ...media, search: mediaText.trim() });
+      else if (viewingSymbols) void find();
+      else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
+    }}>
+      <IconButton aria-label={wide ? '收起百宝阁' : '展开百宝阁'} title={wide ? '收起百宝阁' : '展开百宝阁'}
+        disabled={locked} variant="secondary" icon={wide ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+        onClick={() => { setExpanded(!wide); if (docked) onExpand?.(); }} />
+      {dockMedia ? <>
+        <IconButton aria-label={layered ? '返回分层列表' : '返回影音列表'} title="返回列表" variant="secondary" icon={<ArrowLeft size={16} />}
+          disabled={locked} onClick={() => setMediaChoice(undefined)} />
+        <strong className="arsenal-media-title" title={dockMedia.relativePath}>{leaf(dockMedia.relativePath)}</strong>
+      </> : docked ? <select aria-label="浏览范围" value={layered ? 'psd' : media ? 'media' : viewingShelf ? 'shelf' : viewingPictures ? 'pictures' : scenes ? 'scenes' : 'symbols'}
+        disabled={scopeLocked} onChange={event => selectScope(event.target.value)}>
+        <option value="symbols">元件</option><option value="scenes">整场</option><option value="pictures">图片</option><option value="psd">分层</option><option value="media">影音</option><option value="shelf">选集</option>
+      </select> : wide || !viewingSymbols ? chooseMode : <IconButton variant="secondary" aria-label="浏览图片" title="浏览图片"
+        icon={<Images size={16} />} disabled={scopeLocked} onClick={() => selectScope('pictures')} />}
+      {!docked && (viewingPictures ? <>
+        <IconButton aria-label="从画布找图" title="从画布找图" disabled={!!activity} variant="secondary"
+          icon={<Monitor size={16} />} onClick={() => {
+            try { openQuick('crop', { label: '当前画布', png: stageReference() }); }
+            catch { setError('请先打开可见的镜头。'); }
+          }} />
+        <IconButton aria-label="从图片或视频找图" title="从图片或视频找图 · 也可以粘贴图片" disabled={!!activity}
+          variant="secondary" icon={<FileImage size={16} />} onClick={() => referenceInput.current?.click()} />
+        <input hidden ref={referenceInput} type="file" accept={referenceTypes} onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          if (file) openQuick('crop', { label: file.name, file });
+          event.currentTarget.value = '';
+        }} />
+      </> : <Search size={16} aria-hidden="true" />)}
+      {dockMedia ? null : media ? <>
+        {!layered && <select aria-label="影音类型" value={media.filter ?? ''} disabled={locked} onChange={e =>
+          setMedia({ search: mediaText.trim(), filter: e.target.value as MediaSearch['filter'] || undefined })}>
+          <option value="">视频与声音</option><option value="video">视频与动图</option><option value="audio">声音</option>
+            <option value="sequence">图片序列</option>
+        </select>}
+        <input ref={input} type="search" disabled={locked} maxLength={260} aria-label={layered ? '搜索分层画稿' : '搜索影音'}
+          placeholder="文件名或路径" value={mediaText} onChange={e => setMediaText(e.target.value)} />
+      </> : actor ? <input type="search" ref={input} disabled={locked} maxLength={260}
+        aria-label="筛选造型" placeholder="动作、表情、部件" value={actorQuery} onChange={event => setActorQuery(event.target.value)} />
+        : viewingShelf ? <input type="search" ref={input} disabled={locked} maxLength={260}
+        aria-label="筛选选集" placeholder="名称、标签、批注" value={shelfQuery} onChange={event => setShelfQuery(event.target.value)} />
+        : viewingPictures ? <input type="search" ref={input} disabled={locked} maxLength={260}
+        aria-label="搜索图片" placeholder="描述画面" value={description} onChange={event => setDescription(event.target.value)} />
+        : <input type="search" ref={input} disabled={locked} aria-label={scenes ? '搜索整场' : '搜索元件'}
+          placeholder={scenes ? '文件名、场景名或 #短号' : '元件名或 #短号'}
+          maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
+      {viewingSymbols && !actor && !scenes && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
+        variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
+      {!viewingShelf && !actor && !dockMedia && (docked
+        ? <IconButton aria-label="搜索" title="搜索" type="submit" variant="secondary" icon={<Search size={16} />} disabled={locked} />
+        : <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>)}
+      {docked && <IconButton aria-label="关闭百宝阁" title="关闭百宝阁" variant="secondary" icon={<X size={16} />}
+        disabled={locked} onClick={onClose} />}
+      {activity && <span role="status">{activities[activity]}</span>}
+      {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
+      {wide && !media && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
+    </form>
+    {media && <ArsenalMedia query={media} onSource={scopeTo} invoke={invoke} docked={docked} chosen={mediaChoice} setChosen={setMediaChoice} {...mediaScope} />}
+    <div className="fla-symbol-content" hidden={!!media} data-left={wide && view.left} data-right={!docked && (!expanded || view.right)}
+      style={{ '--arsenal-left': leftWidth + '%', '--arsenal-right': rightWidth + '%' } as CSSProperties}>
+      {wide && view.left && <aside className="arsenal-sources">
+        <Button variant="secondary" disabled={!!activity} title={directory}
+          onClick={() => { if (viewingPictures) { setDescription(''); void look({ kind: 'visual' }); } else scopeTo(); }}>
+          <Folder size={16} /><span>{directory}</span>
+        </Button>
+        {!!recent.length && <small>最近查看</small>}
+        {recent.map(item => <Button key={item.code} title={item.libraryItemName}
+          aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
+          onClick={() => { setActor(undefined); setPictures(false); setShelf(false); void show(item); }}><span>{item.displayName || item.libraryItemName}</span></Button>)}
+      </aside>}
+      {wide && view.left && <ResourceBrowserDivider label="调整来源栏宽度" value={leftWidth} initial={14}
+        min={10} max={25} onChange={setLeftWidth} />}
+      <div className="arsenal-center" onDoubleClick={event => {
+        if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
+      }}>
+        {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
+          invoke={invoke} onClose={closeActor}
+          onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
+        {viewingShelf && <ArsenalShelf libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+          isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
+          onPick={(card, resolve) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve)
+            : void showStored(card.candidate, card.id, card.frameIndex)} />}
+        {viewingSymbols && source && <div className="arsenal-scope">
+          <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}
+            variant="secondary" onClick={() => switchTo(true)} />
+          <span title={source}>{fileCaption(source) || '当前文件'}</span>
+          <IconButton aria-label="取消文件范围" title="取消文件范围" icon={<X size={16} />} variant="secondary"
+            disabled={!!activity} onClick={() => scopeTo()} />
+        </div>}
+        {gallery && <FlaPictureGrid page={gallery} invoke={invoke} view={view} selected={chosen}
+          select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
+          more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
+        <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
+        {items.map(item => <button type="button" draggable={draggable} key={JSON.stringify([item.relativePath, item.archiveEntry, item.code])}
+          title={[item.relativePath, item.archiveEntry, item.libraryItemName, '#' + item.code, ...(item.parents ?? [])].filter(Boolean).join('\n')} aria-label={item.sourceTimelineIndex === undefined ? item.libraryItemName : item.displayName} aria-pressed={selectedSymbol(item, selected)} disabled={locked}
+          onClick={() => void show(item)}>
+          <span>{item.displayName || item.libraryItemName}</span>
+          {(!expanded || (item.location && item.location !== 'stage')) && <small title={item.relativePath}>
+            {[expanded ? '' : '#' + item.code, item.location === 'nested' ? item.stageOwner
+              : item.location === 'unplaced' ? '未上台' : item.location === 'unknown' ? '归属待核对' : ''].filter(Boolean).join(' · ')}
+          </small>}
+        </button>)}
+        {!activity && !items.length && !error && <span>{scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
+        {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
+      </div>
+      </div>
+      {wide && view.right && <ResourceBrowserDivider label="调整预览栏宽度" value={rightWidth} initial={29}
+        min={20} max={48} side="right" onChange={setRightWidth} />}
+      {!docked && (!expanded || view.right) && (viewingPictures && sheet && chosen && cover ?
+        <ArsenalSpriteSheet file={pictureFile(chosen)} src={'data:image/png;base64,' + cover} onBack={() => setSheet(false)}
+          invoke={invoke} {...mediaScope} locked={locked || !!activity} /> : viewingPictures ?
+        <section className="fla-symbol-detail" aria-label="图片预览">
+          <div className={picturePreview?.frameCount ? 'fla-symbol-image arsenal-film' : 'fla-symbol-image'}
+            onClick={() => { if (cover && !picturePreview?.frameCount) openQuick(); }}>
+            {picturePreview?.frameCount && chosen ? <MotionPreview key={pictureKey(chosen)}
+              item={{ ...pictureFile(chosen), kind: 'video' }} invoke={invoke} locked={locked || !!activity}
+              preview={{ ...picturePreview, kind: 'media-preview' }} />
+              : cover && chosen ? <img src={'data:image/png;base64,' + cover} alt={leaf(chosen.relativePath)} />
+                : <Image size={36} aria-hidden="true" />}
+          </div>
+          {chosen && <>
+            <span title={chosen.relativePath} className="arsenal-caption">{fileCaption(chosen.relativePath) || '图片'}</span>
+            <div className="fla-symbol-adopt">
+              <IconButton aria-label="放大查看" title="放大查看" variant="secondary" icon={<ZoomIn size={16} />}
+                disabled={!cover} onClick={() => openQuick()} />
+              <IconButton aria-label="圈选图片" title="圈选找图" variant="secondary" icon={<Crop size={16} />}
+                disabled={!cover} onClick={() => openQuick('crop')} />
+              <Button variant="secondary" aria-label="找相似" disabled={!!activity} onClick={() => {
+                setDescription('');
+                void look({ kind: 'visual', reference: pictureFile(chosen) });
+              }}><ScanSearch size={16} />找相似</Button>
+              {cover && !picturePreview?.frameCount && /\.png$/iu.test(chosen.relativePath) &&
+                <IconButton variant="secondary" aria-label="切分图集" title="切分图集" icon={<Grid2X2 size={16} />}
+                  disabled={locked || !!activity} onClick={() => setSheet(true)} />}
+              {cover && <AdoptMedia {...mediaScope} key={pictureKey(chosen)} selection={pictureFile(chosen)}
+                wholeSvg={editableSvg}
+                timedVideo={!!picturePreview?.frameCount} animatedImage={!!picturePreview?.animatedImage} locked={locked || !!activity} />}
+              {cover && editableSvg && <PlaceEditableSvg key={'svg:' + pictureKey(chosen)} file={pictureFile(chosen)}
+                invoke={invoke} onBusy={mediaScope.onBusy} locked={locked || !!activity} />}
+              {chosen.related.map(file => <Button key={file} disabled={!!activity} title={file}
+                onClick={() => scopeTo(file)}>{chosen.related.length === 1 ? '查看文件中的元件' : leaf(file)}</Button>)}
+            </div>
+          </>}
+        </section> :
+      <section className="fla-symbol-detail" aria-label="元件预览">
+        <div className="fla-symbol-view" data-paired={!!(paired && preview)}>
+          <div className="fla-symbol-image" onClick={() => { if (preview && !locked) openQuick(); }}>
+            {preview && selected ? <img src={'data:image/png;base64,' + preview.pngBase64} alt={selected.libraryItemName} />
+              : viewingShelf && savedStill && selected ? <img src={'data:image/png;base64,' + savedStill} alt={selected.libraryItemName} />
+              : <Image size={36} aria-hidden="true" />}
+            {preview && paired && <small>{preview.target.kind === 'scene' ? '整场' : '元件'}</small>}
+          </div>
+          {preview && paired && <div className="fla-symbol-image" title={paired.relativePath}>
+            {paired.frameCount ? <div className="arsenal-film fla-symbol-companion">
+              <MotionPreview key={paired.relativePath + paired.sourceVersion} invoke={invoke} locked={!!activity}
+                item={{ kind: 'video', relativePath: paired.relativePath, sourceVersion: paired.sourceVersion }}
+                preview={{ ...paired, kind: 'media-preview' }} />
+            </div> : <img src={'data:image/png;base64,' + paired.pngBase64} alt={companionLabel(paired.relativePath)} />}
+            <small>{companionLabel(paired.relativePath)}</small>
+          </div>}
+        </div>
+        {preview && selected && <>
+          <div className="fla-symbol-playhead">
+            <IconButton aria-label="上一帧" variant="secondary" icon={<ChevronLeft size={16} />}
+              disabled={!!activity || frame === 0} onClick={() => seek(frame - 1)} />
+            <input type="range" aria-label="元件内部帧" min={0} max={preview.target.frameCount - 1}
+              value={frame} disabled={!!activity || preview.target.frameCount < 2} onChange={event => setFrame(event.target.valueAsNumber)}
+              onPointerUp={event => seek(event.currentTarget.valueAsNumber)}
+              onKeyUp={event => seek(event.currentTarget.valueAsNumber)} onBlur={event => seek(event.currentTarget.valueAsNumber)} />
+            <output>{frame + 1} / {preview.target.frameCount}</output>
+            <IconButton aria-label="下一帧" variant="secondary" icon={<ChevronRight size={16} />}
+              disabled={!!activity || frame + 1 >= preview.target.frameCount} onClick={() => seek(frame + 1)} />
+            <IconButton aria-label="放大查看" title="放大查看" variant="secondary" icon={<ZoomIn size={16} />}
+              disabled={!!activity} onClick={() => openQuick()} />
+            {companions.length === 1 && <IconButton aria-label={'对照' + companionLabel(companions[0]!.relativePath)}
+              title={'对照' + companionLabel(companions[0]!.relativePath)} aria-pressed={!!paired}
+              disabled={!!activity} variant={paired ? 'primary' : 'secondary'} icon={<Columns2 size={16} />}
+              onClick={() => void compare(paired ? undefined : companions[0]?.relativePath)} />}
+            {companions.length > 1 && <select aria-label="选择同名预览" disabled={!!activity}
+              value={paired?.relativePath ?? ''} onChange={event => void compare(event.target.value)}>
+              <option value="">同名预览</option>
+              {companions.map(file => <option key={file.relativePath} value={file.relativePath} title={file.relativePath}>{leaf(file.relativePath)}</option>)}
+            </select>}
+          </div>
+          <div className="fla-symbol-adopt">
+            {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
+              <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}
+            {onPlace && <IconButton aria-label="镜头试摆" title="在当前镜头试摆" variant="secondary"
+              disabled={!!activity || frame !== preview.target.selectedFrameIndex || !snapshot.project.shots.length}
+              icon={<Clapperboard size={16} />} onClick={() => openTrial()} />}
+            {selected.sourceTimelineIndex === undefined && <IconButton aria-label="演员档案" title="演员档案" variant={actor ? 'primary' : 'secondary'}
+              aria-pressed={!!actor} disabled={!!activity} icon={<UserRoundSearch size={16} />}
+              onClick={() => { if (actor) closeActor(); else { setActorQuery(''); setActor({ anchor: selected, frame }); } }} />}
+            <IconButton aria-label="加入选集" title={kept === preview.previewId ? '已保留' : '加入选集'}
+              variant="secondary" aria-pressed={kept === preview.previewId} disabled={!!activity}
+              icon={kept === preview.previewId ? <Check size={16} /> : <BookmarkPlus size={16} />} onClick={() => void keep()} />
+            <select aria-label="目标镜头" value={shotId} disabled={!!activity} onChange={e => setShotId(e.target.value)}>
+              {!snapshot.project.shots.length && <option value="">请先创建镜头</option>}
+              {snapshot.project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
+            </select>
+            <select aria-label="采用方式" value={mode} disabled={!!activity} onChange={e => setMode(e.target.value as Mode)}>
+              {order.filter(key => preview.modes.includes(key)).map(key => <option key={key} value={key}>{names[key]}</option>)}
+            </select>
+            <Button disabled={!shotId || !!activity || !onPlace || invalidClip || frame !== preview.target.selectedFrameIndex}
+              onClick={() => void place()}>放入镜头</Button>
+          </div>
+        </>}
+      </section>)}
+    </div>
+    {error && <div role="alert">{error}</div>}
+    {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked}
+      label={selected?.displayName ?? selected?.libraryItemName ?? ''} invoke={invoke}
+      mode={mode} onMode={setMode} preview={preview} onSeek={seek} range={clip} onRange={setClip}
+      locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
+      onStep={move} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
+      modeOptions={order.filter(key => preview?.modes.includes(key)).map(key =>
+        <option key={key} value={key}>{names[key]}</option>)} />}
+    {quick && <ArsenalPreview fullscreen={docked} file={reference?.file}
+      label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
+      png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
+      onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
+      onFind={(region, image, aspect) => {
+        const request: PictureRequest = viewingPictures && chosen && !reference
+          ? { kind: 'visual', aspect, reference: { ...pictureFile(chosen), region } }
+          : { kind: 'visual', aspect, pixels: framePixels(image, region, aspect) };
+        closeQuick();
+        setDescription('');
+        setActor(undefined);
+        setExpanded(true);
+        setShelf(false);
+        setPictures(true);
+        void look(request);
+        requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+      }} />}
+  </div>;
+}

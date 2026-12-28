@@ -1188,7 +1188,10 @@ it('checks supplied local transcript against actual recording bytes without reco
   const mappedEpisodeStartMs = mapped.shots.slice(0, mapped.shots.indexOf(mappedShot)).reduce((sum, shot) => sum + shot.durationMs, 0);
   await projects.save(root, mapped);
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
-  const wire = await openRecoveryWire(dir, project.id, { localDialogueRecognition: new LocalDialogueRecognition(path.join(dir, "missing-runtime"), "must-not-run") });
+  const { vi } = await import('vitest');
+  const engine = new LocalDialogueRecognition(path.join(dir, 'missing-runtime'), 'must-not-run');
+  const recognize = vi.spyOn(engine, 'recognize');
+  const wire = await openRecoveryWire(dir, project.id, { localDialogueRecognition: engine });
   try {
     const before = editorProjectStore.getSnapshot()!;
     const request = { session: wire.session(), shotId: IDS.shot, expectedRevision: before.revision,
@@ -1222,8 +1225,28 @@ it('checks supplied local transcript against actual recording bytes without reco
         recordingSha256: sha256, changesProject: false, row: { dialogueId: mappedLine.id,
           heard: { text: '继续', sourceStartMs: 100, sourceEndMs: 300, speaker: { kind: 'unknown' } } },
       } }] } });
+    expect(recognize).not.toHaveBeenCalled(); // SRT and supplied transcript bypass ASR.
+    const recognized = { status: 'recognized' as const, engine: 'sherpa-onnx' as const, version: 'fixture',
+      modelRelease: 'sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03' as const, modelSha256: 'b'.repeat(64),
+      text: '继续', tokenStarts: [{ token: '继', startMs: 200 }, { token: '续', startMs: 460 }],
+      pauses: [[820, 1200]] as [number, number][] };
+    const local = { ...mappedRequest, timing: { kind: 'local-asr' } };
+    recognize.mockResolvedValueOnce(recognized);
+    expect(await wire.run('dialogue.alignment.inspect', local)).toMatchObject({ data: {
+      recognized: true, recordingMediaEvidence: 'actual-file-digest', rows: [{
+        recordingReviewCandidate: { evidence: 'local-asr-needs-listening', changesProject: false, recordingSha256: sha256,
+          row: { rowId: mappedLine.id, dialogueId: mappedLine.id, heard: { speaker: { kind: 'unknown' }, sourceStartMs: 200, sourceEndMs: 820 } },
+        },
+      }],
+    } });
+    recognize.mockResolvedValueOnce(recognized);
+    expect(await wire.run('dialogue.alignment.inspect', { ...request, timing: local.timing,
+      lines: [{ ordinal: 1, text: '继续' }, { ordinal: 2, text: '继续' }, { ordinal: 3, text: '遗漏' }] }))
+      .toMatchObject({ data: { rows: [{ status: 'repeated' }, { status: 'repeated' }, { status: 'window-unresolved' }] } });
     wav[44] = 1;
     await writeFile(recording, wav);
+    recognize.mockResolvedValueOnce(recognized);
+    await expect(wire.run('dialogue.alignment.inspect', local)).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(wire.run('dialogue.alignment.inspect', mappedRequest)).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(wire.run('dialogue.alignment.inspect', { ...request, timing: localWindow }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });

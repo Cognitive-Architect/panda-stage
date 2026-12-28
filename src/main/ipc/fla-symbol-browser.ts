@@ -1,0 +1,385 @@
+import path from 'node:path';
+import { open } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
+import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
+import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
+import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
+import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import type { createArsenalMotion } from './arsenal-motion';
+import { makeRehearsal, type Shrink } from './arsenal-rehearsal';
+import { actorKey, type ArsenalShelf } from './arsenal-shelf';
+import type { createLibraryVisualSearch } from './desktop-library-visual';
+import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import { castDesktopLibrary } from './desktop-library-casting';
+import { HashService } from '../services/HashService';
+import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
+import { MediaInspectionService } from '../services/MediaInspectionService';
+import { libraryPictureCover, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+
+type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
+export type FlaSymbolBrowser = {
+  read(directory: string, operation: FlaLibraryOperation): Promise<FlaLibraryResult | null>;
+  close(): void;
+};
+
+const Page = z.object({
+  candidates: z.array(z.object({
+    relativePath: z.string(), archiveEntry: z.string().optional(), sourceVersion: z.string(), code: z.string(),
+    companions: z.array(z.object({ relativePath: z.string(), sourceVersion: z.string() })).optional(),
+    symbol: FlaLibrarySymbolSchema.optional(),
+    scene: z.object({ name: z.string(), sourceTimelineIndex: z.int().nonnegative() }).optional(),
+  })),
+  nextOffset: z.int().nullable(), diagnosticCount: z.int(),
+  scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
+});
+const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.object({
+  profile: ArsenalProfileSchema, choices: z.array(z.object({ libraryItemName: z.string(),
+    nextCommand: z.object({ params: z.object({ expectedSource: z.string(), relativePath: z.string(), archiveEntry: z.string().optional() }) }),
+  })),
+})) })) });
+
+type PictureServices = {
+  media?: import('./desktop-automation-library').LibraryVideoReader & import('../services/AssetMetadataService').AudioMetadataProbe;
+  shrink?: Shrink; motion?: ReturnType<typeof createArsenalMotion>; shelf?: ArsenalShelf; visual?: ReturnType<typeof createLibraryVisualSearch>; thumbnail?: ThumbnailGenerator };
+const Related = z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) }));
+const Pictures = z.object({
+  candidates: z.array(z.object({
+    root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
+    related: Related.optional(),
+  })),
+  method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
+  nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
+  scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
+    unavailableDirectories: z.int() }).optional(),
+});
+async function findPictures(visual: PictureServices['visual'], directory: string,
+  operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
+  if (!visual) throw Error('图片检索服务未就绪。');
+  const { text, reference, fileOffset, pixels, aspect } = operation;
+  const result = text || reference || pixels
+    ? await visual.search({ name: 'library.visual', roots: [directory], text, fileOffset, limit: 48,
+      references: reference ? [{ root: directory, relativePath: reference.relativePath,
+        expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
+    : await visual.browse(directory, fileOffset, signal);
+  const { candidates, method, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const items = [];
+  for (const { root, ...candidate } of candidates) {
+    signal.throwIfAborted();
+    // Directory listings are indexed by the canonical root returned by search.
+    const related = candidate.related ?? await visual.related({ root, relativePath: candidate.relativePath });
+    items.push({ ...candidate, related: related.map(x => x.nextCommand.params.file) });
+  }
+  return { kind: 'pictures', method: method ?? 'browse', items, scanned: scan?.filesScanned ?? items.length,
+    skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
+    next: scan?.nextFileOffset ?? nextOffset ?? null };
+}
+
+// Keep ordinary grid images on the browser's bitmap decoder. Larger files
+// and large decoded surfaces still use the downscaled media-tool preview.
+async function coverSource(root: string, operation: Extract<FlaLibraryOperation, { kind: 'thumbnail' }>,
+  signal: AbortSignal): Promise<FlaLibraryResult | null> {
+  const { relativePath, sourceVersion } = operation;
+  if (!/\.(png|jpe?g|webp)$/iu.test(relativePath)) throw Error('请选择图片。');
+  const current = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion }, false, new HashService(), signal);
+  if (!current.reason && current.animatedImage) return null;
+  if (current.reason || current.kind !== 'image' || !current.mime) throw Error('图片已变化或无法读取。');
+  if (current.before.size > BigInt(MAX_LIBRARY_COVER_BYTES)) return null;
+  const { source } = current;
+  const { width, height, mimeType } = await new MediaInspectionService().inspectForPreview(source, current.mime);
+  if (!width || !height || width * height > 8_000_000 ||
+      (mimeType !== 'image/png' && mimeType !== 'image/jpeg' && mimeType !== 'image/webp')) return null;
+  signal.throwIfAborted();
+  const file = await open(source, 'r');
+  try {
+    const bytes = new Uint8Array(Number(current.before.size));
+    if (selectedSourceVersion(await file.stat({ bigint: true })) !== sourceVersion ||
+        (await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length ||
+        !await matchesSelectedSource(source, sourceVersion)) throw Error('图片已变化或无法读取。');
+    signal.throwIfAborted();
+    return { kind: 'cover', mimeType, bytes };
+  } finally { await file.close(); }
+}
+
+const Snapshot = FlaStaticSnapshotCommitRequestSchema.shape;
+const SequenceAction = z.object({ params: z.object({ range: FlaFrameSequenceRangeSchema }) });
+const Selection = z.object({
+  jobId: z.uuid(), previewId: z.uuid(), code: z.string(), pngBase64: z.string(),
+  actions: z.object({
+    snapshot: z.object({ params: z.object({ inspectionSessionId: z.uuid() }) }),
+    sequence: SequenceAction.optional(), sequenceSample: SequenceAction.optional(),
+    graphic: z.object({ params: z.object({ candidateId: z.string() }) }).optional(),
+  }),
+  snapshot: z.object({ source: Snapshot.source, target: Snapshot.target, preview: Snapshot.preview }),
+});
+const nativePlan = z.object({ nextCommand: z.object({
+  name: z.literal('fla.graphic.import'), params: z.object({ plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
+}) });
+
+function data(result: DesktopAutomationResult) {
+  if (!result.ok) {
+    if (result.message === 'SOURCE_CHANGED') throw Error('来源已更新，请重新搜索。');
+    if (result.code === 'UNAVAILABLE') throw Error('正在处理另一项素材，请稍后重试。');
+    throw Error('当前素材已失效，请重新选择。');
+  }
+  return result.data;
+}
+
+const Failure = z.object({
+  code: z.string().optional(), message: z.string().optional(), completedFrameCount: z.int().nonnegative().optional(),
+});
+
+export function explainSymbolFailure(error: unknown) {
+  const info = Failure.safeParse(error).data;
+  const frame = info?.completedFrameCount === undefined ? '此元件' : '第 ' + (info.completedFrameCount + 1) + ' 帧';
+  const message = info?.message ?? '';
+  if (info?.code === 'SOURCE_CHANGED') return '来源已更新，请重新搜索。';
+  if (info?.code === 'SYMBOL_NOT_FOUND') return '未找到这个元件，请重新搜索。';
+  if (info?.code === 'FRAME_OUT_OF_RANGE') return '该帧已超出元件范围，请重新选帧。';
+  if (message.includes('GlowFilter')) return frame + '的发光效果暂不支持，可改用已预览的静帧。';
+  if (/filter interpolation|unsupported.*filter/iu.test(message)) return frame + '的滤镜暂不支持，可改用已预览的静帧。';
+  if (info?.code?.includes('TIMEOUT')) return frame + '处理超时，请稍后重试。';
+  if (info?.code?.includes('BUDGET') || info?.code?.includes('LIMIT')) return frame + '超出处理容量，请尝试静帧或较小的部件。';
+  return frame + '未能按当前方式生成，请换一帧或更换采用方式。';
+}
+
+async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
+  for (;;) {
+    signal.throwIfAborted();
+    const state = data(read());
+    if (state.status === 'completed') return state;
+    if (state.status !== 'running') throw Error(explainSymbolFailure(state.error));
+    await delay(100, undefined, { signal });
+  }
+}
+
+/** Only the selected directory and this window's own preview are accessible here. */
+export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
+  index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
+  const thumbnails = new Set<AbortController>();
+  let active: { id: string; directory: string; relativePath: string; jobs: Jobs; sequenceId?: string } | undefined;
+  let controller: AbortController | undefined;
+  let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
+  function close() {
+    for (const entry of thumbnails) entry.abort();
+    thumbnails.clear();
+    resetSelection();
+  }
+  function resetSelection() {
+    pictures.motion?.clear();
+    controller?.abort();
+    controller = undefined;
+    if (active) active.jobs.cancelSymbol(active.id);
+    active = undefined;
+  }
+  return { close, async read(directory, operation) {
+    if (operation.kind === 'cancel') {
+      if (!operation.jobId || operation.jobId === active?.id) close();
+      return null;
+    }
+    if (operation.kind === 'rehearsal-stop' || operation.kind === 'rehearsal-progress') {
+      if (!active || active.id !== operation.jobId || active.directory !== directory ||
+        !rehearsal || rehearsal.previewId !== operation.previewId || rehearsal.signal !== controller?.signal) return null;
+      if (operation.kind === 'rehearsal-stop') {
+        controller.abort();
+        active.jobs.cancelSequence(active.id, rehearsal.sequenceId);
+        return null;
+      }
+      const progress = active.jobs.sequenceStatus(active.id, rehearsal.sequenceId);
+      if (!progress.ok) return null;
+      const { completedFrameCount, totalFrameCount } = z.object({
+        completedFrameCount: z.int().nonnegative(), totalFrameCount: z.int().positive(),
+      }).parse(progress.data);
+      return { kind: 'rehearsal-progress', done: completedFrameCount, total: totalFrameCount };
+    }
+    if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
+    if (operation.kind === 'motion') {
+      if (controller || !pictures.motion) return null;
+      return pictures.motion.sample(directory, operation);
+    }
+    if (operation.kind === 'shelf') {
+      if (!pictures.shelf) throw Error('选集服务暂不可用。');
+      const { action } = operation;
+      if (action.type === 'keep' && (active?.id !== action.jobId || active.directory !== directory)) {
+        throw Error('请先预览当前目录中的元件。');
+      }
+      const jobs = active?.jobs;
+      return pictures.shelf.run(directory, action, 'director', jobs?.shelfSelection.bind(jobs));
+    }
+    if (operation.kind === 'thumbnail' || operation.kind === 'editable-svg') {
+      const request = new AbortController();
+      thumbnails.add(request);
+      try {
+        const { relativePath, sourceVersion } = operation;
+        if (operation.kind === 'editable-svg') {
+          const { svg, expectedSource } = await readLibrarySvg({ root: directory, relativePath, expectedSource: sourceVersion }, request.signal);
+          return { kind: 'editable-svg', svg, sourceVersion: expectedSource };
+        }
+        if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(relativePath)) throw Error('请选择图片。');
+        if (operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
+          const cover = await coverSource(directory, operation, request.signal);
+          if (cover) return cover;
+        }
+        const generator = operation.large ? getGenerator?.() : pictures.thumbnail;
+        return { kind: 'thumbnail', ...await libraryPictureCover({ root: directory, relativePath,
+          expectedSource: sourceVersion }, generator, request.signal, pictures.media) };
+      } catch (error) {
+        if (request.signal.aborted) return null;
+        throw error;
+      } finally { thumbnails.delete(request); }
+    }
+    if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
+    else if (operation.kind !== 'visual' && operation.kind !== 'profile' && operation.kind !== 'media' &&
+        operation.kind !== 'media-preview' && (active?.id !== operation.jobId || active.directory !== directory)) {
+      throw Error('请选择当前目录中的元件。');
+    }
+    pictures.motion?.clear();
+    controller?.abort();
+    const { signal } = controller = new AbortController();
+    try {
+      if (operation.kind === 'media') {
+        const { search, offset, filter } = operation;
+        const page = data(await searchDesktopLibrary({ name: 'library.search', roots: [directory], search, offset, limit: 48,
+          scope: filter === 'sequence' ? 'image-sequences' : filter === 'psd' ? undefined : 'media',
+          extensions: filter === 'sequence' ? undefined : filter === 'psd' ? ['psd'] : filter === 'audio' ? ['mp3', 'wav']
+            : filter === 'video' ? ['gif', 'mov', 'mp4', 'webm', 'apng', 'png', 'webp'] : undefined }, signal, index));
+        const items = z.array(LibraryMediaItem.extend({ related: Related.optional() })).parse(page.candidates)
+          .map(({ related, ...item }) => related ? { ...item, related: related.map(r => r.nextCommand.params.file) } : item);
+        return { kind: 'media', items,
+          skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
+      }
+      if (operation.kind === 'media-preview') {
+        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence } = operation;
+        const reply = data(await previewDesktopLibrary({ name: 'library.preview',
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence,
+            layerImages: /\.psd$/iu.test(relativePath) || undefined }] },
+        getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
+        const [preview] = z.array(z.looseObject({ status: z.string() })).parse(reply.results);
+        if (!preview || preview.status === 'unavailable') throw Error('素材已变化或暂时无法读取，请重新搜索。');
+        // Only the preview bytes and measurements cross the picker boundary.
+        return { kind: 'media-preview', ...LibraryMediaPreview.parse(preview) };
+      }
+      if (operation.kind === 'profile') {
+        const links = pictures.shelf?.actors(await openLibraryRoot(directory));
+        const actor = links?.get(actorKey(operation, operation.libraryItemName));
+        const files = links && actor ? new Set([...links.values()].filter(link => link.label === actor.label).map(link => link.file)) : undefined;
+        const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: files ? undefined : operation.relativePath,
+          scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', detail: 'full',
+          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset }] }, signal, index, pictures.shelf, files);
+        const matches = ActorGroups.parse(data(result)).roles[0]?.groups.filter(({ choices }) => {
+          const item = choices[0]?.nextCommand.params;
+          return choices[0]?.libraryItemName === operation.libraryItemName && item?.expectedSource === operation.sourceVersion &&
+            item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
+        });
+        if (matches?.length !== 1) throw Error('来源已变化或未找到对应造型，请重新搜索。');
+        return matches[0]!.profile;
+      }
+      if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
+      if (operation.kind === 'search') {
+        const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
+          scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
+          search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
+        const { fileOffset, filesScanned, nextFileOffset } = page.scan;
+        const repeated = operation.cursor?.offset !== undefined;
+        return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
+          items: page.candidates.map(({ symbol, scene, ...file }) => {
+            if (symbol) return { ...file, ...symbol };
+            if (!scene) throw Error('找不到场景。');
+            const { sourceTimelineIndex, name } = scene;
+            const source = file.archiveEntry ?? file.relativePath;
+            const stem = path.basename(source).toLowerCase() === 'domdocument.xml'
+              ? path.basename(path.dirname(source)) : path.parse(source).name;
+            const label = '第 ' + (sourceTimelineIndex + 1) + ' 场';
+            const title = name && !/^(场景|scene)\s*\d+$/iu.test(name) ? name + ' · ' + label : label;
+            return { ...file, sourceTimelineIndex, scene: name, libraryItemName: label, displayName: [stem, title].filter(Boolean).join(' · ') };
+          }),
+          next: page.nextOffset !== null ? { fileOffset, fileLimit: filesScanned, offset: page.nextOffset }
+            : nextFileOffset !== null ? { fileOffset: nextFileOffset } : null };
+      }
+      const jobs = getJobs();
+      if (!jobs?.hasSnapshotPreview) throw Error('元件预览服务未就绪。');
+      if (operation.kind === 'inspect') {
+        const { relativePath, sourceVersion, libraryItemName, archiveEntry } = operation;
+        const started = data(await inspectDesktopLibrary({ name: 'library.inspect', root: directory, relativePath,
+          archiveEntry, expectedSource: sourceVersion, libraryItemName, sourceTimelineIndex: operation.sourceTimelineIndex,
+          frameIndex: operation.frameIndex }, signal, jobs.start));
+        const id = z.uuid().parse(started.jobId);
+        if (signal.aborted) { jobs.cancelSymbol(id); return null; }
+        active = { id, directory, relativePath, jobs };
+      } else if (operation.kind === 'frame') {
+        data(jobs.changeSymbolFrame(operation.jobId, operation.previewId, operation.frameIndex));
+      }
+      const id = active!.id;
+      const selection = Selection.parse(await ready(() => jobs.symbolStatus(id), signal));
+      const { actions, snapshot, previewId } = selection;
+      if (operation.kind === 'companion') {
+        if (operation.previewId !== previewId || !active || !isPairedPreview(active.relativePath, operation.relativePath)) {
+          throw Error('配图与当前来源不匹配。');
+        }
+        return { kind: 'companion', ...await libraryPictureCover({ root: directory, relativePath: operation.relativePath,
+          expectedSource: operation.sourceVersion }, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media) };
+      }
+      if (operation.kind !== 'prepare' && operation.kind !== 'rehearse') {
+        const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];
+        const sample = actions.sequenceSample?.params.range;
+        if (actions.sequence || sample) modes.push('sequence');
+        if (actions.graphic) modes.push('graphic');
+        return { kind: 'preview', jobId: id, previewId, code: selection.code, target: snapshot.target,
+          pngBase64: selection.pngBase64, modes, ...(sample ? { suggestedClip: {
+            startFrameIndex: sample.startFrameIndex, endFrameIndex: sample.endFrameIndex,
+          } } : {}) };
+      }
+      if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
+      const mode = operation.kind === 'rehearse' ? 'sequence' : operation.mode;
+      let prepared: Extract<FlaLibraryResult, { kind: 'ready' }>['prepared'];
+      if (mode === 'snapshot') {
+        prepared = { mode, sessionId: actions.snapshot.params.inspectionSessionId,
+          confirmedPreviewRequestId: previewId, ...snapshot };
+      } else if (mode === 'sequence' && (actions.sequence || actions.sequenceSample)) {
+        const chosen = operation.clip ?? actions.sequence?.params.range;
+        if (!chosen) throw Error('请先设置选段的起止帧。');
+        const parsed = FlaFrameSequenceRangeSchema.safeParse({ ...chosen, renderTargetId: snapshot.target.renderTargetId });
+        if (!parsed.success || parsed.data.endFrameIndex >= snapshot.target.frameCount) throw Error('请检查选段的起止帧。');
+        const range = parsed.data;
+        const session = active!;
+        const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
+        const reuse = cached && cached.range.renderTargetId === range.renderTargetId &&
+          cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
+        const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range)).sequenceId);
+        session.sequenceId = sequenceId;
+        if (operation.kind === 'rehearse') rehearsal = { previewId, sequenceId, signal };
+        await ready(() => jobs.sequenceStatus(id, sequenceId), signal);
+        const manifest = jobs.sequenceManifest(id, sequenceId);
+        if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
+        prepared = { mode, manifest };
+      } else if (mode === 'graphic' && actions.graphic) {
+        const started = data(jobs.startParts(id, actions.graphic.params.candidateId, 'graphic-instance'));
+        const partId = z.uuid().parse(started.previewId);
+        const result = await ready(() => jobs.partStatus(id, partId), signal);
+        const native = nativePlan.safeParse(result);
+        if (!native.success) throw Error(result.selectionIssue === 'AMBIGUOUS_OCCURRENCE'
+          ? '场景里有多个相同实例，请改用逐帧动画或静帧。' : '场景首帧没有匹配的可编辑实例，请换一种方式。');
+        prepared = { mode, plan: native.data.nextCommand.params.plan };
+      } else throw Error('该元件不支持所选方式。');
+      if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
+      signal.throwIfAborted();
+      if (operation.kind === 'rehearse' && prepared.mode === 'sequence') {
+        const sequenceId = prepared.manifest.sequence.requestId;
+        const source = jobs.rehearsalSource(id, sequenceId);
+        if (!source || !pictures.shrink) throw Error('此动作的试播画面暂不可用。');
+        const clip = await makeRehearsal(sequenceId, source, pictures.shrink, signal);
+        signal.throwIfAborted();
+        return clip;
+      }
+      return { kind: 'ready', prepared };
+    } catch (error) {
+      if (signal.aborted) return null;
+      throw error;
+    } finally {
+      if (rehearsal?.signal === signal) rehearsal = undefined;
+      if (controller?.signal === signal) controller = undefined;
+    }
+  } };
+}

@@ -340,7 +340,7 @@ export const FlaRecoveryClassifierStateSchema = z.enum([
  */
 export const FlaInspectionTraceSchema = z
   .object({
-    ingestMode: z.enum(['strict', 'compatibility-recovered']),
+    ingestMode: z.enum(['strict', 'compatibility-recovered', 'library-only']),
     recoveryApplied: z.boolean(),
     originalStrictResult: z.enum(['pass', 'reject']),
     classifierState: FlaRecoveryClassifierStateSchema,

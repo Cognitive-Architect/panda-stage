@@ -27,7 +27,8 @@ export const MainRepairBudgetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('start'), ...BudgetCounts }),
   z.strictObject({ kind: z.literal('reserved'), setId: z.uuid(), ...BudgetCounts,
     curveFingerprints: z.array(RepairCurveFingerprintSchema).max(3) }),
-  z.strictObject({ kind: z.literal('checked'), action: z.enum(['review', 'confirm']), setId: z.uuid(), ...BudgetCounts }),
+  z.strictObject({ kind: z.literal('checked'), action: z.enum(['review', 'confirm']), setId: z.uuid(), ...BudgetCounts,
+    verifiedFace: z.strictObject({ jobId: z.uuid(), candidateId: z.uuid(), version: z.int().positive() }).optional() }),
 ]);
 export type MainRepairBudget = z.infer<typeof MainRepairBudgetSchema>;
 export type RepairScope = z.infer<typeof RepairScopeSchema>;
@@ -43,6 +44,7 @@ export type RepairAttempt = z.infer<typeof RepairAttemptSchema>;
  * source. This does not authorize visual inference or source-wide edits. */
 export const FaceRepairScopeSchema = z.strictObject({
   shotId: z.uuid(), layerId: z.uuid(), facePartId: z.uuid(), expressionEventId: z.uuid(),
+  allowVerifiedRestore: z.literal(true).optional(),
   occurrence: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional(),
   range: RepairFrameRangeSchema, protectedRanges: z.array(RepairFrameRangeSchema).max(24).optional(),
   originalAssetId: z.uuid(), originalSha256: z.string().regex(/^[0-9a-f]{64}$/u),

@@ -9,6 +9,7 @@ import {
   type FlaCharacterCreateErrorCode,
   type FlaCharacterCreateResult,
 } from '../../shared/fla-character-create-api';
+import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { HashService } from './HashService';
 
@@ -36,7 +37,7 @@ const JournalSchema = z.object({
   projectSha256: z.string().regex(/^[a-f0-9]{64}$/u),
   phase: z.enum(['planned', 'staged', 'finalized', 'saving', 'committed']),
   result: ResultIdentitySchema,
-  files: z.array(JournalFileSchema).max(24),
+  files: z.array(JournalFileSchema).max(FLA_PART_PREVIEW_LIMITS.maxParts),
 }).strict().superRefine((journal, context) => {
   if (journal.savedRevision !== journal.baseRevision + 1) {
     context.addIssue({ code: 'custom', path: ['savedRevision'], message: 'Character creation journal must describe one Project revision.' });

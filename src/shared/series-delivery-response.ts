@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import { DeliveryReviewRangeCoverageSchema } from './delivery-provenance';
+import { DELIVERY_REVIEW_RANGE_PAGE, DeliveryReviewRangeCoverageSchema } from './delivery-provenance';
 import { DeliveryMediaSchema } from './export-review';
 import { EditorialPresentationSchema } from '../domain/models/editorialPresentation';
 import { EditorialRangeSchema } from '../domain/models/editorialSequence';
 import { QueuePageSchema, QueueReceiptSchema } from './export-queue';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
-import { SavedSeriesSceneSchema } from './series-saved-scene';
+import { SavedReviewSceneSchema, SavedSeriesSceneSchema } from './series-saved-scene';
 import { SeriesAudioFileSchema } from './series-audio-delivery';
 
 const Id = z.uuid();
@@ -51,6 +51,8 @@ export const SeriesArtifactHandbackSchema = z.strictObject({
   audioTrack: z.enum(['recorded-present', 'recorded-absent', 'unknown']),
   listening: z.literal('unverified'),
   unresolvedAnchors: z.literal('not-certified'),
+  reviewTargets: z.array(z.strictObject({ rangeIndex: z.int().nonnegative(), scene: SavedReviewSceneSchema }))
+    .max(DELIVERY_REVIEW_RANGE_PAGE).optional(),
   frozenCoverage: z.discriminatedUnion('status', [
     z.strictObject({ status: z.literal('unknown') }),
     z.strictObject({ status: z.literal('frozen'), capturedAt: z.string().datetime(), revision: z.int().nonnegative(), attempts: z.int().nonnegative(), coverage: DeliveryReviewRangeCoverageSchema }),

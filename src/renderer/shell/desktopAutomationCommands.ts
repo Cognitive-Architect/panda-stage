@@ -25,7 +25,7 @@ import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/en
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { editorialCueRetimeAlternativeDigest, planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { adoptPropPickup, inspectPropPickupContinuity, planPropPickupComparison, planShorterPropPickup, shortenPropPickup, withdrawPropPickup } from '../../domain/services/PropPickupContinuityService';
-import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
+import { inspectDialogueAlignment } from '../../shared/dialogue-alignment';
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
@@ -64,6 +64,7 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
   sequencesReferencingShot, switchEditorialSequence, planEditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
+import { editArsenalNote } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { saveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
@@ -71,9 +72,10 @@ import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/acti
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
 import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
+import { importEditableSvg } from '../features/assets/importEditableSvg';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
 import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
-import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
 import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
@@ -102,7 +104,7 @@ import { shotApproval } from '../../domain/services/ShotFinalService';
 import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
-import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
+import { directorKeyConflictValues, directorReverseGroups, directorReviewSource, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
@@ -520,6 +522,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
   }
   if (command.name === 'audio.onset') return fail('UNAVAILABLE', '起音分析需要读取本地录音。');
   if (command.name === 'dialogue.voice.splice.analyze' || command.name === 'dialogue.voice.splice.preview') return fail('UNAVAILABLE', '口型分析需要本地录音读取。');
+  if (command.name === 'graphic.palette.plan' || command.name === 'graphic.palette.apply')
+    return fail('UNAVAILABLE', '元件配色需要桌面编辑器读取工程图形。');
   if (command.name === 'graphic.native.trace.plan' || command.name === 'graphic.native.trace.apply')
     return fail('UNAVAILABLE', 'Bitmap tracing requires the guarded image decoder.');
   if (command.name === 'resource.part-source') return fail('UNAVAILABLE', 'Asset provenance requires the guarded desktop file read.');
@@ -624,7 +628,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       }), { label: title, ...(operationId ? { beforeCommit: (before: Project, after: Project) => {
           // Preflight the exact canonical result, including ordinary effect
           // follow-through, before any history change or project revision.
-          directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
+          directorRevisionReceipt = prepareDirectorReview(directorReviewSource(before, saved), directorReviewSource(after, saved), saved.shotIds, title,
             { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
             { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
           const styleRevisionScope = directorStyleOccurrenceScope(saved);
@@ -1012,7 +1016,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
     }
     if (command.name === 'character.part.keyframe') {
       editorProjectStore.editProject(project => editPartMotion(project, command), '编辑分件关键帧');
-      return outcome(current.revision, { command: command.name, partId: command.partId });
+      return outcome(current.revision, { command: command.name, partId: command.partId,
+        ...(command.edit.kind === 'upsert-many' ? { requestedKeyCount: command.edit.keys.length } : {}) });
     }
     if (command.name === 'character.face.keyframe') {
       editorProjectStore.editProject(project => editFaceMotion(project, command), '编辑脸部关键帧');
@@ -1591,14 +1596,17 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       return outcome(current.revision, { command: command.name, ...changed.value });
     }
     if (command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') {
+      if (typeof command.svg !== 'string') throw Error('请先读取素材库中的 SVG。');
       const plan = planEditableSvg(command.svg);
-      const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, warnings: plan.warnings };
+      const groups = new Set(plan.shapes.flatMap(shape => shape.groups?.map(group => group.key) ?? [])).size;
+      const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, groups, warnings: plan.warnings };
       if (command.name === 'graphic.native.svg.inspect') return outcome(current.revision, { command: command.name, ...report });
-      const imported = editorProjectStore.editProjectWithResult(project => {
-        const result = createNativeGraphicFromSvgPlan(project, plan, { name: command.title });
-        return { project: result.project, value: result.animationId };
-      }, '导入可编辑 SVG');
-      return outcome(current.revision, { command: command.name, animationId: imported.value, ...report });
+      if (plan.warnings.length && command.allowPartial === false) {
+        throw Error('部分效果无法编辑，请用 graphic.native.svg.inspect 核对后选择 allowPartial 或使用整图。');
+      }
+      const imported = editorProjectStore.editProjectWithResult(project =>
+        importEditableSvg(project, plan, command.title, command.placement), '导入可编辑 SVG');
+      return outcome(current.revision, { command: command.name, ...imported.value, ...report });
     }
     if (command.name === 'graphic.native.svg.export') {
       const definition = current.project.animations.find(row => row.id === command.animationId);
@@ -2249,6 +2257,11 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
         startTimeMs: Math.max(0, Math.min(receipt.fromFrame, receipt.toFrame) * 1000 / receipt.fps - 600) });
       return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
         ...(view && { previewed }), ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
+    }
+    if (command.name === 'arsenal.note') {
+      const { value: noteId } = editorProjectStore.editProjectWithResult(
+        project => editArsenalNote(project, command.shotId, command.edit, 'agent'), '编辑百宝阁场记');
+      return outcome(current.revision, { shotId: command.shotId, noteId });
     }
     if (command.name === 'review.mark.create') {
       const { shotId, session, expectedPick, text } = command;

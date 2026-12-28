@@ -1,0 +1,86 @@
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
+import type { ArsenalCard, FlaLibraryResult } from '../../../shared/fla-library-api';
+import type { Invoke } from './FlaPictureGrid';
+
+type Frame = Extract<FlaLibraryResult, { kind: 'motion' }>;
+type MotionItem = ArsenalCard | Pick<ArsenalCard, 'candidate' | 'id' | 'frameCount'>;
+type Samples = Map<string, Frame>;
+const last = 7;
+
+// Only ever sample the hovered row. Pair members share the same relative time
+// even when their authored frame counts differ. Never replace the saved cover.
+export function useArsenalMotion(invoke: Invoke, locked: boolean) {
+  const [enabled, setEnabled] = useState(true);
+  const [samples, setSamples] = useState<Samples>();
+  const hover = useRef<{ stop(): void; seek(value: number): void } | undefined>(undefined);
+  const stop = useCallback(() => {
+    hover.current?.stop();
+    hover.current = undefined;
+    setSamples(undefined);
+  }, []);
+  useEffect(() => stop, [stop, invoke, enabled, locked]);
+
+  function start(cards: MotionItem[]) {
+    stop();
+    if (!enabled || locked || !cards.some(c => c.frameCount > 1)) return;
+    let cancelled = false, pending = false, started = false;
+    let index = 0, desired: number | undefined;
+    const current = new Map<string, ArsenalCard['candidate']>();
+    const cache = new Map<number, Samples>();
+    let timer = window.setTimeout(() => void play(), 340);
+
+    async function play() {
+      if (pending || cancelled) return;
+      pending = started = true;
+      const slot = desired ?? index;
+      desired = undefined;
+      const frames = cache.get(slot) ?? new Map<string, Frame>();
+      if (!cache.has(slot)) {
+        for (const card of cards) {
+          const { id, frameCount } = card;
+          if (cancelled) return;
+          if (frameCount <= 1) continue;
+          if (!('source' in card)) current.set(id, card.candidate);
+          if (!current.has(id)) {
+            const saved = await invoke({ kind: 'shelf', action: { type: 'reconnect', id } }).catch(() => null);
+            if (cancelled) return;
+            if (saved?.kind === 'shelf' && saved.items[0]?.id === id) current.set(id, saved.items[0].candidate);
+          }
+          const candidate = current.get(id);
+          if (!candidate) continue;
+          const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex } = candidate;
+          const sample = await invoke({ kind: 'motion', relativePath, sourceVersion,
+            ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
+            ...(archiveEntry ? { archiveEntry } : {}), position: slot / last }).catch(() => null);
+          if (sample?.kind === 'motion') frames.set(id, sample);
+        }
+        if (frames.size) cache.set(slot, frames);
+      }
+      if (cancelled) return;
+      pending = false;
+      if (desired !== undefined && desired !== slot) { void play(); return; }
+      if (!frames.size) { stop(); return; }
+      setSamples(frames);
+      index = (slot + 1) % (last + 1);
+      timer = window.setTimeout(() => void play(), 190);
+    }
+    hover.current = {
+      stop() {
+        cancelled = true;
+        window.clearTimeout(timer);
+        if (started) void invoke({ kind: 'motion-stop' }).catch(() => undefined);
+      },
+      seek(value) {
+        if (!started) return;
+        window.clearTimeout(timer);
+        desired = Math.round(value * last);
+        if (!pending) timer = window.setTimeout(() => void play(), 45);
+      },
+    };
+  }
+  function move(event: PointerEvent<HTMLButtonElement>) {
+    const { left, width } = event.currentTarget.getBoundingClientRect();
+    if (width) hover.current?.seek(Math.min(1, Math.max(0, (event.clientX - left) / width)));
+  }
+  return { enabled, toggle: () => setEnabled(v => !v), start, stop, move, samples };
+}

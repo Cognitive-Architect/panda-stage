@@ -467,6 +467,28 @@ it('holds idle prediction on low or unknown resources, drains safely and resumes
   settle();
 });
 
+it.each([0, 65536])('reports only confirmed pixel cache bytes (%i) after low-disk cleanup and preserves the frozen schedule', async cacheBytes => {
+  vi.useFakeTimers();
+  let diskBytes = 300 * 1024 ** 2;
+  const render = vi.fn(async () => ready);
+  const reclaim = vi.fn(async () => ({ expiredCandidates: 2, cacheBytes }));
+  const service = new IdleRenderService(render, () => true, undefined,
+    async () => ({ diskBytes, memoryBytes: 1024 ** 3 }), reclaim);
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(800);
+  expect(render).not.toHaveBeenCalled();
+  expect(reclaim).toHaveBeenCalledTimes(1);
+  const result = ExportResourceResponseSchema.parse({ kind: 'idle', data: status(service) });
+  expect(result).toMatchObject({ data: { reclaimed: { expiredCandidates: 2, cacheBytes,
+    cacheStatus: cacheBytes ? 'removed-owned-pixels' : 'not-removed' } } });
+  diskBytes = 1024 ** 3;
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(render).toHaveBeenCalledWith(expect.objectContaining({ plan: expect.objectContaining({ mode: 'full', scope: schedule.scope }) }),
+    expect.anything(), expect.anything());
+  service.command(target, { kind: 'cancel' });
+});
+
 it('reclaims actual low-disk pressure after the native attempt drains, once per episode, and never for unknown telemetry', async () => {
   vi.useFakeTimers();
   const mib = 1024 * 1024;
@@ -508,6 +530,27 @@ it('reclaims actual low-disk pressure after the native attempt drains, once per 
   expect(render).toHaveBeenCalledTimes(2);
   service.stop();
   settle();
+});
+
+it('retries the interrupted low-disk step once the editor is idle again, without losing earlier cleanup', async () => {
+  vi.useFakeTimers();
+  let interrupt = true;
+  const reclaim = vi.fn(async (_target: unknown, canContinue: () => boolean) => {
+    if (interrupt) {
+      service.activity();
+      expect(canContinue()).toBe(false);
+      interrupt = false;
+      return { expiredCandidates: 1, cacheBytes: 0 };
+    }
+    return { expiredCandidates: 0, cacheBytes: 1234 };
+  });
+  const service: IdleRenderService = new IdleRenderService(async () => ready, () => true, undefined,
+    async () => ({ memoryBytes: 1024 ** 3, diskBytes: 300 * 1024 ** 2 }), reclaim);
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(reclaim).toHaveBeenCalledTimes(2);
+  expect(status(service)).toMatchObject({ reclaimed: { expiredCandidates: 1, cacheBytes: 1234 } });
+  service.stop();
 });
 
 it.each(['cancel', 'foreground', 'switch'] as const)('stops low-disk cleanup admission when %s changes during a delayed phase', async transition => {

@@ -5,6 +5,7 @@ import { parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import type { z } from 'zod';
 import {
+  flaGraphicImageReference,
   resolveFlaGraphicStructureFrame,
   resolveFlaGraphicSymbolChildren,
   type FlaGraphicStructureNode,
@@ -135,27 +136,14 @@ export function validateProjectReferences(
     ): void => {
       nodes.forEach((node, nodeIndex) => {
         const path = [...nodePathPrefix, nodeIndex];
-        if (node.type === 'bitmap' && node.assetId) {
-          const bitmapAsset = assets.get(node.assetId);
-          if (!bitmapAsset || bitmapAsset.kind !== 'image') {
+        const image = flaGraphicImageReference(node);
+        if (image?.drawable) {
+          if (assets.get(image.id)?.kind !== 'image') {
+            const label = image.field === 'assetId' ? 'bitmap' : 'opaque fallback';
             addIssue(
               context,
-              [...path, 'assetId'],
-              `FLA Graphic structured bitmap references unknown or non-image asset: ${node.assetId}`,
-            );
-          }
-        } else if (
-          node.type === 'opaque' &&
-          node.fallbackAssetId &&
-          node.fallbackScope &&
-          node.fallbackViewBox
-        ) {
-          const fallbackAsset = assets.get(node.fallbackAssetId);
-          if (!fallbackAsset || fallbackAsset.kind !== 'image') {
-            addIssue(
-              context,
-              [...path, 'fallbackAssetId'],
-              `FLA Graphic structured opaque fallback references unknown or non-image asset: ${node.fallbackAssetId}`,
+              [...path, image.field],
+              `FLA Graphic structured ${label} references unknown or non-image asset: ${image.id}`,
             );
           }
         } else if (node.type === 'group') {

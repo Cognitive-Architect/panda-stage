@@ -69,6 +69,7 @@ const rasterLabels: Record<string, string> = {
   'same-job-held': '同次相邻已核实画格', 'matching-raster': '匹配画格缓存', 'checkpoint-raster': '已核实检查点',
   'cache-miss': '无匹配画格（素材、构图、时刻、尺寸或精度签名可能不同）',
   'scope-unverified': '当前输出范围未证明可直接复用',
+  'placeholder': '占位图只在本次输出内复用',
   dimensions: '输出尺寸不一致', precision: '画格精度或数据表示不同', source: '素材来源签名改变',
   framing: '构图或图层签名改变', 'clock-pose': '时刻姿态不同', 'color-or-alpha': '底色或透明条件改变',
   camera: '运镜条件不能证明等价', 'subtitles-or-motion': '字幕或表演条件不能证明等价',

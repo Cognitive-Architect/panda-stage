@@ -13,6 +13,7 @@
  * R2-G commit path including the STALE_SEQUENCE guard.
  */
 
+import { ShotService } from '../../src/domain/services/ShotService';
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -230,6 +231,45 @@ afterEach(async () => {
 });
 
 describe('R2-G frame sequence commit: happy path', () => {
+  it('fits the union of all frame bounds at one scale on the first placement', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Pan', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0), makeFrame(1, 0, 8, 8, { x: 3832, y: 0, width: 8, height: 8 })];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const response = await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement: { shotId } });
+    expect(response).toMatchObject({ ok: true, project: { shots: [{ layers: [{ scaleX: 0.5, scaleY: 0.5 }] }] } });
+  });
+
+  it('applies the audition box to the union, even when individual frames are tiny', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Pan', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0), makeFrame(1, 0, 8, 8, { x: 3832, y: 0, width: 8, height: 8 })];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const response = await service.commit({ ...request(h, frames, { importAsAnimation: true }), placement: { shotId, position: { x: 275, y: 413 }, fit: { width: 768, height: 400 } } });
+    expect(response).toMatchObject({ ok: true, project: { shots: [{ layers: [{ x: 275, y: 413, scaleX: 0.2, scaleY: 0.2 }] }] } });
+  });
+
+  it('saves the verified animation directly to a shot and leaves no frames on rejected placement', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const frames = [makeFrame(0, 0, 8, 8), makeFrame(1, 0, 9, 8)];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const input = request(h, frames, { importAsAnimation: true });
+    expect((await service.commit({ ...input, placement: { shotId, startTimeMs: 4000 } })).ok).toBe(false);
+    expect(await assetEntries(h.projectRoot)).toHaveLength(0);
+    expect(h.current.revision).toBe(0);
+    const response = await service.commit({ ...input, placement: { shotId, startTimeMs: 500 } });
+    expect(response).toMatchObject({ ok: true, savedRevision: 1, placement: { shotId, layerId: expect.any(String) } });
+    if (!response.ok) throw Error('Expected completed placement.');
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    expect(saved.shots[0]?.layers).toMatchObject([{ id: response.placement?.layerId, startTimeMs: 500,
+      source: { kind: 'animation', animationId: saved.animations[0]!.id } }]);
+    expect(saved.animations[0]!.frames).toHaveLength(2);
+  });
+
   it('imports 3 frames and one formal animation in one revision', async () => {
     const h = await harness();
     const frames = [makeFrame(0, 0, 8, 8), makeFrame(1, 0, 9, 8), makeFrame(2, 0, 8, 9)];
@@ -317,7 +357,7 @@ describe('R2-G frame sequence commit: happy path', () => {
       getAnimationContext: async () => ({
         ...ANIMATION_CONTEXT,
         sourceFps: 24,
-        target: { ...ANIMATION_CONTEXT.target, kind: 'scene', frameCount: 400 },
+        target: { ...ANIMATION_CONTEXT.target, kind: 'scene', userLabel: '主场景 · 第 1 帧', frameCount: 400 },
       }),
     });
     const result = await service.commit(request(h, frames, { importAsAnimation: true }));
@@ -327,9 +367,9 @@ describe('R2-G frame sequence commit: happy path', () => {
     const animation = project.animations[0];
     expect(animation).not.toHaveProperty('kind');
     expect(animation).toMatchObject({
-      durationMs: 2500,
+      name: 'attack · 主场景 · 第 301–360 帧', durationMs: 2500,
       source: {
-        targetKind: 'scene', startFrameIndex: 300, endFrameIndex: 359, sourceFps: 24,
+        targetName: '主场景', targetKind: 'scene', startFrameIndex: 300, endFrameIndex: 359, sourceFps: 24,
         canvas: { width: 126, height: 8 }, anchor: { x: 0, y: -10 },
       },
     });

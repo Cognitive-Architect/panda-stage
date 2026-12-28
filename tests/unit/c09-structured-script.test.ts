@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { parseScriptSceneInput } from '../../src/domain/scene/scriptPerformanceInput';
-import { evaluateShotAtTime, planScriptPerformance, ProjectSchema, saveActionRecipe } from '../../src/domain';
+import { CharacterService, evaluateShotAtTime, planScriptPerformance, ProjectSchema, saveActionRecipe } from '../../src/domain';
+import { evaluateManualCamera } from '../../src/domain/shot-camera';
+import { applyCameraMotionPreset } from '../../src/domain/camera-motion-presets';
 import { applyScriptPerformancePlan } from '../../src/domain/scene/scriptPerformancePlanner';
 import { summarizeScriptPlan } from '../../src/renderer/shell/desktopAutomationCommands';
 import { buildProject, IDS } from './domain/testProject';
@@ -86,6 +88,74 @@ it('rejects competing time authorities and undefined anchors in typed beats', ()
     { dialogue: 'intro', durationMs: 120, parameters: ['时长=2s'] },
   ]) expect(parse({ version: 1, shots: [{ name: '测试', dialogue: [{ speaker: '旁白', key: 'intro', text: '开场' }],
     beats: [{ action: '淡入', ...beat }] }] }).success).toBe(false);
+});
+
+it.each([false, true])('keeps the previous camera still until a follow starts (reverse=%s)', reverse => {
+  const project = buildProject();
+  const beats = [
+    { atMs: 0, durationMs: 500, action: { kind: 'camera', preset: 'push-in', amplitude: 1.2 } },
+    { atMs: 1000, durationMs: 500, target: { kind: 'cast', ref: 'lead' }, action: { kind: 'camera', preset: 'follow' } },
+  ];
+  const planFor = (durationMs: number) => {
+    const actions = [{ ...beats[0], durationMs }, beats[1]];
+    const value = parse({ version: 1, shots: [{ name: '同镜', durationMs: 2000, cast: [{ name: '熊猫', key: 'lead' }],
+      beats: reverse ? actions.reverse() : actions }] });
+    if (!value.success || value.data.name !== 'script.plan') throw Error('Expected the formal plan.');
+    return planScriptPerformance(project, value.data.script);
+  };
+  const plan = planFor(500);
+  expect(plan.performances.map(row => row.status)).toEqual(['ready', 'ready']);
+  const scene = plan.candidateProject!;
+  const shot = scene.shots.at(-1)!;
+  const held = evaluateManualCamera(shot, 500);
+  expect(held.zoom).toBe(1.2);
+  expect(evaluateManualCamera(shot, 750)).toEqual(held);
+  expect(evaluateManualCamera(shot, 1750)).toEqual(held);
+  expect(planFor(1750).performances.filter(row => row.status === 'issue')).toHaveLength(1);
+  const manual = structuredClone(scene);
+  const hand = manual.shots.at(-1)!;
+  hand.camera!.keys = [0, 2000].map(timeMs => ({ ...held, timeMs, centerX: 960 + .12 * timeMs, interpolationToNext: 'linear' }));
+  expect(() => applyCameraMotionPreset(manual, hand.id, {
+    preset: 'follow', startTimeMs: 1000, durationMs: 500, targetLayerId: hand.layers.find(l => l.source.kind === 'character')!.id,
+  })).toThrow(/运镜|构图/);
+});
+
+it('follows the declared actor in each Shot after planning their motion, independently of beat order', () => {
+  const project = new CharacterService().create(buildProject(), { name: '听众', expressions: [{ name: '默认', assetId: IDS.assetChar }] });
+  const shot = (ref: string, x: number) => ({
+    name: ref, durationMs: 2000, cast: [{ name: '熊猫', key: 'lead' }, { name: '听众', key: 'other' }],
+    beats: [
+      { atMs: 250, durationMs: 1000, target: { kind: 'cast', ref }, action: { kind: 'camera', preset: 'follow' } },
+      { atMs: 250, durationMs: 750, target: { kind: 'cast', ref }, action: '移动', parameters: ['x=' + x, 'y=540'] },
+    ],
+  });
+  const input = { version: 1, shots: [shot('lead', 350), shot('other', 1600)] };
+  const value = parse(input);
+  expect(value.success).toBe(true);
+  if (!value.success || value.data.name !== 'script.plan') throw Error('Expected the formal plan.');
+  const plan = planScriptPerformance(project, value.data.script);
+  const created = plan.candidateProject!.shots.slice(-2);
+  for (const [index, target] of created.entries()) {
+    const actor = target.layers.filter(layer => layer.source.kind === 'character')[index]!;
+    const row = plan.performances[index * 2]!;
+    expect(row).toMatchObject({ status: 'ready', cameraPreset: 'follow', layerId: actor.id, startMs: 250, endMs: 1250 });
+    const keys = target.camera!.keys;
+    expect(keys[0]).toMatchObject({ timeMs: 0, zoom: 1, interpolationToNext: 'step' });
+    expect(keys.at(-1)).toMatchObject({ timeMs: 1250, zoom: 1 });
+    expect(new Set(keys.filter(key => key.timeMs >= 250 && key.timeMs < 1250).map(key => key.centerX)).size).toBeGreaterThan(3);
+    for (const key of keys) {
+      const halfWidth = project.width / (2 * key.zoom);
+      const halfHeight = project.height / (2 * key.zoom);
+      expect(key.centerX - halfWidth).toBeGreaterThanOrEqual(-1e-5);
+      expect(key.centerX + halfWidth).toBeLessThanOrEqual(project.width + 1e-5);
+      expect(key.centerY - halfHeight).toBeGreaterThanOrEqual(-1e-5);
+      expect(key.centerY + halfHeight).toBeLessThanOrEqual(project.height + 1e-5);
+    }
+  }
+  const first = input.shots[0]!, follow = first.beats[0]!;
+  for (const target of [undefined, { kind: 'prop', ref: 'lead' }, { kind: 'cast', ref: 'missing' }])
+    expect(parse({ version: 1, shots: [{ ...first, beats: [{ ...follow, target }] }] }).success).toBe(false);
+  expect(parse({ version: 1, shots: [{ ...first, beats: [{ ...follow, action: { kind: 'camera', preset: 'push-in' } }] }] }).success).toBe(false);
 });
 
 it('uses an exact recipe identity and a real camera preset in the formal timeline', () => {

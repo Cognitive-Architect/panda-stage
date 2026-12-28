@@ -182,7 +182,12 @@ export function prepareFrozenVisualReuse(
       return { asset, digest: item?.sha256, mimeType: item?.mimeType };
     });
     if (sources.some(source => source === null)) continue;
-    const canShare = shared && sources.every(source => source?.digest);
+    // Static holds can still share the capture within this job. A temporary
+    // drawing or missing evidence must not seed another delivery.
+    if (shot.layers.some(layer => layer.visualPlaceholder)) ineligible.set(shot.id, 'placeholder');
+    else if (!shared || !renderPath) ineligible.set(shot.id, 'scope-unverified');
+    else if (!sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))) ineligible.set(shot.id, 'media-unverified');
+    const canShare = !ineligible.has(shot.id);
     // Encoder quality/container, FPS and audio do not affect a proven held
     // bitmap. Composition, transparent pixels and representation do.
     const inputs = [
@@ -193,8 +198,7 @@ export function prepareFrozenVisualReuse(
       shot.id, shot.backgroundLayerId, shot.layers, sources,
     ];
     const identity = canShare ? digest([candidate.projectRoot, candidate.projectId, candidate.openInstanceId, inputs]) : 'local:' + shot.id;
-    const durableIdentity = intermediate?.active && canShare && candidate.dirtyAtCapture === false &&
-      sources.every(source => /^[0-9a-f]{64}$/u.test(source?.digest ?? ''))
+    const durableIdentity = intermediate?.active && canShare && candidate.dirtyAtCapture === false
       ? digest([intermediate.rendererIdentity, inputs]) : undefined;
     const parentTimes = shot.layers.flatMap(layer => (layer.parentKeys ?? []).map(key => key.timeMs));
     const times = [...new Set([0, ...shot.timelineEvents.map(event => Math.ceil(event.startMs)), ...parentTimes.map(Math.ceil)])].sort((a, b) => a - b);
@@ -309,6 +313,7 @@ export function prepareFrozenVisualReuse(
     },
     redrawReason(shotId: string, key: string | undefined): RasterDecision {
       if (readRenderPath() !== renderPath) return 'renderer-changed';
+      if (key?.startsWith('local:') && ineligible.has(shotId)) return ineligible.get(shotId)!;
       if (key) {
         const proof = proofs.get(key);
         return proof ? published.explainMiss(proof) : 'cache-miss';

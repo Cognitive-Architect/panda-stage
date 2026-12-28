@@ -1,5 +1,6 @@
 import {
   decomposeSvgToEditableShapeRegions,
+  resolveInstanceDrawings,
   findFlaExtractedShapeRegionByPath,
   isFlaGraphicEditableSubtreeShapeNode,
   isFlaGraphicNodeTransformable,
@@ -186,8 +187,13 @@ export function retainValidFlaGraphicEditDrafts(
     : Object.fromEntries(entries);
 }
 
-function structureIdentity(definition: FlaGraphicDefinition): string {
-  const structureText = JSON.stringify(definition.structure) ?? '';
+// As in evaluateFlaGraphicVisual, a new structure snapshot invalidates the
+// previous entry. Image decodes, selection redraws and playhead ticks do not.
+const structureKeys = new WeakMap<FlaGraphicStructure, string>();
+function structureIdentity(structure: FlaGraphicStructure): string {
+  const cached = structureKeys.get(structure);
+  if (cached) return cached;
+  const structureText = JSON.stringify(structure);
   // Two independent 32-bit streams keep the transient target key compact while
   // including every persisted node, transform, fallback reference, and frame.
   let first = 0x811c9dc5;
@@ -197,7 +203,9 @@ function structureIdentity(definition: FlaGraphicDefinition): string {
     first = Math.imul(first ^ code, 0x01000193);
     second = Math.imul(second ^ (code + index), 0x85ebca6b);
   }
-  return `${structureText.length}:${(first >>> 0).toString(16)}:${(second >>> 0).toString(16)}`;
+  const key = `${structureText.length}:${(first >>> 0).toString(16)}:${(second >>> 0).toString(16)}`;
+  structureKeys.set(structure, key);
+  return key;
 }
 
 export function resolveFlaGraphicEditTarget(input: {
@@ -279,7 +287,7 @@ export function resolveFlaGraphicEditTarget(input: {
   const frameOrdinal = resolved.authoredOrdinal;
   const key = JSON.stringify([
     ...sessionParts,
-    structureIdentity(animation),
+    structureIdentity(animation.structure),
   ]);
   return {
     key,
@@ -703,7 +711,7 @@ export function getFlaGraphicNodeAtPath(
   const frameKey = String(frame.ordinal);
   const extracted =
     findFlaExtractedShapeRegionByPath(
-      shapeOverrides.instance?.[frameKey],
+      resolveInstanceDrawings(shapeOverrides.instance)?.[frameKey],
       path,
     ) ??
     findFlaExtractedShapeRegionByPath(
@@ -819,7 +827,7 @@ export function resolveEffectiveFlaShapeFrameOverrides(
   const frameKey = String(frameOrdinal);
   const shared = definition.flaGraphicSharedShapeOverrides?.[frameKey];
   if (editMode === 'definition') return shared;
-  const instance = layer.flaGraphicInstanceShapeOverrides?.[frameKey];
+  const instance = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides)?.[frameKey];
   if (!shared) return instance;
   if (!instance) return shared;
   return { ...shared, ...instance };

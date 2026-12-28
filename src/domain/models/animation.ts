@@ -34,10 +34,17 @@ const AnimationFrameV22Schema = z
 
 const AnimationSourceSchema = z
   .object({
+    frameNames: z.array(z.string().min(1).max(260)).max(ANIMATION_MAX_FRAMES).optional(),
     basename: z.string().trim().min(1).max(260),
     sha256: Sha256Schema,
     renderTargetId: z.string().trim().min(1).max(180),
-    targetKind: z.enum(['scene', 'timeline', 'graphic-symbol', 'unknown']),
+    targetKind: z.enum(['scene', 'timeline', 'graphic-symbol', 'unknown', 'image-sequence', 'video-frames']),
+    /** Authored playback count of an animated picture. Zero means unlimited. */
+    playCount: z.int().nonnegative().optional(),
+    mediaRange: z.strictObject({
+      startMs: z.number().finite().nonnegative(),
+      endMs: z.number().finite().positive(),
+    }).optional(),
     targetName: z.string().trim().min(1).max(500),
     startFrameIndex: z.number().int().nonnegative(),
     endFrameIndex: z.number().int().nonnegative(),
@@ -75,6 +82,14 @@ function validateAnimationDefinition(
   },
   context: z.RefinementCtx,
 ): void {
+    if (animation.source.targetKind === 'image-sequence' && animation.source.frameNames?.length !== animation.frames.length) {
+      context.addIssue({ code: 'custom', path: ['source', 'frameNames'], message: 'Each sequence frame needs its original basename.' });
+    }
+    const timed = animation.source.targetKind === 'video-frames';
+    const range = animation.source.mediaRange;
+    if (timed !== Boolean(range) || (range && Math.abs(range.endMs - range.startMs - animation.durationMs) > 0.001)) {
+      context.addIssue({ code: 'custom', path: ['source', 'mediaRange'], message: 'Video frame timing must span the selected clip.' });
+    }
     const expectedCount =
       animation.source.endFrameIndex - animation.source.startFrameIndex + 1;
     if (
@@ -88,7 +103,9 @@ function validateAnimationDefinition(
       });
     }
 
+    // Video sequences store the average FPS for display, and the original holds for playback.
     const frameDurationMs = 1_000 / animation.source.sourceFps;
+    let nextStartMs = 0;
     animation.frames.forEach((frame, index) => {
       if (frame.ordinal !== index) {
         context.addIssue({
@@ -104,14 +121,15 @@ function validateAnimationDefinition(
           message: 'Animation source frame indices must match the inclusive range.',
         });
       }
-      if (Math.abs(frame.startMs - index * frameDurationMs) > 0.001) {
+      if (Math.abs(frame.startMs - (timed ? nextStartMs : index * frameDurationMs)) > 0.001) {
         context.addIssue({
           code: 'custom',
           path: ['frames', index, 'startMs'],
-          message: 'Animation frame start time must follow the source FPS.',
+          message: timed ? 'Video frames must be contiguous.' : 'Animation frame start time must follow the source FPS.',
         });
       }
-      if (Math.abs(frame.durationMs - frameDurationMs) > 0.001) {
+      nextStartMs += frame.durationMs;
+      if (!timed && Math.abs(frame.durationMs - frameDurationMs) > 0.001) {
         context.addIssue({
           code: 'custom',
           path: ['frames', index, 'durationMs'],
@@ -132,6 +150,9 @@ function validateAnimationDefinition(
       }
     });
 
+    if (timed && Math.abs(nextStartMs - animation.durationMs) > 0.001) {
+      context.addIssue({ code: 'custom', path: ['durationMs'], message: 'Video frame holds must add up to clip duration.' });
+    }
     const expectedDurationMs = animation.frames.length * frameDurationMs;
     if (Math.abs(animation.durationMs - expectedDurationMs) > 0.001) {
       context.addIssue({

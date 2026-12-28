@@ -29,7 +29,7 @@ const objectSlot = z.strictObject({ kind: z.enum(['cast', 'prop']), ref: key });
 const typedAction = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('move-relative'), reference: objectSlot, dx: z.number().finite(), dy: z.number().finite() }),
   z.strictObject({ kind: z.literal('camera'), preset: z.enum(['push-in', 'pull-out', 'pan-horizontal',
-    'pan-vertical', 'a-to-b', 'return-to-full-stage']), amplitude: z.number().positive().optional() }),
+    'pan-vertical', 'a-to-b', 'return-to-full-stage', 'follow']), amplitude: z.number().positive().optional() }),
   z.strictObject({ kind: z.literal('recipe'), id: z.uuid(),
     presetOverrides: z.record(z.uuid(), ActionRecipePresetParametersSchema.refine(fields => Object.keys(fields).length > 0))
       .refine(entries => Object.keys(entries).length <= 32).optional(),
@@ -50,8 +50,9 @@ const beat = z.strictObject({
 }).refine(value => (value.dialogue === undefined) !== (value.atMs === undefined),
 'Specify exactly one dialogue reference or atMs.')
   .refine(value => typeof value.action === 'string' ||
-    (!value.parameters?.length && (value.action.kind !== 'camera' || value.target === undefined)),
-  'Typed actions cannot have text parameters; a camera does not target an object slot.')
+    (!value.parameters?.length && (value.action.kind !== 'camera' || (value.action.preset === 'follow'
+      ? value.target?.kind === 'cast' && value.action.amplitude === undefined : value.target === undefined))),
+  'Use a declared cast target only for follow. Typed beats cannot mix text parameters.')
   .refine(value => typeof value.action === 'string' || value.action.kind !== 'move-relative' || value.target !== undefined,
     'Relative moves require a separate declared subject slot.')
   .refine(value => value.anchor === undefined || value.dialogue !== undefined,

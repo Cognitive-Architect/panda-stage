@@ -21,7 +21,7 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 const run = promisify(execFile);
 const sha = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 
-it('reuses only proven hard-cut mixed-media segments and compares every decoded frame and audio timestamp to a cold reference', async () => {
+it.each(['shots', 'sequence', 'sequence-fixed-rate'])('reuses only proven hard-cut mixed-media segments and compares every decoded frame and audio timestamp to a cold reference (%s)', async scope => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-mixed-segments-'));
   try {
     const windows = process.platform === 'win32';
@@ -86,6 +86,8 @@ it('reuses only proven hard-cut mixed-media segments and compares every decoded 
       let loaded: ExportLoadFormalRequest;
       const samples = new Map<string, Uint8Array>();
       const captures: string[] = [];
+      const sampleKeys: string[] = [];
+      const samplePixels: Uint8Array[] = [];
       const renderer: FrameRenderer = {
         loadProbe: async () => { throw new Error('Expected formal render'); },
         loadFormal: async request => { loaded = request; samples.clear(); return { jobId: request.jobId, acknowledged: true }; },
@@ -96,15 +98,17 @@ it('reuses only proven hard-cut mixed-media segments and compares every decoded 
           const pose = evaluateExportShotAtTime(loaded.project, shot, request.shotLocalTimeMs!);
           if (shot.id === secondId) {
             const key = pose.layers[0]!.assetId!;
+            sampleKeys.push(key);
             const payload = samples.get(key);
             if (!payload) throw new Error('Expected exact decoded sample ' + key);
             const decoded = decodeRgbaPng(payload);
+            samplePixels.push(decoded.data.filter((_, i) => i % 4 !== 3));
             expect(decoded).toMatchObject({ width, height });
             // The actual hidden renderer also composes samples into its own
             // RGBA canvas; do not hand source PNG color metadata to the sink.
             return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng(decoded)) };
           }
-          return { ...request, width, height, pngBytes: solid(Math.round(pose.layers[0]!.x) % 256) };
+          return { ...request, width, height, pngBytes: solid(Math.round(pose.layers[0]!.x * pose.layers[0]!.opacity) % 256) };
         },
         cancelJob: () => true,
       };
@@ -116,9 +120,11 @@ it('reuses only proven hard-cut mixed-media segments and compares every decoded 
       ];
       const outputPath = path.join(root, name + '.mp4');
       const input = { media, candidate: {
+        ...(project.activeEditorialSequenceId && { scope: { kind: 'sequence', sequenceId: project.activeEditorialSequenceId } }),
         project, projectRoot: root, projectId: project.id, openInstanceId: 1, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest: media.map(({ assetId, kind, mimeType, bytes }) => ({ assetId, kind, mimeType, sha256: sha(bytes!) })),
-        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps }, 'mp4'),
+        renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
+          ...(scope === 'sequence-fixed-rate' && { videoBitrateKbps: 6500, quality: 'high' as const }) }, 'mp4'),
         outputIntent: { targetPath: outputPath, overwriteApproved: false },
       } } as unknown as FrozenExportInput;
       const result = await service.startFormalExport(input, async () => undefined).completion;
@@ -126,9 +132,99 @@ it('reuses only proven hard-cut mixed-media segments and compares every decoded 
         (await run(ffmpegPath, ['-v', 'error', '-i', outputPath, '-map', '0:' + selector, '-f', 'framemd5', '-'])).stdout;
       const pixels = (await run(ffmpegPath, ['-v', 'error', '-i', outputPath, '-map', '0:v:0', '-pix_fmt', 'rgb24',
         '-f', 'rawvideo', '-'], { encoding: 'buffer' })).stdout;
-      return { result, captures, picture: await decode('v:0'), audio: await decode('a:0'), pixels, bytes: await readFile(outputPath) };
+      return { result, captures, sampleKeys, samplePixels, picture: await decode('v:0'), audio: await decode('a:0'), pixels, bytes: await readFile(outputPath) };
     };
     vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
+    if (scope !== 'shots') {
+      const sequenceId = randomUUID();
+      const edit = ProjectSchema.parse({ ...originalProject, activeEditorialSequenceId: sequenceId,
+        editorialSequences: [{ id: sequenceId, name: '两次出场', occurrences: [
+          { id: randomUUID(), shotId: original.id, sourceInMs: 15, sourceOutMs: 1016 },
+          { id: randomUUID(), shotId: secondId, sourceInMs: 37, sourceOutMs: 838 },
+          { id: randomUUID(), shotId: secondId, sourceInMs: 113, sourceOutMs: 914, reverse: true, rate: 1.25 },
+          { id: randomUUID(), shotId: thirdId, sourceInMs: 0, sourceOutMs: 660 },
+        ] }] });
+      const first = await loadAndDeliver('cut', edit, source.bytes, cache);
+      const again = await loadAndDeliver('repeat-cut', edit, source.bytes, cache);
+      const frames = first.result.probe.frameCount;
+      expect(frames).toBe(75);
+      expect(first.captures.filter(id => id === secondId)).toHaveLength(34);
+      expect(first.result.exportStats).toMatchObject({ route: 'segments', encodedReuseFrames: 0, encoderInputFrames: frames });
+      expect(again.result.exportStats).toMatchObject({ route: 'segments', encodedReuseFrames: frames, encoderInputFrames: 0 });
+      expect(again.captures).toEqual([]);
+      expect(again.picture).toBe(first.picture);
+      expect(again.audio).toBe(first.audio);
+      if (scope === 'sequence') {
+        // Exercise normal CRF delivery as well as the explicit desktop
+        // bitrate. Same-route cold and resumed decodes must match exactly.
+        const cold = await loadAndDeliver('first-cold', edit, source.bytes, path.join(root, 'empty-cut'));
+        expect(cold.captures).toHaveLength(75);
+        expect(cold.picture).toBe(first.picture);
+        expect(cold.audio).toBe(first.audio);
+        const forward = ProjectSchema.parse({ ...edit, editorialSequences: edit.editorialSequences!.map(sequence =>
+          ({ ...sequence, occurrences: sequence.occurrences.map((row, i) => i === 2 ? { ...row, reverse: undefined } : row) })) });
+        const switched = await loadAndDeliver('forward', forward, source.bytes, cache);
+        expect(switched.result.exportStats).toMatchObject({ encodedReuseFrames: 60, encoderInputFrames: 15 });
+        expect(switched.sampleKeys).toHaveLength(15);
+        expect(switched.sampleKeys).not.toEqual(first.sampleKeys.slice(-15));
+        const scoped = ProjectSchema.parse({ ...edit, editorialSequences: edit.editorialSequences!.map(sequence =>
+          ({ ...sequence, occurrences: sequence.occurrences.map((row, i) => i === 1
+            ? { ...row, sourceInMs: 110, sourceOutMs: 911 } : row) })) });
+        const shifted = await loadAndDeliver('shifted', scoped, source.bytes, cache);
+        expect(shifted.result.exportStats).toMatchObject({ encodedReuseFrames: 56, encoderInputFrames: 19 });
+        vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
+        const ordinary = await loadAndDeliver('ordinary-cut', edit, source.bytes, path.join(root, 'ordinary-cut'));
+        expect(ordinary.sampleKeys).toEqual(first.sampleKeys);
+        expect(ordinary.samplePixels).toEqual(first.samplePixels);
+        expect(ordinary.audio).toBe(first.audio);
+        expect(ordinary.pixels).toHaveLength(first.pixels.length);
+        return;
+      }
+      // The two occurrences use different windows and clocks. Changing one
+      // still or replacing the movie must not invalidate the other sources.
+      const faded = ProjectSchema.parse({ ...edit, shots: edit.shots.map(shot => shot.id === thirdId
+        ? { ...shot, layers: shot.layers.map(row => ({ ...row, opacity: 0.5 })) } : shot) });
+      const local = await loadAndDeliver('fade', faded, source.bytes, cache);
+      expect(local.result.exportStats).toMatchObject({ encodedReuseFrames: 59, encoderInputFrames: 16 });
+      expect(new Set(local.captures)).toEqual(new Set([thirdId]));
+      expect(local.picture).not.toBe(first.picture);
+      expect(local.audio).toBe(first.audio);
+      const replaced = ProjectSchema.parse({ ...faded, assets: changedProject.assets });
+      const swap = await loadAndDeliver('swap', replaced, replacement.bytes, cache);
+      expect(swap.result.exportStats).toMatchObject({ encodedReuseFrames: 41, encoderInputFrames: 34 });
+      expect(new Set(swap.captures)).toEqual(new Set([secondId]));
+      expect(swap.picture).not.toBe(local.picture);
+      const cold = await loadAndDeliver('swap-cold', replaced, replacement.bytes, path.join(root, 'new-cut'));
+      expect(swap.picture).toBe(cold.picture);
+      expect(swap.audio).toBe(cold.audio);
+      expect(swap.audio).toBe(first.audio);
+      // Refuse a false source digest even if slots exist under that declaration.
+      const stale = await loadAndDeliver('stale', edit, replacement.bytes, cache);
+      expect(stale.result.exportStats).toMatchObject({ encodedReuseFrames: 0, encoderInputFrames: 75 });
+      expect(stale.captures).toHaveLength(75);
+      const refuse = vi.spyOn(adapter, 'joinIndependentMp4Segments').mockRejectedValueOnce(new Error('Controlled join failure'));
+      const fallback = await loadAndDeliver('cut-fallback', edit, source.bytes, cache);
+      refuse.mockRestore();
+      expect(fallback.result.exportStats).toMatchObject({ encodedReuseFrames: 0, encoderInputFrames: 75, fallbacks: ['segments'] });
+      vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
+      const ordinary = await loadAndDeliver('cut-cold', edit, source.bytes, path.join(root, 'ordinary-cut'));
+      expect(fallback.picture).toBe(ordinary.picture);
+      expect(ordinary.audio).toBe(first.audio);
+      expect(first.sampleKeys).toEqual(ordinary.sampleKeys);
+      expect(first.samplePixels).toEqual(ordinary.samplePixels);
+      expect(first.sampleKeys).toHaveLength(34);
+      const clocks = (track: string) => track.split(/\r?\n/u).filter(line => /^0,/u.test(line))
+        .map(line => line.split(',').slice(1, 4).map(Number));
+      expect(clocks(first.picture)).toEqual(clocks(ordinary.picture));
+      expect(clocks(first.picture).at(-1)).toEqual([74, 74, 1]);
+      expect(ordinary.pixels).toHaveLength(75 * width * height * 3);
+      expect(first.pixels).toHaveLength(ordinary.pixels.length);
+      const errors = first.pixels.map((value, i) => Math.abs(value - ordinary.pixels[i]!));
+      expect(errors.reduce((a, b) => a + b, 0) / errors.length).toBeLessThanOrEqual(2);
+      expect(Math.max(...errors)).toBeLessThanOrEqual(16);
+      expect(await readFile(first.result.outputPath)).toEqual(first.bytes);
+      return;
+    }
     const first = await loadAndDeliver('first', originalProject, source.bytes, cache);
     expect(first.result.exportStats, JSON.stringify({ diagnostics: first.result.diagnostics, warnings: first.result.deliveryWarnings, stats: first.result.exportStats })).toMatchObject({ route: 'segments', encodedReuseFrames: 0, encoderInputFrames: 63,
       segmentRedrawReasons: { 'unverified-mixed-media': 22 } });

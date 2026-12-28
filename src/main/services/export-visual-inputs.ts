@@ -111,19 +111,21 @@ export function shotVisualCommon(
 /** Metadata alone suffices for an estimate. Formal restoration always goes
  * through frozenVisualInputs and verifies the actual media and cached bytes. */
 export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots'], fontSession: string = localFontSession,
-  allowFrozenDraftReuse = false) {
+  allowFrozenDraftReuse = false, decodedVideos?: ReadonlySet<string>) {
   const { project } = candidate;
   if ((candidate.dirtyAtCapture !== false && !allowFrozenDraftReuse) || !candidate.projectRoot || candidate.projectId !== project.id ||
       !Array.isArray(candidate.mediaManifest) || !shots.length) return { reason: 'snapshot-ineligible' } as const;
   if (shots.some(shot => shot.sharedSceneLink)) return { reason: 'shared-scene' } as const;
   if (shots.some(shot => shot.layers.some(layer =>
-    layer.source.kind !== 'asset' && layer.source.kind !== 'character' && layer.source.kind !== 'control'
+    layer.source.kind !== 'asset' && layer.source.kind !== 'character' && layer.source.kind !== 'control' &&
+    !(layer.source.kind === 'video' && decodedVideos?.has(layer.source.assetId))
   ))) return { reason: 'unsupported-layer' } as const;
 
   const manifest = new Map(candidate.mediaManifest.map(item => [item.assetId, item]));
   const images = new Map<string, [string, string]>();
   for (const item of manifest.values()) {
     if (item.kind === 'audio') continue;
+    if (item.kind === 'video' && decodedVideos?.has(item.assetId)) continue;
     if (item.kind !== 'image' || !['image/png', 'image/jpeg'].includes(item.mimeType) ||
         !/^[0-9a-f]{64}$/u.test(item.sha256)) return { reason: 'unverified-still' } as const;
     images.set(item.assetId, [item.mimeType, item.sha256]);
@@ -180,7 +182,8 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     hasVoiceClips ? 'visual-inputs-v7' : 'visual-inputs-v6', catalog, visualSequence, candidate.cameraMode,
     hasVoiceClips ? undefined : candidate.dialogueSilence,
     hasDialogue ? fontSession : null,
-    assets.filter(asset => asset.kind !== 'audio'),
+    assets.filter(asset => asset.kind !== 'audio' &&
+      (!decodedVideos || asset.kind !== 'video' || manifest.has(asset.id))),
     [...images].sort(([a], [b]) => a.localeCompare(b)),
     ...(candidate.actorDelivery?.crop ? [candidate.actorDelivery.crop] : []),
   ]);
@@ -197,7 +200,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
  * the formal catalog and verified image bytes remain part of the identity.
  */
 export function resolvedEditorialPictureInputs(candidate: FrozenExportInput['candidate'],
-  view: Project, resolved: readonly Shot[], fontEnvironment?: string, occurrenceId?: string) {
+  view: Project, resolved: readonly Shot[], fontEnvironment?: string, occurrenceId?: string, decodedVideos?: ReadonlySet<string>) {
   const sequence = editorialSequence(view);
   if (!sequence || resolved.length !== sequence.occurrences.length ||
       sequence.occurrences.some(row => row.takeId && !view.shotTakes?.some(set =>
@@ -222,14 +225,16 @@ export function resolvedEditorialPictureInputs(candidate: FrozenExportInput['can
   // change as inherently invisible.
   let shots = allShots;
   let scopedCandidate = candidate;
+  let isolatedCut = false;
   if (selectedIndex >= 0) {
     // A cut samples the original Shot and this resolved Take. Keep the
     // sequence clocks, and fall back for speech/captions that cross the cut.
-    if (sequence.subtitleCues?.length || sequence.subtitleViewport ||
+    if ((sequence.subtitleCues !== undefined && allShots.some(shot => shot.dialogues.length)) || sequence.subtitleViewport ||
         sequence.occurrences.some(row => row.dialogueOffsetMs !== undefined)) return;
     shots = [sources.find(shot => shot.id === sequence.occurrences[selectedIndex]!.shotId)!, resolved[selectedIndex]!];
     const complex = allShots.some(shot => shot.dialogues.length) || shots.some(shot => shot.camera || shot.audioClips.some(clip => clip.role !== 'sfx' && clip.role !== 'bgm') ||
-        shot.layers.some(layer => layer.source.kind !== 'asset' || layer.visualPlaceholder ||
+        shot.layers.some(layer => (layer.source.kind !== 'asset' &&
+          !(layer.source.kind === 'video' && decodedVideos?.has(layer.source.assetId))) || layer.visualPlaceholder ||
           layer.parentLayerId || layer.parentKeys?.length || layer.parentAttachment || layer.animationTimeLink ||
           layer.maskTargets?.length || layer.visualEffects || layer.effectStack?.length || layer.adjustment ||
           layer.pinWarp || layer.particleEmitter || layer.proceduralMotion || layer.contactMarks ||
@@ -246,13 +251,33 @@ export function resolvedEditorialPictureInputs(candidate: FrozenExportInput['can
     } else {
       const ids = new Set(shots.flatMap(shot =>
         collectExportPreparationMedia({ ...view, shots: [shot] }, undefined, undefined, [])
-          .filter(row => row.asset.kind === 'image').map(row => row.asset.id)));
-      const mediaManifest = candidate.mediaManifest.filter(row => row.kind !== 'image' || ids.has(row.assetId));
-      if ([...ids].some(id => !mediaManifest.some(row => row.assetId === id && row.kind === 'image'))) return;
+          .filter(row => row.asset.kind !== 'audio').map(row => row.asset.id)));
+      const mediaManifest = candidate.mediaManifest.filter(row => row.kind === 'audio' || ids.has(row.assetId));
+      if ([...ids].some(id => !mediaManifest.some(row => row.assetId === id && row.kind !== 'audio'))) return;
       scopedCandidate = { ...candidate, mediaManifest };
+      isolatedCut = !candidate.presentationId && !sequence.cameraCut &&
+        sequence.occurrences.every(row => !row.transitionIn && !row.exchange?.gap);
     }
   }
-  const visual = visualManifest({ ...scopedCandidate, project: view }, shots, fontEnvironment);
+  if (decodedVideos && selectedIndex >= 0) {
+    const videoIds = new Set(shots.flatMap(shot => shot.layers.flatMap(layer =>
+      layer.source.kind === 'video' ? [layer.source.assetId] : [])));
+    scopedCandidate = { ...scopedCandidate,
+      mediaManifest: scopedCandidate.mediaManifest.filter(row => row.kind !== 'video' || videoIds.has(row.assetId)) };
+  }
+  // planEditorialSegmentQualification binds the actual captions to each
+  // output range. An explicit empty track still suppresses native dialogue.
+  // A plain hard cut has no neighbours in its picture. The segment clock
+  // still carries the exact global and local times, trim, speed and direction.
+  const pictureSequence = { ...sequence,
+    ...(sequence.subtitleCues && { subtitleCues: [] }),
+    ...(isolatedCut && { occurrences: [sequence.occurrences[selectedIndex]!] }),
+  };
+  const localIds = isolatedCut && new Set(scopedCandidate.mediaManifest.map(row => row.assetId));
+  const pictureView = { ...view,
+    assets: localIds ? view.assets.filter(asset => asset.kind === 'audio' || localIds.has(asset.id)) : view.assets,
+    editorialSequences: view.editorialSequences?.map(row => row.id === sequence.id ? pictureSequence : row) };
+  const visual = visualManifest({ ...scopedCandidate, project: pictureView }, shots, fontEnvironment, false, decodedVideos);
   if (visual.reason) return;
   const protectedAudioAssets = new Set<string>();
   const projectPictureShot = (shot: Shot) => {
@@ -272,13 +297,14 @@ export function resolvedEditorialPictureInputs(candidate: FrozenExportInput['can
       }) };
   };
   const pictureShots = shots.map(projectPictureShot);
-  const sequenceInputs = { ...sequence, range: undefined, occurrences: sequence.occurrences.map(row => ({
+  const sequenceInputs = { ...pictureSequence, range: undefined, occurrences: pictureSequence.occurrences.map(row => ({
     ...row, takeId: undefined,
     // The selection receipt controls later explicit transaction reversal,
     // not drawing. The actual changed source/Take and clock remain bound.
     ...(selectedIndex >= 0 ? { cueRetimeSelection: undefined } : {}),
   })) };
   return [visual.common, pictureShots, sequenceInputs,
+    ...(sequence.subtitleCues ? [visual.fontSession] : []),
     view.assets.filter(asset => protectedAudioAssets.has(asset.id)),
     stableFrozenMediaManifest(scopedCandidate).filter(row => protectedAudioAssets.has(row.assetId)),
     candidate.dialogueSilence, candidate.presentationId, candidate.cameraMode, candidate.audioBus, candidate.mutedRoles];

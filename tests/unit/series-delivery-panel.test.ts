@@ -395,6 +395,8 @@ it.each(['series', 'queue'] as const)('opens only the verified pending sample’
   const originalAppearance = { projectRoot: rootPath, projectId, savedAt, savedModel: 'c'.repeat(64), episodeId: crypto.randomUUID(),
     sequenceId, occurrenceId, shotId, takeId: crypto.randomUUID(), startMs: 500, endMs: 1000, sourceInMs: 0, sourceOutMs: 500 };
   const temporaryDecision = { originalAppearance, sampleTakeId, sampleTakeName: sample.takeName, reason: sample.reason };
+  const reviewScene = { ...originalAppearance, occurrenceId: crypto.randomUUID(), startMs: 0, endMs: 500,
+    reviewPosition: { sequenceTimeMs: 250, sourceTimeMs: 250 } };
   let state: 'verified' | 'dirty' | 'missing' | 'wrong' = 'verified';
   const request = vi.fn(async (action: SeriesDeliveryAction) => {
     if (action.kind === 'status') return { ok: true, value: { items: [row] } };
@@ -404,6 +406,17 @@ it.each(['series', 'queue'] as const)('opens only the verified pending sample’
       handback: { savedProject: { status: 'frozen-version', editorHasUnsavedChanges: state === 'dirty' }, disposition: 'rough-cut',
         file: state === 'missing' ? 'missing' : 'original-verified', audioTrack: 'recorded-present', listening: 'unverified',
         unresolvedAnchors: 'not-certified',
+        frozenCoverage: { status: 'frozen', capturedAt: savedAt, revision: 0, attempts: 1, coverage: {
+          wholeFilm: 'not-certified', evidence: 'director-declared-with-media-probe', expectedFrames: 24, recordedFrames: 24,
+          fps: 24, rangeTotal: 1, rangeOffset: 0, recordVersion: 1, occurrences: [], ranges: [{
+            status: 'bound', sound: 'unverified', declaration: { occurrenceId: reviewScene.occurrenceId,
+              note: '再看一下起步', disposition: 'unresolved', startFrame: 6, endFrame: 9,
+              pictureViewed: true, soundListened: false, subtitlesChecked: false, cutsChecked: false },
+            position: { occurrenceId: reviewScene.occurrenceId, shotId, takeId: reviewScene.takeId, role: 'single',
+              frameIndex: 6, outputFrameMs: 250, ...reviewScene.reviewPosition },
+          }],
+        } },
+        reviewTargets: [{ rangeIndex: 0, scene: state === 'wrong' ? { ...reviewScene, occurrenceId } : reviewScene }],
         // Even an inconsistent stale caller receipt cannot offer a locator.
         temporaryDecision: state === 'wrong' ? { ...temporaryDecision, originalAppearance: { ...originalAppearance, projectId: crypto.randomUUID() } } : temporaryDecision },
     } });
@@ -425,12 +438,15 @@ it.each(['series', 'queue'] as const)('opens only the verified pending sample’
     expect(onOpenScene).toHaveBeenCalledExactlyOnceWith(originalAppearance);
     if (entry === 'queue') expect(onClose).toHaveBeenCalledTimes(1);
     expect(originalAppearance.takeId).not.toBe(sampleTakeId);
+    await click('回看第 7 帧');
+    expect(onOpenScene).toHaveBeenLastCalledWith(reviewScene);
     for (const next of ['dirty', 'missing', 'wrong'] as const) {
       state = next;
       await click('核对本集交回');
       expect(button('回到原出镜并暂停（不选版）')).toBeUndefined();
+      expect(button('回看第 7 帧')).toBeUndefined();
     }
-    expect(onOpenScene).toHaveBeenCalledTimes(1);
+    expect(onOpenScene).toHaveBeenCalledTimes(2);
     expect(request.mock.calls.every(([command]) => command.kind === 'status' || command.kind === 'inspect-artifact')).toBe(true);
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

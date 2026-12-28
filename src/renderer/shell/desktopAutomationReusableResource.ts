@@ -90,11 +90,12 @@ export function applyDesktopReusableResource(project: Project, command: Edit) {
     case 'recipe.delete':
       return { project: deleteActionRecipe(project, command.recipeId), value: { recipeId: command.recipeId } };
     case 'shot-template.save': {
-      const next = shots.saveShotTemplate(project, command.shotId, { name: command.title,
+      const staged = command.staging && shots.saveStagingTemplate(project, command.shotId, command.title, command.staging);
+      const next = staged?.project ?? shots.saveShotTemplate(project, command.shotId, { name: command.title,
         includeNonDialogueAudio: command.includeNonDialogueAudio });
       const entry = next.shotTemplates?.at(-1);
       if (!entry) throw new Error('The saved Shot template could not be resolved.');
-      return { project: next, value: { templateId: entry.id, shotId: command.shotId, title: entry.name } };
+      return { project: next, value: { templateId: entry.id, shotId: command.shotId, title: entry.name, ...(staged && { staging: staged.staging }) } };
     }
     case 'shot-template.save-many': {
       let candidate = project;

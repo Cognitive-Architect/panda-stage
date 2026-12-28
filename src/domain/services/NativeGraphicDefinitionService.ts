@@ -15,6 +15,8 @@ import {
 } from '../evaluate-fla-graphic';
 import {
   cloneFlaEditableShapeRegion,
+  storeEditedInstanceDrawings,
+  resolveInstanceDrawings,
   computeFlaShapeRegionBounds,
   transformCommands,
   unionFlaShapeRegionBounds,
@@ -92,7 +94,15 @@ interface ResolvedBitmapLeaf {
   readonly clipPaths: readonly ResolvedLeafClipPath[];
 }
 
-type ResolvedContentLeaf = ResolvedVectorLeaf | ResolvedBitmapLeaf;
+// An imported, untouched Shape already has an independent vector drawing.
+// Retain that drawing until the creator edits it, just like the source instance.
+interface ResolvedSvgLeaf extends Omit<ResolvedVectorLeaf, 'regions' | 'residueStrokes' | 'defsSvg'> {
+  readonly fallbackAssetId: string;
+  readonly coveragePathData?: string[];
+  readonly coverageZeroAlphaColors?: (string | null)[];
+}
+
+type ResolvedContentLeaf = ResolvedVectorLeaf | ResolvedSvgLeaf | ResolvedBitmapLeaf;
 
 export interface CreateNativeGraphicInput {
   /** Shot that owns the Layer instance the selection was made on. */
@@ -279,6 +289,7 @@ function leafContentRect(leaf: ResolvedContentLeaf): { x: number; y: number; wid
     if (leaf.width <= 0 || leaf.height <= 0) return null;
     return { x: 0, y: 0, width: leaf.width, height: leaf.height };
   }
+  if ('fallbackAssetId' in leaf) return leaf.baseViewBox;
   const bounds = unionFlaShapeRegionBounds(leaf.regions, leaf.residueStrokes);
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
   // `leaf.worldTransform` is already the content's visual matrix (the viewBox
@@ -464,6 +475,22 @@ function collectContentLeaves(input: {
       });
       return;
     }
+    if (isFlaGraphicEditableSubtreeShapeNode(source) && source.fallbackAssetId && source.fallbackViewBox &&
+        input.project.assets.some(asset => asset.id === source.fallbackAssetId &&
+          asset.kind === 'image' && asset.mimeType === 'image/svg+xml')) {
+      leaves.push({
+        kind: 'vector',
+        label: labelOfNode(node),
+        worldTransform: authoredLeafTransform(node),
+        baseViewBox: { ...source.fallbackViewBox },
+        fallbackAssetId: source.fallbackAssetId,
+        ...(source.coveragePathData ? { coveragePathData: source.coveragePathData } : {}),
+        ...(source.coverageZeroAlphaColors ? { coverageZeroAlphaColors: source.coverageZeroAlphaColors } : {}),
+        clipPaths: inheritedLeafClipPaths({ nodesByPath, node }),
+        ...(source.blendMode ? { blendMode: source.blendMode } : {}),
+      });
+      return;
+    }
     if (source.type === 'bitmap') {
       if (!source.assetId) {
         throw new LayerServiceError(
@@ -623,19 +650,27 @@ function buildNativeNodeFromLeaf(
       },
     };
   }
+  const node: FlaGraphicStructureNode = {
+    type: 'opaque',
+    id,
+    authored: 'native',
+    drawOrder,
+    localTransform: finiteMatrix(localTransform),
+    opaqueKind: 'shape',
+    fallbackScope: 'subtree',
+    fallbackViewBox: { ...leaf.baseViewBox },
+    ...(clipPaths ? { clipPaths } : {}),
+    ...(leaf.blendMode ? { blendMode: leaf.blendMode } : {}),
+  };
+  if ('fallbackAssetId' in leaf) {
+    return { node: {
+      ...node, fallbackAssetId: leaf.fallbackAssetId,
+      ...(leaf.coveragePathData ? { coveragePathData: [...leaf.coveragePathData] } : {}),
+      ...(leaf.coverageZeroAlphaColors ? { coverageZeroAlphaColors: [...leaf.coverageZeroAlphaColors] } : {}),
+    } };
+  }
   return {
-    node: {
-      type: 'opaque',
-      id,
-      authored: 'native',
-      drawOrder,
-      localTransform: finiteMatrix(localTransform),
-      opaqueKind: 'shape',
-      fallbackScope: 'subtree',
-      fallbackViewBox: { ...leaf.baseViewBox },
-      ...(clipPaths ? { clipPaths } : {}),
-      ...(leaf.blendMode ? { blendMode: leaf.blendMode } : {}),
-    },
+    node,
     shapeOverride: {
       baseViewBox: { ...leaf.baseViewBox },
       regions: leaf.regions.map(cloneRegion),
@@ -926,15 +961,30 @@ export function createNativeGraphicFromSvgPlan(project: Project, plan: NativeSvg
   const structure = definition.structure!;
   const frame = structure.frames[0]!;
   const byPath: Record<string, FlaGraphicShapeNodeOverride> = {};
-  const nodes = plan.shapes.map((shape, drawOrder) => {
+  const nodes: FlaGraphicStructureNode[] = [];
+  const groups = new Map<number, Extract<FlaGraphicStructureNode, { type: 'group' }>>();
+  for (const shape of plan.shapes) {
+    const path: string[] = [];
+    let siblings = nodes;
+    for (const group of shape.groups ?? []) {
+      let parent = groups.get(group.key);
+      if (!parent) {
+        parent = { type: 'group', id: newNativeNodeId(createId), authored: 'native', groupId: group.label,
+          localTransform: finiteMatrix(group.matrix), drawOrder: siblings.length, children: [] };
+        siblings.push(parent);
+        groups.set(group.key, parent);
+      }
+      path.push(parent.id);
+      siblings = parent.children;
+    }
     const id = newNativeNodeId(createId);
     const region = shape.region;
     const baseViewBox = { ...region.bounds, width: Math.max(1, region.bounds.width), height: Math.max(1, region.bounds.height) };
     const built = buildNativeNodeFromLeaf({ kind: 'vector', label: shape.label, worldTransform: shape.matrix,
-      baseViewBox, regions: [region], residueStrokes: [], clipPaths: [] }, id, drawOrder, shape.matrix, IDENTITY_MATRIX);
-    byPath[JSON.stringify([id])] = built.shapeOverride!;
-    return built.node;
-  });
+      baseViewBox, regions: [region], residueStrokes: [], clipPaths: [] }, id, siblings.length, shape.localMatrix ?? shape.matrix, IDENTITY_MATRIX);
+    byPath[JSON.stringify([...path, id])] = built.shapeOverride!;
+    siblings.push(built.node);
+  }
   const next = FlaGraphicStructureSchema.parse({ ...structure, frames: [{ ...frame, layers: [{ ...frame.layers[0], nodes }] }] });
   return { ...created, project: commitNativeStructure(created.project, created.animationId, next, { '0': byPath }) };
 }
@@ -1414,10 +1464,11 @@ function pruneRemovedPathsFromLayers(
         else delete nextLayer.flaGraphicInstanceTransformOverrides;
       }
     }
-    if (layer.flaGraphicInstanceShapeOverrides) {
+    const drawings = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
+    if (drawings) {
       let shapeChanged = false;
       const nextShape: NonNullable<typeof layer.flaGraphicInstanceShapeOverrides> = {};
-      for (const [frameKey, frameMap] of Object.entries(layer.flaGraphicInstanceShapeOverrides)) {
+      for (const [frameKey, frameMap] of Object.entries(drawings)) {
         const kept: (typeof frameMap) = {};
         for (const [overrideKey, override] of Object.entries(frameMap)) {
           if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = override;
@@ -1427,7 +1478,7 @@ function pruneRemovedPathsFromLayers(
       }
       if (shapeChanged) {
         layerChanged = true;
-        if (Object.keys(nextShape).length > 0) nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
+        if (Object.keys(nextShape).length > 0) nextLayer.flaGraphicInstanceShapeOverrides = storeEditedInstanceDrawings(layer.flaGraphicInstanceShapeOverrides, nextShape);
         else delete nextLayer.flaGraphicInstanceShapeOverrides;
       }
     }
@@ -1814,22 +1865,23 @@ function pruneReplacedPathInstanceOverrides(
     if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
       return layer;
     }
-    const shapeFrame = layer.flaGraphicInstanceShapeOverrides?.[frameKey];
+    const drawings = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
+    const shapeFrame = drawings?.[frameKey];
     const textFrame = layer.flaGraphicInstanceTextOverrides?.[frameKey];
     const hasShapeEdit = Boolean(shapeFrame && Object.keys(shapeFrame).some(matchesPath));
     const hasTextEdit = Boolean(textFrame && Object.keys(textFrame).some(matchesPath));
     if (!hasShapeEdit && !hasTextEdit) return layer;
     const nextLayer = { ...layer };
-    if (hasShapeEdit && layer.flaGraphicInstanceShapeOverrides) {
+    if (hasShapeEdit && drawings) {
       const nextFrame = { ...shapeFrame };
       for (const key of Object.keys(shapeFrame!)) {
         if (matchesPath(key)) delete nextFrame[key];
       }
-      const nextShape = { ...layer.flaGraphicInstanceShapeOverrides };
+      const nextShape = { ...drawings };
       if (Object.keys(nextFrame).length > 0) nextShape[frameKey] = nextFrame;
       else delete nextShape[frameKey];
       if (Object.keys(nextShape).length > 0) {
-        nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
+        nextLayer.flaGraphicInstanceShapeOverrides = storeEditedInstanceDrawings(layer.flaGraphicInstanceShapeOverrides, nextShape);
       } else {
         delete nextLayer.flaGraphicInstanceShapeOverrides;
       }
@@ -2278,10 +2330,11 @@ function pruneFrameOrdinalOverridesFromLayers(
       if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
       else delete nextLayer.flaGraphicInstanceTransformOverrides;
     }
-    const shape = pruneFrameMap(layer.flaGraphicInstanceShapeOverrides);
-    if (shape !== layer.flaGraphicInstanceShapeOverrides) {
+    const drawings = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
+    const shape = pruneFrameMap(drawings);
+    if (shape !== drawings) {
       layerChanged = true;
-      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
+      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = storeEditedInstanceDrawings(layer.flaGraphicInstanceShapeOverrides, shape);
       else delete nextLayer.flaGraphicInstanceShapeOverrides;
     }
     const text = pruneFrameMap(layer.flaGraphicInstanceTextOverrides);
@@ -2740,10 +2793,11 @@ function remapFrameOrdinalOverridesFromLayers(
       if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
       else delete nextLayer.flaGraphicInstanceTransformOverrides;
     }
-    const shape = remapMap(layer.flaGraphicInstanceShapeOverrides);
-    if (shape !== layer.flaGraphicInstanceShapeOverrides) {
+    const drawings = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
+    const shape = remapMap(drawings);
+    if (shape !== drawings) {
       layerChanged = true;
-      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
+      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = storeEditedInstanceDrawings(layer.flaGraphicInstanceShapeOverrides, shape);
       else delete nextLayer.flaGraphicInstanceShapeOverrides;
     }
     const text = remapMap(layer.flaGraphicInstanceTextOverrides);
@@ -3592,10 +3646,11 @@ function remapInstanceOverridePaths(
       if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
       else delete nextLayer.flaGraphicInstanceTransformOverrides;
     }
-    const shape = remapFrameMaps(layer.flaGraphicInstanceShapeOverrides);
-    if (shape !== layer.flaGraphicInstanceShapeOverrides) {
+    const drawings = resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides);
+    const shape = remapFrameMaps(drawings);
+    if (shape !== drawings) {
       layerChanged = true;
-      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
+      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = storeEditedInstanceDrawings(layer.flaGraphicInstanceShapeOverrides, shape);
       else delete nextLayer.flaGraphicInstanceShapeOverrides;
     }
     const text = remapFrameMaps(layer.flaGraphicInstanceTextOverrides);
@@ -3840,7 +3895,7 @@ export function ungroupNativeGraphicNode(
       ) {
         continue;
       }
-      const instanceFrame = candidate.flaGraphicInstanceShapeOverrides?.[frameKey];
+      const instanceFrame = resolveInstanceDrawings(candidate.flaGraphicInstanceShapeOverrides)?.[frameKey];
       if (!instanceFrame) continue;
       for (const child of group.children) {
         const childOverrideKey = JSON.stringify([groupId, child.id]);
