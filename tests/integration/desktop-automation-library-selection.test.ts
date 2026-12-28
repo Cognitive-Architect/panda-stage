@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -1098,16 +1098,23 @@ it('retries a failed or evicted exact resume without releasing a live changed fr
   }
 }, 30_000);
 
-it('resumes the exact in-flight board candidate after the CLI exits without redoing the visible first card', async () => {
+it.each(['healthy', 'missing', 'changed', 'missing-pending'] as const)(
+  'resumes the exact in-flight board candidate after the CLI exits without redoing the first card (%s)', async imageState => {
+  const incomplete = imageState === 'healthy' || imageState === 'missing-pending';
+  const missing = imageState === 'missing' || imageState === 'missing-pending';
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-board-resume-'));
   const service = inspector();
   const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const rendered = { pngBytes: bytes, width: 3, height: 3, pixelCount: 9 };
+  const rasterize = vi.fn(async () => rendered);
+  if (imageState === 'missing-pending') rasterize.mockResolvedValueOnce(rendered).mockResolvedValueOnce(rendered)
+    .mockRejectedValueOnce(Error('Temporary third candidate raster failure'));
   const snapshots = new FlaStaticSnapshotRenderSession({
     sourceLookup: { getSource: id => {
       const session = service.getSession(id);
       return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
     } },
-    rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }),
+    rasterizer: { rasterize,
       cancel: () => false, close: () => undefined },
   });
   const jobs = createDesktopFlaInspectionJobs(service, snapshots);
@@ -1128,7 +1135,7 @@ it('resumes the exact in-flight board candidate after the CLI exits without redo
     const run = await desktopAutomationSocket(connection);
     const search = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
     const first = search.data.candidates[0].nextCommand.params;
-    const candidates = [first, { ...first, libraryItemName: '甲/背面' }, { ...first, libraryItemName: '<missing>' }];
+    const candidates = [first, { ...first, libraryItemName: '甲/背面' }, { ...first, libraryItemName: imageState === 'healthy' ? '<missing>' : '道具/空闲' }];
     const inspect = service.inspectSource.bind(service);
     const checking = vi.spyOn(service, 'inspectSource').mockImplementationOnce(inspect).mockImplementationOnce(async (...args) => {
       await blocked;
@@ -1143,10 +1150,11 @@ it('resumes the exact in-flight board candidate after the CLI exits without redo
       const pending = path.join(folder, 'remaining.json');
       const html = await readFile(path.join(folder, 'index.html'), 'utf8');
       expect(html).toContain('src="01.png"');
-      const remaining = JSON.parse(await readFile(pending, 'utf8'));
+      const checkpointText = await readFile(pending, 'utf8');
+      const remaining = JSON.parse(checkpointText);
       expect(remaining.candidates).toEqual(candidates.slice(1));
       expect(remaining.resume[0]).toMatchObject({ id: expect.any(String), sourceVersion: expect.stringMatching(/:sha256:[0-9a-f]{64}$/u) });
-      return { pending, folder, html, resume: remaining.resume[0] };
+      return { pending, folder, html, checkpointText, resume: remaining.resume[0] };
     }, { timeout: 10_000 });
     const before = (await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items[0];
     await shelf.run(dir, { type: 'edit', id: before.id, change: { decision: 'locked', approved: true, note: '原选片理由' } }, 'director');
@@ -1164,32 +1172,179 @@ it('resumes the exact in-flight board candidate after the CLI exits without redo
     // A crash after the checkpoint rename but before the HTML rename must
     // restore completed cards without inspecting them again.
     await writeFile(path.join(original.folder, 'index.html'), original.html.replace('src="01.png"', 'src="not-published.png"'));
+    const savedImagePath = path.join(original.folder, '01.png');
+    const changedImage = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 128) });
+    if (missing) await rm(savedImagePath);
+    if (imageState === 'changed') await writeFile(savedImagePath, changedImage);
     const resumed = promisify(execFile)(process.execPath, [...base, '--params-file', original.pending])
       .catch((error: { stdout: string }) => error);
     await vi.waitFor(() => expect(starts.mock.calls.length).toBeGreaterThan(beforeResume), { timeout: 10_000 });
+    // Before a resumed native start can settle, the old path must already
+    // be repair-only and its continuation must own the exact durable IDs.
+    const repairCheckpoint = JSON.parse(await readFile(original.pending, 'utf8'));
+    expect(repairCheckpoint).toMatchObject({ candidates: [], resume: [],
+      checkpointItems: JSON.parse(original.checkpointText).checkpointItems,
+      repairOnly: { remainingPath: expect.any(String) } });
+    const supplement = JSON.parse(await readFile(repairCheckpoint.repairOnly.remainingPath, 'utf8'));
+    expect(supplement.candidates).toEqual(candidates.slice(1));
+    expect(supplement.resume[0]).toEqual(original.resume);
     release();
     const result = JSON.parse((await resumed).stdout).data;
     expect(result.items).toMatchObject([{ status: 'completed', nextCommand: { params: candidates[1] } },
-      { status: 'failed', nextCommand: { params: candidates[2] } }]);
-    expect(checking).toHaveBeenCalledTimes(3);
+      { status: incomplete ? 'failed' : 'completed', nextCommand: { params: candidates[2] } }]);
+    if (imageState === 'healthy') expect(checking).toHaveBeenCalledTimes(3);
     const cards = (await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items;
-    expect(cards).toHaveLength(2);
-    expect(cards.find((item: { id: string }) => item.id === before.id)).toMatchObject({ decision: 'locked', note: '原选片理由' });
-    expect(await readFile(path.join(original.folder, 'index.html'), 'utf8')).toBe(original.html);
-    expect(await readFile(path.join(original.folder, '01.png'))).toEqual(Buffer.from(bytes));
+    expect(cards).toHaveLength(incomplete ? 2 : 3);
+    expect(cards.find((item: { id: string }) => item.id === before.id)).toMatchObject({ decision: 'locked', approved: true, approvedBy: 'director', note: '原选片理由' });
+    if (imageState === 'healthy') {
+      expect(await readFile(path.join(original.folder, 'index.html'), 'utf8')).toBe(original.html);
+      expect(await readFile(savedImagePath)).toEqual(Buffer.from(bytes));
+      expect(result).not.toHaveProperty('priorBoard');
+    } else {
+      expect(result).toMatchObject({ allSucceeded: false, priorBoard: {
+        boardPath: path.join(original.folder, 'index.html'), remainingPath: original.pending,
+        repairRequired: [{ number: '01', reason: expect.any(String) }],
+      } });
+      if (incomplete) expect(result.remainingPath).toEqual(expect.any(String));
+      else expect(result).not.toHaveProperty('remainingPath');
+      const priorHtml = await readFile(path.join(original.folder, 'index.html'), 'utf8');
+      expect(priorHtml).toContain('已保存图像待修');
+      expect(priorHtml).not.toContain('src="01.png"');
+      if (missing) await expect(readFile(savedImagePath)).rejects.toMatchObject({ code: 'ENOENT' });
+      else expect(await readFile(savedImagePath)).toEqual(Buffer.from(changedImage));
+      const repair = JSON.parse(await readFile(result.priorBoard.remainingPath, 'utf8'));
+      expect(repair).toMatchObject({ candidates: [], resume: [], repairOnly: { boardPath: result.boardPath },
+        checkpointItems: JSON.parse(original.checkpointText).checkpointItems });
+      if (incomplete) expect(repair.repairOnly.remainingPath).toBe(result.remainingPath);
+      else {
+        expect(repair.repairOnly.remainingPath).toBe(path.join(path.dirname(result.boardPath), 'remaining.json'));
+        expect(JSON.parse(await readFile(repair.repairOnly.remainingPath, 'utf8'))).toMatchObject({
+          supplemental: true, settled: true, candidates: [], resume: [],
+          checkpointItems: [
+            { number: '01', status: 'completed', imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+            { number: '02', status: 'completed', imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+          ],
+        });
+      }
+      // The exact recovery path returned to the director, after B and C
+      // succeeded and the native job was released, repairs A only.
+      const nativeStarts = starts.mock.calls.length, parserStarts = checking.mock.calls.length;
+      await writeFile(savedImagePath, bytes);
+      const healed = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+        .catch((error: { stdout: string }) => error);
+      expect(JSON.parse(healed.stdout).data).toMatchObject({ repairOnly: true, allSucceeded: !incomplete,
+        boardPath: path.join(original.folder, 'index.html'), continuation: { boardPath: result.boardPath,
+          status: incomplete ? 'pending' : 'complete', ...(incomplete ? { remainingPath: result.remainingPath } : {}) } });
+      expect(starts.mock.calls).toHaveLength(nativeStarts);
+      expect(checking.mock.calls).toHaveLength(parserStarts);
+      expect((await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items).toEqual(cards);
+      expect(await readFile(path.join(original.folder, 'index.html'), 'utf8')).toBe(original.html);
+      if (incomplete) {
+        expect(JSON.parse(healed.stdout).data.remainingPath).toBe(result.remainingPath);
+        // The continued board's exact directory, not merely a reused name,
+        // owns its still-failed candidate. Substituting a look-alike must
+        // not produce a runnable continuation or a successful receipt.
+        const directory = path.dirname(result.remainingPath), moved = directory + '-displaced';
+        const content = await readFile(result.remainingPath);
+        await rename(directory, moved);
+        try {
+          await mkdir(directory);
+          await writeFile(result.remainingPath, content);
+          const stale = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+            .catch((error: { stdout: string }) => error);
+          const unavailable = JSON.parse(stale.stdout).data;
+          expect(unavailable).toMatchObject({ repairOnly: true, allSucceeded: false,
+            continuation: { boardPath: result.boardPath, status: 'unavailable' } });
+          expect(unavailable).not.toHaveProperty('remainingPath');
+          expect(starts.mock.calls).toHaveLength(nativeStarts);
+        } finally { await rm(directory, { recursive: true, force: true }); await rename(moved, directory); }
+        const restored = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+          .catch((error: { stdout: string }) => error);
+        expect(JSON.parse(restored.stdout).data).toMatchObject({ allSucceeded: false, remainingPath: result.remainingPath,
+          continuation: { status: 'pending' } });
+        expect(starts.mock.calls).toHaveLength(nativeStarts);
+        // The failed third candidate now succeeds via B's executable todo,
+        // creating C. Reopening B and then A must follow that completed
+        // locator chain without dispatching or losing the earlier link.
+        const continued = await promisify(execFile)(process.execPath, [...base, '--params-file', result.remainingPath]);
+        const finalBoard = JSON.parse(continued.stdout).data;
+        expect(finalBoard).toMatchObject({ allSucceeded: true,
+          items: [{ status: 'completed', nextCommand: { params: candidates[2] } }] });
+        const afterContinuationStarts = starts.mock.calls.length;
+        const reopenedB = await promisify(execFile)(process.execPath, [...base, '--params-file', result.remainingPath]);
+        expect(JSON.parse(reopenedB.stdout).data).toMatchObject({ repairOnly: true, allSucceeded: true,
+          continuation: { status: 'complete', boardPath: finalBoard.boardPath } });
+        const reopenedA = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath]);
+        expect(JSON.parse(reopenedA.stdout).data).toMatchObject({ repairOnly: true, allSucceeded: true,
+          continuation: { status: 'complete', boardPath: finalBoard.boardPath } });
+        expect(starts.mock.calls).toHaveLength(afterContinuationStarts);
+        const finalCards = (await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items;
+        expect(finalCards).toHaveLength(3);
+        expect(finalCards.find((item: { id: string }) => item.id === before.id)).toMatchObject({ decision: 'locked', approved: true, approvedBy: 'director', note: '原选片理由' });
+      }
+      if (!incomplete) {
+        // A formerly complete supplement can lose an old PNG later. Its
+        // retained terminal receipt is still a hash-checked repair path,
+        // not an unconditional success and never a native request.
+        const finalImage = path.join(path.dirname(result.boardPath), '01.png');
+        const originalBytes = await readFile(finalImage);
+        if (missing) await rm(finalImage);
+        else await writeFile(finalImage, changedImage);
+        const broken = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath])
+          .catch((error: { stdout: string }) => error);
+        expect(JSON.parse(broken.stdout).data).toMatchObject({ allSucceeded: false,
+          remainingPath: repair.repairOnly.remainingPath,
+          continuation: { boardPath: result.boardPath, remainingPath: repair.repairOnly.remainingPath, status: 'repair-required' } });
+        const brokenSupplement = await promisify(execFile)(process.execPath, [...base, '--params-file', repair.repairOnly.remainingPath])
+          .catch((error: { stdout: string }) => error);
+        expect(JSON.parse(brokenSupplement.stdout).data).toMatchObject({ allSucceeded: false,
+          repairRequired: [{ number: '01', reason: expect.any(String) }] });
+        expect(await readFile(result.boardPath, 'utf8')).not.toContain('src="01.png"');
+        await writeFile(finalImage, originalBytes);
+        const restoredSupplement = await promisify(execFile)(process.execPath, [...base, '--params-file', repair.repairOnly.remainingPath]);
+        expect(JSON.parse(restoredSupplement.stdout).data).toMatchObject({ allSucceeded: true });
+        expect(await readFile(result.boardPath, 'utf8')).toContain('src="01.png"');
+        const restoredPrior = await promisify(execFile)(process.execPath, [...base, '--params-file', result.priorBoard.remainingPath]);
+        expect(JSON.parse(restoredPrior.stdout).data).toMatchObject({ allSucceeded: true, continuation: { status: 'complete' } });
+        expect(starts.mock.calls).toHaveLength(nativeStarts);
+        expect(checking.mock.calls).toHaveLength(parserStarts);
+        expect((await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items).toEqual(cards);
+      }
+      expect(JSON.parse(await readFile(original.pending, 'utf8'))).toMatchObject({ candidates: [], resume: [] });
+    }
+    if (imageState === 'healthy') expect(JSON.parse(await readFile(original.pending, 'utf8'))).toMatchObject({
+      candidates: [], resume: [], checkpointItems: JSON.parse(original.checkpointText).checkpointItems,
+      repairOnly: { boardPath: result.boardPath, remainingPath: result.remainingPath },
+    });
     // Simulate the final publication window: no candidates remain, but the
     // previous page has not yet published the saved last card.
     const lastFolder = await mkdtemp(path.join(dir, 'panda-board-'));
     const lastPending = path.join(lastFolder, 'remaining.json');
-    const savedCheckpoint = JSON.parse(await readFile(original.pending, 'utf8'));
-    await writeFile(path.join(lastFolder, '01.png'), await readFile(path.join(original.folder, '01.png')));
+    const savedCheckpoint = JSON.parse(original.checkpointText);
+    const startsBeforeFinalRepair = checking.mock.calls.length;
+    const finalImage = path.join(lastFolder, '01.png');
+    if (imageState === 'healthy') await writeFile(finalImage, bytes);
+    if (imageState === 'changed') await writeFile(finalImage, changedImage);
     await writeFile(lastPending, JSON.stringify({ progress: true, candidates: [], resume: [],
       checkpointItems: [savedCheckpoint.checkpointItems[0]] }));
+    if (imageState !== 'healthy') {
+      const damagedLast = await promisify(execFile)(process.execPath, [...base, '--params-file', lastPending])
+        .catch((error: { stdout: string }) => error);
+      expect(JSON.parse(damagedLast.stdout).data).toMatchObject({
+        boardPath: path.join(lastFolder, 'index.html'), remainingPath: lastPending, allSucceeded: false,
+        items: [{ number: '01', status: 'failed', repairRequired: true }],
+      });
+      expect(await readdir(lastFolder)).toContain('remaining.json');
+      expect(await readFile(path.join(lastFolder, 'index.html'), 'utf8')).not.toContain('src="01.png"');
+      // Only the exact retained image can restore that saved result. The
+      // failed publication never silently reselects or re-inspects the actor.
+      await writeFile(finalImage, bytes);
+    }
     const last = await promisify(execFile)(process.execPath, [...base, '--params-file', lastPending]);
     expect(JSON.parse(last.stdout).data).toMatchObject({ boardPath: path.join(lastFolder, 'index.html'), allSucceeded: true });
     expect(await readFile(path.join(lastFolder, 'index.html'), 'utf8')).toContain('src="01.png"');
     expect(await readdir(lastFolder)).not.toContain('remaining.json');
-    expect(checking).toHaveBeenCalledTimes(3);
+    expect(checking.mock.calls).toHaveLength(startsBeforeFinalRepair);
     // Adopt one actual candidate, then lose the CLI receipt after the formal
     // save. Reopen the project and recover its exact, caller-reserved layer.
     const inspectCandidate = async () => {
