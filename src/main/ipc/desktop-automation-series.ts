@@ -38,6 +38,7 @@ import { createSavedProjectAssetGraph } from '../services/saved-project-asset-gr
 import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
 import { openingShotFacts, observePairContinuity, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
+import { bindSavedArsenalResultDirectory } from '../services/arsenal-storage';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
 import { assemblyHash, compareAssembly, inspectSavedAssembly, locateSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
 import { matchingCharacterBindings } from './desktop-automation-series-identity';
@@ -614,6 +615,7 @@ function statusOf(resource: Resource): Resource['status'] {
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill' | 'readSavedFrameWindow' | 'readSavedSoundtrack'>>;
+  resourceLibrary?: Pick<LocalResourceLibraryService, 'readKnownEntries'>;
   exportUsesJobId?: (jobId: string) => boolean;
   performanceDeliveryEvidence?: import('../services/ExportQueue').ExportQueue['performanceDeliveryEvidence'];
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
@@ -629,7 +631,17 @@ export function createDesktopAutomationSeries(options: {
 } {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
-  const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, options.userData);
+  const libraryProjects = new ProjectService();
+  const library = options.resourceLibrary ?? {
+    readKnownEntries: async (filters: Parameters<LocalResourceLibraryService['readKnownEntries']>[0]) => {
+      const selection = new LocalResourceLibraryService(libraryProjects, undefined, undefined, undefined, options.userData);
+      const directory = await selection.knownDirectory();
+      if (!directory) return { entries: [], assertCurrent() {} };
+      const resolve = await bindSavedArsenalResultDirectory(options.userData, directory);
+      const reader = new LocalResourceLibraryService(libraryProjects, undefined, undefined, undefined, options.userData, resolve);
+      return reader.readKnownEntries(filters);
+    },
+  };
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
   const styleBackupFile = path.join(options.userData, 'creative-studio-continuity-style-backups.json');
   let tail: Promise<unknown> = Promise.resolve();
@@ -997,11 +1009,15 @@ export function createDesktopAutomationSeries(options: {
         }
         return ok({ status: prior.status, historicalEvidenceRetained: true });
       }
-      const directory = await library.knownDirectory();
-      const entries = directory ? await library.list(directory, { includeRetired: true }).catch(() => []) : [];
-      const lookup = (id: string, versionId: string) => {
-        const entry = entries.find(row => row.id === id && row.versions.some(version => version.id === versionId));
-        return !entry ? 'unknown' as const : entry.retired ? 'retired' as const : 'available' as const;
+      const readLibraryLookup = async () => {
+        const read = await library.readKnownEntries({ includeRetired: true }).catch(() => ({ entries: [], assertCurrent() {} }));
+        return {
+          assertCurrent: read.assertCurrent,
+          lookup: (id: string, versionId: string) => {
+            const entry = read.entries.find(row => row.id === id && row.versions.some(version => version.id === versionId));
+            return !entry ? 'unknown' as const : entry.retired ? 'retired' as const : 'available' as const;
+          },
+        };
       };
       const readPinned = async (episode: Episode) => {
         const root = await realpath(episode.projectRoot).catch(() => undefined);
@@ -1035,8 +1051,6 @@ export function createDesktopAutomationSeries(options: {
             prior.originalHand.sha256 !== original.sha256 || prior.originalHand.keyDigest !== assemblyHash(key))
           return reject('原借手换件已被手工修改；保留现有手修，不自动回填。');
         const sourceRights = readImageSourceEvidence(current.project, replacement.id, 'project-use');
-        if (sourceRights.library && lookup(sourceRights.library.entryId, sourceRights.library.versionId) !== 'available')
-          return reject('正式手势关联的资源库版本已退役或无法核对，未采用。');
         const guard = { selection: prior.selection, attachmentEventId: key.id, originalAssetId: original.id,
           replacementAssetId: replacement.id, originalSha256: original.sha256, replacementSha256: replacement.sha256 };
         let plan: ReturnType<typeof planAssemblyHandRepair>;
@@ -1049,11 +1063,19 @@ export function createDesktopAutomationSeries(options: {
             sizeMode: 'original' as const, source, assemblyRepair: guard } };
         const digest = assemblyHash([prior.id, current.version, command.expectedRevision, operation, review]);
         if (command.expectedDigest && command.expectedDigest !== digest) return reject('原场记、素材或工程版本已变化，请重新核对。');
+        // The library is checked after the asynchronous managed-byte reads
+        // and synchronous plan, not against the catalog from the start of
+        // this command (which might have been retired or relocated meanwhile).
+        const libraryRead = sourceRights.library && await readLibraryLookup();
+        if (sourceRights.library && libraryRead?.lookup(sourceRights.library.entryId, sourceRights.library.versionId) !== 'available')
+          return reject('正式手势关联的资源库版本已退役或无法核对，未采用。');
         const latest = options.readLiveOpeningSnapshot?.(liveRoot);
         if (!latest || latest.dirty || latest.project.id !== live.project.id || latest.revision !== live.revision || latest.openInstanceId !== live.openInstanceId ||
             current.version !== await projectFileVersion(current.root).catch(() => undefined) ||
             workbench && !matchedEditor(workbench))
           return reject('核对期间工程已变化，请重试。');
+        try { libraryRead?.assertCurrent(); }
+        catch { return reject('正式手势关联的资源库已变化，未采用。'); }
         return ok({ recordId: prior.id, digest, revision: live.revision, shotId: target.shotId,
           operation: { ...operation, edit: { ...operation.edit, assemblyRepair: { ...guard, proof: {
             seriesId: command.seriesId, episodeId: command.episodeId, recordId: prior.id, digest,
@@ -1079,6 +1101,7 @@ export function createDesktopAutomationSeries(options: {
           return reject('核对期间工程已变更，请重试。');
         return ok({ ...reference, locationStatus: 'located', location, evidenceStatus, requiresMatchingOpenProject: true });
       }
+      const { lookup } = await readLibraryLookup();
       if (command.action === 'observe-assembly') {
         const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
         const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];

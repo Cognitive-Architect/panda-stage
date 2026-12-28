@@ -3,6 +3,7 @@ import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLi
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter } from '../../domain/models/character';
 import { ProjectSchema, type Project } from '../../domain/models/project';
 import { randomUUID, createHash } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -25,6 +26,19 @@ const CatalogSchema = z.strictObject({ format: z.literal('panda-resource-library
 type Entry = z.infer<typeof EntrySchema>;
 type PurgePlan = z.infer<typeof ResourceLibraryPurgePlanSchema>;
 const KnownProjectsSchema = z.array(z.string().refine(value => path.isAbsolute(value)));
+
+/** Cheap native identity witnesses; never reopen the retained old catalog
+ * after a location/selection change during an async read. */
+function libraryPathVersion(file: string, kind: 'directory' | 'file') {
+  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (realpathSync(file) !== file || (kind === 'directory' ? !info.isDirectory() : !info.isFile() || info.nlink !== 1n))
+    throw new ArsenalResultLocationUnavailable();
+  return kind === 'directory' ? [info.dev, info.ino].join(':') :
+    [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+}
+type LibraryFilters = { search?: string; category?: string; tag?: string; favoriteOnly?: boolean; includeRetired?: boolean };
+type LibraryRead = { entries: Entry[]; assertCurrent(): void };
 
 const LOCK_DIRECTORY = '.panda-resources';
 const PACKAGES_DIRECTORY = 'versions';
@@ -317,19 +331,57 @@ export class LocalResourceLibraryService {
     });
   }
 
-  async list(directory: string, filters: { search?: string; category?: string; tag?: string; favoriteOnly?: boolean; includeRetired?: boolean } = {}) {
+  private async readList(directory: string, filters: LibraryFilters): Promise<LibraryRead> {
     const canonical = await realpath(directory);
-    const root = await this.root(canonical).catch(error => {
+    const sourceVersion = libraryPathVersion(canonical, 'directory');
+    const storage = this.resolveStorageDirectory(canonical);
+    const root = path.join(storage, LOCK_DIRECTORY);
+    const rootVersion = libraryPathVersion(root, 'directory');
+    const catalogPath = this.fileSystem.projectFilePath(root);
+    const catalogVersion = libraryPathVersion(catalogPath, 'file');
+    const assertCurrent = () => {
+      if (realpathSync(directory) !== canonical || libraryPathVersion(canonical, 'directory') !== sourceVersion ||
+          this.resolveStorageDirectory(canonical) !== storage ||
+          libraryPathVersion(root, 'directory') !== rootVersion || libraryPathVersion(catalogPath, 'file') !== catalogVersion)
+        throw new ArsenalResultLocationUnavailable();
+    };
+    const opened = await this.root(canonical).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     });
-    if (!root) return [];
+    if (opened && opened !== root) throw new ArsenalResultLocationUnavailable();
     const query = filters.search?.normalize('NFKC').trim().toLowerCase();
-    return (await this.read(root)).entries.filter(entry =>
+    const entries = opened ? (await this.read(opened)).entries.filter(entry =>
       (filters.includeRetired || !entry.retired) &&
       (!query || [entry.name, entry.category, ...entry.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
-      (!filters.category || entry.category === filters.category) &&
-      (!filters.tag || entry.tags.includes(filters.tag)) && (!filters.favoriteOnly || entry.favorite));
+      (!filters.category || entry.category === filters.category) && (!filters.favoriteOnly || entry.favorite) &&
+      (!filters.tag || entry.tags.includes(filters.tag))) : [];
+    assertCurrent();
+    return { entries, assertCurrent };
+  }
+
+  async list(directory: string, filters: LibraryFilters = {}) {
+    const read = await this.readList(directory, filters);
+    read.assertCurrent();
+    return read.entries;
+  }
+
+  /** The selected library pointer and its current catalog share one read
+   * witness. The caller can revalidate synchronously after its own awaits. */
+  async readKnownEntries(filters: LibraryFilters = {}): Promise<LibraryRead> {
+    const preferences = await this.preferencesDirectory('resource-library-location-v1', false).catch(() => null);
+    if (!preferences) return { entries: [], assertCurrent() {} };
+    const file = this.fileSystem.projectFilePath(preferences);
+    const pointer = libraryPathVersion(file, 'file');
+    const directory = await this.knownDirectory();
+    if (!directory) return { entries: [], assertCurrent() {} };
+    const read = await this.readList(directory, filters);
+    const assertCurrent = () => {
+      if (libraryPathVersion(file, 'file') !== pointer) throw new ArsenalResultLocationUnavailable();
+      read.assertCurrent();
+    };
+    assertCurrent();
+    return { entries: read.entries, assertCurrent };
   }
 
   async editEntry(directory: string, entryId: string,

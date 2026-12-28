@@ -293,6 +293,35 @@ async function inspectMovedKnowledge(value: Place, check: () => void, names = kn
 
 /** Location choices are installed before the native owners open their data.
  * Never activate a partial copy or silently fall back to an outdated snapshot. */
+/** Same checked result pointer for the desktop owner and standalone read-only clients. */
+function resolveResultDirectory(source: string, saved: Places | undefined, assertCurrent: () => void,
+  assertPlace: (value: Place) => void) {
+  try {
+    assertCurrent();
+    const stored = saved?.results.find(row => row.source === source);
+    if (!stored?.placement.active) return source;
+    assertPlace({ directory: source, identity: stored.sourceIdentity });
+    assertPlace(stored.placement.active);
+    return stored.placement.active.directory;
+  } catch { throw new ArsenalResultLocationUnavailable(); }
+}
+
+/** Bind only the already-authoritative result location. Never activate a
+ * pending relocation, open the knowledge database, or clean cache files. */
+export async function bindReadOnlyArsenalResultDirectory(saved: Places | undefined, source: string, assertCurrent: () => void) {
+  const active = saved?.results.find(row => row.source === source)?.placement.active;
+  try {
+    const markerVersion = active && await bindMarker(active);
+    const resolve = (value: string) => {
+      if (value !== source) throw new ArsenalResultLocationUnavailable();
+      return resolveResultDirectory(source, saved, assertCurrent, place =>
+        assertPlaceMetadata(place, place.owner ? markerVersion : undefined));
+    };
+    resolve(source);
+    return resolve;
+  } catch { throw new ArsenalResultLocationUnavailable(); }
+}
+
 export async function openArsenalDurablePlacements(profile: string, saved: Places | undefined,
   persist: (next: Places, guard?: CopyGuard) => Promise<void>, configReadable = true, assertCurrent: () => void = () => undefined) {
   let state: Places = saved ?? { results: [] };
@@ -468,14 +497,7 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
   }
   function resultDirectory(source: string) {
     if (!configReadable) throw new ArsenalResultLocationUnavailable();
-    try { assertCurrent(); } catch { throw new ArsenalResultLocationUnavailable(); }
-    const stored = state.results.find(row => row.source === source);
-    if (!stored?.placement.active) return source;
-    try {
-      assertPlace({ directory: source, identity: stored.sourceIdentity });
-      assertPlace(stored.placement.active);
-    } catch { throw new ArsenalResultLocationUnavailable(); }
-    return stored.placement.active.directory;
+    return resolveResultDirectory(source, state, assertCurrent, assertPlace);
   }
   async function change(kind: ArsenalPlacementKind, source: string | undefined, directory?: string) {
     if (!configReadable) throw Error('资料位置设置无法读取，暂不覆盖原设置。');

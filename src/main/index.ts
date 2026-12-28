@@ -647,7 +647,10 @@ async function initialize(): Promise<void> {
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
     root => !!autosaveService?.getProjectSnapshotIdentity(root), projectOperationCoordinator, app.getPath('userData'),
     async () => { await queueReady; return seriesDelivery; }, ffmpegAdapter);
+  const arsenalStorage = await createArsenalStorage(app.getPath('userData'), undefined, true);
+  const localResourceLibrary = new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData'), arsenalStorage.resultDirectory);
   const seriesContinuity = createDesktopAutomationSeries({
+    resourceLibrary: localResourceLibrary,
     selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
@@ -890,7 +893,6 @@ async function initialize(): Promise<void> {
       autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     pathService,
   });
-  const arsenalStorage = await createArsenalStorage(app.getPath('userData'), undefined, true);
   const resourceLibrary: ResourceLibraryAccess = {
     readMuseLibraryUse: async (source, assertCurrent) => {
       if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
@@ -929,7 +931,7 @@ async function initialize(): Promise<void> {
         return { verified: true, feature };
       },
     }),
-    library: new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData'), arsenalStorage.resultDirectory),
+    library: localResourceLibrary,
     resources: projectResourceImportService,
     readLibraryProject: async root => (await assetProjectService.openReadOnly(root)).project,
     onPublished: () => {

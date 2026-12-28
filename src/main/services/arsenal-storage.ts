@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { privateArsenalCacheFile } from './arsenal-cache-path';
 import { claimLocalProfileLease } from './local-profile-lease';
-import { ArsenalDurablePlacements, openArsenalDurablePlacements, type ArsenalPlacementKind } from './arsenal-durable-placements';
+import { ArsenalDurablePlacements, ArsenalResultLocationUnavailable, bindReadOnlyArsenalResultDirectory, openArsenalDurablePlacements, type ArsenalPlacementKind } from './arsenal-durable-placements';
 
 const Location = z.strictObject({ directory: z.string().min(1).max(32767), owner: z.uuid().optional(),
   directoryId: z.string().regex(/^\d+:\d+$/).optional() }).refine(x => !!x.owner === !!x.directoryId);
@@ -58,6 +58,29 @@ async function freeDisk(directory: string) {
   return volume.bavail * volume.bsize;
 }
 
+function settingsVersion(targetPath: string) {
+  const info = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isFile() || info.nlink !== 1n || realpathSync(targetPath) !== targetPath) throw Error('资料位置设置不安全。');
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+}
+
+/** Standalone continuity reads must resolve the same saved placement without
+ * starting another storage owner (which could migrate or empty cache data). */
+export async function bindSavedArsenalResultDirectory(userData: string, source: string) {
+  try {
+    const profile = await realpath(userData);
+    const targetPath = path.join(profile, 'arsenal-cache-settings-v1.json');
+    const expectedVersion = settingsVersion(targetPath);
+    const settings = await readBoundedJsonFile(targetPath, maxBytes, Settings, 'Arsenal cache settings');
+    const assertCurrent = () => {
+      if (settingsVersion(targetPath) !== expectedVersion) throw new ArsenalResultLocationUnavailable();
+    };
+    assertCurrent();
+    return await bindReadOnlyArsenalResultDirectory(settings?.durable, source, assertCurrent);
+  } catch { throw new ArsenalResultLocationUnavailable(); }
+}
+
 export async function createArsenalStorage(userData: string, diskBytes = freeDisk, exclusiveProfile = false) {
   const profile = await realpath(await mkdir(userData, { recursive: true }).then(() => userData));
   const targetPath = path.join(profile, 'arsenal-cache-settings-v1.json');
@@ -71,12 +94,7 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
     try { releaseOwner = await claimLocalProfileLease('arsenal-owner', profile.toLowerCase()); }
     catch { warning = true; settingsUnreadable = true; }
   }
-  function version() {
-    const info = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
-    if (!info) return undefined;
-    if (!info.isFile() || info.nlink !== 1n || realpathSync(targetPath) !== targetPath) throw Error('资料位置设置不安全。');
-    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
-  }
+  function version() { return settingsVersion(targetPath); }
   let expectedVersion: string | undefined;
   try {
     expectedVersion = version();
