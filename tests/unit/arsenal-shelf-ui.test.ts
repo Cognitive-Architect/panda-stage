@@ -105,6 +105,8 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   cards[0] = { ...cards[0]!, source: 'director', approved: true, approvedBy: 'agent' };
   cards[1] = { ...cards[1]!, approved: true };
   expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
+  const actorReceipt = crypto.randomUUID();
+  let priorActors: (string | null)[] = [];
   const invoke: Invoke = vi.fn(async op => {
     if (op.kind === 'agent-access') {
       agentAccess = { ...op.scope, inherited: false };
@@ -120,11 +122,19 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
       impact: action.ids.map((id: string) => ({ id, cards: 25, confirmed: 1 })) };
     if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
     if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
-    if (action.type === 'edit' || action.type === 'batch') for (const edit of action.type === 'edit' ? [action] : action.edits) {
+    const edits = action.type === 'edit' ? [action] : action.type === 'batch' ? action.edits : [];
+    const actorsChanged = edits.some(edit => edit.change.actor !== undefined);
+    if (actorsChanged) priorActors = cards.map(card => card.actor ?? null);
+    for (const edit of edits) {
       const row = cards.findIndex(card => card.id === edit.id);
       cards[row] = { ...cards[row]!, ...edit.change };
     }
-    return { kind: 'shelf' as const, items: [...cards], next: null, agentAccess, agentPreview, filters: [...filters] };
+    if (action.type === 'actor-undo') {
+      expect(action.receipt).toBe(actorReceipt);
+      for (const [index, actor] of priorActors.entries()) cards[index] = { ...cards[index]!, actor };
+    }
+    return { kind: 'shelf' as const, items: [...cards], next: null, agentAccess, agentPreview, filters: [...filters],
+      ...(actorsChanged ? { actorUndo: actorReceipt } : {}) };
   });
   function Host() {
     const [query, onQuery] = useState('侠');
@@ -594,4 +604,48 @@ it('uses temporary explicit still ground points in the actual handoff comparison
     expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([operation]) => operation.kind === 'shelf' &&
       ['edit','batch','keep','reconnect'].includes(operation.action.type))).toBe(false);
   } finally { await act(async () => root.unmount()); el.remove(); context.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it('undoes a mixed actor group through the Main receipt rather than the representative card label', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = ['甲', '乙'].map((actor, frameIndex) => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { libraryItemName: '同一件', sourceVersion: 'v1',
+      relativePath: 'same.fla', code: 'AAAA0001' }, actor, frameIndex, frameCount: 2,
+    decision: 'keep', favorite: false, approved: false, note: '', tags: [],
+  }));
+  const receipt = crypto.randomUUID();
+  const invoke: Invoke = vi.fn(async operation => {
+    if (operation.kind === 'shelf') {
+      const action = operation.action;
+      if (action.type === 'actor-impact') return { kind: 'shelf', items: [], next: null,
+        impact: [{ id: action.ids[0]!, cards: 2, confirmed: 0 }] };
+      if (action.type === 'batch') {
+        // The native grouping owner changes both frames, though the input
+        // references only the representative. Undo must use the Main receipt.
+        expect(action.edits).toHaveLength(1);
+        for (const card of cards) card.actor = action.edits[0]!.change.actor;
+        return { kind: 'shelf', items: [cards.find(c => c.id === action.edits[0]!.id)!], next: null, actorUndo: receipt };
+      }
+      if (action.type === 'actor-undo') {
+        expect(action.receipt).toBe(receipt);
+        cards[0]!.actor = '甲'; cards[1]!.actor = '乙';
+      }
+    }
+    return { kind: 'shelf', items: cards.map(c => ({ ...c })), next: null };
+  });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const click = async (name: string, index = 0) => act(async () =>
+    el.querySelectorAll<HTMLButtonElement>('[aria-label="' + name + '"]')[index]!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    await click('加入对比'); await click('加入对比', 1); await click('批量编辑');
+    const operation = el.querySelector<HTMLSelectElement>('[aria-label=批量操作]')!;
+    await act(async () => { operation.value = 'actor'; operation.dispatchEvent(new Event('change', { bubbles: true })); });
+    el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!.value = '丙';
+    await act(async () => operation.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards.map(c => c.actor)).toEqual(['丙', '丙']);
+    await click('撤销选集修改');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'actor-undo', receipt } });
+    expect(cards.map(c => c.actor)).toEqual(['甲', '乙']);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

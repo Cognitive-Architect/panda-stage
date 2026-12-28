@@ -463,3 +463,47 @@ it('retains manual actor corrections across reopen and keeps colliding source me
     expect(await readFile(back)).toEqual(b);
   } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('undoes exact mixed-frame actor corrections without overwriting later notes or assignments', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-undo-')));
+  const root = path.join(profile, 'library'), file = path.join(root, 'same.fla');
+  const digest = createHash('sha256').update('same actor').digest('hex');
+  await mkdir(root); await writeFile(file, 'same actor');
+  let shelf = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  try {
+    const ids: string[] = [];
+    for (const frameIndex of [0, 1]) {
+      const result = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath: file, sourceVersion: 'v1', sourceDigest: digest, code: 'ABCD1234', libraryItemName: '同一个演员',
+        pngBase64: 'AQID', frameIndex, frameCount: 2, originalSize: { width: 1, height: 1 },
+      }));
+      if (result.kind !== 'shelf') throw Error('missing frame');
+      ids.push(result.items[0]!.id);
+    }
+    shelf.close();
+    // A legacy migration could retain contradictory labels for frames with
+    // the same digest. Seed that pre-existing data, not the new edit path.
+    const legacy = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+    const update = legacy.prepare("UPDATE choices SET card=json_set(card,'$.actor',?) WHERE id=?");
+    update.run('甲', ids[0]!); update.run('乙', ids[1]!); legacy.close();
+    shelf = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+    const edited = await shelf.run(root, { type: 'batch', edits: [{ id: ids[0]!, change: { actor: '丙' }, expected: { actor: '甲' } }] }, 'director');
+    expect(edited).toMatchObject({ actorUndo: expect.any(String) });
+    if (edited.kind !== 'shelf' || !edited.actorUndo) throw Error('missing undo receipt');
+    const undo = { type: 'actor-undo', receipt: edited.actorUndo } as const;
+    await expect(shelf.run(root, undo, 'agent')).rejects.toThrow();
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { note: '导演后来批注' } }, 'director');
+    await shelf.run(root, undo, 'director');
+    const list = { type: 'list', group: 'all' } as const;
+    expect(await shelf.run(root, list, 'director')).toMatchObject({ items: [
+      { id: ids[1], actor: '乙', note: '导演后来批注' }, { id: ids[0], actor: '甲' },
+    ] });
+    await expect(shelf.run(root, undo, 'director')).rejects.toThrow();
+    const later = await shelf.run(root, { type: 'edit', id: ids[0]!, change: { actor: '丁' } }, 'director');
+    if (later.kind !== 'shelf' || !later.actorUndo) throw Error('missing later receipt');
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '戊' } }, 'director');
+    await expect(shelf.run(root, { type: 'actor-undo', receipt: later.actorUndo }, 'director')).rejects.toThrow(/变化/u);
+    expect(await shelf.run(root, list, 'director')).toMatchObject({ items: [{ actor: '戊' }, { actor: '戊' }] });
+    expect(await readFile(file, 'utf8')).toBe('same actor');
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
+});

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -52,6 +52,26 @@ async function reduce(pngBase64: string) {
 export function createArsenalShelf(userData: string, thumbnail = reduce,
   relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier) {
   let handle: DatabaseSync | undefined;
+  // The existing single-step shelf Undo needs only a short-lived Main-owned
+  // receipt of the exact peer labels. Never accept caller-supplied old labels.
+  // Actor history remains the durable record of every forward/reverse change.
+  function actorPeers(db: DatabaseSync, root: string, target: string, identity: string) {
+    return db.prepare('SELECT id,card,identity,actor_history FROM choices WHERE ' + sameActorSource + ' ORDER BY id')
+      .all(root, target, identity).map(row => ({
+        card: ArsenalCardSchema.parse(JSON.parse(String(row.card))), identity: String(row.identity),
+        history: typeof row.actor_history === 'string' ? row.actor_history : null,
+      }));
+  }
+  type Peer = ReturnType<typeof actorPeers>[number];
+  const actorState = (peers: Peer[]) => {
+    const digest = createHash('sha256');
+    for (const { card, identity, history } of peers)
+      digest.update(JSON.stringify([card.id, identity, card.actor ?? null, history]) + '\n');
+    return digest.digest('hex');
+  };
+  type ActorChange = { target: string; identity: string; before: (string | null)[]; after: string };
+  const actorUndo = new Map<string, { root: string; groups: ActorChange[] }>();
+
   function database() {
     if (handle) return handle;
     const file = path.join(userData, 'arsenal-choices-v1.sqlite');
@@ -363,10 +383,34 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return { kind: 'shelf', items: [updated], next: null };
     }
     if (action.type === 'cover') return { kind: 'thumbnail', pngBase64: readRetainedCover(root, action.id, source) };
+    if (action.type === 'actor-undo') {
+      if (source !== 'director') throw new ShelfNotice('演员归组撤销仅由导演操作。');
+      const receipt = actorUndo.get(action.receipt);
+      if (!receipt || receipt.root !== root) throw new ShelfNotice('本次归组已变化，请刷新选集。');
+      const update = db.prepare("UPDATE choices SET card=json_set(card,'$.actor',?),actor_history=? WHERE root=? AND id=?");
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const group of receipt.groups) {
+          const peers = actorPeers(db, root, group.target, group.identity);
+          if (actorState(peers) !== group.after) throw new ShelfNotice('演员归组已变化，请刷新选集。');
+          for (const [index, peer] of peers.entries()) {
+            const before = group.before[index] ?? null;
+            if ((peer.card.actor ?? null) === before) continue;
+            const history = appendActorHistory(peer.history, peer.card, peer.identity, before, source, '撤销归组修改');
+            update.run(before, JSON.stringify(history), root, peer.card.id);
+          }
+        }
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      actorUndo.delete(action.receipt);
+      return { kind: 'shelf', items: [], next: null };
+    }
     if (action.type === 'edit' || action.type === 'batch') {
       const read = db.prepare('SELECT card,identity,actor_history FROM choices WHERE root=? AND id=?');
       const save = db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?');
       const items: ArsenalCard[] = [], skipped: string[] = [];
+      const snapshots = new Map<string, Omit<ActorChange, 'after'> & { beforeState: string }>();
+      const groups: ActorChange[] = [];
       db.exec('BEGIN IMMEDIATE');
       try {
         for (const { id, expected, change, actorReason } of action.type === 'edit' ? [action] : action.edits) {
@@ -388,21 +432,33 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           const card = ArsenalCardSchema.parse({ ...current, ...change, ...approvalChange(current, source, change.approved) });
           if (change.actor !== undefined) {
             const key = actorTargetKey(card.candidate), identityKey = actorIdentityKey(current, String(row!.identity));
-            const peers = db.prepare('SELECT id,card,identity,actor_history FROM choices WHERE ' + sameActorSource).all(root, key, identityKey);
+            const peers = actorPeers(db, root, key, identityKey);
+            const group = JSON.stringify([key, identityKey]);
+            if (source === 'director' && !snapshots.has(group)) snapshots.set(group, { target: key, identity: identityKey, before: peers.map(peer => peer.card.actor ?? null), beforeState: actorState(peers) });
             const update = db.prepare("UPDATE choices SET card=json_set(card,'$.actor',?),actor_history=? WHERE root=? AND id=?");
             for (const peer of peers) {
-              const prior = ArsenalCardSchema.parse(JSON.parse(String(peer.card)));
+              const prior = peer.card;
               if ((prior.actor ?? null) === (card.actor ?? null)) continue;
-              const history = appendActorHistory(peer.actor_history, prior, String(peer.identity), card.actor ?? null, source, actorReason);
+              const history = appendActorHistory(peer.history, prior, peer.identity, card.actor ?? null, source, actorReason);
               update.run(card.actor ?? null, JSON.stringify(history), root, prior.id);
             }
           }
           save.run(JSON.stringify(card), root, id);
           items.push(card);
         }
+        for (const group of snapshots.values()) {
+          const after = actorState(actorPeers(db, root, group.target, group.identity));
+          if (group.beforeState !== after) groups.push({ target: group.target, identity: group.identity, before: group.before, after });
+        }
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
-      return { kind: 'shelf', items, next: null, ...(skipped.length ? { skipped } : {}) };
+      let receipt: string | undefined;
+      if (groups.length) {
+        // UI batches page by 48. Keep a small bounded set of recent pages.
+        while (actorUndo.size >= 64) actorUndo.delete(actorUndo.keys().next().value!);
+        receipt = randomUUID(); actorUndo.set(receipt, { root, groups });
+      }
+      return { kind: 'shelf', items, next: null, ...(receipt ? { actorUndo: receipt } : {}), ...(skipped.length ? { skipped } : {}) };
     }
     const item = select?.(action.jobId, action.previewId);
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
@@ -508,5 +564,5 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
       materialDetached(database(), await openLibraryRoot(directory), source, companion),
-    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { handle?.close(); handle = undefined; } };
+    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { actorUndo.clear(); handle?.close(); handle = undefined; } };
 }

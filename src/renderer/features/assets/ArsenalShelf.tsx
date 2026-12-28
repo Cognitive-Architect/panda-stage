@@ -15,6 +15,7 @@ import { ArsenalShelfTransfer } from './ArsenalShelfTransfer';
 import './arsenal-shelf.css';
 
 type Edit = Extract<ArsenalShelfAction, { type: 'edit' }>;
+type ActorUndo = { type: 'actor-undo-pages'; receipts: string[] };
 type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>;
 const groups = { active: '本轮保留', favorites: '收藏', 'director-approved': '导演认可', recommended: '助手推荐',
   preferred: '长期优先', avoided: '长期少用', approved: '全部认可与推荐', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
@@ -40,7 +41,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const comparison = useComparison();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [undo, setUndo] = useState<Edit | BatchEdit[]>();
+  const [undo, setUndo] = useState<Edit | BatchEdit[] | ActorUndo>();
   const [actors, setActors] = useState<Array<{ label: string; count: number }>>([]);
   const [filters, setFilters] = useState<ArsenalFilter[]>([]);
   const [batch, setBatch] = useState(false);
@@ -149,6 +150,11 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     try {
       const result = await invoke({ kind: 'shelf', action });
       if (result?.kind !== 'shelf' || !result.items.length) throw Error('未能保存本次修改。');
+      if (action.change.actor !== undefined) {
+        setUndo(result.actorUndo ? { type: 'actor-undo-pages', receipts: [result.actorUndo] } : undefined);
+        await read();
+        return;
+      }
       const updated = result.items[0]!;
       const revert = before && editCard(before, action.change).expected;
       setUndo(revert ? { type: 'edit', id: action.id, change: revert, expected: action.change } : undefined);
@@ -214,27 +220,45 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     setBusy(true);
     setError('');
     let skipped = 0;
-    const reverse: BatchEdit[] = [];
+    const reverse: BatchEdit[] = [], receipts: string[] = [];
     let failure = '';
     try {
       for (let index = 0; index < edits.length; index += 48) {
         const page = edits.slice(index, index + 48);
         const result = await invoke({ kind: 'shelf', action: { type: 'batch', edits: page } });
         if (result?.kind !== 'shelf') throw Error('未能保存本次修改。');
+        if (result.actorUndo) receipts.push(result.actorUndo);
         const changed = new Set(result.items.map(c => c.id));
         skipped += page.length - changed.size;
         for (const { id, change, expected } of page) {
-          if (expected && changed.has(id)) reverse.push({ id, change: expected, expected: change });
+          if (expected && changed.has(id) && change.actor === undefined) reverse.push({ id, change: expected, expected: change });
         }
       }
     } catch (e) { failure = e instanceof Error ? e.message : '未能保存本次修改。'; }
-    if (reverse.length || reversing) setUndo(reversing ? undefined : reverse);
+    if (receipts.length) setUndo({ type: 'actor-undo-pages', receipts });
+    else if (reverse.length || reversing || edits.some(edit => edit.change.actor !== undefined)) setUndo(reversing || !reverse.length ? undefined : reverse);
     setCompared([]);
     setBatch(false);
     setPair(false);
     await read();
     if (failure || skipped) setError(failure || (skipped + ' 件已变化，保留最新记录。'));
   }
+
+  async function undoActors(receipts: string[]) {
+    setBusy(true);
+    setError('');
+    setUndo(undefined);
+    let failure = '';
+    try {
+      for (const receipt of [...receipts].reverse()) {
+        const result = await invoke({ kind: 'shelf', action: { type: 'actor-undo', receipt } });
+        if (result?.kind !== 'shelf') throw Error('未能撤销本次演员归组。');
+      }
+    } catch (error) { failure = error instanceof Error ? error.message : '未能撤销本次演员归组。'; }
+    await read();
+    if (failure) setError(failure);
+  }
+  useEffect(() => { setUndo(undefined); }, [libraryToken, invoke]);
 
   useEffect(() => {
     setHandoff(undefined); setBatchId(''); setHandoffError(''); setHandoffBusy(false);
@@ -409,7 +433,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />}
       {pair && comparison.tools(selection.some((item, index) => index % 2 === 0 && !!item.originalSize && !!selection[index + 1]?.originalSize), motion.stop)}
       {undo && <IconButton aria-label="撤销选集修改" title="撤销选集修改" variant="secondary"
-        disabled={busy} icon={<Undo2 size={16} />} onClick={() => void (Array.isArray(undo) ? applyBatch(undo, true) : change(undo))} />}
+        disabled={busy} icon={<Undo2 size={16} />} onClick={() => void (Array.isArray(undo) ? applyBatch(undo, true) : undo.type === 'actor-undo-pages' ? undoActors(undo.receipts) : change(undo))} />}
       {!!compared.length && <IconButton aria-label="批量编辑" title="批量编辑" aria-pressed={batch}
         variant={batch ? 'primary' : 'secondary'} disabled={busy || locked}
         icon={<ListChecks size={16} />} onClick={() => setBatch(!batch)} />}

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -507,4 +507,27 @@ it('checks backup locality before either director or agent previews a restore wi
       expect((await list()).items).toHaveLength(0);
     } finally { probe.mockRestore(); }
   } finally { openGate.afterOpen = undefined; await close(); }
+});
+
+it('uses the exact source digest and symbol for actor conflicts even after file metadata refresh', async () => {
+  const { root, destination, shelf, keep, list, close } = await fixture();
+  const file = path.join(destination, 'same.fla');
+  try {
+    const first = await keep('same.fla', 'one actor', 0);
+    await writeFile(file, 'one actor');
+    await shelf.transfer(root, { type: 'relocate', destination, ids: [first], apply: true });
+    const [card] = (await list()).items;
+    await shelf.run(destination, { type: 'edit', id: card!.id, change: { actor: '甲' } }, 'director');
+    const second = await keep('same.fla', 'one actor', 1);
+    await shelf.run(root, { type: 'edit', id: second, change: { actor: '乙' } }, 'director');
+    await utimes(file, new Date(0), new Date(0));
+    const transfer = { type: 'relocate', destination, ids: [second], apply: true } as const;
+    expect(await shelf.transfer(root, transfer)).toMatchObject({ added: 0, conflicts: 1 });
+    expect((await list()).items).toMatchObject([{ actor: '甲', frameIndex: 0 }]);
+    const other = await keep('same.fla', 'different actor', 1);
+    await shelf.run(root, { type: 'edit', id: other, change: { actor: '另一个演员' } }, 'director');
+    await writeFile(file, 'different actor');
+    expect(await shelf.transfer(root, { ...transfer, ids: [other] })).toMatchObject({ added: 1, conflicts: 0 });
+    expect((await list()).items).toMatchObject([{ actor: '另一个演员', frameIndex: 1 }, { actor: '甲', frameIndex: 0 }]);
+  } finally { await close(); }
 });

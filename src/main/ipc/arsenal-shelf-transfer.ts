@@ -7,7 +7,7 @@ import type { ArsenalCard, ArsenalTransferReport } from '../../shared/fla-librar
 import { backupShelf, restoreShelf, sample, shelfSnapshotVersion } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
-import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
+import { actorIdentityKey, actorTargetKey, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
 import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { identifyLibrarySource } from './desktop-automation-library-index';
@@ -139,7 +139,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
       file.sourceVersion.startsWith('zip:') ? outerZipVersion(file.sourceVersion) : file.sourceVersion, file.source);
   const authorizeTarget = authorize && ((file: string) => { check(); authorize(file); });
   const existing = db.prepare('SELECT 1 FROM choices WHERE root=? AND identity=?');
-  const otherActor = db.prepare("SELECT 1 FROM choices WHERE " + sameSymbol + " AND json_extract(card,'$.actor') IS NOT ? LIMIT 1");
+  const otherActor = db.prepare("SELECT 1 FROM choices WHERE " + sameActorSource + " AND json_extract(card,'$.actor') IS NOT ? LIMIT 1");
   const insert = db.prepare('INSERT OR IGNORE INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
   for await (const item of items) {
     check();
@@ -177,7 +177,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     check();
     if (existing.get(dest, identity)) { report.existing++; continue; }
     if (existing.get(dest, keyFor(candidate, card.frameIndex)) ||
-        otherActor.get(dest, actorKey(candidate, libraryItemName), card.actor ?? null)) {
+        otherActor.get(dest, actorTargetKey(candidate), actorIdentityKey({ ...card, candidate }, identity), card.actor ?? null)) {
       issue(card, 'conflicts');
       continue;
     }
