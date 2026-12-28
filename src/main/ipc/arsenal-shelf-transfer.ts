@@ -7,7 +7,7 @@ import { ArsenalCardSchema, type ArsenalCard, type ArsenalTransferReport } from 
 import { backupShelf, restoreShelf, sample, shelfSnapshotVersion } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
-import { actorHistory, actorIdentityKey, actorTargetKey, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
+import { actorHistory, actorIdentityKey, actorTargetKey, createTransferActorPlan, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, type TransferActorPlan, ShelfNotice } from './arsenal-shelf-records';
 import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, type PortableKnowledge } from './arsenal-shelf-knowledge';
@@ -113,7 +113,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   }
   if (action.type === 'restore') {
     const dest = destCanonical;
-    return restoreShelf(action, report, signal, (items, filters, checkSource, knowledge) => copyShelf(db, dest, items, filters, knowledge, action, signal, report, () => { check(); checkSource(); }, authorize),
+    return restoreShelf(action, report, signal, (items, filters, checkSource, knowledge, actors) => copyShelf(db, dest, items, filters, knowledge, actors, action, signal, report, () => { check(); checkSource(); }, authorize),
       authorize && ((file, covers) => { check(); authorize(file, covers); }));
   }
   const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }), action.includeKnowledge);
@@ -126,21 +126,23 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
     throw new ShelfNotice('选集已变化，请重新预览。');
   check();
-  await copyShelf(db, destCanonical, records.items, records.filters, knowledge, action, signal, report, check, authorize);
+  const actors = createTransferActorPlan();
+  for (const item of records.items) { signal.throwIfAborted(); actors.add(item); }
+  await copyShelf(db, destCanonical, records.items, records.filters, knowledge, actors, action, signal, report, check, authorize);
   return report;
 }
 
 async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
-  filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
+  filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], actors: TransferActorPlan, action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
   check: () => void, authorize?: ShelfTransferAuthorization) {
   const offset = action.issueOffset ?? 0;
   let problems = 0;
-  const issue = (card: ArsenalCard, reason: Reason) => {
+  const issue = (card: ArsenalCard, reason: Reason, conflict?: ArsenalTransferReport['issues'][number]['conflict']) => {
     report[reason]++;
     if (problems++ < offset) return;
     if (report.issues.length >= 48) { report.next = offset + 48; return; }
     const { libraryItemName: name, archiveEntry, relativePath } = card.candidate;
-    report.issues.push({ id: card.id, relativePath, name, archiveEntry, reason });
+    report.issues.push({ id: card.id, relativePath, name, archiveEntry, reason, frameIndex: card.frameIndex, ...(conflict ? { conflict } : {}) });
   };
   const hashes = new HashService();
   // Only a consecutive run can reuse its pin. Returning to A after an
@@ -152,6 +154,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
   const authorizeTarget = authorize && ((file: string) => { check(); authorize(file); });
   const existing = db.prepare('SELECT id,card,actor_history FROM choices WHERE root=? AND identity=?');
   const fillHistory = db.prepare('UPDATE choices SET actor_history=? WHERE root=? AND id=? AND actor_history IS ? AND card=?');
+  const assignedActor = db.prepare('SELECT 1 FROM choices WHERE ' + sameActorSource + ' LIMIT 1');
   const otherActor = db.prepare("SELECT 1 FROM choices WHERE " + sameActorSource + " AND json_extract(card,'$.actor') IS NOT ? LIMIT 1");
   const insert = db.prepare('INSERT OR IGNORE INTO choices(id,root,identity,card,image,actor_history) VALUES(?,?,?,?,?,?)');
   for await (const item of items) {
@@ -189,6 +192,14 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     }
     const identity = keyFor(candidate, card.frameIndex, digest);
     check();
+    // Competing records for exactly one frame have no unique source choice,
+    // including when an existing destination card could receive its history.
+    // Never let the first incoming record supply that card's missing history.
+    if (actors.duplicate(identity)) {
+      issue(card, 'conflicts', 'duplicate-frame');
+      if (history && report.knowledge) report.knowledge.conflicts++;
+      continue;
+    }
     const present = existing.get(dest, identity);
     if (present) {
       report.existing++;
@@ -216,9 +227,14 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
       }
       continue;
     }
-    if (existing.get(dest, keyFor(candidate, card.frameIndex)) ||
-        otherActor.get(dest, actorTargetKey(candidate), actorIdentityKey({ ...card, candidate }, identity), card.actor ?? null)) {
-      issue(card, 'conflicts');
+    const actorTarget = actorTargetKey(candidate), actorIdentity = actorIdentityKey({ ...card, candidate }, identity);
+    // Incoming contradictory labels are not authority to assign an empty
+    // actor group. If the target already has a consistent local assignment,
+    // only matching incoming frames can proceed.
+    const conflict = otherActor.get(dest, actorTarget, actorIdentity, card.actor ?? null) ? 'target-actor' :
+      actors.mixed(actorTarget, actorIdentity) && !assignedActor.get(dest, actorTarget, actorIdentity) ? 'incoming-actor' : undefined;
+    if (existing.get(dest, keyFor(candidate, card.frameIndex)) || conflict) {
+      issue(card, 'conflicts', conflict);
       if (history && report.knowledge) report.knowledge.conflicts++;
       continue;
     }

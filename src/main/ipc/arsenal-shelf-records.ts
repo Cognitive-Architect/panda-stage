@@ -68,6 +68,30 @@ export function savedDigest(card: ArsenalCard, identity: string) {
 }
 
 export type ShelfRecord = { card: ArsenalCard; digest?: string; history?: ReturnType<typeof actorHistory>; cover(): Uint8Array | undefined };
+// The selected batch is known before any target card is inserted. Resolve
+// groups by the same exact content/target identity as actor edits. A legacy
+// card without a digest can only become a detached shelf record on restore.
+const transferActorGroup = (target: string, identity: string) => JSON.stringify([target, identity]);
+export function createTransferActorPlan() {
+  const groups = new Map<string, { label: string | null; mixed: boolean }>();
+  const frames = new Set<string>(), duplicates = new Set<string>();
+  return {
+    add({ card, digest }: Pick<ShelfRecord, 'card' | 'digest'>) {
+      const candidate = { ...card.candidate, sourceVersion: 'shelf:' + card.candidate.code };
+      const identity = keyFor(candidate, card.frameIndex, digest);
+      const key = transferActorGroup(actorTargetKey(candidate), actorIdentityKey({ ...card, candidate }, identity));
+      const label = card.actor ?? null;
+      const group = groups.get(key);
+      if (group) { if (group.label !== label) group.mixed = true; }
+      else groups.set(key, { label, mixed: false });
+      if (frames.has(identity)) duplicates.add(identity);
+      else frames.add(identity);
+    },
+    mixed(target: string, identity: string) { return groups.get(transferActorGroup(target, identity))?.mixed === true; },
+    duplicate(identity: string) { return duplicates.has(identity); },
+  };
+}
+export type TransferActorPlan = ReturnType<typeof createTransferActorPlan>;
 export type ShelfRecords = { root: string; items: ShelfRecord[]; filters: Pick<ArsenalFilter, 'group' | 'query'>[] };
 
 // Snapshot user decisions only. Read a cover just before inserting or exporting

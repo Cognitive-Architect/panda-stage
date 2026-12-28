@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { ArsenalTransfer } from '../../shared/desktop-automation-api';
 import { ArsenalActorCorrectionSchema, ArsenalCardSchema, ArsenalFilterSchema, type ArsenalTransferReport, type ArsenalCard } from '../../shared/fla-library-api';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
-import { ShelfNotice, type ShelfRecord, type ShelfRecords } from './arsenal-shelf-records';
+import { createTransferActorPlan, ShelfNotice, type ShelfRecord, type ShelfRecords, type TransferActorPlan } from './arsenal-shelf-records';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import type { ShelfTransferAuthorization } from './arsenal-shelf-transfer';
 import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
@@ -164,14 +164,14 @@ function checkedRecord(value: unknown) {
   if (crc32(JSON.stringify(raw)) !== check) throw Error('Damaged record.');
   return raw;
 }
-function parseRecord(raw: object, includeHistory: boolean, report?: NonNullable<ArsenalTransferReport['knowledge']>): ShelfRecord {
+function parseRecord(raw: object, includeHistory: boolean, report?: NonNullable<ArsenalTransferReport['knowledge']>, coverVerified = false): ShelfRecord {
   const { card, digest, cover, history } = RecordSchema.parse(raw);
   const { relativePath, archiveEntry } = card.candidate;
   if (card.frameIndex >= card.frameCount || [relativePath, archiveEntry].some(p => p !== undefined &&
     p.split('/').some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))))
     throw Error('Invalid reference.');
   const bytes = Buffer.from(cover, 'base64');
-  decodeRgbaPng(bytes, 384 * 384);
+  if (!coverVerified) decodeRgbaPng(bytes, 384 * 384);
   if (includeHistory && history !== undefined) {
     const parsed = HistorySchema.safeParse(history);
     if (parsed.success && parsed.data.entries.every(({ candidate }) => portableRelative(candidate.relativePath) &&
@@ -184,7 +184,7 @@ function parseRecord(raw: object, includeHistory: boolean, report?: NonNullable<
 }
 
 export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'restore' }>, report: ArsenalTransferReport,
-  signal: AbortSignal, copy: (items: AsyncIterable<ShelfRecord>, filters: ShelfRecords['filters'], checkSource: () => void, knowledge: PortableKnowledge[]) => Promise<void>,
+  signal: AbortSignal, copy: (items: AsyncIterable<ShelfRecord>, filters: ShelfRecords['filters'], checkSource: () => void, knowledge: PortableKnowledge[], actors: TransferActorPlan) => Promise<void>,
   authorize?: ShelfTransferAuthorization) {
   checkFile(action.file);
   authorize?.(action.file, true);
@@ -217,40 +217,55 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
       check();
     };
     const selected = action.ids && new Set(action.ids);
-    // Only potentially selected rows need a small content pin. Recheck each
-    // line before inserting, so even a same-metadata overwrite during parsing
-    // cannot substitute a new card after the complete-file hash check.
-    const linePins = action.apply && action.expectedSourceVersion ? new Map<number, string>() : undefined;
+    // A streamed preflight creates the selected actor-group plan before any
+    // write (also needed for preview and a fresh explicit restore). Retain
+    // only compact group/frame keys and selected-record digests, not PNGs
+    // or complete decoded records. Exact line pins let the actual pass reuse
+    // successful cover validation without decoding the same PNG twice.
+    const linePins = new Map<number, { digest: string; coverVerified?: true }>();
+    const actors = createTransferActorPlan();
     const lineDigest = (line: string) => createHash('sha256').update(line).digest('hex');
-    if (action.apply && action.expectedSourceVersion) {
-      const expected = splitSelectedSourceVersion(action.expectedSourceVersion);
-      if (expected.metadata !== metadata || !expected.digest) throw new ShelfNotice('备份文件已变化，请重新预览。');
-      // Hash the already-open file (not a second path), then use the same
-      // descriptor to parse. A different file cannot substitute its contents.
-      const hash = createHash('sha256');
-      let index = 0;
-      const budget = portableKnowledgeBudget();
-      for await (const line of lines(input, signal, hash, check)) {
-        if (index === 0) linePins!.set(index, lineDigest(line));
-        else {
-          let portable = false;
-          try {
-            const value = JSON.parse(line), id = value?.card?.id;
-            portable = !!value?.knowledge && !!action.includeKnowledge && !selected;
-            if (typeof id === 'string' && (!selected || selected.has(id)) || portable) linePins!.set(index, lineDigest(line));
-          } catch { /* Damaged records are skipped by the real restore, as before. */ }
-          if (portable) budget(line);
+    const expected = action.apply && action.expectedSourceVersion ? splitSelectedSourceVersion(action.expectedSourceVersion) : undefined;
+    if (expected && (expected.metadata !== metadata || !expected.digest)) throw new ShelfNotice('备份文件已变化，请重新预览。');
+    const hash = createHash('sha256');
+    let index = 0;
+    const preflightBudget = portableKnowledgeBudget();
+    for await (const line of lines(input, signal, hash, check)) {
+      if (index === 0) {
+        linePins.set(index, { digest: lineDigest(line) });
+        if (!expected) {
+          let header: unknown;
+          try { header = JSON.parse(line); } catch { throw new ShelfNotice('备份文件头已损坏。'); }
+          if (!Header.safeParse(header).success) throw new ShelfNotice('无法读取选集备份。');
         }
-        index++;
+      } else {
+        let decoded: { card?: { id?: unknown }; knowledge?: unknown } | undefined;
+        try { decoded = JSON.parse(line); } catch { /* The actual pass reports damaged records. */ }
+        const id = decoded?.card?.id;
+        if (decoded?.knowledge && action.includeKnowledge && !selected) {
+          preflightBudget(line);
+          linePins.set(index, { digest: lineDigest(line) });
+        } else if (typeof id === 'string' && (!selected || selected.has(id))) {
+          const pin: { digest: string; coverVerified?: true } = { digest: lineDigest(line) };
+          linePins.set(index, pin);
+          try {
+            const record = parseRecord(checkedRecord(decoded), false);
+            actors.add(record);
+            pin.coverVerified = true;
+          } catch { /* Damaged rows have no valid actor decision. */ }
+        }
       }
-      if (hash.digest('hex') !== expected.digest) throw new ShelfNotice('备份文件已变化，请重新预览。');
-      await assertStable();
+      index++;
     }
+    const plannedDigest = hash.digest('hex');
+    if (expected && plannedDigest !== expected.digest) throw new ShelfNotice('备份文件已变化，请重新预览。');
+    if (!linePins.has(0)) throw new ShelfNotice('备份文件头已损坏。');
+    await assertStable();
     report.bytes = Number(stat.size);
     check();
     const line = (await reader.next()).value;
     check();
-    if (linePins && (typeof line !== 'string' || linePins.get(0) !== lineDigest(line)))
+    if (typeof line !== 'string' || linePins.get(0)?.digest !== lineDigest(line))
       throw new ShelfNotice('备份文件已变化，请重新预览。');
     let data: unknown;
     try { data = line && JSON.parse(line); } catch { throw new ShelfNotice('备份文件头已损坏。'); }
@@ -277,22 +292,22 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
           try { raw = checkedRecord(decoded); } catch { report.knowledge.damaged++; continue; }
           const parsed = z.strictObject({ knowledge: PortableKnowledgeSchema }).safeParse(raw);
           if (!parsed.success || knowledgeRead > knowledgeCount) { report.knowledge.damaged++; continue; }
-          if (linePins) {
-            if (linePins.get(index) !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
-            await assertStable();
-          }
+          if (linePins.get(index)?.digest !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
+          if (action.apply) await assertStable();
           knowledge.push(parsed.data.knowledge);
           continue;
         }
         read++;
+        const pin = linePins.get(index);
+        // A selected row changed since planning: do not let its newly
+        // supplied metadata participate in the older actor decisions.
+        if (pin && pin.digest !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
         let record: ShelfRecord;
-        try { record = parseRecord(checkedRecord(decoded), !!action.includeKnowledge && hasKnowledge, report.knowledge); }
+        try { record = parseRecord(checkedRecord(decoded), !!action.includeKnowledge && hasKnowledge, report.knowledge, pin?.coverVerified); }
         catch { report.damaged++; continue; }
         if (!selected || selected.has(record.card.id)) {
-          if (linePins) {
-            if (linePins.get(index) !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
-            await assertStable();
-          }
+          if (!pin?.coverVerified) throw new ShelfNotice('备份记录已变化，请重新预览。');
+          if (action.apply) await assertStable();
           check();
           yield record;
         }
@@ -301,11 +316,13 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
       if (report.knowledge && !selected) report.knowledge.damaged += Math.max(0, knowledgeCount - knowledgeRead);
     }
     check();
-    await copy(rows(), selected ? [] : header.data.filters, check, knowledge);
+    await copy(rows(), selected ? [] : header.data.filters, check, knowledge, actors);
     check();
     if (!selected) report.total += report.damaged;
     await assertStable();
-    report.sourceVersion = withSelectedSourceDigest(metadata, digest.digest('hex'));
+    const actualDigest = digest.digest('hex');
+    if (actualDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览；已处理的完整记录可保留。');
+    report.sourceVersion = withSelectedSourceDigest(metadata, actualDigest);
     if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
       throw new ShelfNotice('备份文件已变化，请重新预览；已处理的完整记录可保留。');
     return report;

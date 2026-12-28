@@ -7,6 +7,7 @@ import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
+import { ArsenalShelfTransfer } from '../../src/renderer/features/assets/ArsenalShelfTransfer';
 import { ArsenalActor } from '../../src/renderer/features/assets/ArsenalActor';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
@@ -653,5 +654,33 @@ it('undoes a mixed actor group through the Main receipt rather than the represen
     await click('撤销选集修改');
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'actor-undo', receipt } });
     expect(cards.map(c => c.actor)).toEqual(['甲', '乙']);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('displays both ambiguous actor frames before confirming a mixed transfer', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const ids = [crypto.randomUUID(), crypto.randomUUID()];
+  const api = vi.fn(async () => ({ status: 'shelf-transfer', label: '新库', plan: crypto.randomUUID(), report: {
+    total: 2, matched: 0, added: 0, existing: 0, conflicts: 2, missing: 0, changed: 0,
+    unverified: 0, filters: 0, detached: 0, damaged: 0, bytes: 0, next: null,
+    issues: ids.map((id, frameIndex) => ({ id, frameIndex, relativePath: '演员.fla', name: '过客/问路',
+      reason: 'conflicts', conflict: 'incoming-actor' })),
+    samples: ids.map((id, frameIndex) => ({ id, frameIndex, relativePath: '演员.fla', name: '过客/问路' })),
+  } }));
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, {
+      libraryToken: crypto.randomUUID(), offline: false, onClose: vi.fn(), onRestore: vi.fn(),
+    })));
+    const move = [...el.querySelectorAll('button')].find(button => button.textContent === '整库搬家')!;
+    await act(async () => move.click());
+    const rows = [...el.querySelectorAll('.arsenal-transfer-issue')];
+    expect(rows.map(row => row.textContent)).toEqual([
+      '同批演员冲突过客/问路 · 第 1 帧 · 演员.fla',
+      '同批演员冲突过客/问路 · 第 2 帧 · 演员.fla',
+    ]);
+    expect([...el.querySelectorAll('button')].find(button => button.textContent === '迁移全部')?.disabled).toBe(true);
+    expect(el.querySelector('summary')?.textContent).toBe('待处理 · 2');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

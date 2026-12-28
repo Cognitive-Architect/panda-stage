@@ -102,10 +102,11 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         <span>不含原件、缓存、助手授权、作品绑定、已入镜凭证、作者声明摘录或能力档案。</span>
       </details>}
       {!!report.issues.length && <details open={done}>
-        <summary>未连原件 · {report.changed + report.missing + report.conflicts + report.unverified}</summary>
+        <summary>待处理 · {report.changed + report.missing + report.conflicts + report.unverified}</summary>
         {report.issues.map(row => <div className="arsenal-transfer-issue" key={row.id}
           title={[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}>
-          <span>{errors[row.reason]}</span><span>{row.name} · {row.relativePath}</span>
+          <span>{row.conflict === 'incoming-actor' ? '同批演员冲突' : row.conflict === 'target-actor' ? '本机演员冲突' : row.conflict === 'duplicate-frame' ? '重复画格' : errors[row.reason]}</span>
+          <span>{row.name}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'} · {row.relativePath}</span>
         </div>)}
         {!done && <div className="arsenal-transfer-tools">
           {issue > 0 && <Button variant="secondary" disabled={busy}

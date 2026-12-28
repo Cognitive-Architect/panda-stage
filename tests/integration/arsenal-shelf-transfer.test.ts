@@ -1016,3 +1016,106 @@ it('reports contradictory companion histories independently of package order and
     }
   } finally { await close(); }
 });
+
+it('applies one actor conflict plan in both mixed-frame relocation and streamed restore while retaining existing director assignments', async () => {
+  const { profile, root, destination, shelf, keep, list, close } = await fixture();
+  try {
+    // Interleave an unrelated card between two conflicting legacy frames.
+    const first = await keep('混合.fla', 'mixed', 0);
+    await keep('独立.fla', 'separate', 0);
+    const second = await keep('混合.fla', 'mixed', 1);
+    const legacy = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+    try {
+      const update = legacy.prepare("UPDATE choices SET card=json_set(card,'$.actor',?) WHERE id=?");
+      update.run('甲', first); update.run('乙', second);
+    } finally { legacy.close(); }
+    const restored = path.join(profile, '恢复'); await mkdir(restored);
+    for (const target of [destination, restored]) {
+      await writeFile(path.join(target, '混合.fla'), 'mixed');
+      await writeFile(path.join(target, '独立.fla'), 'separate');
+    }
+    const file = path.join(profile, 'mixed.arsenal');
+    await shelf.transfer(root, { type: 'backup', file, includeKnowledge: true, apply: true });
+    for (const action of [
+      { type: 'relocate', destination, includeKnowledge: true },
+      { type: 'restore', file, includeKnowledge: true },
+    ] as const) {
+      const target = action.type === 'relocate' ? root : restored;
+      const listTarget = action.type === 'relocate' ? destination : restored;
+      const preview = await shelf.transfer(target, action);
+      expect(preview).toMatchObject({ total: 3, matched: 1, conflicts: 2, added: 0, issues: [
+        { id: first, frameIndex: 0, reason: 'conflicts', conflict: 'incoming-actor' },
+        { id: second, frameIndex: 1, reason: 'conflicts', conflict: 'incoming-actor' },
+      ] });
+      expect((await list(listTarget)).items).toHaveLength(0);
+      const confirmed = await shelf.transfer(target, { ...action, apply: true,
+        expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+      expect(confirmed).toMatchObject({ matched: 1, added: 1, conflicts: 2, issues: preview.issues });
+      expect((await list(listTarget)).items).toMatchObject([{ candidate: { relativePath: '独立.fla' } }]);
+
+      // The director can choose one frame explicitly, then its consistent
+      // local assignment protects the target from a later conflicting row.
+      const chosen = { ...action, ids: [first] };
+      const selected = await shelf.transfer(target, chosen);
+      expect(selected).toMatchObject({ matched: 1, conflicts: 0 });
+      await shelf.transfer(target, { ...chosen, apply: true,
+        expectedSourceVersion: selected.sourceVersion, expectedDestinationVersion: selected.destinationVersion });
+      const card = (await list(listTarget)).items.find(item => item.actor === '甲')!;
+      await shelf.run(listTarget, { type: 'edit', id: card.id, change: { note: '导演本机修改' } }, 'director');
+      const retry = await shelf.transfer(target, action);
+      expect(retry).toMatchObject({ conflicts: 1, existing: 2, matched: 0, issues: [
+        { id: second, frameIndex: 1, conflict: 'target-actor' },
+      ] });
+      const repeated = await shelf.transfer(target, { ...action, apply: true,
+        expectedSourceVersion: retry.sourceVersion, expectedDestinationVersion: retry.destinationVersion });
+      expect(repeated).toMatchObject({ conflicts: 1, existing: 2, added: 0, issues: retry.issues });
+      expect((await list(listTarget)).items).toEqual(expect.arrayContaining([expect.objectContaining({
+        id: card.id, actor: '甲', note: '导演本机修改',
+      })]));
+    }
+    expect((await list(root)).items).toHaveLength(3);
+    expect((await list(root)).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first, actor: '甲', note: '第0帧' }), expect.objectContaining({ id: second, actor: '乙', note: '第1帧' }),
+    ]));
+  } finally { await close(); }
+});
+
+it('does not select an arbitrary duplicate frame when a portable package has two competing records', async () => {
+  const { profile, root, destination, shelf, keep, list, close } = await fixture();
+  try {
+    const first = await keep('A.fla', 'asset');
+    await writeFile(path.join(destination, 'A.fla'), 'asset');
+    const file = path.join(profile, 'duplicates.arsenal');
+    await shelf.transfer(root, { type: 'backup', file, apply: true });
+    const [header, firstLine] = (await readFile(file, 'utf8')).trimEnd().split('\n');
+    const { check: _ignored, ...row } = JSON.parse(firstLine!);
+    void _ignored;
+    const another = randomUUID();
+    const duplicate = { ...row, card: { ...row.card, id: another, note: '另一个批注' } };
+    await writeFile(file, JSON.stringify({ ...JSON.parse(header!), count: 2 }) + '\n' +
+      firstLine + '\n' + JSON.stringify({ ...duplicate, check: crc32(JSON.stringify(duplicate)) }) + '\n');
+    const action = { type: 'restore', file } as const;
+    const preview = await shelf.transfer(destination, action);
+    expect(preview).toMatchObject({ matched: 0, conflicts: 2, issues: [
+      { id: first, conflict: 'duplicate-frame' }, { id: another, conflict: 'duplicate-frame' },
+    ] });
+    const apply = await shelf.transfer(destination, { ...action, apply: true,
+      expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+    expect(apply).toMatchObject({ matched: 0, conflicts: 2, added: 0, issues: preview.issues });
+    expect((await list()).items).toHaveLength(0);
+    const one = { ...action, ids: [first] };
+    const selected = await shelf.transfer(destination, one);
+    expect(await shelf.transfer(destination, { ...one, apply: true,
+      expectedSourceVersion: selected.sourceVersion, expectedDestinationVersion: selected.destinationVersion }))
+      .toMatchObject({ added: 1, conflicts: 0 });
+    const [kept] = (await list()).items;
+    await shelf.run(destination, { type: 'edit', id: kept!.id, change: { note: '本机已有批注' } }, 'director');
+    const retry = await shelf.transfer(destination, action);
+    expect(retry).toMatchObject({ matched: 0, conflicts: 2, issues: preview.issues });
+    expect(await shelf.transfer(destination, { ...action, apply: true,
+      expectedSourceVersion: retry.sourceVersion, expectedDestinationVersion: retry.destinationVersion }))
+      .toMatchObject({ added: 0, conflicts: 2, issues: retry.issues });
+    expect((await list()).items).toMatchObject([{ id: kept!.id, note: '本机已有批注' }]);
+    expect((await list(root)).items).toMatchObject([{ id: first, note: '第0帧' }]);
+  } finally { await close(); }
+});

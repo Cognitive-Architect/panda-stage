@@ -160,6 +160,7 @@ export const ArsenalTransferReportSchema = z.strictObject({
   issues: z.array(z.strictObject({
     id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
     archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
+    frameIndex: z.int().nonnegative().optional(), conflict: z.enum(['incoming-actor', 'target-actor', 'duplicate-frame']).optional(),
   })).max(48),
   samples: z.array(z.strictObject({ id: z.uuid(), relativePath: FileIdentity.relativePath,
     name: CandidateIdentity.libraryItemName, frameIndex: z.int().nonnegative() })).max(48),
