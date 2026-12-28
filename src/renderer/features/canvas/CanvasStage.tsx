@@ -483,20 +483,14 @@ export function CanvasStage({
   const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
   const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
-    if (layer) {
-      configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
-      // Only native artwork can serve as a reference. Keep both layers on the editor's pixel ratio.
-      if (layer.hasName?.('project-artwork')) layer.getNativeCanvasElement().dataset.stageContent = 'true';
-    }
+    if (!layer) return;
+    configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
+    // Both layers share the editor ratio. Only a native artwork layer
+    // owns the scene pixels and its matching ref cleanup.
+    if (!layer.hasName?.('project-artwork') || !layer.getNativeCanvasElement) return;
+    layer.getNativeCanvasElement().dataset.stageContent = 'true';
+    return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined);
   }, []);
-  const detachArtwork = useRef<(() => void) | undefined>(undefined);
-  const configureArtwork = useCallback((layer: Konva.Layer | null) => {
-    detachArtwork.current?.();
-    configureEditorLayer(layer);
-    detachArtwork.current = layer
-      ? attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined)
-      : undefined;
-  }, [configureEditorLayer]);
   const snapshot = useSyncExternalStore(
     panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
     editorProjectStore.getEditingSnapshot,
@@ -3336,7 +3330,7 @@ export function CanvasStage({
                 ref={konvaStageRef}
                 width={stageWidth}
               >
-                <KonvaLayer listening name="project-artwork" ref={configureArtwork}>
+                <KonvaLayer listening name="project-artwork" ref={configureEditorLayer}>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
                     height={stageHeight}

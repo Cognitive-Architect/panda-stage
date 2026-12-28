@@ -100,10 +100,10 @@ async function defaultReadCanvasImage(request: {
 }): Promise<AssetCanvasImageReadResponse | DisplayImage> {
   const assets = window.pandaStage.assets;
   // A sampled video frame has a composite id, not a still-image UUID.
-  if (request.assetId.includes('#frame:')) return assets.readCanvasImage(request);
-  const display = await assets.displayImage?.({ ...request, purpose: 'canvas' });
-  if (display?.status === 'stale') throw Error('Canvas image source changed.');
-  if (display?.status === 'ready') return { ok: true, status: 'ready', url: display.url };
+  if (!assets.displayImage || request.assetId.includes('#frame:')) return assets.readCanvasImage(request);
+  const display = await assets.displayImage({ ...request, purpose: 'canvas' });
+  if (display.status === 'stale') throw Error('Canvas image source changed.');
+  if (display.status === 'ready') return { ok: true, status: 'ready', url: display.url };
   return assets.readCanvasImage(request);
 }
 
