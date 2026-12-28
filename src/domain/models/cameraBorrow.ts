@@ -8,10 +8,24 @@ const Pair = z.tuple([Time, Time]).refine(([a, b]) => a < b, 'Two ordered cuts a
 const Sample = z.strictObject({ timeMs: Time, u: z.number().min(-8).max(9), v: z.number().min(-8).max(9),
   zoom: z.number().gt(0).max(32), rotationDeg: z.number().min(-360).max(360), holdToNext: z.literal(true).optional() });
 const ReferenceSample = Sample.extend({ startsFullWeight: z.literal(true).optional(), hardCut: z.literal(true).optional(), beforeHardCut: z.literal(true).optional() });
-export const SavedCameraSelectionSchema = z.strictObject({
-  kind: z.literal('saved-camera'), sourceToken: IdSchema.optional(), sequenceId: IdSchema.optional(),
-  firstId: IdSchema, anchorEntryId: IdSchema, markerId: IdSchema,
+const Digest = z.string().regex(/^[a-f0-9]{64}$/);
+const recordId = z.string().trim().min(1).max(128);
+export const ApprovedCameraSelectionSchema = z.strictObject({
+  seriesId: recordId, sourceEpisodeId: recordId, resourceRecordId: recordId,
+  shotId: IdSchema, layerId: IdSchema, eventId: IdSchema, startMs: Time, endMs: Time,
+  token: Digest, performanceUsage: z.literal('example').optional(),
+}).refine(row => row.startMs < row.endMs);
+export const ApprovedCameraEvidenceSchema = z.strictObject({
+  selection: ApprovedCameraSelectionSchema, sourceProjectSha256: Digest, purpose: z.string().max(512),
+  reason: z.string().max(512), conditions: z.string().max(512),
+  scope: z.enum(['series', 'work']),
 });
+export type ApprovedCameraSelection = z.infer<typeof ApprovedCameraSelectionSchema>;
+export type ApprovedCameraEvidence = z.infer<typeof ApprovedCameraEvidenceSchema>;
+export const SavedCameraSelectionSchema = z.strictObject({
+  kind: z.literal('saved-camera'), sourceToken: IdSchema.optional(), approvedHistory: ApprovedCameraSelectionSchema.optional(), sequenceId: IdSchema.optional(),
+  firstId: IdSchema, anchorEntryId: IdSchema, markerId: IdSchema,
+}).refine(row => !(row.sourceToken && row.approvedHistory));
 export const ManualCameraSelectionSchema = z.strictObject({
   kind: z.literal('manual-video'), assetId: IdSchema, authorizedReference: z.literal(true),
   startMs: Time, endMs: Time, eventMs: Time, cuts: Pair,
@@ -27,10 +41,9 @@ export const CameraBorrowTargetSchema = z.strictObject({
 }).refine(row => !!row.sequenceId === !!row.occurrenceId && !(row.markerId && row.manualTargetMs !== undefined),
   'Use one target event or an explicit manual target frame.');
 
-const Digest = z.string().regex(/^[a-f0-9]{64}$/);
 const Provenance = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('saved-camera'), projectId: IdSchema, projectName: z.string().min(1).max(300),
-    updatedAt: z.string().max(60), sequenceId: IdSchema.optional(), firstId: IdSchema, anchorEntryId: IdSchema, markerId: IdSchema }),
+    updatedAt: z.string().max(60), approvedHistory: ApprovedCameraEvidenceSchema.optional(), sequenceId: IdSchema.optional(), firstId: IdSchema, anchorEntryId: IdSchema, markerId: IdSchema }),
   z.strictObject({ kind: z.literal('manual-video'), assetId: IdSchema, assetName: z.string().min(1).max(300), sha256: Digest }),
 ]);
 export const CameraBorrowReferenceSchema = z.strictObject({

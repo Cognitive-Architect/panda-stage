@@ -8,6 +8,7 @@ import { writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { createLibrarySymbolIndex } from './desktop-library-symbol-index';
 import { listZipFlas } from '../services/fla-library-zip';
 import { selectedSourceVersion } from '../services/selected-source-version';
+import { privateArsenalCacheFile, type ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 
 const MAX_SHARED_LISTINGS = 16;
 const MAX_WATCHED_DIRECTORIES = 32;
@@ -66,8 +67,8 @@ function isFresh(listing: Pick<Listing, 'indexedAtMs'>, now = Date.now()) {
 }
 
 /** A disposable search hint, never an authorization or import receipt. */
-export function createDesktopLibraryDirectoryIndex(userData?: string) {
-  const symbols = createLibrarySymbolIndex(userData);
+export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCacheMiB?: number, guard?: ArsenalCacheFileGuard, resources?: import('../services/arsenal-storage').ArsenalResourcePolicy) {
+  const symbols = createLibrarySymbolIndex(userData, symbolCacheMiB, guard, resources?.canWrite);
   type Members = Awaited<ReturnType<typeof listZipFlas>>;
   const archives = new Map<string, { version: string; listing: Members; weight: number; indexedAtMs: number }>();
   let archiveSize = 0;
@@ -96,6 +97,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   }
   const targetPath = userData && path.join(userData, INDEX_NAME);
   const listings = new Map<string, Listing>();
+  // A watcher cannot report changes that occurred while Main was closed.
+  // Reconcile saved names once when their directory is reached, without
+  // scanning the rest of the library or disposing the versioned symbol index.
+  const unverifiedListings = new WeakSet<Listing>();
   const pending = new Map<string, Promise<readonly Row[]>>();
   const watched = new Map<string, { watcher: FSWatcher; generation: number }>();
   let nextGeneration = 0;
@@ -155,7 +160,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   };
 
   async function load() {
-    if (!targetPath) return;
+    if (!targetPath || !privateArsenalCacheFile(targetPath, guard)) return;
     try {
       const info = await lstat(targetPath);
       if (!info.isFile() || info.size > MAX_INDEX_BYTES) return;
@@ -176,7 +181,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
         for (const listing of saved.listings) {
           if (isFresh(listing) && listing.rows.every((row, index) =>
             (row.directory || identifyLibrarySource(row.name).kind !== null) &&
-            (index === 0 || compare(listing.rows[index - 1]!.name, row.name) < 0))) keep(listing);
+            (index === 0 || compare(listing.rows[index - 1]!.name, row.name) < 0))) {
+            keep(listing);
+            unverifiedListings.add(listing);
+          }
         }
       } finally { await file.close(); }
     } catch {
@@ -186,6 +194,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
 
   async function read(root: string, directory: string, refresh = false,
     onTransfer?: (name: string, target: string) => void): Promise<readonly Row[]> {
+    await resources?.refresh();
     await (loaded ??= load());
     const before = await lstat(directory, { bigint: true });
     if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
@@ -198,11 +207,14 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     const watchRecord = ensureWatch(key, directory);
     const generation = watchRecord?.generation;
     const cached = listings.get(key);
-    if (!refresh && cached?.version === version && isFresh(cached)) {
+    const matching = !refresh && cached?.version === version && isFresh(cached);
+    if (matching && !unverifiedListings.has(cached)) {
       keep(cached);
       return cached.rows;
     }
-    if (listings.delete(key)) changed = true;
+    // Keep an unverified, otherwise matching hint for comparison only.
+    // It cannot be returned until a live enumeration validates its names.
+    if (!matching && listings.delete(key)) changed = true;
     const pendingKey = key + ':' + version + ':' + (generation ?? 0);
     const previous = pending.get(pendingKey);
     if (previous && !refresh) return previous;
@@ -231,6 +243,13 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
           selectedSourceVersion(await lstat(directory, { bigint: true })) === version && !stopped &&
           pending.get(pendingKey) === listing &&
           (!watchRecord || (watched.get(key) === watchRecord && watchRecord.generation === generation))) {
+        if (matching && listings.get(key) === cached &&
+            rows.length === cached.rows.length && rows.every((row, i) =>
+              row.name === cached.rows[i]!.name && row.directory === cached.rows[i]!.directory)) {
+          unverifiedListings.delete(cached);
+          keep(cached);
+          return cached.rows;
+        }
         keep({ key, version, indexedAtMs: Date.now(), rows });
         changed = true;
       }
@@ -239,9 +258,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   }
 
   async function flush(): Promise<void> {
-    if (!targetPath || !changed) return;
+    await resources?.refresh();
+    if (!targetPath || !changed || resources?.canWrite() === false || !privateArsenalCacheFile(targetPath, guard)) return;
     while (writing) await writing;
-    if (!changed) return;
+    if (!changed || resources?.canWrite() === false || !privateArsenalCacheFile(targetPath, guard)) return;
     changed = false;
     const filePath = targetPath;
     const entries: Listing[] = [];
@@ -259,7 +279,9 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
       temporaryPath: path.join(path.dirname(filePath), '.library-index-' + randomUUID() + '.tmp'),
       maxBytes: MAX_INDEX_BYTES,
       label: 'Desktop library index',
-    }).catch(() => undefined);
+      beforeWrite: () => { if (resources?.canWrite() === false || !privateArsenalCacheFile(filePath, guard)) throw Error('Cache write unavailable.'); },
+      afterSync: () => { if (resources?.canWrite() === false || !privateArsenalCacheFile(filePath, guard)) throw Error('Cache write unavailable.'); },
+    }).catch(() => { if (resources?.canWrite() === false) changed = true; });
     try { await writing; }
     finally { writing = undefined; }
   }

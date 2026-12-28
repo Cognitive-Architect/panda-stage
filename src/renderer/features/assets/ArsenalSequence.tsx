@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowRightLeft, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Grid2X2, Image, Pause, Play, RotateCcw, Scissors, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowRightLeft, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Copy, Grid2X2, Image, Pause, Play, RotateCcw, Scissors, Trash2 } from 'lucide-react';
 import { ANIMATION_MAX_FRAMES } from '../../../domain/models/animation';
 import type { ImageSequenceFrame, ImageSequencePage } from '../../../shared/library-image-sequence-api';
 import { importLibraryClip } from './importLibraryClip';
@@ -170,7 +170,8 @@ export function SequenceCut({ page, offset, setOffset, invoke, libraryToken, loc
       {action('前移一格', <ArrowLeft size={15} />, () => move(-1), atStart)}
       {action('后移一格', <ArrowRight size={15} />, () => move(1), atEnd)}
       {action('倒序', <ArrowRightLeft size={15} />, () => change([...frames].reverse(), frames.length - index - 1), frames.length < 2)}
-      {action('移除此帧', <Trash2 size={15} />, () => change(frames.filter(f => f !== current), atEnd ? index - 1 : index), frames.length < 2)}
+      {page.sheet && action('重复此帧', <Copy size={15} />, () => change([...frames.slice(0, index + 1), current, ...frames.slice(index + 1)], index + 1), frames.length >= ANIMATION_MAX_FRAMES)}
+      {action('移除此帧', <Trash2 size={15} />, () => change(frames.filter((_, i) => i !== index), atEnd ? index - 1 : index), frames.length < 2)}
       {action('还原序列', <RotateCcw size={15} />, () => change(page.frames, 0), frames === page.frames)}
     </div>}
     <div className="fla-symbol-adopt">

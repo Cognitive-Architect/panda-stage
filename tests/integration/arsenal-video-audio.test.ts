@@ -33,9 +33,9 @@ it('keeps late sound aligned, rejects empty cuts, and places the selected origin
       '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', file]);
     const expectedSource = selectedSourceVersion(await lstat(file, { bigint: true }));
     const referenceRange = { startMs: 150, endMs: 710 };
-    const read = async (mode: 'preview' | 'select', motion?: true | 'with-audio') => {
+    const read = async (mode: 'preview' | 'select', motion?: true | 'with-audio', verifyVideo?: true) => {
       const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', mode,
-        candidates: [{ root, relativePath, expectedSource, referenceRange, motion }] });
+        candidates: [{ root, relativePath, expectedSource, referenceRange, motion, verifyVideo }] });
       if (command.name !== 'library.preview') throw Error('preview required');
       const result = await previewDesktopLibrary(command, new FFmpegThumbnailGenerator(ffmpegPath),
         new AbortController().signal, undefined, undefined, media);
@@ -55,6 +55,9 @@ it('keeps late sound aligned, rejects empty cuts, and places the selected origin
     expect((await media.probeReferenceVideo(previewFile)).hasAudio).toBe(false);
     const chosen = await read('select');
     const digest = hash('sha256', await readFile(file));
+    expect(await read('preview', undefined, true)).toMatchObject({ videoSourceVersion: expect.stringContaining(digest),
+      videoEvidence: { range: referenceRange, hasAudio: true },
+      videoAudioCommand: { name: 'asset.import', params: { expectedSourceVersion: expect.stringContaining(digest), referenceRange } } });
     expect(chosen).toMatchObject({ status: 'selected', levels: { preview: 'unverified' }, videoAudioCommand: { name: 'asset.import',
       params: { paths: [file], referenceRange, expectedSourceVersion: expect.stringContaining(digest), videoAudio: {} } } });
     const projectService = new ProjectService();

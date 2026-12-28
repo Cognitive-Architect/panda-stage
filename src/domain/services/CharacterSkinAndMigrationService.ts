@@ -21,6 +21,7 @@ import {
   type CharacterSemanticSlotRole,
   type CharacterSkin,
   type CharacterSkinEvent,
+  resolveCharacterPartVisualSource,
   type CharacterStructureMapping,
   type Layer,
   type LayerParentAttachment,
@@ -62,7 +63,7 @@ export function computeCharacterStructureSignature(character: AdaptivePartsChara
 export function setCharacterSemanticSlotRoles(
   rawProject: Project,
   characterId: string,
-  roles: Readonly<Record<string, CharacterSemanticSlotRole>>,
+  roles: Readonly<Record<string, CharacterSemanticSlotRole | null>>,
   now: () => Date = () => new Date(),
 ): Project {
   const project = ProjectSchema.parse(rawProject);
@@ -76,18 +77,55 @@ export function setCharacterSemanticSlotRoles(
       throw new Error(`角色不存在部件 ${partId}，无法设置语义槽角色。`);
     }
   }
+  const nextRoles = { ...character.semanticSlotRoles };
+  let changed = false;
+  for (const [partId, role] of Object.entries(roles)) {
+    if (role === null) { if (nextRoles[partId] !== undefined) { delete nextRoles[partId]; changed = true; } }
+    else if (nextRoles[partId] !== role) { nextRoles[partId] = role; changed = true; }
+  }
+  if (!changed) return rawProject;
   return ProjectSchema.parse({
     ...project,
-    characters: project.characters.map((candidate) =>
-      candidate.id === characterId && candidate.mode === 'adaptive-parts'
-        ? {
-            ...candidate,
-            semanticSlotRoles: { ...(candidate.semanticSlotRoles ?? {}), ...roles },
-          }
-        : candidate,
-    ),
+    characters: project.characters.map(candidate => candidate.id === characterId && candidate.mode === 'adaptive-parts'
+      ? { ...candidate, semanticSlotRoles: Object.keys(nextRoles).length ? nextRoles : undefined } : candidate),
     updatedAt: now().toISOString(),
   });
+}
+
+/** Carry an explicit correction only onto one newly created occurrence of
+ * the same raw authored source and span. Conflicting prior roles stay unknown. */
+export function inheritAuthoredPartRoles(project: Project, characterId: string, now: () => Date = () => new Date()): Project {
+  const character = project.characters.find(row => row.id === characterId);
+  if (character?.mode !== 'adaptive-parts') return project;
+  const key = (part: AdaptivePartsCharacter['parts'][number]) => part.source.kind === 'source-instance'
+    ? part.source.semanticReuseKey ?? part.source.sourceId : undefined;
+  const roles: Record<string, CharacterSemanticSlotRole> = {};
+  for (const part of character.parts) {
+    const identity = key(part);
+    if (!identity || character.parts.filter(row => key(row) === identity).length !== 1) continue;
+    const matches = new Set<CharacterSemanticSlotRole>();
+    let ambiguous = false;
+    const imageHash = (row: AdaptivePartsCharacter['parts'][number]) => {
+      const visual = resolveCharacterPartVisualSource(row);
+      return visual.kind === 'image' ? project.assets.find(asset => asset.id === visual.assetId)?.sha256 : undefined;
+    };
+    for (const donor of project.characters) {
+      if (donor.id === characterId || donor.mode !== 'adaptive-parts') continue;
+      const candidates = donor.parts.filter(row => key(row) === identity || (row.source.kind === 'source-instance' &&
+        part.source.kind === 'source-instance' && row.source.sourceId === part.source.sourceId));
+      if (candidates.length > 1) { ambiguous = true; break; }
+      if (!candidates.length) continue;
+      const candidate = candidates[0]!;
+      if (candidate.source.kind !== 'source-instance') continue;
+      // An appearance replacement is not proof of the original authored role.
+      const digest = imageHash(candidate);
+      if (!digest || (candidate.source.semanticBounds ? candidate.source.semanticBounds.imageSha256 !== digest : digest !== imageHash(part))) continue;
+      const role = donor.semanticSlotRoles?.[candidate.partId];
+      if (role) matches.add(role);
+    }
+    if (!ambiguous && matches.size === 1) roles[part.partId] = [...matches][0]!;
+  }
+  return Object.keys(roles).length ? setCharacterSemanticSlotRoles(project, characterId, roles, now) : project;
 }
 
 /**

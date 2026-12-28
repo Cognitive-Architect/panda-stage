@@ -1,10 +1,10 @@
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
 import { castDesktopLibrary } from '../../src/main/ipc/desktop-library-casting';
@@ -111,8 +111,9 @@ it('keeps manual identity local to the selected versions and gives agent and dir
     const run = page.items.find(item => item.libraryItemName.endsWith('跑步'))!;
     const ids: string[] = [];
     for (const row of [back, run]) {
+      const sourceDigest = createHash('sha256').update(await readFile(path.join(root, row.relativePath))).digest('hex');
       const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
-        () => ({ ...row, sourcePath: path.join(root, row.relativePath), archiveEntry: undefined,
+        () => ({ ...row, sourcePath: path.join(root, row.relativePath), archiveEntry: undefined, sourceDigest,
           frameCount: 30, frameIndex: 0, originalSize: { width: 400, height: 650 }, pngBase64: 'AAAA' }));
       if (kept.kind !== 'shelf') throw Error('Missing card');
       ids.push(kept.items[0]!.id);
@@ -122,12 +123,12 @@ it('keeps manual identity local to the selected versions and gives agent and dir
     expect(await actor()).toMatchObject({ total: 2, items: [{ code }, { libraryItemName: '甲/剑客 挥剑' }] });
     const edits = ids.map(id => ({ id, expected: { actor: null }, change: { actor: '小陆' } }));
     await shelf.run(root, { type: 'batch', edits }, 'director');
-    expect(await actor()).toMatchObject({ label: '小陆', assigned: true, total: 2,
+    expect(await actor()).toMatchObject({ label: '小陆', recordedAssignment: true, selectedAssignmentVerified: true, total: 2,
       items: [{ code }, { code: run.code, relativePath: 'b.fla' }] });
     const result = await castDesktopLibrary({ name: 'library.cast', roots: [root], detail: 'full',
       roles: [{ id: 'hero', must: ['小陆'], beats: ['背面', '跑步'] }] }, new AbortController().signal, index, shelf);
     expect(result).toMatchObject({ data: { roles: [{ groupCount: 1, groups: [{
-      basis: 'assigned', missingBeats: [], choices: [
+      basis: 'recorded-assignment-unverified', missingBeats: [], choices: [
         { code, nextCommand: { params: { relativePath: 'a.fla' } } },
         { code: run.code, nextCommand: { params: { relativePath: 'b.fla' } } },
       ],
@@ -136,11 +137,88 @@ it('keeps manual identity local to the selected versions and gives agent and dir
       roles: [{ id: 'not-an-action', beats: ['小陆'] }] }, new AbortController().signal, index, shelf);
     expect(namedBeat).toMatchObject({ data: { roles: [{ groups: [] }] } });
     await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '另一个演员' } }, 'director');
-    expect(await actor()).toMatchObject({ total: 1, label: '小陆' });
+    expect(await actor()).toMatchObject({ total: 1, label: '小陆', assigned: true, selectedAssignmentVerified: true });
     await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '小陆' } }, 'director');
     await writeFile(path.join(root, 'b.fla'), await stage(['乙/剑客 跑步', '其他人']));
     expect(await actor()).toMatchObject({ total: 1 });
     await shelf.run(root, { type: 'edit', id: ids[0]!, change: { actor: null } }, 'director');
     expect(await actor()).toMatchObject({ label: '甲/剑客', total: 2 });
   } finally { browser.close(); shelf.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('does not treat an old recorded actor assignment as verified when actual FLA bytes changed beneath the retained metadata', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-stale-bytes-')));
+  const index = createDesktopLibraryDirectoryIndex(root), shelf = createArsenalShelf(root, async () => Buffer.from([2]));
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { shelf });
+  try {
+    const file = path.join(root, 'same.fla');
+    const old = await stage(['同名/剑客 背面']), replacement = await stage(['同名/剑客 背面', '其他不相关']);
+    await writeFile(file, replacement);
+    const page = await browser.read(root, { kind: 'search', search: '剑客' });
+    if (page?.kind !== 'page') throw Error('Missing page');
+    const candidate = page.items[0]!;
+    // Model a provider/Windows metadata collision while retaining the actual
+    // digest of the historical bytes, not the replacement's digest.
+    const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+      ...candidate, sourcePath: file, sourceDigest: createHash('sha256').update(old).digest('hex'), archiveEntry: undefined,
+      frameCount: 2, frameIndex: 0, originalSize: { width: 10, height: 10 }, pngBase64: 'AAAA',
+    }));
+    if (kept.kind !== 'shelf') throw Error('Missing history');
+    await shelf.run(root, { type: 'edit', id: kept.items[0]!.id, change: { actor: '旧演员' } }, 'director');
+    const profile = await browser.read(root, { kind: 'profile', code: candidate.code, relativePath: candidate.relativePath,
+      sourceVersion: candidate.sourceVersion, libraryItemName: candidate.libraryItemName });
+    expect(profile).toMatchObject({ label: '旧演员', recordedAssignment: true });
+    expect(profile).not.toHaveProperty('assigned');
+    expect(profile).not.toHaveProperty('selectedAssignmentVerified');
+    const cast = await castDesktopLibrary({ name: 'library.cast', roots: [root], roles: [{ id: 'selected', must: ['旧演员'] }] },
+      new AbortController().signal, index, shelf);
+    expect(cast).toMatchObject({ data: { roles: [{ groups: [{ label: '旧演员', basis: 'recorded-assignment-unverified' }] }] } });
+  } finally { browser.close(); shelf.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('keeps ordered authored performance name and orientation evidence distinct from missing frames and actual continuity', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-performance-segments-')));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  try {
+    await writeFile(path.join(root, 'first.fla'), await stage(['甲/演员 正面 起步']));
+    await writeFile(path.join(root, 'wrong.fla'), await stage(['乙/演员 背面 起步', '乙/演员 背面 落脚', '乙/演员 背面 坐下']));
+    await writeFile(path.join(root, 'unknown.fla'), await stage(['丙/演员 正面 起步', '丙/演员 落脚', '丙/演员 正面 背面 坐下']));
+    await writeFile(path.join(root, 'matching.fla'), await stage(['丁/演员 正面 起步', '丁/演员 正面 落脚', '丁/演员 正面 坐下',
+      '丁/演员 红衣 背面 起步']));
+    await writeFile(path.join(root, 'shared.fla'), await stage(['戊/演员 正面 起步 落脚 坐下']));
+    const parsed = DesktopLibraryCommandSchema.parse({ name: 'library.cast', roots: [root], detail: 'full', roles: [{
+      id: 'sequence', performanceBeats: ['起步', '落脚', '坐下'].map(phrase => ({ phrase, orientation: 'front' })),
+    }], limit: 12 });
+    if (parsed.name !== 'library.cast') throw Error('Expected cast');
+    expect(DesktopLibraryCommandSchema.safeParse({ ...parsed,
+      roles: [{ ...parsed.roles[0], beats: ['起步'] }] }).success).toBe(false);
+    const result = await castDesktopLibrary(parsed, new AbortController().signal, index);
+    if (!result.ok) throw Error(result.message);
+    const role = (result.data.roles as Array<{ groups: Array<{ label: string }> }>)[0]!;
+    const group = (label: string) => role.groups.find(row => row.label === label);
+    expect(group('甲/演员')).toMatchObject({ status: 'partial', missingBeats: ['落脚', '坐下'], continuity: 'unverified',
+      performance: { nameConditions: 'partial', appearanceContinuity: 'unverified', contactContinuity: 'unverified',
+        segments: [
+          { phrase: '起步', status: 'declared-orientation-match', orientationEvidence: ['正面'], missingFrames: null, repairFrames: null,
+            candidate: { libraryItemName: '甲/演员 正面 起步', relativePath: 'first.fla' } },
+          { phrase: '落脚', status: 'missing-action-name', missingFrames: null, repairFrames: null },
+          { phrase: '坐下', status: 'missing-action-name', missingFrames: null, repairFrames: null },
+        ] } });
+    expect(group('乙/演员')).toMatchObject({ status: 'partial', missingBeats: [], performance: { nameConditions: 'partial', segments:
+      ['起步', '落脚', '坐下'].map(phrase => ({ phrase, status: 'declared-orientation-mismatch', orientationEvidence: ['背面'],
+        candidate: { relativePath: 'wrong.fla', libraryItemName: '乙/演员 背面 ' + phrase,
+          nextCommand: { name: 'library.inspect', params: { relativePath: 'wrong.fla', libraryItemName: '乙/演员 背面 ' + phrase } } },
+        missingFrames: null, repairFrames: null })) } });
+    expect(group('丙/演员')).toMatchObject({ status: 'partial', performance: { segments: [
+      { status: 'declared-orientation-match' }, { status: 'declared-orientation-unknown', orientationEvidence: [] },
+      { status: 'declared-orientation-unknown', orientationEvidence: ['正面', '背面'] },
+    ] } });
+    expect(group('丁/演员')).toMatchObject({ status: 'name-match', continuity: 'unverified', performance: {
+      nameConditions: 'complete', appearanceContinuity: 'unverified', contactContinuity: 'unverified',
+      segments: ['起步', '落脚', '坐下'].map(phrase => ({ phrase, status: 'declared-orientation-match', missingFrames: null, repairFrames: null })),
+    } });
+    expect(role.groups[0]?.label).toBe('丁/演员');
+    expect(group('丁/演员 红衣')).toMatchObject({ status: 'partial' });
+    expect(group('戊/演员')).toMatchObject({ continuity: 'unverified', performance: { nameConditions: 'complete', distinctNamedCandidates: 1 } });
+  } finally { index.close(); await rm(root, { recursive: true, force: true }); }
 });

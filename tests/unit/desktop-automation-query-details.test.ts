@@ -365,6 +365,36 @@ it('unifies declared needs across shots while preserving project matches and ext
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
 });
 
+it('orders deduplicated episode preparation by explicit shoot order without merging a distinct selected appearance', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/example/ordered-needs.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot();
+  const request = { kind: 'production-needs', script: { version: 1, shots: [
+    { name: '第一镜', cast: [{ name: '熊猫' }], props: ['旧木箱'] },
+    { name: '第二镜', cast: [{ name: '熊猫' }], props: ['旧木箱'] },
+    { name: '第三镜', cast: [{ name: '熊猫' }], props: ['缺失的杯'] },
+    { name: '不拍', cast: [{ name: '熊猫' }] },
+  ] }, scene: { 3: { cast: { 0: { characterId: IDS.character, expressionId: IDS.expressionAngry } } }, 4: { included: false } } };
+  const result = query({ ...request, shootOrder: [3, 2, 1] });
+  expect(result).toMatchObject({ ok: true, data: { shootOrder: [3, 2, 1], total: 4, items: [
+    { kind: 'cast', selected: { characterId: IDS.character, expressionId: IDS.expressionAngry }, occurrences: [{ blockIndex: 3 }] },
+    { kind: 'prop', name: '缺失的杯', status: 'missing', occurrences: [{ blockIndex: 3 }] },
+    { kind: 'cast', selected: { characterId: IDS.character, expressionId: IDS.expressionNormal }, occurrences: [{ blockIndex: 2 }, { blockIndex: 1 }] },
+    { kind: 'prop', name: '旧木箱', status: 'missing', occurrences: [{ blockIndex: 2 }, { blockIndex: 1 }] },
+  ] } });
+  expect(query({ ...request, script: { version: 1, shots: [
+    { name: '第一镜', template: '尚无模板甲' }, { name: '第二镜', cast: [{ name: '熊猫' }] },
+    { name: '第三镜', template: '尚无模板乙' }, { name: '不拍', cast: [{ name: '熊猫' }] },
+  ] }, scene: { 4: { included: false } }, shootOrder: [3, 2, 1] })).toMatchObject({ ok: true, data: {
+    unresolvedTemplates: [{ blockIndex: 3, templateName: '尚无模板乙' }, { blockIndex: 1, templateName: '尚无模板甲' }],
+    items: [{ kind: 'cast', occurrences: [{ blockIndex: 2 }] }],
+  } });
+  expect(query({ ...request, shootOrder: [3, 2] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(query({ ...request, shootOrder: [3, 2, 4] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(() => parseQuery({ ...request, shootOrder: [3, 3, 1] })).toThrow();
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
+
 it('separates authored production gaps from schema errors and never inspects frames or edits the project', () => {
   const shotId = fixtureId(27);
   const dialogueId = fixtureId(28);
@@ -555,5 +585,52 @@ it('ranks project casting references by explicit binding and authored evidence w
   if (!plain.ok || !result.ok) throw new Error('Expected read-only casting results');
   const enriched = result.data.items as Array<Record<string, unknown>>;
   expect(enriched.map(({ casting, ...need }) => { expect(casting).toBeDefined(); return need; })).toEqual(plain.data.items);
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('keeps explicit per-shot effect, audio and actor-action needs alongside exact scene matches and shoot order without guessing readiness', () => {
+  const base = buildProjectWithAnimation(), actionId = fixtureId(810), soundA = fixtureId(811), soundB = fixtureId(812),
+    effect = fixtureId(813), bgm = fixtureId(814);
+  const project = ProjectSchema.parse({ ...base, characters: base.characters.map(character => character.id === IDS.character ?
+    { ...character, actions: [{ id: actionId, name: '倚靠', animationId: IDS.animation, placement: { offsetX: 0, offsetY: 0, scale: 1 } }] } : character),
+    assets: [...base.assets,
+      { id: soundA, name: '脚步', kind: 'audio', usage: 'sfx', relativePath: 'assets/step-a.wav', mimeType: 'audio/wav', durationMs: 1000 },
+      { id: soundB, name: '脚步', kind: 'audio', usage: 'sfx', relativePath: 'assets/step-b.wav', mimeType: 'audio/wav', durationMs: 2000 },
+      { id: effect, name: '冷光', kind: 'image', usage: 'effect', keywords: [], relativePath: 'assets/cold.png', mimeType: 'image/png', width: 100, height: 100 },
+      { id: bgm, name: '破庙环境', kind: 'audio', usage: 'bgm', relativePath: 'assets/ambience.wav', mimeType: 'audio/wav' },
+    ] });
+  editorProjectStore.open('C:/example/declared-material-needs.pandastage', project);
+  const before = editorProjectStore.getSnapshot();
+  const input = { kind: 'production-needs', script: { version: 1, shots: [
+    { name: '第一镜', cast: [{ name: '熊猫' }], props: ['缺碗'] },
+    { name: '第二镜', cast: [{ name: '熊猫' }] },
+  ] }, shootOrder: [2, 1], includeCastingCandidates: true, declaredMaterialNeeds: [
+    { blockIndex: 1, kind: 'action', name: '倚靠', castIndex: 0, actionId },
+    { blockIndex: 1, kind: 'effect', name: '冷光', assetId: effect },
+    { blockIndex: 1, kind: 'sfx', name: '脚步' },
+    { blockIndex: 2, kind: 'effect', name: '冷光', assetId: effect },
+    { blockIndex: 2, kind: 'effect', name: '烛火' },
+    { blockIndex: 2, kind: 'sfx', name: '风声' },
+    { blockIndex: 2, kind: 'sfx', name: '脚步', assetId: fixtureId(999) },
+    { blockIndex: 2, kind: 'bgm', name: '破庙环境', assetId: bgm },
+  ] };
+  const result = query(input);
+  if (!result.ok) throw Error(result.message);
+  expect(result.data).toMatchObject({ shootOrder: [2,1], items: expect.arrayContaining([
+    expect.objectContaining({ kind: 'cast', selected: expect.objectContaining({ characterId: IDS.character }) }),
+    expect.objectContaining({ kind: 'action', status: 'matched', selected: { characterId: IDS.character, actionId }, mediaFilesChecked: false, compatibility: 'unverified' }),
+    expect.objectContaining({ kind: 'effect', name: '冷光', status: 'matched', selected: { assetId: effect },
+      occurrences: [{ blockIndex: 2 }, { blockIndex: 1 }], mediaFilesChecked: false, compatibility: 'unverified' }),
+    expect.objectContaining({ kind: 'effect', name: '烛火', status: 'missing', externalSearch: expect.objectContaining({ search: '烛火' }) }),
+    expect.objectContaining({ kind: 'sfx', name: '风声', status: 'missing' }),
+    expect.objectContaining({ kind: 'sfx', name: '脚步', status: 'ambiguous', candidateCount: 2, selected: null }),
+    expect.objectContaining({ kind: 'sfx', name: '脚步', requestedId: fixtureId(999), status: 'missing', selected: null }),
+    expect.objectContaining({ kind: 'bgm', name: '破庙环境', status: 'unverified', selected: { assetId: bgm } }),
+  ]) });
+  const items = result.data.items as Array<{ id: string; name: string; occurrences: { blockIndex: number }[] }>;
+  expect(items.findIndex(row => row.name === '烛火')).toBeLessThan(items.findIndex(row => row.name === '倚靠'));
+  const canonical = query({ ...input, shootOrder: [1,2] });
+  if (!canonical.ok) throw Error(canonical.message);
+  expect((canonical.data.items as typeof items).map(row => row.id).sort()).toEqual(items.map(row => row.id).sort());
   expect(editorProjectStore.getSnapshot()).toBe(before);
 });

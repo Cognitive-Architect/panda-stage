@@ -18,10 +18,12 @@ import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService'
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
-import { applyActionRecipe, ProjectSchema, saveActionRecipe, CharacterNodeMotionService, CharacterBoneService } from '../../src/domain';
+import { applyActionRecipe, ProjectSchema, saveActionRecipe, CharacterNodeMotionService, CharacterBoneService, type Project } from '../../src/domain';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -5179,4 +5181,149 @@ it('continues a returned occurrence-key archive by +2 frames across the Main dra
   } finally {
     client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('prepares exact named wardrobe variants on shared actors and preserves accepted scene/member locks across two native grid rounds', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-wardrobe-grid-'));
+  const root = path.join(dir, 'crowd.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '群演换装' });
+  const fixture = buildProject(), actor = fixture.characters[0]!;
+  if (actor.mode !== 'single-image') throw Error('fixture');
+  const skinIds = [randomUUID(), randomUUID()], altIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const portraitIds = new Set<string>([IDS.assetChar, ...altIds.slice(0, 2)]);
+  const assets = await Promise.all([...fixture.assets, ...altIds.map((id, i) => ({
+    ...fixture.assets[0]!, id, name: '素材' + i, relativePath: 'variant-' + i + '.png',
+  }))].map(async (asset, index) => {
+    const size = portraitIds.has(asset.id) ? 640 : 1;
+    const pixels=new Uint8Array(size*size*4);
+    for(let at=0;at<pixels.length;at+=4) pixels.set([21+index,30,40,255],at);
+    const bytes = encodeRgbaPng({ width: size, height: size, data: pixels });
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), bytes);
+    return { ...asset, width: size, height: size, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }));
+  const second = randomUUID(), third = randomUUID(), shadow = randomUUID(), shot = fixture.shots[0]!, original = shot.layers.find(row => row.id === IDS.layerChar)!;
+  const rig = buildBoneFixture(1), rigActor = rig.project.characters.find(row=>row.id===rig.characterId)!;
+  if(rigActor.mode!=='adaptive-parts') throw Error('expected adaptive fixture');
+  const rigPart=rigActor.parts[0]!, rigLayer=rig.project.shots[0]!.layers.find(row=>row.id===rig.layerId)!;
+  const rigSkins=[randomUUID(),randomUUID()], framing={width:640,height:640,scale:1,offsetX:0,offsetY:0};
+  const project = ProjectSchema.parse({ ...fixture, id: created.project.id, assets,
+    characters: [{ ...actor, skins: skinIds.map((id,i) => ({ id, name: '阵营衣着' + i,
+      whole: { assetId: altIds[i]!, framing: { width: 640, height: 640, scale: 1, offsetX: 0, offsetY: 0 } },
+      expressionImages: { [IDS.expressionNormal]: altIds[i]! } })) },
+      { ...rigActor, skins:rigSkins.map((id,i)=>({id,name:'绑定换装'+i,partImages:{[rigPart.partId]:{
+        kind:'image',assetId:altIds[i]!,imageMapping:rigPart.imageMapping,
+      }}})) }],
+    voiceProfiles:[...fixture.voiceProfiles,...rig.project.voiceProfiles.filter(row=>!fixture.voiceProfiles.some(prior=>prior.id===row.id))],
+    shots: [{ ...shot, layers: [...shot.layers,
+      { ...original, id: second, name: '远景甲', x: 100, zIndex: 3 },
+      { ...original, id: third, name: '远景乙保留原时间轴', x: 200, zIndex: 4 },
+      { ...original,id:shadow,name:'私有精修覆盖',zIndex:5,characterAppearance:{whole:{assetId:IDS.assetChar,framing},expressionImages:{[IDS.expressionNormal]:IDS.assetChar}} },
+      { ...rigLayer,zIndex:6,characterAppearance:{rigless:{assetId:IDS.assetChar,framing}} }],
+      timelineEvents: [{ id: randomUUID(), type: 'character-skin', layerId: third, skinId: skinIds[0], startMs: 250, endMs: 250 }] }] });
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  let shown: Project | undefined;
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, candidate => { shown = candidate; return true; });
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  const client = startClient(wire.file), session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const run = async (action: object) => (await client.send({ name: 'rehearsal', session, action })).result as DesktopAutomationResult;
+  const layer = (p: Project,id: string) => p.shots[0]!.layers.find(row => row.id === id)!;
+  const assetAt = (p: Project,id: string) => buildStageRenderModel(p, evaluateExportShotAtTime(p,p.shots[0]!,0),
+    Object.fromEntries(p.assets.map(asset=>[asset.id,asset.relativePath]))).layers.find(row=>row.id===id)?.parts[0]?.asset.id;
+  const axis = (layerId: string) => ({ kind: 'casting-skin', label: '衣着', shotId: IDS.shot, layerId,
+    characterId: actor.id, values: skinIds });
+  const lock = (id: string) => [{field:'shots'},{id:IDS.shot},{field:'layers'},{id}];
+  const start = async (axes: object[], lockedPaths?: object[][]) => {
+    const setId = randomUUID(), revision = editorProjectStore.getSnapshot()!.revision;
+    const admitted = await run({ kind:'start-batch', planId:setId, expectedRevision:revision, goal:'少量阵营候选',
+      shotIds:[IDS.shot], grid:{version:1,labelPrefix:'群演',axes}, ...(lockedPaths && {lockedPaths}) });
+    expect(admitted, JSON.stringify(admitted)).toMatchObject({ ok:true, data:{ mediaEvidence:'actual-file-digests' } });
+    const page = await run({kind:'batch-status',setId});
+    if (!page.ok) throw Error(page.message);
+    const rows = page.data.rows as {id:string;gridRow:{parameters:{label:string;value:string}[]}}[];
+    const advanced = await run({kind:'batch-advance',setId,expectedRevision:revision,candidateIds:rows.map(row=>row.id)});
+    return {setId, revision, rows, advanced};
+  };
+  try {
+    const first = await start([axis(IDS.layerChar), {kind:'artwork-source',label:'场景陈设',shotId:IDS.shot,layerId:IDS.layerAsset,
+      originalAssetId:IDS.assetBg,values:altIds.slice(2)}]);
+    expect(first.advanced, JSON.stringify(first.advanced)).toMatchObject({ok:true,data:{ready:4}});
+    const firstStatus = await run({kind:'batch-status',setId:first.setId});
+    if (!firstStatus.ok) throw Error(firstStatus.message);
+    const beforeReleased = (firstStatus.data.rows as {id:string;producerVersion:string;gridRow:unknown}[])[0]!;
+    expect(beforeReleased.producerVersion).toMatch(/^[a-f0-9]{64}$/u);
+    expect(await run({kind:'release',setId:first.setId,candidateId:beforeReleased.id})).toMatchObject({ok:true});
+    expect(await run({kind:'batch-rebuild',setId:first.setId,expectedRevision:first.revision,
+      expectedBaseline:firstStatus.data.baselineDigest,number:1})).toMatchObject({ok:true,data:{rows:[expect.objectContaining({
+        gridRow:beforeReleased.gridRow,producerVersion:beforeReleased.producerVersion,status:'ready',
+      })]}});
+    const rebuiltStatus=await run({kind:'batch-status',setId:first.setId});
+    if(!rebuiltStatus.ok) throw Error(rebuiltStatus.message);
+    const picked=(rebuiltStatus.data.rows as {id:string}[])[0]!;
+    expect(picked.id).not.toBe(beforeReleased.id);
+    expect(await run({kind:'preview',setId:first.setId,candidateId:picked.id,shotId:IDS.shot})).toMatchObject({ok:true});
+    expect(layer(shown!,IDS.layerChar).characterAppearance?.skinId).toBe(skinIds[0]);
+    expect(assetAt(shown!,IDS.layerChar)).toBe(altIds[0]);
+    expect(assetAt(shown!,second)).toBe(assetAt(initial.project,second));
+    expect(layer(shown!,second)).toEqual(layer(initial.project,second));
+    expect(layer(shown!,third)).toEqual(layer(initial.project,third));
+    expect(shown!.characters).toEqual(initial.project.characters);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    const selectedFile = path.join(root,assets.find(row=>row.id===altIds[0])!.relativePath), bytes = await readFile(selectedFile);
+    await writeFile(selectedFile, encodeRgbaPng({width:1,height:1,data:Uint8Array.of(250,1,2,255)}));
+    expect(await run({kind:'confirm',setId:first.setId,candidateId:picked.id,expectedRevision:first.revision})).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    await writeFile(selectedFile,bytes);
+    expect(await run({kind:'confirm',setId:first.setId,candidateId:picked.id,expectedRevision:first.revision})).toMatchObject({ok:true,data:{changed:true}});
+    const accepted = editorProjectStore.getSnapshot()!;
+    await run({kind:'release',setId:first.setId});
+    const next = await start([axis(second)],[lock(IDS.layerChar),lock(IDS.layerAsset)]);
+    expect(next.advanced, JSON.stringify(next.advanced)).toMatchObject({ok:true,data:{ready:2}});
+    const pickedNext = next.rows[1]!;
+    const ready = await run({kind:'batch-status',setId:next.setId});
+    expect(ready).toMatchObject({ok:true,data:{rows:expect.arrayContaining([expect.objectContaining({id:pickedNext.id,producerVersion:expect.stringMatching(/^[a-f0-9]{64}$/)})])}});
+    expect(await run({kind:'preview',setId:next.setId,candidateId:pickedNext.id,shotId:IDS.shot})).toMatchObject({ok:true});
+    expect(layer(shown!,IDS.layerChar)).toEqual(layer(accepted.project,IDS.layerChar));
+    expect(layer(shown!,IDS.layerAsset)).toEqual(layer(accepted.project,IDS.layerAsset));
+    expect(layer(shown!,second).characterAppearance?.skinId).toBe(skinIds[1]);
+    expect(assetAt(shown!,second)).toBe(altIds[1]);
+    expect(assetAt(shown!,IDS.layerChar)).toBe(altIds[0]);
+    expect(layer(shown!,second).source).toEqual(layer(initial.project,second).source);
+    expect(layer(shown!,third)).toEqual(layer(accepted.project,third));
+    expect(shown!.characters).toEqual(initial.project.characters);
+    expect(shown!.shots[0]!.timelineEvents).toEqual(initial.project.shots[0]!.timelineEvents);
+    expect(await run({kind:'confirm',setId:next.setId,candidateId:pickedNext.id,expectedRevision:next.revision})).toMatchObject({ok:true,data:{changed:true}});
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    const final=editorProjectStore.getSnapshot()!.project;
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(accepted.project.shots);
+    expect(editorProjectStore.redo()).toBe(true);
+    await projects.save(root,final);
+    expect((await projects.openReadOnly(root)).project.shots).toEqual(final.shots);
+    await run({kind:'release',setId:next.setId});
+    const privateGuard=await start([axis(shadow)]);
+    expect(privateGuard.advanced,JSON.stringify(privateGuard.advanced)).toMatchObject({ok:true,data:{ready:0,failed:2}});
+    await run({kind:'release',setId:privateGuard.setId});
+    const riglessGuard=await start([{kind:'casting-skin',label:'无骨架造型',shotId:IDS.shot,layerId:rig.layerId,characterId:rig.characterId,values:rigSkins}]);
+    expect(riglessGuard.advanced,JSON.stringify(riglessGuard.advanced)).toMatchObject({ok:true,data:{ready:0,failed:2}});
+    expect(await run({kind:'confirm',setId:riglessGuard.setId,candidateId:riglessGuard.rows[0]!.id,expectedRevision:riglessGuard.revision})).toMatchObject({ok:false});
+    await run({kind:'release',setId:riglessGuard.setId});
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(final.shots);
+    const eventGuard = await start([axis(third)]);
+    expect(eventGuard.advanced).toMatchObject({ok:true,data:{ready:0,failed:2}});
+    await run({kind:'release',setId:eventGuard.setId});
+    const blocked = await start([axis(IDS.layerChar)],[lock(IDS.layerChar)]);
+    expect(blocked.advanced).toMatchObject({ok:true,data:{failed:1}});
+    await run({kind:'release',setId:blocked.setId});
+    for(const row of assets) expect(createHash('sha256').update(await readFile(path.join(root,row.relativePath))).digest('hex')).toBe(row.sha256);
+  } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir,{recursive:true,force:true}); }
 });

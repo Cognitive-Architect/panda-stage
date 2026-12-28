@@ -17,6 +17,7 @@ import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { characterBoneDisplayName } from '../characters/characterView';
 import { SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
 import { CharacterBodyPoseGallery } from './CharacterBodyPoseGallery';
+import { CharacterMirrorPreview } from './CharacterMirrorPreview';
 
 const POSE_AXES = [
   ['transform.offsetX', '水平位移'], ['transform.offsetY', '垂直位移'], ['transform.rotationDeg', '旋转'],
@@ -294,6 +295,8 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   }
 
   const body = <>
+    {(embedded || expanded) && <CharacterMirrorPreview snapshot={snapshot} shot={shot} layer={layer} character={character}
+      disabled={!taskActive || assemblingArm || Boolean(currentPreview)} />}
     {(embedded || expanded) && pose ? <>
       <CharacterBodyPoseGallery project={snapshot.project} projectRoot={snapshot.projectRoot} shot={shot}
         layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !canPreview || assemblingArm || !taskActive} onSelect={previewPose} />

@@ -149,6 +149,53 @@ export function inspectEditorialReveal(project: Project, sequenceId: string, clu
     coverage: 'only-authored-evidence' as const };
 }
 
+/** Rehearsal-facing, deliberately narrower than the director's whole clue
+ * inspector. Only explicitly authored knowledge for the exact chosen role and
+ * occurrence at or before this playable point is exposed. Film ordering is
+ * not evidence of story-time continuity across cuts, flashbacks or other works. */
+export function inspectEditorialKnowledgeAt(project: Project, sequenceId: string, input: {
+  clueId: string; characterId: string; occurrenceId: string; atMs: number;
+}) {
+  const { sequence, view, clock } = scope(project, sequenceId);
+  const base = { projectId: project.id, sequenceId, clueId: input.clueId, characterId: input.characterId,
+    occurrenceId: input.occurrenceId, atMs: input.atMs, basis: 'authored-occurrence-knowledge-only' as const };
+  const unknown = (reason: 'POINT_UNAVAILABLE' | 'ROLE_UNAVAILABLE' | 'NO_VERIFIED_PRIOR_KNOWLEDGE' | 'AMBIGUOUS_AUTHOR_STATE') =>
+    ({ ...base, status: 'unknown' as const, reason });
+  const position = revealPlayPosition(view, input.atMs);
+  const sample = position && mapProjectTime(view, input.atMs);
+  const span = sample && clock.spans[sample.shotIndex ?? -1];
+  if (!position || position.occurrenceId !== input.occurrenceId || !sample?.shot || sample.transition ||
+      !span?.occurrence || span.reverse || span.occurrence.exchange?.gap) return unknown('POINT_UNAVAILABLE');
+  // Exactly one real current occurrence of the selected role is required.
+  const frame = evaluateShotAtTime(sample.shot, sample.shotLocalTimeMs, view);
+  const roleLayers = new Set(sample.shot.layers.filter(row => row.source.kind === 'character' &&
+    row.source.characterId === input.characterId && row.maskTargets === undefined).map(row => row.id));
+  const actors = frame.layers.filter(row => roleLayers.has(row.id) && row.visible && row.opacity > 0 && !row.parentSpaceUnavailable);
+  if (!project.characters.some(row => row.id === input.characterId) || actors.length !== 1) return unknown('ROLE_UNAVAILABLE');
+  const clue = sequence.reveals?.find(row => row.id === input.clueId);
+  if (!clue) return unknown('NO_VERIFIED_PRIOR_KNOWLEDGE');
+  const audio = resolveEditorialAudioMix(view);
+  const past = [];
+  for (const row of clue.knowledge) {
+    if (row.kind !== 'character' || row.characterId !== input.characterId) continue;
+    if ('occurrenceId' in row.at && row.at.occurrenceId !== input.occurrenceId) continue;
+    const resolution = resolvePoint(view, clock, row.at, audio);
+    // Unresolved markers for this role cannot support an inferred state (or
+    // be placed before/after a valid marker by guessing).
+    if (resolution.status !== 'located') return unknown('NO_VERIFIED_PRIOR_KNOWLEDGE');
+    if (resolution.location.occurrenceId !== input.occurrenceId || resolution.location.atMs > input.atMs) continue;
+    past.push({ state: row.state, location: resolution.location, evidenceBasis: resolution.basis });
+  }
+  const latest = past.sort((a, b) => b.location.atMs - a.location.atMs)[0];
+  if (!latest) return unknown('NO_VERIFIED_PRIOR_KNOWLEDGE');
+  if (past.some(row => row.location.atMs === latest.location.atMs && row.state !== latest.state))
+    return unknown('AMBIGUOUS_AUTHOR_STATE');
+  // Do not include clue text, author free-text notes, narrator/other actors,
+  // later markers or the full report (even for an authored "unaware" state).
+  return { ...base, status: 'recorded' as const, state: latest.state, actorLayerId: actors[0]!.id,
+    evidence: { location: latest.location, basis: latest.evidenceBasis } };
+}
+
 export function saveEditorialReveal(project: Project, sequenceId: string, source: EditorialReveal) {
   const { sequence, view, clock } = scope(project, sequenceId);
   const clue = EditorialRevealSchema.parse(source);

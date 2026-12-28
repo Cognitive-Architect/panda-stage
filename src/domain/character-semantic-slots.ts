@@ -141,7 +141,7 @@ export function semanticSlotFromC02Role(role: CharacterSemanticSlotRole | undefi
     case 'hair': return 'hair';
     case 'accessory': return 'accessory';
     case 'prop-hand': return 'hand.R';
-    default: return null;
+    default: return CHARACTER_SEMANTIC_SLOTS.includes(role as CharacterSemanticSlot) ? role as CharacterSemanticSlot : null;
   }
 }
 

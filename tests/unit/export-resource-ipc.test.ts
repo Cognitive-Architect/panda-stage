@@ -8,6 +8,7 @@ import type { IpcInvokeHandler } from '../../src/main/ipc/registration';
 import { registerExportPreparationIpcHandlers } from '../../src/main/ipc/register-export-preparation-ipc-handlers';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { IdleRenderService } from '../../src/main/services/IdleRenderService';
+import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 
 const handlers = vi.hoisted(() => new Map<string, IpcInvokeHandler>());
 vi.mock('electron', () => ({
@@ -76,4 +77,40 @@ it('shares one dirty-aware series delivery service between the desktop workbench
   expect(main).toMatch(/seriesDelivery = new SeriesDeliveryService\(projectService, queue, root =>\s*autosaveService\?\.getProjectSnapshotIdentity\(root\)\?\.dirty === true\)/u);
   expect(main).toMatch(/registerExportPreparationIpcHandlers\(\{\s*getSeriesDelivery: \(\) => seriesDelivery,/u);
   expect(main).toMatch(/startDesktopAutomation\(\{[\s\S]*?\n\s*seriesDelivery,/u);
+});
+
+it('forwards trusted playback holds to the Arsenal queue even when idle rendering is unsupported', async () => {
+  const project = migrateProject(example);
+  const context = { projectRoot: 'D:/movies', projectId: project.id, openInstanceId: 5 };
+  const getCurrentProjectSnapshot = (root: string) => root === context.projectRoot
+    ? { project, openInstanceId: 5, revision: 3, dirty: false } : null;
+  const gate = new ArsenalForegroundActivity();
+  const setBlocked = vi.fn();
+  gate.connect(setBlocked);
+  vi.useFakeTimers();
+  gate.setWindowOpen(true);
+  vi.advanceTimersByTime(4000);
+  const service = new ExportPreparationService({ getCurrentProjectSnapshot });
+  const setForeground = vi.fn(gate.setPlayback.bind(gate));
+  const remove = registerExportPreparationIpcHandlers({
+    service, getMainWindow: () => ({ isDestroyed: () => false, webContents: { id: 5 } }) as unknown as BrowserWindow,
+    arsenalForeground: { getCurrentProjectSnapshot, setForeground }, selectOutputPath: async () => null,
+  });
+  try {
+    const invoke = handlers.get(IPC_CHANNELS.EXPORT_RESOURCE_CONTROL)!;
+    const event = { sender: { id: 5 } } as IpcMainInvokeEvent;
+    const request = { operation: 'foreground', context, active: true };
+    await expect(invoke({ sender: { id: 7 } } as IpcMainInvokeEvent, request)).rejects.toThrow();
+    await expect(invoke(event, { ...request, context: { ...context, openInstanceId: 6 } }))
+      .resolves.toEqual({ kind: 'error', problem: 'STALE' });
+    expect(setForeground).not.toHaveBeenCalled();
+    expect(setBlocked.mock.calls).toEqual([[true], [false]]);
+    await expect(invoke(event, request)).resolves.toEqual({ kind: 'foreground', accepted: true });
+    vi.advanceTimersByTime(60_000);
+    expect(setBlocked.mock.calls.at(-1)).toEqual([true]); // silent playback cannot be treated as idle
+    await expect(invoke(event, { ...request, active: false })).resolves.toEqual({ kind: 'foreground', accepted: true });
+    expect(setBlocked.mock.calls.at(-1)).toEqual([false]);
+    await expect(invoke(event, { operation: 'idle', context: { ...context, revision: 3 }, action: { kind: 'status' } }))
+      .resolves.toEqual({ kind: 'error', problem: 'UNAVAILABLE' });
+  } finally { remove(); gate.stop(); vi.useRealTimers(); await service.dispose(); }
 });

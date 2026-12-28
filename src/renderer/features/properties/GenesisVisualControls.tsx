@@ -1,4 +1,5 @@
 import { LocalPropControls } from './LocalPropControls';
+import { LocalGapPatchControls } from './LocalGapPatchControls';
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Layer } from '../../../domain';
 import { genesisVisualNames } from '../../../domain/services/GenesisVisualService';
@@ -109,6 +110,9 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
     </div>}
     {layer && <LocalPropControls project={snapshot.project} projectRoot={snapshot.projectRoot} layer={layer} shotId={shotId}
       busy={busy} preview={edit => void preview(edit)} review={externalReview} invalidate={resetPlan} />}
+    {layer && <LocalGapPatchControls key={layer.id + ':' + snapshot.project.assets.find(asset => asset.id === oldAssetId)?.sha256}
+      project={snapshot.project} layer={layer} shotId={shotId}
+      busy={busy} preview={edit => void preview(edit)} invalidate={resetPlan} />}
     {currentConfirmation && <>
       {currentConfirmation.note && <p>{currentConfirmation.note}</p>}
       <Button disabled={busy} onClick={() => void apply(currentConfirmation.request)}>确认</Button>

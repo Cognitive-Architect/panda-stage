@@ -32,7 +32,9 @@ import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-fram
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
 import { createArsenalMotion } from './ipc/arsenal-motion';
+import { createVerifiedRelatedUse, createVerifiedSavedProject } from './ipc/arsenal-related-use';
 import { createArsenalShelf } from './ipc/arsenal-shelf';
+import { createArsenalStorage } from './services/arsenal-storage';
 import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
 import { startDesktopAutomation } from './ipc/desktop-automation';
@@ -126,6 +128,7 @@ import { deliveryProcessor, derivativeExtension } from './services/delivery-proc
 import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
 import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
+import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from './services/ArsenalForegroundActivity';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
@@ -146,6 +149,11 @@ let exportPreparationService: ExportPreparationService | null = null;
 let productionQueue: ExportQueue | undefined;
 let releaseQueueProfile: (() => void) | undefined;
 let idleRendering: IdleRenderService | undefined;
+const arsenalForeground = new ArsenalForegroundActivity();
+function recordForegroundInteraction() {
+  idleRendering?.activity();
+  arsenalForeground.activity();
+}
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
 let removeIpcHandlers: (() => void) | null = null;
@@ -272,13 +280,8 @@ async function createApplicationWindows(): Promise<void> {
   });
   mainWindow = window;
   flaSnapshotWindowManager.setEditorOpen(true);
-  window.webContents.on('before-input-event', () => idleRendering?.activity());
-  window.webContents.on('before-mouse-event', (_event, input) => {
-    if (input.type !== 'mouseMove' || input.modifiers?.some(modifier =>
-      modifier === 'leftbuttondown' || modifier === 'middlebuttondown' || modifier === 'rightbuttondown')) idleRendering?.activity();
-  });
-  window.webContents.on('media-started-playing', () => idleRendering?.activity());
-  window.webContents.on('render-process-gone', () => idleRendering?.stop());
+  bindArsenalForegroundWindowActivity(window.webContents, () => mainWindow === window,
+    arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
@@ -346,6 +349,7 @@ async function createApplicationWindows(): Promise<void> {
     if (mainWindow === window) {
       mainWindow = null;
       flaSnapshotWindowManager.setEditorOpen(false);
+      arsenalForeground.setWindowOpen(false);
       idleRendering?.stop();
       disposeProjectVideoResources();
     }
@@ -423,8 +427,10 @@ async function initialize(): Promise<void> {
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
     visualReuse.readVisualEpoch,
     projectRoot => autosaveService?.getProjectSnapshotIdentity(projectRoot) ?? null,
+    active => arsenalForeground.setCaptureActive(active),
   );
   exportService.subscribe((update) => {
+    arsenalForeground.exportChanged(update.jobId, update.status);
     const window = mainWindow;
     if (window && !window.isDestroyed()) {
       window.webContents.send(IPC_CHANNELS.EXPORT_JOB_UPDATE, update);
@@ -436,17 +442,18 @@ async function initialize(): Promise<void> {
     if (!preparation || !exportService) {
       throw new Error('Formal export is unavailable.');
     }
-    idleRendering?.activity();
+    recordForegroundInteraction();
+    const releasePreparationHold = arsenalForeground.holdExportPreparation();
     const input = await preparation.acquireCandidateForExport(
       request.snapshotId,
       request.reuseSnapshot,
-    );
+    ).catch(error => { releasePreparationHold(); throw error; });
     let handle;
     try {
       if (frameObservationJobs?.hasActiveCapture()) {
         throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
       }
-      idleRendering?.activity();
+      recordForegroundInteraction();
       await exportService.interruptIdle();
       await frameObservationJobs?.discardPreparedFrame();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
@@ -462,7 +469,7 @@ async function initialize(): Promise<void> {
         console.error('Export snapshot release failed.', cleanupError);
       }
       throw error;
-    }
+    } finally { releasePreparationHold(); }
     const finalizeCandidate = async () => {
       try {
         await preparation.finalizeCandidateExport(request.snapshotId);
@@ -548,6 +555,7 @@ async function initialize(): Promise<void> {
     recoveryService,
     onSnapshotChange: (root, projectId, instanceId, revision) => {
       idleRendering?.changed(root, projectId, instanceId, revision);
+      arsenalForeground.projectChanged(root, projectId, instanceId);
       // Let the autosave acknowledgement leave first. Speculation is optional.
       if (instanceId !== null) setImmediate(() => {
         if (hiddenWindowManager?.getWindow()) void frameObservationJobs?.prepareRecentFrame(root).catch(() => undefined);
@@ -655,6 +663,8 @@ async function initialize(): Promise<void> {
     },
     onProjectContextChanged: () => {
       idleRendering?.stop();
+      arsenalForeground.activity();
+      arsenalForeground.invalidatePlayback();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
@@ -707,8 +717,9 @@ async function initialize(): Promise<void> {
     const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
-      output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
-      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter));
+      output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
+      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
+      active => arsenalForeground.setDeliveryQueueActive(active));
     await queue.open();
     productionQueue = queue;
     seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
@@ -724,6 +735,8 @@ async function initialize(): Promise<void> {
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
+      arsenalForeground: { getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
+        setForeground: (identity, active) => arsenalForeground.setPlayback(identity, active) },
       resources: idleRendering ? {
         getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
         idle: idleRendering, exporter: exportService,
@@ -816,6 +829,8 @@ async function initialize(): Promise<void> {
     coordinator: projectOperationCoordinator,
     onProjectContextChanged: () => {
       idleRendering?.stop();
+      arsenalForeground.activity();
+      arsenalForeground.invalidatePlayback();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
@@ -906,18 +921,36 @@ async function initialize(): Promise<void> {
   };
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
     projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null, libraryMedia);
-  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
+  const arsenalStorage = await createArsenalStorage(app.getPath('userData'));
+  const cacheMiB = arsenalStorage.active.cacheMiB;
+  const visualCacheMiB = Math.floor(cacheMiB / 3);
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(arsenalStorage.active.directory, cacheMiB - visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
   const thumbnailGenerator = new NativeImageThumbnailGenerator(
     new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
     nativeImage,
   );
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
-  const libraryShelf = createArsenalShelf(app.getPath('userData'));
+  const libraryShelf = createArsenalShelf(app.getPath('userData'), undefined,
+    createVerifiedRelatedUse(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null),
+    createVerifiedSavedProject(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
-  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia);
+  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia,
+    arsenalStorage.active.directory, visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
   const resourceImportHandlers =
     registerProjectResourceImportIpcHandlers({
       importAssets,
+      arsenalCache: {
+        storage: arsenalStorage,
+        chooseDirectory: async window => {
+          const result = await dialog.showOpenDialog(window, { title: '选择缓存存放目录', properties: ['openDirectory'] });
+          return result.canceled ? null : result.filePaths[0] ?? null;
+        },
+        confirmClear: async window => (await dialog.showMessageBox(window, {
+          type: 'question', title: '清除当前素材缓存', message: '下次启动时清除当前查找和识图缓存？',
+          detail: '选集、手工修改、原件与工程不受影响。再次查找时重新生成缓存。',
+          buttons: ['取消', '清除缓存'], defaultId: 0, cancelId: 0,
+        })).response === 1,
+      },
       shelfTools: {
         transfer: libraryShelf.transfer,
         chooseFile: async (window, mode, directory) => {
@@ -1231,6 +1264,7 @@ async function initialize(): Promise<void> {
           renderTargetId: target.renderTargetId,
           kind: target.kind,
           userLabel: target.userLabel,
+          sourceLibraryItemName: target.sourceLibraryItemName,
           frameCount: target.frameCount,
         },
       };
@@ -1388,6 +1422,7 @@ async function initialize(): Promise<void> {
       store: flaFrameSequenceService,
       render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
     } : undefined, flaEmbeddedVideoService ?? undefined);
+  arsenalForeground.connect(blocked => libraryInspection.setQueueForegroundBlocked(blocked));
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
       preparationOptions.getCurrentProjectSnapshot,
@@ -1489,6 +1524,7 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  arsenalForeground.stop();
   productionQueue?.close();
   productionQueue = undefined;
   releaseQueueProfile?.();

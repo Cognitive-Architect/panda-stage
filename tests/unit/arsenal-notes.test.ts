@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
 import { planSeriesTemplate } from '../../src/domain/services/SeriesTemplateService';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -58,4 +59,38 @@ it('leaves the project alone for missing targets and cannot write a director dec
   expect(write({ ...add, layerId: crypto.randomUUID() })).toMatchObject({ ok: false });
   expect(() => write({ ...add, source: 'director' })).toThrow();
   expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('captures repair attempt before/after input versions, retains failed attempts and never lets an Agent declare director approval', () => {
+  editorProjectStore.open('D:/repair-notes', buildProject());
+  const result = write(add);
+  if (!result.ok) throw Error(result.message);
+  const id = result.data.noteId;
+  if (typeof id !== 'string') throw Error('Missing note ID.');
+  const recorded = editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!;
+  expect(write({ kind: 'record-repair', id, solution: '重算落脚', outcome: 'unverified' })).toMatchObject({ ok: false });
+  editorProjectStore.editProject(project => ({ ...project, characters: project.characters.map(character => ({ ...character, name: '新步态' })) }));
+  const beforeAttempt = editorProjectStore.getSnapshot();
+  expect(write({ kind: 'record-repair', id, solution: '重算落脚', outcome: 'director-confirmed' })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(beforeAttempt);
+  expect(write({ kind: 'record-repair', id, solution: '重算落脚', outcome: 'not-improved' })).toMatchObject({ ok: true });
+  const saved = editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!;
+  expect(saved.repairHistory).toMatchObject([{ before: recorded.version, source: 'agent', problem: recorded.text, solution: '重算落脚', outcome: 'not-improved' }]);
+  expect(saved.repairHistory![0]!.after.cast).not.toBe(recorded.version.cast);
+  const same = editorProjectStore.getSnapshot();
+  expect(write({ kind: 'record-repair', id, solution: '重算落脚', outcome: 'not-improved' })).toMatchObject({ ok: true });
+  expect(editorProjectStore.getSnapshot()).toBe(same);
+  expect(read()).toMatchObject({ ok: true, data: { items: [{ repairHistory: [{ outcome: 'not-improved', currentInputs: true }] }] } });
+  expect(() => editArsenalNote(editorProjectStore.getSnapshot()!.project, IDS.shot, { kind: 'record-repair', id, solution: '另一修法', outcome: 'director-confirmed' }, 'director')).toThrow(/上一条/);
+  editorProjectStore.editProject(project => ({ ...project, characters: project.characters.map(character => ({ ...character, name: '第二次实改' })) }));
+  expect(write({ kind: 'record-repair', id, solution: '新的支撑调整', outcome: 'unverified' })).toMatchObject({ ok: true });
+  const updated = editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!;
+  expect(updated.repairHistory![1]!.before).toEqual(saved.repairHistory![0]!.after);
+  expect(updated.repairHistory![1]!.after.cast).not.toBe(updated.repairHistory![1]!.before.cast);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+  editorProjectStore.open('D:/repair-reopened', reopened);
+  expect(write({ kind: 'recheck', id })).toMatchObject({ ok: true });
+  expect(editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!.repairHistory).toEqual(updated.repairHistory);
+  editorProjectStore.editProject(project => ({ ...project, characters: project.characters.map(character => ({ ...character, name: '之后的改动' })) }));
+  expect(read()).toMatchObject({ ok: true, data: { items: [{ repairHistory: [{ outcome: 'not-improved', currentInputs: false }, { outcome: 'unverified', currentInputs: false }] }] } });
 });

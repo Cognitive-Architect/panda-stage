@@ -106,6 +106,10 @@ export const FlaGraphicInstanceCommitRequestSchema = z.object({
   openInstanceId: z.number().int().positive(),
   shotId: z.uuid().optional(),
   placement: GraphicPlacementSchema.optional(),
+  /** Explicit native timeline insert is a new occurrence, even when the Definition is reused. */
+  insertNewInstance: z.literal(true).optional(),
+  /** Register the selected Graphic and replace precisely one actor instance Part in the same save. */
+  partReplacement: z.strictObject({ layerId: z.uuid(), partId: z.uuid(), autoKey: z.boolean() }).optional(),
   startTimeMs: z.number().finite().nonnegative().default(0),
   plan: z.object({
     sessionId: z.uuid(),

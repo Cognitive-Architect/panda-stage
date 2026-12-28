@@ -1,4 +1,4 @@
-import { readImageSourceEvidence, readInstancePartSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
+import { readImageSourceEvidence, readInstancePartSourceEvidence, traceImageDerivation } from '../../domain/services/PartSourceEvidenceService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { verifyPartSourceFile, type PartSourceImageReader } from '../features/assets/verifyPartSourceFile';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -31,6 +31,7 @@ export async function readDesktopPartSource(
     if (Date.now() >= request.deadlineMs) return expired;
     const { evidence, status, ...rest } = { evidence: undefined, ...read };
     return { ok: true, data: { ...rest, use, fileVerified, status: fileVerified ? status : 'unknown',
+      ...(command.includeLineage && assetId ? { lineage: traceImageDerivation(active.project, assetId, use) } : {}),
       ...(fileVerified ? { evidence } : evidence ? { catalogDeclaration: evidence } : {}) } };
   } catch (error) {
     return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '无法核对部件来源。' };

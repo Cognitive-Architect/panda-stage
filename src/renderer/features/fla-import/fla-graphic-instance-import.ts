@@ -42,6 +42,8 @@ export interface CommitFlaGraphicInstanceWithLeaseOptions {
   readonly unitId: string;
   readonly shotId?: string;
   readonly placement?: FlaGraphicInstanceCommitRequest['placement'];
+  readonly insertNewInstance?: true;
+  readonly partReplacement?: FlaGraphicInstanceCommitRequest['partReplacement'];
   readonly startTimeMs: number;
   readonly commandLabel: string;
   readonly staleSnapshotMessage: string;
@@ -95,6 +97,8 @@ export async function commitFlaGraphicInstanceWithLease(
       openInstanceId,
       ...(options.shotId ? { shotId: options.shotId } : {}),
       ...(options.placement ? { placement: options.placement } : {}),
+      ...(options.insertNewInstance ? { insertNewInstance: true as const } : {}),
+      ...(options.partReplacement ? { partReplacement: options.partReplacement } : {}),
       startTimeMs: options.startTimeMs,
       plan: {
         sessionId: preview.sessionId,

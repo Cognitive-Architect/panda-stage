@@ -28,6 +28,7 @@ import {
   AdaptivePartsCharacterSchema,
   CHARACTER_BONE_MAX_COUNT,
   CharacterBoneSchema,
+  resolveCharacterPartVisualSource,
   type AdaptivePartsCharacter,
   type Character,
   type CharacterBitmapSkin,
@@ -154,8 +155,13 @@ function measurePartCharacterBounds(
   character: AdaptivePartsCharacter,
   part: CharacterPart,
 ): AutoRigRect | null {
-  const sourceBounds = characterPartSourceBounds(part, project.animations, project.assets);
-  if (!sourceBounds) return null;
+  const raster = characterPartSourceBounds(part, project.animations, project.assets);
+  if (!raster) return null;
+  const evidence = part.source.kind === 'source-instance' ? part.source.semanticBounds : undefined;
+  const visual = resolveCharacterPartVisualSource(part);
+  const image = visual.kind === 'image' ? project.assets.find(row => row.id === visual.assetId) : undefined;
+  const sourceBounds = evidence && image?.sha256 === evidence.imageSha256 && evidence.x >= raster.x && evidence.y >= raster.y &&
+    evidence.x + evidence.width <= raster.x + raster.width && evidence.y + evidence.height <= raster.y + raster.height ? evidence : raster;
   const matrix = multiplyAffineMatrices(character.sourceRootTransform, part.restTransform);
   const corners: AutoRigPoint[] = [
     applyAffine(matrix, { x: sourceBounds.x, y: sourceBounds.y }),
@@ -520,10 +526,13 @@ export function planPartAutoRig(
       continue;
     }
 
+    // Supplement preserves an existing binding; explicit rebind may use the
+    // persisted director role instead of an outdated Bone/name guess.
+    const roleSlot = semanticSlotFromC02Role(character.semanticSlotRoles?.[part.partId]);
     // Priority 2: Existing bone binding
     const existingBone = existingBoneByPartId.get(part.partId);
     const existingSlot = existingBone?.semanticSlot ?? inferSemanticSlotFromName(existingBone?.name);
-    if (existingBone && existingSlot) {
+    if (existingBone && existingSlot && !(options.mode === 'rebind' && roleSlot)) {
       rawMatches.push({
         partId: part.partId,
         displayName,
@@ -537,7 +546,6 @@ export function planPartAutoRig(
     }
 
     // Priority 3: C02 semanticSlotRoles
-    const roleSlot = semanticSlotFromC02Role(character.semanticSlotRoles?.[part.partId]);
     if (roleSlot) {
       rawMatches.push({
         partId: part.partId,

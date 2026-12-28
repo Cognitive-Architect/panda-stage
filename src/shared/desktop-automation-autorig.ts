@@ -62,6 +62,7 @@ export const AutoRigInspectOperationSchema = z.discriminatedUnion('kind', [
 ]);
 
 export const AutoRigEditOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('part-role'), characterId: z.uuid(), partId: z.uuid(), role: CharacterSemanticSlotSchema.nullable() }),
   z.strictObject({
     kind: z.literal('draft'),
     draftId: z.uuid(),

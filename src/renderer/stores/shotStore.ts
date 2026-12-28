@@ -37,6 +37,7 @@ export function resolveSelectedCameraOverride(
 export class ShotStore {
   private currentProjectRoot: string | null = null;
   private currentShotId: string | null = null;
+  private navigationGeneration = 0;
   private projectInstanceId: number | null = null;
   private selectedCameraKeyTimeMs: number | null = null;
   private selectedCameraOverrideId: string | null = null;
@@ -61,6 +62,9 @@ export class ShotStore {
   }
 
   readonly getCurrentShotId = (): string | null => this.currentShotId;
+
+  /** A→B→A navigation still invalidates an in-flight target-bound gesture. */
+  readonly getNavigationGeneration = (): number => this.navigationGeneration;
 
   readonly getSelectedCameraOverrideId = (): string | null => this.selectedCameraOverrideId;
 
@@ -290,6 +294,7 @@ export class ShotStore {
     if (!shotChanged && !overrideChanged && nextKey === this.selectedCameraKeyTimeMs) return;
     this.selectedCameraKeyTimeMs = nextKey;
     this.currentShotId = nextId;
+    if (shotChanged) this.navigationGeneration++;
     this.selectedCameraOverrideId = nextOverrideId;
     for (const listener of this.listeners) listener();
   }
@@ -297,6 +302,7 @@ export class ShotStore {
   private setCurrentShotId(shotId: string | null): void {
     if (shotId === this.currentShotId) return;
     this.currentShotId = shotId;
+    this.navigationGeneration++;
     this.selectedCameraKeyTimeMs = null;
     this.selectedCameraOverrideId = null;
     for (const listener of this.listeners) listener();

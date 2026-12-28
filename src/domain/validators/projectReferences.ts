@@ -11,7 +11,7 @@ import {
   type FlaGraphicStructureNode,
 } from '../models/flaGraphicStructure';
 import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
-import { isFlaGraphicDefinition } from '../models/animation';
+import { isFlaGraphicDefinition, supportsAnimationFrameSwitch } from '../models/animation';
 import { resolveCharacterPartVisualSource, type CharacterPartVisualSource } from '../models/character';
 import { isValidFrameTime } from '../timeline/frame-grid';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
@@ -1094,8 +1094,9 @@ export function validateProjectReferences(
         const path = [...pathPrefix, 'timelineEvents', eventIndex];
         const definition = animations.get(event.animationId);
         if (layer?.source.kind !== 'animation' || layer.source.animationId !== event.animationId ||
-            !definition || !isFlaGraphicDefinition(definition)) {
-          addIssue(context, [...path, 'animationId'], 'Graphic event must reference its layer definition.');
+            !definition || (event.type === 'graphic-frame'
+              ? !supportsAnimationFrameSwitch(definition) : !isFlaGraphicDefinition(definition))) {
+          addIssue(context, [...path, 'animationId'], 'Frame or Graphic playback event must reference its supported layer definition.');
         } else {
           const count = resolveFlaGraphicPreviewTimeline(definition, true).totalFrames;
           if (event.type === 'graphic-frame') {

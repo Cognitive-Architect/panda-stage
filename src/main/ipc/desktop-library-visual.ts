@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import path from 'node:path';
@@ -6,22 +7,35 @@ import type { ArsenalShelf } from './arsenal-shelf';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
-import { LIBRARY_FRAME_SIDE, prefersSubject } from '../../shared/fla-library-api';
+import { LIBRARY_FRAME_SIDE, prefersSubject, type LibraryVisualComparison, type LibraryAspect } from '../../shared/fla-library-api';
 import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { matchesSelectedSource } from '../services/selected-source-version';
-import { createLibraryEncoder, rankVisualMatch, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
+import { matchesSelectedSource, matchesSelectedSourceSync } from '../services/selected-source-version';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
+import { createLibraryEncoder, rankVisualMatch, VisualInferenceError, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
+import type { ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 import { createVisualCache } from '../services/library-visual-cache';
 import { libraryPictureCover, type LibraryVideoReader, isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
+import { sampleFlaForVisual, type FlaVisualJobs, type FlaVisualCandidate } from './desktop-library-fla-visual';
 
 type Visual = Extract<DesktopLibraryCommand, { name: 'library.visual' }>;
 type Reference = NonNullable<Visual['references']>[number];
 type Framing = NonNullable<Visual['framing']>;
 type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
-type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[] };
+type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[]; comparisons: LibraryVisualComparison[] };
 const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif', 'apng'] as const;
+const comparisonBasis = (aspect?: LibraryAspect): LibraryVisualComparison['basis'] => {
+  switch (aspect) {
+    case 'outfit': return 'local-color-appearance';
+    case 'pose': return 'outline-or-appearance';
+    case 'color': return 'palette';
+    case 'style': return 'palette-texture-appearance';
+    case 'composition': return 'spatial-color';
+    default: return 'whole-appearance';
+  }
+};
 const fold = (s: string) => s.normalize('NFC').toLowerCase();
 
 function trimSubject(image: NativeImage) {
@@ -36,9 +50,12 @@ function trimSubject(image: NativeImage) {
     height: Math.min(height, Math.ceil((area.y + area.height) * height)) - y });
 }
 
-async function readBitmap(source: string, side: number, framing: Framing, region?: Reference['region']) {
+async function readBitmap(source: string, side: number, framing: Framing, region?: Reference['region'], checkAccess?: () => void) {
   const { nativeImage } = await import('electron');
-  let image = nativeImage.createFromBuffer(await readFile(source));
+  checkAccess?.();
+  const bytes = await readFile(source);
+  checkAccess?.();
+  let image = nativeImage.createFromBuffer(bytes);
   if (image.isEmpty()) throw Error('IMAGE_UNREADABLE');
   if (region) {
     const { width, height } = image.getSize();
@@ -75,46 +92,57 @@ function frameBitmap(rgba: Uint8Array, side: number) {
 }
 
 export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
-  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader) {
+  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader, cacheDirectory = userData, cacheMiB?: number, guard?: ArsenalCacheFileGuard, resources?: import('../services/arsenal-storage').ArsenalResourcePolicy) {
   const settings = { model: 'chinese-clip-vit-b-16', defaultFileLimit: 1000, softDeadlineMs: 8000,
     fallback: { text: 'filename', image: 'color-layout' } };
   const model = createLibraryEncoder(path.join(userData, 'models', settings.model));
   const basic = createLibraryEncoder();
-  const cache = createVisualCache(userData);
+  const cache = createVisualCache(cacheDirectory, cacheMiB, guard, resources?.canWrite);
   const inspect = new MediaInspectionService();
   const hashes = new HashService();
 
-  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal) {
+  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal,
+    mayPreview?: (source: string) => boolean, pin?: (version: string, source: string) => void) {
     if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
-    const item = await resolveLibrarySource(ref, false, hashes, signal);
+    const item = await resolveLibrarySource(ref, false, hashes, signal, mayPreview);
     if (item.reason || (item.kind !== 'image' && item.kind !== 'video') || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
     const { source, sourceVersion } = item;
-    signal.throwIfAborted();
-    const entry = cache.entry(source, sourceVersion, encoder.method, framing, ref.region);
+    const check = () => {
+      signal.throwIfAborted();
+      if (mayPreview && !mayPreview(source)) throw Error('AGENT_PREVIEW_DISABLED');
+    };
+    check();
+    pin?.(sourceVersion, source);
+    const method = encoder.modelVersion ? encoder.method + ':' + encoder.modelVersion : encoder.method;
+    const entry = cache.entry(source, sourceVersion, method, framing, ref.region);
     const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
     if (stored) return { feature: stored, sourceVersion, reused: true };
     if (item.before.size > 64n * 1024n * 1024n) throw Error('IMAGE_TOO_LARGE');
     const image = item.kind === 'image' ? await inspect.inspectForPreview(source, item.mime) : undefined;
     if (image && (!image.width || !image.height || image.width * image.height > MAX_IMAGE_PIXELS)) throw Error('IMAGE_TOO_LARGE');
-    signal.throwIfAborted();
+    check();
     let pixels: Buffer;
     if (!image || (thumbnail && (image.mimeType === 'image/webp' || image.mimeType === 'image/svg+xml'))) {
       const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
       try {
         const png = path.join(scratch, 'cover.png');
+        check();
         if (image) await thumbnail!.generate(source, png, image.width!, image.height!, signal);
         else {
           const cover = await libraryPictureCover({ root: ref.root, relativePath: ref.relativePath,
-            expectedSource: sourceVersion }, thumbnail, signal, media);
+            expectedSource: sourceVersion }, thumbnail, signal, media, mayPreview);
+          check();
           await writeFile(png, Buffer.from(cover.pngBase64, 'base64'));
         }
-        pixels = await decode(png, encoder.side, framing, ref.region);
+        check();
+        pixels = await decode(png, encoder.side, framing, ref.region, check);
       } finally { await rm(scratch, { recursive: true, force: true }); }
-    } else pixels = await decode(source, encoder.side, framing, ref.region);
-    signal.throwIfAborted();
+    } else pixels = await decode(source, encoder.side, framing, ref.region, check);
+    check();
     const vector = await encoder.image(pixels);
-    signal.throwIfAborted();
+    check();
     if (!await matchesSelectedSource(source, sourceVersion)) throw Error('SOURCE_CHANGED');
+    check();
     entry.write(vector);
     return { feature: vector, sourceVersion, reused: false };
   }
@@ -130,128 +158,442 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
-    frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'>): Promise<DesktopAutomationResult> {
+    frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'>, flaJobs?: FlaVisualJobs): Promise<DesktopAutomationResult> {
     const mayPreview = access?.mayPreview;
     const started = performance.now(), deadline = started + settings.softDeadlineMs;
-    const fileLimit = command.fileLimit ?? settings.defaultFileLimit;
     signal.throwIfAborted();
+    const policy = await resources?.refresh();
+    signal.throwIfAborted();
+    const fileLimit = Math.min(command.fileLimit ?? settings.defaultFileLimit, command.flaCandidates?.length ?? Infinity, policy?.visualWorkload === 'light' ? policy.visualFileLimit : Infinity);
     const text = command.text, references = command.references ?? [];
+    const explicitFla = command.flaCandidates;
+    const structureOnly = (reason: string) => ({ ok: true as const, data: { method: 'structure-only', candidates: [],
+      unresolved: (explicitFla ?? []).map(candidate => ({ candidate, reason })), limitations: [reason], visualCoverage: 0 } });
+    if (policy?.visualFileLimit === 0) {
+      const reason = policy.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED';
+      if (explicitFla) return structureOnly(reason);
+      if (!text) return { ok: false, code: 'UNAVAILABLE', message: reason };
+      // Name lookup stays on the existing metadata-only path, no model or
+      // image decode is started while resource-intensive work is paused.
+      const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots, extensions: [...extensions],
+        search: text, pathFilter: command.search, limit: command.limit, offset: command.fileOffset }, signal, index);
+      if (!result.ok) return result;
+      return { ok: true, data: { ...result.data, method: 'filename', limitations: [reason], visualCoverage: 0,
+        nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
+    }
     const aspects = references.map(r => r.aspect);
     if (pixels) aspects.push(frameAspect);
     const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
     const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose');
-    const encoder = await (command.method === 'color-layout' || layoutOnly ? basic : model).acquire(!!text);
-    const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
-    const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
-    const layoutFor = async (ref: Reference, version: string) => {
-      if (!extra) return;
-      return feature({ ...ref, expectedSource: version }, extra, framing, signal);
-    };
-    const terms: VisualTerm[] = [];
-    const evidence: object[] = [], limitations: string[] = [];
-    if (text && encoder.text) {
-      try {
-        terms.push({ feature: await encoder.text(text), weight: 1 });
-        evidence.push({ kind: 'text' });
-      } catch { limitations.push('TEXT_MODEL_FAILED'); }
-    } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
-    if (pixels) {
+    // Exact FLA frames use the same bounded local layout encoder. No silent
+    // whole-library image scan or semantic claim when no frame is renderable.
+    if (explicitFla && references.some(ref => ref.candidateRegion)) return structureOnly('FLA_CANDIDATE_REGION_UNAVAILABLE');
+    if (explicitFla && !flaJobs?.hasSnapshotPreview) return structureOnly('FLA_INSPECTION_UNAVAILABLE');
+    const encoder = await (explicitFla || command.method === 'color-layout' || layoutOnly ? basic : model).acquire(!!text);
+    // A failed model invalidates the ranking, not the image. Re-run the same
+    // bounded query with basic features. Admission is charged once per path and
+    // every source already observed is pinned to its first-attempt version.
+    const admitted = new Map<string, string | undefined>();
+    const denied = new Set<string>(), unreadable = new Set<string>();
+    const referencePins = new Map<number, string>();
+    const referencePaths = new Map<number, string>();
+    const candidatePaths = new Map<string, string>();
+    const referencesAllowed = () => !mayPreview || [...referencePaths].every(([index, canonical]) =>
+      mayPreview(canonical) && mayPreview(path.resolve(references[index]!.root, references[index]!.relativePath)));
+    const deniedReference = { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' } as const;
+    const sourceAllowed = (requested: string, canonical: string) => !mayPreview || (mayPreview(requested) && mayPreview(canonical));
+    // Reuse the live metadata-only availability owner. Checking availability
+    // before any final leaf operation is essential for cloud placeholders.
+    async function localPin(requested: string, canonical: string, version: string) {
       signal.throwIfAborted();
-      const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
-      terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
-      evidence.push({ kind: 'frame', aspect: frameAspect });
+      if (!referencesAllowed() || !sourceAllowed(requested, canonical)) return false;
+      const availability = await queryWindowsFileAvailability(requested, signal);
+      signal.throwIfAborted();
+      return availability === 'local' && referencesAllowed() && sourceAllowed(requested, canonical) &&
+        matchesSelectedSourceSync(requested, version, canonical);
     }
-    if (!terms.length && !references.some(ref => !ref.avoid)) {
-      if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
-      const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
-        extensions: [...extensions], search: text, pathFilter: command.search,
-        limit: command.limit, offset: command.fileOffset }, signal, index);
-      if (!result.ok) return result;
-      return { ok: true, data: { ...result.data, method: 'filename', limitations, visualCoverage: 0,
-        nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
-    }
-    for (const [i, reference] of references.entries()) {
-      try {
-        if (mayPreview && !mayPreview(path.resolve(await openLibraryRoot(reference.root), reference.relativePath))) {
-          return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
-        }
-        const result = await feature(reference, encoder, framing, signal);
-        const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
-        terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
-        evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
-          avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
-      } catch {
-        signal.throwIfAborted();
-        return { ok: false, code: 'INVALID_REQUEST', message: 'Reference ' + (i + 1) + ' is unavailable or changed.' };
-      }
-    }
-
     const fileOffset = command.fileOffset ?? 0;
-    const scan = { fileOffset, restrictedDirectories: 0, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
-      nextFileOffset: null as number | null };
-    const best: RankedImage[] = [], limit = command.limit ?? 12;
-    const query = fold(command.search?.trim() ?? '');
-    const roots = new Set<string>();
-    let skipped = 0;
-    async function* images(root: string, prefix: string): AsyncGenerator<string> {
-      signal.throwIfAborted();
-      if (mayPreview && !mayPreview(path.join(root, prefix))) { scan.restrictedDirectories++; return; }
-      const rows = await index.read(root, path.join(root, prefix)).catch(() => { scan.unavailableDirectories++; return []; });
-      for (const item of rows) {
-        const file = prefix ? prefix + '/' + item.name : item.name;
-        if (item.directory) yield* images(root, file);
-        else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(file) && fold(file).includes(query)) yield file;
+    const directories = { restrictedDirectories: 0, unavailableDirectories: 0 };
+    const visited: Array<{ root: string; relativePath: string }> = [];
+    const sourceWalk = sources();
+    async function* sources() {
+      const query = fold(command.search?.trim() ?? '');
+      const roots = new Set<string>();
+      let skipped = 0;
+      async function* images(root: string, prefix: string): AsyncGenerator<string> {
+        signal.throwIfAborted();
+        if (mayPreview && !mayPreview(path.join(root, prefix))) { directories.restrictedDirectories++; return; }
+        const rows = await index.read(root, path.join(root, prefix)).catch(() => { directories.unavailableDirectories++; return []; });
+        for (const item of rows) {
+          const file = prefix ? prefix + '/' + item.name : item.name;
+          if (item.directory) yield* images(root, file);
+          else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(file) && fold(file).includes(query)) yield file;
+        }
+      }
+      for (const requested of command.roots) {
+        const root = await openLibraryRoot(requested).catch(() => undefined);
+        if (!root) { directories.unavailableDirectories++; continue; }
+        if (roots.has(root)) continue;
+        roots.add(root);
+        for await (const relativePath of images(root, '')) {
+          signal.throwIfAborted();
+          if (skipped++ >= fileOffset) yield { root, relativePath };
+        }
       }
     }
-    sources: for (const requested of command.roots) {
-      const root = await openLibraryRoot(requested).catch(() => undefined);
-      if (!root) { scan.unavailableDirectories++; continue; }
-      if (roots.has(root)) continue;
-      roots.add(root);
-      for await (const relativePath of images(root, '')) {
-        signal.throwIfAborted();
-        if (skipped++ < fileOffset) continue;
-        if (scan.filesScanned >= fileLimit || (scan.filesScanned + scan.budgetSkipped > 0 && performance.now() > deadline)) {
-          scan.nextFileOffset = fileOffset + scan.filesScanned + scan.budgetSkipped;
-          break sources;
+    async function* window() {
+      // Keep the original ordered directory walk paused after the failed item.
+      // Replay all visited paths, including denied ones, without consuming new
+      // scope or stopping at a deadline until the original window is covered.
+      for (const source of visited) yield { source, replay: true };
+      while (true) {
+        const next = await sourceWalk.next();
+        if (next.done) return;
+        yield { source: next.value, replay: false };
+      }
+    }
+    let response: DesktopAutomationResult;
+    try {
+      response = await attempt(encoder, false);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof VisualInferenceError) || error.kind !== 'image' || encoder.method === 'color-layout') throw error;
+      response = await attempt(await basic.acquire(false), true);
+    } finally { await sourceWalk.return(undefined); }
+    signal.throwIfAborted();
+    if (!referencesAllowed()) return deniedReference;
+    if (response.ok && mayPreview && Array.isArray(response.data.candidates) && response.data.method !== 'filename') {
+      response.data.candidates = response.data.candidates.filter(row => {
+        const source = candidatePaths.get(path.join(row.root, row.relativePath));
+        const allowed = !!source && mayPreview(source) && (!explicitFla || mayPreview(path.resolve(row.root, row.relativePath)));
+        if (!allowed && explicitFla && Array.isArray(response.data.unresolved))
+          response.data.unresolved.push({ candidate: explicitFla[row.candidateIndex], reason: 'AGENT_PREVIEW_DISABLED' });
+        return allowed;
+      });
+    }
+    if (response.ok && Array.isArray(response.data.partSuggestions)) {
+      // This separate shortlist can contain items outside the combined top N.
+      // Apply the same final access gates; a revoked/changed suggestion is absent,
+      // never replaced by an unobserved result or leaked through its receipt.
+      for (const [index, canonical] of referencePaths) {
+        if (!referencesAllowed()) return deniedReference;
+        const ref = references[index]!;
+        const local = await localPin(path.resolve(ref.root, ref.relativePath), canonical, referencePins.get(index)!);
+        if (!referencesAllowed()) return deniedReference;
+        if (!local) return { ok: false, code: 'INVALID_REQUEST', message: 'Reference unavailable or changed.' };
+      }
+      const checkedCandidates = new Map<string, boolean>();
+      const pinCandidate = async (row: Pick<RankedImage, 'root' | 'relativePath' | 'sourceVersion'>) => {
+        const requested = path.join(row.root, row.relativePath), canonical = candidatePaths.get(requested);
+        if (!canonical || !referencesAllowed()) return false;
+        if (!checkedCandidates.has(requested)) checkedCandidates.set(requested, await localPin(requested, canonical, row.sourceVersion));
+        return checkedCandidates.get(requested)!;
+      };
+      for (const part of response.data.partSuggestions) {
+        if (!referencesAllowed()) return deniedReference;
+        if (part.candidate && !await pinCandidate(part.candidate)) part.candidate = null;
+      }
+      const availableCandidates = [];
+      if (Array.isArray(response.data.candidates)) for (const row of response.data.candidates) {
+        if (!referencesAllowed()) return deniedReference;
+        if (await pinCandidate(row)) availableCandidates.push(row);
+      }
+      response.data.candidates = availableCandidates;
+      signal.throwIfAborted();
+      if (!referencesAllowed()) return deniedReference;
+      // No awaits between the final metadata/canonical/permission checks and
+      // publication. An earlier source may have changed while a later source
+      // awaited its pin, even when every independent async check succeeded.
+      for (const [index, canonical] of referencePaths) {
+        const ref = references[index]!;
+        if (!sourceAllowed(path.resolve(ref.root, ref.relativePath), canonical) ||
+          !matchesSelectedSourceSync(path.resolve(ref.root, ref.relativePath), referencePins.get(index)!, canonical)) {
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Reference changed.' };
         }
-        if (access && !access.takeVisual(path.join(root, relativePath))) {
-          scan.budgetSkipped++;
-          continue;
+      }
+      const stillCurrent = (row: Pick<RankedImage, 'root' | 'relativePath' | 'sourceVersion'>) => {
+        const requested = path.join(row.root, row.relativePath);
+        const canonical = candidatePaths.get(requested);
+        return !!canonical && sourceAllowed(requested, canonical) &&
+          matchesSelectedSourceSync(requested, row.sourceVersion, canonical);
+      };
+      for (const part of response.data.partSuggestions) {
+        if (part.candidate && !stillCurrent(part.candidate)) part.candidate = null;
+      }
+      if (Array.isArray(response.data.candidates)) response.data.candidates = response.data.candidates.filter(stillCurrent);
+      if (!referencesAllowed()) return deniedReference;
+    }
+    return response;
+
+    async function rankExplicitFla(selected: FlaVisualCandidate[], encoder: VisualEncoder, terms: VisualTerm[], evidence: object[],
+      details: Omit<LibraryVisualComparison, 'similarity'>[], limitations: string[]): Promise<DesktopAutomationResult> {
+      const roots = new Set<string>();
+      for (const root of command.roots) {
+        const canonical = await openLibraryRoot(root).catch(() => undefined);
+        if (canonical) roots.add(canonical);
+      }
+      const candidates = [], unresolved: { candidate: FlaVisualCandidate; reason: string }[] = [];
+      const seen = new Set<string>();
+      const scan = { fileOffset, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0, nextFileOffset: null as number | null };
+      for (let i = fileOffset; i < selected.length; i++) {
+        signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
+        const resource = await resources?.refresh();
+        if (!referencesAllowed()) return deniedReference;
+        if (resource?.visualFileLimit === 0 || scan.filesScanned >= fileLimit || performance.now() > deadline) {
+          scan.nextFileOffset = i;
+          break;
+        }
+        const candidate = selected[i]!;
+        const root = await openLibraryRoot(candidate.root).catch(() => undefined);
+        const parts = candidate.relativePath.split('/');
+        if (!root || !roots.has(root) || parts.some(part => !part || part === '.' || part === '..' || /[\\:\0]/u.test(part)) ||
+            (command.search && !fold(candidate.relativePath).includes(fold(command.search.trim())))) {
+          unresolved.push({ candidate, reason: 'OUTSIDE_SELECTED_SCOPE' }); continue;
+        }
+        const canonical = path.join(root, candidate.relativePath), original = path.resolve(candidate.root, candidate.relativePath);
+        const allowed = (source: string) => referencesAllowed() && (!mayPreview || (mayPreview(source) && mayPreview(original)));
+        const key = JSON.stringify([canonical, candidate.expectedSource, candidate.archiveEntry, candidate.libraryItemName, candidate.sourceTimelineIndex, candidate.frameIndex ?? 0]);
+        if (seen.has(key)) { unresolved.push({ candidate, reason: 'DUPLICATE_SELECTION' }); continue; }
+        seen.add(key);
+        if (!referencesAllowed()) return deniedReference;
+        if (!allowed(canonical) || (access && !access.takeVisual(canonical))) {
+          scan.budgetSkipped++; unresolved.push({ candidate, reason: 'AGENT_PREVIEW_OR_BUDGET_DISABLED' }); continue;
         }
         scan.filesScanned++;
         try {
-          const result = await feature({ root, relativePath }, encoder, framing, signal);
+          const result = await sampleFlaForVisual(candidate, canonical, flaJobs!, signal, deadline, allowed);
+          const check = () => {
+            signal.throwIfAborted();
+            if (!allowed(canonical)) throw Error('AGENT_PREVIEW_DISABLED');
+          };
+          check();
+          const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-fla-'));
+          let vector: Float32Array;
+          try {
+            const file = path.join(scratch, 'frame.png');
+            check();
+            await writeFile(file, result.png);
+            check();
+            const bitmap = await decode(file, encoder.side, framing, undefined, check);
+            check();
+            vector = await encoder.image(bitmap);
+          } finally { await rm(scratch, { recursive: true, force: true }); }
+          check();
+          const rank = rankVisualMatch(encoder.method, vector, terms);
+          candidatePaths.set(path.join(candidate.root, candidate.relativePath), canonical);
+          candidates.push({ ...candidate, sourceVersion: result.sourceVersion, sourceDigest: result.sourceDigest,
+            frameIndex: result.frameIndex, frameCount: result.frameCount, previewSha256: createHash('sha256').update(result.png).digest('hex'),
+            candidateIndex: i, relation: 'fla-frame-visual-similarity', ...rank,
+            comparisons: details.map((detail, index) => ({ ...detail, similarity: rank.similarities[index]! })),
+            nextCommand: { name: 'library.inspect', params: { ...candidate, frameIndex: result.frameIndex,
+              resume: { id: randomUUID(), sourceVersion: result.selectedVersion } } } });
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!referencesAllowed()) return deniedReference;
+          scan.unreadable++;
+          const reason = error instanceof Error ? error.message : '';
+          unresolved.push({ candidate, reason: /^[A-Z][A-Z0-9_]{1,80}$/u.test(reason) ? reason : 'FLA_PREVIEW_UNAVAILABLE' });
+        }
+      }
+      candidates.sort((a, b) => b.score - a.score);
+      const ranked = candidates.slice(0, command.limit ?? 12);
+      return { ok: true, data: { candidates: ranked, unresolved, scan, method: encoder.method, framing, evidence,
+        limitations: [...limitations, 'EXPLICIT_FLA_FRAMES_ONLY'], visualCoverage: candidates.length,
+        budget: { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
+          stopReason: scan.nextFileOffset === null ? scan.budgetSkipped ? 'scope-limit' : 'complete' : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-or-resource-limit' } } };
+    }
+
+    async function attempt(encoder: VisualEncoder, fallback: boolean): Promise<DesktopAutomationResult> {
+      const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
+      const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
+      const layoutFor = async (ref: Reference, version: string) => {
+        if (!extra) return;
+        return feature({ ...ref, expectedSource: version }, extra, framing, signal, mayPreview);
+      };
+      const terms: VisualTerm[] = [];
+      const details: Omit<LibraryVisualComparison, 'similarity'>[] = [];
+      const evidence: object[] = [], limitations: string[] = fallback ? ['IMAGE_MODEL_FAILED'] : [];
+      if (text && encoder.text) {
+        try {
+          terms.push({ feature: await encoder.text(text), weight: 1 });
+          evidence.push({ kind: 'text' });
+          details.push({ kind: 'text', weight: 1, avoid: false, basis: 'text-model' });
+        } catch { signal.throwIfAborted(); limitations.push('TEXT_MODEL_FAILED'); }
+      } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
+      if (pixels) {
+        signal.throwIfAborted();
+        const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
+        terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
+        evidence.push({ kind: 'frame', aspect: frameAspect });
+        details.push({ kind: 'frame', aspect: frameAspect, weight: 1, avoid: false, basis: comparisonBasis(frameAspect) });
+      }
+      if (!terms.length && !references.some(ref => !ref.avoid)) {
+        if (explicitFla) return structureOnly('FLA_VISUAL_REFERENCE_REQUIRED');
+        if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
+        const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
+          extensions: [...extensions], search: text, pathFilter: command.search,
+          limit: command.limit, offset: command.fileOffset }, signal, index);
+        if (!result.ok) return result;
+        return { ok: true, data: { ...result.data, method: 'filename', limitations, visualCoverage: 0,
+          nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
+      }
+      for (const [i, reference] of references.entries()) {
+        if (!referencesAllowed()) return deniedReference;
+        try {
+          if (mayPreview && !mayPreview(path.resolve(await openLibraryRoot(reference.root), reference.relativePath))) {
+            return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
+          }
+          const result = await feature({ ...reference, expectedSource: referencePins.get(i) ?? reference.expectedSource },
+            encoder, framing, signal, mayPreview, (version, source) => {
+              const prior = referencePaths.get(i);
+              if (prior && prior !== source) throw Error('SOURCE_CHANGED');
+              referencePins.set(i, version); referencePaths.set(i, source);
+            });
+          const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
+          if (!referencesAllowed()) return deniedReference;
+          terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
+          evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
+            avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion,
+            region: reference.region, candidateRegion: reference.candidateRegion });
+          details.push({ kind: 'reference', referenceIndex: i, aspect: reference.aspect, weight: reference.weight ?? 1,
+            avoid: reference.avoid ?? false, region: reference.region, candidateRegion: reference.candidateRegion, basis: comparisonBasis(reference.aspect) });
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!referencesAllowed()) return deniedReference;
+          if (error instanceof VisualInferenceError) throw error;
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Reference ' + (i + 1) + ' is unavailable or changed.' };
+        }
+      }
+
+      if (explicitFla) return rankExplicitFla(explicitFla, encoder, terms, evidence, details, limitations);
+
+      const scan = { fileOffset, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0,
+        nextFileOffset: null as number | null };
+      const best: RankedImage[] = [], limit = command.limit ?? 12;
+      const positiveSources = references.flatMap((ref, index) => ref.avoid ? [] : [referencePaths.get(index)!]);
+      const partBest = new Map<number, { row: RankedImage; comparison: LibraryVisualComparison }>();
+      const suggestParts = new Set(positiveSources).size > 1;
+      for await (const { source, replay } of window()) {
+        signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
+        const { root, relativePath } = source;
+        const file = path.join(root, relativePath);
+        const wasAdmitted = admitted.has(file);
+        // Finish the admitted window (including a model-failure replay) but
+        // stop before charging or decoding an additional source.
+        const now = !replay ? await resources?.refresh() : undefined;
+        signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
+        if (now?.visualFileLimit === 0) {
+          limitations.push(now.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED');
+          scan.nextFileOffset = fileOffset + visited.length;
+          break;
+        }
+        if (!replay && (scan.filesScanned >= fileLimit || admitted.size >= fileLimit ||
+          (visited.length > 0 && performance.now() > deadline))) {
+          scan.nextFileOffset = fileOffset + visited.length;
+          break;
+        }
+        if (!replay) visited.push(source);
+        if (denied.has(file) || (mayPreview && !mayPreview(file)) || (!wasAdmitted && access && !access.takeVisual(file))) {
+          denied.add(file);
+          scan.budgetSkipped++;
+          continue;
+        }
+        if (!wasAdmitted) admitted.set(file, undefined);
+        scan.filesScanned++;
+        if (unreadable.has(file)) { scan.unreadable++; continue; }
+        try {
+          const result = await feature({ root, relativePath, expectedSource: admitted.get(file) }, encoder, framing, signal, mayPreview,
+            (version, canonical) => { admitted.set(file, version); candidatePaths.set(file, canonical); });
           const layout = extra ? await layoutFor({ root, relativePath }, result.sourceVersion) : undefined;
-          if (result.reused && (!layout || layout.reused)) scan.reusedFiles++;
-          const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature);
+          if (!referencesAllowed()) return deniedReference;
+          if (mayPreview && !mayPreview(candidatePaths.get(file)!)) continue;
+          // An explicit comparison uses independent candidate crops. Each source is
+          // admitted once; every crop shares its first observed source version.
+          const targets: Array<{ feature: Float32Array; layout?: Float32Array } | undefined> = [];
+          let cropsReused = true;
+          for (const detail of details) {
+            if (!detail.candidateRegion) { targets.push(undefined); continue; }
+            if (!referencesAllowed()) return deniedReference;
+            const ref = { root, relativePath, region: detail.candidateRegion, expectedSource: result.sourceVersion };
+            const checkPin = (version: string, canonical: string) => {
+              if (version !== result.sourceVersion || canonical !== candidatePaths.get(file)) throw Error('SOURCE_CHANGED');
+            };
+            const local = await feature(ref, encoder, framing, signal, mayPreview, checkPin);
+            const localLayout = extra && needsLayout(detail.aspect)
+              ? await feature(ref, extra, framing, signal, mayPreview, checkPin) : undefined;
+            cropsReused &&= local.reused && (!localLayout || localLayout.reused);
+            targets.push({ feature: local.feature, layout: localLayout?.feature });
+          }
+          if (!referencesAllowed()) return deniedReference;
+          if (mayPreview && !mayPreview(candidatePaths.get(file)!)) continue;
+          if (cropsReused && result.reused && (!layout || layout.reused)) scan.reusedFiles++;
+          const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature, targets);
+          const comparisons = details.map((detail, i) => ({ ...detail, similarity: rank.similarities[i]! }));
+          const row = { root, relativePath, sourceVersion: result.sourceVersion, ...rank, comparisons };
+          if (suggestParts) for (const comparison of comparisons) {
+            const i = comparison.referenceIndex;
+            if (i === undefined || comparison.avoid) continue;
+            const current = partBest.get(i);
+            if (!current || current.comparison.similarity < comparison.similarity) partBest.set(i, { row, comparison });
+          }
           if (best.length === limit && rank.score <= best[best.length - 1]!.score) continue;
-          best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank });
+          best.push(row);
           best.sort((a, b) => b.score - a.score);
           if (best.length > limit) best.pop();
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof VisualInferenceError) throw error;
+          unreadable.add(file);
           scan.unreadable++;
         }
       }
-    }
-    const candidates = [];
-    for (const row of best) {
+      const candidates = [];
+      for (const row of best) {
+        signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
+        if (mayPreview && !mayPreview(candidatePaths.get(path.join(row.root, row.relativePath))!)) continue;
+        candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
+          name: 'library.preview', params: { candidates: [
+            { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
+          ] },
+        } });
+      }
+      const partSuggestions = [];
+      if (suggestParts) for (const [i, reference] of references.entries()) {
+        if (reference.avoid) continue;
+        signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
+        const part = partBest.get(i);
+        let candidate = null;
+        if (part) {
+          const { row, comparison } = part, canonical = candidatePaths.get(path.join(row.root, row.relativePath));
+          if (canonical && await localPin(path.join(row.root, row.relativePath), canonical, row.sourceVersion)) {
+            candidate = { root: row.root, relativePath: row.relativePath, sourceVersion: row.sourceVersion, comparison,
+              related: (await related(row)).map(value => value.nextCommand.params.file),
+              nextCommand: { name: 'library.preview', params: { candidates: [{ root: row.root,
+                relativePath: row.relativePath, expectedSource: row.sourceVersion }] } } };
+          }
+        }
+        partSuggestions.push({ referenceIndex: i, reference: { root: reference.root, relativePath: reference.relativePath,
+          sourceVersion: referencePins.get(i)!, aspect: reference.aspect, region: reference.region }, candidate });
+      }
+      await index.flush();
       signal.throwIfAborted();
-      if (mayPreview && !mayPreview(path.join(row.root, row.relativePath))) continue;
-      candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
-        name: 'library.preview', params: { candidates: [
-          { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
-        ] },
-      } });
+      const budget = { fileLimit, remainingFiles: fileLimit - Math.max(admitted.size, scan.filesScanned),
+        stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
+          : limitations.some(reason => reason.endsWith('VISUAL_PAUSED') || reason === 'VISUAL_WORKLOAD_PAUSED') ? 'resource-paused'
+            : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+      return { ok: true, data: { candidates, scan: { ...scan, ...directories }, budget, evidence, method: encoder.method, framing, limitations,
+        interpretation: { identity: 'not-established', temperament: 'not-assessed', pose: 'outline-proxy' },
+        ...(suggestParts ? { partSuggestions, composition: 'suggestions-only', completeMatch: 'not-determined' } : {}),
+        ...(encoder.modelVersion ? { modelVersion: encoder.modelVersion } : {}),
+        ...(encoder.textModelVersion && evidence.some(row => 'kind' in row && row.kind === 'text')
+          ? { textModelVersion: encoder.textModelVersion } : {}),
+        elapsedMs: Math.round(performance.now() - started) } };
     }
-    await index.flush();
-    signal.throwIfAborted();
-    const budget = { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
-      stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
-        : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
-    return { ok: true, data: { candidates, scan, budget, evidence, method: encoder.method, framing, limitations,
-      elapsedMs: Math.round(performance.now() - started) } };
   }
 
   async function browse(root: string, fileOffset: number | undefined, signal: AbortSignal) {
@@ -260,6 +602,6 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function close() { cache.close(); await model.close(); }
-  async function status() { return { ...settings, ...await model.status() }; }
+  async function status() { return { ...settings, ...await model.status(), ...await resources?.refresh() }; }
   return { search, browse, related, close, status };
 }

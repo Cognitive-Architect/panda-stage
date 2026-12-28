@@ -182,6 +182,26 @@ export class CharacterPartInstanceService {
     };
   }
 
+  /** Trial only: reflect the same inherited rigid image about its recorded crop center.
+   * The caller must not save this draft as a permanent mirror policy: base and
+   * animated flip controls can change again independently. */
+  previewInheritedRigidReflection(project: Project, target: CharacterPartInstanceTarget): Project {
+    const { shot, layer, character, base } = requireTarget(project, target);
+    const id = target.partId;
+    if (base.source.kind !== 'image' || characterBoneProtectedPartIds(character).has(id) ||
+        character.vectorSkins?.some(skin => skin.partId === id) || character.bitmapSkins?.some(skin => skin.partId === id) ||
+        layer.characterPartOverrides?.[id] || character.borrowedRig || layer.characterAppearance ||
+        character.defaultSkinId || shot.timelineEvents.some(event => event.layerId === layer.id &&
+          (event.type === 'character-skin' || event.type === 'character-part-attachment'))) {
+      throw new Error('此部件含原有修正、换装、附件、蒙皮或头部控制，请逐项手调。');
+    }
+    const bounds = characterPartInstanceSourceBounds(project, id, base.source);
+    if (!bounds) throw new Error('缺少原件裁切中心。');
+    const visual = CharacterPartInstanceVisualSchema.parse({ source: base.source,
+      alignment: { a: -1, b: 0, c: 0, d: 1, tx: 2 * bounds.x + bounds.width, ty: 0 } });
+    return writeOverride(project, shot, layer, id, { visual });
+  }
+
   restore(project: Project, target: CharacterPartInstanceTarget): Project {
     const { shot, layer } = requireTarget(project, target);
     if (layer.locked) throw new Error('角色图层已锁定。');

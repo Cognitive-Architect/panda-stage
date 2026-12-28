@@ -2922,6 +2922,10 @@ export function EditorShell(): React.JSX.Element {
       async plan(request) {
         return window.pandaStage.assets.planGenesisScript(request);
       },
+      async compare(request) {
+        session.assertNoControllerTransition();
+        return window.pandaStage.assets.compareGenesisScript(request);
+      },
       async commit(request, label, present, settled) {
         session.assertNoControllerTransition();
         return genesisCreate.startScript(request, async snapshot => {
@@ -4464,12 +4468,12 @@ export function EditorShell(): React.JSX.Element {
                             onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
                             onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
                             onImportGraphicInstance={importFlaGraphicInstance}
-                            onPlaceFlaSymbol={(input, shotId, before, placement) => placeLibrarySymbol(input, shotId, before, async current => {
+                            onPlaceFlaSymbol={(input, shotId, before, placement, destination) => placeLibrarySymbol(input, shotId, before, async current => {
                               session.assertNoControllerTransition();
                               const synced = await session.syncAutosave(current);
                               if (synced && !synced.ok) throw Error(synced.error.message);
                               session.assertNoControllerTransition();
-                            }, placement)}
+                            }, placement, destination)}
                             onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
                             flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
                             onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}

@@ -94,3 +94,55 @@ export async function readSequencePage(source: string, relativePath: string, win
   }
   return { ...group.summary, frames, next: end < group.frames.length ? end : null };
 }
+/** A single-page Pixi/TexturePacker action table can nominate existing regular-grid cells.
+ * No rotated/trimmed or arbitrary rectangle is guessed. An invalid action leaves the
+ * original manual grid available rather than silently dropping a frame. */
+export function atlasActionPage(page: ImageSequencePage, relativePath: string, sourceVersion: string,
+  layout: SpriteGrid, width: number, height: number, window: ImageSequenceWindow, table: unknown): ImageSequencePage {
+  type Dict = Record<string, unknown>;
+  const object = (value: unknown): Dict | undefined => value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Dict : undefined;
+  const data = object(table), meta = object(data?.meta), definitions = object(data?.frames), animations = object(data?.animations);
+  if (!definitions || !animations || meta?.image !== path.posix.basename(relativePath) ||
+      (meta.scale !== undefined && meta.scale !== '1' && meta.scale !== 1) ||
+      (meta.related_multi_packs !== undefined && (!Array.isArray(meta.related_multi_packs) || meta.related_multi_packs.length))) {
+    return { ...page, atlas: { actions: [], issue: 'unmatched-table' } };
+  }
+  const grid = spriteGridCells(layout, width, height);
+  const first = grid.cell(1), strideX = first.width + (layout.spacing ?? 0), strideY = first.height + (layout.spacing ?? 0);
+  const numberFor = (name: unknown): number | undefined => {
+    if (typeof name !== 'string' || !Object.hasOwn(definitions, name)) return;
+    const entry = object(definitions[name]), rect = object(entry?.frame);
+    if (!entry || !rect || (entry.rotated !== undefined && entry.rotated !== false) ||
+      (entry.trimmed !== undefined && entry.trimmed !== false) || rect.w !== first.width || rect.h !== first.height ||
+      typeof rect.x !== 'number' || typeof rect.y !== 'number') return;
+    const size = object(entry.sourceSize), original = object(entry.spriteSourceSize);
+    if ((entry.sourceSize !== undefined && (!size || size.w !== first.width || size.h !== first.height)) ||
+      (entry.spriteSourceSize !== undefined && (!original || original.x !== 0 || original.y !== 0 ||
+        original.w !== first.width || original.h !== first.height))) return;
+    const column = (rect.x - first.x) / strideX, row = (rect.y - first.y) / strideY;
+    if (!Number.isInteger(column) || !Number.isInteger(row) || column < 0 || row < 0 ||
+      column >= layout.columns || row >= layout.rows) return;
+    return row * layout.columns + column + 1;
+  };
+  const available = Object.entries(animations).filter(([name, frames]) =>
+    name.length > 0 && name.length <= 120 && Array.isArray(frames) && frames.length > 0);
+  const omittedActions = Math.max(0, available.length - 64);
+  const candidates = available.slice(0, 64).map(([name, frames]) => {
+      const list = frames as unknown[];
+      const numbers = list.slice(0, ANIMATION_MAX_FRAMES).map(numberFor);
+      return { name, count: list.length, missing: numbers.filter(n => n === undefined).length,
+        ...(list.length > numbers.length && { tooLong: true as const }), numbers };
+    });
+  const actions = candidates.map(({ name, count, missing, tooLong }) => ({ name, count, missing, ...(tooLong && { tooLong }) }));
+  const summary = { actions, ...(omittedActions && { omittedActions }) };
+  if (!window.atlasAction) return { ...page, atlas: summary };
+  const choice = candidates.find(action => action.name === window.atlasAction);
+  if (!choice || choice.missing || choice.tooLong) return { ...page, atlas: { ...summary, issue: 'invalid-action' } };
+  const numbers = choice.numbers as number[];
+  const offset = window.offset ?? 0, limit = window.limit ?? ANIMATION_MAX_FRAMES, end = Math.min(numbers.length, offset + limit);
+  const frames = numbers.slice(offset, end).map(number => ({ relativePath, sourceVersion, number }));
+  return { ...page, count: numbers.length, first: Math.min(...numbers), last: Math.max(...numbers),
+    frames, next: end < numbers.length ? end : null, sheet: { layout, width, height, cells: frames.map(frame => grid.cell(frame.number)) },
+    atlas: { ...summary, selected: choice.name } };
+}

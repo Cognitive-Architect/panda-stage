@@ -21,6 +21,7 @@ const StreamSchema = z.object({
   duration_ts: NumberField.pipe(SafeInteger.positive()).optional(),
   nb_frames: NumberField.pipe(SafeInteger.positive()).optional(),
   side_data_list: z.array(z.object({ rotation: NumberField.optional() })).optional(),
+  tags: z.object({ alpha_mode: z.string().optional(), ALPHA_MODE: z.string().optional() }).optional(),
 });
 const StreamsSchema = z.object({
   streams: z.array(z.object({
@@ -83,6 +84,8 @@ export function readFlaNativeVideoStream(value: unknown, allowGif = false, range
     ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}),
     ...(audioStartSeconds !== undefined ? { audioStartSeconds } : {}),
     codec: stream.codec_name,
+    ...((stream.codec_name === 'vp8' || stream.codec_name === 'vp9') && (stream.tags?.alpha_mode ?? stream.tags?.ALPHA_MODE) === '1'
+      ? { alphaMode: true as const } : {}),
     width: swapAxes ? stream.height : stream.width,
     height: swapAxes ? stream.width : stream.height,
     rotation,

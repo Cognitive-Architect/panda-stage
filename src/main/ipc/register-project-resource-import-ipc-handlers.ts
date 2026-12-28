@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { LibraryPsdSource } from '../../shared/asset-import-api';
 import { HashService } from '../services/HashService';
+import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { resolveLibrarySource } from './desktop-automation-library';
 import type { createDesktopAutomationAssetImporter } from './desktop-automation-asset-import';
 import { runLibraryOperation, type ResourceLibraryAccess } from './resource-library-access';
@@ -27,6 +28,11 @@ export interface ProjectResourceImportIpcHandlerDependencies {
   flaSymbols?: FlaSymbolBrowser;
   importAssets?: ReturnType<typeof createDesktopAutomationAssetImporter>;
   shelfTools?: ShelfTools;
+  arsenalCache?: {
+    storage: Awaited<ReturnType<typeof import('../services/arsenal-storage').createArsenalStorage>>;
+    chooseDirectory(window: BrowserWindow): Promise<string | null>;
+    confirmClear(window: BrowserWindow): Promise<boolean>;
+  };
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
     window: BrowserWindow,
@@ -104,6 +110,25 @@ export function registerProjectResourceImportIpcHandlers(
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
+        if (request.kind === 'arsenal-cache') {
+          const cache = dependencies.arsenalCache;
+          if (!cache) throw Error('缓存设置服务暂不可用。');
+          const current = chosen;
+          const { action } = request;
+          let directory: string | undefined;
+          if (action === 'choose') {
+            const target = await cache.chooseDirectory(window);
+            if (!target || current !== chosen) return contract.response.parse({ status: 'cancelled' });
+            directory = target;
+          }
+          if (action === 'clear' && (!await cache.confirmClear(window) || current !== chosen))
+            return contract.response.parse({ status: 'cancelled' });
+          if (action === 'status') await cache.storage.resources.refresh(true);
+          const status = action === 'status' ? cache.storage.status()
+            : await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload,
+              clear: action === 'clear', cancelClear: action === 'cancel-clear' });
+          return contract.response.parse({ status: 'arsenal-cache', ...status });
+        }
         if (request.kind === 'sequence-import') {
           if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
           const { scope, imageSequence } = request;
@@ -117,9 +142,13 @@ export function registerProjectResourceImportIpcHandlers(
           if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
           const current = chosen;
           const { relativePath, sourceVersion, referenceRange, scope } = request;
-          const selected = await resolveLibrarySource({ root: current.directory, relativePath, expectedSource: sourceVersion,
+          const expected = splitSelectedSourceVersion(sourceVersion);
+          const selected = await resolveLibrarySource({ root: current.directory, relativePath, expectedSource: expected.metadata,
             referenceRange }, true, new HashService(), new AbortController().signal);
-          if (chosen !== current || selected.reason || selected.kind === 'fla' || selected.kind === 'psd') throw Error('来源已变化，请重新选择素材。');
+          if (chosen !== current || selected.reason || selected.kind === 'fla' || selected.kind === 'psd' ||
+              (expected.digest && expected.digest !== splitSelectedSourceVersion(selected.selectedVersion).digest)) {
+            throw Error('来源已变化，请重新选择素材。');
+          }
           const result = await dependencies.importAssets(scope.projectRoot, {
             name: 'asset.import', session: { projectId: scope.projectId, instanceId: scope.openInstanceId },
             expectedRevision: scope.baseRevision, paths: [selected.source], expectedSourceVersion: selected.selectedVersion, referenceRange,

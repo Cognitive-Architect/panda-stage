@@ -44,7 +44,8 @@ type Task = Work & {
 };
 const sealedFrameCount = (task: Task) => task.sealedSegments?.reduce((sum, range) =>
   sum + range.endFrameExclusive - range.fromFrame, 0) ?? 0;
-const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
+export const BALANCED_IDLE_ACTIVITY_MS = 4_000;
+const idleMs = { quiet: 18_000, balanced: BALANCED_IDLE_ACTIVITY_MS, full: 400 };
 const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames: 0,
   renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0, elapsedMs: 0 });
 

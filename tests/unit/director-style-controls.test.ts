@@ -197,3 +197,44 @@ it('replans the actual workbench draft when raw and inherited modes have the sam
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
   } finally { await act(async () => root.unmount()); editorProjectStore.clear(); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('manages the same saved family in the workbench without removing unrelated preferences or old shots', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const raw = buildProject();
+  const project = { ...raw, directorPreferences: { personal: { camera: { mode: 'style' as const, cameraZoom: 1.65 },
+    editing: { tailMs: 210 } } } };
+  editorProjectStore.open('/managed-memory.pandastage', project);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const render = () => act(async () => root.render(createElement(DirectorStyleControls, {
+    project: editorProjectStore.getSnapshot()!.project, direction: undefined, change: vi.fn(), plan: null, disabled: false,
+  })));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+  const click = async (label: string) => {
+    await act(async () => { expect(button(label).disabled).toBe(false); button(label).click(); });
+    await render();
+  };
+  const scope = async (value: string) => act(async () => {
+    const select = [...host.querySelectorAll('label')].find(row => row.firstChild?.textContent === '认可范围')!.querySelector('select')!;
+    select.value = value; select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    await render();
+    await scope('personal');
+    await click('缩小范围');
+    expect(editorProjectStore.getSnapshot()!.project.directorPreferences?.personal).toEqual({ editing: { tailMs: 210 } });
+    await scope('episode');
+    await click('停止推荐');
+    expect(host.textContent).toContain('已停止推荐，保留原认可');
+    await click('取消此项认可');
+    expect(host.textContent).toContain('已撤回认可，保留原记录');
+    await click('生成此项备份');
+    const beforeDelete = editorProjectStore.getSnapshot()!.project.directorPreferences;
+    await click('删除此项记录');
+    expect(editorProjectStore.getSnapshot()!.project.directorPreferences?.episode).toBeUndefined();
+    await click('恢复此项备份');
+    expect(editorProjectStore.getSnapshot()!.project.directorPreferences).toEqual(beforeDelete);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(raw.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(5);
+  } finally { await act(async () => root.unmount()); editorProjectStore.clear(); host.remove(); vi.unstubAllGlobals(); }
+});

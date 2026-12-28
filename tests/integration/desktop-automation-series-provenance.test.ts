@@ -7,9 +7,18 @@ import { expect, it, vi } from 'vitest';
 import { applyActionRecipe, ProjectSchema, saveActionRecipe, ShotService } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { SeriesEpisodeSchema, SeriesResourceSchema, SeriesPerformanceHandoffPacketSchema, WorkbenchPerformanceRequestSchema, type DesktopSeriesCommand, type SeriesPerformanceSearchRow, type SeriesStyleSuggestion } from '../../src/shared/desktop-automation-series-api';
+import { DesktopSeriesCommandSchema, SeriesEpisodeSchema, SeriesResourceSchema, SeriesPerformanceHandoffPacketSchema, WorkbenchPerformanceRequestSchema, type DesktopSeriesCommand, type SeriesPerformanceSearchRow, type SeriesStyleSuggestion } from '../../src/shared/desktop-automation-series-api';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS } from '../unit/domain/testProject';
+
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, lstatSync: vi.fn(actual.lstatSync), fstatSync: vi.fn(actual.fstatSync) };
+});
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, lstat: vi.fn(actual.lstat) };
+});
 
 type Spec = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
 
@@ -38,6 +47,61 @@ async function stagePerformance(projects: ProjectService, root: string) {
   await projects.save(root, staged);
   return { actor, actionId, action, event, staged, image };
 }
+
+it('does not disclose withdrawn recommendations from a combined story evidence query at its final series read', async () => {
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-story-recommendation-race-')));
+  try {
+    const projects = new ProjectService(), root = path.join(folder, 'episode.pandastage');
+    const { actor, actionId, event, staged } = await stagePerformance(projects, root);
+    const series = createDesktopAutomationSeries({ userData: folder });
+    // The production owner rechecks saved records, including mutations by a
+    // separately opened owner on the same durable profile.
+    const writer = createDesktopAutomationSeries({ userData: folder });
+    const send = (command: Spec) => series({ name: 'series.continuity', seriesId: 'story-race', ...command });
+    const data = async (command: Spec) => {
+      const result = await send(command);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'e1', projectId: staged.id, projectRoot: root,
+      productionOrder: 1, label: '单集', story: { start: 0, end: 1000 } } });
+    await data({ action: 'bind', binding: { identityId: 'hero', label: '角色', kind: 'character', episodeId: 'e1', objectId: actor.id } });
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+    await data({ action: 'save-resource', resource: { selection, id: 'private-action', episodeId: 'e1',
+      kind: 'character-action', resourceId: actionId, status: 'unused-candidate', recordedBy: '导演', suitability: '表演' },
+      sourceLocation: { shotId: IDS.shot, timeMs: 0 } });
+    const { definitionHash, performanceHash } = await data({ action: 'review-performance', resourceRecordId: 'private-action' });
+    const note = '未授权后不可泄漏的审核理由';
+    await data({ action: 'approve-resource', resourceRecordId: 'private-action', expectedDefinitionHash: String(definitionHash),
+      expectedPerformanceHash: String(performanceHash), approval: { director: '导演', scope: { kind: 'work', episodeId: 'e1' },
+        performance: { ...selection, reasonAuthor: '导演', purpose: '表演', conditions: '原速', comparisonId: 'review', usage: 'example' }, note } });
+    const query: Spec = { action: 'query', episodeId: 'e1', storyTime: 150, identityIds: ['hero'],
+      storyEvidencePin: true, recommendResources: true };
+    expect(await send(query)).toMatchObject({ ok: true, data: { storyEvidenceToken: expect.any(String),
+      recommendations: [{ approval: { note } }] } });
+    const storage = await import('../../src/main/services/fla-commit-primitives');
+    const original = storage.readBoundedJsonFile;
+    let reads = 0, withdrew = false;
+    const read = vi.spyOn(storage, 'readBoundedJsonFile').mockImplementation((async (...args: Parameters<typeof original>) => {
+      // Read #1 starts the query, #2 checks the approved presentation, #3
+      // is the final story barrier that used to forget that earlier approval.
+      if (String(args[0]).endsWith('creative-studio-continuity.json') && ++reads === 3) {
+        const result = await writer({ name: 'series.continuity', seriesId: 'story-race', action: 'withdraw-approval',
+          resourceRecordId: 'private-action' });
+        expect(result).toMatchObject({ ok: true, data: { withdrawn: true } });
+        withdrew = true;
+      }
+      return original(...args);
+    }) as typeof original);
+    try {
+      const stale = await send(query);
+      expect(withdrew).toBe(true);
+      expect(stale).toMatchObject({ ok: false });
+      expect(JSON.stringify(stale)).not.toContain(note);
+    } finally { read.mockRestore(); }
+    expect(await send(query)).toMatchObject({ ok: true, data: { storyEvidenceToken: expect.any(String), recommendations: [] } });
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
 
 it('proves a real saved Action use and preserves it across approval withdrawal, source changes and migration', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-provenance-'));
@@ -1338,3 +1402,303 @@ it('keeps historical style decisions retractable while revoked and excluded exam
     expect(saved.series[0].styleDecisions[0]).toMatchObject({ state: 'discarded', hadHabit: true, examples: [{ reason: '例片私有理由-a' }, { reason: '例片私有理由-b' }, { reason: '例片私有理由-c' }, { reason: '例片私有理由-d' }] });
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('orders only verified approved experience by explicit repetition intent and never substitutes a requested echo', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-repetition-'));
+  try {
+    const projects = new ProjectService();
+    const live: { editor?: { project: Awaited<ReturnType<typeof stagePerformance>>['staged']; revision: number; openInstanceId: number; dirty: boolean } } = {};
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'), readLiveOpeningSnapshot: () => live.editor ?? null });
+    // Exercise the real command schema, as CLI and Workbench both do before dispatch.
+    const send = async (command: Record<string, unknown>) => {
+      const result = await series(DesktopSeriesCommandSchema.parse({ name: 'series.continuity', seriesId: 'series', ...command }));
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    const add = async (id: string, count: number, approved: boolean | 'generic') => {
+      const root = path.join(folder, id + '.pandastage');
+      const { staged, actionId, event } = await stagePerformance(projects, root);
+      const again = { ...event, id: randomUUID(), startMs: 500, endMs: 1000 };
+      const project = count === 2 ? ProjectSchema.parse({ ...staged, shots: staged.shots.map(
+        (shot, n) => n === 0 ? { ...shot, timelineEvents: [...shot.timelineEvents, again] } : shot) }) : staged;
+      if (count === 2) await projects.save(root, project);
+      await send({ action: 'link-episode', episode: { episodeId: id, projectId: project.id, projectRoot: root,
+        label: id, productionOrder: id === 'fresh' ? 1 : id === 'repeat' ? 2 : id === 'unknown' ? 3 : id === 'aaa-generic' ? 4 : 5, story: { start: 0, end: 1000 } } });
+      const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+      await send({ action: 'save-resource', resource: { id, episodeId: id, kind: 'character-action', resourceId: actionId,
+        status: 'unused-candidate', recordedBy: 'Editor', suitability: '开门', ...(approved !== 'generic' && { selection }) } });
+      if (approved === 'generic') {
+        await send({ action: 'approve-resource', resourceRecordId: id, approval: { director: 'Director', scope: { kind: 'series' }, note: '普通定义认可，未复看片段' } });
+      } else if (approved) {
+        const proof = await send({ action: 'review-performance', resourceRecordId: id });
+        await send({ action: 'approve-resource', resourceRecordId: id, expectedDefinitionHash: proof.definitionHash,
+          expectedPerformanceHash: proof.performanceHash, approval: { director: 'Director', scope: { kind: 'series' },
+            note: id + '-reason', performance: { ...selection, reasonAuthor: 'Director', conditions: '开门场景', usage: 'example' } } });
+      }
+      for (const item of [event, ...(count === 2 ? [again] : [])].slice(0, count))
+        await send({ action: 'record-resource-use', resourceRecordId: id, use: { episodeId: id, shotId: IDS.shot,
+          layerId: IDS.layerChar, eventId: item.id } });
+      return { root, project, event, again, selection };
+    };
+    const fresh = await add('fresh', 1, true);
+    const repeat = await add('repeat', 2, true);
+    await add('unknown', 0, true);
+    await add('unapproved', 0, false);
+    await add('aaa-generic', 2, 'generic');
+    live.editor = { project: fresh.project, revision: 1, openInstanceId: 1, dirty: false };
+    const freshBytes = await readFile(path.join(fresh.root, 'project.json'));
+    const repeatBytes = await readFile(path.join(repeat.root, 'project.json'));
+    const query = (intent: string, extra: Record<string, unknown> = {}) => send({ action: 'query', episodeId: 'fresh',
+      recommendResources: true, recommendationIntent: intent, ...extra });
+    const legacy = await send({ action: 'query', episodeId: 'fresh', recommendResources: true });
+    expect((legacy.recommendations as { resourceRecordId: string }[]).map(row => row.resourceRecordId)).toContain('aaa-generic');
+    expect(await send({ action: 'query', episodeId: 'fresh', resourceRecordId: 'aaa-generic' })).toMatchObject({ resources: [{ id: 'aaa-generic' }] });
+    const stable = await query('stable', { limit: 1 });
+    expect(stable).toMatchObject({ recommendations: [{ resourceRecordId: 'repeat', sourceDetails: { episodeLabel: 'repeat' },
+      approval: { note: 'repeat-reason', performance: repeat.selection }, usageEvidence: { verifiedCount: 2, status: 'recorded-checked' }, cost: 'unmeasured' }] });
+    const explore = await query('explore', { limit: 1 });
+    expect(explore).toMatchObject({ recommendations: [{ resourceRecordId: 'fresh', usageEvidence: { verifiedCount: 1 } }] });
+    const balanced = await query('balanced');
+    expect((balanced.recommendations as { resourceRecordId: string }[]).map(row => row.resourceRecordId)).toEqual(['repeat','fresh','unknown']);
+    expect(balanced).toMatchObject({ recommendations: expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'unknown',
+      usageEvidence: { scope: 'action-resource', verifiedCount: 0, status: 'not-recorded' } })]) });
+    const echo = (stable.recommendations as { echoRef: { resourceRecordId: string; version: string } }[])[0]!.echoRef;
+    expect(await query('intentional-echo', { recommendationEcho: { ...echo, version: 'f'.repeat(64) } })).toMatchObject({
+      recommendationEchoStatus: 'unavailable', recommendations: [],
+    });
+    const exact = await query('intentional-echo', { recommendationEcho: echo, limit: 1 });
+    expect(exact).toMatchObject({ recommendationEchoStatus: 'selected', recommendations: [{ resourceRecordId: 'repeat' }] });
+    const workbench = WorkbenchPerformanceRequestSchema.parse({ editor: { episodeId: 'fresh', projectRoot: fresh.root,
+      projectId: fresh.project.id, revision: 1, openInstanceId: 1 }, command: {
+      name: 'series.continuity', seriesId: 'series', action: 'query', episodeId: 'fresh', recommendResources: true,
+      recommendationIntent: 'intentional-echo', recommendationEcho: echo,
+    } });
+    expect(await series(workbench.command, workbench.editor)).toMatchObject({ ok: true, data: {
+      recommendationEchoStatus: 'selected', recommendations: [{ resourceRecordId: 'repeat' }],
+    } });
+    expect(await readFile(path.join(fresh.root, 'project.json'))).toEqual(freshBytes);
+    expect(await readFile(path.join(repeat.root, 'project.json'))).toEqual(repeatBytes);
+    const changed = ProjectSchema.parse({ ...repeat.project, shots: repeat.project.shots.map((shot,n) => n === 0 ?
+      { ...shot, timelineEvents: shot.timelineEvents.filter(event => event.id !== repeat.again.id) } : shot) });
+    await projects.save(repeat.root, changed);
+    expect(await query('stable')).toMatchObject({ recommendations: expect.arrayContaining([
+      expect.objectContaining({ resourceRecordId: 'repeat', usageEvidence: { scope: 'action-resource', verifiedCount: 1, status: 'partial' } }),
+    ]) });
+    await send({ action: 'withdraw-approval', resourceRecordId: 'repeat', approvalScope: { kind: 'series' }, performanceUsage: 'example' });
+    expect(await query('intentional-echo', { recommendationEcho: echo })).toMatchObject({ recommendationEchoStatus: 'unavailable', recommendations: [] });
+    expect(await send({ action: 'query', episodeId: 'fresh', resourceRecordId: 'unapproved' })).toMatchObject({
+      resources: [{ id: 'unapproved' }],
+    });
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('borrows only the three actual saved camera spans of the exact approved scene through the native session', async () => {
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-approved-camera-')));
+  const { startDesktopAutomation } = await import('../../src/main/ipc/desktop-automation');
+  const { executeDesktopAutomation } = await import('../../src/renderer/shell/desktopAutomationCommands');
+  const { editorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const { DesktopAutomationRendererRequestSchema } = await import('../../src/shared/desktop-automation-api');
+  const { IPC_CHANNELS } = await import('../../src/shared/ipc/channels');
+  const { desktopAutomationSocket } = await import('../helpers/desktopAutomationSocket');
+  const { cameraBorrowFixture } = await import('../helpers/cameraBorrowFixture');
+  const { saveEditorialSequence } = await import('../../src/domain/services/EditorialSequenceService');
+  const { EventEmitter } = await import('node:events');
+  const windowsVolume = await import('../../src/main/services/windows-volume');
+  // The fixture writes local files itself. Exercise the actual native socket,
+  // camera authority and source-byte checks using a deterministic availability
+  // boundary; windows-volume.test.ts separately exercises the real helper.
+  // Its cold compiler/process startup is not part of the 3s socket fixture.
+  const sourceFile = path.join(folder, 'source.pandastage', 'project.json');
+  const localProbe = async (file: string) => {
+    expect(file).toBe(sourceFile);
+    return 'local' as const;
+  };
+  const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(localProbe);
+  const timings: Record<string, number[]> = {};
+  let close: (() => void) | undefined;
+  try {
+    const projects = new ProjectService();
+    const root = path.join(folder, 'source.pandastage'), targetRoot = path.join(folder, 'target.pandastage');
+    const { actionId, event, staged, image } = await stagePerformance(projects, root);
+    for (const item of staged.assets) await writeFile(path.join(root, item.relativePath), image);
+    const mark = randomUUID(), sequenceId = randomUUID();
+    const spans = [0, frameTimeMs(4), frameTimeMs(8), 500];
+    // These are genuinely authored stepped camera views and saved editorial
+    // references, not a fabricated catalog split of one source occurrence.
+    let source = ProjectSchema.parse({ ...staged, shots: staged.shots.map(shot => shot.id !== IDS.shot ? shot : {
+      ...shot, timelineMarkers: [{ id: mark, name: '门边反应', timeMs: 250 }],
+      camera: { mode: 'manual', keys: spans.slice(0, -1).map((timeMs, index) => ({
+        timeMs, centerX: 320 + 40 * index, centerY: 240, zoom: 1 + .2 * index, rotationDeg: 0, interpolationToNext: 'step',
+      })) },
+    }) });
+    source = saveEditorialSequence(source, { id: sequenceId, name: '已剪三段原戏', occurrences: spans.slice(0, -1).map((sourceInMs, i) => ({
+      id: randomUUID(), shotId: IDS.shot, sourceInMs, sourceOutMs: spans[i + 1]!,
+    })) });
+    const entries = source.editorialSequences!.find(row => row.id === sequenceId)!.occurrences;
+    // Another genuinely saved edit contains an incomplete range and may not
+    // be offered by the approved-only catalog.
+    source = saveEditorialSequence(source, { id: randomUUID(), name: '不获准的额外范围', occurrences: [
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 167 },
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 167, sourceOutMs: 333 },
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 333, sourceOutMs: 667 },
+    ] });
+    await projects.save(root, source);
+    const { target, match } = cameraBorrowFixture();
+    const created = await projects.create(targetRoot, { name: target.name });
+    await projects.save(targetRoot, { ...target, id: created.project.id });
+    const persisted = (await projects.openReadOnly(targetRoot)).project;
+    editorProjectStore.open(targetRoot, persisted);
+    const live = () => ({ ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId() });
+    const series = createDesktopAutomationSeries({ userData: folder, readLiveOpeningSnapshot: live });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'camera-series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'source', projectId: source.id, projectRoot: root,
+      productionOrder: 1, label: '原戏', story: { start: 0, end: 100 } } });
+    await data({ action: 'link-episode', episode: { episodeId: 'recipient', projectId: persisted.id, projectRoot: targetRoot,
+      productionOrder: 2, label: '新戏', story: { start: 100, end: 200 } } });
+    const selected = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 0, endMs: 500 };
+    await data({ action: 'save-resource', resource: { selection: selected, id: 'camera-scene', episodeId: 'source',
+      kind: 'character-action', resourceId: actionId, status: 'unused-candidate', recordedBy: '导演', suitability: '门边摄影' } });
+    const proof = await data({ action: 'review-performance', resourceRecordId: 'camera-scene' });
+    const approval = { scope: { kind: 'series' as const }, director: '导演', note: '反应时切近景',
+      performance: { ...selected, reasonAuthor: '导演', purpose: '门边摄影', conditions: '仅手动三段', usage: 'example' as const } };
+    const tokens = { expectedDefinitionHash: String(proof.definitionHash), expectedPerformanceHash: String(proof.performanceHash) };
+    await data({ action: 'approve-resource', resourceRecordId: 'camera-scene', ...tokens, approval });
+    const search = () => data({ action: 'search-performances', episodeId: 'recipient', terms: ['门边摄影'] });
+    expect((await search()).rows).toMatchObject([{ source: { actionName: expect.any(String) } }]);
+    expect((await search()).rows).not.toMatchObject([{ source: { context: expect.anything() } }]);
+    await data({ action: 'approve-resource', resourceRecordId: 'camera-scene', ...tokens,
+      expectedSceneContextHash: String(proof.sceneContextHash), approval });
+    const result = (await search()).rows as SeriesPerformanceSearchRow[];
+    const occurrence = result[0]!.source!.context!.occurrence;
+    const approvedHistory = { seriesId: 'camera-series', ...occurrence };
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const senderFrame = { routingId: 2 };
+    const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const reply = executeDesktopAutomation(request, () => true);
+      if (reply.ok && request.command.name === 'query') reply.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result: reply });
+    } };
+    close = await startDesktopAutomation({ ipcMain: ipc as never, cliFile: 'panda-live.cjs', userData: folder, appVersion: 'test',
+      getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as never, seriesContinuity: series,
+      readLiveProjectSnapshot: () => live() });
+    const send = await desktopAutomationSocket(path.join(folder, (await readdir(folder)).find(name => name.startsWith('desktop-automation-'))!));
+    const timed = async (phase: string, request: () => ReturnType<typeof send>) => {
+      const start = performance.now();
+      const samples = timings[phase] ??= [];
+      try { return await request(); }
+      catch (error) {
+        if (error instanceof Error && error.message.includes('timed out')) {
+          error.message += ' (camera ' + phase + ' #' + (samples.length + 1) + ', ' + Math.round(performance.now() - start) + ' ms)';
+        }
+        throw error;
+      } finally { samples.push(Math.round(performance.now() - start)); }
+    };
+    const state = await timed('query', () => send('query', { target: { kind: 'project' } }));
+    const borrow = <T extends { kind: string }>(action: T, expectedRevision = state.data.revision) =>
+      timed(action.kind, () => send('editorial.camera-borrow', { session: state.data.session, expectedRevision, action }));
+    const catalog = await borrow({ kind: 'source', approvedHistory });
+    expect(availability.mock.calls.map(([file]) => file)).toEqual([sourceFile, sourceFile]);
+    expect(catalog.data).toMatchObject({ approvedHistory: { selection: approvedHistory, reason: '反应时切近景', conditions: '仅手动三段' },
+      sequences: [{ sequenceId, eligibleFirstIds: [entries[0]!.id], entries: entries.map(row => ({ id: row.id })) }] });
+    for (const unavailable of ['cloud-only', 'unknown'] as const) {
+      availability.mockClear();
+      availability.mockResolvedValueOnce(unavailable);
+      await expect(borrow({ kind: 'source', approvedHistory })).rejects.toThrow('权限已变更');
+      expect(availability.mock.calls.map(([file]) => file)).toEqual([sourceFile]);
+    }
+    for (const altered of [{ ...approvedHistory, token: '0'.repeat(64) }, { ...approvedHistory, endMs: 333 },
+      { ...approvedHistory, sourceEpisodeId: 'other' }]) {
+      await expect(borrow({ kind: 'source', approvedHistory: altered })).rejects.toThrow('权限已变更');
+    }
+    const selector = { kind: 'saved-camera', approvedHistory, sequenceId, firstId: entries[0]!.id,
+      anchorEntryId: entries[1]!.id, markerId: mark };
+    await expect(borrow({ kind: 'plan', source: { ...selector, sequenceId: source.editorialSequences![1]!.id,
+      firstId: source.editorialSequences![1]!.occurrences[0]!.id }, target: match })).rejects.toThrow('认可区间');
+    const request = { source: selector, target: match };
+    const plan = await borrow({ kind: 'plan', ...request, previewInEditor: true });
+    expect(plan.data).toMatchObject({ status: 'planned', previewed: true });
+    expect(live().project).toEqual(persisted);
+    const sourceBytes = await readFile(path.join(root, 'project.json'));
+    const applied = await borrow({ kind: 'apply', ...request, expectedPlanDigest: plan.data.planDigest });
+    expect(applied.data).toMatchObject({ status: 'applied' });
+    const after = live();
+    expect(after.project.shots).toEqual(persisted.shots);
+    expect(after.project.assets).toEqual(persisted.assets);
+    const savedPlan = after.project.editorialSequences!.find(row => row.id === applied.data.sequenceId)!;
+    expect(savedPlan.cameraBorrow?.source).toMatchObject({ approvedHistory: { selection: approvedHistory,
+      reason: '反应时切近景', conditions: '仅手动三段', sourceProjectSha256: createHash('sha256').update(sourceBytes).digest('hex') } });
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(sourceBytes);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(live().project).toEqual(persisted);
+    const latest = live();
+    const again = await borrow({ kind: 'plan', ...request }, latest.revision);
+    // Simulate a timestamp/inode collision on the source project while the
+    // final local availability check yields: unchanged size/metadata but new
+    // actual camera bytes. No metadata-only version check can detect this.
+    const fs = await import('node:fs'), fsp = await import('node:fs/promises');
+    const file = path.join(root, 'project.json');
+    const stable = fs.lstatSync(file, { bigint: true });
+    const { lstatSync: originalSyncStat, fstatSync: originalFdStat } = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const { lstat: originalAsyncStat } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const syncStat = vi.mocked(fs.lstatSync).mockImplementation(((p: Parameters<typeof fs.lstatSync>[0], options?: { bigint?: boolean }) =>
+      String(p) === file && options?.bigint ? stable : originalSyncStat(p, options as never)) as typeof fs.lstatSync);
+    const asyncStat = vi.mocked(fsp.lstat).mockImplementation(((p: Parameters<typeof fsp.lstat>[0], options?: { bigint?: boolean }) =>
+      String(p) === file && options?.bigint ? Promise.resolve(stable) : originalAsyncStat(p, options as never)) as typeof fsp.lstat);
+    const fdStat = vi.mocked(fs.fstatSync).mockImplementation(((fd: number, options?: { bigint?: boolean }) => {
+      const actual = originalFdStat(fd, { bigint: true });
+      return options?.bigint && actual.dev === stable.dev && actual.ino === stable.ino ? stable : originalFdStat(fd, options as never);
+    }) as typeof fs.fstatSync);
+    const original = await readFile(file);
+    const modified = Buffer.from(original.toString('utf8').replace(/("zoom"\s*:\s*)1(?=\s*[,}])/u, '$12'));
+    expect(modified.length).toBe(original.length);
+    expect(modified).not.toEqual(original);
+    expect(JSON.parse(modified.toString('utf8')).shots[0].camera.keys[0].zoom).toBe(2);
+    let probes = 0;
+    availability.mockImplementation(async selectedFile => {
+      expect(selectedFile).toBe(file);
+      if (++probes === 2) await writeFile(file, modified);
+      return 'local';
+    });
+    try {
+      for (const action of [{ kind: 'source', approvedHistory }, { kind: 'plan', ...request },
+        { kind: 'apply', ...request, expectedPlanDigest: again.data.planDigest }]) {
+        await writeFile(file, original); probes = 0;
+        await expect(borrow(action, latest.revision)).rejects.toThrow('权限已变更');
+        expect(probes).toBe(2);
+        expect(live().project).toEqual(persisted);
+      }
+    } finally {
+      await writeFile(file, original);
+      availability.mockImplementation(localProbe); fdStat.mockImplementation(originalFdStat); asyncStat.mockImplementation(originalAsyncStat); syncStat.mockImplementation(originalSyncStat);
+    }
+    const reapprove = async () => {
+      const fresh = await data({ action: 'review-performance', resourceRecordId: 'camera-scene' });
+      await data({ action: 'approve-resource', resourceRecordId: 'camera-scene', expectedDefinitionHash: String(fresh.definitionHash),
+        expectedPerformanceHash: String(fresh.performanceHash), expectedSceneContextHash: String(fresh.sceneContextHash), approval });
+      const freshRows = (await search()).rows as SeriesPerformanceSearchRow[];
+      return { ...request, source: { ...selector, approvedHistory: { seriesId: 'camera-series', ...freshRows[0]!.source!.context!.occurrence } } };
+    };
+    const versionRequest = await reapprove();
+    const versionPlan = await borrow({ kind: 'plan', ...versionRequest }, latest.revision);
+    const changed = (await projects.openReadOnly(root)).project;
+    changed.shots[0]!.camera!.keys[0]!.zoom = 1.13;
+    await projects.save(root, changed);
+    await expect(borrow({ kind: 'apply', ...versionRequest, expectedPlanDigest: versionPlan.data.planDigest }, latest.revision)).rejects.toThrow('权限已变更');
+    const freshRequest = await reapprove();
+    const finalPlan = await borrow({ kind: 'plan', ...freshRequest }, latest.revision);
+    await data({ action: 'withdraw-approval', resourceRecordId: 'camera-scene' });
+    await expect(borrow({ kind: 'apply', ...freshRequest, expectedPlanDigest: finalPlan.data.planDigest }, latest.revision)).rejects.toThrow('权限已变更');
+    expect(live().project).toEqual(persisted);
+  } finally {
+    console.log('Camera borrow request durations (ms)', JSON.stringify(timings));
+    availability.mockRestore(); close?.(); editorProjectStore.clear(); await rm(folder, { recursive: true, force: true });
+  }
+}, 20_000);

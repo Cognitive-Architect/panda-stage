@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../shared/fla-library-api';
 import type { FlaImportService } from '../services/FlaImportService';
 import { createFlaFrameCache } from '../services/fla-static-snapshot-display-list-adapter';
@@ -16,14 +18,14 @@ type Sample = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Painter = Pick<FlaStaticSnapshotRasterizer, 'rasterize' | 'cancel'> & { isBusy(): boolean };
 
 async function prepare(path: string, version: string, signal: AbortSignal) {
-  const { bytes, basename } = await readFlaSourceBytes(path, signal, version);
+  const { bytes, basename, sha256 } = await readFlaSourceBytes(path, signal, version);
   const execution = { shouldContinue: () => !signal.aborted,
     yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
   const source = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview', execution);
   if (!source.ok || signal.aborted) return;
   const directory = await buildRenderableTargetDirectory(bytes, source.source, false, execution);
   if (!directory || signal.aborted) return;
-  return { path, version, bytes, basename, run: createFlaFrameCache(), source: source.source, directory,
+  return { path, version, bytes, basename, sha256, run: createFlaFrameCache(), source: source.source, directory,
     media: undefined as ReturnType<typeof createFlaStaticSnapshotBitmapMediaLookup> | undefined };
 }
 
@@ -54,31 +56,38 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
     cached = undefined;
     clearTimeout(timer);
   }
-  async function sample(root: string, request: Target): Promise<Sample | null> {
+  async function sample(root: string, request: Target, mayPreview?: (source: string) => boolean): Promise<Sample | null> {
     if (painter.isBusy()) return null;
     current?.abort();
     const controller = current = new AbortController();
     const { signal } = controller;
-    const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex, position } = request;
+    const { relativePath, sourceVersion, archiveEntry, libraryItemName, sourceTimelineIndex, position, expectedDigest } = request;
     clearTimeout(timer);
     try {
-      const file = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion, archiveEntry },
-        false, hashes, signal);
-      if (signal.aborted || file.reason || file.kind !== 'fla') return null;
-      const key = JSON.stringify([file.source, file.sourceVersion, archiveEntry, sourceTimelineIndex ?? libraryItemName, position]);
+      const lexical = path.resolve(root, relativePath);
+      if (expectedDigest && (!mayPreview || !mayPreview(lexical) || archiveEntry || !/\.fla$/iu.test(relativePath))) return null;
+      const candidate = { root, relativePath, expectedSource: sourceVersion, archiveEntry };
+      const file = await resolveLibrarySource(candidate, !!expectedDigest, hashes, signal, expectedDigest ? mayPreview : undefined);
+      if (signal.aborted || file.reason || file.kind !== 'fla' ||
+          expectedDigest && splitSelectedSourceVersion(file.selectedVersion).digest !== expectedDigest) return null;
+      const authorized = () => !expectedDigest || !!mayPreview && mayPreview(lexical) && mayPreview(file.source) &&
+        matchesSelectedSourceSync(lexical, file.sourceVersion, file.source);
+      if (!authorized()) return null;
+      const key = JSON.stringify([file.source, file.sourceVersion, archiveEntry, sourceTimelineIndex ?? libraryItemName, position, expectedDigest]);
       const previous = recent.get(key);
       if (previous) {
         recent.delete(key);
         recent.set(key, previous);
         return previous;
       }
-      if (cached?.path !== file.source || cached.version !== file.sourceVersion) {
+      if (cached?.path !== file.source || cached.version !== file.sourceVersion || expectedDigest && cached.sha256 !== expectedDigest) {
         cached = undefined;
         const prepared = await prepare(file.source, file.sourceVersion, signal);
-        if (!prepared || signal.aborted) return null;
+        if (!prepared || signal.aborted || expectedDigest && prepared.sha256 !== expectedDigest || !authorized()) return null;
         cached = prepared;
       }
       const prepared = cached;
+      if (!authorized()) return null;
       const { directory, source, bytes } = prepared;
       const matches = directory.filter(({ descriptor: { target } }) =>
         sourceTimelineIndex === undefined ? target.kind === 'graphic-symbol' && target.sourceLibraryItemName === libraryItemName
@@ -92,13 +101,13 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
         needsBitmap = true;
         return { ok: false, reason: 'missing' };
       }), source));
-      if (needsBitmap && loadMedia && !signal.aborted) {
+      if (needsBitmap && loadMedia && !signal.aborted && authorized()) {
         const media = await loadMedia(bytes, prepared.basename, signal);
-        if (signal.aborted || !media.length) return null;
+        if (signal.aborted || !media.length || !authorized()) return null;
         prepared.media = createFlaStaticSnapshotBitmapMediaLookup(media);
         result = await prepared.run(() => buildSvgForRenderTarget(bytes, frame, prepared.media, source));
       }
-      if (!result.ok || signal.aborted || painter.isBusy() || result.staticTexts?.length) return null;
+      if (!result.ok || signal.aborted || painter.isBusy() || result.staticTexts?.length || !authorized()) return null;
       // Only change the outer viewport of the trusted, Main-generated SVG.
       // Its viewBox and nested transforms still describe the authored drawing.
       const scale = Math.min(1, 320 / Math.max(result.width, result.height));
@@ -110,7 +119,14 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       signal.addEventListener('abort', cancel, { once: true });
       try {
         const image = await painter.rasterize({ requestId, svg, width, height, pixelCount: width * height });
-        if (signal.aborted || width !== image.width || height !== image.height) return null;
+        if (signal.aborted || width !== image.width || height !== image.height || !authorized()) return null;
+        if (expectedDigest) {
+          // A native paint may yield; a same-metadata overwrite must not
+          // publish or cache a frame from the previously prepared bytes.
+          const final = await resolveLibrarySource(candidate, true, hashes, signal, mayPreview);
+          if (signal.aborted || final.reason || final.source !== file.source ||
+              splitSelectedSourceVersion(final.selectedVersion).digest !== expectedDigest || !authorized()) return null;
+        }
         return remember(key, { kind: 'motion', frameIndex, frameCount: target.frameCount,
           originalSize: { width: result.width, height: result.height }, pngBase64: Buffer.from(image.pngBytes).toString('base64') });
       } finally { signal.removeEventListener('abort', cancel); }

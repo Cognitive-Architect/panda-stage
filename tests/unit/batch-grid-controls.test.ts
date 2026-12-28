@@ -470,3 +470,44 @@ it('does not replay an unresolved cast confirmation across unmount and can open 
     host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear();
   }
 });
+
+it('registers a named wardrobe axis with an exact actor and accepted-member lock through the existing grid controls', async () => {
+  const base=buildProject(), actor=base.characters[0]!;
+  if(actor.mode!=='single-image') throw Error('fixture');
+  const skinA=crypto.randomUUID(),skinB=crypto.randomUUID(),other=crypto.randomUUID();
+  const source=base.shots[0]!.layers.find(row=>row.id===IDS.layerChar)!;
+  const project={...base,characters:[{...actor,defaultSkinId:skinA,skins:[{id:skinA,name:'红衣',whole:{assetId:IDS.assetChar,framing:{width:640,height:640,scale:1,offsetX:0,offsetY:0}},expressionImages:{[IDS.expressionNormal]:IDS.assetChar}},
+    {id:skinB,name:'蓝衣',whole:{assetId:IDS.assetChar2,framing:{width:640,height:640,scale:1,offsetX:0,offsetY:0}},expressionImages:{[IDS.expressionNormal]:IDS.assetChar2}}]}],
+    shots:[{...base.shots[0]!,layers:[...base.shots[0]!.layers,{...source,id:other,name:'已选群演',zIndex:3}]}]};
+  editorProjectStore.open('wardrobe-grid-controls.pandastage',project);
+  const snapshot=editorProjectStore.getSnapshot()!,session={sessionId:crypto.randomUUID(),projectId:project.id,instanceId:editorProjectStore.getProjectInstanceId()!};
+  const calls: unknown[]=[];
+  let pending:Promise<void>|undefined, shown:Project|undefined;
+  const native=async(action:unknown)=>{
+    calls.push(action);
+    const result=executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({sessionId:session.sessionId,requestId:crypto.randomUUID(),
+      deadlineMs:Date.now()+5000,appVersion:'test',command:{name:'rehearsal',session,action}}),candidate=>{shown=candidate;return true;});
+    if(!result.ok) throw Error(result.message);return result.data;
+  };
+  const host=document.body.appendChild(document.createElement('div')),root=createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+  const button=(name:string)=>[...host.querySelectorAll('button')].find(row=>row.textContent===name)!;
+  const click=async(name:string)=>act(async()=>{button(name).click();await pending;});
+  const label=(name:string)=>[...host.querySelectorAll('label')].find(row=>row.textContent===name)!;
+  const check=async(name:string)=>act(async()=>label(name).querySelector('input')!.click());
+  try{
+    await act(async()=>root.render(createElement(BatchGridControls,{shot:snapshot.project.shots[0]!,fps:project.fps,revision:snapshot.revision,disabled:false,
+      characters:snapshot.project.characters,assets:project.assets,session,dispatch:task=>{pending=task(native);},release:async setId=>{await native({kind:'release',setId});}})));
+    await check('加入衣着轴');await check('红衣');await check('蓝衣');await check('已选群演');
+    expect(button('登记批量计划').disabled).toBe(false);
+    await click('登记批量计划');
+    expect(calls).toContainEqual(expect.objectContaining({kind:'start-batch',grid:expect.objectContaining({axes:expect.arrayContaining([
+      {kind:'casting-skin',label:'衣着',shotId:IDS.shot,layerId:IDS.layerChar,characterId:actor.id,values:[skinA,skinB]},
+    ])}),lockedPaths:expect.arrayContaining([[{field:'shots'},{id:IDS.shot},{field:'layers'},{id:other}]])}));
+    await click('推进本页最多八项');await click('预览方案 1');
+    expect(shown?.shots[0]!.layers.find(row=>row.id===other)).toEqual(snapshot.project.shots[0]!.layers.find(row=>row.id===other));
+    expect(shown?.shots[0]!.layers.find(row=>row.id===IDS.layerChar)?.characterAppearance?.skinId).toBe(skinA);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    await click('结束整组（不再可重建）');
+  }finally{await act(async()=>root.unmount());host.remove();vi.unstubAllGlobals();editorProjectStore.clear();}
+});

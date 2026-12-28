@@ -16,6 +16,7 @@ import {
   snapTimeWithFrameGrid,
   type TimelineSnapCandidate,
 } from '../../../../src/renderer/features/timeline/timelineSnapping';
+import { beginTrialDrag, timelineTrialTime } from '../../../../src/renderer/features/assets/arsenalDrag';
 import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
@@ -401,4 +402,49 @@ it('focuses exact same-name canvas selection without selecting the hidden twin o
     container.remove();
     timelineUiStore.setZoom(1);
   }
+});
+
+it('does not treat sticky lane labels as a drop time on the horizontally scrolled timeline', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000);
+  editorProjectStore.open('D:/arsenal-scrolled-timeline.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  const snapshot = editorProjectStore.getSnapshot()!, durationMs = snapshot.project.shots[0]!.durationMs;
+  const container = document.body.appendChild(document.createElement('div')), root = createRoot(container);
+  const open = vi.fn(), transfer = new DataTransfer();
+  const stop = beginTrialDrag(transfer, { projectId: snapshot.project.id, projectRevision: snapshot.revision,
+    projectInstanceId: editorProjectStore.getProjectInstanceId()!, shotId: IDS.shot }, open);
+  const dispatch = async (element: Element, type: string, x: number) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { dataTransfer: transfer, clientX: x });
+    await act(async () => element.dispatchEvent(event));
+  };
+  try {
+    await act(async () => root.render(createElement(PendingDialoguePlacementProvider, null, createElement(TimelineDock))));
+    const track = container.querySelector<HTMLElement>('[data-testid="timeline-ruler-track"]')!, scroll = container.querySelector<HTMLElement>('[data-testid="timeline-ruler-scroll"]')!;
+    const resizer = container.querySelector<HTMLElement>('[data-testid="timeline-names-resizer"]')!;
+    const labelWidth = Number.parseFloat(resizer.style.left) + 3;
+    const pixelsPerMs = Number(scroll.dataset.pixelsPerMs);
+    expect(Number.isFinite(labelWidth) && pixelsPerMs > 0).toBe(true);
+    const scrolled = Math.min(100, durationMs * pixelsPerMs / 4);
+    track.getBoundingClientRect = () => new DOMRect(-scrolled, 0, 1000, 400);
+    scroll.getBoundingClientRect = () => new DOMRect(0, 0, 1000, 400);
+    const sticky = container.querySelector('.timeline-lane-label')!;
+    expect(sticky).toBeTruthy();
+    await dispatch(sticky, 'dragover', labelWidth - 1);
+    expect(container.querySelector('.timeline-arsenal-trial-marker')).toBeNull();
+    await dispatch(sticky, 'drop', labelWidth - 1);
+    expect(open).not.toHaveBeenCalled();
+    // Same coordinates even if a sticky overlay is transparent.
+    await dispatch(track, 'dragover', labelWidth - 1);
+    expect(container.querySelector('.timeline-arsenal-trial-marker')).toBeNull();
+    const clientX = labelWidth + Math.min(20, durationMs * pixelsPerMs / 4);
+    const timeMs = timelineTrialTime({ clientX, trackLeft: -scrolled, visibleTrackLeft: 0, labelWidth, pixelsPerMs, durationMs, fps: snapshot.project.fps });
+    expect(timeMs).not.toBeNull();
+    await dispatch(track, 'dragover', clientX);
+    expect(container.querySelector('.timeline-arsenal-trial-marker')?.textContent).toContain('插入片段');
+    await dispatch(track, 'drop', clientX);
+    expect(open).toHaveBeenCalledExactlyOnceWith({ kind: 'timeline', timeMs });
+    expect(container.querySelector('.timeline-arsenal-trial-marker')).toBeNull();
+  } finally { stop(); await act(async () => root.unmount()); container.remove(); }
 });

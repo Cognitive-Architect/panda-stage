@@ -2,7 +2,7 @@ import { mkdtemp, realpath, lstat, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
-import { randomUUID } from 'node:crypto';
+import { hash, randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 
@@ -23,6 +23,7 @@ import * as libraryOperations from '../../src/main/ipc/resource-library-access';
 import { buildProject } from './domain/testProject';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { registerProjectResourceImportIpcHandlers } from '../../src/main/ipc/register-project-resource-import-ipc-handlers';
+import { createArsenalStorage } from '../../src/main/services/arsenal-storage';
 import type { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
 
 describe('registerProjectResourceImportIpcHandlers security', () => {
@@ -30,6 +31,46 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     handlers.clear();
   });
 
+
+  it('picks cache paths natively and requires confirmation before scheduling cleanup', async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), 'arsenal-cache-grant-'));
+    const sender = { id: 42 };
+    const service = {} as ProjectResourceImportService;
+    const storage = await createArsenalStorage(folder);
+    const confirmClear = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const chooseCache = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(folder);
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
+      arsenalCache: { storage, confirmClear, chooseDirectory: chooseCache },
+      resourceLibrary: {
+        library: { list: vi.fn().mockResolvedValue([]), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory: vi.fn().mockResolvedValueOnce('/first').mockResolvedValue('/second'),
+      },
+    });
+    try {
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const { libraryToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      const request = { kind: 'arsenal-cache', libraryToken };
+      await expect(handle(event, { ...request, action: 'choose', directory: '/arbitrary' })).rejects.toThrow();
+      await expect(handle(event, { ...request, action: 'choose' })).resolves.toMatchObject({ status: 'cancelled' });
+      await expect(handle(event, { ...request, action: 'clear' })).resolves.toMatchObject({ status: 'cancelled' });
+      expect(storage.status().clearPending).toBe(false);
+      await expect(handle(event, { ...request, action: 'clear' })).resolves.toMatchObject({ status: 'arsenal-cache', clearPending: true, restartRequired: true });
+      await expect(handle(event, { ...request, action: 'configure', budgetMiB: 32 })).resolves.toMatchObject({ status: 'arsenal-cache', budgetMiB: 32 });
+      await expect(handle(event, { ...request, action: 'configure', visualWorkload: 'paused' })).resolves.toMatchObject({
+        status: 'arsenal-cache', visualWorkload: 'paused', visualFileLimit: 0, visualDevice: 'cpu',
+      });
+      await expect(handle(event, { ...request, action: 'configure', visualWorkload: 'gpu' })).rejects.toThrow();
+      await expect(handle(event, { ...request, action: 'choose' })).resolves.toMatchObject({ status: 'arsenal-cache', cacheDirectory: expect.stringContaining('panda-arsenal-cache-') });
+      await handle(event, { kind: 'choose' });
+      await expect(handle(event, { ...request, action: 'clear' })).resolves.toMatchObject({ status: 'error' });
+      expect(confirmClear).toHaveBeenCalledTimes(2);
+      const current = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      await expect(handle(event, { kind: 'arsenal-cache', libraryToken: current.libraryToken, action: 'cancel-clear' })).resolves.toMatchObject({ status: 'arsenal-cache', clearPending: false });
+    } finally { dispose(); await rm(folder, { recursive: true, force: true }); }
+  });
 
   it('imports only versioned media inside the current picker grant using the project import path', async () => {
     const folder = await mkdtemp(path.join(tmpdir(), 'arsenal-grant-'));
@@ -57,8 +98,10 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       await expect(handle(event, { ...request, paths: ['/elsewhere'] })).rejects.toThrow();
       await expect(handle(event, { ...request, relativePath: '../镜头.mov' })).resolves.toMatchObject({ status: 'error' });
       await expect(handle(event, { ...request, sourceVersion: 'stale' })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...request, sourceVersion: sourceVersion + ':sha256:' + 'b'.repeat(64) })).resolves.toMatchObject({ status: 'error' });
       expect(importAssets).not.toHaveBeenCalled();
-      await expect(handle(event, request)).resolves.toMatchObject({ status: 'media-import' });
+      const verified = sourceVersion + ':sha256:' + hash('sha256', '0000ftypmedia');
+      await expect(handle(event, { ...request, sourceVersion: verified })).resolves.toMatchObject({ status: 'media-import' });
       expect(importAssets).toHaveBeenCalledWith(scope.projectRoot, expect.objectContaining({
         paths: [await realpath(file)], referenceRange, expectedRevision: 2,
         expectedSourceVersion: expect.stringContaining(sourceVersion + ':sha256:'),
@@ -100,7 +143,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     const chooseDirectory = vi.fn().mockResolvedValueOnce('/first').mockResolvedValueOnce('/second').mockResolvedValueOnce('/third');
     const chooseFile = vi.fn().mockResolvedValue('/private/picks.arsenal');
     const transfer = vi.fn().mockResolvedValue({ total: 1, matched: 1, added: 0, existing: 0, missing: 0, changed: 0,
-      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0 });
+      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0, sourceVersion: 'sha256:' + 'a'.repeat(64), destinationVersion: 'b'.repeat(64) });
     const dispose = registerProjectResourceImportIpcHandlers({
       getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
       projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
@@ -125,14 +168,34 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       expect(transfer.mock.calls[0]![1].apply).toBeFalsy();
       const confirmed = { ...request, plan: response.plan, apply: true };
       await expect(handle(event, { ...confirmed, mode: 'restore' })).resolves.toMatchObject({ status: 'error' });
-      await expect(handle(event, confirmed)).resolves.toMatchObject({ status: 'shelf-transfer' });
-      expect(transfer.mock.calls[1]![1]).toMatchObject({ type: 'backup', apply: true });
+      await expect(handle(event, { ...confirmed, includeKnowledge: true })).resolves.toMatchObject({ status: 'error' });
+      const selectedId = 'f1000000-0000-4000-8000-000000000002';
+      await expect(handle(event, { ...confirmed, ids: [selectedId] })).resolves.toMatchObject({ status: 'error' });
+      expect(transfer).toHaveBeenCalledTimes(1);
+      const chosen = await handle(event, { ...request, plan: response.plan, ids: [selectedId] }) as { plan: string };
+      await expect(handle(event, { ...confirmed, plan: chosen.plan })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...confirmed, plan: chosen.plan, ids: [selectedId] })).resolves.toMatchObject({ status: 'shelf-transfer' });
+      expect(transfer.mock.calls[2]![1]).toMatchObject({ type: 'backup', apply: true, ids: [selectedId],
+        expectedSourceVersion: 'sha256:' + 'a'.repeat(64) });
       expect(chooseFile).toHaveBeenCalledTimes(1);
       await expect(handle(event, confirmed)).resolves.toMatchObject({ status: 'error' });
       const next = await handle(event, { ...request, mode: 'restore' }) as { plan: string };
-      await handle(event, { kind: 'choose' });
+      const { libraryToken: nextToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
       await expect(handle(event, { ...confirmed, mode: 'restore', plan: next.plan })).resolves.toMatchObject({ status: 'error' });
-      expect(transfer).toHaveBeenCalledTimes(3);
+      expect(transfer).toHaveBeenCalledTimes(4);
+      const move = { kind: 'shelf-transfer', libraryToken: nextToken, mode: 'relocate' };
+      const moved = await handle(event, move) as { plan: string };
+      expect(moved).toMatchObject({ status: 'shelf-transfer' });
+      const moveApply = { ...move, plan: moved.plan, apply: true };
+      transfer.mockRejectedValueOnce(Error('interrupted'));
+      await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'error' });
+      expect(transfer.mock.calls[5]![1]).toMatchObject({ type: 'relocate', destination: '/third', apply: true,
+        expectedSourceVersion: 'sha256:' + 'a'.repeat(64), expectedDestinationVersion: 'b'.repeat(64) });
+      await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'error' });
+      expect(transfer).toHaveBeenCalledTimes(6);
+      await expect(handle(event, { ...move, plan: moved.plan })).resolves.toMatchObject({ status: 'shelf-transfer' });
+      await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'shelf-transfer' });
+      expect(transfer).toHaveBeenCalledTimes(8);
     } finally { dispose(); }
   });
 

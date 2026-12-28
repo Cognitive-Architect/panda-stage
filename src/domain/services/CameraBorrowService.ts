@@ -2,7 +2,7 @@ import { fitExportRectangle } from '../../shared/export-output-profile';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import {
-  CameraBorrowReferenceSchema, CameraBorrowTargetSchema, type CameraBorrowReference, type CameraBorrowSource, type CameraBorrowTarget,
+  CameraBorrowReferenceSchema, CameraBorrowTargetSchema, type ApprovedCameraEvidence, type CameraBorrowReference, type CameraBorrowSource, type CameraBorrowTarget,
 } from '../models/cameraBorrow';
 import { assertShotEditable } from '../models/shotFinal';
 import type { Project } from '../models/project';
@@ -32,20 +32,48 @@ export function cameraBorrowPlanDigest(reference: CameraBorrowReference, target:
     target: CameraBorrowTargetSchema.parse(target), revision, sessionId, projectId, instanceId });
 }
 
-export function cameraBorrowCatalog(saved: Project) {
+/** Reuse only three genuinely saved forward references covering the exact
+ * approved source range. No synthetic cuts, alternate Takes, retimed/audio
+ * shifted views or inferred camera behavior. */
+function approvedTriplet(saved: Project, sequenceId: string | undefined, spans: readonly EditorialSpan[], index: number,
+  approved: ApprovedCameraEvidence): boolean {
+  const section = spans.slice(index, index + 3);
+  const [a, b, c] = section;
+  const selection = approved.selection;
+  const original = saved.shots.find(row => row.id === selection.shotId);
+  const sequence = saved.editorialSequences?.find(row => row.id === sequenceId);
+  const range = sequence?.range;
+  return !!(sequence && !sequence.presentations?.length && !sequence.subtitleViewport && !sequence.exchange &&
+    original && !original.sharedSceneLink && original.camera?.mode === 'manual' && a && b && c &&
+    a.sourceInMs === selection.startMs && c.sourceOutMs === selection.endMs &&
+    a.sourceOutMs === b.sourceInMs && b.sourceOutMs === c.sourceInMs &&
+    a.endMs === b.startMs && b.endMs === c.startMs &&
+    section.every(span => span.shot === original && span.occurrence && span.rate === 1 &&
+      !span.reverse && !span.transitionMs && !span.occurrence.exchange && !span.occurrence.takeId &&
+      !span.occurrence.rehearsalDraft && !span.occurrence.dialogueOffsetMs) &&
+    !spans[index + 3]?.transitionMs && (!range || a.startMs >= range.startMs && c.endMs <= range.endMs));
+}
+
+export function cameraBorrowCatalog(saved: Project, approved?: ApprovedCameraEvidence) {
   const ids = [undefined, ...(saved.editorialSequences ?? []).map(row => row.id)];
   return { projectId: saved.id, projectName: saved.name, updatedAt: saved.updatedAt, sequences: ids.slice(0, 25).map(sequenceId => {
     const sequence = saved.editorialSequences?.find(row => row.id === sequenceId);
     const { spans } = editorialClock(editorialView(saved, sequenceId));
-    return { sequenceId, label: sequence?.name ?? '默认镜头顺序', entries: spans.slice(0, 128).map(span => ({
+    const visible = spans.slice(0, 128);
+    const firsts = approved ? visible.slice(0, -2).flatMap((span, index) =>
+      approvedTriplet(saved, sequenceId, spans, index, approved) ? [idOf(span)] : []) : undefined;
+    const permitted = firsts ? new Set(visible.flatMap((span, index) =>
+      firsts.includes(idOf(span)) ? visible.slice(index, index + 3).map(idOf) : [])) : undefined;
+    return { sequenceId, label: sequence?.name ?? '默认镜头顺序', ...(firsts && { eligibleFirstIds: firsts }),
+      entries: visible.filter(span => !permitted || permitted.has(idOf(span))).map(span => ({
       id: idOf(span), shotId: span.shot.id, label: span.shot.name, startMs: span.startMs, endMs: span.endMs,
       markers: (span.shot.timelineMarkers ?? []).filter(row => inSource(span, row.timeMs)).slice(0, 40)
         .map(({ id, name, timeMs }) => ({ id, name, timeMs })),
     })) };
-  }) };
+  }).filter(row => !approved || row.eligibleFirstIds?.length), ...(approved && { approvedHistory: approved }) };
 }
 
-export function cameraBorrowReference(saved: Project, input: CameraBorrowSource): CameraBorrowReference {
+export function cameraBorrowReference(saved: Project, input: CameraBorrowSource, approved?: ApprovedCameraEvidence): CameraBorrowReference {
   const ready = (value: Omit<CameraBorrowReference, 'referenceDigest'>) =>
     CameraBorrowReferenceSchema.parse({ ...value, referenceDigest: fingerprint(value) });
   if (input.kind === 'manual-video') {
@@ -59,6 +87,9 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
       size: { width: clip.width, height: clip.height }, startMs: input.startMs, endMs: input.endMs, anchorMs: input.eventMs,
       cuts: input.cuts, labels: input.labels, segmentSamples: [[input.samples[0]], [input.samples[1]], [input.samples[2]]] });
   }
+  if (!!approved !== !!input.approvedHistory || approved && JSON.stringify(approved.selection) !== JSON.stringify(input.approvedHistory)) {
+    throw new Error('未获得同一已认可场景的正式授权。');
+  }
   const view = editorialView(saved, input.sequenceId);
   const { spans } = editorialClock(view);
   const index = spans.findIndex(span => idOf(span) === input.firstId);
@@ -70,6 +101,9 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
         !!span.occurrence?.dialogueOffsetMs && (span.shot.camera?.mode === 'speaker-focus' || span.shot.camera?.mode === 'hybrid')) ||
       spans[index + 3]?.transitionMs || range && (a.startMs < range.startMs || c.endMs > range.endMs)) {
     throw new Error('请选择原序列中实际放映的连续三段，不含占位、重叠、倒放或范围外画面；带对白偏移的自动跟拍需先确认。');
+  }
+  if (approved && !approvedTriplet(saved, input.sequenceId, spans, index, approved)) {
+    throw new Error('认可区间没有所选真实保存的连续三段；不会补造切点或借出其他范围。');
   }
   const anchorSpan = section.find(span => idOf(span) === input.anchorEntryId);
   const anchor = anchorSpan?.shot.timelineMarkers?.find(marker => marker.id === input.markerId);
@@ -172,7 +206,7 @@ export function cameraBorrowReference(saved: Project, input: CameraBorrowSource)
     return samples;
   };
   return ready({ provenance: { kind: 'saved-camera', projectId: saved.id, projectName: saved.name, updatedAt: saved.updatedAt,
-    sequenceId: input.sequenceId, firstId: input.firstId, anchorEntryId: input.anchorEntryId, markerId: input.markerId },
+    sequenceId: input.sequenceId, firstId: input.firstId, anchorEntryId: input.anchorEntryId, markerId: input.markerId, ...(approved && { approvedHistory: approved }) },
     size: { width: saved.width, height: saved.height }, startMs: a.startMs, endMs: c.endMs, anchorMs: Math.round(editorialTimeForSource(anchorSpan, anchor.timeMs)),
     cuts: [b.startMs, c.startMs],
     ...(anchor.footContact && { sourceFoot: { side: anchor.footContact.side, phase: anchor.footContact.phase } }), anchors: [idOf(a), idOf(b), idOf(c)],

@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 import { deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { projectAffinePoint } from '../../src/shared/affine-matrix';
+import { flaPartSemanticReuseKey } from '../../src/main/services/FlaCharacterCreateService';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
 import { prepareFlaStaticSnapshotDisplaySource } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import type {
@@ -485,6 +486,30 @@ describe('F1-02 Main part preview service', () => {
       .toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY', canPickPart: true });
     previewService.close();
   });
+  it('retains distinct authored role identities through a held Scene span with changing Graphic poses', async () => {
+    const archive = await JSZip.loadAsync(await buildTwoInstanceNestedGraphicFla());
+    const xml = await archive.file('DOMDocument.xml')!.async('string');
+    archive.file('DOMDocument.xml', xml.replace('duration="1"', 'duration="3"'));
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, false,
+      await archive.generateAsync({ type: 'uint8array' }));
+    const { previewService } = rasterizerFor(data);
+    try {
+      const inspect = async (frame: number, generation: number) => {
+        const result = await previewService.preview({ ...request(generation), target: { renderTargetId: data.targetId, selectedFrameIndex: frame } });
+        if (!result.ok || result.capability !== 'EDITABLE_PARTS_READY') throw Error('Expected source-addressed parts');
+        const plan = previewService.getPlan(result.planId, SESSION_ID, generation)!;
+        return { key: plan.units.map(unit => flaPartSemanticReuseKey(plan, unit)), occurrences: plan.units.map(unit => unit.occurrenceId),
+          poses: plan.units.map(unit => unit.sourceFrame.effectiveChildFrameIndex) };
+      };
+      const first = await inspect(0,1), second = await inspect(1,2);
+      expect(first.key.every(Boolean)).toBe(true);
+      expect(new Set(first.key).size).toBe(2);
+      expect(second.key).toEqual(first.key);
+      expect(second.occurrences).not.toEqual(first.occurrences);
+      expect(second.poses).not.toEqual(first.poses);
+    } finally { previewService.close(); }
+  });
+
   it('keeps a source-addressed plan in Main and reassembles from emitted PNG bytes', async () => {
     const data = await fixture();
     const { calls, outputs, previewService } = rasterizerFor(data);

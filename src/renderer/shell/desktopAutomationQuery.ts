@@ -352,12 +352,16 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       }
     }
     case 'production-needs': {
-      const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene,
-        target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined);
-      const casting = target.includeCastingCandidates ? createProductionCastingSearch(project) : null;
-      return ok({ parseIssues, unresolvedTemplates,
-        ...projectPage(needs, target, need => need.name ?? '', need => casting
-          ? { ...need, casting: casting(need) } : need) });
+      try {
+        const { needs, parseIssues, unresolvedTemplates, shootOrder } = inspectProductionSceneNeeds(project, target.script, target.scene,
+          target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined, target.shootOrder, target.declaredMaterialNeeds);
+        const casting = target.includeCastingCandidates ? createProductionCastingSearch(project) : null;
+        return ok({ parseIssues, unresolvedTemplates, ...(shootOrder && { shootOrder }),
+          ...projectPage(needs, target, need => need.name ?? '', need => casting && !('mediaFilesChecked' in need)
+            ? { ...need, casting: casting(need) } : need) });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Production needs could not be inspected.' };
+      }
     }
     case 'production-context': {
       const { shots, characters, assets, assetReferences, layers, dialogues, events, shotPages } = target.sections ?? { shots: {} };
@@ -643,7 +647,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     const timeMs = target.timeMs ?? 0;
     if (timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: '请选择镜头内的时间。' };
     const { rows, ...summary } = arsenalShotHandoff(project, shot, timeMs);
-    return ok({ ...summary, ...projectPage(rows, target, item => item.kind === 'note' ? item.text :
+    return ok({ ...summary, ...projectPage(rows, target, item => item.kind === 'note' ? [item.text, ...(item.repairHistory ?? []).flatMap(row => [row.problem, row.solution, row.outcome])].join(' ') :
       [item.name, item.kind === 'review' ? item.text : item.kind === 'layer' ? item.actor :
         item.resourceKind].join(' '), item => item) });
   }

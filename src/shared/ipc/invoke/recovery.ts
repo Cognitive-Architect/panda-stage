@@ -13,6 +13,7 @@ import {
   RecoveryRestoreResponseSchema,
   RecoverySelectionRequestSchema,
   RecoveryProtectedCopyRequestSchema,
+  RecoveryHistoricalNotesRequestSchema, RecoveryHistoricalNotesResponseSchema,
   RecoveryProtectedCopyResponseSchema,
 } from '../../recovery-api';
 import type { InvokeContract } from '../invoke-contract';
@@ -59,6 +60,11 @@ export const recoveryInvoke = {
     channel: IPC_CHANNELS.RECOVERY_IGNORE,
     request: RecoverySelectionRequestSchema,
     response: RecoveryIgnoreResponseSchema,
+  },
+  historicalNotes: {
+    channel: IPC_CHANNELS.RECOVERY_HISTORICAL_NOTES,
+    request: RecoveryHistoricalNotesRequestSchema,
+    response: RecoveryHistoricalNotesResponseSchema,
   },
   copyProtected: {
     channel: IPC_CHANNELS.RECOVERY_COPY_PROTECTED,

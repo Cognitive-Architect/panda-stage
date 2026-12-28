@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import type { AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
+import { compareGenesisPlans } from '../../src/domain/scene/compareGenesisPlans';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
@@ -59,9 +61,42 @@ it('from the actual Genesis workbench binds selected evidence into its native pl
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     act(() => button('检查背景、演员、道具和录音').click());
     expect(host.textContent).toContain('不存在的道具');
+    const order = host.querySelector<HTMLInputElement>('[aria-label="开拍顺序"]')!;
+    enter(order, '2'); act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('所有未跳过');
+    enter(order, '1'); act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.textContent).toContain('按开拍顺序 1 查看工程匹配与缺口；不自动导入');
+    expect(host.textContent).toContain('prop · 不存在的道具 · missing · 镜头 1');
+    enter(host.querySelector<HTMLInputElement>('[aria-label="补充选材名称"]')!, '冷光');
+    act(() => button('添加选材需求').click());
+    enter(host.querySelector<HTMLInputElement>('[aria-label="补充选材名称"]')!, '暖光');
+    act(() => button('添加选材需求').click());
+    act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.textContent).toContain('effect · 冷光 · missing');
+    expect(host.textContent).toContain('effect · 暖光 · missing');
+    const kind = host.querySelector<HTMLSelectElement>('[aria-label="补充选材类别"]')!;
+    act(() => { kind.value = 'action'; kind.dispatchEvent(new Event('change', { bubbles: true })); });
+    enter(host.querySelector<HTMLInputElement>('[aria-label="补充选材名称"]')!, '倚靠');
+    act(() => button('添加选材需求').click());
+    act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.textContent).toContain('action · 倚靠 · missing');
+    const cast = [...host.querySelectorAll('select')].find(node => [...node.options].some(option => option.textContent === '跳过此角色'))!;
+    act(() => { cast.value = 'skip'; cast.dispatchEvent(new Event('change', { bubbles: true })); });
+    await settle();
+    act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.textContent).toContain('effect · 冷光 · missing');
+    expect(host.textContent).toContain('effect · 暖光 · missing');
+    expect(host.textContent).toContain('action · 倚靠 · unusable');
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="移除补充选材 1"]')!.click());
+    act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.textContent).not.toContain('effect · 冷光 · missing');
+    expect(host.textContent).toContain('effect · 暖光 · missing');
+    expect(host.textContent).toContain('prop · 不存在的道具 · missing · 镜头 1');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     expect(commit).not.toHaveBeenCalled();
     enter(field, script.replace('你好。', '再见。')); await settle();
     expect(host.textContent).toContain('剧本已改，旧绑定不能继续确认');
+    expect(host.querySelector('[aria-label="移除补充选材 1"]')).toBeNull();
     expect(host.querySelector<HTMLButtonElement>('[data-testid="auto-scene-confirm"]')!.disabled).toBe(true);
     expect(commit).not.toHaveBeenCalled();
     select('原著来源', 'archive');
@@ -125,4 +160,96 @@ it('keeps historical excerpt but never presents a removed or foreign-version sou
   const invalid = readMuseAdaptation(withRevision(crypto.randomUUID()), query)?.effectiveEvidence;
   expect(invalid).toMatchObject([{ state: 'unavailable', sourceVersion: 'B' }]);
   expect(invalid?.[0]).not.toHaveProperty('excerpt');
+});
+
+it('retains an actual current planning token as A and compares the newly selected independent B without rebuilding or applying either', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const base = fixture();
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map((asset, i) => ({ ...asset, sha256: String(i + 1).repeat(64) })) });
+  editorProjectStore.open('C:/muse-plan-compare.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const plans = new Map<string, ReturnType<typeof planScriptPerformance>>();
+  const plan = vi.fn<GenesisScriptActions['plan']>(async input => {
+    const token = crypto.randomUUID(), result = planScriptPerformance(input.project, input.script, { overrides: { scene: input.scene } });
+    plans.set(token, result); return { ok: true, token, plan: result };
+  });
+  const compare = vi.fn<NonNullable<GenesisScriptActions['compare']>>(async request => {
+    const { a, b } = compareGenesisPlans(plans.get(request.tokenA)!, plans.get(request.tokenB)!, project, request.blockIndex)!;
+    // Only this four-field camera projection is present. Equality must not
+    // claim complete camera/framing equality even if projected keys coincide.
+    a.cameraKeys = b.cameraKeys = [{ timeMs: 0, zoom: 1, centerX: 960, centerY: 540 }];
+
+    return { ok: true, tokenA: request.tokenA, tokenB: request.tokenB, blockIndex: request.blockIndex,
+      a, b, risk: 'unknown', cost: 'unknown', changed: false, pixelsChecked: false, mediaFilesChecked: false };
+  });
+  const commit = vi.fn(), preview = vi.fn(() => true);
+  const actions: GenesisScriptActions = { plan, compare, commit, preview };
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+  const button = (name: string) => [...host.querySelectorAll('button')].find(row => row.textContent === name)!;
+  const enter = (node: HTMLTextAreaElement, value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 180)); });
+  try {
+    await act(() => root.render(createElement(GenesisScriptContext.Provider, { value: actions },
+      createElement(AutoScenePanel, { snapshot, onBack: () => undefined }))));
+    const script = `镜头：对照试摆
+背景：背景
+出场：熊猫
+道具：缺碗
+时长：4s`;
+    const field = host.querySelector<HTMLTextAreaElement>('[data-testid="auto-scene-input"]')!;
+    enter(field, script); await settle();
+    const tokenA = [...plans.keys()].at(-1)!;
+    act(() => button('留作方案 A').click());
+    expect(button('核对 A 与当前方案 B').disabled).toBe(true);
+    const cast = [...host.querySelectorAll('select')].find(node => [...node.options].some(option => option.textContent === '跳过此角色'))!;
+    act(() => { cast.value = 'skip'; cast.dispatchEvent(new Event('change', { bubbles: true })); });
+    await settle();
+    const tokenB = [...plans.keys()].at(-1)!;
+    expect(tokenB).not.toBe(tokenA);
+    const planCount = plan.mock.calls.length;
+    await act(async () => { button('核对 A 与当前方案 B').click(); });
+    expect(compare.mock.calls[0]?.[0]).toMatchObject({ tokenA, tokenB, blockIndex: 1, baseRevision: snapshot.revision });
+    expect(host.querySelector('[aria-label="方案 A"]')?.textContent).toContain('matched');
+    expect(host.querySelector('[aria-label="方案 B"]')?.textContent).toContain('skipped');
+    expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('画面风险');
+    expect(button('固定全景机位并排试摆')).toBeTruthy();
+    const deferred: Array<() => void> = [];
+    const readImage = vi.fn((request: { assetId: string }) => new Promise<AssetCanvasImageReadResponse>(resolve => {
+      deferred.push(() => resolve({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING',
+        assetId: request.assetId, message: 'fixture intentionally delayed' } }));
+    }));
+    vi.stubGlobal('pandaStage', { assets: { readCanvasImage: readImage } });
+    const comparison = button('固定全景机位并排试摆').closest('details')!;
+    await act(() => { comparison.open = true; comparison.dispatchEvent(new Event('toggle')); });
+    await act(async () => button('固定全景机位并排试摆').click());
+    expect(host.querySelector('[aria-label="试摆 A"]')).toBeTruthy();
+    expect(host.querySelector('[aria-label="试摆 B"]')).toBeTruthy();
+    expect(readImage).toHaveBeenCalled();
+    await act(async () => button('关闭并排试摆').click());
+    await act(async () => deferred.forEach(resolve => resolve()));
+    expect(host.querySelector('[aria-label="固定机位开场试摆"]')).toBeNull();
+    expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('缺件方案：借用、改造或补件');
+    const gap = [...host.querySelectorAll('[aria-label="方案 A"] details')].find(node => node.textContent?.includes('缺件方案'))!;
+    await act(() => { gap.setAttribute('open', ''); gap.dispatchEvent(new Event('toggle')); });
+    expect(gap.textContent).toContain('目标「缺碗」尺寸与可借原件尺寸均待核对');
+    expect(gap.textContent).toContain('独立副本');
+    expect(gap.textContent).toContain('按真实持握需求制作握点、安排前后层级');
+    expect(gap.textContent).toContain('实际工作量及工时未知');
+    expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).toContain('其他机位参数未核对，不能确认同机位');
+    expect(host.querySelector('[aria-label="两方案规划回执"]')?.textContent).not.toContain('已登记相机键参数相同');
+
+    expect(plan.mock.calls.length).toBe(planCount); expect(commit).not.toHaveBeenCalled(); expect(preview).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    await act(() => button('放弃方案 A').click());
+    expect(host.querySelector('[aria-label="两方案规划回执"]')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(commit).not.toHaveBeenCalled(); expect(preview).not.toHaveBeenCalled();
+    enter(field, script.replace('缺碗', '杯')); await settle();
+    expect(host.querySelector('[aria-label="两方案规划回执"]')).toBeNull();
+    expect(button('核对 A 与当前方案 B').disabled).toBe(true);
+    expect(compare).toHaveBeenCalledOnce();
+  } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

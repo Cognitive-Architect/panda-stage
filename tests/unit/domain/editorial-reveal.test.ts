@@ -5,7 +5,7 @@ import { occurrenceId } from '../../../src/domain/composition-audio-occurrences'
 import type { EditorialReveal } from '../../../src/domain/models/editorialReveal';
 import { editorialView } from '../../../src/domain/selectors/editorialClock';
 import { resolveEditorialAudioMix } from '../../../src/domain/selectors/editorialMix';
-import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../../src/domain/services/EditorialRevealService';
+import { inspectEditorialKnowledgeAt, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../../src/domain/services/EditorialRevealService';
 import { replaceEditorialOccurrences, saveEditorialSequence } from '../../../src/domain/services/EditorialSequenceService';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
@@ -66,6 +66,65 @@ it('separates earlier, simultaneous and 1s-later audience plans from role knowle
   expect(moved.affected.map(row => row.id)).toEqual(clue.reactions.map(row => row.id));
   expect(moved.project.shots).toEqual(saved.shots);
   expect(resolveEditorialAudioMix(editorialView(moved.project, sequenceId))).toEqual(resolveEditorialAudioMix(editorialView(saved, sequenceId)));
+});
+
+it('projects only the selected occurrence and role’s explicitly past knowledge, never future facts or other roles', async () => {
+  const { model, clue, sequenceId, first, chosen } = fixture();
+  const saved = await saveAndReopenProject(saveEditorialReveal(model, sequenceId, clue));
+  const inspect = (atMs: number, occurrenceId = chosen, project = saved, id = sequenceId) => inspectEditorialKnowledgeAt(project, id,
+    { clueId: clue.id, characterId: IDS.character, occurrenceId, atMs });
+  expect(inspect(1500)).toMatchObject({ status: 'unknown', reason: 'NO_VERIFIED_PRIOR_KNOWLEDGE' });
+  const unaware = inspect(1700);
+  expect(unaware).toMatchObject({ status: 'recorded', state: 'unaware', actorLayerId: IDS.layerChar,
+    evidence: { location: { occurrenceId: chosen, atMs: 1650, sourceTimeMs: 750 } } });
+  expect(JSON.stringify(unaware)).not.toMatch(/妹妹|装不知|故意不表态|以为是在拿纸|偷伸手|叙述者|reactions|note|heard|pretends/u);
+  expect(inspect(2000)).toMatchObject({ status: 'recorded', state: 'misread' });
+  expect(inspect(2300)).toMatchObject({ status: 'recorded', state: 'pretends' });
+  // The earlier repeated source frame does not inherit knowledge attached to
+  // the later exact occurrence; nor can the caller substitute its ID.
+  expect(inspect(1000, first)).toMatchObject({ status: 'unknown', reason: 'NO_VERIFIED_PRIOR_KNOWLEDGE' });
+  expect(inspect(1700, first)).toMatchObject({ status: 'unknown', reason: 'POINT_UNAVAILABLE' });
+  const sequence = saved.editorialSequences!.find(row => row.id === sequenceId)!;
+  const reversed = saveEditorialSequence(saved, { ...sequence, occurrences: sequence.occurrences.map(row => row.id === chosen
+    ? { ...row, reverse: true as const } : row) });
+  expect(inspect(2300, chosen, reversed)).toMatchObject({ status: 'unknown', reason: 'POINT_UNAVAILABLE' });
+  const sister = clue.knowledge[0]!;
+  if (sister.kind !== 'character') throw Error('Missing sister');
+  const sisterResult = inspectEditorialKnowledgeAt(saved, sequenceId, { clueId: clue.id, characterId: sister.characterId,
+    occurrenceId: chosen, atMs: 1700 });
+  expect(sisterResult).toMatchObject({ status: 'unknown' });
+  const collision = saveEditorialReveal(saved, sequenceId, { ...clue, knowledge: [...clue.knowledge,
+    { kind: 'character', characterId: IDS.character, state: 'heard', at: { kind: 'frame', occurrenceId: chosen, shotId: IDS.shot, sourceTimeMs: 750 },
+      note: '矛盾的人工说明' }] });
+  expect(inspect(1700, chosen, collision)).toMatchObject({ status: 'unknown', reason: 'AMBIGUOUS_AUTHOR_STATE' });
+  const later = inspect(2300, chosen, collision);
+  expect(later).toMatchObject({ status: 'recorded', state: 'pretends' });
+  const otherId = randomUUID(), other = randomUUID();
+  const another = saveEditorialSequence(saved, { id: otherId, name: '另一部作品', occurrences: [
+    { id: other, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 4000 },
+  ] });
+  expect(inspect(2300, other, another, otherId)).toMatchObject({ status: 'unknown', reason: 'NO_VERIFIED_PRIOR_KNOWLEDGE' });
+  const hidden = { ...saved, shots: saved.shots.map(shot => ({ ...shot, layers: shot.layers.map(row =>
+    row.id === IDS.layerChar ? { ...row, visible: false } : row) })) };
+  expect(inspect(1700, chosen, hidden)).toMatchObject({ status: 'unknown', reason: 'ROLE_UNAVAILABLE' });
+  const ambiguousRole = { ...saved, shots: saved.shots.map(shot => ({ ...shot, layers: [...shot.layers,
+    { ...shot.layers.find(row => row.id === IDS.layerChar)!, id: randomUUID(), zIndex: 999 }] })) };
+  expect(inspect(1700, chosen, ambiguousRole)).toMatchObject({ status: 'unknown', reason: 'ROLE_UNAVAILABLE' });
+
+  editorProjectStore.open('knowledge.pandastage', saved);
+  try {
+    const snapshot = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+    const session = { sessionId, projectId: saved.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (atMs: number, revision = snapshot.revision) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'editorial.reveal', session, expectedRevision: revision, sequenceId,
+        action: { kind: 'knowledge-at', clueId: clue.id, characterId: IDS.character, occurrenceId: chosen, atMs } },
+    }), () => { throw Error('Unexpected preview'); });
+    expect(run(1700)).toMatchObject({ ok: true, data: { status: 'recorded', state: 'unaware', revision: snapshot.revision, changed: false } });
+    expect(run(2300)).toMatchObject({ ok: true, data: { status: 'recorded', state: 'pretends' } });
+    expect(run(1700, snapshot.revision + 1)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { editorProjectStore.clear(); }
 });
 
 it('reports a muted dialogue as unresolved rather than relocating it to a repeated occurrence, then flags the marked frame', () => {

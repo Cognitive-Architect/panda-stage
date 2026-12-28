@@ -55,19 +55,24 @@ export function AssetSequenceReference({ assets, projectRoot, readback }: {
   </details>;
 }
 
-export function AssetReferenceRegionPicker({ asset, projectRoot, region, onPickRegion }: {
-  asset: Image; projectRoot: string; region?: ActionReferenceRegion; onPickRegion(region: ActionReferenceRegion): void;
+export function AssetReferenceRegionPicker({ asset, projectRoot, region, onPickRegion, onPickPixel, protectedRegions, pickedPixel }: {
+  asset: Image; projectRoot: string; region?: ActionReferenceRegion; onPickRegion?(region: ActionReferenceRegion): void;
+  onPickPixel?(point: { x: number; y: number }): void; protectedRegions?: readonly ActionReferenceRegion[]; pickedPixel?: { x: number; y: number };
 }) {
   return asset.sha256 ? <AssetReferenceFrame projectRoot={projectRoot} assetKey={asset.id} sha={asset.sha256}
-    frame={{ sampleIndex: 0, frameCount: 1, sourceTimeMs: 0 }} onFrame={() => {}} still region={region} onPickRegion={onPickRegion} />
+    frame={{ sampleIndex: 0, frameCount: 1, sourceTimeMs: 0 }} onFrame={() => {}} still region={region} onPickRegion={onPickRegion}
+    protectedRegions={protectedRegions} pickedPoint={pickedPixel ? { x: (pickedPixel.x + .5) / asset.width, y: (pickedPixel.y + .5) / asset.height } : undefined}
+    onPickNormalizedPoint={onPickPixel ? (_frame, point) => onPickPixel({ x: Math.min(asset.width - 1, Math.floor(point.x * asset.width)),
+      y: Math.min(asset.height - 1, Math.floor(point.y * asset.height)) }) : undefined} />
     : <p role="status">当前原图没有可核对的文件版本。</p>;
 }
 
-function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint, onPickRegion, onPickNormalizedPoint, still }: {
+function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range, region, onSelect, onPickPoint, onPickRegion, onPickNormalizedPoint, still, protectedRegions, pickedPoint }: {
   projectRoot: string; assetKey: string; sha: string;
   frame: { sampleIndex: number; frameCount: number; sourceTimeMs: number }; onFrame(index: number): void;
   range?: readonly [number, number]; region?: ActionReferenceRegion; onSelect?(region?: ActionReferenceRegion): void; onPickPoint?: PickReferencePoint;
   onPickRegion?(region: ActionReferenceRegion): void; onPickNormalizedPoint?: PickReferencePoint; still?: boolean;
+  protectedRegions?: readonly ActionReferenceRegion[]; pickedPoint?: { x: number; y: number };
 }) {
   const key = JSON.stringify([projectRoot, assetKey, sha]);
   const [image, setImage] = useState<{ key: string; url: string } | null>(null);
@@ -122,6 +127,10 @@ function AssetReferenceFrame({ projectRoot, assetKey, sha, frame, onFrame, range
       {selected && <div aria-hidden="true" style={{ position: 'absolute', pointerEvents: 'none',
         border: '1px solid var(--ui-color-focus-ring)', left: `${selected.x * 100}%`, top: `${selected.y * 100}%`,
         width: `${selected.width * 100}%`, height: `${selected.height * 100}%` }} />}
+      {protectedRegions?.map((row,index)=><div key={index} aria-hidden="true" style={{ position: 'absolute', pointerEvents: 'none',
+        border: '1px dashed var(--ui-color-focus-ring)', left: `${row.x*100}%`, top: `${row.y*100}%`, width: `${row.width*100}%`, height: `${row.height*100}%` }} />)}
+      {pickedPoint && <div aria-hidden="true" style={{position:'absolute',pointerEvents:'none',width:8,height:8,border:'2px solid var(--ui-color-focus-ring)',
+        borderRadius:'50%',transform:'translate(-50%, -50%)',left:`${pickedPoint.x*100}%`,top:`${pickedPoint.y*100}%`}} />}
     </div> : null}
     {failedKey === key ? <p role="status">当前参考帧无法读取。</p> : null}
     {!still && <><label>参考原帧 <input type="range" min={range?.[0] ?? 0} max={range?.[1] ?? frame.frameCount - 1}

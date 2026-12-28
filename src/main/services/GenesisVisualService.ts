@@ -3,10 +3,12 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { genesisVisualNames, genesisVisualUsage, planGenesisVisual } from '../../domain/services/GenesisVisualService';
-import { resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
+import { resolveSkinColorReference, resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
 import { applyExpressionTone, resolveExpressionTone } from '../../domain/services/ExpressionToneService';
 import { recolorSkinPixels, shadeExpressionPixels } from './skin-recolor-raster';
 import { externalPropReview, localPropCropSource, LOCAL_PROP_PIXEL_LIMIT } from '../../domain/services/LocalPropService';
+import { gapPatchDerivedSource, resolveGapPatchSource } from '../../domain/services/LocalGapPatchService';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { ImageAsset } from '../../domain/models/asset';
 import type { Project } from '../../domain/models/project';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
@@ -15,7 +17,7 @@ import type { AssetImportRevisionSnapshot, AssetImportService } from './AssetImp
 import { commitTrackedGenesisProject } from './GenesisActorCreation';
 import { renderGenesisVisual } from './genesis-actor-art';
 import { inspectGenesisAsset } from './genesis-asset-health';
-import { coverLocalPropHole, cropLocalPropPng, paintLocalPropPlaceholder, readLocalPropPng } from './local-prop-raster';
+import { coverLocalPropHole, cropLocalPropPng, paintLocalPropPlaceholder, readLocalPropPng, type LocalPropPngPin } from './local-prop-raster';
 import type { ProjectService } from './ProjectService';
 
 type Options = {
@@ -30,7 +32,7 @@ type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisua
   staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset; skinImages?: ImageAsset[] };
 
 function needsFreshImageIds(edit: GenesisVisualPlanRequest['edit']) {
-  return edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor';
+  return edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor' || edit.kind === 'gap-patch';
 }
 
 // Match the exact white paper and its version before doing any pixel work.
@@ -127,6 +129,7 @@ export class GenesisVisualService {
       } else if (edit.kind === 'skin-recolor') {
         const scope = resolveSkinRecolorSources(project, edit);
         skinImages = [];
+        const sampledColors = new Map<string, string>();
         for (const { part, asset, operation } of scope.rows) {
           if (operation.kind === 'replace') {
             const replacement = existing(operation.assetId);
@@ -135,13 +138,44 @@ export class GenesisVisualService {
             skinImages.push(replacement);
           } else {
             const pixels = await readLocalPropPng(request.projectRoot, asset);
+            let targetColor = operation.targetColor;
+            if (operation.reference) {
+              const { assetId, sha256, x, y } = operation.reference;
+              const key = JSON.stringify([assetId, sha256, x, y]);
+              targetColor = sampledColors.get(key);
+              if (!targetColor) {
+                const reference = await readLocalPropPng(request.projectRoot, resolveSkinColorReference(project, operation.reference));
+                const offset = (y * reference.width + x) * 4;
+                if (reference.data[offset + 3] !== 255) throw new Error('请选择参考图中的不透明色块。');
+                targetColor = '#' + [...reference.data.subarray(offset, offset + 3)].map(channel => channel.toString(16).padStart(2, '0')).join('');
+                sampledColors.set(key, targetColor);
+              }
+            }
+            if (!targetColor) throw new Error('请选择目标颜色或参考图取色位置。');
             skinImages.push(await prepare(recolorSkinPixels(pixels, operation.crop, operation.sourceColor,
-              operation.targetColor, operation.tolerance), `${part.displayName ?? asset.name} · 服饰改色`, 'character',
+              targetColor, operation.tolerance, operation.protectedCrops, Boolean(operation.reference)), `${part.displayName ?? asset.name} · 服饰改色`, 'character',
               { origin: 'skin-recolor', sourceAssetId: asset.id, originalFormat: 'png' }));
           }
         }
       } else if (edit.kind === 'create' || edit.kind === 'restyle') {
         image = await prepare(renderGenesisVisual(edit.art), genesisVisualNames[edit.art.style], genesisVisualUsage(edit.art.style));
+      } else if (edit.kind === 'gap-patch') {
+        const scope = resolveGapPatchSource(project, edit);
+        const pins: LocalPropPngPin[] = [];
+        await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+        let bytes: Uint8Array;
+        if (edit.fill.kind === 'registered-hidden') {
+          const pixels = await readLocalPropPng(request.projectRoot, scope.donor!.asset, check => pins.push(check));
+          const crop = edit.crop;
+          let nonempty = false;
+          for (let y = crop.y; !nonempty && y < crop.y + crop.height; y++)
+            for (let x = crop.x; x < crop.x + crop.width; x++) if (pixels.data[(y * pixels.width + x) * 4 + 3]) { nonempty = true; break; }
+          if (!nonempty) throw new Error('登记隐藏裁片为空，不能当作恢复原画。');
+          bytes = cropLocalPropPng(pixels, crop);
+        } else bytes = paintLocalPropPlaceholder(edit.crop, edit.fill.color);
+        if (!(await Promise.all(pins.map(check => check.localNow()))).every(Boolean) || !pins.every(check => check.stillCurrent()))
+          throw new Error('所选原图尚未确认在本机或登记已变化，请重新预演。');
+        image = await prepare(bytes, scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
       } else if (edit.kind === 'prop-cutout') {
         original = localPropCropSource(project, edit).asset;
         const pixels = edit.foreground.kind === 'crop' || edit.repair.kind === 'color-fill'
@@ -161,7 +195,7 @@ export class GenesisVisualService {
       const plan = edit.kind === 'expression-tone'
         ? applyExpressionTone(project, resolveExpressionTone(project, edit), tones!)
         : edit.kind === 'skin-recolor'
-        ? { ...saveRecoloredSkin(project, edit, token, skinImages!), note: '仅保存新的具名造型；旧镜头、默认皮肤与局部手修不变。' }
+        ? { ...saveRecoloredSkin(project, edit, token, skinImages!), note: edit.applyTo ? '新造型仅用于明确选择的同源实例；默认皮肤与局部手修不变。' : '仅保存新的具名造型；旧镜头、默认皮肤与局部手修不变。' }
         : planGenesisVisual(project, edit, image, token, repair);
       const asset = plan.layer.source.kind === 'asset'
         ? plan.project.assets.find(item => plan.layer.source.kind === 'asset' && item.id === plan.layer.source.assetId) : undefined;
@@ -248,7 +282,7 @@ export class GenesisVisualService {
             if (actual?.mode !== 'adaptive-parts' || expected?.mode !== 'adaptive-parts') return false;
             const skin = actual.skins?.find(row => row.id === result.skinId);
             const proposed = expected.skins?.find(row => row.id === result.skinId);
-            if (!skin || !proposed || JSON.stringify(project.shots) !== JSON.stringify(captured.project.shots) ||
+            if (!skin || !proposed || JSON.stringify(project.shots) !== JSON.stringify(result.project.shots) ||
               JSON.stringify({ ...actual, skins: actual.skins?.filter(row => row.id !== skin.id) }) !==
               JSON.stringify({ ...expected, skins: expected.skins?.filter(row => row.id !== skin.id) })) return false;
             const parts = Object.fromEntries(Object.entries(proposed.partImages ?? {}).map(([id, visual]) => {
@@ -271,6 +305,19 @@ export class GenesisVisualService {
                 row.version === note.version && JSON.stringify(row.declaration) === JSON.stringify(note.declaration))) return false;
             }
             return true;
+          }
+          if (captured.edit.kind === 'gap-patch') {
+            const actual = this.layer(project, result.shotId, result.layerId);
+            const actualId = actual?.source.kind === 'asset' ? actual.source.assetId : undefined;
+            const actualAsset = project.assets.find(row => row.id === actualId);
+            const expectedAsset = result.project.assets.find(row => row.id === image?.id);
+            if (!sameLayer(result.layerId) || !sameLayer(captured.edit.layerId) ||
+              (captured.edit.fill.kind === 'registered-hidden' && !sameLayer(captured.edit.fill.layerId)) ||
+              actualAsset?.kind !== 'image' || expectedAsset?.kind !== 'image' ||
+              stableReceiptJson(actualAsset.derivedSource) !== stableReceiptJson(expectedAsset.derivedSource)) return false;
+            return (result.project.partSourceEvidence?.filter(row => row.assetId === expectedAsset.id) ?? []).every(note =>
+              project.partSourceEvidence?.some(row => row.assetId === actualAsset.id && row.version === note.version &&
+                stableReceiptJson(row.declaration) === stableReceiptJson(note.declaration)));
           }
           return sameLayer(result.layerId) && (captured.edit.kind !== 'prop-cutout' || sameLayer(captured.edit.backgroundLayerId));
         },
@@ -319,11 +366,27 @@ export class GenesisVisualService {
                   const scope = resolveSkinRecolorSources(base, captured.edit);
                   // A replacement preserves the recorded slot/size but does not read the old pixels.
                   // Recoloring still requires its exact original; replacement bytes are checked below.
-                  for (const { asset, operation } of scope.rows) if (operation.kind === 'recolor')
+                  const references = new Map<string, ImageAsset>();
+                  for (const { asset, operation } of scope.rows) if (operation.kind === 'recolor') {
                     await this.assertAvailable(request.projectRoot, asset);
+                    if (operation.reference) references.set(operation.reference.assetId, resolveSkinColorReference(base, operation.reference));
+                  }
                   const images = skinImages!.map(row => mapped.get(row.id) ?? row);
                   for (const row of skinImages!) if (!mapped.has(row.id)) await this.assertAvailable(request.projectRoot, row);
+                  // Repeat the exact bounded reference read at the existing final project-build boundary.
+                  for (const reference of references.values()) await readLocalPropPng(request.projectRoot, reference);
                   return saveRecoloredSkin(base, captured.edit, result.skinId!, images).project;
+                }
+                if (captured.edit.kind === 'gap-patch') {
+                  const scope = resolveGapPatchSource(base, captured.edit);
+                  const pins: LocalPropPngPin[] = [];
+                  await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+                  if (scope.donor) await readLocalPropPng(request.projectRoot, scope.donor.asset, check => pins.push(check));
+                  // After all bounded byte reads, ensure neither pathname or
+                  // identity changed while the other source was checked.
+                  if (!(await Promise.all(pins.map(check => check.localNow()))).every(Boolean) || !pins.every(check => check.stillCurrent()))
+                    throw new Error('所选原图尚未确认在本机或登记已变化，请重新预演。');
+                  return planGenesisVisual(base, captured.edit, image && (mapped.get(image.id) ?? image), result.layerId).project;
                 }
                 const applied = planGenesisVisual(base, captured.edit, image && (mapped.get(image.id) ?? image), result.layerId,
                   repair && (mapped.get(repair.id) ?? repair));

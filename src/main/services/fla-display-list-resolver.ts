@@ -1,3 +1,4 @@
+import type { FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
 import type { FlaSupportedBlendMode } from '../../shared/fla-blend-mode';
@@ -28,6 +29,7 @@ export const FLA_DISPLAY_LIST_IDENTITY_MATRIX: FlaDisplayListMatrix =
 export interface FlaDisplayListFrameContext {
   readonly frameIndex: number;
   readonly projectionDiagnostics?: readonly string[];
+  readonly sourceLayerEvidence?: FlaGraphicSourceLayerEvidence;
   /** Layers are supplied back-to-front in painter order; the resolver preserves it. */
   readonly layers: readonly FlaDisplayListLayer[];
   /** Set when visible authored content was found outside the safe display subset. */
@@ -327,6 +329,7 @@ export interface FlaResolvedDisplayList {
   readonly resolvedNodeCount: number;
   readonly maskDiagnostics?: readonly string[];
   readonly projectionDiagnostics?: readonly string[];
+  readonly sourceLayerEvidence?: FlaGraphicSourceLayerEvidence;
   readonly ikPoseDiagnostics?: readonly string[];
 }
 
@@ -1028,6 +1031,7 @@ export function resolveFlaDisplayList(
       layers: layers.layers,
       resolvedNodeCount: context.resolvedNodeCount,
       ...(context.projectionDiagnostics.size ? { projectionDiagnostics: [...context.projectionDiagnostics] } : {}),
+      ...(input.root.frameContext.sourceLayerEvidence ? { sourceLayerEvidence: input.root.frameContext.sourceLayerEvidence } : {}),
       ...(context.maskDiagnostics.size ? { maskDiagnostics: [...context.maskDiagnostics] } : {}),
       ...(context.ikPoseDiagnostics.size ? { ikPoseDiagnostics: [...context.ikPoseDiagnostics] } : {}),
     },

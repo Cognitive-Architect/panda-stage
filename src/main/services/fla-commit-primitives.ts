@@ -18,13 +18,32 @@
 import { link, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { z } from 'zod';
-import type { ImageAsset, Project } from '../../domain';
+import { ProjectSchema, reconcileFlaGraphicLayerOverrides, reconcileSharedSceneLocalOverrides, type ImageAsset, type Project } from '../../domain';
+import { followEffectCues } from '../../domain/services/EffectCueService';
+import { preserveShotTakes } from '../../domain/services/ShotTakeService';
+import { guardFinalShots } from '../../domain/services/ShotFinalService';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
 import type { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import type { HashService } from './HashService';
 import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
 import { ProjectServiceError } from './ProjectService';
+
+/** A destination-bearing native FLA placement owns the same formal
+ * relationships as an ordinary editor shot change. The transaction remains
+ * in the calling commit service; inactive Takes and shared scene overrides
+ * are rebased, and finalized Shots remain protected. */
+export function reconcileExplicitFlaShotEdit(previous: Project, next: Project): Project {
+  const followed = followEffectCues(previous, next);
+  const canonical = { ...followed, shots: followed.shots.map(shot => {
+    const prior = previous.shots.find(item => item.id === shot.id);
+    return prior && JSON.stringify(prior) === JSON.stringify(shot) ? prior : shot;
+  }) };
+  const result = preserveShotTakes(previous, reconcileSharedSceneLocalOverrides(
+    previous, reconcileFlaGraphicLayerOverrides(previous, canonical)));
+  guardFinalShots(previous, result);
+  return ProjectSchema.parse(result);
+}
 
 /**
  * Lowercased base names of every Asset file already referenced by the Project.

@@ -1,10 +1,19 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, ArsenalActorCorrectionSchema, type ArsenalActorCorrection, type ArsenalCard, type ArsenalFilter, type ArsenalVariantComparison } from '../../shared/fla-library-api';
 import { openLibraryRoot } from './desktop-automation-library';
 
 // Only fixed user-facing diagnostics may cross the command boundary.
 export class ShelfNotice extends Error {}
+// A selected FLA or exact ZIP member has one pinned container identity.
+// Expanded XFL bundles depend on multiple independently mutable members;
+// checking DOMDocument alone cannot prove their final actor record version.
+export function supportsSingleContainerActorProof(source: { relativePath: string; archiveEntry?: string; sourceVersion: string }): boolean {
+  return (/\.fla$/iu.test(source.relativePath) && !source.archiveEntry &&
+    !source.sourceVersion.startsWith('xfl:') && !source.sourceVersion.startsWith('zip:')) ||
+    (/\.zip$/iu.test(source.relativePath) && !!source.archiveEntry && source.sourceVersion.startsWith('zip:'));
+}
+
 
 // Actor membership is shared by frames, never by similar-looking names or by a replacement file.
 export { shelfSymbolKey as actorKey } from '../../shared/fla-library-api';
@@ -12,6 +21,39 @@ export const symbolExpression = `json_array(json_extract(card,'$.candidate.relat
   json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
   coalesce(json_extract(card,'$.candidate.sourceTimelineIndex'),json_extract(card,'$.candidate.libraryItemName')))`;
 export const sameSymbol = `root=? AND ${symbolExpression}=?`;
+// The catalog metadata can collide after a replacement with the same size
+// and timestamp. Group writes only within the stored byte identity (or the
+// separate metadata-only legacy subgroup).
+export const actorIdentity = "json_extract(identity,'$[1]')";
+export const actorTargetExpression = `json_array(json_extract(card,'$.candidate.relativePath'),
+  json_extract(card,'$.candidate.archiveEntry'),
+  coalesce(json_extract(card,'$.candidate.sourceTimelineIndex'),json_extract(card,'$.candidate.libraryItemName')))`;
+export const sameActorSource = `root=? AND ${actorTargetExpression}=? AND ${actorIdentity}=?`;
+export function actorTargetKey(candidate: ArsenalCard['candidate']) {
+  return JSON.stringify([candidate.relativePath, candidate.archiveEntry ?? null, candidate.sourceTimelineIndex ?? candidate.libraryItemName]);
+}
+export function actorIdentityKey(card: ArsenalCard, identity: string) {
+  const digest = savedDigest(card, identity);
+  return digest ? 'sha256:' + digest : card.candidate.sourceVersion;
+}
+export function actorHistory(value: unknown): { entries: ArsenalActorCorrection[]; omitted: number } {
+  if (typeof value !== 'string') return { entries: [], omitted: 0 };
+  const raw = JSON.parse(value);
+  if (!Array.isArray(raw.entries) || !Number.isSafeInteger(raw.omitted) || raw.omitted < 0 || raw.entries.length > 16)
+    throw new ShelfNotice('演员修正记录损坏，请保留原选集。');
+  return { entries: raw.entries.map((entry: unknown) => ArsenalActorCorrectionSchema.parse(entry)), omitted: raw.omitted };
+}
+export function appendActorHistory(value: unknown, card: ArsenalCard, identity: string, after: string | null,
+  source: ArsenalCard['source'], reason?: string) {
+  const previous = actorHistory(value);
+  const before = card.actor ?? null;
+  if (before === after) return previous;
+  const { relativePath, archiveEntry, libraryItemName, sourceVersion, sourceTimelineIndex } = card.candidate;
+  const entry = ArsenalActorCorrectionSchema.parse({ before, after, source, reason, at: new Date().toISOString(),
+    candidate: { relativePath, archiveEntry, libraryItemName, sourceVersion, sourceTimelineIndex },
+    frameIndex: card.frameIndex, sourceSha256: savedDigest(card, identity) });
+  return { entries: [...previous.entries, entry].slice(-16), omitted: previous.omitted + (previous.entries.length >= 16 ? 1 : 0) };
+}
 
 // Old cards used metadata alone. New cards keep the inspection digest inside
 // the private database key, never in a renderer-provided field or thumbnail.
@@ -25,25 +67,80 @@ export function savedDigest(card: ArsenalCard, identity: string) {
   return digest && keyFor(card.candidate, card.frameIndex, digest) === identity ? digest : undefined;
 }
 
-export type ShelfRecord = { card: ArsenalCard; digest?: string; cover(): Uint8Array | undefined };
-export type ShelfRecords = { items: ShelfRecord[]; filters: Pick<ArsenalFilter, 'group' | 'query'>[] };
+export type ShelfRecord = { card: ArsenalCard; digest?: string; history?: ReturnType<typeof actorHistory>; cover(): Uint8Array | undefined };
+// The selected batch is known before any target card is inserted. Resolve
+// groups by the same exact content/target identity as actor edits. A legacy
+// card without a digest can only become a detached shelf record on restore.
+const transferActorGroup = (target: string, identity: string) => JSON.stringify([target, identity]);
+export function createTransferActorPlan() {
+  const groups = new Map<string, { label: string | null; mixed: boolean }>();
+  const frames = new Set<string>(), duplicates = new Set<string>();
+  return {
+    add({ card, digest }: Pick<ShelfRecord, 'card' | 'digest'>) {
+      const candidate = { ...card.candidate, sourceVersion: 'shelf:' + card.candidate.code };
+      const identity = keyFor(candidate, card.frameIndex, digest);
+      const key = transferActorGroup(actorTargetKey(candidate), actorIdentityKey({ ...card, candidate }, identity));
+      const label = card.actor ?? null;
+      const group = groups.get(key);
+      if (group) { if (group.label !== label) group.mixed = true; }
+      else groups.set(key, { label, mixed: false });
+      if (frames.has(identity)) duplicates.add(identity);
+      else frames.add(identity);
+    },
+    mixed(target: string, identity: string) { return groups.get(transferActorGroup(target, identity))?.mixed === true; },
+    duplicate(identity: string) { return duplicates.has(identity); },
+  };
+}
+export type TransferActorPlan = ReturnType<typeof createTransferActorPlan>;
+export type ShelfRecords = { root: string; items: ShelfRecord[]; filters: Pick<ArsenalFilter, 'group' | 'query'>[] };
 
 // Snapshot user decisions only. Read a cover just before inserting or exporting
 // that row, checking it hasn't changed while another file was being checked.
-export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[]): Promise<ShelfRecords> {
+export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[], authorize?: (root: string) => void, includeKnowledge = false): Promise<ShelfRecords> {
   if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
+  authorize?.(directory);
   const root = await openLibraryRoot(directory).catch(() => path.resolve(directory));
-  const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?');
-  const rows = db.prepare('SELECT id,card,identity FROM choices WHERE root=?' +
+  authorize?.(root);
+  const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?' + (includeKnowledge ? ' AND actor_history IS ?' : ''));
+  const rows = db.prepare('SELECT id,card,identity' + (includeKnowledge ? ',actor_history' : '') + ' FROM choices WHERE root=?' +
     (ids ? ' AND id IN (SELECT value FROM json_each(?))' : '') + ' ORDER BY rowid').all(root, ...(ids ? [JSON.stringify(ids)] : []));
   const filters = ids ? [] : db.prepare('SELECT category,query FROM saved_filters WHERE root=? ORDER BY rowid').all(root)
     .map(r => ({ group: r.category as ArsenalFilter['group'], query: String(r.query) }));
-  if (!rows.length && !filters.length) throw new ShelfNotice('原目录没有可迁移的选集。');
-  return { filters, items: rows.map(r => {
+  if (!rows.length && !filters.length && !includeKnowledge) throw new ShelfNotice('原目录没有可迁移的选集。');
+  return { root, filters, items: rows.map(r => {
     const card = ArsenalCardSchema.parse(JSON.parse(String(r.card)));
-    return { card, digest: savedDigest(card, String(r.identity)), cover() {
-      const bytes = image.get(root, r.id!, r.card!, r.identity!)?.image;
+    const history = includeKnowledge ? actorHistory(r.actor_history) : undefined;
+    return { card, digest: savedDigest(card, String(r.identity)), ...(history && (history.entries.length || history.omitted) ? { history } : {}), cover() {
+      authorize?.(root);
+      const bytes = image.get(root, r.id!, r.card!, r.identity!, ...(includeKnowledge ? [r.actor_history ?? null] : []))?.image;
       return bytes instanceof Uint8Array ? bytes : undefined;
     } };
+  }) };
+}
+
+
+/** Compare only the record of an exact inspected source, target and frame.
+ * Every card retains its separate path, metadata version and author feedback.
+ * No image decoding, semantic identity or current-file equality is inferred. */
+export function compareRecordedFrames(records: readonly { card: ArsenalCard; digest?: string }[],
+  purpose: ArsenalVariantComparison['purpose']): ArsenalVariantComparison {
+  const groups = new Map<string, { digest?: string; members: ArsenalVariantComparison['groups'][number]['members'] }>();
+  for (const { card, digest } of records) {
+    const { candidate, frameIndex, frameCount, originalSize, id } = card;
+    const target = candidate.sourceTimelineIndex === undefined ? ['symbol', candidate.libraryItemName] : ['scene', candidate.sourceTimelineIndex];
+    const key = digest ? JSON.stringify([digest, candidate.archiveEntry ?? null, target, frameIndex]) : JSON.stringify(['unverified', id]);
+    const group = groups.get(key) ?? { digest, members: [] };
+    group.members.push({ id, candidate, frameIndex, frameCount, originalSize });
+    groups.set(key, group);
+  }
+  return { purpose, groups: [...groups.values()].map(({ digest, members }) => {
+    const base = { members, ...(digest ? { sourceSha256: digest } : {}),
+      basis: !digest ? 'unverified' as const : members.length > 1 ? 'same-recorded-frame' as const : 'recorded-frame' as const };
+    if (!digest) return { ...base, reason: 'source-identity-unverified', preferredIds: [] };
+    if (purpose === 'edit') return { ...base, reason: 'editable-parts-unverified', preferredIds: [] };
+    if (members.some(member => !member.originalSize)) return { ...base, reason: 'size-unverified', preferredIds: [] };
+    const area = (member: typeof members[number]) => BigInt(member.originalSize!.width) * BigInt(member.originalSize!.height);
+    const largest = members.reduce((max, member) => area(member) > max ? area(member) : max, 0n);
+    return { ...base, reason: 'recorded-size', preferredIds: members.filter(member => area(member) === largest).map(member => member.id) };
   }) };
 }

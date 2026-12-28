@@ -3,6 +3,7 @@ import { Focus, Info } from 'lucide-react';
 import type { FlaLibraryResult } from '../../../shared/fla-library-api';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { Button, IconButton } from '../../ui';
 import type { MediaItem } from './ArsenalMedia';
 import { leaf } from './FlaPictureGrid';
@@ -32,6 +33,7 @@ export function ArsenalPsd({ item, width, height, psd: { layers, omitted }, libr
   const [error, setError] = useState('');
   const [placed, setPlaced] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [assembly, setAssembly] = useState<{ layerId: string; shotId: string; instance: number }>();
   const working = useRef(false);
   const active = layers.filter((_, i) => selected.includes(i));
   const pending = pendingLayeredPsdOperation(editorProjectStore.getProjectInstanceId());
@@ -44,12 +46,14 @@ export function ArsenalPsd({ item, width, height, psd: { layers, omitted }, libr
     setError('');
   }
 
-  async function adopt() {
+  async function adopt(append = false) {
     if (working.current || locked) return;
     const current = editorProjectStore.getEditingSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
     const shotId = shotStore.getCurrentShotId();
     if (!current?.projectRoot || openInstanceId === null || !shotId) { setError('请先选择镜头。'); return; }
+    const appendLayerId = append ? (assembly?.instance === openInstanceId && assembly.shotId === shotId ? assembly.layerId : selectionStore.getSelectedLayerId()) : undefined;
+    if (append && !appendLayerId) { setError('请先选定当前镜头中的原分层组。'); return; }
     working.current = true;
     onBusy(true);
     setPlaced('');
@@ -60,10 +64,12 @@ export function ArsenalPsd({ item, width, height, psd: { layers, omitted }, libr
         shotId, operationId: pending ?? crypto.randomUUID(), name: name.trim(),
         librarySource: { libraryToken, relativePath: item.relativePath, sourceVersion: item.sourceVersion },
         layerPaths: active.map(row => row.layerPath),
+        ...(appendLayerId ? { appendLayerId } : {}),
       });
       if (editorProjectStore.getProjectInstanceId() !== openInstanceId) return;
       if (reply?.ok) {
-        setPlaced(pending ? '已核对上次导入' : '已放入 ' + active.length + ' 层');
+        setAssembly({ layerId: reply.layerId, shotId, instance: openInstanceId });
+        setPlaced(pending ? '已核对上次导入' : (append ? '已追加 ' : '已放入 ') + active.length + ' 层');
         setWarnings(reply.warnings);
       } else if (reply) setError(reply.uncertain ? '请核对上次导入结果。' : reply.message);
     } catch (e) {
@@ -108,6 +114,8 @@ export function ArsenalPsd({ item, width, height, psd: { layers, omitted }, libr
         onChange={e => { setName(e.target.value); setPlaced(''); setError(''); }} />
       <Button disabled={locked || (!pending && (!active.length || !name.trim()))}
         onClick={() => void adopt()}>{pending ? '核对上次导入' : '分层入镜'}</Button>
+      {!pending && <Button variant="secondary" disabled={locked || !active.length} onClick={() => void adopt(true)}>
+        {assembly ? '追加到原分层组' : '追加到所选组'}</Button>}
       {placed && <span role="status">{placed}</span>}
       {error && <span role="alert">{error}</span>}
     </div>

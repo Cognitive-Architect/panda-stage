@@ -6,8 +6,9 @@ import {
 import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
-import { activeRiglessAppearance, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { activeRiglessAppearance, effectiveRigGeometry, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { planRigAppearance } from './CharacterPerformanceSwapService';
+import { assertShotEditable } from '../models/shotFinal';
 import { isBundledGenesisFace } from './genesis-face-art';
 
 export type CharacterAppearanceSlot = { kind: 'whole' } | { kind: 'part'; partId: string };
@@ -33,6 +34,8 @@ export interface CharacterAppearanceInput {
   scope?: CharacterAppearanceScope;
   rigAppearance?: 'whole' | 'restore';
   rigDonorId?: string;
+  /** Explicit all-or-nothing transfer of one live rig performance. */
+  requireCompletePerformance?: boolean;
   /** Select missing donor parts for one occurrence, not replacement of the shared rig. */
   rigSupplement?: { partIds: string[]; hidePartIds?: string[]; jointIds?: string[] };
   recoveryMapping?: { parts?: Readonly<Record<string, string>>; bones?: Readonly<Record<string, string>> };
@@ -298,6 +301,7 @@ export interface CharacterAppearancePlan {
   retainedFrozenLayers: number;
   templateCount: number;
   legacyFaces: readonly LegacyFaceReplacement[];
+  completePerformanceProblems?: string[];
   performance?: { pausedTracks: number; pausedActions: number; restoredTracks: number;
     restoredActions: number; pausedAttachments: number; retainedAttachments: number;
     mappedParts: number; mappedBones: number; conflicts: string[] };
@@ -495,9 +499,89 @@ function planScopedAppearance(project: Project, input: CharacterAppearanceInput,
     overriddenLayers, retainedFrozenLayers, templateCount: 0, legacyFaces, skippedLayers };
 }
 
+/** Keep the ordinary partial-migration workflow intact. For the explicit
+ * single-occurrence all-or-nothing workflow, prove the active performance was
+ * not parked or silently downgraded, in the same formal candidate planner. */
+function planCompletePerformanceSwap(project: Project, input: CharacterAppearanceInput, now: () => Date,
+  donorGeometry?: BorrowedRig): CharacterAppearancePlan {
+  const scope = input.scope;
+  if (scope?.kind !== 'instance' || !input.rigDonorId || input.rigAppearance || input.rigSupplement ||
+      input.choices.length || input.promote) {
+    throw new Error('完整表演换角仅支持明确选择的单个骨骼出场和另一骨骼来源。');
+  }
+  const shot = project.shots.find(row => row.id === scope.shotId);
+  const old = shot?.layers.find(row => row.id === scope.layerId);
+  const owner = project.characters.find(row => row.id === input.characterId);
+  if (!shot || !old || old.locked || owner?.mode !== 'adaptive-parts' ||
+      old.source.kind !== 'character' || old.source.characterId !== owner.id || activeRiglessAppearance(owner, old)) {
+    throw new Error('请选择未锁定、正在使用骨骼表演的准确出场。');
+  }
+  assertShotEditable(project, shot.id);
+  if (effectiveRigGeometry(owner, old)?.supplementVisibility !== undefined) {
+    throw new Error('该出场仍有临时补装，请先完整核对并正式恢复装配，再使用完整换角。');
+  }
+  if (shot.sharedSceneLink || project.shotTakes?.some(set => set.shotId === shot.id)) {
+    throw new Error('完整表演换角暂不支持共享场景或含候选版本的镜头。');
+  }
+  const tail = shot.retainedBeyondDuration;
+  if (tail?.timelineEvents.some(row => row.layerId === old.id) ||
+      tail?.motionKeys.some(row => row.layerId === old.id) ||
+      tail?.controllerKeys?.some(row => row.layerId === old.id) ||
+      tail?.parentKeys?.some(row => row.layerId === old.id || row.key.parentLayerId === old.id)) {
+    throw new Error('请先恢复镜头保留时长，再核对完整表演。');
+  }
+  const plan = planRigAppearance(project, input, now, donorGeometry);
+  const problems = [...(plan.performance?.conflicts ?? [])];
+  // The ordinary rig-borrow planner handles native Part/Bone migration, but
+  // does not retarget arbitrary higher-level controllers or contact receipts.
+  if (owner.controllers?.length || owner.skins?.length || old.controllerValues && Object.keys(old.controllerValues).length ||
+      old.controllerTracks?.length || old.controllerUnboundRanges?.length || old.proceduralMotion?.length ||
+      old.contactMarks || old.doorGrip || old.contactPasses?.length || old.pinWarp) {
+    problems.push('该出场包含尚未核验完整迁移的高级控制、动作接触或蒙皮编辑。');
+  }
+  const changedShot = plan.project.shots.find(row => row.id === shot.id);
+  const next = changedShot?.layers.find(row => row.id === old.id);
+  const parked = (layers: readonly Layer[], occurrence: Layer) =>
+    Boolean(occurrence.parkedRigPerformance || occurrence.parkedRigBacklog?.length ||
+      layers.some(layer => layer.parkedRigParents?.some(row => row.parentId === occurrence.id) ||
+        layer.parkedRigActionLink?.sourceLayerId === occurrence.id));
+  if (!next || !changedShot || !plan.layerIds.includes(old.id) || !plan.performance || plan.skippedLayers?.length) {
+    problems.push('所选出场没有可核验的完整迁移结果。');
+  } else {
+    const report = plan.performance;
+    const orderedParts = (events: typeof shot.timelineEvents) => events.filter(row =>
+      row.layerId === old.id && row.type === 'character-part-order');
+    if (JSON.stringify(orderedParts(shot.timelineEvents)) !== JSON.stringify(orderedParts(changedShot.timelineEvents))) {
+      problems.push('原部件层级时间键不能完整保留。');
+    }
+    if (parked(shot.layers, old) || parked(changedShot.layers, next) || report.pausedTracks !== report.restoredTracks ||
+        report.pausedActions !== report.restoredActions || report.retainedAttachments) {
+      problems.push('仍有未适配或待恢复的原表演、动作或挂接。');
+    }
+    const before = resolveLayerCharacter(project, old), after = resolveLayerCharacter(plan.project, next);
+    if (before?.mode !== 'adaptive-parts' || after?.mode !== 'adaptive-parts') {
+      problems.push('无法确认原骨骼控制仍然有效。');
+    } else {
+      const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+      if (!equal(before.faceBinding, after.faceBinding) || !equal(before.expressions, after.expressions) ||
+          !equal(before.mouthPoseSet, after.mouthPoseSet) || !equal(before.mouthOpenAssetId, after.mouthOpenAssetId) ||
+          !equal(before.mouthOpenVisualSource, after.mouthOpenVisualSource)) {
+        problems.push('新演员无法完整继承原表情及口型资源，请先适配后再换角。');
+      }
+      if (!equal(before.armChain, after.armChain) || !equal(before.armChains, after.armChains) ||
+          !equal(before.headMotionBinding, after.headMotionBinding) || !equal(before.bitmapSkins, after.bitmapSkins) ||
+          !equal(before.vectorSkins, after.vectorSkins)) {
+        problems.push('新演员不能确证保留原专业控制或蒙皮。');
+      }
+    }
+  }
+  return { ...plan, completePerformanceProblems: [...new Set(problems)] };
+}
+
 export function planCharacterAppearance(
   project: Project, input: CharacterAppearanceInput, now = () => new Date(), donorGeometry?: BorrowedRig,
 ): CharacterAppearancePlan {
+  if (input.requireCompletePerformance) return planCompletePerformanceSwap(project, input, now, donorGeometry);
   if (input.rigAppearance === 'restore' && input.choices.length) {
     const restored = planRigAppearance(project, { ...input, choices: [], legacyFaceChoices: undefined }, now);
     const art = planCharacterAppearance(restored.project, { ...input, rigAppearance: undefined }, now);
@@ -602,6 +686,9 @@ export function planCharacterAppearance(
 
 
 export function assertCharacterAppearanceConfirmed(plan: CharacterAppearancePlan): void {
+  if (plan.completePerformanceProblems?.length) {
+    throw new Error('完整换角未采用，原演法已保留：' + plan.completePerformanceProblems.join('；'));
+  }
   if (plan.legacyFaces.some(row => !row.selection)) {
     throw new Error('请为旧替身表情和口型选择对应图片，或确认临时使用新默认外观。');
   }

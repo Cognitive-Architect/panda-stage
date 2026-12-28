@@ -1,13 +1,16 @@
 import { useState } from 'react';
 import { ArrowLeft, ArchiveRestore, FolderSync, Save } from 'lucide-react';
-import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
+import type { ArsenalVisualWorkload, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
 import { Button, IconButton } from '../../ui';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
 type Mode = Request['mode'];
-type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode };
+type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode; ids: string[]; includeKnowledge: boolean };
+const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
 const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
 const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
+const pairReasons = { 'link-state': '关联与解除记录冲突', 'link-notes': '配图备注不一致', 'link-local': '本机有其他版本的决定' };
+const cardReasons = { 'incoming-actor': '同批演员冲突', 'target-actor': '本机演员冲突', 'existing-actor': '同帧演员冲突', 'duplicate-frame': '重复画格' };
 function size(n: number) {
   return n < 1024 * 1024 ? (n / 1024).toFixed(1) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB';
 }
@@ -17,34 +20,54 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
 }) {
   const [current, setCurrent] = useState<Plan>();
   const [done, setDone] = useState(false);
+  const [needsPreview, setNeedsPreview] = useState(false);
   const [chosen, setChosen] = useState<string[]>([]);
+  const [includeKnowledge, setIncludeKnowledge] = useState(false);
   const [offset, setOffset] = useState(0);
   const [issue, setIssue] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [cache, setCache] = useState<Extract<ResourceLibraryNativeResponse, { status: 'arsenal-cache' }>>();
   const report = current?.report;
-  const total = report ? report.total - report.damaged : 0;
+  const total = report ? Math.max(0, report.total - (current?.mode === 'restore' && current.ids.length ? 0 : report.damaged)) : 0;
+  const previewReady = !!current && !needsPreview && sameSelection(current.ids, chosen) && current.includeKnowledge === includeKnowledge;
 
-  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0) {
+  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? []) {
     setBusy(true);
     setError('');
     try {
       const reply = await window.pandaStage.projectResourceImport.library!({
-        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset,
-        ...(apply && chosen.length ? { ids: chosen } : {}),
+        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, ...(includeKnowledge ? { includeKnowledge } : {}),
+        ...(ids.length ? { ids } : {}),
       });
       if (reply.status === 'error') throw Error(reply.message);
-      if (reply.status !== 'shelf-transfer') return;
-      setCurrent({ ...reply, mode });
+      if (reply.status !== 'shelf-transfer') { if (current) setNeedsPreview(true); return; }
+      setNeedsPreview(false);
+      setCurrent({ ...reply, mode, ids: [...ids], includeKnowledge });
       setOffset(sampleOffset);
       setIssue(issueOffset);
       setDone(apply);
       if (apply && mode === 'restore') onRestore();
     } catch (e) {
+      if (current) setNeedsPreview(true);
       setError(e instanceof Error ? e.message : '请重新选择文件。');
     } finally { setBusy(false); }
   }
-  const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing > 0);
+  async function cacheOperation(action: 'status' | 'choose' | 'configure' | 'clear' | 'cancel-clear', budgetMiB?: number, visualWorkload?: ArsenalVisualWorkload) {
+    setBusy(true);
+    setError('');
+    try {
+      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'arsenal-cache', action, budgetMiB, libraryToken, ...(visualWorkload ? { visualWorkload } : {}) });
+      if (reply.status === 'error') throw Error(reply.message);
+      if (reply.status === 'arsenal-cache') setCache(reply);
+    } catch (e) { setError(e instanceof Error ? e.message : '无法保存缓存设置。'); }
+    finally { setBusy(false); }
+  }
+
+  const knowledge = report?.knowledge;
+  const knowledgeCount = knowledge ? knowledge.actorHistory + knowledge.taxonomy + knowledge.links + knowledge.trials + knowledge.suggestions : 0;
+  const actionableKnowledge = knowledgeCount - (knowledge?.pending ?? 0) - (knowledge?.conflicts ?? 0);
+  const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing + (knowledge?.added ?? 0) + (knowledge?.existing ?? 0) > 0);
   return <div className="arsenal-transfer" onKeyDown={event => {
     if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
   }}>
@@ -52,26 +75,47 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       <IconButton icon={<ArrowLeft size={16} />} aria-label="返回选集" title="返回选集" variant="secondary" disabled={busy} onClick={onClose} />
       <strong>{current ? current.label : '备份与迁移'}</strong>
     </div>
+    {!done && <label title="只附带选中卡片的修正记录；全部选集另含词表、已核对的配套关系与历史试演。">
+      <input type="checkbox" aria-label="附带辅助知识" checked={includeKnowledge} disabled={busy} onChange={event => setIncludeKnowledge(event.target.checked)} />
+      附带辅助知识
+    </label>}
     {!current ? <div className="arsenal-transfer-tools">
       <Button variant="secondary" disabled={busy} onClick={() => void request('backup')}><Save size={16} />备份选集</Button>
       {!offline && <Button variant="secondary" disabled={busy} onClick={() => void request('restore')}><ArchiveRestore size={16} />恢复选集</Button>}
       <Button variant="secondary" disabled={busy} onClick={() => void request('relocate')}><FolderSync size={16} />整库搬家</Button>
+      <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('status')}>素材缓存</Button>
     </div> : report && <>
       <div className="arsenal-transfer-stats" role="status">
         <strong>{done ? '已' + labels[current.mode] + ' ' + report.added + ' 项' : report.total + ' 项'}</strong>
-        {!!report.bytes && <span>{size(report.bytes)}</span>}
-        {!!report.filters && !chosen.length && <span>筛选 {report.filters}</span>}
+        {!!report.bytes && <span>{current.mode === 'restore' && '备份文件 '}{size(report.bytes)}</span>}
+        {!!report.filters && !current.ids.length && <span>筛选 {report.filters}</span>}
         {!!report.existing && <span>已有 {report.existing}</span>}
         {!!report.detached && <span>仅封面 {report.detached}</span>}
         {!!report.damaged && <span>损坏 {report.damaged}</span>}
         {current.mode === 'relocate' && !done && <span>可迁 {report.matched}</span>}
         {current.mode !== 'relocate' && !done && <span>不含原件</span>}
       </div>
-      {!!report.issues.length && <details open={done}>
-        <summary>未连原件 · {report.changed + report.missing + report.conflicts + report.unverified}</summary>
-        {report.issues.map(row => <div className="arsenal-transfer-issue" key={row.id}
+      {!knowledge && <span>仅选集、小图与筛选；未附辅助知识。</span>}
+      {knowledge && <details open>
+        <summary>辅助知识 · {knowledgeCount} 条</summary>
+        <div>演员修正 {knowledge.actorHistory} · 词表 {knowledge.taxonomy} · 关联 {knowledge.links + knowledge.suggestions} · 历史试演 {knowledge.trials}</div>
+        <div>已处理 {knowledge.added} · 已有或重复 {knowledge.existing} · 待原件 {knowledge.pending} · 冲突 {knowledge.conflicts} · 损坏 {knowledge.damaged}</div>
+        {current.ids.length > 0 && <span>所选范围仅附演员修正。</span>}
+        <span>不含原件、缓存、助手授权、作品绑定、已入镜凭证、作者声明摘录或能力档案。</span>
+      </details>}
+      {!!report.issues.length && <details open={done || report.conflicts > 0 || !!knowledge?.conflictingPairs}>
+        <summary>待处理 · {report.changed + report.missing + report.conflicts + report.unverified + (knowledge?.conflictingPairs ?? 0)}</summary>
+        {report.issues.map((row, i) => 'companionPath' in row
+          ? <div className="arsenal-transfer-issue" key={'pair-' + (issue + i)}>
+            <span>配图</span>
+            <span>{[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')} ↔ {row.companionPath}
+              <br />{pairReasons[row.conflict]}，{row.records} 条{done ? '未导入' : '不导入'}。请在配图中确认是否解除关联。</span>
+          </div>
+          : <div className="arsenal-transfer-issue" key={row.id + '-' + row.reason}
           title={[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}>
-          <span>{errors[row.reason]}</span><span>{row.name} · {row.relativePath}</span>
+          <span>{row.conflict ? cardReasons[row.conflict] : errors[row.reason]}</span>
+          <span>{row.name}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'} · {row.relativePath}
+            {row.conflict === 'existing-actor' && <> · 传入「{row.incomingActor ?? '未标注'}」，保留本机「{row.localActor ?? '未标注'}」</>}</span>
         </div>)}
         {!done && <div className="arsenal-transfer-tools">
           {issue > 0 && <Button variant="secondary" disabled={busy}
@@ -95,16 +139,55 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
             onClick={() => void request(current.mode, false, offset - 48, issue)}>上一页</Button>}
           {offset + report.samples.length < total && <Button variant="secondary" disabled={busy}
             onClick={() => void request(current.mode, false, offset + 48, issue)}>下一页</Button>}
-          <Button disabled={busy || !(report.matched + report.filters + report.detached +
-            (current.mode === 'relocate' ? report.existing : 0))} onClick={() => void request(current.mode, true)}>
+          {!previewReady ? <Button disabled={busy} onClick={() => void request(current.mode, false, 0, 0, chosen)}>
+            {needsPreview && sameSelection(current.ids, chosen) ? '重新预览' : chosen.length ? '预览所选 ' + chosen.length + ' 项' : '预览全部'}
+          </Button> : <Button disabled={busy || !(report.matched + report.filters + report.detached +
+            (current.mode === 'relocate' ? report.existing : 0) + actionableKnowledge)} onClick={() => void request(current.mode, true, 0, 0, chosen)}>
             {labels[current.mode] + (chosen.length ? ' ' + chosen.length + ' 项' : '全部')}
-          </Button>
+          </Button>}
+          {!!current.ids.length && <Button variant="secondary" disabled={busy} onClick={() => {
+            setChosen([]); void request(current.mode, false, 0, 0, []);
+          }}>浏览全部</Button>}
           <Button variant="secondary" disabled={busy} onClick={() => {
-            setCurrent(undefined); setChosen([]); setError('');
+            setCurrent(undefined); setChosen([]); setNeedsPreview(false); setError('');
           }}>重选</Button>
         </>}
       </div>
     </>}
+    {!current && cache && <div>
+      <strong>可重建缓存</strong>
+      <div title={cache.cacheDirectory}>{cache.cacheDirectory}</div>
+      <div>知识与选集：{cache.knowledgeDirectory}</div>
+      <label>SQLite 新增写入预算 <select value={cache.budgetMiB} disabled={busy}
+        onChange={e => void cacheOperation('configure', Number(e.target.value))}>
+        {[...new Set([16, 32, 64, 128, 192, cache.budgetMiB])].sort((a, b) => a - b)
+          .map(size => <option key={size} value={size}>{size} MiB</option>)}
+      </select></label>
+      {cache.visualWorkload && <>
+        <label>识图工作量 <select value={cache.visualWorkload} disabled={busy}
+          onChange={e => void cacheOperation('configure', undefined, e.target.value as ArsenalVisualWorkload)}>
+          <option value="normal">正常（默认每批 1000 件）</option>
+          <option value="light">少量（每批最多 100 件）</option>
+          <option value="paused">暂停（仍可按名称查找）</option>
+        </select></label>
+        <div>当前设备：CPU（暂无受支持显卡后端）</div>
+        {cache.diskAvailableBytes !== undefined && cache.diskAvailableBytes !== null && <div>缓存与临时盘可用空间：{size(cache.diskAvailableBytes)}</div>}
+        {cache.diskPressure === 'low' ? <span role="status">可用空间不足，暂缓识图和新增缓存；名称查找仍可用。</span>
+          : cache.diskPressure === 'unknown' ? <span role="status">可用空间待核对。</span> : null}
+      </>}
+      <div>现有 SQLite 索引：{cache.existingBytes === null ? '待核对' : size(cache.existingBytes)}</div>
+      {cache.overBudget && <span role="status">已有索引超过单项预算；调低上限不释放旧空间，可在清理后重建。</span>}
+      <div className="arsenal-transfer-tools">
+        <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('choose')}>选择新位置</Button>
+        <Button variant="secondary" disabled={busy || cache.clearPending} onClick={() => void cacheOperation('clear')}>清除当前缓存</Button>
+      </div>
+      {cache.clearPending && <div className="arsenal-transfer-tools">
+        <span>待清理：{cache.clearDirectory}</span>
+        <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('cancel-clear')}>取消待清理</Button>
+      </div>}
+      {cache.restartRequired && <div role="status">重启后生效（换位置不删除旧缓存）。当前：{cache.activeDirectory} ({cache.activeBudgetMiB} MiB)</div>}
+      {cache.unavailable && <div role="alert">缓存位置或清理暂不可用；选集与原件不受影响。</div>}
+    </div>}
     {busy && <span role="status">处理中…</span>}
     {error && <span role="alert">{error}</span>}
   </div>;

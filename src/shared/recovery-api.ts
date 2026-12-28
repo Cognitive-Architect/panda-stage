@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ProjectDocumentSchema } from './project-api';
 import { ProjectSchema } from '../domain/models/project';
+import { ArsenalNoteSchema } from '../domain/models/arsenalNote';
 import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
 import { AnimationPropertySchema, AnimationTargetRefSchema } from '../domain/models/animationCore';
@@ -80,6 +81,7 @@ export const RecoveryCandidateHeaderSchema = z
     staleAgainstFormal: z.boolean().optional(),
     artifactBytes: z.number().int().nonnegative().optional(),
     protectedVersion: z.boolean().optional(),
+    snapshotSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     // Retained candidates are evidence, not permission to overwrite formal work.
     protectedVersions: z.array(z.strictObject({
       recoveryFilePath: FileSystemPathSchema,
@@ -141,10 +143,14 @@ export const RecoverySelectionRequestSchema = z
   })
   .strict();
 
-export const RecoveryProtectedCopyRequestSchema = RecoverySelectionRequestSchema.extend({
+export const RecoveryHistoricalNotesRequestSchema = RecoverySelectionRequestSchema.extend({
   projectId: z.uuid(),
   savedAtMs: z.number().int().nonnegative(),
   snapshotSha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type RecoveryHistoricalNotesRequest = z.infer<typeof RecoveryHistoricalNotesRequestSchema>;
+
+export const RecoveryProtectedCopyRequestSchema = RecoveryHistoricalNotesRequestSchema.extend({
   parentDirectory: FileSystemPathSchema,
   projectName: z.string().trim().min(1),
   operationId: z.uuid(),
@@ -160,6 +166,11 @@ export const RecoveryErrorSchema = z
     details: z.string().trim().min(1).optional(),
   })
   .strict();
+
+export const RecoveryHistoricalNotesResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), notes: z.array(ArsenalNoteSchema) }),
+  z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema }),
+]);
 
 export const RecoveryProtectedCopyResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: ProjectDocumentSchema }),

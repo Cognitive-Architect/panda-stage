@@ -1,9 +1,9 @@
 import { useId, useState } from 'react';
 import type { Project } from '../../../domain';
-import { ArsenalImpact } from './ArsenalImpact';
+import { ArsenalImpact, useArsenalImpact } from './ArsenalImpact';
 import type { Invoke } from './FlaPictureGrid';
 import { X } from 'lucide-react';
-import { shelfApproval, shelfSymbolKey, type ArsenalCard, type ArsenalShelfAction } from '../../../shared/fla-library-api';
+import { shelfApproval, type ArsenalCard, type ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 
 export type BatchEdit = Extract<ArsenalShelfAction, { type: 'batch' }>['edits'][number];
@@ -41,9 +41,8 @@ export function ArsenalBatch({ cards, actors, onApply, onClose, disabled, invoke
   const actorList = useId();
   const [proposed, setProposed] = useState('');
   const grouping = action === 'actor' || action === 'automatic';
-  const affected = grouping ? [...new Map(cards.map(card => {
-    return [shelfSymbolKey(card.candidate, card.candidate.libraryItemName), card] as const;
-  })).values()] : cards;
+  const impact = useArsenalImpact(grouping ? cards : [], invoke);
+  const affected = grouping ? (impact.rows ?? []).flatMap(row => cards.find(card => card.id === row.id) ?? []) : cards;
   const target = actors.find(row => row.label === proposed);
   const previous = [...new Set(affected.flatMap(card => card.actor ? [card.actor] : []))];
   const tagging = action === 'add' || action === 'remove';
@@ -54,7 +53,9 @@ export function ArsenalBatch({ cards, actors, onApply, onClose, disabled, invoke
     const name = String(form.get('actor') ?? '').trim();
     if (action === 'actor' && !name) { setError('请输入演员名'); return; }
     if (tagging && !tags.length) { setError('请输入标签'); return; }
-    const edits = editsFor(affected, action, tags, name);
+    if (grouping && !impact.rows) { setError('关联帧尚未核对'); return; }
+    const reason = String(form.get('actorReason') ?? '').trim();
+    const edits = editsFor(affected, action, tags, name).map(edit => grouping && reason ? { ...edit, actorReason: reason } : edit);
     if (!edits.length) { setError('已是这个状态'); return; }
     if (edits.some(({ change }) => change.tags && (change.tags.length > 32 || change.tags.some(t => t.length > 80)))) {
       setError('每件最多 32 个标签，每个不超过 80 字'); return;
@@ -72,9 +73,10 @@ export function ArsenalBatch({ cards, actors, onApply, onClose, disabled, invoke
         disabled={disabled} onInput={event => setProposed(event.currentTarget.value.trim())} />
       <datalist id={actorList}>{actors.map(({ label }) => <option key={label} value={label} />)}</datalist>
     </>}
+    {grouping && <input name="actorReason" aria-label="演员修正理由" placeholder="修正理由（可选）" maxLength={400} disabled={disabled} />}
     {grouping && <div className="arsenal-batch-impact" title="同一元件的已选帧一起归组，已入镜图层不变">
       {affected.length} 个造型{previous.length > 0 && ' · 原属 ' + previous.join('、')}
-      <ArsenalImpact cards={affected} invoke={invoke} project={project} />
+      <ArsenalImpact cards={cards} result={impact} project={project} />
       {action === 'actor' && target && ' · ' + target.label + ' 已有 ' + target.count + ' 个造型'}
     </div>}
     <Button type="submit" disabled={disabled || !affected.length}>应用到 {affected.length} 件</Button>

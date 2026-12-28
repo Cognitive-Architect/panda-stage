@@ -1,7 +1,7 @@
 import { useContext, useEffect, useRef, useState } from 'react';
-import type { Project, Shot, Layer } from '../../../domain';
+import type { Project, Shot, Layer, ImageAsset } from '../../../domain';
 import type { ActionReferenceRegion } from '../../../domain/models/actionReference';
-import { previewRecoloredSkin, skinRecolorParts, type SkinRecolorEdit } from '../../../domain/services/CharacterSkinRecolorService';
+import { canApplyRecoloredSkin, previewRecoloredSkin, skinRecolorParts, type SkinRecolorEdit } from '../../../domain/services/CharacterSkinRecolorService';
 import type { GenesisVisualCommitRequest } from '../../../shared/genesis-visual-api';
 import { AssetReferenceRegionPicker } from '../assets/AssetVideoReference';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
@@ -15,6 +15,11 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
   const [open,setOpen]=useState(false);
   const [partId,setPartId]=useState('');
   const [region,setRegion]=useState<ActionReferenceRegion>();
+  const [protecting,setProtecting]=useState(false);
+  const [protectedRegions,setProtectedRegions]=useState<ActionReferenceRegion[]>([]);
+  const [referenceId,setReferenceId]=useState('');
+  const [reference,setReference]=useState<{ assetId: string; sha256: string; x: number; y: number }>();
+  const [applyTo,setApplyTo]=useState<NonNullable<SkinRecolorEdit['applyTo']>>([]);
   const [from,setFrom]=useState('#ff0000');
   const [to,setTo]=useState('#0000ff');
   const [tolerance,setTolerance]=useState(12);
@@ -36,8 +41,12 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
   if (!actions?.planVisual || !actions.commitVisual || !snapshot || instance===null || !parts.length || layer.source.kind!=='character') return null;
   const characterId=layer.source.characterId;
   const selected=parts.find(row=>row.part.partId===partId);
+  const referenceAssets=project.assets.filter((row): row is ImageAsset => row.kind==='image' && row.mimeType==='image/png' && Boolean(row.sha256));
+  const referenceAsset=referenceAssets.find(row=>row.id===referenceId);
+  const sampledReference=reference?.assetId===referenceAsset?.id && reference?.sha256===referenceAsset?.sha256 ? reference : undefined;
   const targets=project.shots.flatMap(item=>item.layers.filter(row=>row.source.kind==='character' &&
     row.source.characterId===characterId).map(row=>({shot:item,layer:row})));
+  const eligible=targets.filter(row=>canApplyRecoloredSkin(project,row.shot.id,row.layer.id,characterId,sourceSkinId));
   const clearPlan=()=>{serial.current++;setPlan(undefined);setMessage('');setBusy(false);};
   const updatePart=(operation: SkinRecolorEdit['parts'][number]['operation'])=>{
     if (!selected?.asset.sha256) return;
@@ -51,7 +60,7 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
     const scope={project:snapshot.project,projectRoot:snapshot.projectRoot,baseRevision:snapshot.revision,openInstanceId:instance};
     setBusy(true);setPlan(undefined);setMessage('');
     try {
-      const result=await actions.planVisual({...scope,edit:{kind:'skin-recolor',shotId:shot.id,layerId:layer.id,sourceSkinId,skinName:name.trim(),parts:edits}});
+      const result=await actions.planVisual({...scope,edit:{kind:'skin-recolor',shotId:shot.id,layerId:layer.id,sourceSkinId,skinName:name.trim(),parts:edits,...(applyTo.length ? { applyTo } : {})}});
       if (serial.current!==n || editorProjectStore.getSnapshot()!==snapshot || editorProjectStore.getProjectInstanceId()!==instance) return;
       if (!result.ok) {setMessage(result.message);return;}
       if (!result.skinId) throw new Error('缺少造型候选。');
@@ -74,29 +83,45 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
       const result=await actions.commitVisual(current.request);
       if(serial.current!==n)return;
       if(!result.ok){setMessage(result.message);return;}
-      setPlan(undefined);setEdits([]);setMessage('新造型已保存。需要使用时，请在指定新镜头中选择该皮肤；旧镜不变。');
+      setPlan(undefined);setEdits([]);setApplyTo([]);setMessage(applyTo.length ? '新造型已应用到选定实例，其他实例不变。' : '新造型已保存。需要使用时，请在指定新镜头中选择该皮肤；旧镜不变。');
     } catch(error) {if(serial.current===n)setMessage(error instanceof Error?error.message:'保存失败。');}
     finally{if(serial.current===n)setBusy(false);}
   }
   return <section aria-label="跨姿势服饰改色">
     <Button variant="secondary" disabled={disabled || busy} onClick={()=>{clearPlan();setOpen(!open);}}>服饰选区改色与试装</Button>
     {open && <>
-      <p>仅修改框选内接近原色的像素，保留明暗、透明度及其他颜色；同色花纹或皮肤需排除在选区外。袖口补件须已有绑定的部件槽。</p>
-      <label>部件<select value={partId} disabled={busy} onChange={event=>{clearPlan();setPartId(event.target.value);setRegion(undefined);setReplacement('');}}>
+      <p>仅修改框选内接近原色的像素，保留明暗、透明度及其他颜色；同色花纹或皮肤需排除在选区外或添加保护区。袖口补件须已有绑定的部件槽。</p>
+      <label>部件<select value={partId} disabled={busy} onChange={event=>{clearPlan();setPartId(event.target.value);setRegion(undefined);setProtectedRegions([]);setProtecting(false);setReplacement('');}}>
         <option value="">选择服饰部件</option>{parts.map(row=><option key={row.part.partId} value={row.part.partId}>{row.part.displayName??row.asset.name}</option>)}
       </select></label>
       {selected && <>
-        <AssetReferenceRegionPicker key={selected.asset.id+selected.asset.sha256} asset={selected.asset} projectRoot={snapshot.projectRoot} region={region}
-          onPickRegion={value=>{if(!busy)setRegion(value);}} />
+        <AssetReferenceRegionPicker key={selected.asset.id+selected.asset.sha256} asset={selected.asset} projectRoot={snapshot.projectRoot} region={region} protectedRegions={protectedRegions}
+          onPickRegion={value=>{if(!busy) {
+            if(protecting) setProtectedRegions(old=>old.length<12?[...old,value]:old); else setRegion(value);
+          }}} />
+        <label><input type="checkbox" checked={protecting} disabled={busy}
+          onChange={event=>setProtecting(event.target.checked)} />框选保护区（{protectedRegions.length}/12）</label>
+        {!!protectedRegions.length && <Button variant="secondary" disabled={busy} onClick={()=>{setProtectedRegions([]);setProtecting(false);}}>清除保护区</Button>}
         <label>原色<input type="color" value={from} disabled={busy} onChange={event=>setFrom(event.target.value)} /></label>
-        <label>新色<input type="color" value={to} disabled={busy} onChange={event=>setTo(event.target.value)} /></label>
+        <label>目标配色参考<select value={referenceId} disabled={busy} onChange={event=>{setReferenceId(event.target.value);setReference(undefined);}}>
+          <option value="">手动指定新色</option>{referenceAssets.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}
+        </select></label>
+        {referenceAsset?.sha256 ? <>
+          <AssetReferenceRegionPicker key={referenceAsset.id+referenceAsset.sha256} asset={referenceAsset} projectRoot={snapshot.projectRoot} pickedPixel={sampledReference}
+            onPickPixel={point=>{if(!busy && referenceAsset.sha256)setReference({assetId:referenceAsset.id,sha256:referenceAsset.sha256,...point});}} />
+          <p>{sampledReference?'已取色，生成候选查看效果。':'点击参考原图不透明、非纯黑纯白的色块。'}</p>
+        </> : <label>新色<input type="color" value={to} disabled={busy} onChange={event=>setTo(event.target.value)} /></label>}
         <label>色相容差<input type="number" min={0} max={45} value={tolerance} disabled={busy} onChange={event=>setTolerance(event.target.valueAsNumber)} /></label>
-        <Button disabled={busy || !region || !Number.isFinite(tolerance) || tolerance<0 || tolerance>45} onClick={()=>{
+        <Button disabled={busy || !region || Boolean(referenceId && !sampledReference) || !Number.isFinite(tolerance) || tolerance<0 || tolerance>45} onClick={()=>{
           if(!region)return;
-          const x=Math.floor(region.x*selected.asset.width),y=Math.floor(region.y*selected.asset.height);
-          const right=Math.min(selected.asset.width,Math.ceil((region.x+region.width)*selected.asset.width));
-          const bottom=Math.min(selected.asset.height,Math.ceil((region.y+region.height)*selected.asset.height));
-          updatePart({kind:'recolor',crop:{x,y,width:right-x,height:bottom-y},sourceColor:from,targetColor:to,tolerance});
+          const toCrop=(value:ActionReferenceRegion)=>{
+            const x=Math.floor(value.x*selected.asset.width),y=Math.floor(value.y*selected.asset.height);
+            const right=Math.min(selected.asset.width,Math.ceil((value.x+value.width)*selected.asset.width));
+            const bottom=Math.min(selected.asset.height,Math.ceil((value.y+value.height)*selected.asset.height));
+            return {x,y,width:right-x,height:bottom-y};
+          };
+          updatePart({kind:'recolor',crop:toCrop(region),sourceColor:from,...(sampledReference ? {reference:sampledReference} : {targetColor:to}),
+            ...(protectedRegions.length ? {protectedCrops:protectedRegions.map(toCrop)} : {}),tolerance});
         }}>加入选区改色</Button>
         <label>补件（同尺寸 PNG）<select value={replacement} disabled={busy} onChange={event=>setReplacement(event.target.value)}>
           <option value="">选择已有图片</option>{project.assets.filter(asset=>asset.kind==='image' && asset.mimeType==='image/png' && asset.sha256 &&
@@ -108,6 +133,17 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
       {edits.map(row=><div key={row.partId}>{parts.find(item=>item.part.partId===row.partId)?.part.displayName??row.partId} · {row.operation.kind==='recolor'?'改色':'补件'}
         <Button disabled={busy} variant="secondary" onClick={()=>{clearPlan();setEdits(old=>old.filter(item=>item.partId!==row.partId));}}>移除</Button></div>)}
       <label>新造型名称<input value={name} disabled={busy} onChange={event=>{clearPlan();setName(event.target.value);}} /></label>
+      <details><summary>应用到同一演员的指定镜头图层（已选 {applyTo.length}）</summary>
+        <p>同一镜头图层的剪辑出场共享此次换色。已定稿、含留存方案或有独立换肤事件的镜头图层仅可另存造型；不改默认皮肤。</p>
+        {eligible.map(row=>{
+          const checked=applyTo.some(item=>item.shotId===row.shot.id && item.layerId===row.layer.id);
+          return <label key={`${row.shot.id}:${row.layer.id}`}><input type="checkbox" disabled={busy || (!checked && applyTo.length>=64)}
+            checked={checked} onChange={event=>{
+              const selected=event.target.checked;
+              clearPlan();setApplyTo(old=>selected?[...old,{shotId:row.shot.id,layerId:row.layer.id}]:old.filter(item=>item.shotId!==row.shot.id || item.layerId!==row.layer.id));
+            }} />{row.shot.name} · {row.layer.name}</label>;
+        })}
+      </details>
       <Button disabled={disabled || busy || !name.trim() || !edits.length} onClick={()=>void prepare()}>生成试装候选</Button>
       {current && <>
         <p>{current.note} 同镜局部手修优先，不覆盖单姿势例外。</p>
@@ -123,7 +159,7 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
           <Button variant="secondary" disabled={busy} onClick={()=>show(sample,false)}>原造型</Button>
           <Button variant="secondary" disabled={busy} onClick={()=>show(sample,true)}>新造型</Button>
         </fieldset>)}
-        <Button disabled={disabled || busy} onClick={()=>void apply()}>保存新造型（不替换旧镜）</Button>
+        <Button disabled={disabled || busy} onClick={()=>void apply()}>{applyTo.length?'保存并应用到所选实例':'保存新造型（不替换旧镜）'}</Button>
         <Button disabled={busy} variant="secondary" onClick={clearPlan}>取消候选</Button>
       </>}
     </>}

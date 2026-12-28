@@ -165,6 +165,23 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
+  ipc.handle(recoveryInvoke.historicalNotes, async (event, rawRequest: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), recoveryInvoke.historicalNotes.channel);
+    const request = recoveryInvoke.historicalNotes.request.parse(rawRequest);
+    try {
+      const notes = await runExclusive(request.projectRoot, async () => {
+        if (dependencies.autosaveService.getSessionWrittenRecoveryFileNames(request.projectRoot).has(path.basename(request.recoveryFilePath))) {
+          throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', request.projectRoot, 'Active session snapshot cannot be selected as historical recovery.');
+        }
+        const { project } = await dependencies.projectService.openReadOnly(request.projectRoot);
+        return dependencies.recoveryService.readHistoricalNotes(request, project);
+      });
+      return recoveryInvoke.historicalNotes.response.parse({ ok: true, notes });
+    } catch (error) {
+      return recoveryInvoke.historicalNotes.response.parse({ ok: false, error: recoveryError(error, request.projectRoot, 'RECOVERY_READ_FAILED') });
+    }
+  });
+
   ipc.handle(recoveryInvoke.copyProtected, async (event, rawRequest: unknown) => {
     assertChannelTrustedSender(event, dependencies.getMainWindow(), recoveryInvoke.copyProtected.channel);
     const request = recoveryInvoke.copyProtected.request.parse(rawRequest);

@@ -33,6 +33,8 @@ import {
   ProjectSessionController,
   type ProjectSessionApi,
 } from '../../src/renderer/features/recovery/ProjectSessionController';
+import { buildProject } from '../unit/domain/testProject';
+import { editArsenalNote, restoreArsenalNotes } from '../../src/domain/services/ArsenalNotes';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 
 const temporaryParents: string[] = [];
@@ -96,6 +98,48 @@ afterEach(async () => {
 });
 
 describe('crash recovery lifecycle', () => {
+  it('recovers selected historical notes from the pinned recovery snapshot without overwriting present notes', async () => {
+    const root = await newProjectRoot();
+    const { project: formal } = await createProject(root);
+    const project = { ...buildProject(), id: formal.id };
+    const shotId = project.shots[0]!.id;
+    const add = (base: Project, text: string) => editArsenalNote(base, shotId, { kind: 'add', category: 'repair', timeMs: 0, text }, 'director').project;
+    const historical = add(add(add(project, '昨天的修正'), '昨天另一个修正'), '已有场记旧词');
+    const [old, later, conflict] = historical.arsenalNotes!;
+    const current = add({ ...project, arsenalNotes: [{ ...conflict!, text: '今天改过的词' }] }, '全新场记');
+    const service = new RecoveryService({ nowMs: () => RECOVERY_TIME });
+    const written = await service.writeRecovery(root, historical);
+    const detected = await service.detectLatest(root, formal);
+    expect(detected?.snapshotSha256).toBeTruthy();
+    const target = { projectRoot: root, recoveryFilePath: written.recoveryFilePath, projectId: project.id,
+      savedAtMs: written.savedAtMs, snapshotSha256: detected!.snapshotSha256! };
+    const notes = await new RecoveryService().readHistoricalNotes(target, project);
+    expect(notes).toEqual(historical.arsenalNotes);
+    const store = new EditorProjectStore();
+    store.open(root, current);
+    const first = store.editProjectWithResult(candidate => restoreArsenalNotes(candidate, notes, [old!.id, conflict!.id]));
+    expect(first.value).toEqual([{ id: old!.id, status: 'eligible' }, { id: conflict!.id, status: 'conflict' }]);
+    expect(first.project.arsenalNotes).toEqual([...current.arsenalNotes!, old!]);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project.arsenalNotes).toEqual(current.arsenalNotes);
+    const restarted = new EditorProjectStore();
+    restarted.open(root, first.project);
+    const retry = restarted.editProjectWithResult(candidate => restoreArsenalNotes(candidate, notes, [old!.id, later!.id]));
+    expect(retry.value).toEqual([{ id: old!.id, status: 'already-present' }, { id: later!.id, status: 'eligible' }]);
+    expect(retry.project.arsenalNotes).toEqual([...first.project.arsenalNotes!, later!]);
+    const unavailable = restoreArsenalNotes({ ...project, shots: [] }, notes, [old!.id, randomUUID()]);
+    expect(unavailable.value.map(row => row.status)).toEqual(['missing-location', 'missing-source']);
+    expect(unavailable.project.arsenalNotes).toBeUndefined();
+    await expect(service.readHistoricalNotes({ ...target, recoveryFilePath: path.join(root, 'project.json') }, project))
+      .rejects.toMatchObject({ code: 'RECOVERY_INVALID' });
+    const before = await readFile(written.recoveryFilePath, 'utf8');
+    await expect(service.readHistoricalNotes({ ...target, snapshotSha256: '0'.repeat(64) }, project)).rejects.toMatchObject({ code: 'RECOVERY_CONTEXT_CHANGED' });
+    expect(await readFile(written.recoveryFilePath, 'utf8')).toBe(before);
+    await writeFile(written.recoveryFilePath, '{corrupt');
+    await expect(service.readHistoricalNotes(target, project)).rejects.toMatchObject({ code: 'RECOVERY_INVALID' });
+    expect((await new ProjectService().openReadOnly(root)).project).toEqual(formal);
+  });
+
   it('distinguishes shared data from unknown disk release for individual discards', async () => {
     const root = await newProjectRoot();
     const { project } = await createProject(root);

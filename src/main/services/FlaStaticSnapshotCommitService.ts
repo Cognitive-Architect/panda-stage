@@ -357,7 +357,7 @@ export class FlaStaticSnapshotCommitService {
     const placed = request.placement && placeLayerWithOptions(imported, request.placement.shotId,
       { kind: 'image', assetId: asset.id }, fitImportedLayer(imported, validatedPng, request.placement), id => {
         if (id !== asset.id) throw Error('The selected snapshot is not available.');
-      });
+      }, undefined, request.placement.requestedLayerId);
     const nextProject = placed?.project ?? imported;
 
     let projectSaved = false;

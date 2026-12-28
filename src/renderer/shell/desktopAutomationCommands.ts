@@ -30,7 +30,7 @@ import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../.
 import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
-import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
+import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialKnowledgeAt, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
@@ -66,7 +66,7 @@ import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSe
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { editArsenalNote } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
-import { saveDirectorPreferences } from '../../domain/scene/director-preferences';
+import { backupDirectorPreference, editDirectorPreference, saveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
@@ -513,6 +513,9 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'script.compare') {
+    return fail('UNAVAILABLE', 'Retained plan comparison requires the formal desktop Genesis transaction.');
+  }
   if (command.name === 'production.reconcile') {
     return fail('UNAVAILABLE', 'Production reconciliation requires the formal desktop Genesis transaction.');
   }
@@ -780,6 +783,11 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       if (!sequence) return fail('NOT_FOUND', '找不到线索的作品序列。');
       if (action.kind === 'list') return { ok: true, data: { clues: (sequence.reveals ?? []).map(row => ({
         id: row.id, name: row.name, audienceTargetMs: row.audienceTargetMs })), revision: current.revision } };
+      if (action.kind === 'knowledge-at') {
+        const { clueId, characterId, occurrenceId, atMs } = action;
+        const result = inspectEditorialKnowledgeAt(current.project, sequenceId, { clueId, characterId, occurrenceId, atMs });
+        return { ok: true, data: { ...result, revision: current.revision, changed: false } };
+      }
       if (action.kind === 'inspect') {
         const data = inspectEditorialReveal(current.project, sequenceId, action.clueId);
         const evidence = action.evidenceId ? data.evidence.find(row => row.id === action.evidenceId)?.resolution : undefined;
@@ -1569,9 +1577,18 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
         editorProjectStore.editProject(() => updated.project, '保存三版跟拍方法选择');
       return outcome(current.revision, { library: updated.library ?? null, procedure: updated.procedure });
     }
-    if (command.name === 'script.style.list')
+    if (command.name === 'script.style.list') {
+      const shot = command.receiptShotId ? current.project.shots.find(row => row.id === command.receiptShotId) : undefined;
+      if (command.receiptShotId && !shot) return fail('INVALID_REQUEST', 'The selected shot is not in this Project.');
       return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])],
-        preferences: current.project.directorPreferences });
+        preferences: current.project.directorPreferences,
+        ...(command.backup && { backup: backupDirectorPreference(current.project, command.backup.scope, command.backup.family) }),
+        ...(shot && { decision: { shotId: shot.id, name: shot.name, direction: shot.direction ?? null } }) });
+    }
+    if (command.name === 'script.style.preferences.manage') {
+      editorProjectStore.editProject(project => editDirectorPreference(project, command.action), '管理范围偏好');
+      return outcome(current.revision, { preferences: editorProjectStore.getSnapshot()?.project.directorPreferences });
+    }
     if (command.name === 'script.style.preferences.save') {
       editorProjectStore.editProject(project => saveDirectorPreferences(project, command.scope, command.values), '保存明确认可的范围偏好');
       return outcome(current.revision, { scope: command.scope, preferences: editorProjectStore.getSnapshot()?.project.directorPreferences });

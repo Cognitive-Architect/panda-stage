@@ -763,6 +763,7 @@ interface AnimationPreviewProps {
   playback?: TalkingAnimationPlayback;
   stillFrame?: number;
   active?: boolean;
+  onFrameRead?: (ready: boolean) => void;
 }
 
 type FrameLoadResult = 'loaded' | 'stale' | 'error';
@@ -782,6 +783,7 @@ export function AnimationPreview({
   playback,
   stillFrame,
   active = true,
+  onFrameRead,
 }: AnimationPreviewProps): React.JSX.Element {
   const [frameIndex, setFrameIndex] = useState(0);
   const [display, setDisplay] = useState<PreviewFrame | null>(null);
@@ -814,6 +816,10 @@ export function AnimationPreview({
   const repeats = playback?.mode === 'loop' || playback?.mode === 'loop reverse';
   const displayedSourceFrame = previewSourceFrame(frameIndex, previewTimelineSpec.totalFrames, playback, stillFrame);
   const lastFrameIndex = Math.max(0, totalPreviewFrames - 1);
+
+  useEffect(() => {
+    onFrameRead?.(active && !loading && !error && display !== null);
+  }, [active, display, error, loading, onFrameRead]);
 
   const replaceDisplay = useCallback((next: PreviewFrame | null): void => {
     if (typeof displayRef.current === 'string') URL.revokeObjectURL(displayRef.current);

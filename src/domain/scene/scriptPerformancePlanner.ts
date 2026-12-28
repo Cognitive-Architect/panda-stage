@@ -1,6 +1,6 @@
 import { shotTakeOverrides } from '../services/RehearsalChanges';
 import type { ScriptDirection } from '../models/directorStyle';
-import { resolveScopedDirectorPreferences } from './director-preferences';
+import { hasActiveDirectorPreferences, resolveScopedDirectorPreferences } from './director-preferences';
 import { applyDirectorStylePass, resolveDirectorStyle } from './director-style-pass';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { PROJECT_WIDTH, PROJECT_HEIGHT } from '../constants';
@@ -559,7 +559,7 @@ export function planScriptPerformance(
   options: PlanScriptPerformanceOptions = {},
 ): ScriptPerformancePlan {
   const slot = project.seriesTemplate?.spec.slots.find(row => row.kind === 'director');
-  const inheritedDirection: ScriptDirection | undefined = options.inheritDirectorPreferences !== false && project.directorPreferences ?
+  const inheritedDirection: ScriptDirection | undefined = options.inheritDirectorPreferences !== false && hasActiveDirectorPreferences(project) ?
     { styleId: (slot && project.seriesTemplate?.resolved?.[slot.id]) ?? slot?.defaultId ?? 'restrained', preferences: { baseStyle: 'inherit' } } : undefined;
   return planScriptPerformanceStyle(project, rawInput, { ...options, direction: options.direction ?? inheritedDirection });
 }
@@ -1908,7 +1908,7 @@ function planScriptPerformanceStyle(
   let comparison: { project: Project; name: string; primaryName: string } | undefined;
   if (candidate && options.direction && directionStyle) {
     const plain = candidate;
-    const blocksByShotId = options.direction.cameraChoices || options.direction.preferences || project.directorPreferences ? new Map(scenePlan.blocks.flatMap(
+    const blocksByShotId = options.direction.cameraChoices || options.direction.preferences || hasActiveDirectorPreferences(project) ? new Map(scenePlan.blocks.flatMap(
       block => block.createdShotId ? [[block.createdShotId, block.blockIndex] as const] : [],
     )) : undefined;
     const staged = applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput, options.direction,
@@ -1923,7 +1923,7 @@ function planScriptPerformanceStyle(
       const alternate = other ? planScriptPerformanceStyle(project, rawInput, {
         ...options, previousDialogueRows: reconciledDraftRows, previousDialogueRowsAreMapped: true,
         direction: { ...options.direction, styleId: other.id, alternateStyleId: undefined, keepTake: false,
-          ...(options.direction.preferences || project.directorPreferences ? { preferences: { ...options.direction.preferences, baseStyle: 'selected' as const } } : {}) },
+          ...(options.direction.preferences || hasActiveDirectorPreferences(project) ? { preferences: { ...options.direction.preferences, baseStyle: 'selected' as const } } : {}) },
       }, scenePlan).candidateProject : plain;
       if (alternate) comparison = { project: alternate, primaryName: directionStyle.name,
         name: other ? (other.name === directionStyle.name ? `${other.name} B` : other.name) : '无风格基准' };

@@ -1,5 +1,20 @@
 # 百宝阁 · 从选材到独立续拍的施工计划
 
+## 续建入口 · SPEC v1.1
+
+[母工单 #2403](https://github.com/Cognitive-Architect/panda-stage/issues/2403) 承接 [#2399](https://github.com/Cognitive-Architect/panda-stage/pull/2399) 合并后的 87 项需求，共 19 批、75 张实施单。施工前先查母工单下的验收标准、前置关系与当前状态。下方原计划保留编号，方便回查每项最初要解决的问题。
+
+先做 [#2404](https://github.com/Cognitive-Architect/panda-stage/issues/2404)。用获准副本生成三件候选的图板，第一张可用后中断。重开后只补缺项，再核对选集没有重复留卡，正式采用并保存重开后镜头没有多出一层。
+
+| 阶段 | 原批次 | 需求数 | 工单数 | 实施工单范围 |
+| --- | --- | ---: | ---: | --- |
+| 可靠性与交付 | 1.3–1.5 | 14 | 11 | [#2404](https://github.com/Cognitive-Architect/panda-stage/issues/2404)–[#2414](https://github.com/Cognitive-Architect/panda-stage/issues/2414) |
+| 智能选材 | 2.1–2.8 | 40 | 34 | [#2415](https://github.com/Cognitive-Architect/panda-stage/issues/2415)–[#2448](https://github.com/Cognitive-Architect/panda-stage/issues/2448) |
+| 自动制作 | 3.1–3.5 | 21 | 19 | [#2449](https://github.com/Cognitive-Architect/panda-stage/issues/2449)–[#2467](https://github.com/Cognitive-Architect/panda-stage/issues/2467) |
+| 创作记忆与独立续拍 | 4.1–4.3 | 12 | 11 | [#2468](https://github.com/Cognitive-Architect/panda-stage/issues/2468)–[#2478](https://github.com/Cognitive-Architect/panda-stage/issues/2478) |
+
+## 原施工计划 · 97 项
+
 接续 [第一期 #2371](https://github.com/Cognitive-Architect/panda-stage/pull/2371)，从 [36d5212a](https://github.com/Cognitive-Architect/panda-stage/commit/36d5212a64f43e43b49b5c5d68efeb1465a4ba57) 起步。保留原规格编号。产品部分有 84 项需扩展，8 项尚缺主要实现，5 项侧重验证。下面按依赖排成 21 批，每项只在一批主责，关联场景可共用证据。
 
 第一步复现选集认可的来源混淆。修复后先在独立 Windows 安装目录核对认可、GIF 封面、图集重复取格、撤销和重开。后续每完成一个可验证的改动即推送，按实际证据更新专用 PR。测试用副本，私人材料留在本机。真人判断、第二台实体机、未授权的外部能力单列，缺一项时继续其余工作。发布和合并另按交付指示处理。

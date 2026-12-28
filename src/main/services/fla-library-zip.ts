@@ -50,10 +50,11 @@ function usable(entry: Entry, name: string) {
 export function listZipFlas(source: string, outer: string, signal: AbortSignal) {
   return withZip(source, outer, async archive => {
     const members: ZipFlaMember[] = [];
-    let skipped = 0, expanded = 0;
+    let skipped = 0, nestedArchiveCount = 0, expanded = 0;
     for await (const entry of archive.eachEntry()) {
       signal.throwIfAborted();
       const name = nameOf(entry);
+      if (/\.(zip|7z|rar)$/iu.test(name)) { nestedArchiveCount++; continue; }
       if (!/\.fla$/iu.test(name)) continue;
       if (!usable(entry, name) || expanded + entry.uncompressedSize > limits.maxExpandedArchiveBytes) {
         skipped++;
@@ -62,7 +63,7 @@ export function listZipFlas(source: string, outer: string, signal: AbortSignal) 
       expanded += entry.uncompressedSize;
       members.push(describe(entry, outer, name));
     }
-    return { members, skipped };
+    return { members, skipped, nestedArchiveCount };
   });
 }
 
