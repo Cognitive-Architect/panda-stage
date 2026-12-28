@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DirectBatchWorkerInMessage } from '../../src/export-renderer/direct-batch.worker';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -64,6 +66,49 @@ it('retains only acknowledged, byte-identical PNG media on the same worker', asy
     await capture();
     expect(inits).toEqual([{ sent: [1], kept: [] }, { sent: [], kept: [IDS.assetBg] },
       { sent: [2], kept: [] }, { sent: [2], kept: [] }]);
+  } finally { pool.dispose(); }
+});
+
+it('sends only offsets for a PNG repair tied to the resident worker request', async () => {
+  const { DirectBatchCoordinator } = await import('../../src/export-renderer/direct-batch-coordinator');
+  const sent: DirectBatchWorkerInMessage[] = [];
+  vi.stubGlobal('OffscreenCanvas', class {});
+  vi.stubGlobal('Worker', class {
+    onmessage?: (event: { data: unknown }) => void;
+    terminate() {}
+    postMessage(message: DirectBatchWorkerInMessage) {
+      sent.push(message);
+      const { jobId } = message;
+      if (message.type === 'init') {
+        this.onmessage?.({ data: { type: 'ready', jobId } });
+      } else if ('chunkId' in message) {
+        this.onmessage?.({ data: { type: 'png-chunk-done', jobId, chunkId: message.chunkId,
+          frameIndices: [0], frameUniqueMap: [0], uniquePngs: new Uint8Array(16),
+          uniquePngSizes: [16], paintedFrames: 1, paintMs: 1, encodeMs: 1 } });
+      }
+    }
+  });
+  const project = buildProject(), pool = new DirectBatchCoordinator();
+  const layer = project.shots[0]!.layers[1]!;
+  layer.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+    keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }] }] };
+  const frames = [{ frameIndex: 0, timeMs: 0, shotId: IDS.shot, shotLocalTimeMs: 0 }];
+  const requestId = crypto.randomUUID();
+  try {
+    expect((await pool.encodePngBatch({
+      jobId: crypto.randomUUID(), requestId, project, cameraMode: 'static', frames,
+      renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+      media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: new Uint8Array([1]) }],
+    })).ok).toBe(true);
+    const update = { jobId: crypto.randomUUID(), requestId: crypto.randomUUID(),
+      previousRequestId: requestId, offsets: [580], frames };
+    expect((await pool.encodePngBatch(update)).ok).toBe(true);
+    const repair = sent.at(-1);
+    expect(repair).not.toHaveProperty('project');
+    expect(repair).not.toHaveProperty('media');
+    expect(repair).toMatchObject(update);
+    expect(sent[0]).toMatchObject({ type: 'init', requestId });
+    expect((await pool.encodePngBatch({ ...update, jobId: crypto.randomUUID() })).ok).toBe(false);
   } finally { pool.dispose(); }
 });
 
