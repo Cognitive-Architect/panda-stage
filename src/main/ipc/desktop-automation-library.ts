@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
-import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource } from '../../shared/fla-library-api';
+import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource, type LibraryScanCoverage } from '../../shared/fla-library-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
@@ -183,18 +183,24 @@ function availabilityReason(availability: WindowsFileAvailability) {
 
 export type SymbolSource = { root: string; relativePath: string; sourcePath: string; sourceVersion: string; archiveEntry?: string };
 export type SymbolRow = StageSymbol | LibrarySymbol;
+export type LibrarySourceEvidence = { visualObserved: boolean; recognized: boolean; actorTrialRecorded: boolean };
+type CoverageSource = { state: 'parsed' | 'partial' | 'parseFailed' | 'unavailable'; sources: SymbolSource[] };
+type ReadSourceEvidence = (source: SymbolSource, deadline: number) => LibrarySourceEvidence | undefined;
 export async function searchDesktopLibrary(
   command: Search,
   signal: AbortSignal,
   directoryIndex = inMemoryDirectoryIndex,
   visitSymbols?: (source: SymbolSource, rows: readonly SymbolRow[]) => void,
   profileFiles?: ReadonlySet<string>,
+  readSourceEvidence?: ReadSourceEvidence,
+  deferCoverage?: (read: () => LibraryScanCoverage) => void,
 ): Promise<DesktopAutomationResult> {
   const diagnostics: Diagnostic[] = [];
   let diagnosticCount = 0;
   const report = (item: Diagnostic) => {
     diagnosticCount++;
     if (diagnostics.length < 100) diagnostics.push(item);
+    if (['ROOT_UNAVAILABLE', 'ENTRY_UNAVAILABLE', 'DOWNLOAD_PENDING', 'ZIP_UNAVAILABLE', 'ZIP_INCOMPLETE', 'ZIP_NESTED_UNSUPPORTED'].includes(item.code)) unknownScope = true;
   };
   if (command.queries && (new Set(command.queries.map(query => query.id)).size !== command.queries.length ||
     [command.search, command.extensions, command.offset, command.limit].some(value => value !== undefined))) {
@@ -219,6 +225,19 @@ export async function searchDesktopLibrary(
   const fileOffset = command.fileOffset ?? 0;
   const scan = { fileOffset, filesScanned: 0, reusedFiles: 0, nextFileOffset: null as number | null };
   let fileIndex = 0;
+  const covered = new Map<string, CoverageSource>();
+  let unknownScope = false;
+  const coverageKey = (sourcePath: string, archiveEntry?: string) =>
+    JSON.stringify([sourcePath, archiveEntry ?? null]);
+  const updateCoverage = (key: string, state: CoverageSource['state'], source?: SymbolSource) => {
+    if (!stage) return;
+    const previous = covered.get(key);
+    const sources = previous?.sources ?? [];
+    if (!source) sources.length = 0;
+    else if (previous?.sources.some(row => row.sourceVersion !== source.sourceVersion)) sources.length = 0;
+    if (source && !sources.some(row => row.root === source.root)) sources.push(source);
+    covered.set(key, { state, sources });
+  };
   const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
     code: /^#([a-f0-9]{8})$/iu.exec(query.search?.trim() ?? '')?.[1]?.toUpperCase(),
     id: query.id, query: fold(query.search ?? ''), exactQuery: (query.search ?? '').normalize('NFC').trim(), symbolMatches: stageSymbolMatcher(query.search ?? ''), offset: query.offset ?? 0,
@@ -257,6 +276,8 @@ export async function searchDesktopLibrary(
         matchesFormat(group) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
+      const key = coverageKey(sourcePath, member?.archiveEntry);
+      if (!covered.has(key)) updateCoverage(key, 'unavailable');
       let stats, sourceVersion, availability: WindowsFileAvailability;
       try {
         const checked = await (metadata ?? checkedFile(root, sourcePath, signal));
@@ -266,6 +287,7 @@ export async function searchDesktopLibrary(
         if (stage && unavailable) {
           // The internal names are still unknown. Even when the filename
           // does not match, this source could contain a matching symbol.
+          updateCoverage(key, 'unavailable');
           report({ root, relativePath, code: unavailable, sourceVersion: selectedSourceVersion(stats) });
           continue;
         }
@@ -273,6 +295,7 @@ export async function searchDesktopLibrary(
         sourceVersion = member?.sourceVersion ??
           (extension === 'xfl' && !unavailable ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats));
       } catch {
+        updateCoverage(key, 'unavailable');
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
@@ -291,14 +314,17 @@ export async function searchDesktopLibrary(
           kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } : { status: 'unverified', next: 'library.preview' },
         ...(availability === 'cloud-only' && { nextCommand: { name: 'library.preview', params: { mode: 'retrieve',
           candidates: [{ root, relativePath, expectedSource: sourceVersion }] } } }) };
+      const evidenceSource: SymbolSource = { root, relativePath, sourcePath, sourceVersion, ...archive };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       let legacyVersion: string | undefined;
       const scenes: StageScene[] | undefined = sceneScope ? [] : undefined;
       if (scenes) {
         try {
-          await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, false, member?.sourceVersion, scenes);
+          const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, false, member?.sourceVersion, scenes);
+          updateCoverage(key, result.incomplete ? 'partial' : 'parsed', evidenceSource);
         } catch (error) {
           signal.throwIfAborted();
+          updateCoverage(key, 'parseFailed', evidenceSource);
           report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
           continue;
         }
@@ -315,16 +341,18 @@ export async function searchDesktopLibrary(
           const codes = onlyCodes ? entry.codes(legacyVersion) : undefined;
           if (codes !== undefined && !eligible.some(group => codes.includes(group.code!))) {
             scan.reusedFiles++;
+            updateCoverage(key, 'parsed', evidenceSource);
             continue;
           }
           const filter = !command.exactName && !visitSymbols && eligible.every(group => group.query && !group.code);
           symbols = entry.read(filter ? names => eligible.some(group => group.symbolMatches.maybeIn(names)) : undefined);
-          if (symbols) scan.reusedFiles++;
+          if (symbols) { scan.reusedFiles++; updateCoverage(key, 'parsed', evidenceSource); }
           else {
             const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep, member?.sourceVersion);
             if (result.incomplete) report({ root, relativePath, ...archive, code: 'FLA_LIBRARY_INCOMPLETE' });
             else entry.write(result.rows);
             symbols = result.rows;
+            updateCoverage(key, result.incomplete ? 'partial' : 'parsed', evidenceSource);
           }
           if (onlyCodes && codes === undefined) {
             // Build once on the first short-label lookup. Regular name
@@ -335,6 +363,7 @@ export async function searchDesktopLibrary(
           }
         } catch (error) {
           signal.throwIfAborted();
+          updateCoverage(key, 'parseFailed', evidenceSource);
           report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
           continue;
         }
@@ -398,10 +427,33 @@ export async function searchDesktopLibrary(
   signal.throwIfAborted();
   await directoryIndex.flush();
   signal.throwIfAborted();
+  // Freeze the already walked window and its metadata identities. A caller
+  // that still has awaited work (combined visual search or continuity query)
+  // can defer the private evidence lookup until its final publication. No
+  // second traversal/parse, and neither stale permission nor stale source
+  // metadata can authorize the receipt lookup.
+  function readCoverage(includeEvidence: boolean): LibraryScanCoverage {
+    const coverage: LibraryScanCoverage = { unit: 'source-window', discovered: covered.size, parsed: 0, partial: 0,
+      parseFailed: 0, unavailable: 0, visualObserved: 0, recognized: 0, actorTrialRecorded: 0, evidenceUnknown: 0,
+      outsideWindow: fileOffset || scan.nextFileOffset !== null || unknownScope ? 'unknown' : 'none',
+      evidenceBasis: 'retained-version-records', currentActorVerification: 'not-measured' };
+    for (const row of covered.values()) {
+      coverage[row.state]++;
+      const evidence = row.sources.map(source =>
+        includeEvidence && performance.now() < deadline ? readSourceEvidence?.(source, deadline) : undefined);
+      if (!evidence.length || evidence.some(value => !value)) coverage.evidenceUnknown++;
+      if (evidence.some(value => value?.visualObserved)) coverage.visualObserved++;
+      if (evidence.some(value => value?.recognized)) coverage.recognized++;
+      if (evidence.some(value => value?.actorTrialRecorded)) coverage.actorTrialRecorded++;
+    }
+    return coverage;
+  }
+  if (stage && deferCoverage) deferCoverage(() => readCoverage(true));
+  const coverage = stage ? readCoverage(!deferCoverage) : undefined;
   const { candidates, nextOffset } = groups[0]!;
   const offerScenes = command.file && stage && !sceneScope && !command.queries && !command.search?.trim() &&
     !fileOffset && !command.offset && !candidates.length && scan.filesScanned && scan.nextFileOffset === null;
-  return { ok: true, data: { ...(stage ? { scan } : {}),
+  return { ok: true, data: { ...(stage ? { scan, coverage } : {}),
     ...(offerScenes ? { nextCommand: { name: 'library.search', params: {
       roots: command.roots, file: command.file, scope: 'fla-scenes',
     } } } : {}), ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
@@ -468,6 +520,9 @@ export async function searchDesktopLibrary(
           if (checked.availability !== 'local') {
             // An unavailable outer ZIP could contain an FLA. Preserve it as
             // one potential source in the same staged scan/file window.
+            // Its unenumerated member count must stay unknown even when the
+            // ordinary file cursor reaches the end of the directory.
+            if (stage) unknownScope = true;
             yield { directory, relativePath, name: entry.name, extension: entry.extension, kind: 'fla',
               searchable: entry.searchable, metadata: Promise.resolve(checked) };
             continue;

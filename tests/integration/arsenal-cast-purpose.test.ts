@@ -96,6 +96,40 @@ it('prefers a different author name over a same-name duplicate in a recorded act
   } finally { browser.close(); shelf.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+it('checks retained stage coverage after the final story-context await, not before revocation or source changes', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cast-coverage-')));
+  const index = createDesktopLibraryDirectoryIndex(root), shelf = createArsenalShelf(root, async () => Buffer.from([1]));
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { shelf });
+  try {
+    const file = path.join(root, 'actor.fla'), bytes = await stage(['剑客 蓝衣']);
+    await writeFile(file, bytes);
+    const page = await browser.read(root, { kind: 'search', search: '剑客' });
+    if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing source');
+    const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
+      () => ({ ...page.items[0]!, sourcePath: file, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
+        frameCount: 1, frameIndex: 0, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
+    if (kept.kind !== 'shelf') throw Error('Missing retained card');
+    await shelf.run(root, { type: 'edit', id: kept.items[0]!.id, expected: { actor: null }, change: { actor: '剑客' } }, 'director');
+    const cmd = DesktopLibraryCommandSchema.parse({ name: 'library.cast', roots: [root],
+      continuityContext: { seriesId: 'story', episodeId: 'ep', openingShotId: randomUUID(), storyTime: 200 },
+      roles: [{ id: 'lead', must: ['剑客'], purpose: 'continue', continuityIdentityId: 'hero' }] });
+    if (cmd.name !== 'library.cast') throw Error('Wrong command');
+    const run = (duringFinal: () => Promise<void>) => {
+      let calls = 0;
+      return castDesktopLibrary(cmd, new AbortController().signal, index, shelf, undefined, async () => {
+        if (++calls === 2) await duringFinal();
+        return { ok: true, data: { storyEvidenceToken: '1'.repeat(64), boundIdentityIds: ['hero'], facts: [], nextOffset: null } };
+      });
+    };
+    expect(await run(async () => {})).toMatchObject({ ok: true, data: { stageCoverage: { discovered: 1, visualObserved: 1, recognized: 1, evidenceUnknown: 0 } } });
+    expect(await run(async () => { await shelf.setAgentPreview(root, false); })).toMatchObject({
+      ok: true, data: { stageCoverage: { visualObserved: 0, recognized: 0, evidenceUnknown: 1 } } });
+    await shelf.setAgentPreview(root, true);
+    expect(await run(async () => { await writeFile(file, await stage(['剑客 不同版本'])); })).toMatchObject({
+      ok: true, data: { stageCoverage: { visualObserved: 0, recognized: 0, evidenceUnknown: 1 } } });
+  } finally { browser.close(); index.close(); shelf.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 it('uses real saved series story declarations and explicit prior time for weak name hints without certifying asset state or removing exceptions', async () => {
   const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cast-series-')));
   const root = path.join(folder, 'episode.pandastage'), index = createDesktopLibraryDirectoryIndex(folder);

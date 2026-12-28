@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import type { DesktopSeriesCommand } from '../../shared/desktop-automation-series-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
-import { FlaLibrarySymbolSchema, type ArsenalProfile } from '../../shared/fla-library-api';
+import { FlaLibrarySymbolSchema, type ArsenalProfile, type LibraryScanCoverage } from '../../shared/fla-library-api';
 import { actorKey, type ArsenalShelf } from './arsenal-shelf';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
 import { librarySymbolCode, searchDesktopLibrary, type SymbolRow, type SymbolSource } from './desktop-automation-library';
@@ -292,6 +292,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
       }
     }
   }
+  const deferred: { read?: () => LibraryScanCoverage } = {};
   const search = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
     file: command.file, scope: command.scope ?? 'fla-stage', fileOffset: command.fileOffset, fileLimit: command.fileLimit },
   signal, directoryIndex, (source, rows) => {
@@ -309,10 +310,11 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
       assigned.set(key, peers);
     }
     rank(automatic);
-  }, profileFiles);
+  }, profileFiles, shelf ? (source, deadline) => shelf.sourceEvidence(source, profileFiles ? 'director' : 'agent', deadline) : undefined,
+  read => { deferred.read = read; });
   for (const members of assigned.values()) rank(members);
   if (!search.ok) return search;
-  const { scan, diagnosticCount, diagnostics } = search.data;
+  const { scan, diagnosticCount, diagnostics, coverage: stageCoverage } = search.data;
   const partial = !!command.fileOffset || (scan as { nextFileOffset: number | null }).nextFileOffset !== null || !!diagnosticCount;
   const finalContext = context ? await castContext(command, query, signal) : undefined;
   // Names may have taken seconds to scan. Validate both declared story-time
@@ -326,7 +328,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   }
   signal.throwIfAborted();
   return { ok: true, data: {
-    scan, symbolsScanned, diagnosticCount, diagnostics, scope: command.scope ?? 'fla-stage',
+    scan, symbolsScanned, diagnosticCount, diagnostics, stageCoverage: deferred.read?.() ?? stageCoverage, scope: command.scope ?? 'fla-stage',
     coverage: { names: partial ? 'partial' : 'scanned', visual: 'unverified', performance: 'unverified' },
     ...(finalContext ? { storyContext: finalContext, continuityEvidence: 'declared-facts-and-author-name-hints-only' } : {}),
     roles: roles.map(({ role, groupCount, groups }) => ({

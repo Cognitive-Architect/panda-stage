@@ -23,6 +23,7 @@ import * as windowsVolume from '../../src/main/services/windows-volume';
 import * as selectedVersions from '../../src/main/services/selected-source-version';
 import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -1784,7 +1785,7 @@ it('carries the full library path from stage search through inspection to an ind
   }
 });
 
-async function rehearsalFixture(duration: number, verifyProject?: ArsenalProjectVerifier) {
+async function rehearsalFixture(duration: number, verifyProject?: ArsenalProjectVerifier, thumbnail?: (png: string) => Promise<Buffer>) {
   const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-play-'));
   const zip = await JSZip.loadAsync(await twoActors());
   const tile = 'LIBRARY/甲/背面.xml';
@@ -1809,7 +1810,7 @@ async function rehearsalFixture(duration: number, verifyProject?: ArsenalProject
     store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
   });
   const start = vi.spyOn(jobs, 'startSequence');
-  const shelf = createArsenalShelf(dir, undefined, undefined, verifyProject);
+  const shelf = createArsenalShelf(dir, thumbnail, undefined, verifyProject);
   const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
   return { dir, jobs, browser, shelf, start, pngBytes, fail: (value: boolean) => { fail = value; },
     pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
@@ -2010,6 +2011,67 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
       expect(await readFile(path.join(work.root, 'assets', 'actor.svg'))).toEqual(work.art);
     }
   } finally { await close(); }
+});
+
+it('reports separate discovery, parsing, retained recognition and native trial coverage by source window across reopen', async () => {
+  const { dir, browser, shelf, jobs, close } = await rehearsalFixture(3, undefined, async png => Buffer.from(png, 'base64'));
+  const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async (file, signal) => {
+    signal?.throwIfAborted();
+    return ['cloud.fla', 'cloud.zip'].includes(path.basename(file)) ? 'cloud-only' : 'local';
+  });
+  const index = createDesktopLibraryDirectoryIndex(dir);
+  let reopened: ReturnType<typeof createArsenalShelf> | undefined;
+  let nextBrowser: ReturnType<typeof createFlaSymbolBrowser> | undefined;
+  try {
+    for (const file of ['seen.fla', 'unseen.fla', 'cloud.fla'])
+      await writeFile(path.join(dir, file), await twoActors());
+    await writeFile(path.join(dir, 'broken.fla'), Buffer.from('not a FLA'));
+    const select = async (file: string) => {
+      const page = await browser.read(dir, { kind: 'search', search: '甲', file });
+      if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing fixture source');
+      const { relativePath, sourceVersion, libraryItemName } = page.items[0];
+      const item = await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName });
+      if (item?.kind !== 'preview') throw Error('Missing native preview');
+      const selection = { jobId: item.jobId, previewId: item.previewId };
+      const kept = await browser.read(dir, { kind: 'shelf', action: { type: 'keep', ...selection } });
+      if (kept?.kind !== 'shelf') throw Error('Missing retained card');
+      return { selection, card: kept.items[0]! };
+    };
+    const trial = await select('trial.fla');
+    await browser.read(dir, { kind: 'shelf', action: { type: 'edit', id: trial.card.id,
+      expected: { actor: null }, change: { actor: '甲' }, actorReason: '导演手工确认' } });
+    expect(await browser.read(dir, { kind: 'rehearse', ...trial.selection, clip: { startFrameIndex: 0, endFrameIndex: 1 } }))
+      .toMatchObject({ kind: 'rehearsal', receipt: 'recorded' });
+    await select('seen.fla');
+    const first = await browser.read(dir, { kind: 'search', search: '' });
+    const expected = { unit: 'source-window', discovered: 5, parsed: 3, parseFailed: 1, partial: 0, unavailable: 1,
+      visualObserved: 2, recognized: 1, actorTrialRecorded: 1, evidenceUnknown: 1, outsideWindow: 'none',
+      evidenceBasis: 'retained-version-records', currentActorVerification: 'not-measured' };
+    expect(FlaLibraryResultSchema.parse(first)).toMatchObject({ kind: 'page', coverage: expected });
+    expect(await browser.read(dir, { kind: 'search', search: '', cursor: { fileOffset: 0, fileLimit: 1 } }))
+      .toMatchObject({ coverage: { discovered: 1, outsideWindow: 'unknown' } });
+    // Repeating a symbol page never increases the source window denominator.
+    expect(await browser.read(dir, { kind: 'search', search: '', cursor: { fileOffset: 0, fileLimit: 5, offset: 1 } }))
+      .toMatchObject({ coverage: expected, scanned: 0 });
+    shelf.close();
+    reopened = createArsenalShelf(dir);
+    nextBrowser = createFlaSymbolBrowser(() => jobs, undefined, index, { shelf: reopened });
+    expect(await nextBrowser.read(dir, { kind: 'search', search: '' })).toMatchObject({ coverage: expected });
+    const scan = () => searchDesktopLibrary({ name: 'library.search', roots: [dir], scope: 'fla-stage', limit: 100 },
+      new AbortController().signal, index, undefined, undefined, source => reopened!.sourceEvidence(source, 'agent'));
+    expect(await scan()).toMatchObject({ ok: true, data: { coverage: expected } });
+    await reopened.setAgentPreview(dir, false);
+    expect(await scan()).toMatchObject({ ok: true, data: { coverage: { visualObserved: 0, recognized: 0, actorTrialRecorded: 0, evidenceUnknown: 5 } } });
+    await reopened.setAgentPreview(dir, true);
+    await writeFile(path.join(dir, 'trial.fla'), await twoActors());
+    expect(await nextBrowser.read(dir, { kind: 'search', search: '' })).toMatchObject({
+      coverage: { ...expected, visualObserved: 1, recognized: 0, actorTrialRecorded: 0 } });
+    // A whole remote archive may have an unknown number of members;
+    // reaching the end of the directory cannot establish complete discovery.
+    await writeFile(path.join(dir, 'cloud.zip'), Buffer.from('placeholder'));
+    expect(await nextBrowser.read(dir, { kind: 'search', search: '' })).toMatchObject({
+      coverage: { discovered: 6, parsed: 3, unavailable: 2, outsideWindow: 'unknown' } });
+  } finally { nextBrowser?.close(); reopened?.close(); index.close(); availability.mockRestore(); await close(); }
 });
 
 it('records native actor trial success and failure and preserves the old evidence without inheriting it', async () => {

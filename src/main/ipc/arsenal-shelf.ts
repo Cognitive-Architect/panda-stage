@@ -2,14 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
+import { ActorTrialRecordSchema, ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { libraryTargetCode, openLibraryRoot, resolveLibrarySource, type SymbolSource, type LibrarySourceEvidence } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
-import { splitSelectedSourceVersion } from '../services/selected-source-version';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
-import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actorTargetKey, actorHistory, appendActorHistory, compareRecordedFrames, keyFor, sameActorSource, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actorTargetKey, actorHistory, appendActorHistory, compareRecordedFrames, keyFor, sameActorSource, sameSymbol, savedDigest, ShelfNotice, symbolExpression, supportsSingleContainerActorProof } from './arsenal-shelf-records';
+import { outerZipVersion } from '../services/fla-library-zip';
 import { runArsenalCollections, literalShelfFilter } from './arsenal-collections';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
@@ -185,6 +186,65 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return !blocks.some(root => !path.relative(root, file) || isLibraryDescendant(root, file)
         || (includeDescendants && isLibraryDescendant(file, root)));
     } catch { return false; }
+  }
+
+  /** Bounded, read-only receipt lookup for an already walked source. Never
+   * hash/open a media leaf or infer actor identity from a similar name. */
+  function sourceEvidence(source: SymbolSource, enteredBy: 'agent' | 'director', deadline = performance.now() + 100): LibrarySourceEvidence | undefined {
+    const { root, relativePath, sourcePath, sourceVersion, archiveEntry } = source;
+    try {
+      if (performance.now() >= deadline || !isLibraryDescendant(root, sourcePath) || !supportsSingleContainerActorProof(source) ||
+          (enteredBy === 'agent' && [root, sourcePath].some(file => !mayPreview(file) || !access.canOperateLexical(file, 2))) ||
+          !matchesSelectedSourceSync(sourcePath, archiveEntry ? outerZipVersion(sourceVersion) : sourceVersion, sourcePath)) return;
+      const evidence = { visualObserved: false, recognized: false, actorTrialRecorded: false };
+      if (!hasStore()) return performance.now() < deadline ? evidence : undefined;
+      // Both existing identity indexes begin with root and the encoded
+      // relative path. Restrict reads to just this source, without loading
+      // cover blobs, other directory records or private annotations.
+      const prefix = JSON.stringify([relativePath]).slice(0, -1);
+      const start = prefix + ',', end = prefix + '-';
+      const db = database();
+      const actorGroups = new Map<string, Set<string>>();
+      const rowLimit = 256;
+      let checked = 0;
+      const cards = db.prepare('SELECT identity,card,length(image) AS imageBytes FROM choices WHERE root=? AND identity>=? AND identity<? LIMIT ?')
+        .iterate(root, start, end, rowLimit + 1);
+      for (const row of cards) {
+        if (++checked > rowLimit || performance.now() >= deadline) return;
+        const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+        if (card.candidate.relativePath !== relativePath || card.candidate.archiveEntry !== archiveEntry ||
+            card.candidate.sourceVersion !== sourceVersion) continue;
+        const digest = savedDigest(card, String(row.identity));
+        if (digest && Number(row.imageBytes)) evidence.visualObserved = true;
+        if (card.candidate.sourceTimelineIndex !== undefined) continue;
+        const key = actorTargetKey(card.candidate);
+        const group = actorGroups.get(key) ?? new Set<string>();
+        group.add(JSON.stringify([digest ?? null, card.actor ?? null]));
+        actorGroups.set(key, group);
+      }
+      // Multiple frames must agree about the assigned actor and byte identity.
+      evidence.recognized = [...actorGroups.values()].some(group => {
+        if (group.size !== 1) return false;
+        const [digest, actor] = JSON.parse(group.values().next().value!);
+        return typeof digest === 'string' && typeof actor === 'string';
+      });
+      if (performance.now() >= deadline) return;
+      const trials = db.prepare('SELECT record FROM actor_trials WHERE root=? AND source_key>=? AND source_key<? LIMIT ?')
+        .iterate(root, start, end, rowLimit - checked + 1);
+      for (const row of trials) {
+        if (++checked > rowLimit || performance.now() >= deadline) return;
+        const trial = ActorTrialRecordSchema.parse(JSON.parse(String(row.record)));
+        if (trial.source.relativePath !== relativePath || trial.source.archiveEntry !== archiveEntry ||
+            trial.source.sourceVersion !== sourceVersion || trial.importedFrom || trial.outcome !== 'rendered') continue;
+        evidence.actorTrialRecorded = true;
+        evidence.visualObserved = true;
+        break;
+      }
+      return performance.now() < deadline ? evidence : undefined;
+    } catch {
+      // Missing/malformed private evidence is not absence of verification.
+      return undefined;
+    }
   }
 
   function actors(root: string) {
@@ -562,7 +622,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
             covers && !mayPreviewPath(file, subtree, true))
           throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
       } : undefined);
-  return { ...access, run, actors, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>

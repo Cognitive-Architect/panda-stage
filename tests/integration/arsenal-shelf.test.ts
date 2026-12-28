@@ -1,12 +1,45 @@
-import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, lstat, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { HashService } from '../../src/main/services/HashService';
 import { resolveLibrarySource } from '../../src/main/ipc/desktop-automation-library';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
+import { keyFor } from '../../src/main/ipc/arsenal-shelf-records';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+
+it('leaves oversized or deadline-exhausted retained source evidence explicitly unknown without another scan', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-coverage-budget-')));
+  const file = path.join(root, 'actor.fla'), bytes = Buffer.from('source');
+  let shelf = createArsenalShelf(root, async png => Buffer.from(png, 'base64'));
+  try {
+    await writeFile(file, bytes);
+    const sourceVersion = selectedSourceVersion(await lstat(file, { bigint: true }));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const source = { root, relativePath: 'actor.fla', sourcePath: file, sourceVersion };
+    const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () =>
+      ({ sourcePath: file, sourceVersion, sourceDigest: digest, libraryItemName: '演员', code: '12345678',
+        frameCount: 300, frameIndex: 0, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
+    if (kept.kind !== 'shelf') throw Error('Missing retained record');
+    expect(shelf.sourceEvidence(source, 'director', performance.now() + 1000)).toMatchObject({ visualObserved: true });
+    expect(shelf.sourceEvidence(source, 'director', performance.now() - 1)).toBeUndefined();
+    shelf.close();
+    // Simulate a long existing local observation history, not 257 new
+    // expensive parser runs. The count query must remain bounded.
+    const db = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(root, 'arsenal-choices-v1.sqlite'));
+    try {
+      const insert = db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
+      for (let frameIndex = 1; frameIndex <= 256; frameIndex++) {
+        const card = { ...kept.items[0]!, id: randomUUID(), frameIndex };
+        insert.run(card.id, root, keyFor(card.candidate, frameIndex, digest), JSON.stringify(card), Buffer.from([1]));
+      }
+    } finally { db.close(); }
+    shelf = createArsenalShelf(root);
+    expect(shelf.sourceEvidence(source, 'director', performance.now() + 1000)).toBeUndefined();
+  } finally { shelf.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 it('passes the inspected frame between agent and director, preserves separate feedback and keeps the library untouched', async () => {
   const profile = await mkdtemp(path.join(tmpdir(), 'panda-shelf-'));

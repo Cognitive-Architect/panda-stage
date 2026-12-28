@@ -20,11 +20,15 @@ it('shows exact duplicate originals before the independent visual alternatives a
     if (request.kind !== 'fla-symbols') throw Error('Unexpected operation.');
     const op = request.operation;
     if (op.kind === 'search') return { status: 'fla-symbols', result: { kind: 'page',
-      items: op.exactName ? exact : [], next: null, scanned: 2, skipped: 0 } };
+      items: op.exactName ? exact : [], next: null, scanned: 2, skipped: 0,
+      ...(op.exactName && { coverage: { unit: 'source-window', discovered: 3, parsed: 2, partial: 0, parseFailed: 1, unavailable: 0,
+        visualObserved: 1, recognized: 1, actorTrialRecorded: 0, evidenceUnknown: 0, outsideWindow: 'unknown',
+        evidenceBasis: 'retained-version-records', currentActorVerification: 'not-measured' } }) } };
     if (op.kind === 'visual') {
       await waiting;
       return { status: 'fla-symbols', result: { kind: 'pictures', items: [alternative], method: 'color-layout',
-        limitations: ['TEXT_MODEL_UNAVAILABLE'], scanned: 1, skipped: 0, next: null } };
+        limitations: ['TEXT_MODEL_UNAVAILABLE'], scanned: 1, skipped: 0, next: null,
+        visualProgress: { unit: 'picture-window', discovered: 2, compared: 1, semanticCompared: 0, notCompared: 1, verificationUnknown: 0, outsideWindow: 'none' } } };
     }
     return { status: 'fla-symbols', result: null };
   });
@@ -52,11 +56,15 @@ it('shows exact duplicate originals before the independent visual alternatives a
     expect(button('甲/背面')?.title).toContain('机甲/甲.fla');
     expect(button('乙/背面')?.title).toContain('机甲/乙.fla');
     expect(button('相似.png')).toBeUndefined();
+    expect(host.textContent).toContain('本窗口已发现 3 · 已解析 2');
+    expect(host.textContent).toContain('有留存画面 1 · 有演员归认记录 1 · 有原生试演成功记录 0');
+    expect(host.textContent).toContain('窗口外范围待查');
     expect(library).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
       operation: { kind: 'visual', text: '机甲战士', pathFilter: '机甲/' } });
     await act(async () => release());
     expect(host.textContent).toContain('相似图片（独立方案）');
     expect(host.textContent).toContain('未使用文本模型');
+    expect(host.textContent).toContain('已发现 2 · 已比图 1 · 文本识图 0 · 待核对 1');
     expect(button('相似.png')).toBeTruthy();
     expect(library.mock.calls.some(([call]) => call.kind === 'fla-symbols' && call.operation.kind === 'inspect')).toBe(false);
     await act(async () => button('相似.png')!.click());

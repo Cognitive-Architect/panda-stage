@@ -137,6 +137,7 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, onRetriev
         (page.textModelVersion ? ' · 文本：' + page.textModelVersion : '') : undefined}>
       {page.aspect && page.aspect !== 'appearance' && focusNames[page.aspect] + ' · '}
       {methods[page.method]}{page.limitations?.map(reason => ' · ' + methodLimits[reason])} · {page.items.length} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+      {page.visualProgress && <small title="本窗口去重比较数量，非演员身份验证。"> · 已发现 {page.visualProgress.discovered} · 已比图 {page.visualProgress.compared} · 文本识图 {page.visualProgress.semanticCompared} · 待核对 {page.visualProgress.notCompared}{page.visualProgress.verificationUnknown > 0 && ' · 复核未完 ' + page.visualProgress.verificationUnknown}{page.visualProgress.outsideWindow === 'unknown' && ' · 窗口外待查'}</small>}
     </div>}
     {!!page.partSuggestions?.length && <div className="arsenal-method" role="group" aria-label="独立分项组合建议">
       <strong>本次扫描窗口的分项建议 · 尚未组合成品，不判定完整匹配</strong>

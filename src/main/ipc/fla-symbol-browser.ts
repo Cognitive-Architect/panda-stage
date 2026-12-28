@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryScanCoverageSchema, LibraryVisualProgressSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -33,7 +33,7 @@ const Page = z.object({
     symbol: FlaLibrarySymbolSchema.optional(),
     scene: z.object({ name: z.string(), sourceTimelineIndex: z.int().nonnegative() }).optional(),
   })),
-  nextOffset: z.int().nullable(), diagnosticCount: z.int(),
+  nextOffset: z.int().nullable(), diagnosticCount: z.int(), coverage: LibraryScanCoverageSchema.optional(),
   diagnostics: z.array(z.object({ relativePath: z.string().optional(), code: z.string(), sourceVersion: z.string().optional() })).optional(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
@@ -55,6 +55,7 @@ const Pictures = z.object({
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
   limitations: z.array(LibraryVisualLimitationSchema).optional(),
+  visualProgress: LibraryVisualProgressSchema.optional(),
   partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
   scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
@@ -79,7 +80,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
         expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect, access)
     : await visual.browse(directory, fileOffset, signal);
-  const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount, visualProgress } = Pictures.parse(data(result));
   const key = ({ relativePath, sourceVersion }: { relativePath: string; sourceVersion: string }) => JSON.stringify([relativePath, sourceVersion]);
   const items = [];
   for (const { root, ...candidate } of candidates) {
@@ -103,7 +104,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
   const visibleItems = current ? items.filter(item => current.has(key(item))) : items;
   return { kind: 'pictures', method: method ?? 'browse',
     ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
-    ...(visibleParts ? { partSuggestions: visibleParts } : {}), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
+    ...(visibleParts ? { partSuggestions: visibleParts } : {}), ...(visualProgress && !current && { visualProgress }), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
 }
@@ -389,14 +390,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
           scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
-          search: operation.search, file: operation.file, pathFilter: operation.pathFilter, exactName: operation.exactName, limit: 24, ...operation.cursor }, signal, index)));
+          search: operation.search, file: operation.file, pathFilter: operation.pathFilter, exactName: operation.exactName, limit: 24, ...operation.cursor }, signal, index, undefined, undefined,
+          pictures.shelf ? (source, deadline) => pictures.shelf!.sourceEvidence(source, 'director', deadline) : undefined)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         const pendingSources = page.diagnostics?.flatMap(row => ['CLOUD_SOURCE_PENDING', 'SOURCE_AVAILABILITY_UNKNOWN'].includes(row.code) && row.relativePath && row.sourceVersion
           ? [{ relativePath: row.relativePath, sourceVersion: row.sourceVersion,
             availability: row.code === 'CLOUD_SOURCE_PENDING' ? 'cloud-only' as const : 'unknown' as const }] : []);
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
-          ...(pendingSources?.length && { pendingSources }),
+          ...(pendingSources?.length && { pendingSources }), ...(page.coverage && { coverage: page.coverage }),
           items: page.candidates.map(({ symbol, scene, ...file }) => {
             if (symbol) return { ...file, ...symbol };
             if (!scene) throw Error('找不到场景。');

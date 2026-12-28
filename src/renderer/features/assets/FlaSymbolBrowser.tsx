@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
-import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect } from '../../../shared/fla-library-api';
+import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect, LibraryScanCoverage } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
@@ -162,6 +162,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [pendingSources, setPendingSources] = useState<(Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'> & { availability?: 'cloud-only' | 'unknown' })[]>([]);
   const [next, setNext] = useState<FlaLibraryCursor | null>(null);
   const [skipped, setSkipped] = useState(0);
+  const [coverage, setCoverage] = useState<LibraryScanCoverage>();
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
   const [paired, setPaired] = useState<Companion>();
@@ -394,6 +395,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       setItems([]);
       setPendingSources([]);
       setSkipped(0);
+      setCoverage(undefined);
       if (results.current) results.current.scrollTop = 0;
     }
     setSelected(undefined);
@@ -409,6 +411,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
+        setCoverage(page.coverage);
         setNext(page.next);
         if (page.pendingSources?.length) setPendingSources(previous =>
           [...new Map([...previous, ...page.pendingSources!].map(row => [row.relativePath, row])).values()]);
@@ -427,6 +430,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         setScenes(true);
         setDeep(false);
         setSkipped(0);
+        setCoverage(undefined);
         lastSearch.current = { phrase, deep: false, scenes: true };
       }
       if (hybrid && !cursor && id === generation.current) await loadSimilar(hybrid, id);
@@ -924,9 +928,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             title={item.relativePath} disabled={!!activity || locked} onClick={() => void retrieve(item)}>
             取回云端素材（内名待查） · {leaf(item.relativePath)}
           </Button>)}
-        {!activity && !items.length && !pendingSources.length && !error && <span>{hybridResult && next ? '本窗口没有原名命中，仍有未查来源' : hybridResult ? (lastSearch.current.phrase.trim() ? '没有原名命中' : '未指定原名') : scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {!activity && !items.length && !pendingSources.length && !error && <span>{next || (coverage && (coverage.outsideWindow === 'unknown' || coverage.partial || coverage.parseFailed || coverage.unavailable)) ? '本窗口没有命中，仍有未查或未能读取的来源' : hybridResult ? (lastSearch.current.phrase.trim() ? '没有原名命中' : '未指定原名') : scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {coverage && <small title="本次来源窗口，按原件或 ZIP 成员去重；留存证据仅匹配记录版本，未重新验证媒体字节，非整库识图或验片。">
+          本窗口已发现 {coverage.discovered} · 已解析 {coverage.parsed} · 解析未全 {coverage.partial} · 解析失败 {coverage.parseFailed} · 未能读取 {coverage.unavailable}
+          <br />有留存画面 {coverage.visualObserved} · 有演员归认记录 {coverage.recognized} · 有原生试演成功记录 {coverage.actorTrialRecorded}
+          {coverage.evidenceUnknown > 0 && ` · ${coverage.evidenceUnknown} 项证据待核对`}
+          {coverage.outsideWindow === 'unknown' && ' · 窗口外范围待查'}
+        </small>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
-        {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
+        {skipped > 0 && <small>{coverage ? '累计读取提示 ' + skipped + ' 条' : '有 ' + skipped + ' 项未能读取'}</small>}
         {hybridResult && (hybridResult.text || hybridResult.reference) && <section aria-label="单列相似图片">
           <strong>相似图片（独立方案）</strong>
           {similarGallery ? <FlaPictureGrid page={similarGallery} invoke={invoke} view={{ ...view, size: Math.min(view.size, 104) }}

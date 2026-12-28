@@ -75,6 +75,25 @@ const Candidate = z.strictObject({
   companions: z.array(z.strictObject(FileIdentity)).optional(),
   ...CandidateIdentity, ...FlaLibrarySymbolSchema.shape, code: z.string().regex(/^[A-F0-9]{8}$/u),
 });
+// Counts refer to unique source containers (or ZIP members) within this
+// returned name-scan window, not its matching symbols or the whole library.
+// Retained evidence belongs to the recorded version; no new media hashing or
+// recognition is requested by browsing.
+export const LibraryScanCoverageSchema = z.strictObject({
+  unit: z.literal('source-window'),
+  discovered: z.int().nonnegative(), parsed: z.int().nonnegative(),
+  partial: z.int().nonnegative(), parseFailed: z.int().nonnegative(), unavailable: z.int().nonnegative(),
+  visualObserved: z.int().nonnegative(), recognized: z.int().nonnegative(), actorTrialRecorded: z.int().nonnegative(),
+  evidenceUnknown: z.int().nonnegative(), outsideWindow: z.enum(['none', 'unknown']),
+  evidenceBasis: z.literal('retained-version-records'), currentActorVerification: z.literal('not-measured'),
+});
+export type LibraryScanCoverage = z.infer<typeof LibraryScanCoverageSchema>;
+export const LibraryVisualProgressSchema = z.strictObject({
+  unit: z.literal('picture-window'), discovered: z.int().nonnegative(), compared: z.int().nonnegative(),
+  semanticCompared: z.int().nonnegative(), notCompared: z.int().nonnegative(), verificationUnknown: z.int().nonnegative(),
+  outsideWindow: z.enum(['none', 'unknown']),
+});
+
 const Cursor = z.strictObject({
   fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
 });
@@ -487,7 +506,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
     limitations: z.array(LibraryVisualLimitationSchema).optional(),
     partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
-    items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+    items: z.array(Picture).max(48), visualProgress: LibraryVisualProgressSchema.optional(), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
   z.strictObject({ kind: z.literal('editable-svg'), svg: z.string().min(1).max(1_000_000), sourceVersion: FileIdentity.sourceVersion }),
@@ -495,7 +514,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalInspectionHandoffSchema,
   z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistoryCheckSchema).max(112) }),
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
-    skipped: z.int().nonnegative(), next: Cursor.nullable() }),
+    skipped: z.int().nonnegative(), next: Cursor.nullable(), coverage: LibraryScanCoverageSchema.optional() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),

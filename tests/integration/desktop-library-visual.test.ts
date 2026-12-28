@@ -54,6 +54,7 @@ it('previews and ranks mislabeled WebP covers without promising direct import of
     expect(generate).toHaveBeenCalledTimes(1);
     const result = await engine.search({ name: 'library.visual', roots: [root], references: [candidate] }, signal);
     expect(result).toMatchObject({ data: { scan: { filesScanned: 3, unreadable: 1 },
+      visualProgress: { unit: 'picture-window', discovered: 3, compared: 2, semanticCompared: 0, notCompared: 1, verificationUnknown: 0, outsideWindow: 'none' },
       candidates: expect.arrayContaining([expect.objectContaining({ relativePath: 'pose.png' }),
         expect.objectContaining({ relativePath: 'other.webp' })]) } });
     expect(decode).toHaveBeenCalledTimes(2);
@@ -136,6 +137,18 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     expect(await engine.search(frame, signal, pixels, 'composition')).toMatchObject({ data: { framing: 'full' } });
     expect(await engine.search({ ...frame, framing: 'full' }, signal, pixels, 'pose')).toMatchObject({ data: { framing: 'full' } });
     expect(decode).not.toHaveBeenCalled();
+    // Expire only the final progress re-pin budget after normal comparisons.
+    // Existing top results remain usable, and unexplored evidence stays unknown.
+    const flush = index.flush.bind(index), now = performance.now.bind(performance);
+    let expired = false;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + (expired ? 10_000 : 0));
+    const flushSpy = vi.spyOn(index, 'flush').mockImplementationOnce(async () => { await flush(); expired = true; });
+    try {
+      expect(await engine.search(command, signal)).toMatchObject({ ok: true, data: {
+        candidates: [{ relativePath: 'red.png' }, { relativePath: 'blue.png' }],
+        visualProgress: { discovered: 3, compared: 0, semanticCompared: 0, notCompared: 1, verificationUnknown: 2 },
+      } });
+    } finally { clock.mockRestore(); flushSpy.mockRestore(); }
     const cache = await readFile(path.join(root, 'desktop-library-visual-v1.sqlite'));
     expect(cache.includes(Buffer.from('red.png'))).toBe(false);
     await writeFile(path.join(root, 'red.png'), 'now broken');

@@ -2181,10 +2181,13 @@ export async function startDesktopAutomation(options: {
         const result = (async (): Promise<DesktopAutomationResult> => {
           if (command.name === 'library.search') {
             const ordered = { ...command, roots: await libraryShelf.orderRoots(command.roots) };
-            if (!ordered.semantic) return searchDesktopLibrary(ordered, controller.signal, libraryDirectoryIndex);
+            if (!ordered.semantic) return searchDesktopLibrary(ordered, controller.signal, libraryDirectoryIndex, undefined, undefined,
+              (source, deadline) => libraryShelf.sourceEvidence(source, 'agent', deadline));
             const { semantic, ...original } = ordered;
+            const deferred: { read?: () => import('../../shared/fla-library-api').LibraryScanCoverage } = {};
             const exact = original.search?.trim()
-              ? await searchDesktopLibrary({ ...original, exactName: true }, controller.signal, libraryDirectoryIndex)
+              ? await searchDesktopLibrary({ ...original, exactName: true }, controller.signal, libraryDirectoryIndex, undefined, undefined,
+                (source, deadline) => libraryShelf.sourceEvidence(source, 'agent', deadline), read => { deferred.read = read; })
               : { ok: true as const, data: { candidates: [], nextOffset: null, diagnosticCount: 0, diagnostics: [],
                 scan: { fileOffset: 0, filesScanned: 0, reusedFiles: 0, nextFileOffset: null } } };
             if (!exact.ok) return exact;
@@ -2193,7 +2196,7 @@ export async function startDesktopAutomation(options: {
             const similar = await visualSearch.search({ name: 'library.visual', roots: original.roots,
               search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
               .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
-            return { ok: true, data: { ...exact.data, exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
+            return { ok: true, data: { ...exact.data, ...(deferred.read && { coverage: deferred.read() }), exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
           }
           if (command.name === 'library.cast') return castDesktopLibrary({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity);
           if (command.name === 'library.visual') return visualSearch.search({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, undefined, undefined, libraryShelf, jobs);

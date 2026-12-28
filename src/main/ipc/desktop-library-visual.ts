@@ -252,6 +252,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         yield { source: next.value, replay: false };
       }
     }
+    let finalizeVisualProgress: (() => object) | undefined;
     let response: DesktopAutomationResult;
     try {
       response = await attempt(encoder, false);
@@ -323,6 +324,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       if (Array.isArray(response.data.candidates)) response.data.candidates = response.data.candidates.filter(stillCurrent);
       if (!referencesAllowed()) return deniedReference;
     }
+    if (response.ok && finalizeVisualProgress) response.data.visualProgress = finalizeVisualProgress();
     return response;
 
     async function rankExplicitFla(selected: FlaVisualCandidate[], encoder: VisualEncoder, terms: VisualTerm[], evidence: object[],
@@ -471,6 +473,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       const scan = { fileOffset, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0,
         nextFileOffset: null as number | null };
       const best: RankedImage[] = [], limit = command.limit ?? 12;
+      const compared = new Map<string, string>();
       const positiveSources = references.flatMap((ref, index) => ref.avoid ? [] : [referencePaths.get(index)!]);
       const partBest = new Map<number, { row: RankedImage; comparison: LibraryVisualComparison }>();
       const suggestParts = new Set(positiveSources).size > 1;
@@ -531,6 +534,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           if (mayPreview && !mayPreview(candidatePaths.get(file)!)) continue;
           if (cropsReused && result.reused && (!layout || layout.reused)) scan.reusedFiles++;
           const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature, targets);
+          compared.set(file, result.sourceVersion);
           const comparisons = details.map((detail, i) => ({ ...detail, similarity: rank.similarities[i]! }));
           const row = { root, relativePath, sourceVersion: result.sourceVersion, ...rank, comparisons };
           if (suggestParts) for (const comparison of comparisons) {
@@ -586,6 +590,28 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
           : limitations.some(reason => reason.endsWith('VISUAL_PAUSED') || reason === 'VISUAL_WORKLOAD_PAUSED') ? 'resource-paused'
             : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+      const discovered = new Set(visited.map(({ root, relativePath }) => path.join(root, relativePath)));
+      // These are completed comparisons, not the number of top-N results,
+      // not a fresh media validation or a claim about identity. Count only
+      // permitted pictures with the compared metadata still in place.
+      finalizeVisualProgress = () => {
+        let comparedCount = 0, verificationUnknown = 0, checked = 0;
+        for (const [file, version] of compared) {
+          signal.throwIfAborted();
+          // Stay inside the existing search window budget. The unchecked
+          // completed comparisons are unknown, not negative matches.
+          if (++checked > 256 || performance.now() >= deadline) {
+            verificationUnknown = compared.size - checked + 1;
+            break;
+          }
+          const canonical = candidatePaths.get(file);
+          if (canonical && sourceAllowed(file, canonical) && matchesSelectedSourceSync(file, version, canonical)) comparedCount++;
+        }
+        return { unit: 'picture-window', discovered: discovered.size, compared: comparedCount,
+          semanticCompared: encoder.method === 'chinese-clip-vit-b-16' && details.some(detail => detail.kind === 'text') ? comparedCount : 0,
+          notCompared: discovered.size - comparedCount - verificationUnknown, verificationUnknown,
+          outsideWindow: fileOffset || scan.nextFileOffset !== null || directories.restrictedDirectories || directories.unavailableDirectories ? 'unknown' : 'none' };
+      };
       return { ok: true, data: { candidates, scan: { ...scan, ...directories }, budget, evidence, method: encoder.method, framing, limitations,
         interpretation: { identity: 'not-established', temperament: 'not-assessed', pose: 'outline-proxy' },
         ...(suggestParts ? { partSuggestions, composition: 'suggestions-only', completeMatch: 'not-determined' } : {}),
