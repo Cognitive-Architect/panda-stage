@@ -62,7 +62,7 @@ function AdjustmentForm({ shot, selected, disabled }: { shot: Shot; selected?: L
 }
 
 export function AdjustmentLayerControls({ disabled = false }: { disabled?: boolean }) {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getEditingSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getEditingSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId, selectionStore.getSelectedLayerId);
   const shot = snapshot?.project.shots.find(row => row.id === shotId);

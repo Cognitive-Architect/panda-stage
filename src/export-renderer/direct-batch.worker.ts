@@ -435,6 +435,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       );
       const model = buildStageRenderModel(project, evaluated.evaluatedShot, currentAssetUrls, undefined, {
         camera,
+        collectCandidates: false,
       });
       const occlusionSplit = resolveCharacterPropOcclusionSplits({
         project,
@@ -613,6 +614,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
       );
       const model = buildStageRenderModel(project, evaluated.evaluatedShot, currentAssetUrls, undefined, {
         camera,
+        collectCandidates: false,
       });
       const occlusionSplit = resolveCharacterPropOcclusionSplits({
         project,

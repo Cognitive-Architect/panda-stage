@@ -22,6 +22,7 @@ import {
   AssetImportServiceError,
   type AssetImportRevisionSnapshot,
 } from '../../src/main/services/AssetImportService';
+import { HashService } from '../../src/main/services/HashService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FlaEmbeddedVideoService } from '../../src/main/services/FlaEmbeddedVideoService';
 import { resolveVideoReferenceFrame } from '../../src/shared/fla-video-clock';
@@ -1302,5 +1303,61 @@ describe('asset import integration', () => {
     ]);
     expect(await hash(projectFile)).toBe(beforeHash);
     expect((await projectService.open(projectRoot)).project.assets).toEqual([]);
+  });
+
+  it('does not re-hash unrelated existing assets on disk when importing a new unique file', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const first = await externalCopy(parent, '熊猫 图片.png', 'existing-1.png');
+    const second = await externalCopy(parent, '熊猫 照片.jpg', 'existing-2.jpg');
+    const baseService = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot,
+      createId: nextId,
+    });
+    const seeded = await baseService.importCandidates({
+      projectRoot,
+      project: created.project,
+      baseRevision: 0,
+      candidates: [
+        { sourcePath: first, declaredMimeType: 'image/png' },
+        { sourcePath: second, declaredMimeType: 'image/jpeg' },
+      ],
+    });
+    expect(seeded.project.assets).toHaveLength(2);
+
+    const hashedPaths: string[] = [];
+    const baseHash = new HashService();
+    const trackingHashService = {
+      hashFile: async (
+        filePath: string,
+        signal?: AbortSignal,
+        expected?: Parameters<HashService['hashFile']>[2],
+      ) => {
+        hashedPaths.push(path.resolve(filePath));
+        return baseHash.hashFile(filePath, signal, expected);
+      },
+    } as unknown as HashService;
+
+    const third = await externalCopy(parent, '熊猫 声音.mp3', 'brand-new.mp3');
+    const trackedService = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot,
+      createId: nextId,
+      hashService: trackingHashService,
+    });
+    const snapshot = getCurrentProjectSnapshot();
+    const imported = await trackedService.importCandidates({
+      projectRoot,
+      project: snapshot.project,
+      baseRevision: snapshot.revision,
+      candidates: [{ sourcePath: third, declaredMimeType: 'audio/mpeg' }],
+    });
+    expect(imported.results[0]?.status).toBe('imported');
+    const existingPaths = seeded.project.assets.map((asset) =>
+      path.resolve(projectRoot, asset.relativePath),
+    );
+    for (const existingPath of existingPaths) {
+      expect(hashedPaths).not.toContain(existingPath);
+    }
   });
 });

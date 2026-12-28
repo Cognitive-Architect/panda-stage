@@ -8,7 +8,7 @@ import { bindEffectCue, effectDrivers, planAlignAudioClipSyncPointToCue, resolve
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 import { impactClipTiming, useImpactAudition } from '../timeline/useImpactAudition';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
@@ -84,8 +84,8 @@ function ContactSoundPicker({ project, clip, apply }: { project: Project; clip: 
 }
 
 export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?: (project: Project, timeMs: number) => void }) {
-  const { currentTimeMs } = useTimelineUi();
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const currentTimeMs = useTimelineCurrentTime();
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const [markerName, setMarkerName] = useState('');
   const [driverKey, setDriverKey] = useState('');
   const [error, setError] = useState('');

@@ -29,7 +29,7 @@ import { selectionStore, timelineTimeSelectionKey, type TimelineTimeSelectionRef
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSpeakerName } from '../dialogue/dialogueSpeaker';
 import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLinkStore';
-import { useTimelineUi } from './timelineUiStore';
+import { useTimelineCurrentTime } from './timelineUiStore';
 import { applyMixedTimelineShift, planMixedTimelineShift, previewMiddleBeat, type MixedTimelineShiftPlan, type MiddleBeatSoundWindow } from './timelineMixedShift';
 import { selectRemappedDiscreteKeys } from './dopeSheetEditing';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
@@ -341,15 +341,15 @@ export function BatchTimeEditPanel({
     number | null
   >(null);
   const confirmedGapPlan = useRef<string | null>(null);
-  const timelineUi = useTimelineUi();
-  const [gapAtMs, setGapAtMs] = useState(timelineUi.currentTimeMs);
+  const playheadTimeMs = useTimelineCurrentTime();
+  const [gapAtMs, setGapAtMs] = useState(playheadTimeMs);
   const gapWasSuspended = useRef(suspended);
   useEffect(() => {
     // Playback/other workspaces may seek while this draft is parked. Only a
     // subsequent active seek changes its insertion point and invalidates consent.
-    if (!suspended && !gapWasSuspended.current) setGapAtMs(timelineUi.currentTimeMs);
+    if (!suspended && !gapWasSuspended.current) setGapAtMs(playheadTimeMs);
     gapWasSuspended.current = suspended;
-  }, [suspended, timelineUi.currentTimeMs]);
+  }, [suspended, playheadTimeMs]);
   const editableLayers = useMemo(
     () => shot.layers.filter((layer) => layer.id !== shot.backgroundLayerId),
     [shot.backgroundLayerId, shot.layers],

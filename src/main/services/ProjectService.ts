@@ -150,6 +150,7 @@ export class ProjectService {
   private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
+  private lastTrackedWrite?: { root: string; version: string; project: WeakRef<Project> };
 
   constructor(options: ProjectServiceOptions = {}) {
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
@@ -685,7 +686,6 @@ export class ProjectService {
   async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(request.projectRoot);
     return this.coordinator.runExclusive(projectRoot, async () => {
-      const existingDocument = await this.open(projectRoot);
       const proof = { ...request, projectRoot };
       const project = this.borrowTrackedProjectForSave?.(proof);
       const stale = () => {
@@ -697,6 +697,15 @@ export class ProjectService {
         );
       };
       if (!project) throw stale();
+      const last = this.lastTrackedWrite;
+      const previous = last?.root === projectRoot ? last.project.deref() : undefined;
+      let existingDocument: ProjectDocument;
+      if (previous && last && last.version === await this.fileSystem.projectFileVersion(projectRoot)) {
+        existingDocument = this.document(projectRoot, previous);
+        await this.onProjectOpened?.(projectRoot, previous);
+      } else {
+        existingDocument = await this.open(projectRoot);
+      }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
         projectRoot, project, request.revision, 'explicit-save', existingDocument.project,
@@ -821,6 +830,9 @@ export class ProjectService {
         projectRoot,
         tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project),
         commitGuard,
+        tracked ? version => {
+          this.lastTrackedWrite = { root: projectRoot, version, project: new WeakRef(project) };
+        } : undefined,
       );
       let savedPerformanceIssues: void | SavedPerformanceIssue[] = undefined;
       try {

@@ -1,3 +1,4 @@
+import { validateProjectEdit } from '../editor-project-edit';
 import {
   assertLayerClipFinalScalesInBounds,
 } from '../evaluate-shot-at-time';
@@ -14,7 +15,7 @@ import {
   type AnimationTargetRef,
   type AnimationTrack,
 } from '../models/animationCore';
-import { ProjectSchema, type Project } from '../models/project';
+import { type Project } from '../models/project';
 import {
   frameIndexForTimeMs,
   frameTimeMs,
@@ -149,7 +150,7 @@ function commitMultiLayerTrackUpdates(
   checkTimesByLayer: ReadonlyMap<string, readonly number[]>,
 ): Project {
   if (layerUpdates.size === 0) return project;
-  const nextProject = ProjectSchema.parse({
+  const nextProject = validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((shot) => {
       if (shot.id !== shotId) return shot;

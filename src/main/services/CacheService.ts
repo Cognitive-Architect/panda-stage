@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   mkdir,
-  open,
   rename,
   rm,
   stat,
@@ -130,12 +129,6 @@ export class CacheService {
       await this.faults.beforeWrite?.(context);
       temporaryExists = true;
       await writeTemporary(temporaryPath);
-      const handle = await open(temporaryPath, 'r+');
-      try {
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
       await this.faults.beforeCommit?.(context);
       await rename(temporaryPath, targetPath);
       temporaryExists = false;

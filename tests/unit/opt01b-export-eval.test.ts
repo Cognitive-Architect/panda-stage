@@ -179,7 +179,7 @@ describe('OPT-01B (#1394): eliminate duplicate Shot eval in formal export', () =
     );
   });
 
-  it('measures speaker-focus evaluateShotAtTime calls and verifies zero identical-arg redundancy (secondary candidate deferred)', () => {
+  it('reuses one prepared shot for speaker focus and avoids duplicate visibility and target samples', () => {
     const shot = {
       id: 'shot',
       durationMs: 2_000,
@@ -224,32 +224,41 @@ describe('OPT-01B (#1394): eliminate duplicate Shot eval in formal export', () =
     } as unknown as Shot;
     const project = { width: 1920, height: 1080, characters: [], shots: [shot] } as unknown as Project;
 
-    // Speaker-focus camera preparation still samples the pure Shot entry.
-    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluateShotAtTime');
+    const legacy = vi.spyOn(evaluateShotModule, 'evaluateShotAtTime');
+    const visibility = vi.spyOn(evaluateShotModule, 'evaluatePreparedShotAtTime');
+    const target = vi.spyOn(evaluateShotModule, 'evaluatePreparedShotObjectAtTime');
     const plan = prepareSpeakerFocusCamera(project, shot);
 
-    // Every call inside prepareSpeakerFocusCamera has a unique (timeMs, includeShake, graphicFrameTimeMs) signature:
-    // boundaries are deduplicated, intentAt uses default options (includeShake: undefined),
-    // and targetAt uses { includeShake: false } which MUST NOT share results with Shake-inclusive evals.
-    const prepareSignatures = evalSpy.mock.calls.map(([, timeMs, , options]) =>
-      JSON.stringify({
-        timeMs,
-        includeShake: options?.includeShake ?? true,
-        graphicFrameTimeMs: options?.graphicFrameTimeMs ?? null,
-      }),
-    );
-    expect(prepareSignatures.length).toBeGreaterThan(0);
-    expect(new Set(prepareSignatures).size).toBe(prepareSignatures.length);
+    // The winner depends on visibility at cue boundaries. Targeting follows the
+    // selected object, without cancelling animation Shake on that object.
+    const samples = visibility.mock.calls.map(([prepared, timeMs, options]) => {
+      expect(prepared).toBe(plan.preparedShot);
+      expect(options?.includeShake).not.toBe(false);
+      return timeMs;
+    });
+    expect(samples).toEqual([0, 400, 600, 1_300]);
+    const targets = target.mock.calls.map(([prepared, layerId, timeMs, options]) => {
+      expect(prepared).toBe(plan.preparedShot);
+      expect(options?.includeShake).toBe(false);
+      expect(options?.graphicFrameTimeMs).toBeUndefined();
+      return [layerId, timeMs];
+    });
+    expect(targets).toEqual([['a', 400], ['b', 1_200], ['a', 1_900]]);
 
-    // Per-frame evaluation calls evaluateShotAtTime at most once with includeShake: false.
-    for (const frameTimeMs of [0, 250, 500, 750, 1_500]) {
-      evalSpy.mockClear();
+    visibility.mockClear();
+    for (const [frameTimeMs, speakerId] of [
+      [0, 'a'], [250, 'a'], [500, null], [750, 'b'], [1_500, 'a'],
+    ] as const) {
+      target.mockClear();
       evaluateSpeakerFocusCamera(plan, frameTimeMs);
-      expect(evalSpy.mock.calls.length).toBeLessThanOrEqual(1);
-      for (const [, , , options] of evalSpy.mock.calls) {
-        expect(options?.includeShake).toBe(false);
-        expect(options?.graphicFrameTimeMs).toBeUndefined();
+      expect(target).toHaveBeenCalledTimes(speakerId ? 1 : 0);
+      if (speakerId) {
+        expect(target).toHaveBeenCalledWith(
+          plan.preparedShot, speakerId, frameTimeMs, { includeShake: false },
+        );
       }
     }
+    expect(visibility).not.toHaveBeenCalled();
+    expect(legacy).not.toHaveBeenCalled();
   });
 });

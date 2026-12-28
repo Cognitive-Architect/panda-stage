@@ -437,4 +437,24 @@ describe('AssetThumbnailService', () => {
       error: { code: 'ASSET_THUMBNAIL_HASH_MISMATCH' },
     });
   });
+
+  it('serves cached thumbnails via borrowValidatedProject and deduplicates concurrent in-flight reads', async () => {
+    const input = await serviceWithRepair({ cachedBytes: createRgbaPng(4, 4) });
+    const borrowValidatedProject = vi.fn(() => input.project);
+    const service = new AssetThumbnailService({
+      borrowValidatedProject,
+      cache: input.cache,
+    });
+
+    const first = service.read(input.request);
+    const second = service.read(input.request);
+    expect(second).toBe(first);
+    await expect(first).resolves.toMatchObject({
+      ok: true,
+      status: 'ready',
+      assetId: input.request.assetId,
+      dataUrl: expect.stringMatching(/^data:image\/png;base64,/u),
+    });
+    expect(borrowValidatedProject).toHaveBeenCalledTimes(1);
+  });
 });

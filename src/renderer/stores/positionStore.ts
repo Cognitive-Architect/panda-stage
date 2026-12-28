@@ -142,8 +142,9 @@ export class PositionStore {
       (project) => this.service.applyOperation(project, shotId, layerId, operation).project,
       {
         label,
+        editProjection: true,
         guard: {
-          snapshot: expectedSnapshot ?? before,
+          snapshot: expectedSnapshot === this.editorStore.getEditingSnapshot() ? before : expectedSnapshot ?? before,
           onStale: () => new Error('Position command target became stale before it could be committed.'),
         },
       },
@@ -153,5 +154,5 @@ export class PositionStore {
 
 export const positionStore = new PositionStore(
   editorProjectStore,
-  new PositionProjectService(),
+  new PositionProjectService({ ownsValidatedSnapshot: editorProjectStore.ownsValidatedSnapshot }),
 );

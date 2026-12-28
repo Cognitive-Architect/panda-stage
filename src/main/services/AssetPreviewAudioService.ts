@@ -27,9 +27,11 @@ import { LocalDialogueRequestSchema, type LocalDialogueResponse } from '../../sh
 import type { LocalDialogueRecognition } from './LocalDialogueRecognition';
 
 export interface AssetPreviewAudioServiceOptions {
-  getCurrentProjectSnapshot: (
+  getCurrentProjectSnapshot?: (
     projectRoot: string,
   ) => { project: Project; revision?: number; openInstanceId?: number } | null;
+  /** Preview can borrow a validated snapshot. Recognition also needs its revision and open instance. */
+  borrowValidatedProject?: (projectRoot: string) => Project | null;
   localDialogueRecognition?: Pick<LocalDialogueRecognition, 'recognize'>;
   inspectionService?: MediaInspectionService;
   /** Reuse only a successful hash check for the same immutable project/file identity. */
@@ -57,6 +59,7 @@ const MAX_BRIDGED_SOUND_MS = 40;
  */
 export class AssetPreviewAudioService {
   private readonly getCurrentProjectSnapshot: AssetPreviewAudioServiceOptions['getCurrentProjectSnapshot'];
+  private readonly borrowValidatedProject: AssetPreviewAudioServiceOptions['borrowValidatedProject'];
   private readonly recognition: AssetPreviewAudioServiceOptions['localDialogueRecognition'];
   private activeRecognition?: { requestId: string; controller: AbortController };
   private readonly inspectionService: MediaInspectionService;
@@ -76,11 +79,79 @@ export class AssetPreviewAudioService {
 
   constructor(options: AssetPreviewAudioServiceOptions) {
     this.getCurrentProjectSnapshot = options.getCurrentProjectSnapshot;
+    this.borrowValidatedProject = options.borrowValidatedProject;
     this.recognition = options.localDialogueRecognition;
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
     this.enableValidatedHashIndex = options.enableValidatedHashIndex ?? false;
     this.audioTiming = options.audioTiming;
+  }
+
+  private resolveTrackedProject(
+    projectRoot: string,
+    assetId: string,
+  ): { ok: true; project: Project } | { ok: false; response: AssetPreviewAudioErrorResponse } {
+    if (this.borrowValidatedProject) {
+      let borrowed: Project | null;
+      try {
+        borrowed = this.borrowValidatedProject(projectRoot);
+      } catch {
+        return {
+          ok: false,
+          response: this.failure(
+            'ASSET_PREVIEW_AUDIO_READ_FAILED',
+            assetId,
+            'Unable to read the current project snapshot.',
+          ),
+        };
+      }
+      if (!borrowed) {
+        return {
+          ok: false,
+          response: this.failure(
+            'ASSET_PREVIEW_AUDIO_PROJECT_NOT_TRACKED',
+            assetId,
+            'The project is not currently tracked by the Main Process.',
+          ),
+        };
+      }
+      return { ok: true, project: borrowed };
+    }
+    let snapshot: { project: Project } | null;
+    try {
+      snapshot = this.getCurrentProjectSnapshot?.(projectRoot) ?? null;
+    } catch {
+      return {
+        ok: false,
+        response: this.failure(
+          'ASSET_PREVIEW_AUDIO_READ_FAILED',
+          assetId,
+          'Unable to read the current project snapshot.',
+        ),
+      };
+    }
+    if (!snapshot) {
+      return {
+        ok: false,
+        response: this.failure(
+          'ASSET_PREVIEW_AUDIO_PROJECT_NOT_TRACKED',
+          assetId,
+          'The project is not currently tracked by the Main Process.',
+        ),
+      };
+    }
+    try {
+      return { ok: true, project: ProjectSchema.parse(snapshot.project) };
+    } catch {
+      return {
+        ok: false,
+        response: this.failure(
+          'ASSET_PREVIEW_AUDIO_READ_FAILED',
+          assetId,
+          'The current project snapshot is invalid.',
+        ),
+      };
+    }
   }
 
   getHashValidationIndexSnapshot(): AssetPreviewAudioHashIndexSnapshot {
@@ -97,8 +168,10 @@ export class AssetPreviewAudioService {
   async analyzeDialogueSilence(rawRequest: unknown): Promise<DialogueSilenceIntervals | null> {
     const { purpose, ...request } = AssetDialogueSilenceRequestSchema.parse(rawRequest);
     if (!this.audioTiming) return null;
-    const snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
-    const asset = snapshot?.project.assets.find(candidate => candidate.id === request.assetId);
+    const project = this.borrowValidatedProject
+      ? this.borrowValidatedProject(request.projectRoot)
+      : this.getCurrentProjectSnapshot?.(request.projectRoot)?.project ?? null;
+    const asset = project?.assets.find(candidate => candidate.id === request.assetId);
     if (asset?.kind !== 'audio' || asset.sha256 !== request.sha256) return null;
     const key = JSON.stringify([request.projectRoot, request.assetId, request.sha256]);
     let pending = this.silenceBySource.get(key);
@@ -135,7 +208,7 @@ export class AssetPreviewAudioService {
     if (this.activeRecognition) return { status: 'busy' };
     const { requestId, assetId, projectRoot, sha256 } = request;
     const current = () => {
-      const snapshot = this.getCurrentProjectSnapshot(projectRoot);
+      const snapshot = this.getCurrentProjectSnapshot?.(projectRoot);
       return snapshot?.project.id === request.projectId && snapshot.revision === request.revision &&
         snapshot.openInstanceId === request.instanceId ? snapshot.project : undefined;
     };
@@ -246,31 +319,9 @@ export class AssetPreviewAudioService {
       );
     }
 
-    let snapshot: { project: Project } | null;
-    try {
-      snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
-    } catch {
-      return this.failure(
-        'ASSET_PREVIEW_AUDIO_READ_FAILED', request.assetId,
-        'Unable to read the current project snapshot.',
-      );
-    }
-    if (!snapshot) {
-      return this.failure(
-        'ASSET_PREVIEW_AUDIO_PROJECT_NOT_TRACKED', request.assetId,
-        'The project is not currently tracked by the Main Process.',
-      );
-    }
-
-    let project: Project;
-    try {
-      project = ProjectSchema.parse(snapshot.project);
-    } catch {
-      return this.failure(
-        'ASSET_PREVIEW_AUDIO_READ_FAILED', request.assetId,
-        'The current project snapshot is invalid.',
-      );
-    }
+    const resolved = this.resolveTrackedProject(request.projectRoot, request.assetId);
+    if (!resolved.ok) return resolved.response;
+    const project = resolved.project;
     const asset = project.assets.find((candidate) => candidate.id === request.assetId);
     if (!asset) {
       return this.failure(
@@ -371,36 +422,9 @@ export class AssetPreviewAudioService {
   private async readValidated(
     request: AssetPreviewAudioReadRequest,
   ): Promise<AssetPreviewAudioReadResponse> {
-    let snapshot: { project: Project } | null;
-    try {
-      snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
-    } catch {
-      return this.failure(
-        'ASSET_PREVIEW_AUDIO_READ_FAILED',
-        request.assetId,
-        'Unable to read the current project snapshot.',
-      );
-    }
-    if (!snapshot) {
-      return this.failure(
-        'ASSET_PREVIEW_AUDIO_PROJECT_NOT_TRACKED',
-        request.assetId,
-        'The project is not currently tracked by the Main Process.',
-      );
-    }
-
-    let project: Project;
-    try {
-      project = ProjectSchema.parse(snapshot.project);
-    } catch {
-      return this.failure(
-        'ASSET_PREVIEW_AUDIO_READ_FAILED',
-        request.assetId,
-        'The current project snapshot is invalid.',
-      );
-    }
-
-    return this.readProjectAudio(project, request);
+    const resolved = this.resolveTrackedProject(request.projectRoot, request.assetId);
+    if (!resolved.ok) return resolved.response;
+    return this.readProjectAudio(resolved.project, request);
   }
 
   private async readProjectAudio(
@@ -561,7 +585,7 @@ export class AssetPreviewAudioService {
     assetId: string,
     sourcePath: string,
   ): string {
-    return [path.resolve(request.projectRoot), project.id, project.updatedAt, assetId,
+    return [path.resolve(request.projectRoot), project.id, assetId,
       request.sha256, path.resolve(sourcePath)].join('\u0000');
   }
 

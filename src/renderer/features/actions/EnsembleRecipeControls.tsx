@@ -11,7 +11,7 @@ import { applyEnsembleRecipe } from '../../../domain/actions/ensemble-recipe';
 import { ComicOccurrenceSchema, EnsembleRecipeSchema, type EnsembleRecipe, type EnsembleRecipeRun } from '../../../domain/models/actionRecipe';
 import type { Project, Shot } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 
 function occurrenceChoices(shot: Shot, kind?: NonNullable<EnsembleRecipeRun['comicTrigger']>['kind']) {
@@ -43,7 +43,7 @@ function parcelTemplate(): EnsembleRecipe {
 }
 
 function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; shot: Shot; onSaved: (id: string) => void }) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [picked, setPicked] = useState<string[]>([]);
   const [reference, setReference] = useState<EnsembleReferenceDraft>();
   const capturedRoot = editorProjectStore.getEditingSnapshot()?.projectRoot;
@@ -214,7 +214,7 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
 export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipeId }: {
   project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number, fullProject?: boolean) => void; initialRecipeId?: string;
 }) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const recipes = (project.actionRecipes ?? []).filter(recipe => recipe.ensemble);
   const [choice, setChoice] = useState(initialRecipeId ?? '');
   const current = recipes.find(row => row.id === choice);

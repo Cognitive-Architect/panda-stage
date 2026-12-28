@@ -85,6 +85,7 @@ import { registerProjectResourceImportIpcHandlers } from './ipc/register-project
 import { CacheService } from './services/CacheService';
 import {
   FFmpegThumbnailGenerator,
+  NativeImageThumbnailGenerator,
   ThumbnailService,
 } from './services/ThumbnailService';
 import { AssetMetadataService } from './services/AssetMetadataService';
@@ -125,7 +126,9 @@ import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
 let mainWindow: BrowserWindow | null = null;
-const hiddenWindowManager = new HiddenWindowManager();
+const hiddenWindowManager = new HiddenWindowManager({
+  formalReuseIdleMs: 10 * 60_000,
+});
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
 // IPC still checks the exact live window and its main frame.
@@ -405,7 +408,7 @@ async function initialize(): Promise<void> {
     }, event => idleRendering?.predictionSlot(event));
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
-    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+    projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     app.getPath('temp'),
     () => !exportService?.reservesFrameRenderer(),
     (signal, priority) => exportService!.acquireForegroundRenderer(signal, priority),
@@ -551,7 +554,7 @@ async function initialize(): Promise<void> {
     coordinator: projectOperationCoordinator,
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     canRestorePortableDependency: () => autosaveService?.trackedProjectCount() === 0,
     borrowTrackedProjectForSave: (request) =>
       autosaveService?.borrowTrackedProjectForSave(request) ?? null,
@@ -606,13 +609,13 @@ async function initialize(): Promise<void> {
   });
   let seriesDelivery: SeriesDeliveryService | undefined;
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery, ffmpegAdapter);
+    root => !!autosaveService?.getProjectSnapshotIdentity(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery, ffmpegAdapter);
   const seriesContinuity = createDesktopAutomationSeries({
     selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,
-    readLiveOpeningSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+    readLiveOpeningSnapshot: root => autosaveService?.borrowValidatedSnapshot(root) ?? null,
   });
   let desktopExportJobs: ReturnType<typeof createDesktopExportJobs> | undefined;
   removeProjectIpcHandlers = registerProjectIpcHandlers({
@@ -632,7 +635,7 @@ async function initialize(): Promise<void> {
       return unsavedCloseController.requestSwitch(snapshot, choice);
     },
     onProjectAccessed: (document) =>
-      recentProjectsService.record(document).then(() => undefined),
+      recentProjectsService.recordEntry(document),
     onRecentProjectError: (error) => {
       console.error('Recent project update failed.', error);
     },
@@ -645,7 +648,7 @@ async function initialize(): Promise<void> {
   const preparationOptions: ExportPreparationServiceOptions = {
     estimateReuse: (candidate, signal) => exportService!.estimateReuse(candidate, signal),
     getCurrentProjectSnapshot: (projectRoot) => {
-      const snapshot = autosaveService?.getProjectSnapshot(projectRoot);
+      const snapshot = autosaveService?.borrowValidatedSnapshot(projectRoot);
       return snapshot
         ? {
             project: snapshot.project,
@@ -663,14 +666,7 @@ async function initialize(): Promise<void> {
       return exportFileSystem.assertFormalOutputLocation(outputPath);
     },
   };
-  const borrowForComparison = (root: string) => {
-    // Both lookups are synchronous. Edits replace the tracked tree.
-    const current = autosaveService?.getProjectSnapshotIdentity(root);
-    const project = autosaveService?.borrowProjectForCanvas(root);
-    if (!current || !project) return preparationOptions.getCurrentProjectSnapshot(root);
-    return { ...current, project, openInstanceId: current.openInstanceId ?? null };
-  };
-  exportPreparationService = new ExportPreparationService({ ...preparationOptions, borrowForComparison });
+  exportPreparationService = new ExportPreparationService(preparationOptions);
   if (visualIntermediate) {
     const cacheVolume = path.dirname(path.dirname(visualIntermediate.checkpointDirectory));
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
@@ -702,7 +698,7 @@ async function initialize(): Promise<void> {
     await queue.open();
     productionQueue = queue;
     seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
-      autosaveService?.getProjectSnapshot(root)?.dirty === true);
+      autosaveService?.getProjectSnapshotIdentity(root)?.dirty === true);
   } catch {
     releaseQueueProfile?.();
     releaseQueueProfile = undefined;
@@ -823,7 +819,7 @@ async function initialize(): Promise<void> {
     audioProbe: ffmpegAdapter,
     videoProbe: ffmpegAdapter,
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
   });
   const projectResourceImportService = new ProjectResourceImportService({
     projectService,
@@ -834,7 +830,7 @@ async function initialize(): Promise<void> {
         autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
     },
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     pathService,
   });
   const resourceLibrary: ResourceLibraryAccess = {
@@ -883,7 +879,7 @@ async function initialize(): Promise<void> {
       try { if (target && !target.isDestroyed()) target.send(IPC_CHANNELS.RESOURCE_LIBRARY_PUBLISHED, null); }
       catch { /* The publication is durable even if the window just closed. */ }
     },
-    readSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+    readSnapshot: root => autosaveService?.borrowValidatedSnapshot(root) ?? null,
   };
   const libraryMedia = {
     probeReferenceVideo: ffmpegAdapter.probeReferenceVideo.bind(ffmpegAdapter),
@@ -895,9 +891,12 @@ async function initialize(): Promise<void> {
     readAnimatedImage: createAnimatedImageReader(() => mainWindow?.webContents),
   };
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
-    projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, libraryMedia);
+    projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null, libraryMedia);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
-  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const thumbnailGenerator = new NativeImageThumbnailGenerator(
+    new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
+    nativeImage,
+  );
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
@@ -943,7 +942,7 @@ async function initialize(): Promise<void> {
   const genesisOptions: ConstructorParameters<typeof GenesisScriptService>[0] = {
     projects: projectService,
     importer: assetImportService,
-    getSnapshot: (root: string) => autosaveService?.getProjectSnapshot(root) ?? null,
+    getSnapshot: (root: string) => autosaveService?.borrowValidatedSnapshot(root) ?? null,
     getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
@@ -968,7 +967,7 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
-      assetProjectService, (root) => autosaveService?.getProjectSnapshot(root) ?? null,
+      assetProjectService, (root) => autosaveService?.borrowValidatedSnapshot(root) ?? null,
       (root) => autosaveService?.getSavedProjectForRoot(root) ?? null,
       (root, saved, baseRevision, openInstanceId) =>
         autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false),
@@ -1001,19 +1000,16 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     autoRigJobService,
     assetImportService,
-    getCurrentProjectSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+    getCurrentProjectSnapshot: root => autosaveService?.borrowValidatedSnapshot(root) ?? null,
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
-  const thumbnailService = new ThumbnailService(
-    thumbnailCache,
-    thumbnailGenerator,
-  );
+  const thumbnailService = new ThumbnailService(thumbnailCache, thumbnailGenerator);
   const assetMetadataService = new AssetMetadataService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     thumbnailService,
     audioProbe: ffmpegAdapter,
   });
@@ -1029,11 +1025,11 @@ async function initialize(): Promise<void> {
     assetDeleteService: new AssetDeleteService({
       projectService,
       getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+        autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     }),
     assetThumbnailService: new AssetThumbnailService({
-      getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      borrowValidatedProject: (projectRoot) =>
+        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       cache: thumbnailCache,
       thumbnailService,
     }),
@@ -1045,14 +1041,16 @@ async function initialize(): Promise<void> {
         flaImportService,
         projectService,
         getCurrentProjectSnapshot: (projectRoot) =>
-          autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+          autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
         ffmpegAdapter,
       })),
     })),
     assetPreviewAudioService: new AssetPreviewAudioService({
       localDialogueRecognition,
       getCurrentProjectSnapshot: (projectRoot) =>
-        autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+        autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
+      borrowValidatedProject: (projectRoot) =>
+        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       enableValidatedHashIndex: true,
       audioTiming: ffmpegAdapter,
     }),
@@ -1060,7 +1058,7 @@ async function initialize(): Promise<void> {
   flaAssetCommitService = new FlaAssetCommitService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     getSession: (sessionId) => flaImportService.getSession(sessionId),
   });
   const flaSoundService = new FlaSoundService(
@@ -1122,7 +1120,7 @@ async function initialize(): Promise<void> {
     projectService,
     partPreviewService: flaPartPreviewService,
     getCurrentProjectSnapshot: (projectRoot) => {
-      const snapshot = autosaveService?.getProjectSnapshot(projectRoot);
+      const snapshot = autosaveService?.borrowValidatedSnapshot(projectRoot);
       return snapshot
         ? {
             projectRoot: snapshot.projectRoot,
@@ -1148,7 +1146,7 @@ async function initialize(): Promise<void> {
   flaSnapshotCommitService = new FlaStaticSnapshotCommitService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     previewStore: flaSnapshotSession,
   });
   removeFlaSnapshotIpcHandlers = registerFlaStaticSnapshotIpcHandlers({
@@ -1177,7 +1175,7 @@ async function initialize(): Promise<void> {
   flaFrameSequenceCommitService = new FlaFrameSequenceCommitService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
-      autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     getAnimationContext: async (sessionId, renderTargetId) => {
       const session = flaImportService.getSession(sessionId);
       const bytes = session?.sourceBytes;
@@ -1245,7 +1243,7 @@ async function initialize(): Promise<void> {
       }, failedProject);
     },
     getCurrentProjectSnapshot: (projectRoot) => {
-      const snapshot = autosaveService?.getProjectSnapshot(projectRoot);
+      const snapshot = autosaveService?.borrowValidatedSnapshot(projectRoot);
       return snapshot
         ? {
             project: snapshot.project,
@@ -1368,7 +1366,7 @@ async function initialize(): Promise<void> {
     } : undefined, flaEmbeddedVideoService ?? undefined);
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
-      (root, usage) => usage === 'compare' ? borrowForComparison(root) : preparationOptions.getCurrentProjectSnapshot(root),
+      preparationOptions.getCurrentProjectSnapshot,
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
@@ -1391,7 +1389,7 @@ async function initialize(): Promise<void> {
       seriesProduction,
       seriesContinuity,
       seriesDelivery,
-      readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
+      readLiveProjectSnapshot: projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
       flaInspection: libraryInspection,
       frameObservation: frameObservationJobs ?? undefined,
       openRehearsalObservation: openRehearsalPlayer,
@@ -1401,7 +1399,7 @@ async function initialize(): Promise<void> {
       resourceLibrary: (root, command) => runDesktopLibraryOperation(resourceLibrary, root, command),
       readSavedCameraBorrowSource: (root, token, video) => projectResourceImportService.readSavedCameraBorrowSource(root, token, video),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
-        projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
+        projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null),
       cliFile: app.isPackaged ? path.join(process.resourcesPath, 'automation', 'panda-live.cjs')
         : path.join(app.getAppPath(), 'scripts', 'panda-live.cjs'),
       ...(app.isPackaged && process.platform === 'win32'

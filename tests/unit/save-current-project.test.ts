@@ -18,6 +18,32 @@ function deferred<T>(): {
 }
 
 describe('saveCurrentProject', () => {
+  it('matches compact receipts to the sent revision without replacing a newer edit', async () => {
+    const store = new EditorProjectStore();
+    const project = migrateProject(exampleProject);
+    const projectRoot = 'D:/tracked.pandastage';
+    store.open(projectRoot, project);
+    store.updateProject({ ...project, name: 'First' });
+    const acknowledged = {
+      snapshot: store.getSnapshot()!, instanceId: store.getProjectInstanceId()!, token: crypto.randomUUID(),
+    };
+    const receipt = {
+      projectRoot, projectFilePath: projectRoot + '/project.json', migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION,
+    } as const;
+    const save = async (): Promise<never> => { throw Error('Unexpected fallback'); };
+    await expect(saveCurrentProject({ save, saveTracked: async proof => ({
+      ok: true, receipt, proof: { ...proof, revision: proof.revision + 1 },
+    }) }, store, acknowledged)).rejects.toThrow('保存回执');
+    expect(store.getSnapshot()?.dirty).toBe(true);
+    const result = await saveCurrentProject({ save, saveTracked: async proof => {
+      expect(proof.receiptOnly).toBe(true);
+      store.updateProject({ ...project, name: 'Second' });
+      return { ok: true, receipt, proof };
+    } }, store, acknowledged);
+    expect(result).toMatchObject({ ok: true, value: { project: { name: 'First' } }, acknowledgement: 'stale' });
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'Second' } });
+  });
+
   it('acknowledges the request-time revision instead of a newer response-time revision', async () => {
     const store = new EditorProjectStore();
     const project = migrateProject(exampleProject);

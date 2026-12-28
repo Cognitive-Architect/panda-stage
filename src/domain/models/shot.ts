@@ -109,7 +109,7 @@ function validateShotParentKeys(
   }));
 }
 
-const ShotDataSchema = z
+const ShotFields = z
   .strictObject({
     id: IdSchema,
     name: NameSchema,
@@ -134,20 +134,56 @@ const ShotDataSchema = z
     sharedSceneLink: ShotSharedSceneLinkSchema.optional(),
     recurringRules: z.array(RecurringPerformanceRuleSchema).optional(),
     retainedBeyondDuration: ShotRetainedBeyondDurationSchema.optional(),
-  })
-  .superRefine(validateShotMotionKeyTimes)
-  .superRefine(validateShotCameraKeyTimes)
-  .superRefine(validateShotDepthKeys)
-  .superRefine(validateShotCameraOverrides)
-  .superRefine(validateShotParentKeys)
-  .superRefine(validateCreativeIntents);
+  });
 
-export type Shot = z.infer<typeof ShotDataSchema>;
+export type Shot = z.infer<typeof ShotFields>;
+function checkShot(shot: Shot, context: z.RefinementCtx): void {
+  validateShotMotionKeyTimes(shot, context);
+  validateShotCameraKeyTimes(shot, context);
+  validateShotDepthKeys(shot, context);
+  validateShotCameraOverrides(shot, context);
+  validateShotParentKeys(shot, context);
+  validateCreativeIntents(shot, context);
+}
+const ShotDataSchema = ShotFields.superRefine(checkShot);
+const validDuration = (shot: Shot) => shot.durationMs >= SHOT_MIN_DURATION_MS || shot.projectedCompositionId !== undefined;
 const normalizeShot = (shot: Shot) => normalizeEffectCues(normalizeDialogueAnchors(shot));
-export const ShotSchema = ShotDataSchema.refine(shot => shot.durationMs >= SHOT_MIN_DURATION_MS || shot.projectedCompositionId !== undefined,
+export const ShotSchema = ShotDataSchema.refine(validDuration,
   { path: ['durationMs'], message: `Ordinary Shots must be at least ${SHOT_MIN_DURATION_MS} ms.` }).transform(normalizeShot);
 export const CompositionContentSchema = ShotDataSchema.refine(shot => shot.projectedCompositionId === undefined,
   { path: ['projectedCompositionId'], message: 'Composition content cannot be a projection.' }).transform(normalizeShot);
+
+const ShotEditChecks = z.custom<Shot>().superRefine(checkShot).refine(validDuration).transform(normalizeShot);
+
+/** Only unchanged rows of a validated editor snapshot may bypass shape parsing.
+ * Reassemble every row before checking times, references and normalization. */
+export function parseShotEdit(before: Shot, next: Shot): Shot | null {
+  // Anchor normalization may remove ownership from otherwise unchanged keys.
+  // Keep those edits on the fully detached path.
+  if (before.dialogueAnchors?.length || next.dialogueAnchors || !Array.isArray(next.layers) ||
+      next.layers.length !== before.layers.length || Object.getPrototypeOf(next) !== Object.prototype) {
+    return ShotSchema.safeParse(next).data ?? null;
+  }
+  const changed: Layer[] = [];
+  for (let i = 0; i < next.layers.length; i++) {
+    if (next.layers[i] !== before.layers[i]) changed.push(next.layers[i]!);
+  }
+  const parsed = ShotFields.safeParse({
+    ...next, layers: changed,
+    timelineEvents: next.timelineEvents === before.timelineEvents ? [] : next.timelineEvents,
+    dialogues: next.dialogues === before.dialogues ? [] : next.dialogues,
+    audioClips: next.audioClips === before.audioClips ? [] : next.audioClips,
+  });
+  if (!parsed.success) return null;
+  const shot = parsed.data;
+  let offset = 0;
+  shot.layers = !changed.length ? before.layers : before.layers.map((layer, i) =>
+    next.layers[i] === layer ? layer : parsed.data.layers[offset++]!);
+  if (next.timelineEvents === before.timelineEvents) shot.timelineEvents = before.timelineEvents;
+  if (next.dialogues === before.dialogues) shot.dialogues = before.dialogues;
+  if (next.audioClips === before.audioClips) shot.audioClips = before.audioClips;
+  return ShotEditChecks.safeParse(shot).data ?? null;
+}
 
 export function projectCompositionShot(content: Shot, id: string, compositionId: string): Shot {
   return { ...content, id, ...(content.durationMs < SHOT_MIN_DURATION_MS ? { projectedCompositionId: compositionId } : {}) };

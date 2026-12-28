@@ -289,6 +289,15 @@ describe('formal tracked Project save', () => {
     const savedCallback = vi.fn((projectRoot: string, project: Project, savedRevision?: number) => {
       autosave.markFormalSaved(projectRoot, project, savedRevision!);
     });
+    const fileSystem = new ProjectFileSystemService({
+      async beforeAtomicReplace() {
+        if (echoIdenticalSaveSnapshot) autosave.update(autosave.getProjectSnapshot(root)!);
+        if (!pauseCommit) return;
+        enteredCommit.resolve();
+        await releaseCommit.promise;
+      },
+    });
+    const reads = vi.spyOn(fileSystem, 'readProjectFile');
     const service = new ProjectService({
       coordinator,
       getCurrentProjectSnapshot: projectRoot => autosave.getProjectSnapshot(projectRoot),
@@ -298,14 +307,7 @@ describe('formal tracked Project save', () => {
         return borrowed;
       },
       onProjectSaved: savedCallback,
-      fileSystem: new ProjectFileSystemService({
-        async beforeAtomicReplace() {
-          if (echoIdenticalSaveSnapshot) autosave.update(autosave.getProjectSnapshot(root)!);
-          if (!pauseCommit) return;
-          enteredCommit.resolve();
-          await releaseCommit.promise;
-        },
-      }),
+      fileSystem,
     });
     const update = vi.fn(async (request: Parameters<typeof autosave.update>[0]) =>
       ({ ok: true as const, updateToken: autosave.update(request) }));
@@ -356,6 +358,7 @@ describe('formal tracked Project save', () => {
     } finally {
       stringify.mockRestore();
     }
+    expect(reads).toHaveBeenCalledTimes(1);
     expect(updateShots).toHaveBeenCalledTimes(2);
     expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(`${JSON.stringify(store.getSnapshot()!.project, null, 2)}
 `);
@@ -364,6 +367,11 @@ describe('formal tracked Project save', () => {
 
     await shell.syncAutosave(store.getSnapshot());
     const third = editFirst('Must not publish');
+    await writeFile(path.join(root, 'project.json'), 'invalid external replacement');
+    await expect(shell.saveCurrentProject()).resolves.toMatchObject({ ok: false });
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe('invalid external replacement');
+    await writeFile(path.join(root, 'project.json'), beforeFailedCommit);
     pauseCommit = true;
     const writing = shell.saveCurrentProject();
     await enteredCommit.promise;

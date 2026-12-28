@@ -1,3 +1,4 @@
+import { shareValidatedShot } from '../validated-shot-sharing';
 import { FollowMethodLibrarySchema } from './rehearsalFollowMethod';
 import { PartSourceEvidenceSchema } from './partSourceEvidence';
 import { SeriesTemplateStateSchema } from './seriesTemplate';
@@ -25,7 +26,7 @@ import { CharacterSchema, VoiceProfileSchema } from './character';
 import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { ShotFinalSchema } from './shotFinal';
 import { ArsenalNoteSchema } from './arsenalNote';
-import { ShotSchema } from './shot';
+import { parseShotEdit, ShotSchema } from './shot';
 import { SubtitleStyleSchema } from './subtitle';
 import { ShotTemplateSchema } from './shotTemplate';
 import { UserMotionPresetSchema } from './userMotionPreset';
@@ -130,10 +131,12 @@ function validateMotionBasisReferences(
   project: Pick<ProjectData, 'animations' | 'characters' | 'shots' | 'shotTemplates'>,
   context: z.RefinementCtx,
 ): void {
+  let characters: Map<string, ProjectData['characters'][number]> | undefined;
+  let animations: Map<string, ProjectData['animations'][number]> | undefined;
   shotAndTemplateLayers(project).forEach(({ layers, path }) => {
     layers.forEach(({ shotMotion, source }, index) => {
       if (shotMotion?.adaptiveBasis && source.kind === 'character' &&
-          project.characters.find((entry) => entry.id === source.characterId)?.mode !== 'adaptive-parts') {
+          (characters ??= new Map(project.characters.map(row => [row.id, row]))).get(source.characterId)?.mode !== 'adaptive-parts') {
         context.addIssue({
           code: 'custom', path: [...path, 'layers', index, 'shotMotion', 'adaptiveBasis'],
           message: 'Frozen Part motion requires an Adaptive Parts Character.',
@@ -141,7 +144,7 @@ function validateMotionBasisReferences(
       }
       const graphic = shotMotion?.graphicBasis;
       if (!graphic) return;
-      const definition = project.animations.find((entry) => entry.id === graphic.animationId);
+      const definition = (animations ??= new Map(project.animations.map(row => [row.id, row]))).get(graphic.animationId);
       if (!definition || !isFlaGraphicDefinition(definition)) {
         context.addIssue({
           code: 'custom', path: [...path, 'layers', index, 'shotMotion', 'graphicBasis'],
@@ -152,10 +155,16 @@ function validateMotionBasisReferences(
   });
 }
 
+function validFinalShots(project: ProjectData): boolean {
+  if (!project.shotFinals?.length) return true;
+  const ids = new Set(project.shots.map(shot => shot.id));
+  return project.shotFinals.every(item => ids.has(item.shotId));
+}
+
 /** The single formal project schema; unsupported versions are rejected by `migrateProject`. */
 export const ProjectSchema = ProjectDataSchema.superRefine(validateProjectReferences)
   .superRefine(validateMotionBasisReferences)
-  .refine(project => !project.shotFinals?.some(item => !project.shots.some(s => s.id === item.shotId)),
+  .refine(validFinalShots,
     '请先解除镜头定稿再移除镜头。');
 
 export type ProjectData = z.infer<typeof ProjectDataSchema>;
@@ -164,7 +173,6 @@ export type Project = z.infer<typeof ProjectSchema>;
 
 // The edit seam reuses exactly the same Shot shape, transforms and reference
 // checks as a full open. It is not a wire or persistence validation contract.
-const ProjectShotEditData = ProjectDataSchema.pick({ shots: true, updatedAt: true });
 const ProjectShotEditReferences = z.custom<Project>().superRefine((project, context) => {
   validateProjectReferences(project, context, 'changed-shots');
   validateMotionBasisReferences(project, context);
@@ -194,16 +202,57 @@ export function tryParseProjectShotEdit(previous: Project, proposed: Project): P
     dirty.push({ index, shot: after });
   }
 
-  const parsed = ProjectShotEditData.safeParse({
-    shots: dirty.map(entry => entry.shot),
-    updatedAt: proposed.updatedAt,
-  });
-  if (!parsed.success || !ProjectShotEditReferences.safeParse({
-    ...previous, shots: parsed.data.shots, shotTemplates: undefined,
-  }).success) return null;
-
-  if (dirty.length === 0 && parsed.data.updatedAt === previous.updatedAt) return previous;
+  const updatedAt = ProjectDataSchema.shape.updatedAt.safeParse(proposed.updatedAt);
+  if (!updatedAt.success) return null;
+  if (!dirty.length && updatedAt.data === previous.updatedAt) return previous;
   const shots = dirty.length ? [...previous.shots] : previous.shots;
-  dirty.forEach(({ index }, offset) => { shots[index] = parsed.data.shots[offset]!; });
-  return { ...previous, shots, updatedAt: parsed.data.updatedAt };
+  const changed: Project['shots'] = [];
+  for (const { index, shot } of dirty) {
+    const before = previous.shots[index]!;
+    const parsed = parseShotEdit(before, shot);
+    if (!parsed) return null;
+    changed.push(parsed);
+    shots[index] = shareValidatedShot(before, shot, parsed);
+  }
+  if (!ProjectShotEditReferences.safeParse({
+    ...previous, shots: changed, shotTemplates: undefined,
+  }).success) return null;
+  return { ...previous, shots, updatedAt: updatedAt.data };
+}
+
+// Catalog changes can invalidate references in ANY shot. Run the same cross-object
+// rules over the complete tree after parsing the changed fields, without rebuilding
+// unrelated shots, assets or compositions.
+const ProjectEditReferences = z.custom<Project>().superRefine(validateProjectReferences)
+  .superRefine(validateMotionBasisReferences).refine(validFinalShots);
+
+export function tryParseProjectEdit(previous: Project, proposed: Project): Project | null {
+  if (!proposed || Object.getPrototypeOf(proposed) !== Object.prototype) return null;
+  const changed = projectFields.filter(key => key !== 'shots' && key !== 'updatedAt' &&
+    (previous[key] !== proposed[key] || Object.hasOwn(proposed, key) !== Object.hasOwn(previous, key)));
+  if (!changed.length) return tryParseProjectShotEdit(previous, proposed);
+  if (changed.some(key => key === 'id' || key === 'schemaVersion' || key === 'createdAt') ||
+      Object.keys(proposed).some(key => !Object.hasOwn(ProjectDataSchema.shape, key)) ||
+      !Array.isArray(proposed.shots) || proposed.shots.length !== previous.shots.length) return null;
+
+  const next = { ...proposed };
+  for (const key of [...changed, 'updatedAt' as const]) {
+    const parsed = ProjectDataSchema.shape[key].safeParse(proposed[key]);
+    if (!parsed.success) return null;
+    if (Object.hasOwn(proposed, key) || parsed.data !== undefined) Object.assign(next, { [key]: parsed.data });
+  }
+  if (next.shots !== previous.shots) {
+    const shots = previous.shots.slice();
+    for (let i = 0; i < shots.length; i++) {
+      const before = shots[i]!;
+      const after = next.shots[i];
+      if (after === before) continue;
+      if (!after || after.id !== before.id || after.projectedCompositionId !== before.projectedCompositionId) return null;
+      const parsed = ShotSchema.safeParse(after);
+      if (!parsed.success) return null;
+      shots[i] = shareValidatedShot(before, after, parsed.data);
+    }
+    next.shots = shots;
+  }
+  return ProjectEditReferences.safeParse(next).success ? next : null;
 }

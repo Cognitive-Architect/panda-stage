@@ -5,7 +5,7 @@ import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2, X } from 'luci
 import { useHistoryCommands } from '../features/editor/HistoryControls';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../ui/keyboard';
 import { formatTimecode } from '../features/timeline/timeGeometry';
-import { useTimelineUi } from '../features/timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 
@@ -91,7 +91,7 @@ export function WorkbenchCommandBar({
   const {
     history, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
   } = useHistoryCommands(blocked);
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const saveTitle = saveState === 'saving' ? '保存中' : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
   const exportLabel = exportBusy || exportOpen ? '显示导出任务' : ({
     mp4: '导出视频', webm: '导出 WebM', gif: '导出 GIF',

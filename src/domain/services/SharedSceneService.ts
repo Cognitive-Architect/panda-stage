@@ -1,6 +1,6 @@
+import { readEditBase, validateProjectEdit } from '../editor-project-edit';
 import { LAYER_ANCHOR } from '../constants';
 import {
-  ProjectSchema,
   SharedSceneDefinitionSchema,
   SharedSceneMemberSchema,
   type Layer,
@@ -242,7 +242,7 @@ export function updateSharedSceneDefaultCamera(
   defaultCamera: SharedSceneDefaultCamera | null,
   now: () => Date = () => new Date(),
 ): { readonly project: Project; readonly affectedShotIds: readonly string[] } {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const scene = (project.sharedScenes ?? []).find((candidate) => candidate.id === sharedSceneId);
   if (!scene) throw new Error('共享布景不存在。');
 
@@ -267,7 +267,7 @@ export function updateSharedSceneDefaultCamera(
   });
 
   return {
-    project: ProjectSchema.parse({
+    project: validateProjectEdit(project, {
       ...project,
       sharedScenes: (project.sharedScenes ?? []).map((candidate) =>
         candidate.id === sharedSceneId ? updatedScene : candidate,
@@ -288,7 +288,7 @@ export function restoreSharedSceneCameraInheritance(
   shotId: string,
   now: () => Date = () => new Date(),
 ): Project {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   if (!shot?.sharedSceneLink) throw new Error('该镜头未关联共享布景。');
   const sharedScene = (project.sharedScenes ?? []).find(
@@ -305,7 +305,7 @@ export function restoreSharedSceneCameraInheritance(
   };
   delete resetShot.camera;
   const materialized = materializeSharedSceneIntoShot(resetShot, sharedScene);
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((candidate) => (candidate.id === shot.id ? materialized : candidate)),
     updatedAt: now().toISOString(),
@@ -482,7 +482,7 @@ export function extractSharedSceneFromShot(
   options: ExtractSharedSceneOptions,
   now: () => Date = () => new Date(),
 ): ExtractSharedSceneResult {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   if (!shot) throw new Error('源镜头不存在，无法提取共享布景。');
 
@@ -566,7 +566,7 @@ export function extractSharedSceneFromShot(
     };
   });
 
-  const nextProject = ProjectSchema.parse({
+  const nextProject = validateProjectEdit(project, {
     ...project,
     sharedScenes: [...(project.sharedScenes ?? []), sharedScene],
     shots: nextShots,
@@ -592,7 +592,7 @@ export function createShotFromSharedScene(
   options: CreateShotFromSharedSceneOptions,
   now: () => Date = () => new Date(),
 ): { readonly project: Project; readonly shot: Shot } {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const sharedScene = (project.sharedScenes ?? []).find((scene) => scene.id === sharedSceneId);
   if (!sharedScene) throw new Error('指定的共享布景不存在。');
 
@@ -635,7 +635,7 @@ export function createShotFromSharedScene(
     sharedScene,
   );
 
-  const nextProject = ProjectSchema.parse({
+  const nextProject = validateProjectEdit(project, {
     ...project,
     shots: [...project.shots, newShot],
     updatedAt: now().toISOString(),
@@ -660,7 +660,7 @@ export function linkExistingShotToSharedScene(
   explicitMemberMapping: Readonly<Record<string, string>> = {},
   now: () => Date = () => new Date(),
 ): Project {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   const sharedScene = (project.sharedScenes ?? []).find((scene) => scene.id === sharedSceneId);
   if (!shot || !sharedScene) throw new Error('镜头或共享布景不存在。');
@@ -749,7 +749,7 @@ export function linkExistingShotToSharedScene(
     sharedScene,
   );
 
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((candidate) => (candidate.id === shot.id ? linkedShot : candidate)),
     updatedAt: now().toISOString(),
@@ -772,7 +772,7 @@ export function updateSharedSceneMember(
   patch: SharedSceneMemberPatch,
   now: () => Date = () => new Date(),
 ): { readonly project: Project; readonly affectedShotIds: readonly string[] } {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const scene = (project.sharedScenes ?? []).find((candidate) => candidate.id === sharedSceneId);
   if (!scene) throw new Error('共享布景不存在。');
   const existingMember = scene.members.find((candidate) => candidate.memberId === memberId);
@@ -802,7 +802,7 @@ export function updateSharedSceneMember(
     return materialized;
   });
 
-  const nextProject = ProjectSchema.parse({
+  const nextProject = validateProjectEdit(project, {
     ...project,
     sharedScenes: (project.sharedScenes ?? []).map((candidate) =>
       candidate.id === sharedSceneId ? updatedScene : candidate,
@@ -824,7 +824,7 @@ export function addSharedSceneMember(
   rawMember: SharedSceneMember,
   now: () => Date = () => new Date(),
 ): { readonly project: Project; readonly addedLayerIdsByShot: Readonly<Record<string, string>> } {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const scene = (project.sharedScenes ?? []).find((candidate) => candidate.id === sharedSceneId);
   if (!scene) throw new Error('共享布景不存在。');
 
@@ -870,7 +870,7 @@ export function addSharedSceneMember(
   });
 
   return {
-    project: ProjectSchema.parse({
+    project: validateProjectEdit(project, {
       ...project,
       sharedScenes: (project.sharedScenes ?? []).map((candidate) =>
         candidate.id === sharedSceneId ? updatedScene : candidate,
@@ -900,7 +900,7 @@ export function removeSharedSceneMember(
   memberId: string,
   now: () => Date = () => new Date(),
 ): RemoveSharedSceneMemberResult {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const scene = (project.sharedScenes ?? []).find((candidate) => candidate.id === sharedSceneId);
   if (!scene) throw new Error('共享布景不存在。');
   if (!scene.members.some((candidate) => candidate.memberId === memberId)) {
@@ -984,7 +984,7 @@ export function removeSharedSceneMember(
   });
 
   return {
-    project: ProjectSchema.parse({
+    project: validateProjectEdit(project, {
       ...project,
       sharedScenes: (project.sharedScenes ?? []).map((candidate) =>
         candidate.id === sharedSceneId ? updatedScene : candidate,
@@ -1008,7 +1008,7 @@ export function recordLocalOverrideOnLinkedShot(
   groups: readonly SharedSceneOverrideGroup[],
   now: () => Date = () => new Date(),
 ): Project {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   if (!shot?.sharedSceneLink) return rawProject;
 
@@ -1038,7 +1038,7 @@ export function recordLocalOverrideOnLinkedShot(
     },
   };
 
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((candidate) => (candidate.id === shot.id ? nextShot : candidate)),
     updatedAt: now().toISOString(),
@@ -1056,7 +1056,7 @@ export function restoreSharedSceneInheritance(
   groups: readonly SharedSceneOverrideGroup[],
   now: () => Date = () => new Date(),
 ): Project {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   if (!shot?.sharedSceneLink) throw new Error('该镜头未关联共享布景。');
   const sharedScene = (project.sharedScenes ?? []).find(
@@ -1086,7 +1086,7 @@ export function restoreSharedSceneInheritance(
     sharedScene,
   );
 
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((candidate) => (candidate.id === shot.id ? nextShot : candidate)),
     updatedAt: now().toISOString(),
@@ -1106,7 +1106,7 @@ export function pushLocalOverrideToSharedScene(
   groups: readonly SharedSceneOverrideGroup[],
   now: () => Date = () => new Date(),
 ): { readonly project: Project; readonly affectedShotIds: readonly string[] } {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   if (!shot?.sharedSceneLink) throw new Error('该镜头未关联共享布景。');
   const sharedScene = (project.sharedScenes ?? []).find(
@@ -1181,14 +1181,14 @@ export function detachShotFromSharedScene(
   shotId: string,
   now: () => Date = () => new Date(),
 ): Project {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const shot = project.shots.find((candidate) => candidate.id === shotId);
   if (!shot?.sharedSceneLink) return rawProject;
 
   const copy: Shot = { ...shot };
   delete copy.sharedSceneLink;
 
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((candidate) => (candidate.id === shot.id ? copy : candidate)),
     updatedAt: now().toISOString(),
@@ -1210,7 +1210,7 @@ export function deleteSharedScene(
   policy: DeleteSharedScenePolicy = { kind: 'reject-if-linked' },
   now: () => Date = () => new Date(),
 ): { readonly project: Project; readonly affectedShotIds: readonly string[] } {
-  const project = ProjectSchema.parse(rawProject);
+  const project = readEditBase(rawProject);
   const scene = (project.sharedScenes ?? []).find((candidate) => candidate.id === sharedSceneId);
   if (!scene) return { project: rawProject, affectedShotIds: [] };
 
@@ -1253,7 +1253,7 @@ export function deleteSharedScene(
   }
 
   return {
-    project: ProjectSchema.parse(updated),
+    project: validateProjectEdit(project, updated),
     affectedShotIds,
   };
 }

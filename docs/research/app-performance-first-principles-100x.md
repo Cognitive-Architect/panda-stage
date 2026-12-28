@@ -1,0 +1,219 @@
+# Panda Stage 整机软件第一性原理 100× 性能极限调研与架构实施方案
+
+> **基线与接手元数据**
+> - **基线测点 Commit**：`a981915a`（`origin/main`，已含导出 100× PR #2391）
+> - **开发分支**：`app_performance_first_principles`
+> - **实测宿主**：Windows 11 x64，`Intel(R) Xeon(R) Platinum` 8 物理核 / 16 逻辑线程 @ 2.50 GHz，33.27 GB RAM，Electron `43.1.1`（Chromium `150.0.7871.114` / Node `24.18.0`），无硬件 GPU（`Microsoft Basic Render Driver`）
+> - **Owner 审批状态**：全部 5 项推荐架构决策已确认，授权按 Phase A → Phase E 逐步实现、每阶段独立验证并提交推送。
+
+---
+
+## 0. 实时施工进度与接手清单（Handoff Tracker）
+
+> **致接手 Agent（无缝续接指南）**
+> - **唯一权威分支 / Draft PR**：`app_performance_first_principles` → **Draft PR #2398**（基线 `origin/main` @ `a981915a`，已包含导出 100× PR #2391）。
+> - **工作树路径**：`C:\Users\admin\.gemini\antigravity\worktrees\panda-stage-main\export_performance_first_principles`
+> - **重要纪律**：每完成一个 Phase（或独立验证通过的切片）立即 `git commit` + `git push origin app_performance_first_principles` 并同步更新本节；绝不 force-push，未经 Owner 授权不将 PR #2398 改为 Ready 或 Merge；运行 `pnpm typecheck` 务必设置 `$env:NODE_OPTIONS='--max-old-space-size=8192'`；编译 Electron 务必运行 `pnpm build:electron`（确保全部 5 个 preload 同步打包）；Shell 为 Windows PowerShell 5.1（用 `;` 与 `$LASTEXITCODE`，不用 `&&`/`||`）。
+> - **复测基准脚本（本机现成可重跑）**：
+>   - 域/主进程 I/O 微基准：`C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-domain-io.cjs`
+>   - 真实 Electron 端到端基准（冷启 / CLI / 编辑 / 观察 / 可见主窗口回放 / V8 覆盖率）：`C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-electron-live.cjs`
+
+| 阶段 / 切片 | 状态 | Commit SHA | 核心产出与实测收益 |
+| --- | --- | --- | --- |
+| **Slice 0**：调研报告落库与专用 Draft PR | 已完成 | `8f77b019` | 同步 `origin/main` (`a981915a`)，固化基线数据、架构决策与接手契约，已创建 Draft PR #2398 |
+| **Phase A**：止血零风险性能悬崖 | **实现已合入开发分支** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
+| **Phase B**：状态、校验、历史与合并刷新 | **已在开发分支完成，本机达标** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
+| **Phase C**：零拷贝观察引擎 + 事件推送 CLI + `panda-asset://` | 待开始 | — | 扩展 `DirectPngBatch` 覆盖 `region`/`layerIds`/`stageSize`/`editorial` + 绕开 `%TEMP%` 复制与三哈希、`stream` Server-Push 与去回环 TCP、`asset.image.read` Main 直读、`panda-asset://` 零拷贝协议、原生薄客户端 `panda-live.exe` |
+| **Phase D**：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点 | 待开始 | — | `ProductPreviewOverlay` 与编辑器回放态接入 `DirectStagePainter`（SSIM ≥ 0.9990）、领域 WeakMap/LRU 索引与纯内存 WAV 静默/口型分析 |
+| **Phase E**：冷启动极致瘦身 + 异步 FLA/AutoRig + 双轴独立复审 | 待开始 | — | Preload 瘦身（2.62 MB → ~25 KB）、Main 单文件打包与首屏置顶、Renderer `React.lazy` 与隐藏窗口去 CSS、FLA 会话常驻 ZIP 与 AutoRig/PSD Worker 化、并行双轴 `code-review`（Standards + Spec）与全量验收 |
+
+### 2026-12-28 接手进展
+
+- **A 收尾**。修正 6 个链接，改按准备后的整镜与对象入口验证发言人跟随。同步主线 `36d5212a` 时保留素材库缩略图、视频截取来源限制，以及语音识别对版本和打开实例的校验。合并后定向单测 51 条、集成 26 条通过。[合并时的 GitHub 检查](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52205865975)。
+- **B 第一批**（`adb0928e`）。在编辑器当前的已验证快照上复用 `tryParseProjectShotEdit`，其他输入保留完整校验。将已有图层复用逻辑移至领域层，先检查校验后的对白锚点归属。编辑器、自动化、对白和位置 6 个文件共 112 条定向用例通过。
+- **同一操作对照**。取上方域基准的 Large 工程（50 镜、287 素材），Node 24 在正式 `EditorProjectStore` 和 `HistoryStore` 上预热 3 次、重开，再连续 50 次改首镜第一句，订阅变更并验证 50 次撤销和重做。合并版每次中位数 486.43 ms，本批 193.16 ms。未改镜头复用 0 → 49，首镜未改图层 0 → 12。两次进程的回收噪声不同，暂不据此判断内存目标。该计时不含命令传输、画面重绘或保存。
+
+- **B 第二批**（`a8368fa1`）。复用自动保存的比较函数并保留编辑器的字段顺序、正负零和未定义字段规则。普通编辑和撤销不再序列化整份工程，历史与保存基准按内容比较，校验过期操作的显式文本凭据保持原样。主进程中两个只查存在或未保存状态的入口改用 `getProjectSnapshotIdentity`。96 条定向单测、62 条保存与恢复等集成测试通过。上一提交的剧本适配测试在 CI 单次超时，原 5 秒限制下本机单测用时 1.44 秒，未调整用例或时限。
+- **同一 50 镜工程复测**。内部对白编辑中位数 **4.81 ms**，未改 49 镜及首镜 12 层均复用，50 步撤销和重做验证通过。保留起止快照、只清空测试进程中的 50 条历史后回收约 0.45 MiB，这只是历史增量估算，整机内存仍待测。
+- **真实 Electron**。字幕验证器在测试副本中移除示例自带的一句和对应音轨，保留空态、单条、批量和历史断言。单条后 1 条待排、1 次撤销，批量后共 3 条待排、2 次撤销。15 镜 65 素材真实窗口用常驻 `stream` 逐条核对回执和版本，15 次关键帧和 5 次对白中位数分别为 **172.95 / 151.42 ms**，查询、撤销、重做、最后一条立即保存、读盘与已保存状态一致。整机目标尚未达成。
+- **B 第三批**（`29f4df58`）。仅对桌面自动化 `dialogue.update` 与 `layer.keyframe` 合并 React 工程通知。空闲时立即处理，拖拽、忙碌和暂停保护保留。每条命令仍独立提交版本和撤销记录。直接等下一帧在实机上经常每笔都重画，改为从第一笔计时 80 ms，后续写入不续期。读命令、保存、撤销、人工输入和切换可提前刷新。手动编辑保持即时通知。
+- **同一真实窗口场景**。15 镜 65 素材，15 笔关键帧、5 笔对白的命令回执中位数为 **38.87 / 2.34 ms**。20 笔连续写入共 1116.98 ms，最慢一笔 223.60 ms。这组在本地界面类型检查结束后采集。同一构建在类型检查期间的中位数为 146.10 / 104.07 ms，整批用时 3064.54 ms，最慢一笔 307.73 ms。两组均核对每次回执与版本，并验证查询、撤销、重做、最后一笔立即保存后读盘与未保存标志。回执耗时不含最后一帧画完，仍有重画带来的长等待，尚未达到每笔 1–2 ms 的目标。
+- **验证**。编辑和桌面命令 72 条、会话 17 条、保存及关闭集成 29 条、导出和自动保存 18 条通过。真实窗口单句及批量字幕验证通过。同步导出服务接线测试对轻量查询的断言，保留未保存检查。前一版 CI 导出与 FLA 预览两项本机按原限时复跑用时 531 和 372 ms。
+- **B 第四批**（`9e34135b`）。关键帧插入、已有值和曲线编辑复用 `tryParseProjectShotEdit`。自动化、图层和时间轴曲线入口只接受编辑器当前已验证的对象。对同 ID 的外来副本继续整份校验，保留曲线、锚点与最终缩放限制。新回归覆盖了副本中其他镜头损坏的情况。6 个文件 102 条测试、定向 ESLint 和界面构建通过。
+- **分开测两种操作**。同一 50 镜 287 素材工程，走 `applyDesktopLayerKeyframe` 和正式编辑器，分别预热 2 次再重开，各写 9 次首镜首个角色的横向位移，逐笔核对值与键数，撤销 9 次再重做 9 次。修改已有键的单笔中位数 **206.24 → 5.79 ms**，插入新键 **93.15 → 7.61 ms**。两者都复用其余 49 镜。这是编辑器内部计时。
+- **第四批真实 Electron 复测**。沿用 15 镜工程，15 条关键帧（3 条改值、12 条插入）及 5 条对白，回执中位数 **4.14 / 2.64 ms**。连续 20 条总计 **427.24 ms**，其中第 12 条耗时 **298.26 ms**。逐笔版本、查询、撤销、重做、最后一笔立即保存、读盘与已保存状态一致。下一步优先定位较慢的一笔，整机目标仍未达成。
+- **立即取图修复**（`b5e669bc`）。真实窗口写完关键帧马上调用 `observe.frames`，首次复现主进程仍持有前一版而拒绝取图。复用已有的 `captureProductionBaseline`，仅让取图的工程查询先同步对应版本，保留过期请求检查。两种后台渲染时机的测试先失败再通过，含生产恢复共 26 条集成测试通过。主程序和 5 个预加载入口构建后同场景实测，未手动保存就能取得第 1 版第 0 帧 PNG，取图返回的图层横坐标为预期的 417。
+- **A 合并复核**。按本 PR 的改造优先，普通缩略图让编辑器和自动化共用原生 PNG / JPEG 快速处理，失败时仍交给 FFmpeg。素材库 1024 像素对比预览保留独立设置。视频截取保留来源和区间匹配，试听复用已验证工程，语音识别继续核对版本和打开实例。缩略图单测 25 条、素材库集成 15 条通过。真实 Electron 调用 `library.preview` 将 1920×1080 PNG 转为 256×144，测试进程只记录到原生处理调用。
+
+- **B 连续编辑停顿**。同一 15 镜 65 素材工程改为 15 笔关键帧和 65 笔对白。采样复现 278 ms 长等待，特效缓存每次失效的唯一差异是未选中角色的操作回调。保留选中手柄与变形的刷新条件，复用未变像素，合并撤销工具条刷新，未打开的素材菜单复用控件。正式构建 80 笔最慢一笔 113.79 ms，撤销、重做和立即保存核对通过，仍有界面绘制开销。图层和菜单等 78 条用例通过。
+
+- **B 增量校验扩展**。音频、镜头、相机、离散键、特效、骨骼、事件批量操作与共享场景沿用编辑器当前已验证版本，合成映射与位移预览复用有效快照。目录变化仍检查全局引用，旧版本和陌生输入回退完整解析；人物动作重叠等改用索引与排序扫描。12 个文件 219 项测试及增量 lint 通过。
+
+- **B 呈现时序**。字幕锚点、时长、关键帧、台词、镜头名、音频和相机写入在首个空闲帧合并刷新，保留从第一笔起算 80 ms 的兜底；查询、用户输入、撤销和会话切换仍可立即读取最新版本。36 项测试通过。桌面连续 80 笔本轮最长 80.03 ms，修订 83 已保存并从磁盘复核。
+
+- **B 主进程读取**。`src/main/index.ts` 读取整棵工程的 `getProjectSnapshot()` 调用已清零，元数据查询、正式保存和外部可编辑副本仍走独立接口。覆盖自动保存、音频、缩略图、导出、逐帧观察 165 项通过，2 项沿用测试环境跳过。
+
+- **B 正式保存**。沿用原保存通道，已确认快照可只回传版本凭据、文件信息和历史警告。主进程复用上一笔原子写入的不可变基线，外部替换、修改和取不到文件版本均回退读盘；提交前仍校验活动快照。46 项回执/协议测试与 78 项保存、恢复、关闭和素材导入集成测试通过，Electron 构建通过。
+
+- **B 播放通知拆分**。时间和界面设置有独立的订阅与读取接口，仅依赖单类内容的控件已迁移。时间轴主视图等混合消费者继续读取一致的完整快照。单测 70 项通过，增量 lint 通过。
+
+- **B 工作台隐藏面板**。复用 Dockview 的真实可见性和 React Activity，折叠或关闭后暂停订阅，显示时使用最新数据并保留草稿，布局重排保留舞台。27 项测试和增量 lint 通过。
+
+- **B 图层与检查器**。图层面板按结构和实际尺寸变化测量，图层顺序、父级查询改为索引。检查器和画布按同一工程、镜头和时间复用原始帧，保留零秒参考姿势及对白投影。71 项测试和增量 lint 通过。
+
+- **B 单镜头内复用**。无对白锚点时只解析替换的图层，镜头规则仍检查完整组合。存在锚点时保留独立解析以保护历史。225 项单测通过。50 镜 287 素材工程内对白中位数 0.69 ms，关键帧改值及插入 1.18 / 1.50 ms。保留首尾版本后清空 50 步历史释放约 0.401 MiB，50 次撤销和重做均还原正确。
+
+- **B 桌面验收与画布保留**。`verify-workbench.cjs` 实测发现 React Activity 会让 Konva 拆掉原画布。画布改为直接暂停工程、镜头、时间、视口和选择等订阅，其他面板继续使用 Activity。原验证器复跑通过，分组、折叠、关闭重开、重置布局仍保留原画布、编辑状态与撤销。52 项关联测试与增量 lint 通过。
+- **B 最终性能复测**。15 镜 65 素材工程，Electron 明确确认 `isVisible() === true` 且未最小化后，用 `panda-live stream` 常驻连接按版本串行写入。15 笔关键帧 + 5 笔对白，回执中位数 1.93 / 1.44 ms，20 笔总计 58.19 ms，最长 10.83 ms。独立启动后改为 15 + 65 笔，中位数 1.86 / 1.07 ms，总计 425.11 ms，最长 60.94 ms。两组均验证查询、撤销、重做、最后一笔即刻保存和磁盘读回（修订 23 / 83）。立即观察返回修订 1，位置 X=417。未再复现 298 ms 卡顿，长串中仍有 30–61 ms 的等待。
+
+- **B 验收补充**。重新构建主程序与预加载后，真实可见窗口 80 笔回执中位数为 1.75 / 1.22 ms，最长 61.90 ms，修订 83 落盘和立即取图正确。更新画布资源测试以检查新的共享帧入口、预处理复用和实际求值路径，保留原图读取与资源释放断言。关联 30 项测试通过。
+
+### 0.1 接手施工指引与已踩坑避雷（后续从 Phase C 开始）
+
+#### 已确认必须遵守的工程避雷点（Phase A 实测验证）
+1. **`SelectableLayer` 必须保持纯函数无 Hook**：`tests/unit/canvas-composite-character.test.ts:348` 直接以普通函数 `SelectableLayer({...})` 调用它而非通过 React 渲染；任何缓存状态必须通过模块级 `WeakMap<Konva.Group, ...>` 或外层 `InteractiveSelectableLayer` 持有。
+2. **`StageRenderer.tsx` 与 `CanvasStage.tsx` 的 `data-*` 合同**：
+   - `tests/unit/product-preview-overlay.test.ts:776` 用正则检查源码中 `data-layer-visual-state-json={ showStageLabel ? JSON.stringify...`；
+   - `tests/unit/stage-coverage-mask.test.ts:405,413` 检查 `data-coverage-mask-layer-ids` 与 `data-coverage-mask-target-json`；
+   - `scripts/verify-animation-canvas-history.cjs`、`verify-animation-playback-persistence.cjs`、`verify-character-composite.cjs` 在**暂停/定位状态**读取 `dataset.layerJson`、`dataset.evaluatedLayerJson`、`dataset.visualStatusJson`、`dataset.targetReadyLayerIds`。因此暂停态必须保持准确，仅在 `playbackActive === true` 期间冻结/跳过高频字符串化。
+3. **`HiddenWindowManager` 默认超时合同**：`tests/unit/hidden-window-manager.test.ts:133,157` 用假时钟断言无参构造默认 `FORMAL_REUSE_IDLE_MS = 2_000`；长保活（`10 * 60_000`）务必仅在 `src/main/index.ts` 通过 `formalReuseIdleMs` 选项注入。
+4. **`RecentProjectsService` racy-clean 与 IPC mock**：`tests/unit/recent-projects-service.test.ts:145` 在同毫秒写入等长 `project.json`，因此 stat 缓存必须保留 2 秒 racy-clean 窗口；`tests/unit/recent-projects-ipc-handlers.test.ts` 的 mock 对象仅提供 `record` 未提供 `recordEntry`，保留降级分支。
+
+#### Phase B 原始施工清单，实际进展见上方（预期收益：Agent 单条编辑 `177 ms → 1–2 ms`，50 步历史堆内存 `298 MB → 5–10 MB`，回放消除 6 面板风暴）
+1. **O(1) 脏检测与结构等值比较（[EditorProjectStore.ts](../../src/renderer/stores/EditorProjectStore.ts)）**：
+   - 当前 `:389-390` 在每次 `commitProject` 无条件跑 `2× JSON.stringify(project)`，`:845` 在每次 `applyHistoryProject` 再跑 `JSON.stringify(project)` 与 `this.savedProjectJson` 比较。
+   - **做法**：实现结构引用短路等值比较 `structuralEqual(a, b)`（共享引用 `Object.is(a, b)` 直接 O(1) 返回 `true`，只遍历变更切片），用 `structuralEqual(project, current.project)` 替代双 `JSON.stringify`，用 `this.savedProject` 引用 + `structuralEqual(project, this.savedProject)` 替代 `this.savedProjectJson`（并同样优化 `describeProjectChangeSet`）。
+2. **全量高频域服务增量切片校验 + 持久化结构共享（[src/domain/models/project.ts](../../src/domain/models/project.ts) & `src/domain/services/*`）**：
+   - 扩展 `tryParseProjectShotEdit`（当前仅处理单镜编辑）为通用增量验证器 `validateProjectEdit(previous, proposed)`（覆盖单镜编辑、单目录编辑、单合集编辑，仅校验变化切片并保持未改动数组/对象引用不变）。
+   - 迁移高频破共享服务：`DialogueService`（实测 50 镜单次 `253 ms`、50 步历史 `298 MB`！）、`AudioClipService`、`PositionProjectService`（同时修复 `positionStore` 补接 `ownsValidatedSnapshot`）、`shot-camera.ts`、`ShotService`、`LayerMotionService`/`replaceLayerAnimation.ts`（含 `LayerTransformPanel.tsx:783` 拖动预览避免全量 `ProjectSchema.parse`）、`DiscretePropertyKeyService`、`EffectCueService`、`CharacterBoneService`、`TimelineEventBatchService`、`SharedSceneService`，并修复 `layerStore` 在合成内 `ownsValidatedSnapshot` 失效问题。
+   - 消除 `projectReferences.ts`（`:515,641,976,1007,1138,1207`）与 `validateMotionBasisReferences` 中的 O(N²) 线性扫描。
+3. **帧合并呈现屏障 + 去除空闲 `setTimeout(0)`（[EditorProjectStore.ts](../../src/renderer/stores/EditorProjectStore.ts) & [useDesktopAutomation.ts](../../src/renderer/shell/useDesktopAutomation.ts)）**：
+   - 在 `EditorProjectStore` 新增 `runCoalescedPresentation(fn)` / `flushPresentation()`：同步提交正式 `snapshot` 与 `history`（保证 `getSnapshot()`、`query`、`observe`、`save`、`undo`/`redo` 永远 100% 同步看到最新精确 `revision`），仅将 React UI `listeners` 通知合并至下一帧 `requestAnimationFrame`，并将 `syncAutosave` 合并至短防抖窗口（保存/关闭/切换前强制 `flushPresentation()`）。
+   - 移除 `useDesktopAutomation.ts:71` 在非拖拽空闲态的 `setTimeout(flush, 0)` 宏任务延迟，并在写入命令包一层 `runCoalescedPresentation`，让 Agent CLI 单条写入在 **`< 1–2 ms`** 直接返还回执！
+4. **清零 Main 进程 25 处 `structuredClone(Project)` 泄漏 + 精简保存链路（[src/main/index.ts](../../src/main/index.ts) & [AutosaveService.ts](../../src/main/services/AutosaveService.ts) & [ProjectService.ts](../../src/main/services/ProjectService.ts)）**：
+   - 用 `autosaveService.borrowProjectForCanvas(root)` / 新增轻量只读查询 `hasTrackedProject(root)` / `isDirty(root)` 替换 `src/main/index.ts` 中的 25 处 `autosaveService.getProjectSnapshot(root)`（尤其是 `:603`、`695` 等布尔判断和 `AssetImportService` / `ExportPreparationService` / `SeriesProductionService`）。
+   - 精简 `project:saveTracked`（Main 已持有最新校验快照时跳过冗余磁盘重读；IPC 回执避免重复全量 `ProjectSchema.parse` 克隆返回）。
+5. **拆分 `timelineUiStore` 高频 `currentTimeMs` 通道 + 隐藏 Dockview 面板休眠 + 消除强制回流**：
+   - 拆分 `src/renderer/stores/timelineUiStore.ts`（为 `currentTimeMs` 提供独立订阅器 `useTimelineCurrentTime()`，避免 65 个非时间订阅者每帧重渲）；
+   - 暂停 `EditorWorkbench.tsx` 中未激活/隐藏的 Dockview 面板订阅（解决实测 `3,058` 个常驻 DOM 节点与 `13,148` 次 `JSON.stringify`）；
+   - 消除 `ShotLayerListPanel.tsx:355` 60fps 强制同步布局回流（`measureRowGeometries`）及检查器（Inspector）中每帧 O(L²) 未缓存 `evaluateShotAtTime` 调用。
+
+#### 后续 Phase C / D / E 要点提示
+- **Phase C**：扩展 `DirectPngBatch`（`direct-batch.worker.ts` + `ExportService.ts` + `desktop-automation-frame-observation.ts`）支持 `observationRegion` / `layerIds` / `stageSize` / `editorialSequence`，只读观察直读 Main stat 校验原图字节跳过 `ExportPreparationService` `%TEMP%` 复制与三哈希及 12 帧硬切；`asset.image.read` 在 Main 直接处理绕开 Renderer；消除 `desktop-automation.ts:5684-5746` Main-to-Main 回环 TCP；为 `stream` 增加原生 Server-Push 事件帧、`parallelRead` 连接复用、`help` Schema 缓存与 `panda-live.cjs` `pid` 探活；新增可选 ~40 KB Win32 原生薄客户端 `scripts/panda-live.cs`；注册自定义沙箱安全 `panda-asset://` 零拷贝协议服务缩略图与画布图像。
+- **Phase D**：将 `ProductPreviewOverlay` 与编辑器播放/拖动接入已验证的 `DirectStagePainter`（共享单一 `ImageBitmap` 纹理池，不支持特性自动降级 Konva，对拍 Konva SSIM ≥ 0.9990 / PSNR ≥ 46 dB）；补齐领域热点（`buildFormalStageRenderModel` WeakMap `assetsById`、`evaluate-fla-graphic.ts` 512 槽 LRU + `tracksById`、`resolveCompositionDialogues/AudioClips` WeakMap 缓存、`resolveCharacterPropOcclusionSplits` 零分配短路）与纯内存 WAV 静默检测/17 频点口型分析（零 `ffmpeg.exe` 启动）。
+- **Phase E**：斩断 `preload/` 与 `shared/` 对 `src/domain/index.ts` 的 barrel 导入、惰性化 20+ 顶层单例、动态 `import()` `paper.js`/`imagetracerjs`、`vite.preload.config.ts` 开 `minify: true`；Main 核心打包 + 懒加载重模块 + `createMainWindow()` 置顶延迟 DPAPI/字体枚举（复用 Phase 0 `PersistentWindowsNativeHelper`）/`prewarmFormal()`；移除 `src/export-renderer/index.tsx:4` 的 `../renderer/styles.css` + Renderer `React.lazy()` 拆包 + 压缩 3.94 MB 空状态图；FLA `FlaParserWindowManager` 按 `sessionId` 常驻窗口与 ZIP 句柄 + `Uint8Array` 快照 + 异步 preflight；AutoRig/PSD `deflateSync`/`readPsd`/蒙皮移入常驻 Worker 池 + `transferList`；最后按 `code-review` 技能启动两个并行 `research` 子代理对 `a981915a..HEAD` 做 Standards + Spec 双轴独立复审，清零缺陷并跑全套 `pnpm ci:full` + 实机基准验收。
+
+### 已确认的 5 项 Owner 架构决策
+1. **选项 1A（状态所有权 + 帧合并呈现屏障）**：保留 `AGENTS.md` §4 的 Renderer `EditorProjectStore` 单一正式所有权，通过全量增量切片校验 + 持久化结构共享 + O(1) revision 脏检测 + rAF 帧合并呈现屏障（去 `setTimeout(0)`），让 Agent 写入 `< 1–2 ms` 即返，同时 GUI/Autosave 按帧合并刷新且 `query`/`observe`/`save` 永远读到最新同步提交状态。
+2. **选项 2A（统一 `DirectStagePainter` 引擎）**：`ProductPreviewOverlay` 与编辑器播放/拖动过程全面切换至已验证的 `DirectStagePainter`（对拍 Konva SSIM 0.99967 / PSNR 56.83 dB），共享单一 `ImageBitmap` 纹理池，不支持的高级特性自动回退 Konva。
+3. **外围强校验 + 内部可信增量契约 + `panda-asset://` 零拷贝协议**：外部边界（磁盘加载、恢复、导入、外部 CLI TCP）保持 100% 严格 Zod 校验；内部可信 IPC 通道采用已校验快照借用与增量 Delta 回执，缩略图与画布图像通过自定义 `panda-asset://` 零拷贝协议直接交付 Chromium。
+4. **常驻零 CSS 观察宿主 + 零临时盘只读观察**：无头观察宿主跨 LLM 思考轮次常驻内存（空闲 10 分钟休眠，淘汰单次即毁与 2 秒销毁），扩展 `DirectPngBatch` 支持 `observationRegion`/`layerIds`/`stageSize`/`editorialSequence`，只读观察直接消费 Main stat 校验原图字节（正式导出仍保留完整冻结快照隔离）。
+5. **双轨 CLI 加速**：强化 `stream` 原生 Server-Push 事件推送与连接复用（消除 250–500 ms 轮询、Main-to-Main 回环 TCP 与死端口超时），并附带零依赖 ~40 KB 原生 Win32 薄客户端（`panda-live.exe`，与 `panda-live.cjs` 并存）替代单次调用 168 ms 的 `ELECTRON_RUN_AS_NODE=1` 启动。
+
+---
+
+## 1. 第一性原理 Roofline 判决：软件本身“100× 加速”的物理边界
+
+按**信息论最小工作量 + 本机实测硬件常数**（本地 TCP+Electron IPC 往返实测 **`0.26–0.61 ms`**、V8 指针共享对象更新 **`0.01 ms`**、NVMe/页缓存读写 **`2–5 ms`**、驻留 `DirectStagePainter` 绘帧 **`0.7–1.5 ms`**）推导各核心链路的物理天花板：
+
+| 核心场景 / 操作 | 现状实测（本机真实运行） | 第一性原理物理极限 | 可达提速倍数 | 决定极限的物理边界 |
+| --- | ---: | ---: | ---: | --- |
+| **Agent 单条编辑（`layer.keyframe` / `dialogue.update`，可见窗口）** | **180.0 ms**（15 镜） / **~400–550 ms**（50 镜） | **0.8 – 2.0 ms** | **100× – 300×** | 实测 `stream` TCP+IPC 仅 **0.26 ms**；增量校验 + O(1) 共享提交 + 视图帧合并后可直逼 IPC 下限 |
+| **Agent 视觉观察（`observe.frames` 3 帧 640×360，含思考间隔）** | **1,258.0 ms**（首次 496 ms，此后每次 1,258 ms） | **10 – 18 ms** | **70× – 125×** | 驻留零 CSS 直绘 Worker（3×0.8 ms 绘 + 4 ms 并行 PNG）+ 内存位图缓存 + 事件推送（消灭冷启与轮询） |
+| **Agent 素材读取（`asset.image.read` 读已有 PNG）** | **186.2 ms** | **0.8 – 1.5 ms** | **120× – 230×** | Main 直接服务本地文件/stat 缓存，消灭 Renderer 拥堵排队 + 4 跳 IPC 乒乓 + JS `btoa` 编码 |
+| **Agent CLI 调用入口（安装版 `panda-live.cmd`）** | **167.6 ms**（单次） | **0.26 ms**（`stream`）/ **4 ms**（原生薄客户端） | **40× – 645×** | 消除每次调用冷启 150 MB+ `Panda Stage.exe`（`ELECTRON_RUN_AS_NODE=1`） |
+| **可见窗口实时回放 / 拖动（10 图层 + 1 发光模糊层）** | **140.7 ms/帧（7.16 fps，P95 218.8 ms，100% 掉帧）** | **1.0 – 2.0 ms/帧（500+ fps 算力，满帧 60/120fps）** | **70× – 140×** | 统一 `DirectStagePainter` 解耦缓存 + 消灭每帧 `getImageData`/新建 `<canvas>`/6 面板广播/强制回流 |
+| **素材库 50 张缩略图缓存命中（`asset-thumbnail:read`）** | **813.6 ms（16.3 ms/张）** | **3 – 8 ms（全部 50 张）** | **100× – 270×** | 消灭 50× `structuredClone` + 50× `ProjectSchema.parse` + Base64 双正则，切零拷贝 `panda-asset://` 协议 |
+| **导入 1 张 2 KB 小图（工程已有 65–287 素材）** | **415.0 ms**（65 素材） / **~1,500 ms**（287 素材） | **4 – 8 ms** | **80× – 250×** | 消灭 `O(已有全部磁盘素材字节)` 全盘重算 SHA-256 与 16× `ProjectSchema.parse` |
+| **打开工程 / `Ctrl+S` 脏保存（15–50 镜，12 个历史工程）** | 打开 **650–3,500 ms** / 保存 **437–1,500 ms** | 打开 **15–45 ms** / 保存 **6–18 ms** | **40× – 100×** | 消灭 22–33× Zod、消灭 `RecentProjectsService.record()->list()`（382 ms 丢弃返回值）、精简保存回执 |
+| **FLA 多位图导入（20 张位图）** | **~15,000–30,000 ms**（20 次冷启窗口+整包重解压） | **30 – 60 ms** | **300× – 500×** | 单会话常驻 ZIP 句柄 + 并行解码 + `Uint8Array`（消灭 `Array.from` 百万元素数组） |
+| **50 步撤销历史内存（50 镜工程）** | **263.2 MB** | **~5 MB** | **50× 内存压缩** | 全量 domain 服务保持持久化结构共享 |
+| **Preload 窗口加载（`preload/index.js`）** | **1,053 ms**（2,615 KB，**95.9% 未使用**） | **4 – 8 ms**（~25 KB 压缩后） | **130× – 260×** | 斩断 barrel 污染，踢出 395 KB `paper.js`、152 个 domain 模块与 CLI Zod，开启 `minify` |
+| **Main 进程模块加载（`require('main/index.js')`）** | **1,633 ms**（6,904 次 `Module._load`） | **15 – 30 ms** | **55× – 100×** | 主进程核心单文件打包 + 按需懒加载 FLA / AutoRig / Export / Automation Schema |
+| **Electron 整机冷启动（OS spawn → 窗口可交互）** | **3,231 ms** | **~450 – 650 ms** | **5× – 7×** | **不可突破的物理墙**：Chromium 进程初始化与首窗口创建下限 ~300 ms |
+
+---
+
+## 2. 真实运行数据与源码级 12 大结构性浪费（基线证据链）
+
+### 2.1 实测微观与端到端基线数据
+
+#### A. 启动与模块加载实测（`M1` + `E1`）
+- **Electron 真实冷启动瀑布（`E1`）**：
+  - `processStart → require('dist-electron/main/index.js')`：**`1,632.8 ms`**（同步执行 **6,904 次 `Module._load`**，加载 751 个未打包 `.js` 文件共 12.66 MB；其中仅 `shared/desktop-automation-api.js` 构造 Zod Schema 就占 **`565.6 ms`**，`domain/index.js` **`448.8 ms`**，`domain/models/project.js` **`411.9 ms`**，`main/ipc/desktop-automation.js` **`284.2 ms`**，`FlaImportService.js` **`114.1 ms`**）
+  - `app.whenReady()`：**`1,685.5 ms`**
+  - `desktop-automation` TCP 在线：**`1,841.2 ms`**
+  - `mainWindow dom-ready`：**`3,217.4 ms`** / `ready-to-show`：**`3,230.9 ms`**
+  - 同时在 [src/main/index.ts](../../src/main/index.ts) 立即 `await hiddenWindowManager.prewarmFormal()` 并发拉起第 2 个 Chromium 渲染进程，且后台串行 spawn 4 次 `reg.exe` 并逐个 `await lstat()` 扫描 `C:\Windows\Fonts` 全部 400–1,000+ 字体文件。
+- **Preload 与 V8 真实执行覆盖率（`M1` + `E5`）**：
+  - `dist-electron/preload/index.js`（2,615 KB）：编译 `83.6 ms` + 执行 **`969.8 ms`** = **`1,053.4 ms`**；V8 精确覆盖率实测 **2,586 KB 中仅执行 105 KB，高达 `95.9%` 为完全死代码**！
+  - `dist-electron/preload/hidden.js`（2,019 KB）：编译 `51.5 ms` + 执行 **`341.6 ms`** = **`393.1 ms`**。
+  - 根因：18 个 `preload/` 和 `shared/` 文件从桶入口 [src/domain/index.ts](../../src/domain/index.ts) 值导入 `ProjectSchema`，连带拉入 20+ 个顶层单例副作用以及 395 KB UMD IIFE `paper/dist/paper-core`，且 [vite.preload.config.ts](../../vite.preload.config.ts) 设置了 `minify: false`。
+- **Renderer 打包体积**：同步加载 JS 合计 **8.9 MB**（`main-*.js` 6.06 MB + `styles-*.js` 2.74 MB），CSS **800 KB**，空状态 PNG **3.94 MB**；`React.lazy()` = 0 次；[src/export-renderer/index.tsx](../../src/export-renderer/index.tsx) 将全部 121 个 UI CSS 导入无头隐藏窗口。
+
+#### B. 工程规模扩展、校验、序列化与历史内存实测（`M2` + `M3`）
+
+| 工程规模 | 压缩 / 落盘 JSON | `ProjectSchema.parse` | `tryParseShotEdit` | `JSON.stringify` | `structuredClone` | 破共享单次提交（`DialogueService`） | 50 步历史内存（共享 vs 破共享） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Demo (1 镜, 4 素材)** | 5 / 7 KB | 0.54 ms | 0.29 ms | 0.02 ms | 0.07 ms | 1.7 ms | — |
+| **Small (3 镜, 27 素材)** | 65 / 131 KB | 1.92 ms | 0.62 ms | 0.33 ms | 0.97 ms | 7.1 ms | — |
+| **Medium (15 镜, 147 素材)** | 978 / 2,186 KB | **19.05 ms** | **1.14 ms** | **5.35 ms** | **14.84 ms** | **45.45 ms**（vs 快路径 2.36 ms） | **3.21 MB vs 49.2 MB (15.3×)** |
+| **Large (50 镜, 287 素材)** | 5,125 / 11,730 KB | **82.85 ms** | **1.56 ms** | **31.98 ms** | **89.82 ms** | **224.09 ms**（vs 快路径 3.47 ms = **64.6×**） | **5.26 MB vs 263.2 MB (50.0×)** |
+
+#### C. 真实 Electron Agent CLI 与可见主窗口回放实测（`E2` + `E3` + `E4` + `E5`）
+- **CLI 传输**：`node panda-live.cjs` **`103.4 ms`**；安装版 `ELECTRON_RUN_AS_NODE=1` **`163.0–167.6 ms`**；常驻 `stream` `session.info` **`0.26 ms`**（快 **645×**）；`stream` `query project` **`0.61 ms`**（`rendererRoundTripMs = 0.25 ms`）；`stream help layer.keyframe` **`13.8 ms`**。
+- **可见窗口实时编辑（15 镜 65 素材 + 1 发光模糊层）**：`project.open` **`252.5 ms`**；单条 `layer.keyframe` **`180.02 ms`**（15 条串行 **`2,398.5 ms`**）；单条 `dialogue.update` **`181.65 ms`**；`batch(15)` **`238.0 ms`**；`asset.import(2 KB PNG)` **`415.0 ms`**；`asset.image.read` **`186.2 ms`**；脏 `project.save` **`437.0 ms`**。
+- **Agent 视觉观察（3 帧 640×360 PNG）**：预热 `obs2Warm` **`496.3 ms`**；思考 2.6 秒后 `obs3After2600msPause` **`1,258.0 ms`**；带裁剪框 `obs4RegionKonva` **`1,094.4 ms`**。
+- **可见主窗口真实回放（2.23 秒，10 图层 + 1 发光模糊层）**：仅完成 **`16` 帧（`7.16 fps`，`P50 = 140.7 ms`，`P95 = 218.8 ms`，100% 掉帧）**，期间产生 **`241` 次新建 `<canvas>`**、**`27` 次 `getImageData`（`96.1 ms`）**、**`608` 次 `window.addEventListener` / `617` 次 `removeEventListener`**、**`7,795` 次 `JSON.stringify`（`644 KB`）**、**`3,058` 个常驻 DOM 节点**。
+
+#### D. 主进程 I/O 与领域帧求值实测（`M5` + `M4`）
+- `RecentProjectsService.record()`：`N=1` **`68.3 ms`** → `N=12` **`381.6 ms`**（末尾调用 `this.list()` 重读并 Zod 解析全部 12 个工程，且调用方丢弃返回值）。
+- `AssetThumbnailService`：50 张缓存命中 **`813.6 ms`**（16.3 ms/张）；10 张未命中 **`176.5 ms`**（无并发上限 `ffmpeg.exe` + `fsync`）。
+- `AssetImportService.indexExistingDuplicates()`：`0 / 50 / 150` 既有素材 → **`17.2 / 51.3 / 120.0 ms`**（全盘重算所有旧素材 SHA-256）。
+- `FFmpegAdapter.probeAudioFile()`（25 MB WAV）：全文件拷贝 **`25.97 ms`** vs 44B 头部 **`1.90 ms`**（**13.7×**）。
+- 领域帧求值：`evaluateShotAtTime` `0.269 ms` vs `prepareShotCached` `0.084 ms`（**3.21×**）；`buildStageRenderModel` `collectCandidates: true` `0.116 ms` vs `false` `0.038 ms`（**3.05×**）；`speaker-focus` 带 `depth` `0.091 ms` vs `0.005 ms`（**18.6×** 惩罚）。
+
+---
+
+## 3. 分阶段架构重构与验证合同
+
+### Phase A：止血零风险性能悬崖
+1. [RecentProjectsService.ts](../../src/main/services/RecentProjectsService.ts) & [src/main/index.ts](../../src/main/index.ts)：移除 `record()` 无用尾部 `this.list()`，为 `list()` 增加 `(projectFilePath, mtimeMs, size)` 元数据缓存。
+2. [SelectableLayer.tsx](../../src/renderer/features/canvas/SelectableLayer.tsx)、[CanvasStage.tsx](../../src/renderer/features/canvas/CanvasStage.tsx)、[StageRenderer.tsx](../../src/renderer/stage/StageRenderer.tsx)：消除 inline `ref` 引起的每帧缓存重建与 `getImageData`；将 `currentTimeMs` 从 `gestureContext` 拆出消除全局监听器风暴；对 `data-*` 全量 `JSON.stringify` 属性做受控优化（保证全部现有 `verify:*` 与测试兼容）；复用已求值帧消除 O(L²) `evaluateShotAtTime`；补齐 `StageTemporalVisual` `useLayoutEffect` 依赖数组。
+3. [AssetThumbnailService.ts](../../src/main/services/AssetThumbnailService.ts)、[AssetPreviewAudioService.ts](../../src/main/services/AssetPreviewAudioService.ts)、[AssetImportService.ts](../../src/main/services/AssetImportService.ts)、[FFmpegAdapter.ts](../../src/main/services/FFmpegAdapter.ts)、[CacheService.ts](../../src/main/services/CacheService.ts)、[src/preload/index.ts](../../src/preload/index.ts)：使用 `borrowValidatedProject`、有界并发 + `nativeImage` 缩略图、去掉缓存 `fsync`、移除音频 `hashIndexKey` 中 `project.updatedAt`、WAV 44B 头部读取、导入复用已持久化 `asset.sha256` + 单读缓冲、修复 Preload 双重解析 Bug。
+4. 领域与观察快赢：渲染热路径统一 `collectCandidates: false`；[resolve-speaker-focus-camera.ts](../../src/domain/resolve-speaker-focus-camera.ts) 改用 `prepareShotCached`；[HiddenWindowManager.ts](../../src/main/windows/hidden-window-manager.ts) 延长/保持观察窗口常驻。
+
+### Phase B：状态 / 校验 / 历史大动脉 + 帧合并呈现屏障
+1. 统一域服务增量切片校验与持久化结构共享（迁移高频服务并修复 `positionStore`/`layerStore` 合成场景）；消除 `projectReferences.ts` 中 O(N²) 线性扫描与数值拖动全工程 Zod 解析。
+2. [EditorProjectStore.ts](../../src/renderer/stores/EditorProjectStore.ts) 以 O(1) revision/引用跟踪取代每次 2× `JSON.stringify(project)`；[useDesktopAutomation.ts](../../src/renderer/shell/useDesktopAutomation.ts) 取消空闲态 `setTimeout(0)` 并落地 rAF 帧合并呈现屏障 + 防抖自动保存同步（确保 `query`/`observe`/`save` 永远同步读到最新已提交正式状态）。
+3. 清零 [src/main/index.ts](../../src/main/index.ts) 25 处 `autosaveService.getProjectSnapshot()` `structuredClone` 泄漏；精简 `project:saveTracked` IPC 回执并避免 Main 已持有最新校验快照时的冗余磁盘重读。
+4. 拆分 [timelineUiStore.ts](../../src/renderer/features/timeline/timelineUiStore.ts) 高频 `currentTimeMs` 订阅通道；暂停隐藏/未激活 Dockview 面板渲染；消除 [ShotLayerListPanel.tsx](../../src/renderer/features/properties/ShotLayerListPanel.tsx) 60fps 强制同步回流与检查器 O(L²) 求值。
+
+### Phase C：零拷贝观察引擎 + 事件推送 CLI + `panda-asset://`
+1. 扩展 `DirectPngBatch` / `DirectStagePainter` 覆盖 `observationRegion`、`layerIds`、`stageSize`、`editorialSequence`；只读观察直连 Main stat 校验原图字节与常驻 Worker `ImageBitmap` 池，绕开 `ExportPreparationService` 三读三哈希与 `%TEMP%` 复制，取消 12 帧硬切。
+2. `asset.image.read` Main 直读返回；消除 `DESKTOP_AUTOMATION_REHEARSAL` Main-to-Main 回环 TCP；为 `stream` 新增原生 Server-Push 事件推送、`parallelRead` 连接复用、`help` Schema 缓存与 `pid` 探活清理死会话；提供可选原生 Win32 薄客户端 `panda-live.exe`。
+3. 注册沙箱安全的自定义 `panda-asset://` 零拷贝协议服务缩略图与画布图像。
+
+### Phase D：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点
+1. 将 `ProductPreviewOverlay` 与编辑器回放/拖动接入 `DirectStagePainter`（共享单一 `ImageBitmap` 纹理池，不支持特性自动降级 Konva，对拍 Konva SSIM ≥ 0.9990 / PSNR ≥ 46 dB）。
+2. 领域层 `assetsById`/`charactersById` WeakMap 索引、FLA 512 槽 LRU + `tracksById`、`resolveCompositionDialogues`/`AudioClips` WeakMap 缓存、`resolveCharacterPropOcclusionSplits` 零分配短路与缓存；WAV 纯内存静默检测与 17 频点口型分析（零 `ffmpeg.exe` 启动）。
+
+### Phase E：冷启动极致瘦身 + 异步 FLA / AutoRig + 双轴独立复审
+1. 粉碎 `src/domain/index.ts` barrel 污染、惰性化 20+ 顶层单例、动态 `import()` `paper.js`/`imagetracerjs`、`vite.preload.config.ts` 开启 `minify: true`。
+2. Main 进程核心打包 + 按需懒加载非首屏模块；`createMainWindow()` 置顶，延后 DPAPI、`windowsSubtitleEnvironment`（复用持久化 Win32 助手）与 `prewarmFormal()`。
+3. 移除 `src/export-renderer/index.tsx` 对 UI `styles.css` 的引入；Renderer 关键重型面板与弹窗实施 `React.lazy()` 拆包；压缩空状态图。
+4. `FlaParserWindowManager` 会话级常驻窗口与 ZIP 句柄、`Uint8Array` 快照直传、异步 preflight；AutoRig/PSD 编码、解析与蒙皮移出 Main 线程至常驻 Worker 池 + `transferList`。
+5. 执行并行双轴 `code-review`（Standards + Spec）、清零全部缺陷、完成全套测试与本机实测验收并更新本报告最终数据。
+
+---
+
+## 4. 正确性、安全性与量化验收门禁
+
+1. **安全与数据完整红线**：保留全部 Preload allowlist、Main sender 校验、路径逃逸边界、原子落盘与防覆盖保护、外部输入 100% 严格 Zod 校验，全量通过 `pnpm verify:project:filesystem`、`recovery-lifecycle`、`unsaved-close-lifecycle` 与桌面自动化合同测试。
+2. **视觉与交互等价**：`DirectStagePainter` 回放/预览对拍 Konva 保持 **SSIM ≥ 0.9990 / PSNR ≥ 46 dB**；不破坏现有工作台交互与全部 Electron `verify:*` 验证器。
+3. **量化目标**：
+   - 可见窗口 `stream` 单条 `layer.keyframe` / `dialogue.update` P50 **≤ 2 ms**（基线 180 ms）；
+   - 50 镜工程 50 步历史堆内存增长 **≤ 10 MB**（基线 263 MB）；
+   - `observe.frames`（3 帧 640×360，含思考间隔）端到端 **≤ 25 ms**（基线 1,258 ms）；
+   - 可见窗口 10 图层 + 特效回放 P95 帧时间 **≤ 8 ms**（基线 218.8 ms）；
+   - `preload/index.js` **≤ 50 KB / ≤ 10 ms**（基线 2,615 KB / 1,053 ms）；Electron 冷启 `ready-to-show` **≤ 700 ms**（基线 3,231 ms）。

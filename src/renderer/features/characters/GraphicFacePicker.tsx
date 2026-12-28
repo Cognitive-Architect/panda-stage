@@ -21,7 +21,7 @@ export function GraphicFacePreview({ source, flipX, evaluatedGraphic, label = 'è
   onResult?: (snapshot: EditorProjectSnapshot, result: GraphicFacePreviewResult) => void;
   onThumbnailResult?: (result: GraphicFacePreviewResult) => void;
 }): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [visible, setVisible] = useState(false);
   const [loaded, setLoaded] = useState<{ root: string; images: typeof EMPTY_CANVAS_IMAGE_STATE }>();
@@ -128,7 +128,7 @@ export function TalkingAnimationPicker({ animationId, playback, onApply, disable
   onApply: (animationId: string | null, playback?: TalkingAnimationPlayback) => void;
   disabled?: boolean;
 }): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const [draft, setDraft] = useState<string | null>(null);
   const [draftPlayback, setDraftPlayback] = useState<TalkingAnimationPlayback>();
   const [previewRest, setPreviewRest] = useState(false);
@@ -262,7 +262,7 @@ export function ExpressionTalkingAnimationPicker({ character, disabled, active =
 }): React.JSX.Element | null {
   const [open, setOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string>();
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const expressions = character.expressions ?? [];
   const expression = expressions.find((entry) => entry.id === selectedId) ?? expressions[0];
   if (!expression) return null;
@@ -398,7 +398,7 @@ export function GraphicFacePicker({ source, onChange, onClear, disabled, testId,
   includeInternalFrames?: boolean;
   excludeAnimationId?: string;
 }): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const [open, setOpen] = useState(false);
   const [showImages, setShowImages] = useState(false);
   useEffect(() => {

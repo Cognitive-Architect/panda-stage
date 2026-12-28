@@ -1,3 +1,4 @@
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import type { Project } from '../../domain';
 import type { EditorProjectSnapshot } from './EditorProjectStore';
 
@@ -12,10 +13,6 @@ export interface EditorProjectChangeSet {
   /** Added, removed and actually changed content, not a pure reorder. */
   readonly changedShotIds: readonly string[];
   readonly shotListChanged: boolean;
-}
-
-function sameCanonicalValue(left: unknown, right: unknown): boolean {
-  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 export function describeProjectChangeSet(
@@ -36,7 +33,7 @@ export function describeProjectChangeSet(
     ] as (keyof Project)[]);
     for (const key of keys) {
       if (key === 'shots') continue;
-      if (instanceChanged || !sameCanonicalValue(before?.[key], after?.[key])) fields.push(key);
+      if (instanceChanged || !sameSerializedValue(before?.[key], after?.[key])) fields.push(key);
     }
 
     const oldShots = before?.shots ?? [];
@@ -46,7 +43,7 @@ export function describeProjectChangeSet(
         oldShots.some((shot, index) => shot.id !== newShots[index]?.id);
       const remaining = new Map(oldShots.map(shot => [shot.id, shot]));
       for (const shot of newShots) {
-        if (instanceChanged || !sameCanonicalValue(remaining.get(shot.id), shot)) changedShotIds.add(shot.id);
+        if (instanceChanged || !sameSerializedValue(remaining.get(shot.id), shot)) changedShotIds.add(shot.id);
         remaining.delete(shot.id);
       }
       for (const id of remaining.keys()) changedShotIds.add(id);

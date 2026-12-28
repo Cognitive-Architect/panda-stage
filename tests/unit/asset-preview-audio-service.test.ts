@@ -124,7 +124,11 @@ describe('AssetPreviewAudioService', () => {
       modelRelease: 'sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03' as const,
       modelSha256: 'a'.repeat(64), text: '', pauses: [], tokenStarts: [] };
     const recognize = vi.fn(async () => result);
-    const service = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => tracked, localDialogueRecognition: { recognize } });
+    const service = new AssetPreviewAudioService({
+      getCurrentProjectSnapshot: () => tracked,
+      borrowValidatedProject: () => tracked.project,
+      localDialogueRecognition: { recognize },
+    });
     expect(await service.recognizeDialogue({ ...payload, revision: 2 })).toEqual({ status: 'recording-changed' });
     expect(recognize).not.toHaveBeenCalled();
     expect(await service.recognizeDialogue(payload)).toEqual(result);
@@ -528,5 +532,35 @@ describe('AssetPreviewAudioService', () => {
     expect(retry).not.toBe(first);
     await expect(retry).resolves.toMatchObject({ ok: true, status: 'ready' });
     await expect(readFile(input.sourcePath)).resolves.toEqual(input.bytes);
+  });
+
+  it('retains validated hash hits via borrowValidatedProject across unrelated project.updatedAt edits', async () => {
+    const input = await createAudioProject();
+    let currentProject = input.project;
+    const borrowValidatedProject = vi.fn(() => currentProject);
+    const service = new AssetPreviewAudioService({
+      borrowValidatedProject,
+      enableValidatedHashIndex: true,
+    });
+
+    await expect(service.read(request(input))).resolves.toMatchObject({ ok: true, status: 'ready' });
+    expect(service.getHashValidationIndexSnapshot()).toMatchObject({
+      hits: 0,
+      misses: 1,
+      sha256Computations: 1,
+    });
+
+    // Simulate an unrelated timeline edit updating project.updatedAt.
+    currentProject = {
+      ...currentProject,
+      updatedAt: '2026-12-28T00:00:01.000Z',
+    };
+    await expect(service.read(request(input))).resolves.toMatchObject({ ok: true, status: 'ready' });
+    expect(service.getHashValidationIndexSnapshot()).toMatchObject({
+      hits: 1,
+      misses: 1,
+      sha256Computations: 1,
+    });
+    expect(borrowValidatedProject).toHaveBeenCalledTimes(2);
   });
 });

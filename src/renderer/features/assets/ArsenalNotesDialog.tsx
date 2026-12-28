@@ -25,7 +25,7 @@ const status = { 'outside-shot': '超出镜头', 'missing-layer': '图层已移�
 export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [instance] = useState(editorProjectStore.getProjectInstanceId);
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const project = editorProjectStore.getProjectInstanceId() === instance ? snapshot?.project : undefined;
   const [shotId, setShotId] = useState(() => {
     const active = shotStore.getCurrentShotId();

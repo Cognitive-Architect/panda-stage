@@ -1,10 +1,10 @@
+import { editorLayerAtTime } from '../canvas/editorShotFrame';
 import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
 import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   applyScopedLayerDepthEdit,
   canEditLayerDepth,
   depthToParallaxSlider,
-  evaluateShotAtTime,
   LAYER_DEPTH_MAX,
   LAYER_DEPTH_MIN,
   PARALLAX_SLIDER_ZERO_POSITION,
@@ -21,7 +21,7 @@ import {
 } from '../../stores/depthPreviewStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import './inspector-layer-details.css';
 
 const SLIDER_RESOLUTION = 1_000;
@@ -54,7 +54,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
   snapshot: EditorProjectSnapshot;
 }): React.JSX.Element {
   const docked = useContext(InspectorNumericFields);
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const depthPreview = useDepthPreview();
   const [error, setError] = useState('');
   const sessionRef = useRef<DepthPreviewHandle | null>(null);
@@ -72,9 +72,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
 
   const evaluatedLayer = useMemo(
     () =>
-      evaluateShotAtTime(shot, currentTimeMs, snapshot.project).layers.find(
-        ({ id }) => id === layer.id,
-      ),
+      editorLayerAtTime(shot, currentTimeMs, snapshot.project, layer.id),
     [currentTimeMs, layer.id, shot, snapshot.project],
   );
   const evaluatedDepth = evaluatedLayer?.effectiveDepth ?? 0;

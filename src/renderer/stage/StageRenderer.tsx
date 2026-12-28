@@ -634,6 +634,16 @@ export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups
   const body = useRef<Konva.Group>(null);
   const inputs = useRef(new Map<string, Konva.Group>());
   const historyBackdrops = useRef(new WeakMap<Konva.Group, HTMLCanvasElement>());
+  const lastRasterized = useRef<{
+    node: Konva.Group;
+    bounds: VisualLocalRect;
+    sourceClip: VisualLocalRect | undefined;
+    effects: LayerVisualEffects | undefined;
+    stack: readonly EvaluatedLayerEffect[];
+    groups: readonly StageHistoryGroup[];
+    images: ReadonlyMap<string, HTMLImageElement>;
+    children: React.ReactNode;
+  } | null>(null);
   const passes = new Map<string, StageHistoryGroup[]>();
   const detached: StageHistoryGroup[] = [];
   for (const group of groups) {
@@ -646,6 +656,24 @@ export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups
   useLayoutEffect(() => {
     const node = body.current;
     if (!node) return;
+    const prev = lastRasterized.current;
+    if (
+      prev &&
+      prev.node === node &&
+      node.isCached() &&
+      prev.bounds.x === bounds.x &&
+      prev.bounds.y === bounds.y &&
+      prev.bounds.width === bounds.width &&
+      prev.bounds.height === bounds.height &&
+      prev.sourceClip === sourceClip &&
+      prev.effects === effects &&
+      prev.stack === stack &&
+      prev.groups === groups &&
+      prev.images === images &&
+      prev.children === children
+    ) {
+      return;
+    }
     const rasters = new Map<string, TemporalEffectUnderlay>();
     for (const [id, samples] of passes) {
       const host = inputs.current.get(id);
@@ -688,6 +716,7 @@ export function StageTemporalVisual({ bounds, sourceClip, effects, stack, groups
       } else rasters.set(id, { canvas, rect });
     }
     cacheLayerVisualEffects(node, bounds, effects, stack, rasters);
+    lastRasterized.current = { node, bounds, sourceClip, effects, stack, groups, images, children };
     if (scheduleLayerDraw) node.getLayer()?.batchDraw();
   });
   const clip = sourceClip ? { clipX: sourceClip.x, clipY: sourceClip.y,
@@ -800,7 +829,7 @@ export function StageRenderer({
           .filter(([assetId, url]) => assetUrls[assetId] === url)
           .map(([assetId]) => assetId),
       );
-      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, { camera });
+      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, { camera, collectCandidates: false });
       recordPreviewDuration('stage-render-model', startedAt, {
         timeMs: evaluatedShot.timeMs,
         layerCount: model.layers.length,
@@ -1087,6 +1116,35 @@ export function StageRenderer({
     return () => window.cancelAnimationFrame(frame);
   }, [displayReady, onDisplayReady, renderToken]);
 
+  const stageDebugAttrs = useMemo(() => {
+    if (!displayModel) return null;
+    return {
+      layerRenderJson: JSON.stringify(displayModel.layers.map((layer) => layer.render)),
+      coverageMaskLayerIds: JSON.stringify(
+        displayModel.layers.filter((layer) => !isDrawableStageLayer(layer)).map((layer) => layer.id),
+      ),
+      coverageMaskTargetJson: JSON.stringify(
+        [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
+          targetLayerId,
+          maskLayerId: clip.maskLayerId,
+        })),
+      ),
+      coverageMaskUnresolvedLayerIds: JSON.stringify([
+        ...coverageMaskClips.unresolvedMaskLayerIds,
+      ]),
+      pinWarpLayerIds: JSON.stringify(
+        displayModel.layers
+          .filter((layer) => layer.pinWarp?.status === 'valid')
+          .map((layer) => layer.id),
+      ),
+      pinWarpInvalidLayerIds: JSON.stringify(
+        displayModel.layers
+          .filter((layer) => layer.pinWarp?.status === 'invalid')
+          .map((layer) => layer.id),
+      ),
+    };
+  }, [coverageMaskClips, displayModel]);
+
   if (!modelResult.model || (error && !committedFrame)) {
     return (
       <div className="stage-error" role="alert" data-testid="stage-error">
@@ -1118,9 +1176,7 @@ export function StageRenderer({
       data-logical-width={displayModel!.width}
       data-caption-visible={String(Boolean(displayCaption))}
       data-caption-text={displayCaption ?? ''}
-      data-layer-render-json={JSON.stringify(
-        displayModel!.layers.map((layer) => layer.render),
-      )}
+      data-layer-render-json={stageDebugAttrs?.layerRenderJson ?? '[]'}
       data-layer-visual-state-json={
         showStageLabel
           ? JSON.stringify(
@@ -1136,28 +1192,11 @@ export function StageRenderer({
             )
           : undefined
       }
-      data-coverage-mask-layer-ids={JSON.stringify(
-        displayModel!.layers.filter((layer) => !isDrawableStageLayer(layer)).map((layer) => layer.id),
-      )}
-      data-coverage-mask-target-json={JSON.stringify(
-        [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
-          targetLayerId,
-          maskLayerId: clip.maskLayerId,
-        })),
-      )}
-      data-coverage-mask-unresolved-layer-ids={JSON.stringify([
-        ...coverageMaskClips.unresolvedMaskLayerIds,
-      ])}
-      data-pin-warp-layer-ids={JSON.stringify(
-        displayModel!.layers
-          .filter((layer) => layer.pinWarp?.status === 'valid')
-          .map((layer) => layer.id),
-      )}
-      data-pin-warp-invalid-layer-ids={JSON.stringify(
-        displayModel!.layers
-          .filter((layer) => layer.pinWarp?.status === 'invalid')
-          .map((layer) => layer.id),
-      )}
+      data-coverage-mask-layer-ids={stageDebugAttrs?.coverageMaskLayerIds ?? '[]'}
+      data-coverage-mask-target-json={stageDebugAttrs?.coverageMaskTargetJson ?? '[]'}
+      data-coverage-mask-unresolved-layer-ids={stageDebugAttrs?.coverageMaskUnresolvedLayerIds ?? '[]'}
+      data-pin-warp-layer-ids={stageDebugAttrs?.pinWarpLayerIds ?? '[]'}
+      data-pin-warp-invalid-layer-ids={stageDebugAttrs?.pinWarpInvalidLayerIds ?? '[]'}
       data-render-contract="shared-stage-layer-v1"
       data-stage-error={String(Boolean(error))}
       data-stage-display-ready={String(displayReady)}

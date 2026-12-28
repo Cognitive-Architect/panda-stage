@@ -31,7 +31,7 @@ import {
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { dialogueStore } from '../../stores/dialogueStore';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import {
   CharacterAvatar,
   CharacterIdentityPicker,
@@ -179,7 +179,7 @@ interface DialogueBatchPasteProps {
 }
 
 export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const currentShotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const sessionKey = dialogueDraftIdentityKey({
@@ -213,7 +213,7 @@ function DialogueBatchTask({
   draftState: ReturnType<typeof useDialogueAuthoringDraft>;
   generation: number;
 }): React.JSX.Element {
-  const timelineUi = useTimelineUi();
+  const playheadTimeMs = useTimelineCurrentTime();
   const characters: readonly Character[] = snapshot?.project.characters ?? [];
   const audioAssets: readonly AudioAsset[] = useMemo(
     () =>
@@ -584,13 +584,13 @@ function DialogueBatchTask({
     }
     return autoSubtitleAudioService.plan(snapshot.project, {
       shotId: currentShotId,
-      startMs: timelineUi.currentTimeMs,
+      startMs: playheadTimeMs,
       gapMs: scheduleGap,
       speechPace,
       overlap: scheduleMode === 'overlap',
       rows: readyScheduleRows,
     });
-  }, [currentShotId, readyScheduleRows, scheduleGap, scheduleMode, snapshot, speechPace, timelineUi.currentTimeMs]);
+  }, [currentShotId, readyScheduleRows, scheduleGap, scheduleMode, snapshot, speechPace, playheadTimeMs]);
 
   const plannedRowByDraftId = useMemo(() => {
     const map = new Map<
@@ -676,7 +676,7 @@ function DialogueBatchTask({
     if (!schedulePlan || !schedulePlan.ready || !matchReport) return;
     if (editorProjectStore.getProjectInstanceId() !== projectInstanceId ||
         editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== currentShotId ||
-        timelineUi.currentTimeMs !== schedulePlan.startMs) {
+        playheadTimeMs !== schedulePlan.startMs) {
       setCommitError('镜头或工程已变化，请重新确认当前排轴。');
       return;
     }
@@ -982,7 +982,7 @@ function DialogueBatchTask({
       currentShot.dialogues.some((line) => line.id === id && line.endMs > line.startMs));
     if (!ids.length) return;
     try {
-      dialogueStore.reflowTimed(ids, timelineUi.currentTimeMs);
+      dialogueStore.reflowTimed(ids, playheadTimeMs);
       formalBase.current = editorProjectStore.getSnapshot();
       setCommitError(null);
     } catch (error) {

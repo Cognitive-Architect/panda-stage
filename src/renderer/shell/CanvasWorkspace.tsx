@@ -7,6 +7,7 @@ import { CanvasStage } from '../features/canvas/CanvasStage';
 import type { AnimationCurveDraft } from '../features/timeline/AnimationCurveDraft';
 
 export interface CanvasWorkspaceProps {
+  panelVisible?: boolean;
   objectToolbarSuspended?: boolean;
   rigToolsSuspended?: boolean;
   playbackActive?: boolean;
@@ -30,6 +31,7 @@ export interface CanvasWorkspaceProps {
  * same owner so portrait workspaces can hide it without recreating the Canvas.
  */
 export function CanvasWorkspace({
+  panelVisible,
   curveDraft,
   curveMotionDraft,
   staticArrayDraft,
@@ -51,6 +53,7 @@ export function CanvasWorkspace({
       data-testid="canvas-workspace-scroll"
     >
       <CanvasStage
+        panelVisible={panelVisible}
         curveDraft={curveDraft}
         curveMotionDraft={curveMotionDraft}
         staticArrayDraft={staticArrayDraft}

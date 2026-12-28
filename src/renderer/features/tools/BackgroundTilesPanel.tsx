@@ -27,7 +27,7 @@ function currentTargetKey(targetLayerId?: string): string {
 }
 
 export function BackgroundTilesPanel(props: BackgroundTilesPanelProps): React.JSX.Element {
-  useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   return <BackgroundTilesDraft key={currentTargetKey(props.targetLayerId)} {...props} />;

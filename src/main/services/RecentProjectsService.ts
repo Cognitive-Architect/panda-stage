@@ -4,6 +4,7 @@ import {
   readFile,
   rename,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -22,6 +23,10 @@ import { PathService } from './PathService';
 
 const RECENT_PROJECTS_SCHEMA_VERSION = 1 as const;
 const MAX_RECENT_PROJECTS = 12;
+/** Classic racy-clean window: only trust stat-cached status for files whose
+ * mtime is safely in the past so same-tick overwrites always re-verify. */
+const STATUS_CACHE_RACY_CLEAN_NS = 2_000_000_000n;
+const STATUS_CACHE_MAX_ENTRIES = 64;
 
 const StoredRecentProjectSchema = RecentProjectEntrySchema.omit({
   status: true,
@@ -59,6 +64,10 @@ export class RecentProjectsService {
   private readonly configurationFilePath: string;
   private readonly pathService: PathService;
   private readonly now: () => Date;
+  private readonly statusCache = new Map<
+    string,
+    { fingerprint: string; projectId: string | null }
+  >();
 
   constructor(options: RecentProjectsServiceOptions) {
     this.configurationFilePath = path.resolve(
@@ -84,13 +93,40 @@ export class RecentProjectsService {
 
   async record(rawDocument: ProjectDocument): Promise<RecentProjectEntry[]> {
     const document = ProjectDocumentSchema.parse(rawDocument);
+    await this.persistEntry(
+      document.projectRoot,
+      document.project.id,
+      document.project.name,
+    );
+    return this.list();
+  }
+
+  /** Fast path for Main callers that already hold a validated ProjectDocument
+   * and do not consume the refreshed recent-project status list. */
+  async recordEntry(
+    document: Pick<ProjectDocument, 'projectRoot'> & {
+      project: Pick<ProjectDocument['project'], 'id' | 'name'>;
+    },
+  ): Promise<void> {
+    await this.persistEntry(
+      document.projectRoot,
+      document.project.id,
+      document.project.name,
+    );
+  }
+
+  private async persistEntry(
+    rawProjectRoot: string,
+    projectId: string,
+    projectName: string,
+  ): Promise<void> {
     const config = await this.readConfig();
-    const projectRoot = this.pathService.resolve(document.projectRoot);
+    const projectRoot = this.pathService.resolve(rawProjectRoot);
     const key = this.pathService.comparisonKey(projectRoot);
     const conflict = config.entries.find(
       (candidate) =>
         this.pathService.comparisonKey(candidate.projectRoot) === key &&
-        candidate.projectId !== document.project.id,
+        candidate.projectId !== projectId,
     );
     if (conflict) {
       throw new RecentProjectsServiceError(
@@ -99,12 +135,12 @@ export class RecentProjectsService {
         `The path is already recorded for ${conflict.projectName}; resolve that identity conflict explicitly.`,
       );
     }
-    const entry: StoredRecentProject = {
-      projectId: document.project.id,
-      projectName: document.project.name,
+    const entry: StoredRecentProject = StoredRecentProjectSchema.parse({
+      projectId,
+      projectName,
       projectRoot,
       lastOpenedAt: this.now().toISOString(),
-    };
+    });
     const entries = [
       entry,
       ...config.entries.filter(
@@ -113,7 +149,6 @@ export class RecentProjectsService {
       ),
     ].slice(0, MAX_RECENT_PROJECTS);
     await this.writeConfig({ schemaVersion: 1, entries });
-    return this.list();
   }
 
   async remove(rawProjectRoot: string): Promise<RecentProjectEntry[]> {
@@ -177,20 +212,78 @@ export class RecentProjectsService {
   private async inspectStatus(
     entry: StoredRecentProject,
   ): Promise<RecentProjectEntry['status']> {
+    const projectFilePath = this.pathService.join(
+      entry.projectRoot,
+      'project.json',
+    );
+    const cacheKey = this.pathService.comparisonKey(projectFilePath);
+    let fingerprint: string | null = null;
+    let racyClean = false;
     try {
-      const serialized = await readFile(
-        this.pathService.join(entry.projectRoot, 'project.json'),
-        'utf8',
-      );
+      const fileStat = await stat(projectFilePath, { bigint: true });
+      if (!fileStat.isFile()) {
+        this.statusCache.delete(cacheKey);
+        return 'invalid';
+      }
+      if (fileStat.ino !== 0n) {
+        fingerprint = `${fileStat.dev}:${fileStat.ino}:${fileStat.size}:${fileStat.mtimeNs}:${fileStat.ctimeNs}`;
+        const nowNs = BigInt(Date.now()) * 1_000_000n;
+        racyClean = nowNs - fileStat.mtimeNs >= STATUS_CACHE_RACY_CLEAN_NS;
+        if (racyClean) {
+          const cached = this.statusCache.get(cacheKey);
+          if (cached && cached.fingerprint === fingerprint) {
+            if (cached.projectId === null) return 'invalid';
+            return cached.projectId === entry.projectId
+              ? 'available'
+              : 'mismatched';
+          }
+        }
+      }
+    } catch (error) {
+      this.statusCache.delete(cacheKey);
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR'
+        ? 'missing'
+        : 'invalid';
+    }
+
+    try {
+      const serialized = await readFile(projectFilePath, 'utf8');
       const project = migrateProject(JSON.parse(serialized));
+      if (fingerprint && racyClean) {
+        this.recordStatusCache(cacheKey, fingerprint, project.id);
+      } else {
+        this.statusCache.delete(cacheKey);
+      }
       return project.id === entry.projectId
         ? 'available'
         : 'mismatched';
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      return code === 'ENOENT' || code === 'ENOTDIR'
-        ? 'missing'
-        : 'invalid';
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        this.statusCache.delete(cacheKey);
+        return 'missing';
+      }
+      if (fingerprint && racyClean) {
+        this.recordStatusCache(cacheKey, fingerprint, null);
+      } else {
+        this.statusCache.delete(cacheKey);
+      }
+      return 'invalid';
+    }
+  }
+
+  private recordStatusCache(
+    cacheKey: string,
+    fingerprint: string,
+    projectId: string | null,
+  ): void {
+    this.statusCache.delete(cacheKey);
+    this.statusCache.set(cacheKey, { fingerprint, projectId });
+    while (this.statusCache.size > STATUS_CACHE_MAX_ENTRIES) {
+      const oldest = this.statusCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.statusCache.delete(oldest);
     }
   }
 

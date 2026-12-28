@@ -9,7 +9,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Pin, PinOff } from 'lucide-react';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
 import { GraphicFrameChoices } from '../characters/GraphicFacePicker';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { formatTimecode } from '../timeline/timeGeometry';
 import { parseAnimationStartTime } from './AnimationPlaybackControls';
 
@@ -22,7 +22,7 @@ const GraphicTargetContext = createContext<{
 }>({ setFixed: () => {}, getFixedVersion: () => 0 });
 
 export function GraphicFrameTargetProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const fixedVersion = useRef(0);
@@ -92,7 +92,7 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
   const frameEditorRef = useRef<HTMLElement>(null);
   const fixedVersion = getFixedVersion();
   const instance = editorProjectStore.getProjectInstanceId();
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [open, setOpen] = useState(fixed);
   const [error, setError] = useState('');
   const playbackRange = findGraphicPlaybackAtTime(shot.timelineEvents, layerId, definition.id, currentTimeMs);

@@ -31,6 +31,7 @@ import * as characterPartAnimationModule from '../../src/domain/character-part-a
 import * as evaluateFlaGraphicModule from '../../src/domain/evaluate-fla-graphic';
 import * as evaluateShotModule from '../../src/domain/evaluate-shot-at-time';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { editorLayerAtTime, editorShotAtTime } from '../../src/renderer/features/canvas/editorShotFrame';
 import { evaluateEditorCanvasShot } from '../../src/renderer/features/canvas/editorTemporalCanvasModel';
 import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { buildParentChainViewModel } from '../../src/renderer/features/properties/parentChainModel';
@@ -521,4 +522,15 @@ it('shares the prepared parent interval across editor, preview and export withou
   expect(readKey).toHaveBeenCalledTimes(2);
   expect(stageX(projectProductPreviewDialogue(project, shot, evaluatePreparedShotAtTime(prepared, 500)))).toBe(500);
   expect(readKey).toHaveBeenCalledTimes(3);
+});
+
+it('shares one editor frame across inspector rows and invalidates it on time or snapshot change', () => {
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  const first = editorShotAtTime(shot, 42, project);
+  for (const row of first.layers) expect(editorLayerAtTime(shot, 42, project, row.id)).toBe(row);
+  expect(editorShotAtTime(shot, 42, project)).toBe(first);
+  expect(editorShotAtTime(shot, 43, project)).not.toBe(first);
+  expect(editorShotAtTime(shot, 43, { ...project })).not.toBe(editorShotAtTime(shot, 43, project));
+  expect(editorShotAtTime({ ...shot }, 42, project)).toEqual(evaluateShotAtTime(shot, 42, project));
 });

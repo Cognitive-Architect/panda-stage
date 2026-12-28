@@ -5,7 +5,7 @@ import { LayerEffectSettingsSchema, orderedEffectDefaults, type LayerEffectKey, 
 import { editLayerEffectStack, type LayerEffectStackEdit } from '../../../domain/services/LayerEffectStackService';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 
 const titles: Record<LayerEffectSettings['kind'], string> = {
@@ -21,7 +21,7 @@ const properties: Record<string, string> = {
 const modes = { normal: '正常', multiply: '正片叠底', screen: '滤色', overlay: '叠加', add: '相加' };
 
 export function LayerEffectStackControl({ shotId, layer }: { shotId: string; layer: Layer }) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const stack = layer.effectStack ?? [];
   const [kind, setKind] = useState<LayerEffectSettings['kind']>('glow');
   const [checked, setChecked] = useState<string[]>([]);

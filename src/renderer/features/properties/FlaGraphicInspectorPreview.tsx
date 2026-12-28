@@ -1,5 +1,6 @@
+import { editorLayerAtTime } from '../canvas/editorShotFrame';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { type EvaluatedFlaGraphicNode, type Layer, evaluateShotAtTime, evaluateFlaGraphicVisual } from '../../../domain';
+import { type EvaluatedFlaGraphicNode, type Layer, evaluateFlaGraphicVisual } from '../../../domain';
 import { evaluateFlaGraphicProjectionVisual } from '../canvas/FlaGraphicStructureProjection';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 import { CanvasImageResourceSession, EMPTY_CANVAS_IMAGE_STATE } from '../canvas/canvasImageResources';
@@ -32,7 +33,7 @@ export function FlaGraphicInspectorPreview({ previewLayer, frameOrdinal, label, 
         instanceTextOverrides: previewLayer.flaGraphicInstanceTextOverrides });
     }
     const shot = snapshot.project.shots.find(shot => shot.id === target.shotId);
-    const playback = shot ? evaluateShotAtTime(shot, time.currentTimeMs, snapshot.project).layers.find(layer => layer.id === target.layerId) : null;
+    const playback = shot ? editorLayerAtTime(shot, time.currentTimeMs, snapshot.project, target.layerId) : null;
     const { source } = target.layer;
     const instanceColor = source.kind === 'animation' ? source.flaOccurrence?.instanceColor : undefined;
     return scope ? evaluateFlaGraphicProjectionVisual({ definition: target.animation, frameOrdinal: target.frameOrdinal,

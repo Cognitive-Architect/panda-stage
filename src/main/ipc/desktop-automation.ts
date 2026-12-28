@@ -1847,6 +1847,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       const { command, stream } = parsed.data;
+      const captureFrameSnapshot = command.name === 'observe.frames';
       if (persistent && !stream) {
         socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Expected a correlated request on this connection.'))}\n`);
         return;
@@ -5827,6 +5828,9 @@ export async function startDesktopAutomation(options: {
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
+            // A frame request can beat the next React autosave effect. Synchronize
+            // its project query before Main checks and freezes the requested revision.
+            ...(captureFrameSnapshot && command.name === 'query' && { captureProductionBaseline: true }),
             ...(productionRecoveryRequestId ? { productionRecoveryRequestId } : {}),
             ...(directorReceipt ? { directorReceipt } : {}),
             ...(rehearsalDraft ? { rehearsalDraft } : {}),

@@ -219,7 +219,7 @@ export function AssetLibrary({
   onGraphicCharacterCreated,
 }: AssetLibraryProps): React.JSX.Element {
   const liveSnapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );
@@ -1147,7 +1147,7 @@ export function AssetLibrary({
   };
 
   const playheadAtStart = useSyncExternalStore(
-    timelineUiStore.subscribe,
+    timelineUiStore.subscribeTime,
     () => !compactImport || timelineUiStore.getSnapshot().currentTimeMs === 0,
     () => true,
   );

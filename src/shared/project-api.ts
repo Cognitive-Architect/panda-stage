@@ -203,6 +203,7 @@ export const ProjectTrackedSaveRequestSchema = z.strictObject({
   openInstanceId: z.number().int().positive(),
   revision: z.number().int().nonnegative(),
   updateToken: z.uuid(),
+  receiptOnly: z.literal(true).optional(),
 });
 
 export const ProjectSaveInvokeRequestSchema = z.union([ProjectSaveRequestSchema, ProjectTrackedSaveRequestSchema]);
@@ -284,6 +285,18 @@ export const ProjectOperationResponseSchema = z.discriminatedUnion('ok', [  z
     })
     .strict(),
 ]);
+
+// A tracked write already has the exact immutable payload on both sides.
+// Older callers and ordinary saves still exchange a complete document.
+export const ProjectSaveInvokeResponseSchema = z.union([
+  z.strictObject({
+    ok: z.literal(true),
+    receipt: ProjectDocumentSchema.omit({ project: true }),
+    proof: ProjectTrackedSaveRequestSchema,
+  }),
+  ProjectOperationResponseSchema,
+]);
+export type ProjectSaveInvokeResponse = z.infer<typeof ProjectSaveInvokeResponseSchema>;
 
 export type ProjectErrorCode = z.infer<typeof ProjectErrorCodeSchema>;
 export type ProjectSwitchGuardRequest = z.infer<

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { createDockview } from 'dockview-react';
 import { expect, it, vi } from 'vitest';
-import { act, createElement, useEffect } from 'react';
+import { act, createElement, useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { EditorWorkbench, type WorkbenchControls } from '../../src/renderer/shell/EditorWorkbench';
 import { defaultWorkbenchLayout, taskWorkbenchLayout, WORKBENCH_PANELS } from '../../src/renderer/shell/editorWorkbenchLayout';
@@ -94,6 +94,45 @@ it('keeps the mounted stage draft and publishes no stage hide through task switc
     expect(stageMounts).toBe(1);
     expect(stageUnmounts).toBe(0);
     expect(visibility).not.toContain(false);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('pauses hidden panel subscriptions and restores its draft with the latest value', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const controls: { current: WorkbenchControls | null } = { current: null };
+  let tick = 1;
+  const listeners = new Set<() => void>();
+  const subscribe = (notify: () => void) => {
+    listeners.add(notify);
+    return () => { listeners.delete(notify); };
+  };
+  function Draft() {
+    const [text, set] = useState('original');
+    const time = useSyncExternalStore(subscribe, () => tick);
+    return createElement('button', { 'data-testid': 'draft', onClick: () => set('edited') }, text + time);
+  }
+  const render = (visible: boolean) => root.render(createElement(EditorWorkbench, {
+    controls, canHide: () => true, onPanelVisibilityChange: () => {}, panelVisibility: { props: visible },
+    header: node => node,
+    panels: { stage: null, timeline: null, assets: null, layers: null, curve: null, props: createElement(Draft) },
+  }));
+  try {
+    await act(async () => render(true));
+    const draft = () => host.querySelector<HTMLButtonElement>('[data-testid="draft"]')!;
+    await act(async () => draft().click());
+    expect(draft().textContent).toBe('edited1');
+    await act(async () => render(false));
+    expect(listeners.size).toBe(0);
+    tick = 2;
+    await act(async () => render(true));
+    expect(listeners.size).toBe(1);
+    expect(draft().textContent).toBe('edited2');
   } finally {
     await act(async () => root.unmount());
     host.remove();

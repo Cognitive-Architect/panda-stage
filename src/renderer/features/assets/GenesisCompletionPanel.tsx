@@ -19,7 +19,7 @@ type Batch = ReturnType<typeof planAvailableGenesisCompletion>;
 export function GenesisCompletionPanel() {
   const actions = useContext(GenesisScriptContext);
   const workbench = useActionWorkbench();
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const [expanded, setExpanded] = useState(false);
   const [filter, setFilter] = useState<CompletionRow['state'] | 'all'>('all');
   const [checked, setChecked] = useState<{ base: EditorProjectSnapshot; health: CompletionHealth }>();

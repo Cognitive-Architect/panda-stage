@@ -344,7 +344,7 @@ function NativeBitmapTraceControls({ snapshot, disabled, onCreated }: {
 }
 
 export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: boolean }) {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const [selectedId, setSelected] = useState('');
   const [name, setName] = useState('');
   const [size, setSize] = useState({ width: 360, height: 320 });

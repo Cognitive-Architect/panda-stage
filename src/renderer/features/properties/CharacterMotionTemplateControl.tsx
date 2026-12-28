@@ -17,7 +17,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
 import { formatTimecode } from '../timeline/timeGeometry';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 type TemplateKind = CharacterMotionTemplate | CharacterGait | 'appearance' | 'baked-appearance' | 'backdrop';
 
@@ -45,7 +45,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
   taskActive?: boolean;
   embedded?: boolean;
 }): React.JSX.Element | null {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const onDraft = useContext(AnimationCurveDraftDispatch);
   const [kind, setKind] = useState<TemplateKind>('teleport');
   const [frames, setFrames] = useState(24);

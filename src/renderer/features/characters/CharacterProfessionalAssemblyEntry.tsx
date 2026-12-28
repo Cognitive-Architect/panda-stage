@@ -10,7 +10,7 @@ export function CharacterProfessionalAssemblyEntry({
   characterId: string;
   suspended?: boolean;
 }): React.JSX.Element | null {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const active = useSyncExternalStore(
     characterAssemblySessionStore.subscribe, characterAssemblySessionStore.getSnapshot,
   );

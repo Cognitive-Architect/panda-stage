@@ -200,6 +200,8 @@ it('starts with a transparent separate stage, edits the same definition through 
   expect(store.getSnapshot()!.project.shots[0]!.layers).toEqual(base.shots[0]!.layers);
   expect(store.redo()).toBe(true);
   const editorId = store.enterComposition(sealed.value);
+  const projection = store.getEditingSnapshot()!.project;
+  expect(store.ownsValidatedSnapshot(projection)).toBe(true);
   expect(store.getSnapshot()!.project.shots).toHaveLength(1);
   expect(store.getEditingSnapshot()!.project.shots.some(shot => shot.id === editorId)).toBe(true);
   store.editProject(project => ({ ...project, shots: project.shots.map(shot => shot.id === editorId
@@ -207,6 +209,7 @@ it('starts with a transparent separate stage, edits the same definition through 
   }), 'Move inside composite');
   expect(store.getSnapshot()!.project.shots).toHaveLength(1);
   expect(store.getSnapshot()!.project.compositions?.[0]?.content.layers[0]?.x).toBe(786);
+  expect(store.ownsValidatedSnapshot(projection)).toBe(false);
 });
 
 it('keeps a formal composition edit when an unchanged temporary editing shot exists', async () => {

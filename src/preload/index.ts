@@ -157,12 +157,13 @@ const pandaStageApi = {
         }
       >,
     ) => {
-      const projectRequest = AssetImportProjectRequestSchema.parse(rawRequest);
-      // The binding validates the constructed dropped request once; parsing it
-      // here as well would validate the same payload, including its Project,
-      // twice on one side of the same trust boundary.
+      if (!rawRequest || typeof rawRequest !== 'object' || Array.isArray(rawRequest)) {
+        AssetImportProjectRequestSchema.parse(rawRequest);
+      }
+      // The `importDropped` contract binding validates the complete dropped
+      // request (including ProjectSchema) once at this trust boundary.
       return importDropped({
-        ...projectRequest,
+        ...(rawRequest as AssetImportProjectRequest),
         candidates: files.map((file) => ({
           sourcePath: webUtils.getPathForFile(file),
           declaredMimeType:

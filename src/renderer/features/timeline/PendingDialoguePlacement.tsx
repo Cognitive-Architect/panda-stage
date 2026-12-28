@@ -89,7 +89,7 @@ export function PendingDialoguePlacementProvider({
   desktopWorkbench?: boolean;
 }): React.JSX.Element {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const projectInstanceId = editorProjectStore.getProjectInstanceId();

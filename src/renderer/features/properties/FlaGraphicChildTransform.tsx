@@ -21,7 +21,7 @@ import { commitNestedCharacterPartGraphicTransform } from '../characters/charact
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineSettings } from '../timeline/timelineUiStore';
 import { getCachedFlaSvgAssetText } from '../canvas/canvasImageResources';
 import { evaluateFlaGraphicProjectionVisual } from '../canvas/FlaGraphicStructureProjection';
 import {
@@ -43,7 +43,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     selectedVertex,
     shapeTweenHintEditActive,
   } = useStructuredGraphicSelection();
-  const time = useTimelineUi();
+  const time = useTimelineSettings();
   const [error, setError] = useState('');
   const [tweenDurationInput, setTweenDurationInput] = useState('1000');
   const [hintFormOpen, setHintFormOpen] = useState(false);

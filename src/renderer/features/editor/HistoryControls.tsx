@@ -13,7 +13,7 @@ import { useHistoryShortcuts } from './useHistoryShortcuts';
 
 export function useHistoryCommands(disabled = false) {
   const history = useSyncExternalStore(
-    historyStore.subscribe,
+    editorProjectStore.subscribeHistoryPresentation,
     historyStore.getSnapshot,
     historyStore.getSnapshot,
   );

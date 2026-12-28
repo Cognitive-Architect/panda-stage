@@ -24,7 +24,7 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
   onPreviewPose?: (id: string | null) => void;
   previewPoseId?: string | null;
 }) {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const character = snapshot?.project.characters.find((item) => item.id === characterId);
   const [selectedId, setSelectedId] = useState('');
