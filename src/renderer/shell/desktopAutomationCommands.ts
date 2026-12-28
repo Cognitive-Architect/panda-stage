@@ -158,7 +158,7 @@ import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
 
-const dialogue = new DialogueService();
+const dialogue = new DialogueService({ ownsValidatedSnapshot: editorProjectStore.ownsValidatedSnapshot });
 const shots = new ShotService();
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 

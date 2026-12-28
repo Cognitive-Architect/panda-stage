@@ -442,7 +442,7 @@ export class DialogueStore {
 export const dialogueStore = new DialogueStore(
   editorProjectStore,
   shotStore,
-  new DialogueService(),
+  new DialogueService({ ownsValidatedSnapshot: editorProjectStore.ownsValidatedSnapshot }),
   timelineUiStore,
   dialogueSelectionStore,
 );

@@ -10,6 +10,7 @@ import {
   DIALOGUE_SPEAKER_CHARACTER,
   DIALOGUE_SPEAKER_NARRATOR,
   ProjectSchema,
+  tryParseProjectShotEdit,
   type AudioAsset,
   type AudioClip,
   type Character,
@@ -345,6 +346,8 @@ export function getBoundAudioEndRange(
 }
 
 export interface DialogueServiceOptions {
+  /** Only the editor owning this exact immutable snapshot can opt into local Shot validation. */
+  ownsValidatedSnapshot?: (project: Project) => boolean;
   createId?: () => string;
   now?: () => Date;
 }
@@ -358,7 +361,10 @@ export class DialogueService {
   private readonly createId: () => string;
   private readonly now: () => Date;
 
+  private readonly ownsValidatedSnapshot?: (project: Project) => boolean;
+
   constructor(options: DialogueServiceOptions = {}) {
+    this.ownsValidatedSnapshot = options.ownsValidatedSnapshot;
     this.createId = options.createId ?? (() => crypto.randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -1738,11 +1744,13 @@ export class DialogueService {
   }
 
   private finish(project: Project, next: Project): Project {
-    return ProjectSchema.parse({
+    const proposed = {
       ...next,
       updatedAt: this.now().toISOString(),
       createdAt: project.createdAt,
-    });
+    };
+    const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
+    return local ?? ProjectSchema.parse(proposed);
   }
 
   private shot(project: Project, shotId: string): Shot {

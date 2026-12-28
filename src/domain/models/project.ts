@@ -1,3 +1,4 @@
+import { shareValidatedShot } from '../validated-shot-sharing';
 import { FollowMethodLibrarySchema } from './rehearsalFollowMethod';
 import { PartSourceEvidenceSchema } from './partSourceEvidence';
 import { SeriesTemplateStateSchema } from './seriesTemplate';
@@ -204,6 +205,8 @@ export function tryParseProjectShotEdit(previous: Project, proposed: Project): P
 
   if (dirty.length === 0 && parsed.data.updatedAt === previous.updatedAt) return previous;
   const shots = dirty.length ? [...previous.shots] : previous.shots;
-  dirty.forEach(({ index }, offset) => { shots[index] = parsed.data.shots[offset]!; });
+  dirty.forEach(({ index, shot }, offset) => {
+    shots[index] = shareValidatedShot(previous.shots[index]!, shot, parsed.data.shots[offset]!);
+  });
   return { ...previous, shots, updatedAt: parsed.data.updatedAt };
 }

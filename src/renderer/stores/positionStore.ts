@@ -153,5 +153,5 @@ export class PositionStore {
 
 export const positionStore = new PositionStore(
   editorProjectStore,
-  new PositionProjectService(),
+  new PositionProjectService({ ownsValidatedSnapshot: editorProjectStore.ownsValidatedSnapshot }),
 );
