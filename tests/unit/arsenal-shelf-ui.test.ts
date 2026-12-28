@@ -71,6 +71,28 @@ it('aligns visible feet despite transparent margins and preserves ratios in orig
   expect(x.top + x.height * .75).toBeCloseTo(y.top + y.height);
 });
 
+it('aligns explicit ground points at one baseline without cropping lower artwork or changing original proportions', () => {
+  const actor = { width: 1000, height: 2000, area: { x: .2, y: .2, width: .6, height: .7 }, ground: .65 };
+  const prop = { width: 1800, height: 500, area: { x: .1, y: .1, width: .8, height: .8 }, ground: .8 };
+  const a = comparisonBox(actor, prop, true), b = comparisonBox(prop, actor, true);
+  expect(a.top + a.height * actor.ground).toBeCloseTo(b.top + b.height * prop.ground, 10);
+  expect(a.height / b.height).toBeCloseTo(actor.height / prop.height, 10);
+  for (const [box, value] of [[a, actor], [b, prop]] as const) {
+    expect(box.top + box.height * value.area.y).toBeGreaterThanOrEqual(2 - 1e-8);
+    expect(box.top + box.height * (value.area.y + value.area.height)).toBeLessThanOrEqual(98 + 1e-8);
+    expect(box.width * 1.5 / box.height).toBeCloseTo(value.width / value.height, 10);
+  }
+  const uniformA = comparisonBox(actor, prop, false), uniformB = comparisonBox(prop, actor, false);
+  expect(uniformA.top + uniformA.height * actor.ground).toBeCloseTo(uniformB.top + uniformB.height * prop.ground, 10);
+  expect(uniformA.height * actor.area.height).toBeCloseTo(uniformB.height * prop.area.height, 10);
+  const defaultA = comparisonBox({ ...actor, ground: undefined }, { ...prop, ground: undefined }, true);
+  const scale = Math.min(144 / Math.max(actor.width * actor.area.width, prop.width * prop.area.width),
+    96 / Math.max(actor.height * actor.area.height, prop.height * prop.area.height));
+  expect(defaultA).toEqual({ width: actor.width * scale / 1.5, height: actor.height * scale,
+    left: 50 - actor.width * scale / 1.5 * (actor.area.x + actor.area.width / 2),
+    top: 98 - actor.height * scale * (actor.area.y + actor.area.height) });
+});
+
 it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   let filters: ArsenalFilter[] = [];
@@ -450,4 +472,126 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '原筛选' } });
     expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([op]) => op.kind === 'shelf' && ['edit', 'batch', 'keep'].includes(op.action.type))).toBe(false);
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('uses temporary explicit still ground points in the actual handoff comparison and clears changed or animated cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const rgba = new Uint8ClampedArray(4 * 4 * 4).fill(255);
+  const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    drawImage: vi.fn(), getImageData: () => ({ data: rgba }),
+  } as unknown as CanvasRenderingContext2D);
+  const batchId = crypto.randomUUID(), digest = 'a'.repeat(64);
+  let cards: ArsenalCard[] = ['甲', '乙'].map((libraryItemName, i) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + i, relativePath: 'a.fla', sourceVersion: 'v1' },
+    frameIndex: i, frameCount: 4, originalSize: { width: i ? 100 : 200, height: i ? 100 : 200 },
+    decision: 'keep', approved: false, favorite: false, note: '', tags: [],
+  }));
+  const invoke: Invoke = vi.fn(async operation => {
+    if (operation.kind === 'inspection-handoff') return { kind: 'inspection-handoff' as const, batchId,
+      ...(operation.coverId && { cover: { cardId: operation.coverId, pngBase64: 'AQID' } }),
+      rows: cards.map(card => ({ id: card.id, status: 'retained' as const, card, sourceDigest: digest })) };
+    if (operation.kind === 'motion') {
+      const size = operation.position > 0 && operation.libraryItemName === '甲' ? 200 : 100;
+      return { kind: 'motion' as const, frameIndex: operation.position > 0 ? 1 : 0, frameCount: 4, originalSize: { width: size, height: size }, pngBase64: 'AQID' };
+    }
+    if (operation.kind === 'shelf' && operation.action.type === 'list') return { kind: 'shelf' as const, items: cards, next: null };
+    return null;
+  });
+  const onPick = vi.fn();
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const textButton = (label: string) => [...el.querySelectorAll('button')].find(button => button.textContent === label)!;
+  const compare = () => el.querySelector('[aria-label="助手候选对比"]')!;
+  const lines = () => [...el.querySelectorAll<HTMLElement>('.arsenal-shelf-ground-line')];
+  const resets = () => [...el.querySelectorAll('button')].filter(button => button.textContent === '重置该卡地面');
+  async function open() {
+    const field = el.querySelector<HTMLInputElement>('input[aria-label="助手精查批次 ID"]')!;
+    field.value = batchId;
+    await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+  }
+  async function measure() {
+    await act(async () => {
+      for (const image of compare().querySelectorAll('img')) {
+        Object.defineProperties(image, { naturalWidth: { value: 4, configurable: true }, naturalHeight: { value: 4, configurable: true } });
+        image.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 100, width: 100, height: 100, toJSON: () => ({}) });
+        image.dispatchEvent(new Event('load', { bubbles: true }));
+      }
+    });
+  }
+  const pick = async (index: number, y: number) => act(async () => {
+    compare().querySelectorAll<HTMLButtonElement>('.arsenal-shelf-item')[index]!.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: y, detail: 1 }));
+  });
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { invoke, query: '原筛选', onPick,
+      isSelected: () => false, locked: false, revision: 0 })));
+    await open(); await measure();
+    await act(async () => textButton('标记静帧地面').click());
+    await pick(0, 110); // outside the actual contained image
+    expect(resets()).toHaveLength(0);
+    await pick(0, 65); await pick(1, 80);
+    expect(onPick).not.toHaveBeenCalled();
+    expect(resets()).toHaveLength(2);
+    expect(lines()).toHaveLength(2);
+    expect(parseFloat(lines()[0]!.style.top)).toBeCloseTo(parseFloat(lines()[1]!.style.top), 9);
+    await act(async () => resets()[0]!.click());
+    expect(resets()).toHaveLength(1);
+    expect(lines()).toHaveLength(2);
+    const slider = compare().querySelector<HTMLInputElement>('[aria-label="地面位置 甲"]')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(slider, '45');
+      slider.dispatchEvent(new Event('input', { bubbles: true })); slider.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(resets()).toHaveLength(2);
+    await act(async () => resets()[0]!.click());
+    cards = [cards[0]!, { ...cards[1]!, candidate: { ...cards[1]!.candidate, sourceVersion: 'v2' }, frameIndex: 2 }];
+    await act(async () => textButton('重新核对批次').click());
+    await measure();
+    expect(resets()).toHaveLength(0);
+    expect(lines()).toHaveLength(0);
+    await pick(0, 60);
+    expect(resets()).toHaveLength(1);
+    await act(async () => textButton('标记静帧地面').click());
+    // Starting the existing synchronized hover clears manual marks, rather
+    // than applying a still observation to moving samples.
+    await act(async () => compare().querySelector<HTMLButtonElement>('[aria-label="原图比例"]')!.click());
+    const staticImage = compare().querySelector('img')!;
+    const firstCard = compare().querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
+    await act(async () => {
+      firstCard.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 365));
+    });
+    expect(firstCard.textContent).toContain('试播');
+    const movingImage = compare().querySelector('img')!;
+    expect(movingImage.src).toBe(staticImage.src);
+    // Same native PNG in both modes: force a distinct load, otherwise the
+    // moving measurement persists when the static data URL never changes.
+    expect(movingImage).not.toBe(staticImage);
+    await measure();
+    const sameSizePeer = compare().querySelectorAll('img')[1]!;
+    const firstMotionHeight = parseFloat(movingImage.style.height);
+    expect(firstMotionHeight).toBeCloseTo(parseFloat(sameSizePeer.style.height), 9);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    expect(firstCard.textContent).toContain('试播 · 第 2 帧');
+    const largerMovingImage = compare().querySelector('img')!;
+    expect(largerMovingImage.src).toBe(movingImage.src);
+    expect(largerMovingImage).not.toBe(movingImage);
+    expect(compare().querySelectorAll('img')[1]).toBe(sameSizePeer);
+    await measure();
+    expect(parseFloat(largerMovingImage.style.height) / parseFloat(compare().querySelectorAll('img')[1]!.style.height)).toBeCloseTo(2, 9);
+    await act(async () => firstCard.dispatchEvent(new PointerEvent('pointerout', { bubbles: true })));
+    expect(firstCard.textContent).not.toContain('试播');
+    const restoredImage = compare().querySelector('img')!;
+    expect(restoredImage.src).toBe(largerMovingImage.src);
+    expect(restoredImage).not.toBe(largerMovingImage);
+    await measure();
+    expect(resets()).toHaveLength(0);
+    expect(lines()).toHaveLength(0);
+    await act(async () => textButton('标记静帧地面').click());
+    await pick(0, 50);
+    expect(resets()).toHaveLength(1);
+    await act(async () => textButton('返回原选集').click());
+    await open(); await measure();
+    expect(resets()).toHaveLength(0);
+    expect(lines()).toHaveLength(0);
+    expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([operation]) => operation.kind === 'shelf' &&
+      ['edit','batch','keep','reconnect'].includes(operation.action.type))).toBe(false);
+  } finally { await act(async () => root.unmount()); el.remove(); context.mockRestore(); vi.unstubAllGlobals(); }
 });
