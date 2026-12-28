@@ -230,7 +230,11 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     if (req.apply && !interrupted) { interrupted = true; return { status: 'error', message: '预览已变化' }; }
     if (req.apply) restored = true;
     return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, ...(req.ids?.length ? { total: 1, filters: 0, samples: report.samples.filter(item => req.ids.includes(item.id)) } : {}), added: restored ? 1 : 0,
-      ...(req.includeKnowledge ? { knowledge: { actorHistory: 1, taxonomy: 0, links: 0, suggestions: 0, trials: 0, added: restored ? 1 : 0,
+      ...(req.includeKnowledge && !req.ids?.length ? {
+        issues: [{ reason: 'conflicts', conflict: 'link-state', relativePath: '岸边.fla', companionPath: '岸边.png', records: 2 }],
+        knowledge: { actorHistory: 1, taxonomy: 0, links: 2, suggestions: 0, trials: 0, added: 0, pending: 0,
+          existing: 0, conflicts: 2, conflictingPairs: 1, damaged: 0 },
+      } : req.includeKnowledge ? { knowledge: { actorHistory: 1, taxonomy: 0, links: 0, suggestions: 0, trials: 0, added: restored ? 1 : 0,
         pending: 0, existing: 0, conflicts: 0, damaged: 0 } } : {}) } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
@@ -261,6 +265,13 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(el.textContent).toContain('仅封面');
     await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
     expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复全部')).toBeUndefined();
+    await press('预览全部');
+    const conflict = el.querySelector('.arsenal-transfer-issue');
+    expect(conflict?.closest('details')?.open).toBe(true);
+    expect(conflict?.textContent).toContain('岸边.fla ↔ 岸边.png');
+    expect(conflict?.textContent).toContain('关联与解除');
+    expect(conflict?.textContent).toContain('不导入');
+    expect(el.textContent).toContain('已有或重复');
     await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input[type=checkbox]')!.click());
     expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复 1 项')).toBeUndefined();
     await press('预览所选 1 项');
@@ -676,6 +687,7 @@ it('displays both ambiguous actor frames before confirming a mixed transfer', as
     const move = [...el.querySelectorAll('button')].find(button => button.textContent === '整库搬家')!;
     await act(async () => move.click());
     const rows = [...el.querySelectorAll('.arsenal-transfer-issue')];
+    expect(rows[0]?.closest('details')?.open).toBe(true);
     expect(rows.map(row => row.textContent)).toEqual([
       '同批演员冲突过客/问路 · 第 1 帧 · 演员.fla',
       '同批演员冲突过客/问路 · 第 2 帧 · 演员.fla',

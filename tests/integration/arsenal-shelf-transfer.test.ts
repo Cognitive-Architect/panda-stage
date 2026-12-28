@@ -986,9 +986,13 @@ it('reports contradictory companion histories independently of package order and
         equivalentUnavailable = false;
         const preview = await shelf.transfer(directory, restore);
         expect(preview.knowledge).toMatchObject({ links: 4, conflicts: 2, pending: 0, existing: 3 });
+        expect(preview.issues).toEqual([{ reason: 'conflicts', conflict: 'link-state',
+          relativePath: name, companionPath: image, records: 2 }]);
+        expect(preview.knowledge?.conflictingPairs).toBe(1);
         const applied = await shelf.transfer(directory, { ...restore, apply: true,
           expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
         expect(applied.knowledge).toMatchObject({ links: 4, added: 1, conflicts: 2, pending: 0, existing: 3 });
+        expect(applied.issues).toEqual(preview.issues);
         expect(ambiguousReads).toBe(0);
         expect(equivalentReads).toBe(4);
       } finally { hash.mockRestore(); }
@@ -1072,6 +1076,22 @@ it('applies one actor conflict plan in both mixed-frame relocation and streamed 
       expect((await list(listTarget)).items).toEqual(expect.arrayContaining([expect.objectContaining({
         id: card.id, actor: '甲', note: '导演本机修改',
       })]));
+      // A director's correction to this exact frame remains visible even
+      // when transferring only cards, without their correction histories.
+      await shelf.run(listTarget, { type: 'edit', id: card.id, change: { actor: '乙' } }, 'director');
+      const cardsOnly = { ...action, includeKnowledge: false };
+      const corrected = await shelf.transfer(target, cardsOnly);
+      expect(corrected).toMatchObject({ existing: 2, matched: 1, conflicts: 1, issues: [
+        { id: first, frameIndex: 0, conflict: 'existing-actor', incomingActor: '甲', localActor: '乙' },
+      ] });
+      expect(await shelf.transfer(target, { ...cardsOnly, apply: true, expectedSourceVersion: corrected.sourceVersion,
+        expectedDestinationVersion: corrected.destinationVersion })).toMatchObject({
+        existing: 2, added: 1, conflicts: 1, issues: corrected.issues,
+      });
+      expect((await list(listTarget)).items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: card.id, actor: '乙', note: '导演本机修改' }),
+        expect.objectContaining({ frameIndex: 1, actor: '乙' }),
+      ]));
     }
     expect((await list(root)).items).toHaveLength(3);
     expect((await list(root)).items).toEqual(expect.arrayContaining([

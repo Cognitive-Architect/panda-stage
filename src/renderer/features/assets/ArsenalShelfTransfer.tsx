@@ -9,6 +9,8 @@ type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }>
 const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
 const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
 const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
+const pairReasons = { 'link-state': '关联与解除记录冲突', 'link-notes': '配图备注不一致', 'link-local': '本机有其他版本的决定' };
+const cardReasons = { 'incoming-actor': '同批演员冲突', 'target-actor': '本机演员冲突', 'existing-actor': '同帧演员冲突', 'duplicate-frame': '重复画格' };
 function size(n: number) {
   return n < 1024 * 1024 ? (n / 1024).toFixed(1) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB';
 }
@@ -97,16 +99,23 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       {knowledge && <details open>
         <summary>辅助知识 · {knowledgeCount} 条</summary>
         <div>演员修正 {knowledge.actorHistory} · 词表 {knowledge.taxonomy} · 关联 {knowledge.links + knowledge.suggestions} · 历史试演 {knowledge.trials}</div>
-        <div>已处理 {knowledge.added} · 保留本机 {knowledge.existing} · 待原件 {knowledge.pending} · 冲突 {knowledge.conflicts} · 损坏 {knowledge.damaged}</div>
+        <div>已处理 {knowledge.added} · 已有或重复 {knowledge.existing} · 待原件 {knowledge.pending} · 冲突 {knowledge.conflicts} · 损坏 {knowledge.damaged}</div>
         {current.ids.length > 0 && <span>所选范围仅附演员修正。</span>}
         <span>不含原件、缓存、助手授权、作品绑定、已入镜凭证、作者声明摘录或能力档案。</span>
       </details>}
-      {!!report.issues.length && <details open={done}>
-        <summary>待处理 · {report.changed + report.missing + report.conflicts + report.unverified}</summary>
-        {report.issues.map(row => <div className="arsenal-transfer-issue" key={row.id}
+      {!!report.issues.length && <details open={done || report.conflicts > 0 || !!knowledge?.conflictingPairs}>
+        <summary>待处理 · {report.changed + report.missing + report.conflicts + report.unverified + (knowledge?.conflictingPairs ?? 0)}</summary>
+        {report.issues.map((row, i) => 'companionPath' in row
+          ? <div className="arsenal-transfer-issue" key={'pair-' + (issue + i)}>
+            <span>配图</span>
+            <span>{[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')} ↔ {row.companionPath}
+              <br />{pairReasons[row.conflict]}，{row.records} 条{done ? '未导入' : '不导入'}。请在配图中确认是否解除关联。</span>
+          </div>
+          : <div className="arsenal-transfer-issue" key={row.id + '-' + row.reason}
           title={[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}>
-          <span>{row.conflict === 'incoming-actor' ? '同批演员冲突' : row.conflict === 'target-actor' ? '本机演员冲突' : row.conflict === 'duplicate-frame' ? '重复画格' : errors[row.reason]}</span>
-          <span>{row.name}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'} · {row.relativePath}</span>
+          <span>{row.conflict ? cardReasons[row.conflict] : errors[row.reason]}</span>
+          <span>{row.name}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'} · {row.relativePath}
+            {row.conflict === 'existing-actor' && <> · 传入「{row.incomingActor ?? '未标注'}」，保留本机「{row.localActor ?? '未标注'}」</>}</span>
         </div>)}
         {!done && <div className="arsenal-transfer-tools">
           {issue > 0 && <Button variant="secondary" disabled={busy}

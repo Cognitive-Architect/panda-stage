@@ -137,12 +137,17 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
   check: () => void, authorize?: ShelfTransferAuthorization) {
   const offset = action.issueOffset ?? 0;
   let problems = 0;
-  const issue = (card: ArsenalCard, reason: Reason, conflict?: ArsenalTransferReport['issues'][number]['conflict']) => {
-    report[reason]++;
+  type Problem = ArsenalTransferReport['issues'][number];
+  const addProblem = (row: Problem) => {
     if (problems++ < offset) return;
     if (report.issues.length >= 48) { report.next = offset + 48; return; }
+    report.issues.push(row);
+  };
+  const issue = (card: ArsenalCard, reason: Reason, conflict?: Extract<Problem, { id: string }>['conflict'], local?: ArsenalCard) => {
+    report[reason]++;
     const { libraryItemName: name, archiveEntry, relativePath } = card.candidate;
-    report.issues.push({ id: card.id, relativePath, name, archiveEntry, reason, frameIndex: card.frameIndex, ...(conflict ? { conflict } : {}) });
+    addProblem({ id: card.id, relativePath, name, archiveEntry, reason, frameIndex: card.frameIndex, ...(conflict ? { conflict } : {}),
+      ...(local && { incomingActor: card.actor ?? null, localActor: local.actor ?? null }) });
   };
   const hashes = new HashService();
   // Only a consecutive run can reuse its pin. Returning to A after an
@@ -203,11 +208,15 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     const present = existing.get(dest, identity);
     if (present) {
       report.existing++;
+      const local = ArsenalCardSchema.parse(JSON.parse(String(present.card)));
+      if ((local.actor ?? null) !== (card.actor ?? null)) {
+        issue(card, 'conflicts', 'existing-actor', local);
+        if (history && report.knowledge) report.knowledge.conflicts++;
+        continue;
+      }
       if (history && report.knowledge) {
-        const local = ArsenalCardSchema.parse(JSON.parse(String(present.card)));
         const localHistory = actorHistory(present.actor_history);
-        if ((local.actor ?? null) !== (card.actor ?? null)) report.knowledge.conflicts++;
-        else if (JSON.stringify(localHistory) === JSON.stringify(history)) report.knowledge.existing++;
+        if (JSON.stringify(localHistory) === JSON.stringify(history)) report.knowledge.existing++;
         else if (localHistory.entries.length || localHistory.omitted) report.knowledge.conflicts++;
         else if (action.apply) {
           // A previous cards-only restore may be supplemented. The matched
@@ -262,6 +271,6 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     report.filters++;
   }
   check();
-  if (report.knowledge) await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, signal, check, authorizeTarget);
+  if (report.knowledge) await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget);
   check();
 }

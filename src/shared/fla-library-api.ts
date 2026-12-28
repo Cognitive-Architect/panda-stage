@@ -145,6 +145,19 @@ export const ArsenalCollectionResultSchema = z.strictObject({ kind: z.literal('c
 });
 export type ArsenalCollectionResult = z.infer<typeof ArsenalCollectionResultSchema>;
 
+const TransferCardIssue = z.strictObject({
+  id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
+  archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
+  frameIndex: z.int().nonnegative().optional(),
+  conflict: z.enum(['incoming-actor', 'target-actor', 'existing-actor', 'duplicate-frame']).optional(),
+  incomingActor: ActorName.nullable().optional(), localActor: ActorName.nullable().optional(),
+});
+const TransferLinkIssue = z.strictObject({
+  reason: z.literal('conflicts'), conflict: z.enum(['link-state', 'link-notes', 'link-local']),
+  relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
+  companionPath: FileIdentity.relativePath, records: z.int().positive(),
+});
+export type ArsenalTransferLinkIssue = z.infer<typeof TransferLinkIssue>;
 export const ArsenalTransferReportSchema = z.strictObject({
   total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
   missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
@@ -156,12 +169,9 @@ export const ArsenalTransferReportSchema = z.strictObject({
     trials: z.int().nonnegative(), suggestions: z.int().nonnegative(),
     added: z.int().nonnegative(), existing: z.int().nonnegative(), pending: z.int().nonnegative(),
     conflicts: z.int().nonnegative(), damaged: z.int().nonnegative(),
+    conflictingPairs: z.int().nonnegative().optional(),
   }).optional(),
-  issues: z.array(z.strictObject({
-    id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
-    archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
-    frameIndex: z.int().nonnegative().optional(), conflict: z.enum(['incoming-actor', 'target-actor', 'duplicate-frame']).optional(),
-  })).max(48),
+  issues: z.array(z.union([TransferCardIssue, TransferLinkIssue])).max(48),
   samples: z.array(z.strictObject({ id: z.uuid(), relativePath: FileIdentity.relativePath,
     name: CandidateIdentity.libraryItemName, frameIndex: z.int().nonnegative() })).max(48),
   next: z.int().nonnegative().nullable(),

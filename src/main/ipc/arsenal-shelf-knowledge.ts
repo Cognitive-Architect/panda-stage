@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalTaxonomyMappingSchema, MaterialComparison, type ActorTrialRecord, type ArsenalMaterialFile, type ArsenalTransferReport } from '../../shared/fla-library-api';
+import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalTaxonomyMappingSchema, MaterialComparison,
+  type ActorTrialRecord, type ArsenalMaterialFile, type ArsenalTransferLinkIssue, type ArsenalTransferReport } from '../../shared/fla-library-api';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { outerZipVersion } from '../services/fla-library-zip';
@@ -84,7 +85,8 @@ function trialEvidence(row: ActorTrialRecord) {
 }
 
 export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,
-  report: NonNullable<ArsenalTransferReport['knowledge']>, signal: AbortSignal, check: () => void, allowed?: (file: string) => void) {
+  report: NonNullable<ArsenalTransferReport['knowledge']>, addProblem: (row: ArsenalTransferLinkIssue) => void,
+  signal: AbortSignal, check: () => void, allowed?: (file: string) => void) {
   const hashes = new HashService();
   async function pin(item: ArsenalMaterialFile, expected: string) {
     check();
@@ -113,6 +115,21 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
     }
   }
   type Link = Extract<PortableKnowledge, { kind: 'links' }>;
+  type Pinned = Awaited<ReturnType<typeof pin>>;
+  // Keep the final version checks and the following writes on the same turn.
+  function verifiedPair(a: Pinned, b: Pinned) {
+    check();
+    if (!a || !b || ![a, b].every(pin => matchesSelectedSourceSync(pin.file, pin.pin))) return;
+    allowed?.(a.file); allowed?.(b.file);
+    return [a, b] as const;
+  }
+  function linkConflict(group: Link[], conflict: ArsenalTransferLinkIssue['conflict']) {
+    const { source, target } = group[0]!;
+    report.conflicts += group.length;
+    report.conflictingPairs = (report.conflictingPairs ?? 0) + 1;
+    addProblem({ reason: 'conflicts', conflict, relativePath: source.relativePath, archiveEntry: source.archiveEntry,
+      companionPath: target.relativePath, records: group.length });
+  }
   const linkGroups = new Map<string, Link[]>();
   const fold = (s: string) => s.trim().replace(/[A-Z]/gu, c => c.toLowerCase());
   let taxonomy = taxonomyMappings(db, dest);
@@ -178,11 +195,9 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
       else linkGroups.set(key, [record]);
       continue;
     }
-    const a = await pin(record.source, record.sourceDigest);
-    const b = await pin(record.target, record.targetDigest);
-    check();
-    if (!a || !b || ![a, b].every(pin => matchesSelectedSourceSync(pin.file, pin.pin))) { report.pending++; continue; }
-    allowed?.(a.file); allowed?.(b.file);
+    const pair = verifiedPair(await pin(record.source, record.sourceDigest), await pin(record.target, record.targetDigest));
+    if (!pair) { report.pending++; continue; }
+    const [a, b] = pair;
     const source = materialIdentityKey(a.item), target = materialIdentityKey(b.item);
     const evidence = JSON.stringify({ reason: record.reason });
     const args = [dest, source, record.sourceDigest, target, record.targetDigest, 'suggestion', evidence] as const;
@@ -207,7 +222,7 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
     if (group.some(row => JSON.stringify([row.detached, row.notes]) !== decision)) {
       // The package carries no trusted decision chronology. Preview and
       // apply both leave contradictory historical decisions untouched.
-      report.conflicts += group.length;
+      linkConflict(group, group.some(row => row.detached !== record.detached) ? 'link-state' : 'link-notes');
       continue;
     }
     if (group.some(row => row.source.sourceVersion.startsWith('xfl:') || row.target.sourceVersion.startsWith('xfl:'))) {
@@ -215,14 +230,9 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
       continue;
     }
     // Equivalent decisions need only one coherent destination proof.
-    const a = await pin(record.source, record.sourceDigest);
-    const b = await pin(record.target, record.targetDigest);
-    check();
-    if (!a || !b || ![a, b].every(pin => matchesSelectedSourceSync(pin.file, pin.pin))) {
-      report.pending += group.length;
-      continue;
-    }
-    allowed?.(a.file); allowed?.(b.file);
+    const pair = verifiedPair(await pin(record.source, record.sourceDigest), await pin(record.target, record.targetDigest));
+    if (!pair) { report.pending += group.length; continue; }
+    const [a, b] = pair;
     const source = materialIdentityKey(a.item), target = materialIdentityKey(b.item);
     const args = [dest, source, target, record.sourceDigest, record.targetDigest] as const;
     if (db.prepare('SELECT 1 FROM material_links WHERE root=? AND source=? AND companion=? AND source_digest=? AND companion_digest=?').get(...args)) {
@@ -232,7 +242,7 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
     }
     if (db.prepare("SELECT 1 FROM material_links WHERE root=? AND source_digest=? AND companion_digest=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(companion,'$[0]')=? AND json_extract(companion,'$[2]') IS ?")
       .get(dest, record.sourceDigest, record.targetDigest, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
-      report.conflicts += group.length;
+      linkConflict(group, 'link-local');
       continue;
     }
     if (apply) {
