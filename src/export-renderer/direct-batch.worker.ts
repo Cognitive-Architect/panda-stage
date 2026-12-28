@@ -583,7 +583,8 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
 
     const project = currentProject;
     const canvas = ensureSurface(width, height);
-    const sigToUnique = new Map<string, number>();
+    // A single PNG repair has no other frame to match within this chunk.
+    const sigToUnique = frames.length === 1 ? undefined : new Map<string, number>();
     const uniquePngBuffers: Uint8Array[] = [];
     const uniquePngSizes: number[] = [];
     const frameIndices: number[] = [];
@@ -679,8 +680,8 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         derived.captionShot,
         project.characters,
       );
-      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
-      let uniqueIdx = sigToUnique.get(sig);
+      const sig = sigToUnique ? buildDirectFrameSignature(model, camera ?? null, captions) : '';
+      let uniqueIdx = sigToUnique?.get(sig);
       if (uniqueIdx === undefined) {
         await ensureFontsLoaded(captions);
         const paintT0 = performance.now();
@@ -702,7 +703,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         encodeMs += performance.now() - encT0;
 
         uniqueIdx = uniquePngBuffers.length;
-        sigToUnique.set(sig, uniqueIdx);
+        sigToUnique?.set(sig, uniqueIdx);
         uniquePngBuffers.push(pngBytes);
         uniquePngSizes.push(pngBytes.byteLength);
       }

@@ -33,6 +33,35 @@ function bitmap() {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('encodes a lone PNG and shares a repeated frame only within a multi-frame chunk', async () => {
+  const scope = {
+    postMessage: noop as (value: unknown) => void,
+    onmessage: noop as (event: { data: DirectBatchWorkerInMessage }) => void,
+  };
+  vi.stubGlobal('self', scope);
+  vi.stubGlobal('OffscreenCanvas', class {
+    getContext() { return { ...frameTarget().ctx, rect: noop, fillRect: noop }; }
+    async convertToBlob() { return new Blob([new Uint8Array(16)], { type: 'image/png' }); }
+  });
+  await import('../../src/export-renderer/direct-batch.worker');
+  const send = (data: DirectBatchWorkerInMessage) => new Promise(resolve => {
+    scope.postMessage = resolve;
+    scope.onmessage({ data });
+  });
+  const project = buildProject(), jobId = crypto.randomUUID();
+  const shot = project.shots[0]!;
+  shot.layers = [];
+  shot.backgroundLayerId = null;
+  expect(await send({ type: 'init', jobId, project, cameraMode: 'static', media: [], encoderConfig: null,
+    renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION })).toMatchObject({ type: 'ready' });
+  const frame = { frameIndex: 4, timeMs: 0, shotId: shot.id, shotLocalTimeMs: 0 };
+  const chunk = { type: 'encode-png-chunk' as const, jobId, width: 1920, height: 1080 };
+  expect(await send({ ...chunk, chunkId: 0, frames: [frame] }))
+    .toMatchObject({ type: 'png-chunk-done', paintedFrames: 1, frameIndices: [4], frameUniqueMap: [0] });
+  expect(await send({ ...chunk, chunkId: 1, frames: [frame, { ...frame, frameIndex: 5 }] }))
+    .toMatchObject({ type: 'png-chunk-done', paintedFrames: 1, frameIndices: [4, 5], frameUniqueMap: [0, 0] });
+});
+
 it('retains only acknowledged, byte-identical PNG media on the same worker', async () => {
   const { DirectBatchCoordinator } = await import('../../src/export-renderer/direct-batch-coordinator');
   const inits: { sent: number[]; kept: string[] }[] = [];
