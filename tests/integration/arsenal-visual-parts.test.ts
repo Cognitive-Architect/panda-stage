@@ -28,10 +28,14 @@ vi.mock('node:fs/promises', async importOriginal => {
 });
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, realpathSync: (source: string) => {
+  const wrapped = Object.assign((source: string) => {
     if (pinHook.recordLeaves) pinHook.leafPaths.push(source);
     return actual.realpathSync(source);
-  } };
+  }, { native: (source: string) => {
+    if (pinHook.recordLeaves) pinHook.leafPaths.push(source);
+    return actual.realpathSync.native(source);
+  } });
+  return { ...actual, realpathSync: wrapped };
 });
 
 it('retains independent best-source suggestions outside the combined top N, preserves other refs on replacement, and rechecks publication grants', async () => {
