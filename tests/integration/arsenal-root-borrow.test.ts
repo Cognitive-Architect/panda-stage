@@ -127,16 +127,29 @@ it('borrows a seated native root along an exact authored seat/back support witho
   const seatedStart=frameTimeMs(1),seatedEnd=frameTimeMs(13);
   const source=ProjectSchema.parse({...raw,characters:raw.characters.map(actor=>actor.id!==sourceId?actor:{...actor,actions:[{...donorAction,boneTracks:[{...donorAction.boneTracks![0]!,property:'transform.offsetX'}]}]}),
     shots:[{...shot,layers:[...shot.layers.map(row=>row.id===f.layerId?layer:row),chair],timelineEvents:shot.timelineEvents.map(event=>event.id===address.eventId?{...event,startMs:seatedStart,endMs:seatedEnd}:event)}]});
-  const base=planSeatSupport(source,{...{shotId:f.shotId,layerId:f.layerId,seatLayerId:seatId!,hipMarkId:hipId!,backMarkId:backId!,seatMarkId:seatMark!,chairBackMarkId:chairBack!},
+  const firstSeat=planSeatSupport(source,{...{shotId:f.shotId,layerId:f.layerId,seatLayerId:seatId!,hipMarkId:hipId!,backMarkId:backId!,seatMarkId:seatMark!,chairBackMarkId:chairBack!},
     approachFrame:0,sitFrame:1,releaseFrame:14,recoveryFrame:20,reaction:'hover',reactionDelayFrames:1}).project;
+  const base=planSeatSupport(firstSeat,{...{shotId:f.shotId,layerId:f.layerId,seatLayerId:seatId!,hipMarkId:hipId!,backMarkId:backId!,seatMarkId:seatMark!,chairBackMarkId:chairBack!},
+    approachFrame:30,sitFrame:31,releaseFrame:44,recoveryFrame:50,reaction:'hover',reactionDelayFrames:1}).project;
+  expect(base.shots[0]!.layers.find(row=>row.id===f.layerId)?.contactPasses).toHaveLength(2);
   const command=DesktopAutomationCommandSchema.parse({name:'action.source.edit',session:{sessionId:crypto.randomUUID(),projectId:base.id,instanceId:1},expectedRevision:0,
     ...address,expectedActionId:duplicated.actionId,edit:{kind:'keys.borrow-root-translation',sourceCharacterId:sourceId,sourceActionId:donorAction.id,translationScale:0.25}});
   if(command.name!=='action.source.edit'||command.edit.kind!=='keys.borrow-root-translation')throw Error('bad command');
+  const firstPreview=applyDesktopActionSource(firstSeat,{...command,edit:{...command.edit,preview:true}});
   const preview=applyDesktopActionSource(base,{...command,edit:{...command.edit,preview:true}});
   expect(preview.project).toBe(base);
   expect(preview.value.rootBorrow?.support).toBe('existing-seat-contact-checked-at-native-frames');
+  expect(preview.value.rootBorrow).toEqual(firstPreview.value.rootBorrow);
   const applied=applyDesktopActionSource(base,command);
   expect(applied.project.shots).toEqual(base.shots);
+  for (let frame=30;frame<=50;frame++) {
+    expect(evaluateShotAtTime(applied.project.shots[0]!,frameTimeMs(frame),applied.project))
+      .toEqual(evaluateShotAtTime(base.shots[0]!,frameTimeMs(frame),base));
+  }
+  const overlap=ProjectSchema.parse({...base,shots:base.shots.map(shot=>({...shot,layers:shot.layers.map(layer=>
+    layer.id!==f.layerId?layer:{...layer,contactPasses:layer.contactPasses!.map((pass,index)=>
+      index===0?pass:{...pass,startMs:frameTimeMs(6)})})}))});
+  expect(()=>applyDesktopActionSource(overlap,command)).toThrow(/座面|支撑/);
   const target=adaptiveCharacterOf(applied.project,f.characterId).actions!.find(action=>action.id===duplicated.actionId)! as LayeredCharacterAction;
   expect(target.boneTracks?.[0]?.keys[1]).toMatchObject({timeMs:frameTimeMs(6),value:5});
   for(let index=1;index<13;index++){

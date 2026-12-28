@@ -1375,14 +1375,19 @@ export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCh
     throw Error('该动作仍被已保存模板引用，请保持原版。');
   // Only the exact adopted, unmodified seat pass can establish seated support;
   // unknown parent keys and other contact owners remain outside this operation.
-  const seatPass = layer.contactPasses?.length === 1 ? layer.contactPasses[0] : undefined;
-  const seat = seatPass?.kind === 'seat' && seatPass.seatTiming &&
+  const intersectingPasses = (layer.contactPasses ?? []).filter(pass =>
+    pass.startMs < event.endMs && pass.endMs > event.startMs);
+  const seatPass = intersectingPasses.length === 1 ? intersectingPasses[0] : undefined;
+  const seat = seatPass?.kind === 'seat' && seatPass.shotId === shot.id && seatPass.layerId === layer.id && seatPass.seatTiming &&
     frameTimeMs(seatPass.seatTiming.sitFrame) <= event.startMs && frameTimeMs(seatPass.seatTiming.releaseFrame) >= event.endMs &&
     hasCurrentGeneratedContactPass(project, seatPass) &&
     !(layer.parentKeys ?? []).some(key => key.timeMs >= event.startMs && key.timeMs < event.endMs &&
       !seatPass.parents.some(parent => JSON.stringify(parent.after) === JSON.stringify(key))) ? seatPass.seatTiming : undefined;
   const relatedContact = project.shots.some(candidate => candidate.layers.some(other => other.contactPasses?.some(pass =>
-    !(seat && pass === seatPass) && (pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
+    !(seat && (pass === seatPass || (candidate.id === shot.id && other.id === layer.id &&
+      pass.kind === 'seat' && pass.shotId === shot.id && pass.layerId === layer.id && pass.seatTiming &&
+      (pass.endMs <= event.startMs || pass.startMs >= event.endMs) &&
+      hasCurrentGeneratedContactPass(project, pass)))) && (pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
     pass.handoffTiming?.first.actorId === layer.id || pass.handoffTiming?.second.actorId === layer.id ||
     pass.catchTiming?.receiverId === layer.id || pass.catchTiming?.flight.releaseFromActorId === layer.id ||
     pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => pair.left === layer.id || pair.right === layer.id)))));
