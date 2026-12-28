@@ -646,3 +646,24 @@ it('keeps the current shot and catalog identities, and revalidates stale inputs 
     expect(store.getSnapshot()?.project).toBe(catalog);
   } finally { parse.mockRestore(); }
 });
+
+it('checks replaced layers and retains unchanged arrays on an anchor-free shot', () => {
+  const store = new EditorProjectStore();
+  store.open('D:/local.pandastage', buildProject());
+  const project = store.getSnapshot()!.project;
+  const shot = project.shots[0]!;
+  const move = (x: number) => ({ ...project, shots: project.shots.map(before => before !== shot ? before : {
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x } : layer),
+  }) });
+  expect(() => store.updateProject(move(NaN))).toThrow();
+  expect(store.getSnapshot()!.project).toBe(project);
+  const candidate = move(413);
+  store.updateProject(candidate);
+  const edited = store.getSnapshot()!.project;
+  expect(edited).toEqual(ProjectSchema.parse(candidate));
+  expect(edited.shots[0]!.dialogues).toBe(shot.dialogues);
+  expect(edited.shots[0]!.audioClips).toBe(shot.audioClips);
+  expect(edited.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.x).toBe(413);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toBe(project);
+});

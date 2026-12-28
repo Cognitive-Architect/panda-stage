@@ -11,7 +11,7 @@ function preservesMotionOwnership(previous: Layer, parsed: Layer): boolean {
   // dialogue/retained-key rules or sharing the raw Layer behind its back.
   const input = previous.shotMotion?.tracks;
   const canonical = parsed.shotMotion?.tracks;
-  if (!input || !canonical) return input === canonical;
+  if (previous === parsed || !input || !canonical) return input === canonical;
   return input.length === canonical.length && input.every((track, i) => {
     const keys = canonical[i]?.keys;
     return keys?.length === track.keys.length &&

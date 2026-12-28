@@ -26,7 +26,7 @@ import { CharacterSchema, VoiceProfileSchema } from './character';
 import { IdSchema, IsoDateTimeSchema, NameSchema } from './common';
 import { ShotFinalSchema } from './shotFinal';
 import { ArsenalNoteSchema } from './arsenalNote';
-import { ShotSchema } from './shot';
+import { parseShotEdit, ShotSchema } from './shot';
 import { SubtitleStyleSchema } from './subtitle';
 import { ShotTemplateSchema } from './shotTemplate';
 import { UserMotionPresetSchema } from './userMotionPreset';
@@ -173,7 +173,6 @@ export type Project = z.infer<typeof ProjectSchema>;
 
 // The edit seam reuses exactly the same Shot shape, transforms and reference
 // checks as a full open. It is not a wire or persistence validation contract.
-const ProjectShotEditData = ProjectDataSchema.pick({ shots: true, updatedAt: true });
 const ProjectShotEditReferences = z.custom<Project>().superRefine((project, context) => {
   validateProjectReferences(project, context, 'changed-shots');
   validateMotionBasisReferences(project, context);
@@ -203,20 +202,22 @@ export function tryParseProjectShotEdit(previous: Project, proposed: Project): P
     dirty.push({ index, shot: after });
   }
 
-  const parsed = ProjectShotEditData.safeParse({
-    shots: dirty.map(entry => entry.shot),
-    updatedAt: proposed.updatedAt,
-  });
-  if (!parsed.success || !ProjectShotEditReferences.safeParse({
-    ...previous, shots: parsed.data.shots, shotTemplates: undefined,
-  }).success) return null;
-
-  if (dirty.length === 0 && parsed.data.updatedAt === previous.updatedAt) return previous;
+  const updatedAt = ProjectDataSchema.shape.updatedAt.safeParse(proposed.updatedAt);
+  if (!updatedAt.success) return null;
+  if (!dirty.length && updatedAt.data === previous.updatedAt) return previous;
   const shots = dirty.length ? [...previous.shots] : previous.shots;
-  dirty.forEach(({ index, shot }, offset) => {
-    shots[index] = shareValidatedShot(previous.shots[index]!, shot, parsed.data.shots[offset]!);
-  });
-  return { ...previous, shots, updatedAt: parsed.data.updatedAt };
+  const changed: Project['shots'] = [];
+  for (const { index, shot } of dirty) {
+    const before = previous.shots[index]!;
+    const parsed = parseShotEdit(before, shot);
+    if (!parsed) return null;
+    changed.push(parsed);
+    shots[index] = shareValidatedShot(before, shot, parsed);
+  }
+  if (!ProjectShotEditReferences.safeParse({
+    ...previous, shots: changed, shotTemplates: undefined,
+  }).success) return null;
+  return { ...previous, shots, updatedAt: updatedAt.data };
 }
 
 // Catalog changes can invalidate references in ANY shot. Run the same cross-object
