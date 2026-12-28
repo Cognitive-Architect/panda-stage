@@ -1,9 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { readFile, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { writeFile, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
+import type { compute } from './AutoRigCompute';
+import { runAutoRigTask } from './AutoRigWorkerClient';
 import {
   invertAffineMatrix,
   multiplyAffineMatrices,
@@ -19,15 +19,10 @@ import {
   type Project,
 } from '../../../domain';
 import {
-  detectForegroundPersons,
-  extractForegroundMask,
-  recognizeImageSkeleton,
   type ForegroundMaskOptions,
   type ImageSkeletonRecognitionResult,
 } from '../../../domain/autorig-image-analysis';
 import {
-  regenerateSingleSplitPart,
-  splitCharacterImageIntoParts,
   type AutoSplitMaskOperation,
   type AutoSplitOptions,
   type AutoSplitResult,
@@ -35,7 +30,6 @@ import {
   type SplitPartCropRect,
 } from '../../../domain/autorig-part-split';
 import {
-  generateBitmapSkinMesh,
   type BitmapSkinMeshGenerateOptions,
 } from '../../../domain/character-bitmap-skin';
 import {
@@ -52,9 +46,8 @@ import {
 } from '../../../domain/services/AutoRigPartPlanService';
 import { CharacterBitmapSkinService } from '../../../domain/services/CharacterBitmapSkinService';
 import type { CharacterSemanticSlot } from '../../../domain/character-semantic-slots';
-import { decodeImageFileToRgba, writeRgbaToPngFile, type RgbaImageData } from './RgbaImageCodec';
-import { LocalOnnxRuntimeService, type LocalModelStatus, type OnnxPoseCropBounds } from './LocalOnnxRuntimeService';
-import type { AutoRigWorkerTask } from './AutoRigComputeWorker';
+import type { RgbaImageData } from './RgbaImageCodec';
+import { LocalOnnxRuntimeService, type LocalModelStatus } from './LocalOnnxRuntimeService';
 import type { AssetImportCompletion, AssetImportService } from '../AssetImportService';
 import { inspectGenesisAsset } from '../genesis-asset-health';
 
@@ -204,11 +197,6 @@ function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-async function sha256OfFile(filePath: string): Promise<string> {
-  const bytes = await readFile(filePath);
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
 export interface AutoRigJobServiceOptions {
   readonly onnxService?: LocalOnnxRuntimeService;
   /** Disable OS Worker Thread offloading (e.g. for deterministic test instrumentation). */
@@ -229,7 +217,8 @@ export class AutoRigJobService {
   private nextRunGeneration = 1;
   private readonly activeRunGenByDraftId = new Map<string, number>();
   private readonly cancelledRunKeys = new Set<string>();
-  private readonly activeWorkers = new Map<string, Worker>();
+  private readonly activeWorkers = new Map<string, AbortController>();
+  private readonly edits = new Map<string, AbortController>();
   private readonly runningJobPromises = new Map<string, Promise<AutoRigDraftRecord>>();
   private readonly inFlightCommits = new Map<string, Promise<unknown>>();
   private readonly committedReceipts = new Map<string, unknown>();
@@ -282,61 +271,6 @@ export class AutoRigJobService {
     });
   }
 
-  private resolveCompiledWorkerScript(): string | null {
-    if (this.disableWorkerThreads) return null;
-    if (!__filename.endsWith('.js')) return null;
-    const candidate = path.join(__dirname, 'AutoRigComputeWorker.js');
-    return existsSync(candidate) ? candidate : null;
-  }
-
-  private runInWorker<T>(
-    draftId: string,
-    runGeneration: number,
-    task: AutoRigWorkerTask,
-  ): Promise<T> {
-    const workerScript = this.resolveCompiledWorkerScript();
-    if (!workerScript) {
-      throw new Error('WORKER_UNAVAILABLE');
-    }
-    const key = this.runKey(draftId, runGeneration);
-    return new Promise<T>((resolve, reject) => {
-      if (!this.isCurrentRunActive(draftId, runGeneration)) {
-        reject(new Error('AUTORIG_RUN_CANCELLED'));
-        return;
-      }
-      const worker = new Worker(workerScript, { workerData: task });
-      this.activeWorkers.set(key, worker);
-      let settled = false;
-      const finish = (cb: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (this.activeWorkers.get(key) === worker) {
-          this.activeWorkers.delete(key);
-        }
-        cb();
-      };
-      worker.once('message', (msg: { ok: boolean; error?: string } & Record<string, unknown>) => {
-        finish(() => {
-          if (msg?.ok) {
-            resolve(msg as unknown as T);
-          } else {
-            reject(new Error(msg?.error ?? '自动绑定后台计算失败。'));
-          }
-        });
-      });
-      worker.once('error', (err) => {
-        finish(() => reject(err));
-      });
-      worker.once('exit', (code) => {
-        finish(() => {
-          if (code !== 0) {
-            reject(new Error(this.isRunCancelled(draftId, runGeneration) ? 'AUTORIG_RUN_CANCELLED' : `自动绑定后台进程异常退出 (${code})。`));
-          }
-        });
-      });
-    });
-  }
-
   async inspectRuntimeStatus(): Promise<LocalModelStatus> {
     return this.onnxService.inspectStatus();
   }
@@ -350,6 +284,11 @@ export class AutoRigJobService {
   }
 
   cancelJob(jobId: string): { cancelled: boolean; status: AutoRigJobStatus | 'not-found' } {
+    const edit = this.edits.get(jobId);
+    if (edit) {
+      edit.abort();
+      return { cancelled: true, status: 'cancelled' };
+    }
     const draft = this.drafts.get(jobId);
     if (draft) {
       const currentGen = this.activeRunGenByDraftId.get(jobId);
@@ -359,7 +298,7 @@ export class AutoRigJobService {
         const worker = this.activeWorkers.get(rKey);
         if (worker) {
           this.activeWorkers.delete(rKey);
-          void worker.terminate();
+          worker.abort();
         }
       }
       if (draft.status === 'queued' || draft.status === 'running') {
@@ -398,6 +337,23 @@ export class AutoRigJobService {
     if (this.committedReceipts.size > MAX_RETAINED_COMMITS) {
       const oldest = this.committedReceipts.keys().next().value;
       if (oldest) this.committedReceipts.delete(oldest);
+    }
+  }
+
+  private async computeForDraft<K extends 'skin' | 'split' | 'regenerate' | 'encode'>(
+    draft: AutoRigDraftRecord, kind: K, args: Parameters<typeof compute[K]>,
+  ) {
+    const { draftId } = draft;
+    const controller = new AbortController();
+    this.edits.get(draftId)?.abort();
+    this.edits.set(draftId, controller);
+    try {
+      const result = await runAutoRigTask(kind, args, { disabled: this.disableWorkerThreads, signal: controller.signal });
+      controller.signal.throwIfAborted();
+      if (this.getDraft(draftId) !== draft) throw Error('自动绑定草稿已变化，请重试。');
+      return result;
+    } finally {
+      if (this.edits.get(draftId) === controller) this.edits.delete(draftId);
     }
   }
 
@@ -487,10 +443,14 @@ export class AutoRigJobService {
       const prevWorker = this.activeWorkers.get(prevKey);
       if (prevWorker) {
         this.activeWorkers.delete(prevKey);
-        void prevWorker.terminate();
+        prevWorker.abort();
       }
     }
+    this.edits.get(draftId)?.abort();
     const runGen = this.nextRunGeneration++;
+    const controller = new AbortController();
+    const workerOptions = { disabled: this.disableWorkerThreads, signal: controller.signal };
+    this.activeWorkers.set(this.runKey(draftId, runGen), controller);
     this.activeRunGenByDraftId.set(draftId, runGen);
     const now = new Date().toISOString();
 
@@ -543,29 +503,7 @@ export class AutoRigJobService {
           progressPhase: 'decoding',
         });
 
-        let rgba: RgbaImageData;
-        let selectedRoiBounds: OnnxPoseCropBounds | undefined;
-        if (this.resolveCompiledWorkerScript()) {
-          const decoded = await this.runInWorker<{
-            readonly rgba: RgbaImageData;
-            readonly selectedRoiBounds: OnnxPoseCropBounds | null;
-          }>(draftId, runGen, {
-            kind: 'decode-and-roi',
-            absPath,
-            ...(input.options ? { options: input.options } : {}),
-          });
-          rgba = decoded.rgba;
-          selectedRoiBounds = decoded.selectedRoiBounds ?? undefined;
-        } else {
-          rgba = await decodeImageFileToRgba(absPath);
-          const extractedForRoi = extractForegroundMask(rgba, input.options);
-          const roiPersons = detectForegroundPersons(extractedForRoi.mask, rgba.width, rgba.height).persons;
-          const targetPersonIdx = Math.max(
-            0,
-            Math.min(Math.max(0, roiPersons.length - 1), input.options?.personIndex ?? 0),
-          );
-          selectedRoiBounds = roiPersons[targetPersonIdx]?.bounds;
-        }
+        const { rgba, selectedRoiBounds } = await runAutoRigTask('decode-and-roi', [absPath, input.options], workerOptions);
 
         await yieldEventLoop();
         if (this.testHookBeforePhase) {
@@ -601,72 +539,15 @@ export class AutoRigJobService {
           );
         }
 
-        let recognition: ImageSkeletonRecognitionResult;
-        let plannedBones: AutoRigPlannedBone[];
-        let splitResult: AutoSplitResult | undefined;
-        let originalSplitParts: Map<CharacterSemanticSlot, AutoSplitPartResult> | undefined;
-
-        if (this.resolveCompiledWorkerScript()) {
-          if (input.options?.includeSplitPreview) {
-            this.updateDraftIfCurrentRun(draftId, runGen, initial, {
-              status: 'running',
-              progressPhase: 'splitting',
-              sourceRgba: rgba,
-            });
-          }
-          const computed = await this.runInWorker<{
-            readonly recognition: ImageSkeletonRecognitionResult;
-            readonly plannedBones: AutoRigPlannedBone[];
-            readonly splitResult?: AutoSplitResult;
-          }>(draftId, runGen, {
-            kind: 'recognize-and-split',
-            rgba,
-            options: {
-              ...input.options,
-              ...(modelKeypoints ? { modelKeypoints } : {}),
-            },
-          });
-          recognition = computed.recognition;
-          plannedBones = computed.plannedBones;
-          splitResult = computed.splitResult;
-          if (splitResult) {
-            originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
-          }
-        } else {
-          recognition = recognizeImageSkeleton(rgba, {
-            ...input.options,
-            ...(modelKeypoints ? { modelKeypoints } : {}),
-          });
-          plannedBones = recomputePlannedBonesHierarchy(recognition.bones);
-
-          if (input.options?.includeSplitPreview) {
-            this.updateDraftIfCurrentRun(draftId, runGen, initial, {
-              status: 'running',
-              progressPhase: 'splitting',
-              imageRecognition: recognition,
-              sourceRgba: rgba,
-              plannedBones,
-            });
-            await yieldEventLoop();
-            if (this.testHookBeforePhase) {
-              await this.testHookBeforePhase('splitting', draftId, runGen);
-            }
-            if (!this.isCurrentRunActive(draftId, runGen)) {
-              return (
-                this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'cancelled' }) ??
-                this.drafts.get(draftId) ??
-                initial
-              );
-            }
-            splitResult = splitCharacterImageIntoParts(
-              rgba,
-              recognition.personMask,
-              plannedBones,
-              input.options.splitOptions,
-            );
-            originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
-          }
+        if (input.options?.includeSplitPreview) {
+          this.updateDraftIfCurrentRun(draftId, runGen, initial, { status: 'running', progressPhase: 'splitting' });
+          await this.testHookBeforePhase?.('splitting', draftId, runGen);
         }
+        const { recognition, plannedBones, splitResult } = await runAutoRigTask('recognize-and-split', [rgba, {
+          ...input.options,
+          ...(modelKeypoints ? { modelKeypoints } : {}),
+        }], workerOptions);
+        const originalSplitParts = splitResult && new Map(splitResult.parts.map(p => [p.slot, p] as const));
 
         if (!this.isCurrentRunActive(draftId, runGen)) {
           return (
@@ -704,6 +585,7 @@ export class AutoRigJobService {
           initial
         );
       } finally {
+        this.activeWorkers.delete(this.runKey(draftId, runGen));
         // Only remove runningJobPromises if THIS generation is still the active generation!
         if (this.activeRunGenByDraftId.get(draftId) === runGen) {
           this.runningJobPromises.delete(draftId);
@@ -767,7 +649,7 @@ export class AutoRigJobService {
    * a single split part without full recompute.
    * Recomputes ALL child bone `restLocal`, `length`, and parent-child wiring top-down!
    */
-  editDraft(
+  async editDraft(
     draftId: string,
     patch: {
       readonly personIndex?: number;
@@ -784,183 +666,191 @@ export class AutoRigJobService {
       readonly regeneratePartSlot?: CharacterSemanticSlot;
       readonly restorePartSlot?: CharacterSemanticSlot;
     },
-  ): AutoRigDraftRecord {
+  ): Promise<AutoRigDraftRecord> {
     const draft = this.drafts.get(draftId);
     if (!draft) throw new Error(`未找到自动绑定草稿：${draftId}`);
 
-    let imageRecognition = draft.imageRecognition;
-    let plannedBones = [...draft.plannedBones];
-    let splitResult = draft.splitResult;
-    let originalSplitParts = draft.originalSplitParts;
-    let warnings = [...draft.warnings];
-    // R027: Preserve chronological local include/exclude mask operations so partial overlaps
-    // ONLY override overlapping pixels while keeping non-overlapping pixels of prior edits intact!
-    const appendRecordOps = (
-      ops: AutoSplitMaskOperation[],
-      record: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
-      mode: 'include' | 'exclude',
-    ): void => {
-      if (!record) return;
-      for (const [slotKey, rects] of Object.entries(record)) {
-        const slot = slotKey as CharacterSemanticSlot;
-        if (rects.length === 0) {
-          for (let i = ops.length - 1; i >= 0; i -= 1) {
-            if (ops[i]!.slot === slot && ops[i]!.mode === mode) ops.splice(i, 1);
+    this.edits.get(draftId)?.abort();
+    const controller = new AbortController();
+    this.edits.set(draftId, controller);
+    const workerOptions = { disabled: this.disableWorkerThreads, signal: controller.signal };
+    try {
+      let imageRecognition = draft.imageRecognition;
+      let plannedBones = [...draft.plannedBones];
+      let splitResult = draft.splitResult;
+      let originalSplitParts = draft.originalSplitParts;
+      let warnings = [...draft.warnings];
+      // R027: Preserve chronological local include/exclude mask operations so partial overlaps
+      // ONLY override overlapping pixels while keeping non-overlapping pixels of prior edits intact!
+      const appendRecordOps = (
+        ops: AutoSplitMaskOperation[],
+        record: Readonly<Record<string, readonly SplitPartCropRect[]>> | undefined,
+        mode: 'include' | 'exclude',
+      ): void => {
+        if (!record) return;
+        for (const [slotKey, rects] of Object.entries(record)) {
+          const slot = slotKey as CharacterSemanticSlot;
+          if (rects.length === 0) {
+            for (let i = ops.length - 1; i >= 0; i -= 1) {
+              if (ops[i]!.slot === slot && ops[i]!.mode === mode) ops.splice(i, 1);
+            }
+            continue;
           }
-          continue;
+          for (const rect of rects) {
+            ops.push({ slot, mode, rect });
+          }
         }
-        for (const rect of rects) {
-          ops.push({ slot, mode, rect });
+      };
+
+      const nextMaskOperations: AutoSplitMaskOperation[] = [
+        ...(draft.lastSplitOptions?.maskOperations ?? []),
+      ];
+      // Migrate any legacy unordered overrides/excludes into ordered operations once
+      if (nextMaskOperations.length === 0) {
+        appendRecordOps(nextMaskOperations, draft.lastSplitOptions?.maskOverrides, 'include');
+        appendRecordOps(nextMaskOperations, draft.lastSplitOptions?.maskExcludes, 'exclude');
+      }
+      appendRecordOps(nextMaskOperations, patch.splitOptions?.maskOverrides, 'include');
+      appendRecordOps(nextMaskOperations, patch.splitOptions?.maskExcludes, 'exclude');
+      if (patch.splitOptions?.maskOperations?.length) {
+        nextMaskOperations.push(...patch.splitOptions.maskOperations);
+      }
+      if (patch.restorePartSlot) {
+        for (let i = nextMaskOperations.length - 1; i >= 0; i -= 1) {
+          if (nextMaskOperations[i]!.slot === patch.restorePartSlot) {
+            nextMaskOperations.splice(i, 1);
+          }
         }
       }
-    };
 
-    const nextMaskOperations: AutoSplitMaskOperation[] = [
-      ...(draft.lastSplitOptions?.maskOperations ?? []),
-    ];
-    // Migrate any legacy unordered overrides/excludes into ordered operations once
-    if (nextMaskOperations.length === 0) {
-      appendRecordOps(nextMaskOperations, draft.lastSplitOptions?.maskOverrides, 'include');
-      appendRecordOps(nextMaskOperations, draft.lastSplitOptions?.maskExcludes, 'exclude');
-    }
-    appendRecordOps(nextMaskOperations, patch.splitOptions?.maskOverrides, 'include');
-    appendRecordOps(nextMaskOperations, patch.splitOptions?.maskExcludes, 'exclude');
-    if (patch.splitOptions?.maskOperations?.length) {
-      nextMaskOperations.push(...patch.splitOptions.maskOperations);
-    }
-    if (patch.restorePartSlot) {
-      for (let i = nextMaskOperations.length - 1; i >= 0; i -= 1) {
-        if (nextMaskOperations[i]!.slot === patch.restorePartSlot) {
-          nextMaskOperations.splice(i, 1);
+      const mergedSplitOptions: AutoSplitOptions = {
+        ...(draft.lastSplitOptions ?? {}),
+        ...(patch.splitOptions ?? {}),
+        maskOverrides: undefined,
+        maskExcludes: undefined,
+        ...(nextMaskOperations.length > 0 ? { maskOperations: nextMaskOperations } : { maskOperations: undefined }),
+        ...(patch.splitOptions?.drawOrderOverrides || draft.lastSplitOptions?.drawOrderOverrides
+          ? {
+              drawOrderOverrides: {
+                ...(draft.lastSplitOptions?.drawOrderOverrides ?? {}),
+                ...(patch.splitOptions?.drawOrderOverrides ?? {}),
+              },
+            }
+          : {}),
+      };
+
+      // R012: Multi-person target switch genuinely refreshes recognition, plannedBones & split preview!
+      if (
+        patch.personIndex !== undefined &&
+        draft.sourceRgba &&
+        draft.imageRecognition &&
+        patch.personIndex !== draft.imageRecognition.selectedPersonIndex
+      ) {
+        const result = await runAutoRigTask('recognize-and-split', [draft.sourceRgba, {
+          ...draft.prepareOptions,
+          personIndex: patch.personIndex,
+          includeSplitPreview: !!draft.splitResult || patch.recomputeSplit,
+          splitOptions: mergedSplitOptions,
+        }], workerOptions);
+        imageRecognition = result.recognition;
+        plannedBones = result.plannedBones;
+        warnings = [...imageRecognition.warnings];
+        if (result.splitResult) {
+          splitResult = result.splitResult;
+          originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
+          warnings = [...imageRecognition.warnings, ...splitResult.warnings];
         }
       }
-    }
 
-    const mergedSplitOptions: AutoSplitOptions = {
-      ...(draft.lastSplitOptions ?? {}),
-      ...(patch.splitOptions ?? {}),
-      maskOverrides: undefined,
-      maskExcludes: undefined,
-      ...(nextMaskOperations.length > 0 ? { maskOperations: nextMaskOperations } : { maskOperations: undefined }),
-      ...(patch.splitOptions?.drawOrderOverrides || draft.lastSplitOptions?.drawOrderOverrides
-        ? {
-            drawOrderOverrides: {
-              ...(draft.lastSplitOptions?.drawOrderOverrides ?? {}),
-              ...(patch.splitOptions?.drawOrderOverrides ?? {}),
-            },
-          }
-        : {}),
-    };
+      if (patch.jointEdits?.length) {
+        const editByKey = new Map(patch.jointEdits.map((e) => [e.key, e] as const));
+        const patched = plannedBones.map((bone) => {
+          const edit = editByKey.get(bone.key) ?? (bone.semanticSlot ? editByKey.get(bone.semanticSlot) : undefined);
+          if (!edit) return bone;
+          const nextHead = edit.worldHead ?? bone.worldHead;
+          const nextTail = edit.worldTail ?? bone.worldTail;
+          const nextLen = Math.max(4, Math.hypot(nextTail.x - nextHead.x, nextTail.y - nextHead.y));
+          return {
+            ...bone,
+            worldHead: nextHead,
+            worldTail: nextTail,
+            length: nextLen,
+            ...(edit.semanticSlot !== undefined ? { semanticSlot: edit.semanticSlot } : {}),
+            ...(edit.name !== undefined ? { name: edit.name } : {}),
+            ...(edit.skip !== undefined ? { skipped: edit.skip } : {}),
+            status: 'manual' as const,
+            confidence: 1,
+          };
+        });
+        // R004: Recompute parent-relative restLocal, length, and skipped-ancestor reparenting
+        // across the ENTIRE hierarchy so child/elbow/knee restLocal stays mathematically exact!
+        plannedBones = recomputePlannedBonesHierarchy(patched);
+      }
 
-    // R012: Multi-person target switch genuinely refreshes recognition, plannedBones & split preview!
-    if (
-      patch.personIndex !== undefined &&
-      draft.sourceRgba &&
-      draft.imageRecognition &&
-      patch.personIndex !== draft.imageRecognition.selectedPersonIndex
-    ) {
-      imageRecognition = recognizeImageSkeleton(draft.sourceRgba, {
-        ...(draft.prepareOptions ?? {}),
-        personIndex: patch.personIndex,
-      });
-      plannedBones = recomputePlannedBonesHierarchy(imageRecognition.bones);
-      warnings = [...imageRecognition.warnings];
-      if (draft.splitResult || patch.recomputeSplit) {
-        splitResult = splitCharacterImageIntoParts(
+      // R014: Single-part regeneration inside the draft (without rebuilding untouched parts!)
+      if (patch.regeneratePartSlot && draft.sourceRgba && imageRecognition) {
+        const baseSplit = splitResult ?? await runAutoRigTask('split', [
           draft.sourceRgba,
           imageRecognition.personMask,
           plannedBones,
           mergedSplitOptions,
-        );
-        originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
+        ], workerOptions);
+        if (!originalSplitParts) {
+          originalSplitParts = new Map(baseSplit.parts.map((p) => [p.slot, p] as const));
+        }
+        const regenerated = await runAutoRigTask('regenerate', [
+          draft.sourceRgba,
+          baseSplit,
+          plannedBones,
+          patch.regeneratePartSlot,
+          { ...mergedSplitOptions, personMask: imageRecognition.personMask },
+        ], workerOptions);
+        if (!regenerated) {
+          throw new Error(`未能重新生成部位“${patch.regeneratePartSlot}”，请调整蒙版或骨骼后再试。`);
+        }
+        const nextParts = baseSplit.parts.some((p) => p.slot === patch.regeneratePartSlot)
+          ? baseSplit.parts.map((p) => (p.slot === patch.regeneratePartSlot ? regenerated : p))
+          : [...baseSplit.parts, regenerated];
+        splitResult = { ...baseSplit, parts: nextParts };
+        warnings = [...imageRecognition.warnings, ...splitResult.warnings];
+      } else if (patch.restorePartSlot && splitResult && originalSplitParts) {
+        // R014: Restore a single regenerated part back to its original auto-split snapshot
+        const original = originalSplitParts.get(patch.restorePartSlot);
+        if (original) {
+          splitResult = {
+            ...splitResult,
+            parts: splitResult.parts.map((p) => (p.slot === patch.restorePartSlot ? original : p)),
+          };
+        }
+      } else if (patch.recomputeSplit && draft.sourceRgba && imageRecognition) {
+        splitResult = await runAutoRigTask('split', [
+          draft.sourceRgba,
+          imageRecognition.personMask,
+          plannedBones,
+          mergedSplitOptions,
+        ], workerOptions);
+        if (!originalSplitParts) {
+          originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
+        }
         warnings = [...imageRecognition.warnings, ...splitResult.warnings];
       }
-    }
 
-    if (patch.jointEdits?.length) {
-      const editByKey = new Map(patch.jointEdits.map((e) => [e.key, e] as const));
-      const patched = plannedBones.map((bone) => {
-        const edit = editByKey.get(bone.key) ?? (bone.semanticSlot ? editByKey.get(bone.semanticSlot) : undefined);
-        if (!edit) return bone;
-        const nextHead = edit.worldHead ?? bone.worldHead;
-        const nextTail = edit.worldTail ?? bone.worldTail;
-        const nextLen = Math.max(4, Math.hypot(nextTail.x - nextHead.x, nextTail.y - nextHead.y));
-        return {
-          ...bone,
-          worldHead: nextHead,
-          worldTail: nextTail,
-          length: nextLen,
-          ...(edit.semanticSlot !== undefined ? { semanticSlot: edit.semanticSlot } : {}),
-          ...(edit.name !== undefined ? { name: edit.name } : {}),
-          ...(edit.skip !== undefined ? { skipped: edit.skip } : {}),
-          status: 'manual' as const,
-          confidence: 1,
-        };
-      });
-      // R004: Recompute parent-relative restLocal, length, and skipped-ancestor reparenting
-      // across the ENTIRE hierarchy so child/elbow/knee restLocal stays mathematically exact!
-      plannedBones = recomputePlannedBonesHierarchy(patched);
+      const updated: AutoRigDraftRecord = {
+        ...draft,
+        updatedAt: new Date().toISOString(),
+        ...(imageRecognition ? { imageRecognition } : {}),
+        plannedBones,
+        lastSplitOptions: mergedSplitOptions,
+        ...(splitResult ? { splitResult } : {}),
+        ...(originalSplitParts ? { originalSplitParts } : {}),
+        warnings,
+      };
+      controller.signal.throwIfAborted();
+      if (this.drafts.get(draftId) !== draft) throw Error('自动绑定草稿已变化，请重试。');
+      return this.storeDraft(updated);
+    } finally {
+      if (this.edits.get(draftId) === controller) this.edits.delete(draftId);
     }
-
-    // R014: Single-part regeneration inside the draft (without rebuilding untouched parts!)
-    if (patch.regeneratePartSlot && draft.sourceRgba && imageRecognition) {
-      const baseSplit = splitResult ?? splitCharacterImageIntoParts(
-        draft.sourceRgba,
-        imageRecognition.personMask,
-        plannedBones,
-        mergedSplitOptions,
-      );
-      if (!originalSplitParts) {
-        originalSplitParts = new Map(baseSplit.parts.map((p) => [p.slot, p] as const));
-      }
-      const regenerated = regenerateSingleSplitPart(
-        draft.sourceRgba,
-        baseSplit,
-        plannedBones,
-        patch.regeneratePartSlot,
-        { ...mergedSplitOptions, personMask: imageRecognition.personMask },
-      );
-      if (!regenerated) {
-        throw new Error(`未能重新生成部位“${patch.regeneratePartSlot}”，请调整蒙版或骨骼后再试。`);
-      }
-      const nextParts = baseSplit.parts.some((p) => p.slot === patch.regeneratePartSlot)
-        ? baseSplit.parts.map((p) => (p.slot === patch.regeneratePartSlot ? regenerated : p))
-        : [...baseSplit.parts, regenerated];
-      splitResult = { ...baseSplit, parts: nextParts };
-      warnings = [...imageRecognition.warnings, ...splitResult.warnings];
-    } else if (patch.restorePartSlot && splitResult && originalSplitParts) {
-      // R014: Restore a single regenerated part back to its original auto-split snapshot
-      const original = originalSplitParts.get(patch.restorePartSlot);
-      if (original) {
-        splitResult = {
-          ...splitResult,
-          parts: splitResult.parts.map((p) => (p.slot === patch.restorePartSlot ? original : p)),
-        };
-      }
-    } else if (patch.recomputeSplit && draft.sourceRgba && imageRecognition) {
-      splitResult = splitCharacterImageIntoParts(
-        draft.sourceRgba,
-        imageRecognition.personMask,
-        plannedBones,
-        mergedSplitOptions,
-      );
-      if (!originalSplitParts) {
-        originalSplitParts = new Map(splitResult.parts.map((p) => [p.slot, p] as const));
-      }
-      warnings = [...imageRecognition.warnings, ...splitResult.warnings];
-    }
-
-    const updated: AutoRigDraftRecord = {
-      ...draft,
-      updatedAt: new Date().toISOString(),
-      ...(imageRecognition ? { imageRecognition } : {}),
-      plannedBones,
-      lastSplitOptions: mergedSplitOptions,
-      ...(splitResult ? { splitResult } : {}),
-      ...(originalSplitParts ? { originalSplitParts } : {}),
-      warnings,
-    };
-    return this.storeDraft(updated);
   }
 
   /**
@@ -973,6 +863,8 @@ export class AutoRigJobService {
     readonly projectRoot: string;
     readonly characterId: string;
     readonly partId?: string;
+    readonly signal?: AbortSignal;
+    readonly png?: Uint8Array;
     readonly options?: Omit<BitmapSkinMeshGenerateOptions, 'partId' | 'imageToCharacter'>;
   }): Promise<{
     readonly project: Project;
@@ -1002,8 +894,6 @@ export class AutoRigJobService {
     if (!asset) throw new Error('部件引用的图片素材不存在。');
 
     const absPath = path.resolve(input.projectRoot, asset.relativePath);
-    const rgba = await decodeImageFileToRgba(absPath);
-    const fg = extractForegroundMask(rgba);
 
     // R028: Compose formal `cropToSource` (`visualParts.ts` semantics) so cropped/scaled
     // parts align mesh vertices pixel-for-pixel with Stage rendering!
@@ -1019,17 +909,16 @@ export class AutoRigJobService {
     const partToChar = multiplyAffineMatrices(character.sourceRootTransform, targetPart.restTransform);
     const imageToCharacter = multiplyAffineMatrices(partToChar, cropToSource);
 
-    const skin = generateBitmapSkinMesh(
-      fg.mask,
-      rgba.width,
-      rgba.height,
+    const skin = await runAutoRigTask('image-skin', [
+      input.png ?? absPath,
       character.bones,
       {
         ...input.options,
         partId: targetPart.partId,
         imageToCharacter,
       },
-    );
+    ], { disabled: this.disableWorkerThreads, signal: input.signal });
+    input.signal?.throwIfAborted();
 
     const nextProject = this.bitmapSkinService.attachSkin(input.project, character.id, skin);
     return {
@@ -1092,12 +981,12 @@ export class AutoRigJobService {
     }
 
     const runCommit = (async (): Promise<AutoRigMaterializeSplitResult> => {
-      const split = draft.splitResult ?? splitCharacterImageIntoParts(
+      const split = draft.splitResult ?? await this.computeForDraft(draft, 'split', [
         draft.sourceRgba!,
         draft.imageRecognition!.personMask,
         draft.plannedBones,
         draft.lastSplitOptions,
-      );
+      ]);
       if (split.parts.length === 0) {
         throw new Error('未生成可导出的拆件部件。');
       }
@@ -1114,10 +1003,11 @@ export class AutoRigJobService {
       > = [];
 
       try {
-        for (const part of split.parts) {
-          const tmpPath = path.join(os.tmpdir(), `${baseName}_${part.slot.replace('.', '_')}_${randomUUID().slice(0, 8)}.png`);
-          await writeRgbaToPngFile(tmpPath, part.rgba);
-          const sha256 = await sha256OfFile(tmpPath);
+        const images = await this.computeForDraft(draft, 'encode', [split.parts.map(part => part.rgba)]);
+        for (const [index, part] of split.parts.entries()) {
+          const tmpPath = path.join(os.tmpdir(), `${baseName}_${part.slot.replace('.', '_')}_${randomUUID()}.png`);
+          const { bytes, sha256 } = images[index]!;
+          await writeFile(tmpPath, bytes, { flag: 'wx' });
           tempFiles.push({ filePath: tmpPath, sha256, part });
         }
 
@@ -1288,6 +1178,7 @@ export class AutoRigJobService {
           },
         };
 
+        if (this.getDraft(draft.draftId) !== draft) throw Error('自动绑定草稿已变化，请重试。');
         const importOp = await input.assetImportService.importCandidates({
           projectRoot: input.projectRoot,
           project: input.project,
@@ -1306,7 +1197,7 @@ export class AutoRigJobService {
         for (const [assetId, baseline] of committedPartBaselines) {
           nextEffectiveBaselines.set(assetId, baseline);
         }
-        this.storeDraft({
+        if (this.getDraft(draft.draftId) === draft) this.storeDraft({
           ...draft,
           ...(plannedCharacterId ? { committedCharacterId: plannedCharacterId } : {}),
           committedAssetIds,
@@ -1574,8 +1465,7 @@ export class AutoRigJobService {
           throw new Error('原始分件恢复事务未提交，已保持当前部件不变。');
         }
 
-        const latestDraft = this.drafts.get(draft.draftId) ?? draft;
-        const nextBaselines = new Map(latestDraft.effectivePartBaselinesByAssetId ?? []);
+        const nextBaselines = new Map(draft.effectivePartBaselinesByAssetId ?? []);
         nextBaselines.set(`${input.characterId}:${input.partId}:${origAsset.id}`, {
           crop: restoredCrop,
           restTransform: restoredRestTransform,
@@ -1584,8 +1474,8 @@ export class AutoRigJobService {
           crop: restoredCrop,
           restTransform: restoredRestTransform,
         });
-        this.storeDraft({
-          ...latestDraft,
+        if (this.getDraft(draft.draftId) === draft) this.storeDraft({
+          ...draft,
           effectivePartBaselinesByAssetId: nextBaselines,
         });
 
@@ -1634,27 +1524,30 @@ export class AutoRigJobService {
         ...(replaceMaskOps.length > 0 ? { maskOperations: replaceMaskOps } : { maskOperations: undefined }),
       };
 
-      const baseSplit = draft.splitResult ?? splitCharacterImageIntoParts(
+      const baseSplit = draft.splitResult ?? await this.computeForDraft(draft, 'split', [
         draft.sourceRgba!,
         draft.imageRecognition!.personMask,
         draft.plannedBones,
         mergedOpts,
-      );
-      const partDraft = regenerateSingleSplitPart(
+      ]);
+      const partDraft = await this.computeForDraft(draft, 'regenerate', [
         draft.sourceRgba!,
         baseSplit,
         draft.plannedBones,
         input.slot,
         { ...mergedOpts, personMask: draft.imageRecognition!.personMask },
-      );
+      ]);
       if (!partDraft) {
         throw new Error(`未能生成部位“${input.slot}”的替换图片，请检查蒙版区域。`);
       }
 
-      const tmpPath = path.join(os.tmpdir(), `part_regen_${input.slot.replace('.', '_')}_${randomUUID().slice(0, 8)}.png`);
+      const tmpPath = path.join(os.tmpdir(), `part_regen_${input.slot.replace('.', '_')}_${randomUUID()}.png`);
+      let written = false;
       try {
-        await writeRgbaToPngFile(tmpPath, partDraft.rgba);
-        const sha256 = await sha256OfFile(tmpPath);
+        const images = await this.computeForDraft(draft, 'encode', [[partDraft.rgba]]);
+        const { bytes, sha256 } = images[0]!;
+        await writeFile(tmpPath, bytes, { flag: 'wx' });
+        written = true;
         let committedNewAssetId = '';
 
         const completion: AssetImportCompletion = {
@@ -1845,6 +1738,7 @@ export class AutoRigJobService {
           },
         };
 
+        if (this.getDraft(draft.draftId) !== draft) throw Error('自动绑定草稿已变化，请重试。');
         const importOp = await input.assetImportService.importCandidates({
           projectRoot: input.projectRoot,
           project: input.project,
@@ -1858,8 +1752,7 @@ export class AutoRigJobService {
 
         // R025 + R029: Also keep part-scoped in-memory baseline map synced ONLY after commit succeeds
         // (primary truth is persisted on `part.autoRigBaseline`, so this works across restarts & deduped assets).
-        const latestDraft = this.drafts.get(draft.draftId) ?? draft;
-        const nextBaselines = new Map(latestDraft.effectivePartBaselinesByAssetId ?? []);
+        const nextBaselines = new Map(draft.effectivePartBaselinesByAssetId ?? []);
         const newPartKey = `${input.characterId}:${input.partId}:${committedNewAssetId}`;
         nextBaselines.set(newPartKey, {
           crop: partDraft.crop,
@@ -1869,8 +1762,8 @@ export class AutoRigJobService {
           crop: partDraft.crop,
           restTransform: partDraft.restTransform,
         });
-        this.storeDraft({
-          ...latestDraft,
+        if (this.getDraft(draft.draftId) === draft) this.storeDraft({
+          ...draft,
           effectivePartBaselinesByAssetId: nextBaselines,
         });
 
@@ -1888,7 +1781,7 @@ export class AutoRigJobService {
         this.recordCommittedReceipt(opKey, receipt);
         return receipt;
       } finally {
-        await unlink(tmpPath).catch(() => undefined);
+        if (written) await unlink(tmpPath).catch(() => undefined);
       }
     })();
 
@@ -2019,7 +1912,7 @@ export class AutoRigJobService {
         (mode === 'rebind' || !alreadyHasSkinForPart)
       ) {
         const part = charAfterRig.parts.find((p) => p.partId === primaryPartId)!;
-        const skin = generateBitmapSkinMesh(
+        const skin = await this.computeForDraft(draft, 'skin', [
           draft.imageRecognition.personMask,
           draft.sourceRgba.width,
           draft.sourceRgba.height,
@@ -2036,7 +1929,8 @@ export class AutoRigJobService {
               ty: part.restTransform.ty,
             },
           },
-        );
+        ]);
+        if (this.getDraft(draft.draftId) !== draft) throw Error('自动绑定草稿已变化，请重试。');
         nextProject = this.bitmapSkinService.attachSkin(nextProject, characterId, skin);
         skinId = skin.id;
         generatedSkin = skin;

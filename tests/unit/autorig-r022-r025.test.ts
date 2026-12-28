@@ -510,7 +510,7 @@ describe('Project AutoRig #1724 R022–R025 Focused Remediation Suite', () => {
     const baselineProj = baseApply.project;
     // Now edit ONLY an existing bone's coordinates in the draft (NO new bone IDs!)
     const targetBone = draft.plannedBones.find((b) => b.semanticSlot === 'upperArm.L') ?? draft.plannedBones[1]!;
-    jobService.editDraft(draft.draftId, {
+    await jobService.editDraft(draft.draftId, {
       jointEdits: [
         {
           key: targetBone.key,

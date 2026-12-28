@@ -5,11 +5,15 @@ import { editorProjectStore, type EditorProjectOperationLease } from '../../stor
 type Request = ContractRequest<typeof autorigInvoke.importLayeredPsd>;
 type Reply = ContractResponse<typeof autorigInvoke.importLayeredPsd>;
 type Invoke = ContractInvoke<typeof autorigInvoke.importLayeredPsd>;
-type Pending = { request: Request; lease: EditorProjectOperationLease; running: boolean };
+type Pending = { request: Request; lease: EditorProjectOperationLease; running: boolean; submitting: boolean };
 let pending: Pending | undefined;
 
 export function pendingLayeredPsdOperation(instance: number | null): string | undefined {
   return pending?.request.openInstanceId === instance ? pending.request.operationId : undefined;
+}
+
+export function runningLayeredPsdOperation(instance: number | null): string | undefined {
+  return pending?.submitting ? pendingLayeredPsdOperation(instance) : undefined;
 }
 
 const unknown = (operationId: string) => ({ ok: false as const, uncertain: true as const,
@@ -22,7 +26,7 @@ export async function runLayeredPsdImport(invoke: Invoke, request: Request): Pro
   const existing = pending;
   if (existing?.running) return unknown(request.operationId);
   const operation = existing ?? {
-    request, running: false,
+    request, running: false, submitting: false,
     lease: store.acquireProjectOperationLease({ projectRoot: request.projectRoot, projectId: request.project.id,
       revision: request.baseRevision, openInstanceId: request.openInstanceId }),
   };
@@ -43,9 +47,11 @@ export async function runLayeredPsdImport(invoke: Invoke, request: Request): Pro
   try {
     if (!existing) {
       try {
+        operation.submitting = true;
         const reply = await invoke(operation.request);
         if (finish(reply)) return reply;
       } catch { /* Only read the original operation, never submit another import. */ }
+      finally { operation.submitting = false; }
     }
     try {
       const reply = await query();

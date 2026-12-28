@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
-import { pendingLayeredPsdOperation, runLayeredPsdImport } from '../../src/renderer/features/assets/layeredPsdImportFlow';
+import { runningLayeredPsdOperation, pendingLayeredPsdOperation, runLayeredPsdImport } from '../../src/renderer/features/assets/layeredPsdImportFlow';
 import { buildProject, IDS } from './domain/testProject';
 
 it('checks an ambiguous PSD response with the original request and applies the saved receipt once', async () => {
@@ -26,5 +26,22 @@ it('checks an ambiguous PSD response with the original request and applies the s
     expect(store.getSnapshot()?.revision).toBe(1);
     expect(store.history.getSnapshot().undoCount).toBe(1);
     expect(() => store.assertProjectOperationIdle()).not.toThrow();
+  } finally { store.clear(); }
+});
+
+it('exposes only an active PSD attempt for cancellation and settles the original lease on rollback', async () => {
+  const project = buildProject();
+  store.open('cancel.pandastage', project);
+  try {
+    const request = { project, projectRoot: 'cancel.pandastage', baseRevision: 0,
+      openInstanceId: store.getProjectInstanceId()!, operationId: randomUUID(), shotId: IDS.shot };
+    const job = runLayeredPsdImport(async () => null, request);
+    expect(runningLayeredPsdOperation(request.openInstanceId + 1)).toBeUndefined();
+    expect(runningLayeredPsdOperation(request.openInstanceId)).toBe(request.operationId);
+    expect(await job).toBeNull();
+    expect(runningLayeredPsdOperation(request.openInstanceId)).toBeUndefined();
+    expect(store.getSnapshot()?.revision).toBe(0);
+    expect(store.history.getSnapshot().undoCount).toBe(0);
+    store.assertProjectOperationIdle();
   } finally { store.clear(); }
 });
