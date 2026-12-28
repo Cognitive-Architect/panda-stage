@@ -16,7 +16,8 @@ export function readArsenalNotes(project: Project, shot: Shot) {
   return notes.map(({ version, ...note }) => {
     const changed = changedShotInputs(version, live);
     const status = locationProblem(shot, note) ?? (changed.length ? 'review' : 'current');
-    return { kind: 'note', ...note, status, changed } as const;
+    return { kind: 'note', ...note, status, changed, ...(note.repairHistory ? { repairHistory: note.repairHistory.map(row => ({ ...row,
+      currentInputs: changedShotInputs(row.after, live).length === 0 })) } : {}) } as const;
   });
 }
 
@@ -35,7 +36,24 @@ export function editArsenalNote(project: Project, shotId: string, raw: ArsenalNo
   }
   if (!shot) throw new Error('找不到这条场记所属的镜头。');
   let note: ArsenalNote;
-  if (edit.kind === 'revise') {
+  if (edit.kind === 'record-repair') {
+    if (!found || found.category !== 'repair' || locationProblem(shot, found)) throw new Error('请先记录并定位原修复问题。');
+    if (edit.outcome === 'director-confirmed' && source !== 'director') throw new Error('导演本人确认修复结果。');
+    const noteVersionAtAttempt = found.version, after = captureShotInputs(project, shot);
+    const history = found.repairHistory ?? [];
+    const latest = history.at(-1);
+    // Retry the exact same completed attempt without inventing a new step.
+    if (latest && latest.source === source && latest.problem === found.text && latest.solution === edit.solution &&
+        latest.outcome === edit.outcome && !changedShotInputs(latest.after, after).length) return { project, value: id };
+    // The previous attempted result is the next condition unless a director
+    // explicitly rechecked the problem note against a different input version.
+    const before = latest && !changedShotInputs(latest.noteVersionAtAttempt, noteVersionAtAttempt).length
+      ? latest.after : noteVersionAtAttempt;
+    if (!changedShotInputs(before, after).length) throw new Error('没有检测到上一条修复尝试或场记复核后的工程版本变化。');
+    const attempt = { source, problem: found.text, solution: edit.solution, outcome: edit.outcome, noteVersionAtAttempt, before, after };
+    if (history.length >= 16) throw new Error('此场记的修复尝试已达记录上限，请另建场记。');
+    note = { ...found, repairHistory: [...history, { id: crypto.randomUUID(), ...attempt }] };
+  } else if (edit.kind === 'revise') {
     if (!found) throw new Error('这条场记已不存在。');
     if (edit.text === found.text && edit.category === found.category) return { project, value: id };
     // A wording change cannot revalidate a changed performance.
@@ -46,7 +64,7 @@ export function editArsenalNote(project: Project, shotId: string, raw: ArsenalNo
     const version = captureShotInputs(project, shot);
     if (found && !changedShotInputs(found.version, version).length) return { project, value: id };
     const { text, category, timeMs, layerId } = target;
-    note = { id, text, category, timeMs, ...(layerId && { layerId }), source: found?.source ?? source, version };
+    note = { id, text, category, timeMs, ...(layerId && { layerId }), source: found?.source ?? source, version, ...(found?.repairHistory ? { repairHistory: found.repairHistory } : {}) };
   }
   return { project: { ...project, arsenalNotes: found ? notes.map(row => row.id === id ? note : row) : [...notes, note] }, value: id };
 }

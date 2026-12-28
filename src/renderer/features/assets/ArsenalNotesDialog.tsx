@@ -20,6 +20,8 @@ const categories: Record<Category, string> = {
   choice: '选用', protect: '保留', rejected: '未采用', repair: '修复', missing: '缺件', next: '待办',
 };
 const changes = { shot: '镜头', assets: '素材', cast: '角色或动画', dialogue: '对白', scene: '布景' };
+const repairOutcomes = { unverified: '未验证', 'not-improved': '没有改善', 'director-confirmed': '导演确认改善' };
+type RepairDraft = { entry: Entry; snapshot: ReturnType<typeof editorProjectStore.getSnapshot>; solution: string; outcome: keyof typeof repairOutcomes };
 const status = { 'outside-shot': '超出镜头', 'missing-layer': '图层已移除', review: '待复核', current: '' };
 
 export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(): void }) {
@@ -41,11 +43,12 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
   const entries = useMemo(() => project && shot
     ? readArsenalNotes(project, shot).sort((a, b) => a.timeMs - b.timeMs) : [], [project, shot]);
   const [draft, setDraft] = useState<Draft>();
+  const [repairDraft, setRepairDraft] = useState<RepairDraft>();
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const layerName = (id?: string) => id && id === shot?.backgroundLayerId ? '背景' : shot?.layers.find(layer => layer.id === id)?.name;
   const query = search.normalize('NFKC').trim().toLowerCase();
-  const visible = entries.filter(entry => [entry.text, categories[entry.category], layerName(entry.layerId), status[entry.status]]
+  const visible = entries.filter(entry => [entry.text, categories[entry.category], layerName(entry.layerId), status[entry.status], ...(entry.repairHistory ?? []).flatMap(row => [row.problem, row.solution, repairOutcomes[row.outcome]])]
     .some(value => value?.normalize('NFKC').toLowerCase().includes(query)));
   useLayoutEffect(() => {
     const node = dialog.current!;
@@ -58,12 +61,14 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
   }, []);
 
   function back() {
+    if (repairDraft) { setRepairDraft(undefined); setError(''); return; }
     if (!draft || !shot) onBack();
     else { setDraft(undefined); setError(''); }
   }
   function begin(entry?: Entry) {
     if (!shot) return;
     setError('');
+    setRepairDraft(undefined);
     if (entry) {
       setDraft({ original: entry, text: entry.text, category: entry.category, timeMs: entry.timeMs, layerId: entry.layerId });
       return;
@@ -120,12 +125,12 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
       <NotebookPen size={18} aria-hidden />
       <strong>镜头场记</strong>
       {project && <select aria-label="场记镜头" disabled={!!draft && !!shot} value={shot?.id ?? ''}
-        onChange={event => { setShotId(event.target.value); setSearch(''); setDraft(undefined); setError(''); }}>
+        onChange={event => { setShotId(event.target.value); setSearch(''); setDraft(undefined); setRepairDraft(undefined); setError(''); }}>
         {!shot && <option value="">选择镜头</option>}
         {project.shots.map(s => <option key={s.id} value={s.id}>{s.name}{counts.has(s.id) && ' · ' + counts.get(s.id) + ' 条'}</option>)}
       </select>}
       {!draft && shot && <IconButton aria-label="添加场记" title="添加场记" icon={<Plus size={16} />} onClick={() => begin()} />}
-      <IconButton aria-label={draft ? '取消编辑' : '返回资源库'} title={draft ? '取消编辑' : '返回资源库'}
+      <IconButton aria-label={draft || repairDraft ? '取消编辑' : '返回资源库'} title={draft || repairDraft ? '取消编辑' : '返回资源库'}
         variant="secondary" icon={<X size={16} />} onClick={back} />
     </header>
     {!project ? <p role="alert">工程已切换，请重新打开资源库。</p> : !shot ? <p>请选择镜头。</p> : draft ?
@@ -163,8 +168,30 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
                   {entry.status !== 'current' && <em title={entry.changed.map(key => changes[key]).join('、')}>{status[entry.status]}</em>}
                 </div>
                 <p>{entry.text}</p>
+                {!!entry.repairHistory?.length && <details><summary>修复尝试（{entry.repairHistory.length}）</summary>
+                  {entry.repairHistory.map(row => <div key={row.id}>
+                    <strong>{repairOutcomes[row.outcome]} · {row.source === 'director' ? '导演' : 'Agent'}</strong>
+                    <p>原问题：{row.problem}</p><p>修法：{row.solution}</p>
+                    <p>{row.currentInputs ? '修后输入版本与当前一致' : '历史修后输入版本；当前已变化'}；记录为人工结果，不代表实际画面已复测。</p>
+                  </div>)}
+                </details>}
+                {repairDraft?.entry.id === entry.id && <div className="arsenal-note-editor">
+                  <label>修法<textarea aria-label="修法说明" maxLength={1000} value={repairDraft.solution} onChange={event => setRepairDraft({ ...repairDraft, solution: event.target.value })} /></label>
+                  <label>结果<select aria-label="修复结果" value={repairDraft.outcome} onChange={event => setRepairDraft({ ...repairDraft, outcome: event.target.value as keyof typeof repairOutcomes })}>
+                    {Object.entries(repairOutcomes).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                  </select></label>
+                  <Button aria-label="保存修复尝试" disabled={!repairDraft.solution.trim()} onClick={() => {
+                    if (!snapshot || snapshot !== repairDraft.snapshot || editorProjectStore.getSnapshot() !== snapshot) { setError('当前工程已变化，请重新打开修复尝试。'); return; }
+                    try {
+                      editorProjectStore.editProject(p => editArsenalNote(p, shot.id, { kind: 'record-repair', id: entry.id, solution: repairDraft.solution, outcome: repairDraft.outcome }, 'director').project, '记录修复尝试');
+                      setRepairDraft(undefined); setError('');
+                    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法记录修复尝试。'); }
+                  }}>记录尝试</Button>
+                  <Button variant="secondary" onClick={() => { setRepairDraft(undefined); setError(''); }}>取消</Button>
+                </div>}
               </div>
               <div className="arsenal-note-tools">
+                {entry.category === 'repair' && entry.status === 'review' && <Button variant="secondary" aria-label="记录修复尝试" onClick={() => { setError(''); setRepairDraft({ entry, snapshot, solution: '', outcome: 'unverified' }); }}>记录修法</Button>}
                 {entry.status === 'review' && <IconButton aria-label="已复核" title="按当前镜头标记已复核" variant="secondary"
                   icon={<CheckCheck size={16} />} onClick={() => edit({ kind: 'recheck', id: entry.id })} />}
                 <IconButton aria-label="编辑场记" title="编辑场记" icon={<Pencil size={15} />} variant="secondary" onClick={() => begin(entry)} />
