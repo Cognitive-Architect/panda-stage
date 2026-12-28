@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import { z } from 'zod';
-import { LibraryInspectionCandidateSchema, LibraryInspectionConsumerIdsSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
+import { LibraryInspectionCandidateSchema, LibraryInspectionConsumerIdsSchema, LibrarySurveyRequestSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { ArsenalShelf } from './arsenal-shelf';
-import type { ArsenalInspectionHandoff } from '../../shared/fla-library-api';
+import type { ArsenalInspectionHandoff, LibraryScanCoverage } from '../../shared/fla-library-api';
 import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
-import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot, libraryTargetCode } from './desktop-automation-library';
+import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot, libraryTargetCode, searchDesktopLibrary, type SymbolSource } from './desktop-automation-library';
+import { stageSymbolMatcher } from '../services/fla-stage-symbols';
+import { outerZipVersion } from '../services/fla-library-zip';
 import { HashService } from '../services/HashService';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
@@ -22,16 +25,33 @@ const Item = z.strictObject({
   sourcePath: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)).optional(), jobId: z.uuid().optional(),
   previewSha256: z.string().regex(/^[0-9a-f]{64}$/u).optional(), shelfId: z.uuid().optional(),
   continuation: z.enum(['resume-exact', 'restart-item', 'retained', 'retired-unknown']).optional(),
-  reason: z.string().max(120).optional(),
+  reason: z.string().max(120).optional(), elapsedMs: z.int().nonnegative().optional(),
 });
 const Budget = z.strictObject({ root: z.string().min(1).max(32_767),
   requestedRoot: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)), canonical: z.string().min(1).max(32_767)
   .refine(value => path.isAbsolute(value)), initialLimit: z.int().min(0).max(12), limit: z.int().min(0).max(12) });
+type SurveyRequest = z.infer<typeof LibrarySurveyRequestSchema>;
+const SurveySource = z.strictObject({
+  root: z.string(), canonical: z.string().optional(), fileOffset: z.int().nonnegative(),
+  nextFileOffset: z.int().nonnegative().nullable(), discovered: z.int().nonnegative(),
+  parsed: z.int().nonnegative(), observedNames: z.int().nonnegative(), reusableSources: z.int().nonnegative(),
+  reusedNames: z.int().nonnegative(), evidenceUnknown: z.int().nonnegative(), anomalies: z.int().nonnegative(),
+  outsideWindow: z.enum(['unknown', 'none']), elapsedMs: z.int().nonnegative(), matchedRequirements: z.array(z.int().nonnegative()).max(12),
+});
+const SurveyReceipt = z.strictObject({ request: LibrarySurveyRequestSchema, sources: z.array(SurveySource).min(1).max(4),
+  measuredInspectionSamples: z.int().nonnegative(), estimatedDurationMs: z.int().nonnegative().nullable(),
+  discoveryMs: z.int().nonnegative(),
+  recheck: z.array(z.strictObject({ candidate: LibraryInspectionCandidateSchema,
+    reason: z.enum(['changed-version', 'new-candidate']), previousItemId: z.uuid().optional() })).max(12).optional(),
+  requirementCandidates: z.array(z.strictObject({ index: z.int().min(0).max(11), candidate: LibraryInspectionCandidateSchema })).max(12).optional(),
+});
+type SurveyRecord = z.infer<typeof SurveyReceipt>;
+type SurveySourceRecord = z.infer<typeof SurveySource>;
 const Batch = z.strictObject({
   id: z.uuid(), mode: z.enum(['queued', 'cancelled', 'stopped']),
   items: z.array(Item).min(1).max(12), budgets: z.array(Budget).min(1).max(12).optional(), finishedAt: z.number().int().optional(),
   consumerRevision: z.int().nonnegative().optional(), removedConsumerIds: z.array(z.uuid()).max(144).optional(), currentConsumerId: z.uuid().optional(),
-  initialCurrentConsumerId: z.uuid().optional(), manualOrder: z.literal(true).optional(),
+  initialCurrentConsumerId: z.uuid().optional(), manualOrder: z.literal(true).optional(), survey: SurveyReceipt.optional(),
 });
 const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).max(16) }).refine(
   state => new Set(state.batches.map(batch => batch.id)).size === state.batches.length &&
@@ -84,7 +104,8 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 /** The batch owns order and durable receipts only; parsing, rendering,
  * cancellation, and retained choices remain with their existing native owners. */
 export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf, assertDirectory: () => void = () => undefined,
-  readQueue?: (file: string) => Promise<Buffer>) {
+  readQueue?: (file: string) => Promise<Buffer>,
+  directoryIndex?: ReturnType<typeof import('./desktop-automation-library-index').createDesktopLibraryDirectoryIndex>) {
   const file = path.join(userData, 'arsenal-inspection-queue-v1.json');
   const operations = new ProjectOperationCoordinator();
   const hashes = new HashService();
@@ -166,6 +187,41 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     return (automatic.find(({ batch, item }) => isCurrent(batch, item)) ?? eligible[0])?.batch;
   }
   const allowedAt = (file: string, level: number) => shelf.mayPreview(file) && shelf.canOperateLexical(file, level);
+  const surveyRootCurrent = (source: SurveySourceRecord) => {
+    if (!source.canonical || !allowedAt(source.root, 2) || !allowedAt(source.canonical, 2)) return false;
+    try { return !path.relative(realpathSync.native(source.root), source.canonical); }
+    catch { return false; }
+  };
+  function surveyStatus(survey: SurveyRecord) {
+    const canShow = (source: SurveySourceRecord) => surveyRootCurrent(source) &&
+      shelf.mayPreviewPath(source.canonical!, true, true) && shelf.canOperateLexical(source.canonical!, 2, undefined, true);
+
+    const sources = survey.sources.map(source => {
+      if (!canShow(source)) return { outsideWindow: 'unknown' as const };
+      // Historical coverage describes only the attempted name window. Offer
+      // no new current-file conclusions or private names from these counts.
+      return { root: source.root, fileOffset: source.fileOffset, nextFileOffset: source.nextFileOffset,
+        discovered: source.discovered, parsed: source.parsed, observedNames: source.observedNames,
+        reusableSources: source.reusableSources, reusedNames: source.reusedNames, evidenceUnknown: source.evidenceUnknown,
+        anomalies: source.anomalies, outsideWindow: source.outsideWindow, elapsedMs: source.elapsedMs };
+    });
+    const allComplete = sources.every(source => source.outsideWindow === 'none');
+    const current = survey.sources.every(canShow);
+    return { sources, discovered: current ? survey.sources.reduce((n, source) => n + source.discovered, 0) : 'unknown',
+      anomalous: current ? survey.sources.reduce((n, source) => n + source.anomalies, 0) : 'unknown',
+      requirements: survey.request.requirements?.map((requirement, index) => ({ requirement,
+        status: survey.sources.some(source => canShow(source) && source.matchedRequirements.includes(index)) ? 'name-observed' :
+          current && allComplete ? 'not-found-in-name-scope' : 'unknown' })),
+      missing: current && allComplete && survey.request.requirements ? survey.request.requirements.filter((_name, index) =>
+        !survey.sources.some(source => source.matchedRequirements.includes(index))) : 'unknown',
+      outsideWindow: current && allComplete ? 'none' : 'unknown', evidenceBasis: 'name-window-observation',
+      discoveryMs: survey.discoveryMs, estimatedDurationMs: current ? survey.estimatedDurationMs : null,
+      measuredInspectionSamples: current ? survey.measuredInspectionSamples : 0, estimatedExternalFee: 0,
+      ...(survey.recheck && { recheck: survey.recheck.filter(row => surveyCandidateCurrent(survey, row.candidate) &&
+        !state?.batches.some(batch => batch.items.some(item => isDeepStrictEqual(item.candidate, row.candidate)))) }),
+      ...(survey.requirementCandidates && { requirementCandidates: survey.requirementCandidates.filter(row =>
+        surveyCandidateCurrent(survey, row.candidate)).map(row => ({ requirement: survey.request.requirements?.[row.index], candidate: row.candidate })) }) };
+  }
   function status(batch: InspectionBatch) {
     const completed = batch.items.filter(item => item.state === 'completed').length;
     const failures = batch.items.filter(item => item.state === 'failed').length;
@@ -177,15 +233,17 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         : batch.mode === 'stopped' || (!running && batch.items.some(item => item.state === 'checking')) ? 'stopped'
           : running ? (foregroundBlocked ? 'draining' : 'running')
             : !nextItem(batch) ? 'budget-paused' : foregroundBlocked ? 'foreground-paused' : 'queued';
+    const survey = batch.survey && surveyStatus(batch.survey);
     return { batchId: batch.id, status: label, total: batch.items.length, selected: batch.items.length,
       sourcePinned: batch.items.filter(item => !!item.sourceVersion).length,
       previewVerified: batch.items.filter(item => !!item.previewSha256).length,
       completed, failed: failures, pending, ...(batch.consumerRevision !== undefined && { retired, consumerRevision: batch.consumerRevision }), discovered: 'not-measured', recognized: 'unknown', actorVerified: 'unknown',
+      ...(survey && { survey, discovered: survey.discovered }),
       ...(batch.budgets && { budgets: batch.budgets.map(scope => ({
         ...(allowedAt(scope.root, 1) && allowedAt(scope.canonical, 1) ? { root: scope.root } : {}),
         limit: scope.limit, admitted: charged(batch, scope.canonical),
         waiting: batch.items.filter(item => item.state === 'pending' && item.budgetRoot === scope.canonical && !admittedByBudget(batch, item)).length,
-      })), estimatedExternalFee: 0, estimatedDurationMs: null }),
+      })), estimatedExternalFee: 0, estimatedDurationMs: survey?.estimatedDurationMs ?? null }),
       ...(batch.finishedAt && (!running || !pending) && { notification: { status: label, finishedAt: batch.finishedAt, completed, failed: failures, pending,
         ...(batch.consumerRevision !== undefined && { retired }) } }),
       items: batch.items.map(item => {
@@ -241,6 +299,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   async function runItem(batchId: string, item: InspectionItem) {
     const signal = (controller = new AbortController()).signal;
     const candidate = item.budgetRoot ? { ...item.candidate, root: item.budgetRoot } : item.candidate;
+    const startedAt = performance.now();
     let jobId: string | undefined, previewId: string | undefined, sourceVersion = item.sourceVersion;
     let resolvedSource: string | undefined, retaining = item.phase === 'retaining';
     const lexical = path.resolve(item.candidate.root, item.candidate.relativePath);
@@ -329,7 +388,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       if (!mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
       const retained = await shelf.run(candidate.root, { type: 'keep', jobId, previewId }, 'agent', jobs.shelfSelection.bind(jobs), mayPreview);
       if (retained.kind !== 'shelf' || !retained.items[0]) throw Error('RETAIN_UNAVAILABLE');
-      await patchItem(batchId, item.id, { state: 'completed', shelfId: retained.items[0].id, reason: undefined });
+      await patchItem(batchId, item.id, { state: 'completed', shelfId: retained.items[0].id, elapsedMs: Math.round(performance.now() - startedAt), reason: undefined });
     } catch (error) {
       if (!closed) {
         if (retaining) {
@@ -424,6 +483,116 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     return { resolved, roots };
   }
 
+  async function discoverSurvey(request: SurveyRequest) {
+    const started = performance.now();
+    const candidates: z.infer<typeof LibraryInspectionCandidateSchema>[] = [];
+    const sources: SurveySourceRecord[] = [];
+    const canonicalRoots: string[] = [];
+    const observations: SymbolSource[] = [];
+    const requirementCandidates = new Map<number, InspectionItem['candidate']>();
+    const signal = AbortSignal.timeout(25_000);
+    const matchers = request.requirements?.map(stageSymbolMatcher) ?? [];
+    for (const scope of request.sources) {
+      const rootStarted = performance.now();
+      const row: SurveySourceRecord = { root: scope.root, fileOffset: scope.fileOffset ?? 0, nextFileOffset: null,
+        discovered: 0, parsed: 0, observedNames: 0, reusableSources: 0, reusedNames: 0, evidenceUnknown: 0,
+        anomalies: 0, outsideWindow: 'unknown', elapsedMs: 0, matchedRequirements: [] };
+      sources.push(row);
+      if (!allowedAt(scope.root, 2)) continue;
+      let canonical: string;
+      try { canonical = await openLibraryRoot(scope.root); }
+      catch { row.anomalies++; continue; }
+      if (!allowedAt(canonical, 2)) continue;
+      if (canonicalRoots.some(previous => previous === canonical || isLibraryDescendant(previous, canonical) || isLibraryDescendant(canonical, previous)))
+        throw Error('Survey sources must not overlap.');
+      canonicalRoots.push(canonical);
+      row.canonical = canonical;
+      const mayRead = (file: string) => {
+        const relative = path.relative(canonical, file);
+        return allowedAt(scope.root, 2) && allowedAt(canonical, 2) &&
+          (file === canonical || isLibraryDescendant(canonical, file)) &&
+          allowedAt(path.resolve(scope.root, relative), 2) && allowedAt(file, 2);
+      };
+      const selected: typeof candidates = [];
+      try {
+        const result = await searchDesktopLibrary({ name: 'library.search', roots: [canonical], scope: 'fla-stage',
+          fileOffset: row.fileOffset, fileLimit: scope.fileLimit }, signal, directoryIndex, (source, symbols) => {
+          observations.push(source);
+          row.observedNames += symbols.length;
+          const makeCandidate = (libraryItemName: string) => ({ root: scope.root, relativePath: source.relativePath,
+            expectedSource: source.sourceVersion, ...(source.archiveEntry && { archiveEntry: source.archiveEntry }), libraryItemName });
+          for (const [index, matcher] of matchers.entries()) {
+            const match = symbols.find(matcher);
+            if (!match) continue;
+            if (!row.matchedRequirements.includes(index)) row.matchedRequirements.push(index);
+            if (!requirementCandidates.has(index)) requirementCandidates.set(index, makeCandidate(match.libraryItemName));
+          }
+          // One representative per file/member in this bounded window. A
+          // name hit is not a validated actor, and no preview runs here.
+          const symbol = symbols.find(item => !matchers.length || matchers.some(matcher => matcher(item)));
+          if (symbol) selected.push(makeCandidate(symbol.libraryItemName));
+        }, undefined, (source, deadline) => mayRead(source.sourcePath) ? shelf.sourceEvidence(source, 'agent', deadline) : undefined, undefined, mayRead);
+        if (result.ok) {
+          const coverage = result.data.coverage as LibraryScanCoverage;
+          const scan = result.data.scan as { nextFileOffset: number | null; reusedFiles: number };
+          row.nextFileOffset = scan.nextFileOffset;
+          row.discovered = coverage.discovered;
+          row.parsed = coverage.parsed;
+          row.reusableSources = coverage.visualObserved;
+          row.reusedNames = scan.reusedFiles;
+          row.evidenceUnknown = coverage.evidenceUnknown;
+          row.anomalies = Number(result.data.diagnosticCount);
+          if (coverage.outsideWindow === 'none' && !coverage.partial && !coverage.parseFailed && !coverage.unavailable)
+            row.outsideWindow = 'none';
+          candidates.push(...selected);
+        } else row.anomalies++;
+      } catch { row.anomalies++; }
+      row.elapsedMs = Math.round(performance.now() - rootStarted);
+    }
+    // Same owner holds measured native completion times. No made-up
+    // seconds-per-file: without a sample in each selected source, the total
+    // is unknown. Estimate is only for the selected representatives.
+    const samples = await read(current => current.batches.flatMap(batch => batch.items.filter(item => item.state === 'completed' &&
+      item.elapsedMs !== undefined && !!item.sourcePath && allowedAt(item.sourcePath, 2) &&
+      allowedAt(path.resolve(item.candidate.root, item.candidate.relativePath), 2)).map(item => ({
+        root: path.resolve(item.budgetRoot ?? item.candidate.root), elapsedMs: item.elapsedMs!,
+      }))));
+    let estimate = 0, measuredInspectionSamples = 0, unknownDuration = false;
+    // Recheck every observed parsed source after the final awaited work.
+    // All results from an affected source become unknown, never stale names.
+    for (const row of sources) {
+      let unchanged = false;
+      try { unchanged = !!row.canonical && allowedAt(row.root, 2) && allowedAt(row.canonical, 2) &&
+        !path.relative(realpathSync.native(row.root), row.canonical) && observations.filter(item => item.root === row.canonical).every(item =>
+          allowedAt(item.sourcePath, 2) && allowedAt(path.resolve(row.root, item.relativePath), 2) &&
+          matchesSelectedSourceSync(path.resolve(row.root, item.relativePath), item.archiveEntry ? outerZipVersion(item.sourceVersion) : item.sourceVersion, item.sourcePath)); }
+      catch { /* Unknown; fail closed. */ }
+      if (!unchanged) {
+        Object.assign(row, { discovered: 0, parsed: 0, observedNames: 0, reusableSources: 0, reusedNames: 0,
+          evidenceUnknown: 0, anomalies: 0, outsideWindow: 'unknown', matchedRequirements: [] });
+        for (let i = candidates.length - 1; i >= 0; i--) if (candidates[i]!.root === row.root) candidates.splice(i, 1);
+        for (const [index, candidate] of requirementCandidates) if (candidate.root === row.root) requirementCandidates.delete(index);
+      }
+      const sample = samples.filter(item => item.root === row.canonical);
+      const selected = candidates.filter(item => item.root === row.root).length;
+      if (selected && !sample.length) unknownDuration = true;
+      else if (selected) estimate += Math.round(sample.reduce((n, item) => n + item.elapsedMs, 0) / sample.length * selected);
+      measuredInspectionSamples += selected ? sample.length : 0;
+    }
+    const receipt: SurveyRecord = { request, sources, discoveryMs: Math.round(performance.now() - started),
+      measuredInspectionSamples, estimatedDurationMs: !candidates.length || unknownDuration ? null : estimate,
+      requirementCandidates: [...requirementCandidates].map(([index, candidate]) => ({ index, candidate })) };
+    return { receipt, candidates };
+  }
+
+  function surveyCandidateCurrent(survey: SurveyRecord, candidate: InspectionItem['candidate']) {
+    const scope = survey.sources.find(row => row.root === candidate.root);
+    if (!scope || !surveyRootCurrent(scope) || !candidate.expectedSource) return false;
+    const lexical = path.resolve(candidate.root, candidate.relativePath), canonical = path.resolve(scope.canonical!, candidate.relativePath);
+    return allowedAt(lexical, 2) && allowedAt(canonical, 2) &&
+      matchesSelectedSourceSync(lexical, candidate.archiveEntry ? outerZipVersion(candidate.expectedSource) : candidate.expectedSource, canonical);
+  }
+
   async function reviewHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string): Promise<ArsenalInspectionHandoff> {
     const root = await openLibraryRoot(directory);
     const snapshot = await read(current => current.batches.find(batch => batch.id === batchId));
@@ -516,6 +685,80 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           return ok({ selected: action.candidates.length, estimatedExternalFee: 0, estimatedDurationMs: null,
             discovered: 'not-measured', missing: 'unknown', anomalous: 'unknown',
             sources: [...roots.values()].map(({ root, selected }) => ({ root, selected })) });
+        }
+        if (action.type === 'survey-refresh') {
+          // New versions require an explicit fresh discovery request. Never
+          // replace a completed receipt or an uncertain retained transaction.
+          const prior = await read(current => current.batches.find(batch => batch.id === action.batchId));
+          if (!prior?.survey || active?.batchId === prior.id || prior.mode === 'queued' && nextItem(prior))
+            return failed('Stop this survey before refreshing its unfinished candidates.');
+          const { receipt, candidates } = await discoverSurvey(prior.survey.request);
+          const logical = (a: InspectionItem['candidate'], b: InspectionItem['candidate']) =>
+            a.root === b.root && a.relativePath === b.relativePath && a.archiveEntry === b.archiveEntry &&
+              a.libraryItemName === b.libraryItemName && a.sourceTimelineIndex === b.sourceTimelineIndex && (a.frameIndex ?? 0) === (b.frameIndex ?? 0);
+          const result = await change(current => {
+            const batch = current.batches.find(value => value.id === prior.id);
+            if (!batch || !isDeepStrictEqual(batch, prior) || active?.batchId === batch.id ||
+                receipt.sources.some(row => row.canonical !== prior.survey!.sources.find(scope => scope.root === row.root)?.canonical)) return;
+            const available = candidates.filter(candidate => surveyCandidateCurrent(receipt, candidate));
+            batch.survey = receipt;
+            for (const item of batch.items) {
+              if (item.state !== 'failed' && item.state !== 'pending' || item.phase === 'retaining') continue;
+              const fresh = available.find(candidate => logical(item.candidate, candidate));
+              if (!fresh || fresh.expectedSource === item.candidate.expectedSource) continue;
+              item.candidate = fresh;
+              item.state = 'pending';
+              Object.assign(item, { sourcePath: undefined, sourceVersion: undefined, previewSha256: undefined, shelfId: undefined,
+                jobId: undefined, phase: undefined, continuation: 'restart-item', reason: undefined, elapsedMs: undefined });
+              batch.finishedAt = undefined;
+            }
+            // Historical completed cards remain intact. Surface a new
+            // explicitly selected, version-pinned submission (not an
+            // automatic admission) when discovery finds a change or a new
+            // representative. Never prompt replay of an uncertain retention.
+            receipt.recheck = available.flatMap(candidate => {
+              const sameSource = (item: InspectionItem) => item.candidate.root === candidate.root &&
+                item.candidate.relativePath === candidate.relativePath && item.candidate.archiveEntry === candidate.archiveEntry;
+              if (batch.items.some(item => sameSource(item) && item.phase === 'retaining' && item.state !== 'completed') ||
+                  batch.items.some(item => logical(item.candidate, candidate) && candidate.expectedSource === item.candidate.expectedSource)) return [];
+              const previous = batch.items.find(item => sameSource(item));
+              return [{ candidate, reason: previous && previous.candidate.expectedSource !== candidate.expectedSource ?
+                'changed-version' as const : 'new-candidate' as const, ...(previous && { previousItemId: previous.id }) }];
+            });
+            return batch;
+          });
+          return result ? ok({ batch: status(result) }) : failed('Survey changed during refresh.');
+        }
+        if (action.type === 'survey-estimate' || action.type === 'survey-submit') {
+          if (action.type === 'survey-submit') {
+            const prior = await read(current => current.batches.find(batch => batch.id === action.batchId));
+            if (prior) return prior.survey && isDeepStrictEqual(prior.survey.request, action.survey)
+              ? ok({ batch: status(prior) }) : failed('Inspection batch identity changed.');
+          }
+          const { receipt, candidates } = await discoverSurvey(action.survey);
+          if (action.type === 'survey-estimate' || !candidates.length) return ok({ survey: surveyStatus(receipt),
+            selected: candidates.filter(candidate => surveyCandidateCurrent(receipt, candidate)).length,
+            candidates: candidates.filter(candidate => surveyCandidateCurrent(receipt, candidate)) });
+          const result = await change(current => {
+            const prior = current.batches.find(batch => batch.id === action.batchId);
+            if (prior) return prior.survey && isDeepStrictEqual(prior.survey.request, action.survey) ? prior : undefined;
+            if (current.batches.length >= 16) return;
+            const currentCandidates = candidates.filter(candidate => surveyCandidateCurrent(receipt, candidate));
+            if (!currentCandidates.length) return;
+            const budgets = action.survey.sources.flatMap(scope => {
+              const canonical = receipt.sources.find(row => row.root === scope.root)?.canonical;
+              return canonical && currentCandidates.some(candidate => candidate.root === scope.root)
+                ? [{ root: scope.root, canonical, requestedRoot: scope.root, limit: scope.limit, initialLimit: scope.limit }] : [];
+            });
+            const batch: InspectionBatch = { id: action.batchId, mode: 'queued', survey: receipt, budgets,
+              items: currentCandidates.map(candidate => ({ id: randomUUID(), candidate, state: 'pending',
+                budgetRoot: budgets.find(scope => scope.root === candidate.root)!.canonical })) };
+            current.batches.push(batch);
+            return batch;
+          });
+          if (!result) return failed('Inspection batch identity changed or queue is full.');
+          schedule();
+          return ok({ batch: status(result) });
         }
         const prepared = action.type === 'submit' && action.budgets ? await scopes(action.candidates) : undefined;
         let budgets: InspectionBatch['budgets'];

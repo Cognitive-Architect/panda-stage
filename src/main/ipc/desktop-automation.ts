@@ -729,7 +729,7 @@ export async function startDesktopAutomation(options: {
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const inspectionQueue = options.flaInspection?.hasSnapshotPreview && typeof options.flaInspection.attachInspectionQueue === 'function'
-    ? createDesktopLibraryInspectionQueue(options.libraryKnowledge?.directory ?? options.userData, options.flaInspection, libraryShelf, options.libraryKnowledge?.assertDirectory, options.libraryKnowledge?.readQueue) : undefined;
+    ? createDesktopLibraryInspectionQueue(options.libraryKnowledge?.directory ?? options.userData, options.flaInspection, libraryShelf, options.libraryKnowledge?.assertDirectory, options.libraryKnowledge?.readQueue, libraryDirectoryIndex) : undefined;
   const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked, inspectionQueue.reviewHandoff);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);

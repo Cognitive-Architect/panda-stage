@@ -2759,6 +2759,115 @@ it('estimates explicit scoped census candidates, pauses only over-budget roots, 
   } finally { session?.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
+it('discovers bounded survey by requirement without rendering, then resumes per-source quotas', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-scoped-census-')));
+  const a = path.join(dir, 'a'), b = path.join(dir, 'b'), alias = path.join(dir, 'alias');
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const open = async () => {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+      const entry = service.getSession(id);
+      return entry?.sourceBytes ? { bytes: entry.sourceBytes, ...entry.ir.source } : null;
+    } }, rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }), cancel: () => false, close: () => undefined } });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const close = await startDesktopAutomation({ ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+      userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    return { service, shelf, close, run: await desktopAutomationSocket(path.join(dir, descriptor)) };
+  };
+  let session: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    await mkdir(a); await mkdir(b);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const original = await twoActors();
+    await writeFile(path.join(a, 'one.fla'), original);
+    await writeFile(path.join(a, 'outside.fla'), original);
+    await writeFile(path.join(b, 'two.fla'), original);
+    session = await open();
+    const queue = (action: object) => session!.run('library.inspect.queue', { action });
+    const survey = { sources: [{ root: a, fileLimit: 1, limit: 0 }, { root: b, fileLimit: 1, limit: 1 }],
+      requirements: ['乙 背面', 'nonexistent'] };
+    const batchId = randomUUID();
+    const status = async () => (await queue({ type: 'status', batchId })).data.batches[0];
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    expect(await queue({ type: 'survey-estimate', survey })).toMatchObject({ data: { selected: 2, survey: {
+      discovered: 2, outsideWindow: 'unknown', missing: 'unknown', estimatedDurationMs: null,
+      requirements: [{ status: 'name-observed' }, { status: 'unknown' }],
+      sources: [{ root: a, nextFileOffset: 1, outsideWindow: 'unknown' }, { root: b, outsideWindow: 'none' }],
+    } } });
+    expect(await queue({ type: 'survey-estimate', survey: { ...survey, requirements: ['乙 背面', '甲 背面'] } }))
+      .toMatchObject({ data: { survey: { requirementCandidates: [
+        { requirement: '乙 背面', candidate: { libraryItemName: '乙/背面', expectedSource: expect.any(String) } },
+        { requirement: '甲 背面', candidate: { libraryItemName: '甲/背面', expectedSource: expect.any(String) } },
+      ] } } });
+    expect(inspect).not.toHaveBeenCalled();
+    const submit = { type: 'survey-submit', survey, batchId, retain: true };
+    expect(await queue(submit)).toMatchObject({ ok: true });
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ status: 'budget-paused', completed: 1, pending: 1,
+      budgets: [{ limit: 0, admitted: 0, waiting: 1 }, { limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(inspect.mock.calls.map(([file]) => path.basename(file))).toEqual(['two.fla']);
+    const before = await status();
+    session.close(); session = await open();
+    const reopened = vi.spyOn(session.service, 'inspectSource');
+    expect(await queue(submit)).toMatchObject({ data: { batch: { status: 'stopped', completed: 1 } } });
+    const changed = await JSZip.loadAsync(original);
+    changed.file('survey-revision.txt', 'new revision');
+    const revised = await changed.generateAsync({ type: 'nodebuffer' });
+    await writeFile(path.join(a, 'one.fla'), revised);
+    expect(await queue({ type: 'survey-refresh', batchId, retain: true })).toMatchObject({ data: { batch: {
+      status: 'stopped', completed: 1, pending: 1,
+      budgets: [{ limit: 0, admitted: 0 }, { limit: 1, admitted: 1 }],
+    } } });
+    expect(reopened).not.toHaveBeenCalled();
+    await queue({ type: 'set-budget', batchId, root: a, limit: 1 });
+    await queue({ type: 'resume', batchId });
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ status: 'completed', completed: 2, pending: 0,
+      budgets: [{ limit: 1, admitted: 1, waiting: 0 }, { limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(reopened).toHaveBeenCalledTimes(1);
+    expect((await status()).items[1].shelfId).toBe(before.items[1].shelfId);
+    expect(await queue({ type: 'survey-estimate', survey })).toMatchObject({ data: { survey: {
+      measuredInspectionSamples: 2, estimatedDurationMs: expect.any(Number),
+    } } });
+    // Refresh a completed survey after the same symbol changes version
+    // and a newly discovered representative enters its original window.
+    const final = await status();
+    await writeFile(path.join(b, 'two.fla'), revised);
+    await writeFile(path.join(a, '000.fla'), original);
+    const refresh = await queue({ type: 'survey-refresh', batchId, retain: true });
+    expect(refresh).toMatchObject({ data: { batch: { status: 'completed', completed: 2,
+      survey: { recheck: [
+        { reason: 'new-candidate', candidate: { root: a, relativePath: '000.fla', expectedSource: expect.any(String), libraryItemName: '乙/背面' } },
+        { reason: 'changed-version', previousItemId: final.items[1].id, candidate: { root: b, relativePath: 'two.fla', expectedSource: expect.any(String), libraryItemName: '乙/背面' } },
+      ], requirementCandidates: [{ requirement: '乙 背面', candidate: { relativePath: '000.fla' } }] },
+      budgets: [{ admitted: 1, limit: 1 }, { admitted: 1, limit: 1 }],
+    } } });
+    // Historical cards remain intact, actionable recheck candidates persist
+    // across reopen, and no automatic inspection/debit happens.
+    expect((await status()).items.map((item: { shelfId: string }) => item.shelfId)).toEqual(final.items.map((item: { shelfId: string }) => item.shelfId));
+    expect(reopened).toHaveBeenCalledTimes(1);
+    const rechecks = (await status()).survey.recheck.map((row: { candidate: object }) => row.candidate);
+    session.close(); session = await open();
+    const newest = vi.spyOn(session.service, 'inspectSource');
+    expect((await status()).survey.recheck.map((row: { candidate: object }) => row.candidate)).toEqual(rechecks);
+    const revisedBatch = randomUUID();
+    await queue({ type: 'submit', batchId: revisedBatch, retain: true, candidates: rechecks,
+      budgets: [{ root: a, limit: 1 }, { root: b, limit: 1 }] });
+    await vi.waitFor(async () => expect((await queue({ type: 'status', batchId: revisedBatch })).data.batches[0]).toMatchObject({
+      status: 'completed', completed: 2, budgets: [{ admitted: 1 }, { admitted: 1 }],
+    }), { timeout: 10_000 });
+    expect(newest.mock.calls.map(([file]) => path.basename(file))).toEqual(['000.fla', 'two.fla']);
+    expect((await status()).survey.recheck).toEqual([]);
+    await session.shelf.setAgentPreview(a, false);
+    expect(await queue({ type: 'survey-estimate', survey })).toMatchObject({ data: { selected: 1, survey: {
+      discovered: 'unknown', outsideWindow: 'unknown', missing: 'unknown', sources: [{ outsideWindow: 'unknown' }, { root: b }],
+    } } });
+    expect(reopened).toHaveBeenCalledTimes(1);
+    expect(await readFile(path.join(a, 'one.fla'))).toEqual(revised);
+    expect(await readFile(path.join(b, 'two.fla'))).toEqual(revised);
+  } finally { session?.close(); await rm(dir, { recursive: true, force: true }); }
+}, 30000);
+
 it('ranks confirmed frames of same-named unknown FLA symbols without covers, preserving exact source and permission', async () => {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-fla-visual-')));
   const library = path.join(dir, 'library'), restricted = path.join(dir, 'restricted');

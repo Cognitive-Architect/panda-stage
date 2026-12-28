@@ -2132,7 +2132,23 @@ export const LibraryInspectionCandidateSchema = z.strictObject(LibraryInspectFie
 export const LibraryInspectionConsumerIdsSchema = z.array(z.uuid()).min(1).max(12)
   .refine(ids => new Set(ids).size === ids.length, 'Consumer IDs must be unique.');
 const LibraryInspectionBudget = z.strictObject({ root: ProjectPathSchema, limit: z.int().min(0).max(12) });
+// Survey commands discover a bounded FLA stage-name window; they never imply
+// full-library rendering or charge more than the existing native item limits.
+export const LibrarySurveyScopeSchema = z.strictObject({
+  root: ProjectPathSchema, fileOffset: z.int().nonnegative().optional(),
+  fileLimit: z.int().min(1).max(12), limit: z.int().min(0).max(12),
+});
+export const LibrarySurveyRequestSchema = z.strictObject({
+  sources: z.array(LibrarySurveyScopeSchema).min(1).max(4),
+  requirements: z.array(LibrarySearchPhrase.min(1)).min(1).max(12).optional(),
+}).refine(row => row.sources.reduce((n, source) => n + source.fileLimit, 0) <= 12 &&
+  new Set(row.sources.map(source => source.root)).size === row.sources.length &&
+  (!row.requirements || new Set(row.requirements).size === row.requirements.length),
+'Survey one bounded, non-repeating source window (at most twelve files per batch).');
 export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('survey-estimate'), survey: LibrarySurveyRequestSchema }),
+  z.strictObject({ type: z.literal('survey-submit'), survey: LibrarySurveyRequestSchema, batchId: z.uuid(), retain: z.literal(true) }),
+  z.strictObject({ type: z.literal('survey-refresh'), batchId: z.uuid(), retain: z.literal(true) }),
   z.strictObject({ type: z.literal('estimate'), candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
   z.strictObject({ type: z.literal('submit'), batchId: z.uuid(), retain: z.literal(true),
     candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12), budgets: z.array(LibraryInspectionBudget).min(1).max(12).optional(),

@@ -196,6 +196,7 @@ export async function searchDesktopLibrary(
   profileFiles?: ReadonlySet<string>,
   readSourceEvidence?: ReadSourceEvidence,
   deferCoverage?: (read: () => LibraryScanCoverage) => void,
+  mayRead?: (file: string) => boolean,
 ): Promise<DesktopAutomationResult> {
   const diagnostics: Diagnostic[] = [];
   let diagnosticCount = 0;
@@ -250,6 +251,7 @@ export async function searchDesktopLibrary(
 
   source: for (const requested of command.roots) {
     signal.throwIfAborted();
+    if (mayRead && !mayRead(requested)) { unknownScope = true; continue; }
     let root: string;
     try {
       root = await openLibraryRoot(requested);
@@ -257,6 +259,7 @@ export async function searchDesktopLibrary(
       report({ root: requested, code: 'ROOT_UNAVAILABLE' });
       continue;
     }
+    if (mayRead && !mayRead(root)) { unknownScope = true; continue; }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
     for await (const { directory, relativePath, searchable, name, extension, kind, pairedPaths, member, metadata, sequence } of entries(root, root, '')) {
@@ -278,6 +281,7 @@ export async function searchDesktopLibrary(
         matchesFormat(group) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
+      if (mayRead && !mayRead(sourcePath)) { unknownScope = true; continue; }
       const key = coverageKey(sourcePath, member?.archiveEntry);
       if (!covered.has(key)) updateCoverage(key, 'unavailable');
       let stats, sourceVersion, availability: WindowsFileAvailability;
@@ -285,6 +289,7 @@ export async function searchDesktopLibrary(
         const checked = await (metadata ?? checkedFile(root, sourcePath, signal));
         if (!checked) throw new Error('Not a contained file.');
         ({ stat: stats, availability } = checked);
+        if (mayRead && !mayRead(sourcePath)) { unknownScope = true; continue; }
         const unavailable = availabilityReason(availability);
         if (stage && unavailable) {
           // The internal names are still unknown. Even when the filename
@@ -371,6 +376,7 @@ export async function searchDesktopLibrary(
         }
       }
       if (visitSymbols && symbols) {
+        if (mayRead && !mayRead(sourcePath)) { unknownScope = true; continue; }
         visitSymbols(candidate, symbols);
         continue;
       }
@@ -465,6 +471,7 @@ export async function searchDesktopLibrary(
     directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: LibraryKind; pairedPaths?: string[]; member?: ZipFlaMember;
     metadata?: ReturnType<typeof checkedFile>; sequence?: ImageSequenceSummary;
   }> {
+    if (mayRead && !mayRead(directory)) { unknownScope = true; return; }
     let listing;
     const ancestor = refresh && refresh !== '.' && (!prefix || refresh.startsWith(prefix + '/'));
     try {
@@ -494,10 +501,11 @@ export async function searchDesktopLibrary(
     const rows = prepareSearchEntries(listing, prefix);
     const sequences = command.scope === 'image-sequences' ? siblingSequences(rows) : undefined;
     const ahead = new Map<string, ReturnType<typeof checkedFile>>();
-    const batch = stage && !pathFilter && !command.file && !profileFiles &&
+    const batch = !mayRead && stage && !pathFilter && !command.file && !profileFiles &&
       groups.some(group => !group.extensions.size || group.extensions.has('fla'));
     for (const [i, entry] of rows.entries()) {
       signal.throwIfAborted();
+      if (mayRead && (!mayRead(path.join(directory, entry.name)) || entry.directory === false && entry.extension === 'xfl')) { unknownScope = true; continue; }
       if (profileFiles && (entry.directory
         ? !Array.from(profileFiles).some(name => name.startsWith(entry.relativePath + '/'))
         : !profileFiles.has(entry.relativePath))) continue;
@@ -519,6 +527,7 @@ export async function searchDesktopLibrary(
         try {
           const checked = await checkedFile(root, source, signal);
           if (!checked) throw Error('Invalid ZIP.');
+          if (mayRead && !mayRead(source)) { unknownScope = true; continue; }
           if (checked.availability !== 'local') {
             // An unavailable outer ZIP could contain an FLA. Preserve it as
             // one potential source in the same staged scan/file window.
