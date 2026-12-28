@@ -361,6 +361,9 @@ function commandExamples(name: string, schema: z.ZodType) {
       { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
       { id: '道具', must: ['碗'], prefer: ['破旧'] },
     ] }, note: 'Scan once for multiple needs. Name evidence cannot establish appearance or movement. Inspect before use.' },
+    { parameters: { roots: ['C:/素材库'], roles: [{ id: '连续表演', performanceBeats: [
+      { phrase: '起步', orientation: 'front' }, { phrase: '落脚', orientation: 'front' }, { phrase: '坐下', orientation: 'front' },
+    ] }] }, note: 'Compare name-declared orientation per step; missing name, contradictory or unknown orientation remain distinct. Inspect exact candidates. Continuity, missing frames and repair cost are still unverified.' },
   ] : name === 'library.visual' ? [
     { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
       note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },

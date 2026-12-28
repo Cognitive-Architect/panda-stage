@@ -175,3 +175,50 @@ it('does not treat an old recorded actor assignment as verified when actual FLA 
     expect(cast).toMatchObject({ data: { roles: [{ groups: [{ label: '旧演员', basis: 'recorded-assignment-unverified' }] }] } });
   } finally { browser.close(); shelf.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+it('keeps ordered authored performance name and orientation evidence distinct from missing frames and actual continuity', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-performance-segments-')));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  try {
+    await writeFile(path.join(root, 'first.fla'), await stage(['甲/演员 正面 起步']));
+    await writeFile(path.join(root, 'wrong.fla'), await stage(['乙/演员 背面 起步', '乙/演员 背面 落脚', '乙/演员 背面 坐下']));
+    await writeFile(path.join(root, 'unknown.fla'), await stage(['丙/演员 正面 起步', '丙/演员 落脚', '丙/演员 正面 背面 坐下']));
+    await writeFile(path.join(root, 'matching.fla'), await stage(['丁/演员 正面 起步', '丁/演员 正面 落脚', '丁/演员 正面 坐下',
+      '丁/演员 红衣 背面 起步']));
+    await writeFile(path.join(root, 'shared.fla'), await stage(['戊/演员 正面 起步 落脚 坐下']));
+    const parsed = DesktopLibraryCommandSchema.parse({ name: 'library.cast', roots: [root], detail: 'full', roles: [{
+      id: 'sequence', performanceBeats: ['起步', '落脚', '坐下'].map(phrase => ({ phrase, orientation: 'front' })),
+    }], limit: 12 });
+    if (parsed.name !== 'library.cast') throw Error('Expected cast');
+    expect(DesktopLibraryCommandSchema.safeParse({ ...parsed,
+      roles: [{ ...parsed.roles[0], beats: ['起步'] }] }).success).toBe(false);
+    const result = await castDesktopLibrary(parsed, new AbortController().signal, index);
+    if (!result.ok) throw Error(result.message);
+    const role = (result.data.roles as Array<{ groups: Array<{ label: string }> }>)[0]!;
+    const group = (label: string) => role.groups.find(row => row.label === label);
+    expect(group('甲/演员')).toMatchObject({ status: 'partial', missingBeats: ['落脚', '坐下'], continuity: 'unverified',
+      performance: { nameConditions: 'partial', appearanceContinuity: 'unverified', contactContinuity: 'unverified',
+        segments: [
+          { phrase: '起步', status: 'declared-orientation-match', orientationEvidence: ['正面'], missingFrames: null, repairFrames: null,
+            candidate: { libraryItemName: '甲/演员 正面 起步', relativePath: 'first.fla' } },
+          { phrase: '落脚', status: 'missing-action-name', missingFrames: null, repairFrames: null },
+          { phrase: '坐下', status: 'missing-action-name', missingFrames: null, repairFrames: null },
+        ] } });
+    expect(group('乙/演员')).toMatchObject({ status: 'partial', missingBeats: [], performance: { nameConditions: 'partial', segments:
+      ['起步', '落脚', '坐下'].map(phrase => ({ phrase, status: 'declared-orientation-mismatch', orientationEvidence: ['背面'],
+        candidate: { relativePath: 'wrong.fla', libraryItemName: '乙/演员 背面 ' + phrase,
+          nextCommand: { name: 'library.inspect', params: { relativePath: 'wrong.fla', libraryItemName: '乙/演员 背面 ' + phrase } } },
+        missingFrames: null, repairFrames: null })) } });
+    expect(group('丙/演员')).toMatchObject({ status: 'partial', performance: { segments: [
+      { status: 'declared-orientation-match' }, { status: 'declared-orientation-unknown', orientationEvidence: [] },
+      { status: 'declared-orientation-unknown', orientationEvidence: ['正面', '背面'] },
+    ] } });
+    expect(group('丁/演员')).toMatchObject({ status: 'name-match', continuity: 'unverified', performance: {
+      nameConditions: 'complete', appearanceContinuity: 'unverified', contactContinuity: 'unverified',
+      segments: ['起步', '落脚', '坐下'].map(phrase => ({ phrase, status: 'declared-orientation-match', missingFrames: null, repairFrames: null })),
+    } });
+    expect(role.groups[0]?.label).toBe('丁/演员');
+    expect(group('丁/演员 红衣')).toMatchObject({ status: 'partial' });
+    expect(group('戊/演员')).toMatchObject({ continuity: 'unverified', performance: { nameConditions: 'complete', distinctNamedCandidates: 1 } });
+  } finally { index.close(); await rm(root, { recursive: true, force: true }); }
+});

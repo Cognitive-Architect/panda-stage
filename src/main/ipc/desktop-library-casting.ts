@@ -21,6 +21,65 @@ function groupName(item: string) {
   return name.length >= 2 && !/^(?:元件|图形|symbol|graphic)\s*\d*$/iu.test(name) ? label : normalized;
 }
 
+type PerformanceBeat = NonNullable<Role['performanceBeats']>[number];
+type Orientation = NonNullable<PerformanceBeat['orientation']>;
+const orientationLabels = new Map<string, Orientation>([
+  ['正面', 'front'], ['背面', 'back'], ['后背', 'back'], ['侧面', 'side'], ['侧身', 'side'],
+  ['左侧面', 'left-side'], ['左侧身', 'left-side'], ['右侧面', 'right-side'], ['右侧身', 'right-side'],
+  ['front', 'front'], ['back', 'back'], ['rear', 'back'], ['side', 'side'],
+  ['leftside', 'left-side'], ['rightside', 'right-side'],
+]);
+const nameTokens = (value: string) => value.normalize('NFKC').toLowerCase().trim().split(/[\s_·-]+/u).filter(Boolean);
+const requestedBeats = (role: Role) => role.performanceBeats?.map(step => step.phrase) ?? role.beats ?? [];
+
+// For the explicit ordered query alone, strip authored trailing step tokens
+// and orientation tokens. Keep the namespace and outfit text. This is still
+// a name hint within the source, not a newly recognized actor identity.
+function performanceGroupNamer(steps: readonly PerformanceBeat[]) {
+  const hints = [...orientationLabels.keys(), ...steps.map(step => step.phrase.normalize('NFKC').toLowerCase())]
+    .sort((a, b) => b.length - a.length);
+  return (item: string) => {
+    let label = item.normalize('NFKC').trim();
+    for (;;) {
+      const lower = label.toLowerCase();
+      const hint = hints.find(value => lower.endsWith(value) && /[\s_·-]/u.test(label.at(-value.length - 1) ?? ''));
+      if (!hint) break;
+      label = label.slice(0, -hint.length).replace(/[\s_·-]+$/u, '');
+    }
+    return groupName(label);
+  };
+}
+
+function authoredOrientation(row: SymbolRow, expected: Orientation) {
+  // Deliberately read whole authored tokens from a symbol's leaf/display
+  // name only, not parent folders, arbitrary substrings or rendered pixels.
+  const evidence = [...new Set([row.libraryItemName.split('/').at(-1) ?? '', ('displayName' in row ? row.displayName?.split('/').at(-1) : undefined) ?? '']
+    .flatMap(nameTokens).filter(token => orientationLabels.has(token)))];
+  const orientations = [...new Set(evidence.map(token => orientationLabels.get(token)!))];
+  if (orientations.length !== 1) return { status: 'declared-orientation-unknown' as const, evidence };
+  const actual = orientations[0]!;
+  if (actual === expected || expected === 'side' && (actual === 'left-side' || actual === 'right-side'))
+    return { status: 'declared-orientation-match' as const, evidence };
+  if (actual === 'side' && (expected === 'left-side' || expected === 'right-side'))
+    return { status: 'declared-orientation-unknown' as const, evidence };
+  return { status: 'declared-orientation-mismatch' as const, evidence };
+}
+function performanceSegment(step: PerformanceBeat, ranked: Hit[]) {
+  const options = ranked.filter(item => item.beats.includes(step.phrase) && !item.missing.length)
+    .map(hit => ({ hit, evidence: step.orientation ? authoredOrientation(hit.row, step.orientation) :
+      { status: 'action-name-match' as const, evidence: [] } }));
+  const best = options.find(row => row.evidence.status === 'action-name-match' || row.evidence.status === 'declared-orientation-match')
+    ?? options.find(row => row.evidence.status === 'declared-orientation-unknown') ?? options[0];
+  const base = { phrase: step.phrase, ...(step.orientation && { requestedOrientation: step.orientation }),
+    missingFrames: null, repairFrames: null };
+  if (!best) return { receipt: { ...base, status: 'missing-action-name' as const, orientationEvidence: [] } };
+  const { hit, evidence } = best;
+  const { root, relativePath, archiveEntry, sourceVersion } = hit.source, libraryItemName = hit.row.libraryItemName;
+  return { hit, receipt: { ...base, status: evidence.status, orientationEvidence: evidence.evidence,
+    candidate: { code: hit.code, root, relativePath, archiveEntry, libraryItemName, sourceVersion,
+      nextCommand: { name: 'library.inspect' as const, params: { root, relativePath, archiveEntry, expectedSource: sourceVersion, libraryItemName } } } } };
+}
+
 function actorProfile(peers: Named[], selected: Named, offset = 0): ArsenalProfile {
   const { label } = selected;
   const group = [selected, ...peers.filter(peer => peer.code !== selected.code && peer.label === label)];
@@ -34,15 +93,16 @@ function actorProfile(peers: Named[], selected: Named, offset = 0): ArsenalProfi
 }
 
 function roleMatcher(role: Role) {
+  const phrases = requestedBeats(role);
   const predicates = new Map([...role.must ?? [], ...role.any ?? [], ...role.exclude ?? [],
-    ...role.prefer ?? [], ...role.beats ?? []].map(term => [term, stageSymbolMatcher(term)]));
+    ...role.prefer ?? [], ...phrases].map(term => [term, stageSymbolMatcher(term)]));
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   return (item: Named): Hit | undefined => {
     const test = (term: string) => predicates.get(term)!(item.row) || (!!item.recordedAssignment &&
       predicates.get(term)!({ ...item.row, libraryItemName: item.label }));
     if (role.exclude?.some(test)) return;
     const matched = role.must?.filter(test) ?? [], any = role.any?.filter(test) ?? [];
-    const beats = role.beats?.filter(term => predicates.get(term)!(item.row)) ?? [];
+    const beats = phrases.filter(term => predicates.get(term)!(item.row));
     if (!matched.length && !any.length && !beats.length && item.code !== lock) return;
     const missing = (role.must ?? []).filter(term => !matched.includes(term));
     if (role.any && !any.length) missing.push(role.any.join(' / '));
@@ -63,14 +123,20 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     a.missing.length - b.missing.length);
   const chosen = new Set<Hit>();
   if (locked) chosen.add(locked);
-  const beats = (role.beats ?? []).map(phrase => {
+  const segments = role.performanceBeats?.map(step => performanceSegment(step, ranked));
+  const beats = segments ? segments.map(({ hit, receipt }) => {
+    if (hit) chosen.add(hit);
+    return { phrase: receipt.phrase, code: hit?.code ?? null };
+  }) : (role.beats ?? []).map(phrase => {
     const match = ranked.find(item => item.beats.includes(phrase) && !item.missing.length);
     if (match) chosen.add(match);
     return { phrase, code: match?.code ?? null };
   });
   const missingBeats = beats.filter(beat => !beat.code).map(beat => beat.phrase);
+  const named = segments?.filter(({ receipt }) => receipt.status === 'action-name-match' || receipt.status === 'declared-orientation-match').length;
+  const incomplete = segments !== undefined && named !== segments.length;
   const missingItem = !!locked && locked.missing.length > 0;
-  const status = split ? 'split' : missingBeats.length || missingItem ? 'partial' : 'name-match';
+  const status = split ? 'split' : missingBeats.length || missingItem || incomplete ? 'partial' : 'name-match';
   if (split) {
     for (const term of role.must ?? []) {
       const match = ranked.find(item => item.matched.includes(term));
@@ -98,8 +164,12 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     label: hits[0]!.label, status, basis: hits[0]!.recordedAssignment ? 'recorded-assignment-unverified' : 'source-and-name', continuity: 'unverified',
     ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
+    ...(segments && { performance: { nameConditions: incomplete ? 'partial' as const : 'complete' as const,
+      appearanceContinuity: 'unverified' as const, contactContinuity: 'unverified' as const,
+      distinctNamedCandidates: new Set(segments.flatMap(({ hit }) => hit ? [hit] : [])).size,
+      segments: segments.map(({ receipt }) => receipt) } }),
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
-      2 * (beats.length - missingBeats.length) + (ranked[0]?.preferred.length ?? 0),
+      2 * (beats.length - missingBeats.length) + (named ?? 0) + (ranked[0]?.preferred.length ?? 0),
   };
 }
 
@@ -108,14 +178,18 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   profileFiles?: ReadonlySet<string>): Promise<DesktopAutomationResult> {
   const limit = command.limit ?? 4;
   const roles = command.roles.map(role => ({ role, match: roleMatcher(role), groupCount: 0,
+    groupName: role.performanceBeats ? performanceGroupNamer(role.performanceBeats) : undefined,
     groups: [] as NonNullable<ReturnType<typeof rankGroup>>[] }));
   let symbolsScanned = 0;
   const assigned = new Map<string, Named[]>();
   const byRoot = new Map<string, ReturnType<ArsenalShelf['actors']>>();
   function rank(candidates: Named[]) {
     for (const request of roles) {
+      const groupName = request.groupName;
+      const roleCandidates = groupName ? candidates.map(candidate => candidate.recordedAssignment ? candidate :
+        { ...candidate, label: groupName(candidate.row.libraryItemName) }) : candidates;
       const matches = new Map<string, Hit[]>();
-      for (const candidate of candidates) {
+      for (const candidate of roleCandidates) {
         const hit = request.match(candidate);
         if (!hit) continue;
         const peers = matches.get(hit.label) ?? [];
@@ -123,7 +197,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
         matches.set(hit.label, peers);
       }
       for (const hits of matches.values()) {
-        const group = rankGroup(candidates, hits, request.role, command.detail);
+        const group = rankGroup(roleCandidates, hits, request.role, command.detail);
         if (!group) continue;
         request.groupCount++;
         request.groups.push(group);
