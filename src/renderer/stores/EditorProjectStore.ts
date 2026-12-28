@@ -252,7 +252,7 @@ export class EditorProjectStore {
    * after replying, before another edit collides with the fixed deadline. */
   flushPresentationAfterCapture(snapshot: EditorProjectSnapshot): void {
     if (this.presentationTimer !== undefined && !this.snapshotSync && this.snapshot === snapshot &&
-        this.groupCaptures && this.presentationDeadline <= performance.now() + CAPTURE_QUIET_MS) {
+        this.groupCaptures && this.presentationDeadline < performance.now() + CAPTURE_QUIET_MS) {
       this.flushPresentation();
     }
   }
