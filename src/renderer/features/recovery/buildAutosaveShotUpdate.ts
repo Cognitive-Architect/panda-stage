@@ -1,4 +1,5 @@
 import type { Project } from '../../../domain';
+import { sameShotExceptOffsets } from '../../../shared/export-types';
 import {
   AUTOSAVE_MAX_SHOT_REPLACEMENTS,
   type AutosaveShotUpdateRequest,
@@ -35,7 +36,10 @@ export function buildAutosaveShotUpdate(
     if (shot.id !== old.id) return null;
     if (shot !== old) {
       if (replacements.length >= AUTOSAVE_MAX_SHOT_REPLACEMENTS) return null;
-      replacements.push({ index, shot });
+      const offsets: number[] = [];
+      if (sameShotExceptOffsets(old, shot, offsets) && offsets.length && offsets.length <= 4096) {
+        replacements.push({ index, shotId: shot.id, offsets });
+      } else replacements.push({ index, shot });
     }
   }
   return {

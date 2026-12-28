@@ -716,7 +716,7 @@ function sameLayerExceptOffsets(
   return true;
 }
 
-function sameShotExceptOffsets(
+export function sameShotExceptOffsets(
   aShot: Project['shots'][number],
   bShot: Project['shots'][number],
   offsets?: number[],
@@ -823,15 +823,26 @@ export function extractPngOffsetContinuation(
   return parsed.success ? parsed.data : undefined;
 }
 
-export function mapPngOffsets(project: Project, map: (value: number) => number): Project {
-  return { ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
+export function mapShotOffsets(shot: Shot, map: (value: number) => number): Shot {
+  return { ...shot, layers: shot.layers.map(layer => {
     const motion = layer.shotMotion;
     if (!motion || motion.graphicBasis || motion.adaptiveBasis) return layer;
-    return { ...layer, shotMotion: { ...motion, tracks: motion.tracks.map(track =>
-      track.target.kind === 'layer' && track.target.layerId === layer.id &&
-        (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')
-        ? { ...track, keys: track.keys.map(key => ({ ...key, value: map(key.value) })) } : track) } };
-  }) })) };
+    const tracks = motion.tracks.map(track => {
+      if (track.target.kind !== 'layer' || track.target.layerId !== layer.id ||
+          (track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY')) return track;
+      const keys = track.keys.map(key => {
+        const value = map(key.value);
+        return Object.is(key.value, value) ? key : { ...key, value };
+      });
+      return keys.some((key, i) => key !== track.keys[i]) ? { ...track, keys } : track;
+    });
+    return tracks.some((track, i) => track !== motion.tracks[i])
+      ? { ...layer, shotMotion: { ...motion, tracks } } : layer;
+  }) };
+}
+
+export function mapPngOffsets(project: Project, map: (value: number) => number): Project {
+  return { ...project, shots: project.shots.map(shot => mapShotOffsets(shot, map)) };
 }
 
 export function applyPngOffsets(previous: ExportEncodePngBatchRequest | undefined, update: PngOffsetRequest) {
