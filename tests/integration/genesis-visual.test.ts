@@ -775,3 +775,99 @@ it('replaces a missing sleeve PNG in a new skin without needing its old pixels, 
   expect(editor.undo()).toBe(true);
   expect(capture().project).toEqual(before);
 });
+
+it('samples an exact reference PNG for garment shading and preserves protected pixels and original bytes', async () => {
+  const { root, projects, editor, visual, controller, shotId, capture, sync, plan, createRole } = await workspace();
+  await createRole();
+  const actor = capture().project.characters.find(row => row.mode === 'adaptive-parts')!;
+  const body = new LayerService().createFromAdaptiveCharacter(capture().project, shotId, actor.id, { x: 420, y: 460 });
+  const { skinRecolorParts, previewRecoloredSkin } = await import('../../src/domain/services/CharacterSkinRecolorService');
+  const chosen = skinRecolorParts(body.project, shotId, body.layer.id, null)[0]!;
+  const data = new Uint8ClampedArray(chosen.asset.width * chosen.asset.height * 4);
+  data.set([255,0,0,255, 128,0,0,127, 255,0,0,255, 0,0,0,255, 255,0,0,0]);
+  const original = encodeRgbaToPngBuffer({ width: chosen.asset.width, height: chosen.asset.height, data });
+  const sha256 = createHash('sha256').update(original).digest('hex');
+  const sourceFile = path.join(root, chosen.asset.relativePath);
+  await writeFile(sourceFile, original);
+  const reference = encodeRgbaToPngBuffer({ width: 4, height: 1, data: new Uint8ClampedArray([4,7,9,0, 0,128,0,255, 0,0,0,255, 255,255,255,255]) });
+  const referenceId = randomUUID(), referenceSha256 = createHash('sha256').update(reference).digest('hex');
+  const referencePath = 'assets/garment-reference.png';
+  const referenceFile = path.join(root, referencePath);
+  await writeFile(referenceFile, reference);
+  const secondShot = new ShotService().create(body.project, { name: '另一朝向', durationMs: 2000 });
+  const secondShotId = secondShot.shots.at(-1)!.id;
+  const second = new LayerService().createFromAdaptiveCharacter(secondShot, secondShotId, actor.id, { x: 440, y: 460 });
+  const untouched = new LayerService().createFromAdaptiveCharacter(second.project, secondShotId, actor.id, { x: 700, y: 460 });
+  const before = ProjectSchema.parse({ ...untouched.project, assets: [...body.project.assets.map(row => row.id === chosen.asset.id ? { ...row, sha256 } : row),
+    { kind: 'image', id: referenceId, name: '配色参考', relativePath: referencePath, sha256: referenceSha256, mimeType: 'image/png', width: 4, height: 1, usage: 'character', keywords: [] }] });
+  editor.updateProject(before, '参考图与原服饰'); await sync();
+  const edit: GenesisVisualEdit = { kind: 'skin-recolor', shotId, layerId: body.layer.id, sourceSkinId: null, skinName: '参考绿服', applyTo: [{ shotId, layerId: body.layer.id }, { shotId: secondShotId, layerId: second.layer.id }], parts: [{
+    partId: chosen.part.partId, sourceAssetId: chosen.asset.id, sourceSha256: sha256,
+    operation: { kind: 'recolor', crop: { x: 0, y: 0, width: 5, height: 1 }, sourceColor: '#ff0000', tolerance: 10,
+      reference: { assetId: referenceId, sha256: referenceSha256, x: 1, y: 0 }, protectedCrops: [{ x: 2, y: 0, width: 1, height: 1 }] },
+  }] };
+  const invalid = structuredClone(edit);
+  if (invalid.parts[0]!.operation.kind !== 'recolor') throw Error('fixture');
+  invalid.parts[0]!.operation.reference!.x = 0;
+  expect(await visual.plan({ ...capture(), edit: invalid })).toMatchObject({ ok: false });
+  for (const x of [2, 3]) {
+    invalid.parts[0]!.operation.reference!.x = x;
+    expect(await visual.plan({ ...capture(), edit: invalid })).toMatchObject({ ok: false, message: expect.stringContaining('明暗') });
+  }
+  const duplicate=structuredClone(edit);duplicate.applyTo!.push(duplicate.applyTo![0]!);
+  expect(await visual.plan({...capture(),edit:duplicate})).toMatchObject({ok:false});
+  const candidate = await plan(edit);
+  const candidateActor = candidate.project.characters.find(row => row.id === actor.id)!;
+  if (candidateActor.mode !== 'adaptive-parts') throw Error('fixture');
+  const skin = candidateActor.skins?.find(row => row.id === candidate.skinId);
+  if (!skin) throw Error('missing skin');
+  const image = candidate.project.assets.find(row => row.id === skin.partImages?.[chosen.part.partId]?.assetId)!;
+  const preview = visual.readCandidateImage({ projectRoot: root, assetId: image.id, sha256: image.sha256! });
+  if (!preview?.ok) throw Error('missing candidate');
+  const pixels = decodePngBufferToRgba(Buffer.from(preview.bytes));
+  expect([...pixels.data.slice(0, 20)]).toEqual([0,128,0,255, 0,64,0,127, 255,0,0,255, 0,0,0,255, 255,0,0,0]);
+  expect(capture().project.shots).toEqual(before.shots);
+  expect(candidate.project.shots.find(row => row.id === secondShotId)!.layers.find(row => row.id === second.layer.id)!.characterAppearance?.skinId).toBe(skin.id);
+  expect(candidate.project.shots.find(row => row.id === secondShotId)!.layers.find(row => row.id === untouched.layer.id)).toEqual(before.shots.find(row => row.id === secondShotId)!.layers.find(row => row.id === untouched.layer.id));
+  for (const time of [0,500,1000]) expect(previewRecoloredSkin(candidate.project, shotId, body.layer.id, time, null, skin.id).shots[0]!.layers[0]!.characterAppearance?.skinId).toBe(skin.id);
+  const stale = await plan(edit);
+  await writeFile(referenceFile, original);
+  expect(await controller.startVisual(stale.request, sync, request => visual.commit(request))).toMatchObject({ ok: false });
+  expect((await projects.open(root)).project.characters).toEqual(before.characters);
+  await writeFile(referenceFile, reference);
+  const fresh = await plan(edit);
+  expect(await controller.startVisual(fresh.request, sync, request => visual.commit(request))).toMatchObject({ ok: true });
+  const saved = (await projects.open(root)).project;
+  expect(saved.shots[0]!.layers.find(row => row.id === body.layer.id)!.characterAppearance?.skinId).toBe(fresh.skinId);
+  expect(saved.shots.find(row => row.id === secondShotId)!.layers.find(row => row.id === second.layer.id)!.characterAppearance?.skinId).toBe(fresh.skinId);
+  expect(saved.shots.find(row => row.id === secondShotId)!.layers.find(row => row.id === untouched.layer.id)).toEqual(before.shots.find(row => row.id === secondShotId)!.layers.find(row => row.id === untouched.layer.id));
+  expect(await readFile(sourceFile)).toEqual(original);
+  expect(await readFile(referenceFile)).toEqual(reference);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project.characters).toEqual(before.characters);
+  expect(capture().project.shots).toEqual(before.shots);
+
+  // A retained camera-only Take inherits unoverridden layer art from the base
+  // Shot. This is not an independently selected editorial appearance.
+  const { readShotTake, shotTakeOverrides } = await import('../../src/domain/services/RehearsalChanges');
+  const secondBase = before.shots.find(row => row.id === secondShotId)!;
+  const alternate = { ...secondBase, camera: { mode: 'manual' as const, keys: [{ timeMs: 0, centerX: 400, centerY: 300, zoom: 1.2, rotationDeg: 0, interpolationToNext: 'linear' as const }] } };
+  const activeId = randomUUID(), retainedId = randomUUID();
+  const overrides = shotTakeOverrides(secondBase, alternate);
+  const withRetained = ProjectSchema.parse({ ...before, shotTakes: [{ shotId: secondShotId, activeId, takes: [
+    {id:activeId,name:'当前',overrides:[]}, {id:retainedId,name:'原机位',overrides},
+  ] }] });
+  editor.updateProject(withRetained, '保留独立机位'); await sync();
+  const retainedBefore = readShotTake(secondBase, overrides);
+  expect(await visual.plan({ ...capture(), edit })).toMatchObject({ ok: false, message: expect.stringContaining('留存方案') });
+  expect(capture().project.shots).toEqual(withRetained.shots);
+  const { applyTo: _ignored, ...saveOnly } = edit;
+  expect(_ignored).toHaveLength(2);
+  const unused = await plan(saveOnly);
+  expect((await controller.startVisual(unused.request, sync, request => visual.commit(request))).ok).toBe(true);
+  const savedOnly = (await projects.open(root)).project;
+  expect(savedOnly.shots).toEqual(withRetained.shots);
+  expect(savedOnly.shotTakes).toEqual(withRetained.shotTakes);
+  const savedBase = savedOnly.shots.find(row=>row.id===secondShotId)!;
+  expect(readShotTake(savedBase, savedOnly.shotTakes![0]!.takes[1]!.overrides)).toEqual(retainedBefore);
+});

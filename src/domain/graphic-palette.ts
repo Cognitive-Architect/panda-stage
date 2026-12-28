@@ -41,7 +41,7 @@ function remap(value: number, from: number, to: number) {
   return value < from ? value / from * to : 1 - (1 - value) / (1 - from) * (1 - to);
 }
 
-export function paletteReplacement(rows: readonly PalettePair[]) {
+export function paletteReplacement(rows: readonly PalettePair[], memoLimit = Infinity) {
   const exact = new Map<string, string>();
   const ranges: { source: ReturnType<typeof tone>; target: ReturnType<typeof tone>; tolerance: number }[] = [];
   for (const pair of rows) {
@@ -74,7 +74,7 @@ export function paletteReplacement(rows: readonly PalettePair[]) {
       const channels = shiftedHue(sample.hue + (target.hue ?? 0) - source.hue!, (light - chroma / 2) * 255, chroma * 255);
       result = '#' + channels.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase();
     }
-    exact.set(color, result);
+    if (exact.size < memoLimit) exact.set(color, result);
     return result;
   };
 }

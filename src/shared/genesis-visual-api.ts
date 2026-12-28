@@ -20,9 +20,13 @@ export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
     expressionIds: z.array(z.uuid()).min(1).optional(), alsoCharacterIds: z.array(z.uuid()).optional() }),
   z.strictObject({ kind: z.literal('skin-recolor'), ...Scope, layerId: z.uuid(),
     sourceSkinId: z.uuid().nullable(), skinName: z.string().trim().min(1).max(200),
+    applyTo: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).min(1).max(64).optional(),
     parts: z.array(z.strictObject({ partId: z.uuid(), sourceAssetId: z.uuid(), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
       operation: z.discriminatedUnion('kind', [
-        z.strictObject({ kind: z.literal('recolor'), crop: CompositionCropSchema, sourceColor: Color, targetColor: Color, tolerance: z.number().min(0).max(45) }),
+        z.strictObject({ kind: z.literal('recolor'), crop: CompositionCropSchema, sourceColor: Color, targetColor: Color.optional(),
+          reference: z.strictObject({ assetId: z.uuid(), sha256: z.hash('sha256'), x: z.int().nonnegative(), y: z.int().nonnegative() }).optional(),
+          protectedCrops: z.array(CompositionCropSchema).max(12).optional(), tolerance: z.number().min(0).max(45) })
+          .refine(row => Boolean(row.targetColor) !== Boolean(row.reference), 'Choose either a target color or one reference pixel.'),
         z.strictObject({ kind: z.literal('replace'), assetId: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }),
       ]),
     })).min(1).max(12),
