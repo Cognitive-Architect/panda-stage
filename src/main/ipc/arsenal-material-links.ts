@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -7,8 +7,8 @@ import { ArsenalAuthorField, arsenalDossierFields, ArsenalRelatedUseSchema, Arse
 import type { z } from 'zod';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { HashService } from '../services/HashService';
-import { listZipFlas } from '../services/fla-library-zip';
-import { selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
+import { listZipFlas, outerZipVersion } from '../services/fla-library-zip';
+import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 import { isPairedPreview, resolveLibrarySource } from './desktop-automation-library';
 import { authorClaims, directoryAuthorText, isAuthorText, sameAuthorStem, summarizeAuthorDocuments } from './arsenal-author-notes';
@@ -59,12 +59,27 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
   function permittedNow(item: ArsenalMaterialFile) {
     const target = path.join(root, item.relativePath);
     try {
+      const version = item.archiveEntry && item.sourceVersion.startsWith('zip:')
+        ? outerZipVersion(item.sourceVersion) : item.sourceVersion;
+      // The exact source helper establishes the local regular-file metadata
+      // and canonical parent without opening/canonicalizing an evicted leaf.
+      // Once the parent is canonical, its joined leaf is the lexical target;
+      // the lexical policy check covers the same ancestors without a second
+      // potentially hydrating realpath inside the general permission helper.
       return isLibraryDescendant(root, target) && allowedLexically(target) &&
-        realpathSync(target) === target && allowed(target);
+        matchesSelectedSourceSync(target, version) && allowedLexically(target);
     } catch { return false; }
   }
   function assertPermitted(...items: ArsenalMaterialFile[]) {
-    if (!items.every(permittedNow)) throw new ShelfNotice('当前素材不可读取。');
+    if (!items.every(permittedNow)) throw new ShelfNotice('当前素材不可读取或版本已变化。');
+  }
+  async function currentlyLocal(item: ArsenalMaterialFile) {
+    const target = path.join(root, item.relativePath);
+    return allowedLexically(target) && await queryWindowsFileAvailability(target, signal).then(value => value === 'local', () => false);
+  }
+  function assertCurrentPins(...pins: { target: string; sourceVersion: string }[]) {
+    if (!pins.every(pin => matchesSelectedSourceSync(pin.target, pin.sourceVersion)))
+      throw new ShelfNotice('素材版本已变化，请重新核对。');
   }
   async function file(relativePath: string) {
     const parts = relativePath.split('/');
@@ -296,9 +311,13 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
         .get(action.id, root, identity(anchor), sourceDigest);
       if (!row) throw new ShelfNotice('只可撤回当前版本的推测搭配。');
       const target = decodeMaterialIdentity(row.target);
+      const targetInitial = await verify(target);
       const [sourceFinal, targetFinal] = await Promise.all([digest(anchor), digest(target)]);
       if (sourceFinal !== sourceDigest || targetFinal !== row.target_digest) throw new ShelfNotice('素材已变化，请重新核对。');
+      if (!(await Promise.all([currentlyLocal(anchor), currentlyLocal(target)])).every(Boolean))
+        throw new ShelfNotice('素材当前不可读取。');
       assertPermitted(anchor, target);
+      assertCurrentPins(current, targetInitial);
       db.prepare('UPDATE material_related SET rejected=? WHERE id=?').run(action.rejected ? 1 : 0, action.id);
       return { kind: 'material-related-recorded' };
     }
@@ -447,7 +466,13 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
       if (sourceFinal !== sourceDigest || docFinal.sha256 !== documentDigest || !docFinal.text.includes(value)) {
         throw new ShelfNotice('素材或说明已变化，请重新查看。');
       }
+      if (!(await Promise.all([currentlyLocal(anchor), currentlyLocal(document)])).every(Boolean))
+        throw new ShelfNotice('素材或说明当前不可读取。');
+      // The small, explicitly selected text is rechecked by the existing
+      // bounded final digest reader. No await follows these final checks.
+      if (!currentAuthorText({ ...document, sha256: documentDigest })) throw new ShelfNotice('说明已变化，请重新核对。');
       assertPermitted(anchor, document);
+      assertCurrentPins(current);
       const prior = readStored(db, root, anchor, document, sourceDigest, documentDigest);
       if (prior.detached) throw new ShelfNotice('该说明已解除关联。');
       if (db.prepare('SELECT 1 FROM material_author_notes WHERE root=? AND source=? AND source_digest=? AND document=? AND document_digest=? AND field=? AND value=?')
@@ -536,15 +561,21 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
     const current = await verify(anchor);
     const materials: Link[] = [];
     if (exactCompanion) {
-      await verify(exactCompanion);
+      const companionPin = await verify(exactCompanion);
       const saved = await stored(anchor, exactCompanion);
+      if (!(await Promise.all([currentlyLocal(anchor), currentlyLocal(exactCompanion)])).every(Boolean))
+        throw new ShelfNotice('素材当前不可读取。');
       assertPermitted(anchor, exactCompanion);
+      assertCurrentPins(current, companionPin);
       return { kind: 'material-links', materials: [{ ...exactCompanion, kind: 'preview', ...comparisonPage(saved) }] };
     }
     const fromSource = isSource(anchor.relativePath);
     if (fromSource && anchor.archiveEntry) {
       const { members, skipped } = await listZipFlas(current.target, current.sourceVersion, signal);
-      if (members.length !== 1 || skipped) { assertPermitted(anchor); return { kind: 'material-links', materials: [] }; }
+      if (members.length !== 1 || skipped) {
+        if (!await currentlyLocal(anchor)) throw new ShelfNotice('素材当前不可读取。');
+        assertPermitted(anchor); assertCurrentPins(current); return { kind: 'material-links', materials: [] };
+      }
     }
     const parent = path.posix.dirname(anchor.relativePath);
     const names = await readdir(path.dirname(current.target));
@@ -564,10 +595,15 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
       // Explicit detach remains visible as evidence but is not a valid link.
       materials.push({ ...other, kind: !fromSource ? 'source' : isDescription(other.relativePath) ? 'description' : 'preview', ...comparisonPage(saved, action.comparisonOffset) });
     }
-    // Check the selected files again before returning references.
+    // Recheck only this returned page, not the rest of the directory. A
+    // companion may be evicted after discovery while the anchor verifies.
     await verify(anchor);
+    const [anchorLocal, ...companionLocal] = await Promise.all([currentlyLocal(anchor), ...materials.map(currentlyLocal)]);
+    if (!anchorLocal) throw new ShelfNotice('素材当前不可读取。');
     assertPermitted(anchor);
-    return ArsenalMaterialResultSchema.parse({ kind: 'material-links', materials: materials.filter(permittedNow), next });
+    assertCurrentPins(current);
+    return ArsenalMaterialResultSchema.parse({ kind: 'material-links',
+      materials: materials.filter((item, index) => companionLocal[index] && permittedNow(item)), next });
   }
   const { source, companion } = action;
   if (!paired(source.relativePath, companion.relativePath)) throw new ShelfNotice('配图与当前来源不匹配。');
@@ -596,7 +632,10 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
   } else saved.detached = action.type === 'material-detach';
   const [finalSourceDigest, finalCompanionDigest] = await Promise.all([digest(source), digest(companion)]);
   if (sourceDigest !== finalSourceDigest || companionDigest !== finalCompanionDigest) throw new ShelfNotice('素材版本已变化，请重新预览。');
+  if (!(await Promise.all([currentlyLocal(source), currentlyLocal(companion)])).every(Boolean))
+    throw new ShelfNotice('素材当前不可读取。');
   assertPermitted(source, companion);
+  assertCurrentPins(currentSource, currentCompanion);
   // Re-read after I/O so two independent notes cannot replace each other.
   const latest = readStored(db, root, source, companion, sourceDigest, companionDigest);
   if (action.type === 'material-note') {
