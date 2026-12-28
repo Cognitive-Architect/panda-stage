@@ -473,6 +473,10 @@ export type ArsenalAgentSourcePreferences = z.infer<typeof AgentSourcePreference
 const AgentAccess = AgentSourcePreferences.extend({ level: z.int().min(1).max(5), projectId: z.uuid().optional(),
   visualRemaining: z.int().nonnegative().nullable().optional() });
 export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
+const MotionCompareRequest = z.strictObject({ ...TimelineIdentity, expectedDigest: z.hash('sha256'),
+  frameIndex: z.int().nonnegative(), frameCount: z.int().positive() })
+  .refine(oneTimeline).refine(row => row.frameIndex < row.frameCount);
+
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
@@ -496,6 +500,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional(), purpose: z.enum(['same','variant']).optional() }),
   z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
+  z.strictObject({ kind: z.literal('motion-compare'), candidates: z.tuple([MotionCompareRequest, MotionCompareRequest]) }),
   z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), pathFilter: z.string().trim().max(260).optional(), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
@@ -550,6 +555,8 @@ export const LibraryVisualExecutionSchema = z.strictObject({
 });
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
+const MotionSample = z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
+  fps: z.number().positive().optional(), originalSize: OriginalSize.optional(), pngBase64: z.base64() });
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
@@ -572,7 +579,8 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
     filters: z.array(ArsenalFilterSchema).optional(), taxonomy: z.array(ArsenalTaxonomyMappingSchema).max(128).optional(),
     expansions: z.array(z.string().max(80)).max(128).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
-  z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
+  MotionSample,
+  z.strictObject({ kind: z.literal('motion-compare'), samples: z.tuple([MotionSample.nullable(), MotionSample.nullable()]) }),
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
     execution: LibraryVisualExecutionSchema.optional(), elapsedMs: z.int().nonnegative().optional(), reusedFiles: z.int().nonnegative().optional(),

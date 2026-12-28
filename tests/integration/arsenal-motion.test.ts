@@ -7,6 +7,7 @@ import JSZip from 'jszip';
 import { createArsenalMotion } from '../../src/main/ipc/arsenal-motion';
 import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import * as versions from '../../src/main/services/selected-source-version';
+import { FlaLibraryOperationSchema, type FlaLibraryOperation } from '../../src/shared/fla-library-api';
 import type { FlaStaticSnapshotRasterizeInput } from '../../src/main/services/fla-static-snapshot-render-session';
 
 it('samples a real symbol at reduced size without preempting a formal render, accepting stale versions or substituting nearby names', async () => {
@@ -100,5 +101,70 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     await writeFile(source, 'updated');
     expect(await motion.sample(root, target)).toBeNull();
     expect(rasterize).toHaveBeenCalledTimes(rendered);
+  } finally { motion.clear(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('compares exactly requested native frame samples on distinct authored clocks without publishing revoked or missing evidence', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-motion-compare-'));
+  const { renderSvgPng } = await import('../../src/main/services/SafeImageConversionService');
+  let revoked = '', failNext = false, revokeOnPaint = false;
+  let paints = 0;
+  const permission = (filename: string) => path.basename(filename) !== revoked;
+  const motion = createArsenalMotion({
+    isBusy: () => false, cancel: vi.fn(), rasterize: async ({ svg, requestId, width, height }) => {
+      const input = path.join(root, requestId + '.svg'), output = path.join(root, requestId + '.png');
+      await writeFile(input, svg);
+      await renderSvgPng(input, output, 320);
+      const pngBytes = new Uint8Array(await readFile(output));
+      await rm(input); await rm(output);
+      paints++;
+      if (revokeOnPaint && paints === 2) revoked = 'a.fla';
+      if (failNext) { failNext = false; return { width: width + 1, height, pixelCount: (width + 1) * height, pngBytes }; }
+      return { width, height, pixelCount: width * height, pngBytes };
+    },
+  });
+  async function source(relativePath: string, fps: number, count: number, color: string, end: string) {
+    const zip = new JSZip();
+    const shape = (paint: string) => '<DOMShape><fills><FillStyle index="1"><SolidColor color="' + paint +
+      '"/></FillStyle></fills><edges><Edge fillStyle0="1" edges="!0 0|2400 0|2400 2400|0 2400|0 0"/></edges></DOMShape>';
+    zip.file('DOMDocument.xml', '<DOMDocument width="120" height="120" frameRate="' + fps + '"><timelines><DOMTimeline name="场景"><layers><DOMLayer><frames><DOMFrame index="0" duration="' +
+      (count - 1) + '"><elements>' + shape(color) + '</elements></DOMFrame><DOMFrame index="' + (count - 1) +
+      '"><elements>' + shape(end) + '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    await writeFile(path.join(root, relativePath), bytes);
+    return { relativePath, expectedDigest: createHash('sha256').update(bytes).digest('hex'), frameCount: count, frameIndex: 0, sourceTimelineIndex: 0 };
+  }
+  try {
+    const a = await source('a.fla', 12, 3, '#123456', '#ff0000');
+    const b = await source('b.fla', 24, 5, '#123456', '#00ff00');
+    const result = await searchDesktopLibrary({ name: 'library.search', roots: [root], scope: 'fla-scenes' }, new AbortController().signal);
+    if (!result.ok) throw Error(result.message);
+    const candidates = result.data.candidates as { relativePath: string; sourceVersion: string }[];
+    const version = (relativePath: string) => candidates.find(row => row.relativePath === relativePath)!.sourceVersion;
+    const pair: Extract<FlaLibraryOperation, { kind: 'motion-compare' }> = { kind: 'motion-compare', candidates: [
+      { ...a, sourceVersion: version('a.fla'), frameIndex: 2 },
+      { ...b, sourceVersion: version('b.fla'), frameIndex: 4 },
+    ] };
+    expect(FlaLibraryOperationSchema.safeParse(pair).success).toBe(true);
+    expect(FlaLibraryOperationSchema.safeParse({ ...pair, candidates: [{...pair.candidates[0], frameIndex: 3}, pair.candidates[1]] }).success).toBe(false);
+    revokeOnPaint = true;
+    expect(await motion.compare(root, pair, permission)).toBeNull();
+    expect(paints).toBe(2);
+    revoked = ''; revokeOnPaint = false;
+    const observed = await motion.compare(root, pair, permission);
+    expect(observed?.samples).toMatchObject([{ frameIndex: 2, frameCount: 3, fps: 12 }, { frameIndex: 4, frameCount: 5, fps: 24 }]);
+    expect(observed?.samples[0]?.pngBase64).not.toBe(observed?.samples[1]?.pngBase64);
+    // A renderer failure is an explicit missing sample, not a substitute frame.
+    failNext = true;
+    const missing = await motion.compare(root, { ...pair, candidates: [
+      {...pair.candidates[0], frameIndex: 1}, {...pair.candidates[1], frameIndex: 2},
+    ] }, permission);
+    expect(missing?.samples[0]).toBeNull();
+    expect(missing?.samples[1]).toMatchObject({ frameIndex: 2, fps: 24 });
+    revoked = 'a.fla';
+    expect(await motion.compare(root, pair, permission)).toBeNull();
+    revoked = '';
+    expect(createHash('sha256').update(await readFile(path.join(root, 'a.fla'))).digest('hex')).toBe(a.expectedDigest);
+    expect(createHash('sha256').update(await readFile(path.join(root, 'b.fla'))).digest('hex')).toBe(b.expectedDigest);
   } finally { motion.clear(); await rm(root, { recursive: true, force: true }); }
 });

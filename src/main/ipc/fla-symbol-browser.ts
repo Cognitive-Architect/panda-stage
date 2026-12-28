@@ -233,6 +233,11 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       return { kind: 'rehearsal-progress', done: completedFrameCount, total: totalFrameCount };
     }
     if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
+    if (operation.kind === 'motion-compare') {
+      if (controller || !pictures.motion || !pictures.shelf) return null;
+      return pictures.motion.compare(directory, operation,
+        source => pictures.shelf!.mayPreview(source) && pictures.shelf!.canOperateLexical(source, 2));
+    }
     if (operation.kind === 'motion') {
       if (controller || !pictures.motion) return null;
       if (operation.expectedDigest && !pictures.shelf) return null;

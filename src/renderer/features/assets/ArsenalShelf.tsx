@@ -1,5 +1,5 @@
 import { createPortal } from 'react-dom';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
 import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import { shelfApproval, type ArsenalCard, type ArsenalCollectionAction, type ArsenalCollectionResult, type ArsenalInspectionHandoff, type FlaLibraryCandidate, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
@@ -8,7 +8,8 @@ import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
 import { comparisonIdentity, handoffCandidates, handoffObservation, handoffPurposes, panComparison, useComparison, type HandoffPurpose } from './ArsenalCompare';
 import { trialCandidateIdentity } from './arsenalDrag';
-import { useArsenalMotion } from './useArsenalMotion';
+import { useArsenalMotion, type GuardedMotionItem } from './useArsenalMotion';
+import { ArsenalFrameCompare } from './ArsenalFrameCompare';
 import { ArsenalSource } from './ArsenalSource';
 import { ArsenalAccess, type Scope } from './ArsenalAccess';
 import { ArsenalVariants } from './ArsenalVariants';
@@ -393,6 +394,15 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     const page = Math.min(handoffPage, Math.max(0, Math.ceil(ordered.length / handoffPageSize) - 1));
     const cards = ordered.slice(page * handoffPageSize, (page + 1) * handoffPageSize);
     const boardLocked = busy || locked || handoffBusy;
+    const motionPairs: [GuardedMotionItem, GuardedMotionItem][] = [];
+    for (let i = 0; i + 1 < cards.length; i += 2) {
+      const pair = cards.slice(i, i + 2).flatMap(card => {
+        const expectedDigest = handoff.rows.find(row => row.card?.id === card.id)?.sourceDigest;
+        return expectedDigest && !card.candidate.archiveEntry && /\.fla$/iu.test(card.candidate.relativePath)
+          ? [{ id: card.id, candidate: card.candidate, frameCount: card.frameCount, expectedDigest }] : [];
+      });
+      if (pair.length === 2 && pair.some(row => row.frameCount > 1)) motionPairs.push([pair[0]!, pair[1]!]);
+    }
     const reasons = { 'not-started': '尚未完成', checking: '检查中', 'inspection-failed': '精查未通过',
       'retain-unverified': '保留回执未核实', 'source-unverified': '来源未核实或批次已变化',
       'restricted-or-outside': '非当前目录、受限或无法核实', 'no-consumers': '已无镜头需要，不再备料' };
@@ -458,6 +468,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
           onClick={() => { motion.stop(); onGap(row.candidate!, row.frameIndex!, row.sourceDigest!); }}>核对该候选帧</Button>}
       </div>)}
       </>}
+      {!!motionPairs.length && !handoffBusy && <ArsenalFrameCompare key={JSON.stringify(motionPairs)}
+        pairs={motionPairs} motion={motion} disabled={locked || busy} pauseGroundPicking={comparison.pauseGroundPicking} onLocate={onGap} />}
       {(!handoffBusy || handoffPresenting) && <div className="arsenal-shelf-list" data-compare={true} hidden={handoffBusy}>
         {cards.map((card, index) => <ShelfItem key={card.id} card={card} invoke={handoffInvoke} readOnly
           observation={handoffObservation(card, handoffPurpose)} comparison={comparison} peer={cards[index % 2 ? index - 1 : index + 1]}
@@ -594,6 +606,19 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   </div>;
 }
 
+// A peer's expected motion observation can be compared before React's layout
+// effects run; a missing or pending sample has no display identity. Hover
+// may reuse geometry on identical bytes+size, while manual sampling pins the
+// explicitly requested frame even when its PNG repeats.
+function comparisonMediaKey(card: ArsenalCard, motion: ReturnType<typeof useArsenalMotion>) {
+  const sample = motion.samples?.get(card.id);
+  const manual = motion.manual?.cards.some(item => item.id === card.id);
+  if (manual && !sample) return;
+  const size = sample?.originalSize ?? card.originalSize;
+  return sample ? JSON.stringify([comparisonIdentity(card), 'motion', manual ? sample.frameIndex : null,
+    size?.width, size?.height, sample.pngBase64]) : JSON.stringify([comparisonIdentity(card), 'still']);
+}
+
 function ShelfItem({ card, showSource, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer, readOnly, observation }: {
   comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard; readOnly?: boolean; observation?: string;
   draggable?: boolean; motion: ReturnType<typeof useArsenalMotion>; hover(): void;
@@ -625,13 +650,19 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
   const name = sourceTimelineIndex === undefined ? libraryItemName
     : [fileCaption(archiveEntry ?? relativePath), libraryItemName].filter(Boolean).join(' · ');
   const sample = motion.samples?.get(card.id);
+  const manual = motion.manual?.cards.some(item => item.id === card.id);
   const pictureSize = sample?.originalSize ?? card.originalSize;
-  // Identical thumbnail bytes may be emitted for differently sized source
-  // frames. Remeasure original-space scale as well as still/motion mode.
-  const measurementKey = JSON.stringify([identity, !!sample, pictureSize?.width, pictureSize?.height]);
-  const movingPair = !!sample || !!(peer && motion.samples?.has(peer.id));
-  const line = comparison?.groundLine(card, peer, movingPair);
-  const picture = sample?.pngBase64 ?? (loadedCover?.identity === identity ? loadedCover.pngBase64 : undefined);
+  const movingPair = !!manual || !!sample || !!(peer && motion.samples?.has(peer.id));
+  const picture = sample?.pngBase64 ?? (!manual && loadedCover?.identity === identity ? loadedCover.pngBase64 : undefined);
+  const mediaKey = comparisonMediaKey(card, motion);
+  const measurementKey = picture && mediaKey ? (sample ? mediaKey : JSON.stringify([mediaKey, picture])) : undefined;
+  const peerMediaKey = peer ? comparisonMediaKey(peer, motion) : undefined;
+  const display = comparison?.display;
+  useLayoutEffect(() => {
+    display?.(card.id, identity, mediaKey, measurementKey);
+    return () => display?.(card.id, identity);
+  }, [display, card.id, identity, mediaKey, measurementKey]);
+  const line = comparison?.groundLine(card, peer, movingPair, measurementKey, peerMediaKey);
   const voted = shelfApproval(card, 'director');
   const endorsement = !card.approved ? '' : card.approvedBy === 'both' ? '导演认可 · 助手推荐'
     : voted ? '导演认可' : card.approvedBy === 'agent' ? '助手推荐' : '认可人未知';
@@ -640,9 +671,10 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
     <button draggable={draggable && !locked && !comparison?.groundPicking} className="arsenal-shelf-item" title={[name, frame, card.actor, endorsement, relativePath, card.note].filter(Boolean).join('\n')}
       data-trial-candidate={trialCandidateIdentity(card.candidate)} data-trial-frame={card.frameIndex}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
-      onPointerEnter={comparison?.zoom || comparison?.groundPicking ? undefined : hover}
-      onPointerMove={comparison?.groundPicking ? undefined : comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
+      onPointerEnter={motion.manual || comparison?.zoom || comparison?.groundPicking ? undefined : hover}
+      onPointerMove={comparison?.groundPicking ? undefined : comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.manual ? undefined : motion.stop} onPointerCancel={motion.manual ? undefined : motion.stop}
       onClick={event => {
+        if (motion.manual) return;
         motion.stop();
         if (comparison?.groundPicking) {
           const image = event.currentTarget.querySelector('img');
@@ -654,14 +686,14 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
       <span className="arsenal-shelf-art" data-bg={comparison?.background}>
         <span className="arsenal-shelf-view" data-zoom={comparison?.zoom}>
           {picture && <img key={comparison ? measurementKey : 'cover'} src={'data:image/png;base64,' + picture}
-            style={comparison?.style(card, peer, movingPair)} alt="" draggable={false}
-            onLoad={event => comparison?.measure(card, event.currentTarget, pictureSize, !!sample)} />}
+            style={comparison?.style(card, peer, movingPair, measurementKey, peerMediaKey)} alt="" draggable={false}
+            onLoad={event => { if (measurementKey) comparison?.measure(card, event.currentTarget, measurementKey, pictureSize, !!sample); }} />}
           {line !== undefined && <span className="arsenal-shelf-ground-line" aria-hidden="true" style={{ top: line + '%' }} />}
         </span>
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>
-      <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
+      <small>{relink && '仅封面 · '}{sample ? (manual ? '抽查 · 第 ' : '试播 · 第 ') + (sample.frameIndex + 1) + ' 帧' : manual ? '抽查帧未显示' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
     </button>
     {observation && <small className="arsenal-observation" title={observation}>{observation}</small>}
     {comparison?.groundPicking && !movingPair && comparison.groundValue(card) !== undefined && <label>地面位置

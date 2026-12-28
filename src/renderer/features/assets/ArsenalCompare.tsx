@@ -1,4 +1,4 @@
-import { useCallback, useState, type CSSProperties, type PointerEvent } from 'react';
+import { useCallback, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { ZoomIn } from 'lucide-react';
 import type { ArsenalCard } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
@@ -6,7 +6,8 @@ import { backgrounds } from './ArsenalPreview';
 import { findVisibleImageBounds, type NormalizedOpaqueBounds } from '../../../shared/visible-image-bounds';
 
 type Subject = { width: number; height: number; area: NormalizedOpaqueBounds; ground?: number };
-type Measured = Subject & { identity: string; moving: boolean };
+type Measured = Subject & { identity: string; imageKey: string; moving: boolean };
+type Displayed = { identity: string; mediaKey: string; imageKey: string };
 export const handoffPurposes = {
   all: '原批次', actor: '演员', orientation: '朝向', expression: '表情',
   parts: '部件', ratio: '道具比例', scene: '场景', trial: '试镜',
@@ -123,12 +124,32 @@ export function useComparison() {
   const [zoom, setZoom] = useState(false);
   const [background, setBackground] = useState('dark');
   const [subjects, setSubjects] = useState<Record<string, Measured>>({});
+  // Each card registers the exact image currently being displayed. A still
+  // card's identity alone cannot certify a loaded cover, and a native sample
+  // may change pixels/dimensions while the saved card identity is unchanged.
+  const displayedRef = useRef<Record<string, Displayed>>({});
+  const [displayed, setDisplayed] = useState<Record<string, Displayed>>({});
+  const display = useCallback((id: string, identity: string, mediaKey?: string, imageKey?: string) => {
+    const previous = displayedRef.current[id];
+    if (previous?.identity === identity && previous.mediaKey === mediaKey && previous.imageKey === imageKey ||
+        !previous && (!mediaKey || !imageKey)) return;
+    const next = { ...displayedRef.current };
+    if (mediaKey && imageKey) next[id] = { identity, mediaKey, imageKey };
+    else delete next[id];
+    displayedRef.current = next;
+    setDisplayed(next);
+    setSubjects(old => {
+      if (!old[id] || old[id].imageKey === imageKey) return old;
+      const next = { ...old }; delete next[id]; return next;
+    });
+  }, []);
   const [grounds, setGrounds] = useState<Record<string, { identity: string; y: number }>>({});
   const [groundPicking, setGroundPicking] = useState(false);
   const resetGrounds = useCallback(() => {
     setGroundPicking(false);
     setGrounds(old => Object.keys(old).length ? {} : old);
   }, []);
+  const pauseGroundPicking = useCallback(() => setGroundPicking(false), []);
   const prune = useCallback((cards: readonly ArsenalCard[]) => {
     const live = new Map(cards.map(card => [card.id, comparisonIdentity(card)]));
     setGrounds(old => {
@@ -139,10 +160,23 @@ export function useComparison() {
       const next = Object.fromEntries(Object.entries(old).filter(([id, row]) => live.get(id) === row.identity));
       return Object.keys(next).length === Object.keys(old).length ? old : next;
     });
+    const retained = Object.fromEntries(Object.entries(displayedRef.current).filter(([id, row]) => live.get(id) === row.identity));
+    if (Object.keys(retained).length !== Object.keys(displayedRef.current).length) {
+      displayedRef.current = retained;
+      setDisplayed(retained);
+    }
   }, []);
-  function measure(card: ArsenalCard, image: HTMLImageElement, size?: ArsenalCard['originalSize'], moving = false) {
+  function measure(card: ArsenalCard, image: HTMLImageElement, imageKey: string, size?: ArsenalCard['originalSize'], moving = false) {
+    if (displayedRef.current[card.id]?.imageKey !== imageKey) return;
     const next = subject(image, size);
-    if (next) setSubjects(old => ({ ...old, [card.id]: { ...next, identity: comparisonIdentity(card), moving } }));
+    setSubjects(old => {
+      if (displayedRef.current[card.id]?.imageKey !== imageKey) return old;
+      if (next) return { ...old, [card.id]: { ...next, identity: comparisonIdentity(card), imageKey, moving } };
+      // Transparent images or failed measurements have no observable ground
+      // or dimensions. Do not leave the old subject in the comparison.
+      if (!old[card.id]) return old;
+      const updated = { ...old }; delete updated[card.id]; return updated;
+    });
   }
   function hasGround(card: ArsenalCard) {
     return grounds[card.id]?.identity === comparisonIdentity(card);
@@ -152,7 +186,7 @@ export function useComparison() {
   }
   function groundValue(card: ArsenalCard) {
     const a = subjects[card.id];
-    if (!a || a.identity !== comparisonIdentity(card) || a.moving) return;
+    if (!a || a.identity !== comparisonIdentity(card) || a.imageKey !== displayed[card.id]?.imageKey || a.moving) return;
     return hasGround(card) ? grounds[card.id]!.y : a.area.y + a.area.height;
   }
   function adjustGround(card: ArsenalCard, y: number) {
@@ -162,7 +196,7 @@ export function useComparison() {
   }
   function pickGround(card: ArsenalCard, image: HTMLImageElement, clientX: number, clientY: number) {
     const measured = subjects[card.id], identity = comparisonIdentity(card);
-    if (!groundPicking || zoom || !measured || measured.identity !== identity || measured.moving) return;
+    if (!groundPicking || zoom || !measured || measured.identity !== identity || measured.imageKey !== displayed[card.id]?.imageKey || measured.moving) return;
     const { left, top, width, height } = image.getBoundingClientRect();
     // Images use object-fit:contain. Exclude letterbox space, not only the DOM
     // element's outer rectangle, to record the actual shown still coordinates.
@@ -173,10 +207,14 @@ export function useComparison() {
     if (x < 0 || x > 1 || y < 0 || y > 1) return;
     adjustGround(card, y);
   }
-  function measuredPair(card: ArsenalCard, peer?: ArsenalCard, moving = false) {
+  function measuredPair(card: ArsenalCard, peer: ArsenalCard | undefined, moving: boolean, imageKey?: string, peerMediaKey?: string) {
     const other = peer ?? card;
     const a = subjects[card.id], b = subjects[other.id];
-    if (!a || !b || a.identity !== comparisonIdentity(card) || b.identity !== comparisonIdentity(other)) return;
+    const peerDisplay = displayed[other.id];
+    if (!imageKey || !a || !b || a.identity !== comparisonIdentity(card) || b.identity !== comparisonIdentity(other) ||
+        a.imageKey !== imageKey || displayed[card.id]?.imageKey !== imageKey ||
+        !peerDisplay || b.imageKey !== peerDisplay.imageKey ||
+        (peer && (!peerMediaKey || peerDisplay.mediaKey !== peerMediaKey))) return;
     const explicit = !moving && !a.moving && !b.moving;
     const left: Subject = { ...a, ...(explicit && hasGround(card) && { ground: grounds[card.id]!.y }) };
     const right: Subject = { ...b, ...(explicit && hasGround(other) && { ground: grounds[other.id]!.y }) };
@@ -184,14 +222,14 @@ export function useComparison() {
     return { box, line: explicit && (hasGround(card) || hasGround(other))
       ? box.top + box.height * (left.ground ?? left.area.y + left.area.height) : undefined };
   }
-  function style(card: ArsenalCard, peer?: ArsenalCard, moving = false): CSSProperties | undefined {
-    const pair = measuredPair(card, peer, moving);
+  function style(card: ArsenalCard, peer: ArsenalCard | undefined, moving: boolean, imageKey?: string, peerMediaKey?: string): CSSProperties | undefined {
+    const pair = measuredPair(card, peer, moving, imageKey, peerMediaKey);
     if (!pair) return;
     const { box } = pair;
     return { width: box.width + '%', height: box.height + '%', top: box.top + '%', left: box.left + '%', position: 'absolute' };
   }
-  function groundLine(card: ArsenalCard, peer?: ArsenalCard, moving = false) {
-    return measuredPair(card, peer, moving)?.line;
+  function groundLine(card: ArsenalCard, peer: ArsenalCard | undefined, moving: boolean, imageKey?: string, peerMediaKey?: string) {
+    return measuredPair(card, peer, moving, imageKey, peerMediaKey)?.line;
   }
   const tools = (known: boolean, stopMotion: () => void) => <>
     <Button variant={groundPicking ? 'primary' : 'secondary'} aria-label="标记静帧地面" aria-pressed={groundPicking}
@@ -206,5 +244,5 @@ export function useComparison() {
       title={label} aria-pressed={id === background} variant={id === background ? 'primary' : 'secondary'}
       icon={<Icon size={16} />} onClick={() => setBackground(id)} />)}
   </>;
-  return { zoom, background, tools, setOriginal, measure, style, groundPicking, pickGround, adjustGround, groundValue, hasGround, clearGround, groundLine, resetGrounds, prune };
+  return { zoom, background, tools, setOriginal, measure, display, style, groundPicking, pickGround, adjustGround, groundValue, hasGround, clearGround, groundLine, resetGrounds, pauseGroundPicking, prune };
 }
