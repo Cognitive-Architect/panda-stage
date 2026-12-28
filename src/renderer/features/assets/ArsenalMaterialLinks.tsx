@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ArsenalMaterialFile, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { ArsenalRelatedMaterials } from './ArsenalRelatedMaterials';
 import { ArsenalAuthorNotes } from './ArsenalAuthorNotes';
 import { Button } from '../../ui';
 
@@ -42,6 +43,7 @@ export function ArsenalMaterialLinks({ anchor, invoke, locked, onSource, onCompa
     }
   }
   return <div className="arsenal-material-links">
+    <ArsenalRelatedMaterials anchor={anchor} invoke={invoke} locked={locked || busy} />
     <ArsenalAuthorNotes key={authorRevision} anchor={anchor} invoke={invoke} locked={locked || busy} />
     <Button variant="secondary" disabled={locked || busy} aria-expanded={!!rows}
       onClick={() => rows ? (setRows(undefined), setDescription(undefined)) : void perform(() => load(0, 0))}>关联材料</Button>

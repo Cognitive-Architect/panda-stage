@@ -112,6 +112,22 @@ const AuthorClaim = z.strictObject({ field: ArsenalAuthorField, value: AuthorVal
 const AuthorDocument = MaterialCompanion.extend({ sha256: AuthorDigest, text: z.string().max(65_536),
   scope: z.enum(['same-stem','directory','confirmed']), claims: z.array(AuthorClaim).max(64) });
 
+export const ArsenalRelatedScopeSchema = z.strictObject({ projectRoot: z.string().min(1).max(32_767), projectId: z.uuid(),
+  openInstanceId: z.int().nonnegative(), revision: z.int().nonnegative(), shotId: z.uuid() });
+export type ArsenalRelatedScope = z.infer<typeof ArsenalRelatedScopeSchema>;
+const RelatedOrigin = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('author'), document: MaterialCompanion, documentDigest: AuthorDigest, quote: AuthorValue }),
+  z.strictObject({ kind: z.literal('suggestion'), reason: AuthorValue }),
+  z.strictObject({ kind: z.literal('used'), scope: ArsenalRelatedScopeSchema }),
+]);
+export const ArsenalRelatedUseSchema = z.strictObject({ projectId: z.uuid(), shotId: z.uuid(), revision: z.int().nonnegative(),
+  sourceAssetId: z.uuid(), targetAssetId: z.uuid(), sourceObjectId: z.uuid(), targetObjectId: z.uuid() });
+export type ArsenalRelatedUse = z.infer<typeof ArsenalRelatedUseSchema>;
+const RelatedRecord = z.strictObject({ id: z.uuid(), target: ArsenalMaterialIdentity,
+  origin: z.enum(['author','suggestion','used']), status: z.enum(['available','unavailable','rejected']),
+  author: z.strictObject({ ...FileIdentity, sha256: AuthorDigest, quote: AuthorValue }).optional(),
+  reason: AuthorValue.optional(), use: ArsenalRelatedUseSchema.optional() });
+
 const ComparisonTarget = z.strictObject({ libraryItemName: CandidateIdentity.libraryItemName.optional(),
   sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
 }).refine(t => oneTimeline(t) && t.frameIndex < t.frameCount);
@@ -121,6 +137,10 @@ export const ArsenalMaterialActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('material-links'), anchor: ArsenalMaterialIdentity, offset: z.int().nonnegative().optional(),
     comparisonOffset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('material-description'), file: MaterialCompanion }),
+  z.strictObject({ type: z.literal('material-related'), anchor: ArsenalMaterialIdentity }),
+  z.strictObject({ type: z.literal('material-related-target'), anchor: ArsenalMaterialIdentity, relativePath: FileIdentity.relativePath }),
+  z.strictObject({ type: z.literal('material-related-add'), anchor: ArsenalMaterialIdentity, target: ArsenalMaterialIdentity, origin: RelatedOrigin }),
+  z.strictObject({ type: z.literal('material-related-reject'), anchor: ArsenalMaterialIdentity, id: z.uuid(), rejected: z.boolean() }),
   z.strictObject({ type: z.literal('material-author'), anchor: ArsenalMaterialIdentity }),
   z.strictObject({ type: z.literal('material-author-record'), anchor: ArsenalMaterialIdentity, document: MaterialCompanion,
     documentDigest: AuthorDigest, field: ArsenalAuthorField, value: AuthorValue }),
@@ -137,6 +157,9 @@ export const ArsenalMaterialResultSchema = z.discriminatedUnion('kind', [
     comparisons: z.array(MaterialComparison).max(8), nextComparisonOffset: z.int().nonnegative().optional(),
   })).max(48), next: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('material-description'), text: z.string().max(65_536) }),
+  z.strictObject({ kind: z.literal('material-related'), items: z.array(RelatedRecord).max(48), incomplete: z.boolean() }),
+  z.strictObject({ kind: z.literal('material-related-target'), target: ArsenalMaterialIdentity }),
+  z.strictObject({ kind: z.literal('material-related-recorded') }),
   z.strictObject({ kind: z.literal('material-author-recorded') }),
   z.strictObject({ kind: z.literal('material-author'), documents: z.array(AuthorDocument).max(8), incomplete: z.boolean(),
     fields: z.array(z.strictObject({ field: ArsenalAuthorField, status: z.enum(['reported','unknown']),

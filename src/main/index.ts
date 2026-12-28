@@ -28,6 +28,7 @@ import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-fram
 import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
 import { createArsenalMotion } from './ipc/arsenal-motion';
+import { createVerifiedRelatedUse } from './ipc/arsenal-related-use';
 import { createArsenalShelf } from './ipc/arsenal-shelf';
 import { createArsenalStorage } from './services/arsenal-storage';
 import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
@@ -917,7 +918,8 @@ async function initialize(): Promise<void> {
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(arsenalStorage.active.directory, cacheMiB - visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
-  const libraryShelf = createArsenalShelf(app.getPath('userData'));
+  const libraryShelf = createArsenalShelf(app.getPath('userData'), undefined,
+    createVerifiedRelatedUse(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia,
     arsenalStorage.active.directory, visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);

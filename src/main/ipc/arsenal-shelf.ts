@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
@@ -13,11 +13,12 @@ import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpressio
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
+import type { ArsenalRelatedUseProof } from './arsenal-related-use';
 import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
   all: '',
@@ -56,7 +57,8 @@ async function reduce(pngBase64: string) {
 
 // Unlike the search indexes these records are user choices. Keep them in a
 // separate, durable database. No directory is created alongside source files.
-export function createArsenalShelf(userData: string, thumbnail = reduce) {
+export function createArsenalShelf(userData: string, thumbnail = reduce,
+  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>) {
   let handle: DatabaseSync | undefined;
   function database() {
     if (handle) return handle;
@@ -92,6 +94,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           root TEXT NOT NULL, source TEXT NOT NULL, source_digest TEXT NOT NULL, document TEXT NOT NULL,
           document_digest TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL,
           PRIMARY KEY(root,source,source_digest,document,document_digest,field,value)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS material_related (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, source TEXT NOT NULL, source_digest TEXT NOT NULL,
+          target TEXT NOT NULL, target_digest TEXT NOT NULL, origin TEXT NOT NULL, evidence TEXT NOT NULL,
+          rejected INTEGER NOT NULL, UNIQUE(root,source,source_digest,target,target_digest,origin,evidence)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
@@ -158,10 +165,15 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     const db = database();
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
         action.type === 'material-detach' || action.type === 'material-attach' ||
-        action.type === 'material-author' || action.type === 'material-author-record') {
+        action.type === 'material-author' || action.type === 'material-author-record' ||
+        action.type === 'material-related' || action.type === 'material-related-target' ||
+        action.type === 'material-related-add' || action.type === 'material-related-reject') {
       return runMaterialLinks(db, await openLibraryRoot(directory), ArsenalMaterialActionSchema.parse(action),
         file => source === 'director' || (access.canOperate(file, 2) && mayPreview(file)), select, undefined,
-        file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
+        file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)),
+        (scope, first, second, files) => (source === 'director' || files.every(file => access.canOperate(file, 4, scope.projectId))) ?
+          relatedUse?.(scope, first, second) : undefined,
+        (projectId, files, local) => source === 'director' || (local && files.every(file => access.canOperate(file, 4, projectId))));
     }
     const remembered = path.resolve(directory);
     const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? UNION ALL SELECT 1 FROM taxonomy_mappings WHERE root=? LIMIT 1')

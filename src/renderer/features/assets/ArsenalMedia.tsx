@@ -16,6 +16,7 @@ import { AnimatedPicturePlayer } from './AnimatedPicturePlayer';
 import { AssetAudioPreview } from './AssetAudioPreview';
 import { applyAssetImportResponse } from './applyAssetImportResponse';
 import { leaf } from './FlaPictureGrid';
+import { ArsenalRelatedMaterials } from './ArsenalRelatedMaterials';
 import { ArsenalAuthorNotes } from './ArsenalAuthorNotes';
 import { ArsenalMaterialLinks } from './ArsenalMaterialLinks';
 import './arsenal-media.css';
@@ -239,7 +240,8 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
   if (kind === 'psd') {
     if (preview?.psd && preview.width && preview.height) {
       return <><ArsenalPsd {...scope} item={item} psd={preview.psd} width={preview.width} height={preview.height} />
-        <ArsenalAuthorNotes anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} /></>;
+        <ArsenalAuthorNotes anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />
+        <ArsenalRelatedMaterials anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} /></>;
     }
     return <div className="fla-symbol-image"><span role={error ? 'alert' : 'status'}>
       {error || (preview ? '未能读取可见栅格图层' : '正在读取图层')}</span></div>;
@@ -272,7 +274,8 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
     <div className="fla-symbol-adopt">
       {kind === 'video' && <ArsenalMaterialLinks anchor={{ relativePath, sourceVersion }} invoke={invoke}
         locked={scope.locked} onSource={onSource} />}
-      {kind !== 'video' && <ArsenalAuthorNotes anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />}
+      {kind !== 'video' && <><ArsenalAuthorNotes anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />
+        <ArsenalRelatedMaterials anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} /></>}
       <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
         if (trim) setRange(undefined);
         else {

@@ -1,17 +1,18 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalAuthorField, ArsenalMaterialResultSchema, type ArsenalMaterialAction, type ArsenalMaterialFile } from '../../shared/fla-library-api';
+import { ArsenalAuthorField, ArsenalMaterialIdentity, ArsenalMaterialResultSchema, type ArsenalRelatedScope, type ArsenalMaterialAction, type ArsenalMaterialFile } from '../../shared/fla-library-api';
 import type { z } from 'zod';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { HashService } from '../services/HashService';
 import { listZipFlas } from '../services/fla-library-zip';
 import { selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
-import { isLibraryDescendant } from './desktop-automation-library-index';
+import { identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 import { isPairedPreview, resolveLibrarySource } from './desktop-automation-library';
 import { authorClaims, directoryAuthorText, isAuthorText, sameAuthorStem, summarizeAuthorDocuments } from './arsenal-author-notes';
+import type { ArsenalRelatedUseProof } from './arsenal-related-use';
 import { ShelfNotice } from './arsenal-shelf-records';
 
 type Result = z.infer<typeof ArsenalMaterialResultSchema>;
@@ -42,7 +43,9 @@ export async function materialDetached(db: DatabaseSync, root: string, source: A
 // not in the original file, adjacent sidecar, or rebuildable search index.
 export async function runMaterialLinks(db: DatabaseSync, root: string, action: ArsenalMaterialAction,
   allowed: (file: string) => boolean, select?: (jobId: string, previewId: string) => MaterialSelection | undefined, exactCompanion?: ArsenalMaterialFile,
-  allowedLexically: (file: string) => boolean = allowed): Promise<Result> {
+  allowedLexically: (file: string) => boolean = allowed,
+  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string, paths: string[]) => Promise<ArsenalRelatedUseProof | undefined> | undefined,
+  mayReadUse?: (projectId: string, paths: string[], local: boolean) => boolean): Promise<Result> {
   const signal = new AbortController().signal;
   // All callers reach this only after local-availability and containment checks.
   // Re-read current permissions synchronously before exposing data or writing.
@@ -169,6 +172,168 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
     const { text } = await readDescription(action.file);
     assertPermitted(action.file);
     return { kind: 'material-description', text };
+  }
+  if (action.type === 'material-related' || action.type === 'material-related-target' ||
+      action.type === 'material-related-add' || action.type === 'material-related-reject') {
+    const { anchor } = action;
+    const current = await verify(anchor);
+    if (!identifyLibrarySource(anchor.relativePath).kind) throw new ShelfNotice('请选择正式素材。');
+    type RelatedResult = Extract<Result, { kind: 'material-related' }>;
+    function mediaTarget(relativePath: string) {
+      return relativePath !== anchor.relativePath && !!identifyLibrarySource(relativePath).kind;
+    }
+    if (action.type === 'material-related-target') {
+      if (!mediaTarget(action.relativePath)) throw new ShelfNotice('请选择另一份正式素材。');
+      const target = await discovered(action.relativePath);
+      if (!target) throw new ShelfNotice('来源不可用或不能唯一定位。');
+      assertPermitted(anchor, target);
+      return { kind: 'material-related-target', target };
+    }
+    const sourceDigest = await digest(anchor);
+    function decodeTarget(value: unknown) {
+      const [relativePath, sourceVersion, archiveEntry] = JSON.parse(String(value));
+      return ArsenalMaterialIdentity.parse({ relativePath, sourceVersion, ...(archiveEntry ? { archiveEntry } : {}) });
+    }
+    const rows = () => db.prepare('SELECT * FROM material_related WHERE root=? AND source=? AND source_digest=? ORDER BY rowid LIMIT 49')
+      .all(root, identity(anchor), sourceDigest);
+    if (action.type === 'material-related-reject') {
+      const row = db.prepare("SELECT * FROM material_related WHERE id=? AND root=? AND source=? AND source_digest=? AND origin='suggestion'")
+        .get(action.id, root, identity(anchor), sourceDigest);
+      if (!row) throw new ShelfNotice('只可撤回当前版本的推测搭配。');
+      const target = decodeTarget(row.target);
+      const [sourceFinal, targetFinal] = await Promise.all([digest(anchor), digest(target)]);
+      if (sourceFinal !== sourceDigest || targetFinal !== row.target_digest) throw new ShelfNotice('素材已变化，请重新核对。');
+      assertPermitted(anchor, target);
+      db.prepare('UPDATE material_related SET rejected=? WHERE id=?').run(action.rejected ? 1 : 0, action.id);
+      return { kind: 'material-related-recorded' };
+    }
+    if (action.type === 'material-related-add') {
+      const { target, origin } = action;
+      if (!mediaTarget(target.relativePath)) throw new ShelfNotice('请选择另一份正式素材。');
+      const targetInitial = await verify(target);
+      const targetDigest = await digest(target);
+      let evidence: unknown;
+      let authorDoc: ArsenalMaterialFile | undefined;
+      if (origin.kind === 'author') {
+        authorDoc = origin.document;
+        const doc = await readDescription(authorDoc);
+        const token = (value: string) => origin.quote.split(/[\s"'“”‘’、，,：:；;（）()[\]{}]+/u).includes(value) ||
+          origin.quote === value || origin.quote.includes(' + value + ') || origin.quote.includes('“' + value + '”');
+        const mentions = (file: string) => token(file) ||
+          (path.posix.dirname(file) === path.posix.dirname(authorDoc!.relativePath) && token(path.posix.basename(file)));
+        if (doc.sha256 !== origin.documentDigest || !doc.text.includes(origin.quote) || !mentions(target.relativePath) ||
+            !(sameAuthorStem(anchor.relativePath, authorDoc.relativePath) && !anchor.archiveEntry) && !mentions(anchor.relativePath)) {
+          throw new ShelfNotice('作者原文必须明确包含所选配套件及其来源，请重新摘录。');
+        }
+        evidence = { ...authorDoc, sha256: doc.sha256, quote: origin.quote };
+      } else if (origin.kind === 'suggestion') evidence = { reason: origin.reason };
+      const [sourceFinal, targetFinal, finalDoc] = await Promise.all([digest(anchor), digest(target),
+        authorDoc ? readDescription(authorDoc) : undefined]);
+      if (sourceFinal !== sourceDigest || targetFinal !== targetDigest) throw new ShelfNotice('素材已变化，请重新核对。');
+      const available = await Promise.all([anchor, target, ...(authorDoc ? [authorDoc] : [])].map(async item => {
+        const file = path.join(root, item.relativePath);
+        return allowedLexically(file) && await queryWindowsFileAvailability(file, signal) === 'local';
+      }));
+      if (!available.every(Boolean)) throw new ShelfNotice('有配套原件或说明当前不可读取。');
+      assertPermitted(anchor, target);
+      if (selectedSourceVersion(lstatSync(current.target, { bigint: true })) !== current.sourceVersion ||
+          selectedSourceVersion(lstatSync(targetInitial.target, { bigint: true })) !== targetInitial.sourceVersion)
+        throw new ShelfNotice('素材已变化，请重新核对。');
+      if (authorDoc && origin.kind === 'author') {
+        if (finalDoc?.sha256 !== origin.documentDigest || !finalDoc.text.includes(origin.quote) ||
+            !currentAuthorText({ ...authorDoc, sha256: origin.documentDigest }) ||
+            readStored(db, root, anchor, authorDoc, sourceDigest, origin.documentDigest).detached) throw new ShelfNotice('原文已变化，请重新查看。');
+      }
+      assertPermitted(anchor, target);
+      if (origin.kind === 'used') {
+        const files = [current.target, path.join(root, target.relativePath)];
+        const proof = await relatedUse?.(origin.scope, sourceDigest, targetDigest, files);
+        if (!proof) throw new ShelfNotice('未找到此已保存镜头中的两份确切入镜/入轨记录。');
+        const [sourceVerified, targetVerified] = await Promise.all([digest(anchor), digest(target)]);
+        if (sourceVerified !== sourceDigest || targetVerified !== targetDigest) throw new ShelfNotice('素材已变化，请重新核对。');
+        const localProof = await Promise.all([proof.localNow(), ...files.map(file => allowedLexically(file) &&
+          queryWindowsFileAvailability(file).then(value => value === 'local'))]);
+        if (!localProof.every(Boolean)) throw new ShelfNotice('工程或素材当前不可读取。');
+        assertPermitted(anchor, target);
+        if (selectedSourceVersion(lstatSync(current.target, { bigint: true })) !== current.sourceVersion ||
+            selectedSourceVersion(lstatSync(targetInitial.target, { bigint: true })) !== targetInitial.sourceVersion ||
+            !mayReadUse?.(origin.scope.projectId, files, true) || !proof.stillCurrent())
+          throw new ShelfNotice('已保存镜头或当前权限已变化，请重新核对。');
+        evidence = proof.receipt;
+      }
+      const serialized = JSON.stringify(evidence);
+      if (!serialized) throw new ShelfNotice('尚无可保存的配套依据。');
+      const duplicate = db.prepare('SELECT id FROM material_related WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin=? AND evidence=?')
+        .get(root, identity(anchor), sourceDigest, identity(target), targetDigest, origin.kind, serialized);
+      if (!duplicate) {
+        if (rows().length >= 48) throw new ShelfNotice('此来源的配套记录已达上限。');
+        db.prepare('INSERT INTO material_related(id,root,source,source_digest,target,target_digest,origin,evidence,rejected) VALUES(?,?,?,?,?,?,?,?,0)')
+          .run(randomUUID(), root, identity(anchor), sourceDigest, identity(target), targetDigest, origin.kind, serialized);
+      }
+      return { kind: 'material-related-recorded' };
+    }
+    const approved = rows();
+    const results: RelatedResult['items'] = [];
+    const targetMetadata = new Map<string, string>();
+    let incomplete = approved.length > 48;
+    for (const row of approved.slice(0, 48)) {
+      const target = decodeTarget(row.target);
+      const targetPath = path.join(root, target.relativePath);
+      if (!allowedLexically(targetPath)) { incomplete = true; continue; }
+      const evidence = JSON.parse(String(row.evidence));
+      const origin = String(row.origin) as RelatedResult['items'][number]['origin'];
+      const available = await verify(target).then(async verified => {
+        targetMetadata.set(String(row.id), verified.sourceVersion);
+        return await digest(target) === row.target_digest;
+      }, () => false).catch(() => false);
+      let author: RelatedResult['items'][number]['author'];
+      if (origin === 'author') {
+        try {
+          const file = { relativePath: String(evidence.relativePath), sourceVersion: String(evidence.sourceVersion) };
+          const doc = await readDescription(file);
+          if (doc.sha256 === evidence.sha256 && doc.text.includes(evidence.quote)) author = evidence;
+        } catch { /* Missing or changed text is not current evidence. */ }
+      }
+      results.push({ id: String(row.id), target, origin, status: available && (origin !== 'author' || author) ? 'available' : 'unavailable',
+        ...(author && { author }), ...(origin === 'suggestion' && { reason: evidence.reason }),
+        ...(origin === 'used' && { use: evidence }) });
+    }
+    if (await digest(anchor) !== sourceDigest) throw new ShelfNotice('素材已变化，请重新核对。');
+    const local = async (file: ArsenalMaterialFile) => {
+      const target = path.join(root, file.relativePath);
+      return allowedLexically(target) && await queryWindowsFileAvailability(target, signal) === 'local';
+    };
+    const [sourceLocal, ...checks] = await Promise.all([local(anchor), ...results.map(async row => ({
+      target: row.status === 'available' ? await local(row.target) : false,
+      author: row.author ? await local(row.author) : false,
+    }))]);
+    if (!sourceLocal) throw new ShelfNotice('素材当前不可读取。');
+    assertPermitted(anchor);
+    if (selectedSourceVersion(lstatSync(current.target, { bigint: true })) !== current.sourceVersion)
+      throw new ShelfNotice('素材已变化，请重新核对。');
+    const permitted = results.filter((row, index) => {
+      const check = checks[index] as { target: boolean; author: boolean };
+      if (!allowedLexically(path.join(root, row.target.relativePath))) return false;
+      if (row.status === 'available') {
+        try {
+          if (!check.target || !permittedNow(row.target) ||
+              selectedSourceVersion(lstatSync(path.join(root, row.target.relativePath), { bigint: true })) !== targetMetadata.get(row.id))
+            row.status = 'unavailable';
+        } catch { row.status = 'unavailable'; }
+      }
+      if (row.use && !mayReadUse?.(row.use.projectId, [current.target, path.join(root, row.target.relativePath)],
+        row.status === 'available')) return false;
+      if (row.author && (!check.author || !currentAuthorText(row.author) ||
+          readStored(db, root, anchor, row.author, sourceDigest, row.author.sha256).detached)) {
+        row.author = undefined; row.status = 'unavailable';
+      }
+      // Re-read the current rejection decision after any asynchronous hash.
+      const latest = db.prepare('SELECT rejected FROM material_related WHERE id=?').get(row.id);
+      if (latest?.rejected === 1) row.status = 'rejected';
+      return true;
+    });
+    incomplete ||= permitted.length !== results.length;
+    return ArsenalMaterialResultSchema.parse({ kind: 'material-related', items: permitted, incomplete });
   }
   if (action.type === 'material-author' || action.type === 'material-author-record') {
     const { anchor } = action;
