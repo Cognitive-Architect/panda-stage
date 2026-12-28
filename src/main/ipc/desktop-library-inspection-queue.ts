@@ -151,6 +151,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   function nextBatch(current: QueueState) {
     return current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && !!nextItem(row));
   }
+  const allowedAt = (file: string, level: number) => shelf.mayPreview(file) && shelf.canOperateLexical(file, level);
   function status(batch: InspectionBatch) {
     const completed = batch.items.filter(item => item.state === 'completed').length;
     const failures = batch.items.filter(item => item.state === 'failed').length;
@@ -167,7 +168,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       previewVerified: batch.items.filter(item => !!item.previewSha256).length,
       completed, failed: failures, pending, ...(batch.consumerRevision !== undefined && { retired, consumerRevision: batch.consumerRevision }), discovered: 'not-measured', recognized: 'unknown', actorVerified: 'unknown',
       ...(batch.budgets && { budgets: batch.budgets.map(scope => ({
-        ...(shelf.mayPreview(scope.root) && shelf.mayPreview(scope.canonical) ? { root: scope.root } : {}),
+        ...(allowedAt(scope.root, 1) && allowedAt(scope.canonical, 1) ? { root: scope.root } : {}),
         limit: scope.limit, admitted: charged(batch, scope.canonical),
         waiting: batch.items.filter(item => item.state === 'pending' && item.budgetRoot === scope.canonical && !admittedByBudget(batch, item)).length,
       })), estimatedExternalFee: 0, estimatedDurationMs: null }),
@@ -178,13 +179,15 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         // The already selected canonical source survives root aliases.
         // Never realpath a possibly offline/cloud leaf just to display
         // historical progress; old checkpoints without identity fail closed.
-        const allowed = !!item.sourcePath && shelf.mayPreview(path.resolve(root, relativePath)) && shelf.mayPreview(item.sourcePath);
+        const lexical = path.resolve(root, relativePath);
+        const allowed = !!item.sourcePath && allowedAt(lexical, 1) && allowedAt(item.sourcePath, 1);
+        const visual = !!item.sourcePath && allowedAt(lexical, 2) && allowedAt(item.sourcePath, 2);
         const refs = consumers(batch, item);
         return { id: item.id, status: item.state, phase: item.phase,
-          ...(refs && { needed: refs.length > 0, consumerCount: refs.length, current: !!batch.currentConsumerId && refs.includes(batch.currentConsumerId), ...(allowed && shelf.canOperateLexical(path.resolve(root, relativePath), 2) && shelf.canOperateLexical(item.sourcePath!, 2) && { consumerIds: refs }) }),
+          ...(refs && { needed: refs.length > 0, consumerCount: refs.length, current: !!batch.currentConsumerId && refs.includes(batch.currentConsumerId), ...(visual && { consumerIds: refs }) }),
           continuation: item.continuation ?? (item.state === 'pending' && !item.jobId ? 'not-started' : undefined),
-          ...(allowed ? { relativePath, libraryItemName, sourceTimelineIndex, frameIndex, shelfId: item.shelfId,
-            previewSha256: item.previewSha256, reason: item.reason }
+          ...(allowed ? { relativePath, libraryItemName, sourceTimelineIndex, frameIndex, reason: item.reason,
+            ...(visual && { shelfId: item.shelfId, previewSha256: item.previewSha256 }) }
             : { reason: item.sourcePath ? 'AGENT_PREVIEW_DISABLED' : item.reason ?? 'SOURCE_IDENTITY_UNVERIFIED' }) };
       }) };
   }
@@ -226,31 +229,35 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     const candidate = item.budgetRoot ? { ...item.candidate, root: item.budgetRoot } : item.candidate;
     let jobId: string | undefined, previewId: string | undefined, sourceVersion = item.sourceVersion;
     let resolvedSource: string | undefined, retaining = item.phase === 'retaining';
-    const mayPreview = (source: string) => (!item.budgetRoot ||
-      (isLibraryDescendant(item.budgetRoot, source) && shelf.mayPreview(path.resolve(item.candidate.root, item.candidate.relativePath)))) && shelf.mayPreview(source);
+    const lexical = path.resolve(item.candidate.root, item.candidate.relativePath);
+    // Never resolve a leaf for authorization: both submitted spelling and
+    // canonical resolved source must be currently L2 and preview-enabled.
+    const mayPreview = (source: string) => allowedAt(lexical, 2) && allowedAt(source, 2) &&
+      (!item.budgetRoot || isLibraryDescendant(item.budgetRoot, source));
     try {
       if (item.consumerIds && await retireUnused(batchId, item.id, retaining)) return;
       // The estimated source group is pinned before any leaf read/hash. An
       // alias changed since submission cannot spend its old budget elsewhere.
-      if (item.budgetRoot && (await openLibraryRoot(item.candidate.root) !== item.budgetRoot ||
-          !shelf.mayPreview(path.resolve(item.candidate.root, item.candidate.relativePath)))) throw Error('SOURCE_CHANGED');
+      if (!allowedAt(lexical, 2)) throw Error('AGENT_PREVIEW_DISABLED');
+      if (item.budgetRoot && await openLibraryRoot(item.candidate.root) !== item.budgetRoot) throw Error('SOURCE_CHANGED');
+      if (!allowedAt(lexical, 2)) throw Error('AGENT_PREVIEW_DISABLED');
       const resolved = await resolveLibrarySource(candidate, true, hashes, signal, mayPreview);
       if (resolved.reason || resolved.kind !== 'fla') throw Error(resolved.reason ?? 'EXPECTED_FLA');
       if (sourceVersion && sourceVersion !== resolved.selectedVersion) throw Error('SOURCE_CHANGED');
       if (item.sourcePath && item.sourcePath !== resolved.source) throw Error('SOURCE_CHANGED');
       if (item.budgetRoot && !isLibraryDescendant(item.budgetRoot, resolved.source)) throw Error('SOURCE_CHANGED');
       sourceVersion = resolved.selectedVersion;
-      if (!mayPreview(resolved.source) || !shelf.canOperate(resolved.source, 2)) throw Error('AGENT_ACCESS_REQUIRED_L2');
+      if (!mayPreview(resolved.source)) throw Error('AGENT_ACCESS_REQUIRED_L2');
       resolvedSource = resolved.source;
       if (item.consumerIds && await retireUnused(batchId, item.id, retaining)) return;
       if (retaining) {
         const saved = await shelf.retainedInspection(candidate.root, resolved.source, sourceVersion, candidate);
-        if (saved) {
+        if (saved && mayPreview(resolved.source)) {
           await patchItem(batchId, item.id, { state: 'completed', shelfId: saved.id, sourcePath: resolved.source,
             sourceVersion, continuation: 'retained', reason: undefined });
           return;
         }
-        if (!mayPreview(resolved.source) || !shelf.canOperateLexical(resolved.source, 2)) {
+        if (!mayPreview(resolved.source)) {
           throw Error('RETAIN_LOOKUP_UNAVAILABLE');
         }
       }
@@ -262,11 +269,13 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         await patchItem(batchId, item.id, { state: 'pending' });
         return;
       }
+      if (!mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
       const started = await inspectDesktopLibrary({ name: 'library.inspect', ...candidate,
         resume: { id: item.id, sourceVersion } }, signal, (...args) => {
         if (closed || foregroundBlocked || !stillNeeded(batchId, item.id) || !state?.batches.some(batch => batch.id === batchId && batch.mode === 'queued')) {
           return { ok: false, code: 'UNAVAILABLE', message: 'QUEUE_PAUSED' };
         }
+        if (!mayPreview(args[0])) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
         if (args[0] !== resolved.source) return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
         return jobs.start(...args);
       }, mayPreview);
@@ -295,15 +304,16 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       if (!selected || selected.sourcePath !== resolved.source || selected.frameIndex !== (candidate.frameIndex ?? 0) ||
           selected.libraryItemName !== (candidate.libraryItemName ?? '第 ' + (candidate.sourceTimelineIndex! + 1) + ' 场') ||
           selected.sourceTimelineIndex !== candidate.sourceTimelineIndex || !mayPreview(resolved.source) ||
-          !await jobs.verifyLibrarySource(jobId)) throw Error('SELECTION_CHANGED');
+          !await jobs.verifyLibrarySource(jobId) || !mayPreview(resolved.source)) throw Error('SELECTION_CHANGED');
       if (item.consumerIds && await retireUnused(batchId, item.id)) return;
+      if (!mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
       const previewSha256 = createHash('sha256').update(Buffer.from(selected.pngBase64, 'base64')).digest('hex');
       await patchItem(batchId, item.id, { phase: 'retaining', previewSha256 });
       if (closed) return;
       if (item.consumerIds && !stillNeeded(batchId, item.id)) { await retireUnused(batchId, item.id); return; }
       retaining = true;
       if (!mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
-      const retained = await shelf.run(candidate.root, { type: 'keep', jobId, previewId }, 'agent', jobs.shelfSelection.bind(jobs));
+      const retained = await shelf.run(candidate.root, { type: 'keep', jobId, previewId }, 'agent', jobs.shelfSelection.bind(jobs), mayPreview);
       if (retained.kind !== 'shelf' || !retained.items[0]) throw Error('RETAIN_UNAVAILABLE');
       await patchItem(batchId, item.id, { state: 'completed', shelfId: retained.items[0].id, reason: undefined });
     } catch (error) {
@@ -312,10 +322,10 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           // An error after the durable retain boundary does not prove the
           // existing shelf transaction failed. Reconcile the exact pinned
           // source/frame card without another parser or a second write.
-          const saved = resolvedSource && sourceVersion
+          const saved = resolvedSource && sourceVersion && mayPreview(resolvedSource)
             ? await shelf.retainedInspection(candidate.root, resolvedSource, sourceVersion, candidate).catch(() => undefined)
             : undefined;
-          if (saved) {
+          if (saved && resolvedSource && mayPreview(resolvedSource)) {
             await patchItem(batchId, item.id, { state: 'completed', shelfId: saved.id,
               sourcePath: resolvedSource, sourceVersion, continuation: 'retained', reason: undefined });
           } else await change(current => {

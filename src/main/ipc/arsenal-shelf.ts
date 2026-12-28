@@ -189,7 +189,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   }
 
   async function run(directory: string, action: ArsenalShelfAction, source: ArsenalCard['source'],
-    select?: Selector): Promise<Response> {
+    select?: Selector, keepAllowed?: (file: string) => boolean): Promise<Response> {
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
     if (action.type === 'collections' || action.type === 'collection-create' || action.type === 'collection-add' || action.type === 'collection-read')
@@ -234,7 +234,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       agentPreview: previewAccess(root), agentAccess: access.agentAccess(root) };
     const required = action.type === 'batch' || action.type === 'taxonomy-add' || action.type === 'taxonomy-remove' || (action.type === 'edit' && action.change.actor !== undefined) ? 5 : 2;
     const checkWrite = (file: string) => {
-      if (source === 'agent' && !access.canOperate(file, required)) throw new ShelfNotice('AGENT_ACCESS_REQUIRED_L' + required);
+      if (source === 'agent' && !(keepAllowed && action.type === 'keep' ? access.canOperateLexical(file, required) : access.canOperate(file, required)))
+        throw new ShelfNotice('AGENT_ACCESS_REQUIRED_L' + required);
     };
     if (!['list', 'actor-impact', 'variant-groups', 'cover'].includes(action.type)) checkWrite(root);
     const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
@@ -405,7 +406,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     }
     const item = select?.(action.jobId, action.previewId);
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
-    if (source === 'agent' && !mayPreview(item.sourcePath)) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
+    if (source === 'agent' && (!mayPreview(item.sourcePath) || (keepAllowed && !keepAllowed(item.sourcePath)))) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
     checkWrite(item.sourcePath);
     const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
     const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
@@ -425,7 +426,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     }
     if (!row) {
       const image = await thumbnail(item.pngBase64);
-      if (source === 'agent' && !mayPreview(item.sourcePath)) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
+      if (source === 'agent' && (!mayPreview(item.sourcePath) || (keepAllowed && !keepAllowed(item.sourcePath)))) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
       checkWrite(item.sourcePath);
       // Look up the latest assignment only after the awaited thumbnail.
       const siblings = db.prepare(`SELECT card,actor_history FROM choices WHERE ` + sameActorSource)

@@ -417,6 +417,61 @@ async function consumerQueueFixture() {
   return { open, dir, materials, cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
 
+it('blocks queue native dispatch after a late L2 downgrade and denies lexical aliases before probing or hashing', async () => {
+  const fixture = await consumerQueueFixture();
+  const session = await fixture.open();
+  const inspect = vi.spyOn(session.service, 'inspectSource');
+  const availability = windowsVolume.queryWindowsFileAvailability;
+  const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+  try {
+    const candidate = session.candidates[0];
+    const first = randomUUID();
+    let reads = 0;
+    probe.mockImplementation(async (...args) => {
+      if (++reads === 2) await session.shelf.setAgentAccess(fixture.materials, { level: 1 });
+      return availability(...args);
+    });
+    await session.queue({ type: 'submit', batchId: first, retain: true, candidates: [candidate] });
+    await vi.waitFor(async () => expect(await session.status(first)).toMatchObject({
+      status: 'failed', items: [{ status: 'failed', reason: 'AGENT_PREVIEW_DISABLED' }],
+    }), { timeout: 10_000 });
+    expect(reads).toBe(2);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(await session.shelf.run(fixture.materials, { type: 'list' }, 'director')).toMatchObject({ items: [] });
+    await session.shelf.setAgentAccess(fixture.materials, { level: 5 });
+    probe.mockImplementation(availability);
+    const restricted = path.join(await realpath(fixture.dir), 'restricted');
+    await mkdir(restricted);
+    const alias = path.join(restricted, 'alias');
+    await symlink(fixture.materials, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await session.shelf.setAgentAccess(restricted, { level: 1 });
+    expect(session.shelf.canOperateLexical(path.join(alias, candidate.relativePath), 2)).toBe(false);
+    expect(session.shelf.canOperateLexical(path.join(await realpath(fixture.materials), candidate.relativePath), 2)).toBe(true);
+    const second = randomUUID();
+    probe.mockClear();
+    await session.queue({ type: 'submit', batchId: second, retain: true, candidates: [{ ...candidate, root: alias }] });
+    await vi.waitFor(async () => expect(await session.status(second)).toMatchObject({
+      status: 'failed', items: [{ status: 'failed', reason: 'AGENT_PREVIEW_DISABLED' }],
+    }), { timeout: 10_000 });
+    expect(probe).not.toHaveBeenCalled();
+    expect(inspect).not.toHaveBeenCalled();
+    const third = randomUUID();
+    await session.queue({ type: 'submit', batchId: third, retain: true, candidates: [candidate] });
+    await vi.waitFor(async () => expect(await session.status(third)).toMatchObject({
+      status: 'completed', items: [{ shelfId: expect.any(String), previewSha256: expect.any(String) }],
+    }), { timeout: 10_000 });
+    const retained = (await session.status(third)).items[0];
+    await session.shelf.setAgentAccess(fixture.materials, { level: 1 });
+    const redacted = (await session.status(third)).items[0];
+    expect(redacted).toMatchObject({ libraryItemName: candidate.libraryItemName, status: 'completed' });
+    expect(redacted).not.toHaveProperty('shelfId');
+    expect(redacted).not.toHaveProperty('previewSha256');
+    expect(JSON.stringify(redacted)).not.toContain(retained.shelfId);
+    await session.shelf.setAgentAccess(fixture.materials, { level: 5 });
+    expect((await session.status(third)).items[0]).toMatchObject({ shelfId: retained.shelfId, previewSha256: retained.previewSha256 });
+  } finally { probe.mockRestore(); session.close(); await fixture.cleanup(); }
+}, 20_000);
+
 it('retires only orphaned explicit consumers, prioritizes the current shot under budget and never resurrects on restart', async () => {
   const fixture = await consumerQueueFixture();
   const [s1, s2, s3, batchId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
