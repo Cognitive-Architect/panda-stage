@@ -46,6 +46,7 @@ import {
   type ExportVideoFrameSupply,
 } from './FlaEmbeddedVideoService';
 import {
+  ProjectSchema,
   buildExportAudioMixPlan,
   buildFormalExportAudioMixPlan,
 } from '../../domain';
@@ -965,7 +966,12 @@ export class ExportService {
       let directPngResult: Awaited<ReturnType<typeof runDirectPngSequenceBatch>> | undefined;
       if (canUseDirectPngBatch && this.renderer.encodeDirectPngBatch) {
         const localProject = { ...input.candidate.project, shots: schedule.shots };
-        const sourceProject = this.pngSourceProject(input, localProject);
+        // Scoped export normally uses absolute project time. For a self-contained
+        // ordinary observation, send only its validated shot and local clock.
+        const local = input.observationBatch && input.candidate.scope?.kind === 'shot' &&
+          !input.candidate.project.activeEditorialSequenceId && localProject.shots.length === 1 &&
+          input.candidate.project.shots.length > 1 && ProjectSchema.safeParse(localProject).success;
+        const sourceProject = local ? localProject : this.pngSourceProject(input, localProject);
         const cleanupPng = (fileName: string) =>
           rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
         directPngResult = await runDirectPngSequenceBatch({
@@ -976,7 +982,8 @@ export class ExportService {
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           solidClear,
           media: ExportService.formalImageMedia(input.media),
-          frames: [...schedule.frames()],
+          frames: local ? [...schedule.frames()].map(frame => ({ ...frame, sourceTimeMs: frame.shotLocalTimeMs }))
+            : [...schedule.frames()],
           observationPngs: input.observationBatch?.pngs,
           encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
           writeFrame: writePng,

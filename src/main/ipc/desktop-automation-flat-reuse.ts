@@ -1,9 +1,35 @@
+import { isDeepStrictEqual } from 'node:util';
+import { evaluateExportShotAtTime } from '../../domain/selectors/formalShotFrame';
 import { createHash } from 'node:crypto';
 import { hasVerifiedEffectCues } from '../../domain/models/effectCue';
 import type { Asset, Project, Shot } from '../../domain';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 
 export type FlatShotProof = { key: string; assets: Asset[] };
+
+// Only the numeric values of existing layer translation keys can change.
+// This preserves the frozen asset set. Compare complete evaluated poses at
+// the formal clock, including interpolation, inherited transforms and dialogue.
+export function unchangedOffsetFrames(before: Project, after: Project, shotId: string) {
+  const previous = before.shots.find(shot => shot.id === shotId);
+  const current = after.shots.find(shot => shot.id === shotId);
+  if (!previous || !current || before.activeEditorialSequenceId || after.activeEditorialSequenceId) return;
+  const withoutOffsets = (project: Project, selected: Shot) => ({
+    ...project, shots: project.shots.map(shot => shot !== selected ? shot : {
+      ...shot, layers: shot.layers.map(layer => {
+        const motion = layer.shotMotion;
+        if (!motion || motion.graphicBasis || motion.adaptiveBasis) return layer;
+        return { ...layer, shotMotion: { ...motion, tracks: motion.tracks.map(track =>
+          track.target.kind === 'layer' && track.target.layerId === layer.id &&
+            (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')
+            ? { ...track, keys: track.keys.map(key => ({ ...key, value: 0 })) } : track) } };
+      }),
+    }),
+  });
+  if (!isDeepStrictEqual(withoutOffsets(before, previous), withoutOffsets(after, current))) return;
+  return (time: number) => isDeepStrictEqual(
+    evaluateExportShotAtTime(before, previous, time), evaluateExportShotAtTime(after, current, time));
+}
 
 const SHA256_HEX = /^[a-f0-9]{64}$/u;
 

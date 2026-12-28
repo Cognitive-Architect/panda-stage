@@ -86,8 +86,10 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
     onRequest: (handler: typeof receive) => { receive = handler; return () => undefined; }, respond,
   } } });
   const root = createRoot(document.createElement('div'));
+  const synced: number[] = [];
   function Harness() {
-    useDesktopAutomation({ isBusy: () => false, previewDraft: () => false });
+    useDesktopAutomation({ isBusy: () => false, previewDraft: () => false,
+      syncAssetImport: async snapshot => { synced.push(snapshot.revision); } });
     return null;
   }
   const dialogueId = crypto.randomUUID();
@@ -118,6 +120,13 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
     expect(displayed).toEqual([]);
     expect(toolbar).not.toHaveBeenCalled();
+    const captureId = crypto.randomUUID();
+    receive({ appVersion: '0.1.0', requestId: captureId, sessionId, deadlineMs: Date.now() + 5000,
+      command: { name: 'query', target: { kind: 'project' } }, captureProductionBaseline: true });
+    await Promise.resolve();
+    expect(synced).toEqual([2]);
+    expect(respond.mock.lastCall?.[0]).toMatchObject({ requestId: captureId, result: { ok: true, data: { revision: 2 } } });
+    expect(displayed).toEqual([]);
     send({ name: 'query', target: { kind: 'project' } });
     expect(respond.mock.lastCall?.[0].result).toMatchObject({ ok: true, data: { revision: 2 } });
     expect(displayed).toEqual([2]);

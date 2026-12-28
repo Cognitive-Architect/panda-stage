@@ -735,7 +735,9 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
       currentSolidClear = Boolean(msg.solidClear);
       currentEncoderConfig = msg.encoderConfig;
       shotCache.clear();
-      painter.clearCaches();
+      // The PNG coordinator compares the complete bytes. Any removed asset
+      // also invalidates local rasters in releaseAsset during loadMediaEntries.
+      painter.clearCaches(Boolean(msg.retainIds?.length && !msg.media.length));
       const urls: Record<string, string> = {};
       const retained = new Set(msg.retainIds);
       for (const id of retained) urls[id] = 'direct://' + id;

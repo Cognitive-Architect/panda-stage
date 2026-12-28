@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../../src/domain';
+import { unchangedOffsetFrames } from '../../src/main/ipc/desktop-automation-flat-reuse';
 import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
@@ -197,6 +198,40 @@ describe('formal desktop frame observation', () => {
       if (mode === 'share') expect(b.frames).toEqual(a.frames);
       if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
     }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('sends a self-contained observed shot on its local clock while keeping the full project for fallback', async () => {
+    await fixture(async ({ observation, request, root, renderer, result, loads }) => {
+      const clocks: number[][] = [], shots: string[][] = [];
+      renderer.encodeDirectPngBatch = async args => {
+        clocks.push(args.frames.map(frame => frame.timeMs));
+        shots.push(args.project.shots.map(shot => shot.id));
+        return { requestId: randomUUID(), jobId: args.jobId, ok: false, error: 'use formal' };
+      };
+      expect(observation.request(request, root).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed' });
+      expect(clocks).toEqual([[42, 1251]]);
+      expect(shots).toEqual([[request.shotId]]);
+      expect(loads[0]!.project.shots).toHaveLength(2);
+    }, false, false, undefined, undefined, undefined, false, () => 'epoch');
+  });
+
+  it('rechecks the full evaluated pose between offset keys and rejects simultaneous artwork edits', () => {
+    const initial = buildProject();
+    const id = initial.shots[0]!.id;
+    const offset = (value: number): Project => ProjectSchema.parse({ ...initial,
+      shots: initial.shots.map(shot => shot.id !== id ? shot : { ...shot,
+        layers: shot.layers.map((layer, i) => i !== 1 ? layer : { ...layer,
+          shotMotion: { tracks: [{ property: 'transform.offsetX', target: { kind: 'layer', layerId: layer.id },
+            keys: [0, 500, 1000].map(timeMs => ({ timeMs, value: timeMs ? 50 : value, interpolationToNext: 'linear' })) }] } }),
+      }) });
+    const a = offset(0), b = offset(100);
+    const same = unchangedOffsetFrames(a, b, id)!;
+    expect([0, 250, 500, 1000].map(same)).toEqual([false, false, true, true]);
+    const changed = structuredClone(b);
+    changed.shots[0]!.layers[0]!.opacity = 0.4;
+    expect(unchangedOffsetFrames(a, changed, id)).toBeUndefined();
+    expect(unchangedOffsetFrames(a, { ...b, name: 'different project metadata' }, id)).toBeUndefined();
   });
 
   it('publishes same-version observations separately and never serves stale pixels after replacement', async () => {

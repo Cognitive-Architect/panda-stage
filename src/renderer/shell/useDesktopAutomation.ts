@@ -253,7 +253,12 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
-      if (!canCoalescePresentation(request.command.name)) {
+      // The internal capture barrier reads and synchronizes the current store below.
+      // Leave pending presentation to its normal frame/deadline instead of forcing
+      // React and Konva to redraw before the snapshot can be acknowledged.
+      const snapshotRead = request.captureProductionBaseline && request.command.name === 'query' &&
+        request.command.target.kind === 'project';
+      if (!snapshotRead && !canCoalescePresentation(request.command.name)) {
         editorProjectStore.flushPresentation();
       }
       if (request.command.name === 'production.reconcile') {
