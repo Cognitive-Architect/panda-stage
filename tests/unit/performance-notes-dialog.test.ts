@@ -597,7 +597,13 @@ it('links each freshly saved work from the director dialog, then refreshes the r
     await fill('系列', '跨作交接');
     await fill('制作顺序', '2');
     await fill('故事时间起', '100');
+    await fill('故事时间止（不含）', '50');
+    expect(link().disabled).toBe(true);
+    expect(host.querySelector('input[aria-invalid=true]')).not.toBeNull();
+    expect(host.textContent).toContain('结束时间须晚于开始时间');
     await fill('故事时间止（不含）', '200');
+    expect(host.querySelector('input[aria-invalid=true]')).toBeNull();
+    expect(host.textContent).not.toContain('结束时间须晚于开始时间');
     await act(async () => link().click());
     expect(linked).toHaveLength(2);
     expect(linked[1]).toMatchObject({ seriesId: '跨作交接', episode: { projectId: projectB.id, projectRoot: projectRootB, productionOrder: 2 } });

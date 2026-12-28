@@ -4648,6 +4648,21 @@ it('imports only a verified handoff item through two isolated continuity stores,
   expect(await director(sourceRoot, { action: 'performance-context', projectId: sourceProject.id }))
     .toMatchObject({ ok: true, data: { links: [{ seriesId: 'handoff', episodeId: 'old',
       handoffRecipients: [{ episodeId: 'new', label: '开场 · 制作顺序 2' }, { episodeId: 'third', label: '开场 · 制作顺序 3' }] }] } });
+  const fourth = await createSourceFixture(await makeTempDir('panda-handoff-label-'));
+  const fourthRoot = await realpath(fourth.sourceRoot);
+  senderSnapshots.set(fourthRoot, { project: fourth.sourceProject, revision: 0, openInstanceId: 13, dirty: false });
+  activeSenderRoot = fourthRoot;
+  const fourthLink = { episodeId: 'fourth', projectId: fourth.sourceProject.id, projectRoot: fourthRoot,
+    label: '开场 · 制作顺序 2', productionOrder: 4, story: { start: 4000, end: 4500 } };
+  expect(await director(fourthRoot, { action: 'link-episode', episode: { ...fourthLink, productionOrder: 2 } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('制作顺序 2') });
+  expect(await director(fourthRoot, { action: 'link-episode', episode: fourthLink })).toMatchObject({ ok: true });
+  activeSenderRoot = sourceRoot;
+  expect(await director(sourceRoot, { action: 'performance-context', projectId: sourceProject.id }))
+    .toMatchObject({ ok: true, data: { links: [{ handoffRecipients: [
+      { episodeId: 'new', label: '开场 · 制作顺序 2' }, { episodeId: 'third', label: '开场 · 制作顺序 3' },
+      { episodeId: 'fourth', label: '开场 · 制作顺序 2 · 制作顺序 4' },
+    ] }] } });
   // Retain the original independent receiver store and broad-grant coverage.
   await call(sender, { action: 'save-resource', resource: { id: 'stride', episodeId: 'old', resourceId: actionId, kind: 'character-action',
     status: 'unused-candidate', recordedBy: '作者', suitability: '步态', selection: range } });
@@ -4682,14 +4697,9 @@ it('imports only a verified handoff item through two isolated continuity stores,
           note: '隐藏剧情秘密', performance: { ...range, usage: 'example', conditions: '私人意见', reasonAuthor: '私人作者' } } });
     }
   };
-  await workRecord(sender, true, 'work'); await workRecord(receiverSeries, false);
+  await workRecord(sender, false); await workRecord(receiverSeries, false);
   const onlyActionPacket = { action: 'prepare-performance-handoff' as const, episodeId: 'old', recipientEpisodeId: 'new',
     resourceRecordIds: ['private-stride'], shareMetadata: true as const };
-  // Broad work access is not an independently opted-in action-only grant.
-  expect(await call(sender, onlyActionPacket)).toMatchObject({ packet: null, blocked: ['private-stride'] });
-  await workRecord(sender, true);
-  expect(await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['private-stride'], shareMetadata: true }))
-    .toMatchObject({ packet: null, blocked: ['private-stride'] });
   const sourceCommand = async (command: DistributedOmitFlashback) => {
     const response = await director(sourceRoot, command, 'old');
     if (!response.ok) throw Error(response.message);
@@ -4700,9 +4710,11 @@ it('imports only a verified handoff item through two isolated continuity stores,
     expectedDefinitionHash: directorProof.definitionHash as string, expectedPerformanceHash: directorProof.performanceHash as string,
     approval: { director: '私人姓名', scope: { kind: 'work-motion', episodeId }, note: '隐藏剧情秘密',
       performance: { ...range, usage: 'example', conditions: '私人意见', reasonAuthor: '私人作者' } } });
+  // No approval of any kind exists for this record before the director's first grant.
+  expect(await sourceCommand(onlyActionPacket)).toMatchObject({ packet: null, blocked: ['private-stride'] });
   await grantTo('new');
-  await sourceCommand({ action: 'withdraw-approval', resourceRecordId: 'private-stride',
-    approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+  expect(await sourceCommand({ action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['private-stride'], shareMetadata: true }))
+    .toMatchObject({ packet: null, blocked: ['private-stride'] });
   const workManifest = await sourceCommand({ action: 'prepare-performance-handoff', episodeId: 'old',
     recipientEpisodeId: 'new', resourceRecordIds: ['private-stride'], shareMetadata: true });
   const workPacket = SeriesPerformanceHandoffPacketSchema.parse(workManifest.packet);
@@ -4729,6 +4741,8 @@ it('imports only a verified handoff item through two isolated continuity stores,
   const workCheck = { action: 'preview-performance-handoff' as const, episodeId: 'new', packet: workPacket };
   expect(await call(receiverSeries, workCheck)).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
   await workRecord(receiverSeries, true, 'work');
+  // Broad work access is not an independently opted-in action-only grant.
+  expect(await call(receiverSeries, onlyActionPacket)).toMatchObject({ packet: null, blocked: ['private-stride'] });
   expect(await call(receiverSeries, workCheck)).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
   await workRecord(receiverSeries, true);
   // The separate full approval still works, then withdrawing it leaves only

@@ -83,8 +83,12 @@ function handoffRecipients(episodes: readonly Episode[], source: string) {
   const recipients = episodes.filter(episode => episode.episodeId !== source);
   const counts = new Map<string, number>();
   for (const episode of recipients) counts.set(episode.label, (counts.get(episode.label) ?? 0) + 1);
-  return recipients.map(episode => ({ episodeId: episode.episodeId,
-    label: (counts.get(episode.label) ?? 0) > 1 ? episode.label + ' · 制作顺序 ' + episode.productionOrder : episode.label }));
+  const ordered = (episode: Episode) => episode.label + ' · 制作顺序 ' + episode.productionOrder;
+  const labels = recipients.map(row => (counts.get(row.label) ?? 0) > 1 ? ordered(row) : row.label);
+  // An actual title can itself look like a disambiguated one. In this
+  // case a unique final production order for every recipient avoids chains.
+  const collision = new Set(labels).size !== labels.length;
+  return recipients.map((row, i) => ({ episodeId: row.episodeId, label: collision ? ordered(row) : labels[i]! }));
 }
 
 
@@ -811,9 +815,12 @@ export function createDesktopAutomationSeries(options: {
       const prior = series.episodes.find(item => item.episodeId === command.episode.episodeId);
       if (prior && (workbench || prior.projectId !== command.episode.projectId)) return reject('An episode keeps its original native project identity.');
       if (series.episodes.some(item => item.episodeId !== command.episode.episodeId &&
-        (item.projectId === command.episode.projectId || samePath(item.projectRoot, verified.root) ||
-          item.productionOrder === command.episode.productionOrder))) {
-        return reject('Episode project identity, directory and production order must be unique in a series.');
+        (item.projectId === command.episode.projectId || samePath(item.projectRoot, verified.root)))) {
+        return reject('这个工程或目录已关联系列中的其他作品。');
+      }
+      if (series.episodes.some(item => item.episodeId !== command.episode.episodeId &&
+          item.productionOrder === command.episode.productionOrder)) {
+        return reject('制作顺序 ' + command.episode.productionOrder + ' 已占用，请换一个顺序。');
       }
       series.episodes = series.episodes.filter(item => item !== prior);
       series.episodes.push({ ...command.episode, projectRoot: verified.root });

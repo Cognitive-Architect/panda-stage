@@ -11,7 +11,7 @@ import type { FeedbackDraftState } from './ProductionFeedbackDraft';
 import { ProductionFeedbackComparison } from './ProductionFeedbackComparison';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
 import type { DesktopSeriesCommand, SeriesRecommendationIntent, SeriesRecommendationEcho, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
@@ -49,7 +49,9 @@ function LinkCurrentWork({ editor, name, dirty, seriesChoices, busy, setBusy, on
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
   const clock = (value: string) => !!value.trim() && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
-  const ready = !dirty && !busy && !!series.trim() && clock(order) && clock(start) && clock(end) && Number(start) < Number(end);
+  const timeError = useId();
+  const reversed = clock(start) && clock(end) && Number(start) >= Number(end);
+  const ready = !dirty && !busy && !!series.trim() && clock(order) && clock(start) && clock(end) && !reversed;
   async function link() {
     if (!ready) return;
     setBusy(true); onError('');
@@ -70,7 +72,9 @@ function LinkCurrentWork({ editor, name, dirty, seriesChoices, busy, setBusy, on
       <datalist id="performance-series-choices">{seriesChoices.map(row => <option key={row.seriesId} value={row.seriesId}/>)}</datalist>
       <label>制作顺序<input type="number" min={0} step={1} value={order} disabled={busy} onChange={event => setOrder(event.target.value)}/></label>
       <label>故事时间起<input type="number" min={0} step={1} value={start} disabled={busy} onChange={event => setStart(event.target.value)}/></label>
-      <label>故事时间止（不含）<input type="number" min={1} step={1} value={end} disabled={busy} onChange={event => setEnd(event.target.value)}/></label>
+      <label>故事时间止（不含）<input type="number" min={1} step={1} value={end} disabled={busy}
+        aria-invalid={reversed || undefined} aria-describedby={reversed ? timeError : undefined} onChange={event => setEnd(event.target.value)}/>
+        {reversed && <small id={timeError} role="alert">结束时间须晚于开始时间</small>}</label>
       <Button disabled={!ready} onClick={() => void link()}>关联当前已保存作品</Button>
     </div>
   </section>;
