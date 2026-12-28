@@ -179,7 +179,7 @@ interface DialogueBatchPasteProps {
 }
 
 export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const currentShotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const sessionKey = dialogueDraftIdentityKey({

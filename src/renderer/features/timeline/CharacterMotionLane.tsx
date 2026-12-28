@@ -544,7 +544,7 @@ export function CharacterMotionLane({
   authoringSuspended = false,
 }: CharacterMotionLaneProps): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const instanceId = editorProjectStore.getProjectInstanceId();

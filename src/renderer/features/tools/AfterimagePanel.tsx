@@ -194,7 +194,7 @@ export function AfterimagePanel({
   onCancel, targetLayerId, initialTimeMs, suspended, onPreview, onInvalidatePreview, onApplied,
 }: AfterimagePanelProps): React.JSX.Element {
   useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);

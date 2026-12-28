@@ -22,7 +22,7 @@ const GraphicTargetContext = createContext<{
 }>({ setFixed: () => {}, getFixedVersion: () => 0 });
 
 export function GraphicFrameTargetProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const fixedVersion = useRef(0);

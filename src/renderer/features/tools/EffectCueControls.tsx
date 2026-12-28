@@ -85,7 +85,7 @@ function ContactSoundPicker({ project, clip, apply }: { project: Project; clip: 
 
 export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?: (project: Project, timeMs: number) => void }) {
   const { currentTimeMs } = useTimelineUi();
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const [markerName, setMarkerName] = useState('');
   const [driverKey, setDriverKey] = useState('');
   const [error, setError] = useState('');

@@ -184,7 +184,7 @@ export function DialogueInspector({
   const propertiesPresentation = presentation === 'properties';
   const landscapePresentation = presentation === 'landscape';
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const currentShotId = useSyncExternalStore(

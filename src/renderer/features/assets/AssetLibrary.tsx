@@ -219,7 +219,7 @@ export function AssetLibrary({
   onGraphicCharacterCreated,
 }: AssetLibraryProps): React.JSX.Element {
   const liveSnapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );

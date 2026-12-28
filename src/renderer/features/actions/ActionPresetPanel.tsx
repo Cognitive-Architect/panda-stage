@@ -60,7 +60,7 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
   const [resourceKind, setResourceKind] = useState<'built-in'|'motion'|'segment'|'recipe'>('built-in');
   const [staggerMsInput, setStaggerMsInput] = useState<string | null>(null);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );

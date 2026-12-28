@@ -151,7 +151,7 @@ export function ShotLayerListPanel({
   onFocusParentBinding,
 }: ShotLayerListPanelProps = {}): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const shotId = useSyncExternalStore(

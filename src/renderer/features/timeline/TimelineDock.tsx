@@ -193,7 +193,7 @@ export function TimelineDock({
     shotStore.getCurrentShotId,
   );
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const selectedLayerId = useSyncExternalStore(

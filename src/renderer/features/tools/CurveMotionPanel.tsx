@@ -345,7 +345,7 @@ export function CurveMotionPanel({
   onStageDraft, targetLayerId, initialTimeMs, suspended = false, onPreview, onApplied,
 }: CurveMotionPanelProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);

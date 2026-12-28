@@ -486,7 +486,7 @@ export function CanvasStage({
     }
   }, []);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const projectInstanceId = editorProjectStore.getProjectInstanceId();

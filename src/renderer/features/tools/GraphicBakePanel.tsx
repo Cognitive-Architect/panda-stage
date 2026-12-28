@@ -142,7 +142,7 @@ function useFormToolGuide(
 
 export function GraphicBakePanel({ mode, ...props }: DynamicToolDraftProps & { mode: GraphicBakeMode }) {
   const { targetLayerId, initialTimeMs, onCancel, onInvalidatePreview } = props;
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const selection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const layerId = targetLayerId ?? selection;

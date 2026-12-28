@@ -844,6 +844,8 @@ export class EditorShellSession {
   }
 
   private async flushAutosave(): Promise<void> {
+    // A session transition can precede the React effect that queues autosave.
+    if (this.store.flushPresentation()) await this.syncAutosave(this.store.getSnapshot());
     await this.autosaveUpdateQueue;
     const failure = this.autosaveUpdateFailure;
     this.autosaveUpdateFailure = null;
@@ -968,7 +970,7 @@ export function EditorShell(): React.JSX.Element {
     setPanelVisibility(current => current[panel] === visible ? current : { ...current, [panel]: visible });
   }, [clearCreativeStagePick]);
   const projectSnapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const openInstanceId = editorProjectStore.getProjectInstanceId();

@@ -422,7 +422,7 @@ function clampStagePoint(point: Point): Point {
 export function GridArrayPanel({
   onCancel, onPreview, onApplied, onStageDraft, targetLayerId, initialTimeMs = 0, suspended = false,
 }: GridArrayPanelProps): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const selectedLayerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const targetState = useMemo(() => resolveGridArrayTarget(snapshot, shotId, targetLayerId ?? selectedLayerId),

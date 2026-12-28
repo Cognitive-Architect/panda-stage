@@ -38,7 +38,7 @@ export function ImpactReworkControls(props: Props) {
 }
 
 function ImpactReworkSession({ entry, visible, onPreview }: Props) {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getEditingSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getEditingSnapshot);
   const [locator, setLocator] = useState(entry.locator);
   const [mode, setMode] = useState<ImpactReworkEdit['kind']>(entry.sounds.length ? 'sound' : 'slap');
   const [choices, setChoices] = useState({ clip: '', audio: '', hand: '', cue: '', table: '', cup: '' });

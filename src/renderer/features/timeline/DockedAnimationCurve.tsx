@@ -6,7 +6,7 @@ import type { AnimationCurveDraft } from './AnimationCurveDraft';
 import { AnimationCurvePanel, hasAnimationCurveTracks } from './AnimationCurvePanel';
 
 export function DockedAnimationCurve({ onDraft }: { onDraft(draft: AnimationCurveDraft | null): void }) {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const shot = snapshot?.project.shots.find(({ id }) => id === shotId);

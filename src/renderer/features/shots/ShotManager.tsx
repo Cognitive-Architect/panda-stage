@@ -119,7 +119,7 @@ export function ShotManager({
     shotStore.getCurrentShotId,
   );
   const projectInstanceId = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getProjectInstanceId,
     editorProjectStore.getProjectInstanceId,
   );

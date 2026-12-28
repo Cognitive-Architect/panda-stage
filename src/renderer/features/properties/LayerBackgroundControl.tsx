@@ -279,7 +279,7 @@ export function LayerBackgroundControl({
 }: LayerBackgroundControlProps = {}): React.JSX.Element {
   const docked = useContext(InspectorNumericFields);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const currentShotId = useSyncExternalStore(

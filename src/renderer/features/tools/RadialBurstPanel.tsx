@@ -292,7 +292,7 @@ export function RadialBurstPanel({
   onCancel, targetLayerId, initialTimeMs, suspended, onPreview, onInvalidatePreview, onApplied, onPickStage, onDynamicGuideChange,
 }: RadialBurstPanelProps): React.JSX.Element {
   useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);

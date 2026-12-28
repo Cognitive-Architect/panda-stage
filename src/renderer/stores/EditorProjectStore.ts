@@ -96,6 +96,9 @@ export class EditorProjectStore {
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
   private assetDeletion: { readonly assetIds: ReadonlySet<string>; readonly primaryId: string } | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly views = new Set<Listener>();
+  private coalesceViews = false;
+  private presentationTimer?: number;
   private readonly changeListeners = new Set<ChangeListener>();
   private publishedSnapshot: EditorProjectSnapshot | null = null;
   private publishedInstanceId: number | null = null;
@@ -130,14 +133,14 @@ export class EditorProjectStore {
     if (!this.requireSnapshot().project.compositions?.some(item => item.id === definitionId)) throw new Error('找不到合成。');
     const scope = { definitionId, editShotId: crypto.randomUUID() };
     this.compositionScopes.push(scope);
-    for (const listener of this.listeners) listener();
+    this.notifyListeners();
     return scope.editShotId;
   }
 
   exitComposition() {
     this.compositionScopes.pop();
     this.compositionViewCache = null;
-    for (const listener of this.listeners) listener();
+    this.notifyListeners();
   }
 
   private unwrapCompositionEdit(current: Project, view: Project): Project {
@@ -181,6 +184,47 @@ export class EditorProjectStore {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  /** Only React views opt in. Selection, transactions and change subscribers stay synchronous. */
+  readonly subscribePresentation = (listener: Listener): (() => void) => {
+    this.views.add(listener);
+    return () => this.views.delete(listener);
+  };
+
+  runCoalescedPresentation<T>(edit: () => T): T {
+    const previous = this.coalesceViews;
+    this.coalesceViews = true;
+    try {
+      return edit();
+    } finally {
+      this.coalesceViews = previous;
+    }
+  }
+
+  private notifyListeners(): void {
+    for (const listener of this.listeners) listener();
+    if (!this.coalesceViews || typeof window === 'undefined' || window.document.hidden) {
+      this.present();
+    } else if (this.views.size && this.presentationTimer === undefined) {
+      // A frame can fire before even the next IPC turn. Bound the delay from
+      // the first write so a continuous stream cannot postpone views forever.
+      this.presentationTimer = window.setTimeout(this.flushPresentation, 80);
+    }
+  }
+
+  readonly flushPresentation = (): boolean => {
+    if (this.presentationTimer === undefined) return false;
+    this.present();
+    return true;
+  };
+
+  private present(): void {
+    if (this.presentationTimer !== undefined) {
+      window.clearTimeout(this.presentationTimer);
+      this.presentationTimer = undefined;
+    }
+    for (const listener of this.views) listener();
+  }
 
   /** Scoped consumers can ignore unaffected Project edits without another store. */
   readonly subscribeChanges = (listener: ChangeListener): (() => void) => {
@@ -797,7 +841,7 @@ export class EditorProjectStore {
       );
       for (const listener of this.changeListeners) listener(change);
     }
-    for (const listener of this.listeners) listener();
+    this.notifyListeners();
   }
 }
 

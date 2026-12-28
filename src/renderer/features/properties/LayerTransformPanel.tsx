@@ -246,7 +246,7 @@ export function useLayerTransformController({
   const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
   const positionPreviewStart = useRef<{ previous: Point; session: NonNullable<ReturnType<typeof positionAuthoringSessionStore.getActiveSessionHandle>> } | null>(null);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const shotId = useSyncExternalStore(

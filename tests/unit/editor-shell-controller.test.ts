@@ -376,6 +376,26 @@ describe('EditorShell ProjectSessionController ownership', () => {
     expect(harness.createController).toHaveBeenCalledTimes(1);
   });
 
+  it('sends the last coalesced edit to autosave before closing without a React effect', async () => {
+    const { session, store, controller, update } = createHarness();
+    const project = migrateProject(exampleProject);
+    store.open('D:/projects/shell.pandastage', project);
+    const off = store.subscribePresentation(vi.fn());
+    vi.stubGlobal('window', { document: { hidden: false }, setTimeout, clearTimeout });
+    try {
+      store.runCoalescedPresentation(() => store.updateProject({ ...project, name: 'Last edit' }));
+      await session.closeProject();
+      expect(update).toHaveBeenCalledWith(expect.objectContaining({
+        revision: 1, dirty: true, project: expect.objectContaining({ name: 'Last edit' }),
+      }));
+      expect(update).toHaveBeenCalledBefore(controller.closeProject);
+    } finally {
+      off();
+      store.flushPresentation();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('routes the in-app close through the same single controller', async () => {
     const harness = createHarness();
     harness.store.open(
