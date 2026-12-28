@@ -30,7 +30,7 @@ import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../.
 import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
-import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
+import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialKnowledgeAt, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
@@ -780,6 +780,11 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       if (!sequence) return fail('NOT_FOUND', '找不到线索的作品序列。');
       if (action.kind === 'list') return { ok: true, data: { clues: (sequence.reveals ?? []).map(row => ({
         id: row.id, name: row.name, audienceTargetMs: row.audienceTargetMs })), revision: current.revision } };
+      if (action.kind === 'knowledge-at') {
+        const { clueId, characterId, occurrenceId, atMs } = action;
+        const result = inspectEditorialKnowledgeAt(current.project, sequenceId, { clueId, characterId, occurrenceId, atMs });
+        return { ok: true, data: { ...result, revision: current.revision, changed: false } };
+      }
       if (action.kind === 'inspect') {
         const data = inspectEditorialReveal(current.project, sequenceId, action.clueId);
         const evidence = action.evidenceId ? data.evidence.find(row => row.id === action.evidenceId)?.resolution : undefined;

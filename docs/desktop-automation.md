@@ -1050,7 +1050,7 @@ Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three
 
 ### 线索知情／揭晓（M35）
 
-`editorial.reveal` 使用同一工程的 `session`、`expectedRevision`、`sequenceId` 与 `action`。支持 `list`，`save { clue }`，`inspect { clueId, audition?: "earliest" | "target" }`，以及 `move { clueId, audienceTargetMs, standaloneSoundClipId? }`。工作台入口在「作品序列 → 线索：人物知情与观众揭晓」。
+`editorial.reveal` 使用同一工程的 `session`、`expectedRevision`、`sequenceId` 与 `action`。支持 `list`，`save { clue }`，`inspect { clueId, audition?: "earliest" | "target" }`，以及 `move { clueId, audienceTargetMs, standaloneSoundClipId? }`。工作台入口在「作品序列 → 线索：人物知情与观众揭晓」。 knowledge-at {clueId,characterId,occurrenceId,atMs} 是独立的试演简报，只查看已选工程、序列、同一精确引用内截至作品播放时点的明确作者知情状态/依据位置；不返回未来/其它人物/叙述者/全文说明，不推定剧情钟、真实知情或跨镜连续性，冲突/无可靠证据即未知。GUI 先选线索再进入「试演时点知情」，不显示导演完整线索，不写旧镜头或自动安排站位视线。
 
 `move-visual { clueId, evidenceId, audienceTargetMs, previewOnly?: true }` 仅接受明确登记为观众依据的独立显示事件起点。先试播再采用，只为同一正向普通出镜建立可编辑演法，返回作品时钟的首个原生显示开关画格（`firstGateFrame` / `firstGateFrameMs`）。这不证明素材落在画内、像素不透明或未被遮挡，需试播核对；人物表演、知情时间、声音及其他出镜不变。整身画稿里的手、遮罩、联动、过渡及无法独立验证的来源不自动改，沿用剪辑或人工处理。
 

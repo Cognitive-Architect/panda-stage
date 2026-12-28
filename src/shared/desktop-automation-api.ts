@@ -1085,6 +1085,7 @@ const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial
   expectedRevision: TimeMsSchema, sequenceId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list') }),
     z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional(), evidenceId: z.uuid().optional() }).refine(row => !row.audition || !row.evidenceId),
+    z.strictObject({ kind: z.literal('knowledge-at'), clueId: z.uuid(), characterId: z.uuid(), occurrenceId: z.uuid(), atMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('save'), clue: EditorialRevealSchema }),
     z.strictObject({ kind: z.literal('order-plan'), selection: EditorialRevealOrderSelectionSchema, previewInEditor: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('order-apply'), selection: EditorialRevealOrderSelectionSchema, expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
