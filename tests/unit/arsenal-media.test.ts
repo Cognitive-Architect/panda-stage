@@ -25,7 +25,7 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
   }] });
   let mediaDetached = true;
   const library = vi.fn(async (request: ResourceLibraryNativeRequest) => {
-    if (request.kind === 'media-import' && request.sourceVersion === 'v2') return {
+    if (request.kind === 'media-import' && request.sourceVersion === pinned('v2')) return {
       status: 'media-import', result: { ok: true, status: 'completed', project, projectChanged: false, baseRevision: 0, savedRevision: 0,
         results: [{ status: 'duplicate', duplicateOfAssetId: audioId, sourceName: '叫卖.wav' }] },
     };
@@ -43,8 +43,8 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     if (op.kind === 'shelf' && op.action.type === 'material-attach') { mediaDetached = false; return { status: 'fla-symbols', result: { kind: 'material-links', materials: [] } }; }
     if (op.kind === 'shelf' && op.action.type === 'material-links') return { status: 'fla-symbols', result: { kind: 'material-links', materials: [{ relativePath: '夜市/风车.fla', sourceVersion: 'v3', kind: 'source', detached: mediaDetached, comparisons: [] }] } };
     if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
-      ...(op.relativePath === sound.relativePath ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
-          previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
+      ...(op.relativePath === sound.relativePath ? { audioSourceVersion: pinned(op.sourceVersion), audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
+          previewRange: op.auditionRange ? { startMs: 22000, endMs: 22750 } : { startMs: 0, endMs: 20000 } }
          : { videoSourceVersion: pinned(op.relativePath === video.relativePath ? video.sourceVersion : movie.sourceVersion),
             hasAudio: op.relativePath === movie.relativePath, ...(op.relativePath === video.relativePath && { playCount: 3 }), pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
             ...(op.motion ? { motionBase64: 'AQID', motionMimeType: 'video/webm', motionDurationMs: 500 } : {}) }) } };
@@ -146,23 +146,25 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     await act(async () => button('选段').click());
     await change('开始秒数', '22');
     await change('结束秒数', '24');
+    expect(button('试听')).toBeUndefined();
+    expect(button('导入原声')).toBeUndefined();
     await act(async () => button('预览选段').click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
-      kind: 'media-preview', ...sound, auditionRange: { startMs: 22000, endMs: 24000 },
+      kind: 'media-preview', ...sound, verifyAudio: true, auditionRange: { startMs: 22000, endMs: 24000 },
     } });
-    expect(host.textContent).toContain('22–23 秒');
+    expect(host.textContent).toContain('22–22.75 秒');
     await act(async () => button('导入原声').click());
-    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...sound, scope: expect.any(Object) });
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...sound, sourceVersion: pinned(sound.sourceVersion), scope: expect.any(Object) });
     const clips = () => editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips;
     expect(clips()).toHaveLength(0);
     await act(async () => button('放入音效').click());
-    expect(clips()).toMatchObject([{ role: 'sfx', assetId: audioId, startMs: 0, endMs: 1000, offsetMs: 22000 }]);
+    expect(clips()).toMatchObject([{ role: 'sfx', assetId: audioId, startMs: 0, endMs: 750, offsetMs: 22000 }]);
     expect(editorProjectStore.undo()).toBe(true);
     expect(clips()).toHaveLength(0);
     expect(editorProjectStore.getSnapshot()!.project.assets.some(a => a.id === audioId)).toBe(true);
     timelineUiStore.seek(2500, 3000);
-    await act(async () => button('放入音效').click());
-    expect(clips()).toMatchObject([{ startMs: 2500, endMs: 3000, offsetMs: 22000 }]);
+    await act(async () => button('放入配乐').click());
+    expect(clips()).toMatchObject([{ role: 'bgm', startMs: 2500, endMs: 3000, offsetMs: 22000 }]);
     expect(host.textContent).toContain('已放入 0.5 秒');
     expect(editorProjectStore.undo()).toBe(true);
     timelineUiStore.seek(3000, 3000);
@@ -228,7 +230,7 @@ it('awaits a separate explicit cloud retrieval click while ordinary media stays 
     await act(async () => button('云端乙.wav').click());
     expect(invoke.mock.calls.map(([op]) => op.kind)).toEqual(['media']);
     await act(async () => button('已到.wav').click());
-    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: local.relativePath, sourceVersion: local.sourceVersion });
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: local.relativePath, sourceVersion: local.sourceVersion, verifyAudio: true });
     await act(async () => button('云端甲.wav').click());
     expect(button('取回云端素材')).toBeTruthy();
     expect(invoke.mock.calls.filter(([op]) => op.kind === 'retrieve-source')).toHaveLength(0);
@@ -236,7 +238,7 @@ it('awaits a separate explicit cloud retrieval click while ordinary media stays 
     expect(invoke.mock.calls.filter(([op]) => op.kind === 'retrieve-source')).toEqual([[{
       kind: 'retrieve-source', relativePath: a.relativePath, sourceVersion: a.sourceVersion,
     }]]);
-    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: a.relativePath, sourceVersion: 'v3' });
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: a.relativePath, sourceVersion: 'v3', verifyAudio: true });
     await act(async () => button('云端乙.wav').click());
     expect(invoke.mock.calls.filter(([op]) => op.kind === 'retrieve-source')).toHaveLength(1);
   } finally {

@@ -836,9 +836,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader, mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
-  if (command.candidates.some(item => item.verifyVideo) && (command.candidates.length !== 1 ||
+  if (command.candidates.some(item => item.verifyVideo || item.verifyAudio) && (command.candidates.length !== 1 ||
+      (command.candidates[0]?.verifyVideo && command.candidates[0]?.verifyAudio) ||
       command.mode === 'retrieve' || command.mode === 'select' || !command.candidates[0]?.expectedSource)) {
-    return { ok: false, code: 'INVALID_REQUEST', message: 'Verify only one explicitly selected video preview.' };
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Verify only one explicitly selected media preview.' };
   }
   if (command.mode === 'retrieve' && (command.candidates.length !== 1 || !command.candidates[0]?.expectedSource ||
       Object.keys(command.candidates[0]).some(key => !['root', 'relativePath', 'expectedSource'].includes(key)))) {
@@ -855,13 +856,15 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       let resolvedSource = false;
       try {
         if (command.mode === 'retrieve') return await retrieveLibrarySource(candidate, hashes, signal, mayPreview);
-        const expected = candidate.verifyVideo && candidate.expectedSource ? splitSelectedSourceVersion(candidate.expectedSource) : undefined;
+        const verify = candidate.verifyVideo || candidate.verifyAudio;
+        const expected = verify && candidate.expectedSource ? splitSelectedSourceVersion(candidate.expectedSource) : undefined;
         const resolved = await resolveLibrarySource(expected ? { ...candidate, expectedSource: expected.metadata } : candidate,
-          command.mode === 'select' || !!candidate.verifyVideo, hashes, signal, mayPreview);
+          command.mode === 'select' || !!verify, hashes, signal, mayPreview);
         if (resolved.reason) {
           return { ...candidate, status: 'unavailable', reason: resolved.reason };
         }
         const { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage } = resolved;
+        if (candidate.verifyAudio && kind !== 'audio') return { ...candidate, status: 'unavailable', reason: 'EXPECTED_AUDIO' };
         if (candidate.verifyVideo && kind !== 'video') return { ...candidate, status: 'unavailable', reason: 'EXPECTED_VIDEO_REFERENCE' };
         if (expected?.digest && splitSelectedSourceVersion(selectedVersion).digest !== expected.digest)
           return { ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' };
@@ -873,7 +876,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           if (!(await matchesLibraryVersion(source, sourceVersion, signal))) {
             throw new SelectedSourceChangedError();
           }
-          if (candidate.verifyVideo) {
+          if (verify) {
             if (mayPreview && !mayPreview(source)) throw Object.assign(Error('Preview disabled.'), { code: 'AGENT_PREVIEW_DISABLED' });
             await hashes.hashFile(source, signal, selectedVersion);
           }
@@ -1046,7 +1049,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           let audioBase64: string | undefined;
           let previewRange: ReferenceMediaRange | undefined;
           const window = candidate.auditionRange;
-          if (!window && size > 0 && size <= MAX_AUDIO_PREVIEW_BYTES) {
+          if (!candidate.verifyAudio && !window && size > 0 && size <= MAX_AUDIO_PREVIEW_BYTES) {
             const file = await open(source, 'r');
             try {
               if (selectedSourceVersion(await file.stat({ bigint: true })) !== sourceVersion) {
@@ -1083,6 +1086,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           await assertSameSource();
           return { ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only',
             mimeType: previewRange ? 'audio/wav' : mime, ...(previewRange ? { previewRange, sourceMimeType: mime } : {}),
+            ...(candidate.verifyAudio && audioBase64 && previewRange ? { audioSourceVersion: selectedVersion } : {}),
             durationMs, audioBase64, ...(audioBase64 ? {} : {
               reason: window || audioProbe?.writeAudioAudition ? 'AUDIO_PREVIEW_UNAVAILABLE' : 'AUDIO_PREVIEW_SIZE_LIMIT' }),
             capability: { image: 'unsupported', audio: 'supported', flaContents: 'unsupported',
@@ -1139,19 +1143,21 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       }
       i++;
     }
-    // Recheck the whole page when the last decoder finishes. A director can
-    // disable previews while another item in this request is still rendering.
-    return { ok: true, data: { results: results.map((row, i) => {
-      const source = checkedSources[i];
-      if (source && mayPreview && !mayPreview(source)) {
-        const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
-        return { ...denied, levels: previewLevels(denied) };
-      }
-      const recovery = 'reason' in row && previewRecovery(row.reason, command.candidates[i]!, command.mode);
-      return { ...row, ...(recovery && { recovery }), levels: previewLevels(row) };
-    }) } };
   } finally {
     const directory = await scratch?.catch(() => undefined);
     if (directory) await rm(directory, { force: true, recursive: true });
   }
+  // Recheck the whole page at delivery, after every asynchronous decoder and
+  // scratch cleanup has settled. Revocation or cancellation must not disclose
+  // already-prepared media or its selected import command.
+  signal.throwIfAborted();
+  return { ok: true, data: { results: results.map((row, i) => {
+    const source = checkedSources[i];
+    if (source && mayPreview && !mayPreview(source)) {
+      const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
+      return { ...denied, levels: previewLevels(denied) };
+    }
+    const recovery = 'reason' in row && previewRecovery(row.reason, command.candidates[i]!, command.mode);
+    return { ...row, ...(recovery && { recovery }), levels: previewLevels(row) };
+  }) } };
 }

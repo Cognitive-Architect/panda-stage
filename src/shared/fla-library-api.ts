@@ -172,6 +172,7 @@ export const LibraryVideoEvidenceSchema = z.strictObject({
     greenDominantOpaque: z.int().nonnegative() }).optional(),
 });
 export const LibraryMediaPreview = z.object({
+  audioSourceVersion: z.string().min(1).max(256).optional(),
   videoSourceVersion: z.string().min(1).max(256).optional(), videoEvidence: LibraryVideoEvidenceSchema.optional(),
   animatedImage: z.enum(['apng', 'webp']).optional(),
   playCount: z.int().nonnegative().optional(),
@@ -192,7 +193,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
-  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), verifyAudio: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),

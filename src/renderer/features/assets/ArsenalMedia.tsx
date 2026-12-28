@@ -30,17 +30,18 @@ export type MediaControls = ImportScope & { invoke(operation: FlaLibraryOperatio
 export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, animatedImage, hasAudio, wholeSvg, locked, onBusy }: ImportScope & {
   selection: Selection; audioRange?: ReferenceMediaRange; timedVideo?: boolean; animatedImage?: boolean; hasAudio?: boolean; wholeSvg?: boolean;
 }) {
-  const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio' }>();
+  const [adopted, setAdopted] = useState<{ id: string; instance: number; kind: 'image' | 'audio'; sha256?: string }>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const pending = useRef(false);
-  function place() {
+  function place(role: 'sfx' | 'bgm' = 'sfx') {
     if (!adopted || locked) return;
     setError('');
     setMessage('');
     const current = editorProjectStore.getSnapshot();
     if (!current || adopted.instance !== editorProjectStore.getProjectInstanceId() ||
-        !current.project.assets.some(item => item.id === adopted.id && item.kind === adopted.kind)) {
+        !current.project.assets.some(item => item.id === adopted.id && item.kind === adopted.kind &&
+          (!adopted.sha256 || item.sha256 === adopted.sha256))) {
       setAdopted(undefined);
       setError('素材已变化，请重新导入。');
       return;
@@ -51,7 +52,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, an
     try {
       if (adopted.kind === 'audio') {
         if (startMs >= shot.durationMs) { setError('播放头已在镜头末尾，请往前移。'); return; }
-        const id = audioClipStore.create(adopted.id, 'sfx', startMs, audioRange ? {
+        const id = audioClipStore.create(adopted.id, role, startMs, audioRange ? {
           offsetMs: audioRange.startMs, endMs: startMs + audioRange.endMs - audioRange.startMs,
         } : undefined);
         const clip = editorProjectStore.getSnapshot()?.project.shots.find(row => row.id === shot.id)
@@ -89,7 +90,7 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, an
         const id = result.asset?.id ?? result.duplicateOfAssetId;
         const asset = editorProjectStore.getSnapshot()?.project.assets.find(row => row.id === id);
         if (asset?.kind === 'audio' || asset?.kind === 'image') {
-          setAdopted({ id: asset.id, instance: openInstanceId, kind: asset.kind });
+          setAdopted({ id: asset.id, instance: openInstanceId, kind: asset.kind, sha256: asset.sha256 });
         }
         setMessage(result.status === 'imported' ? '已导入' : '工程中已有');
       } else if (response.result.ok && response.result.status === 'cancelled') setMessage('');
@@ -100,8 +101,9 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, an
     } finally { pending.current = false; onBusy(false); }
   }
   return <>
-    {adopted ? <Button disabled={locked} onClick={place} title={adopted.kind === 'audio' ? '从播放头放入当前镜头' : '从镜头开头居中显示'}>
+    {adopted ? <><Button disabled={locked} onClick={() => place()} title={adopted.kind === 'audio' ? '从播放头放入当前镜头' : '从镜头开头居中显示'}>
       {adopted.kind === 'audio' ? '放入音效' : '放入镜头'}</Button>
+      {adopted.kind === 'audio' && <Button variant="secondary" disabled={locked} onClick={() => place('bgm')}>放入配乐</Button>}</>
       : animatedImage ? <Button disabled={locked} variant="secondary" onClick={() => void adopt('save')}>存为动画</Button>
       : <Button disabled={locked} variant={timedVideo || wholeSvg ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
           onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : wholeSvg ? '导入整图' : '导入素材'}</Button>}
@@ -225,7 +227,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
     setError('');
     setPreview(undefined);
     void invoke({ kind: 'media-preview', relativePath, sourceVersion,
-      ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}), ...(kind === 'video' ? { verifyVideo: true } : {}) })
+      ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}), ...(kind === 'video' ? { verifyVideo: true } : kind === 'audio' ? { verifyAudio: true } : {}) })
       .then(value => {
         if (gone) return;
         if (value?.kind !== 'media-preview') { setError('请重新选择素材。'); return; }
@@ -241,8 +243,8 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       {error || (preview ? '未能读取可见栅格图层' : '正在读取图层')}</span></div>;
   }
   return <section className="arsenal-clip" aria-label="影音预览">
-    {preview?.audioBase64 && preview.mimeType
-      ? <Sound item={item} data={preview.audioBase64} mimeType={preview.mimeType} />
+    {previewKey === requestedKey && !changed && preview?.audioBase64 && preview.mimeType
+      ? <Sound key={requestedKey} item={{ ...item, sourceVersion: preview.audioSourceVersion ?? sourceVersion }} data={preview.audioBase64} mimeType={preview.mimeType} />
       : <div className="fla-symbol-image arsenal-film" title={leaf(relativePath)}>
         {preview?.pngBase64 ? <MotionPreview key={JSON.stringify(range)} item={item} preview={preview} range={range}
           invoke={invoke} locked={scope.locked || changed || previewKey !== requestedKey} />
@@ -257,6 +259,8 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
         preview?.playCount != null && (preview.playCount === 0 ? '循环' : '播放 ' + preview.playCount + ' 次'),
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
+    {kind === 'audio' && previewKey === requestedKey && preview?.audioSourceVersion && preview.previewRange &&
+      <small>使用试听区间 {preview.previewRange.startMs / 1000}–{preview.previewRange.endMs / 1000} 秒 · 使用许可由创作者核对</small>}
     {kind === 'video' && previewKey === requestedKey && preview?.videoEvidence && <small>
       原片 {preview.videoEvidence.range.startMs.toFixed(1)}–{preview.videoEvidence.range.endMs.toFixed(1)} ms
       {preview.videoEvidence.sample && (' · 首个可见画格：透明/半透明 ' +
@@ -282,10 +286,12 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
       </span>}
       {changed ? <Button variant="secondary" disabled={!draft || scope.locked}
         title={draft ? undefined : '结束时间需晚于开始时间，单段最长 60 秒'} onClick={() => setRange(draft)}>预览选段</Button>
-        : preview && previewKey === requestedKey && (kind !== 'video' || !!preview.videoSourceVersion) && <AdoptMedia key={JSON.stringify(range)} {...scope} audioRange={kind === 'audio' ? range : undefined}
+        : preview && previewKey === requestedKey && (kind !== 'video' || !!preview.videoSourceVersion) &&
+          (kind !== 'audio' || (!!preview.audioSourceVersion && !!preview.previewRange && !!preview.audioBase64)) &&
+          <AdoptMedia key={JSON.stringify([range, preview.audioSourceVersion, preview.previewRange])} {...scope} audioRange={kind === 'audio' ? preview.previewRange : undefined}
           timedVideo={kind === 'video' && Boolean(preview.frameCount)} hasAudio={preview.hasAudio}
           animatedImage={!!preview.animatedImage}
-          selection={{ relativePath, sourceVersion: preview.videoSourceVersion ?? sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
+          selection={{ relativePath, sourceVersion: preview.videoSourceVersion ?? preview.audioSourceVersion ?? sourceVersion, ...(kind === 'video' && range ? { referenceRange: range } : {}) }} />}
     </div>
   </section>;
 }
