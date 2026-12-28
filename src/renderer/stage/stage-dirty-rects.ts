@@ -279,7 +279,11 @@ export class StageDirtyRectPainter {
       }
     }
     drawFull();
-    this.previous = next;
+    // A newly cached editor filter settles inside drawFull. Record the
+    // actual finished scene so the first move can reuse it. Backdrop and
+    // other unsupported nodes still fail the same eligibility checks.
+    this.previous = next ?? (allowStaticLabel && layer.name() === 'project-artwork'
+      ? readScene(layer, scope, null, true) : null);
     return { mode: 'full', pixelUpperBound: next ? next.width * next.height : null };
   }
 }

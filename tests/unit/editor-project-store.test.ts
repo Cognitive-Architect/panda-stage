@@ -5,6 +5,51 @@ import exampleProject from '../../demo-project/project-v1.example.json';
 import { buildProject, IDS } from './domain/testProject';
 
 describe('EditorProjectStore', () => {
+  it('gives captures a second quiet frame without delaying a local flush or sliding the deadline', async () => {
+    const store = new EditorProjectStore();
+    const project = migrateProject(exampleProject);
+    store.open('D:/capture.pandastage', project);
+    const view = vi.fn();
+    const off = store.subscribePresentation(view);
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { document: { hidden: false }, setTimeout, clearTimeout,
+      requestAnimationFrame: (fn: () => void) => setTimeout(fn, 10), cancelAnimationFrame: clearTimeout });
+    const edit = (name: string) => store.runCoalescedPresentation(() => store.updateProject({ ...project, name }));
+    try {
+      edit('one');
+      store.trackSnapshotSync(Promise.resolve());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).not.toHaveBeenCalled();
+      expect(store.getSnapshot()?.project.name).toBe('one');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).toHaveBeenCalledTimes(1);
+      edit('two');
+      store.trackSnapshotSync(Promise.resolve());
+      expect(store.flushPresentation()).toBe(true);
+      expect(view).toHaveBeenCalledTimes(2);
+      for (const name of ['three', 'four', 'five', 'six']) {
+        edit(name);
+        store.trackSnapshotSync(Promise.resolve());
+        await vi.advanceTimersByTimeAsync(20);
+      }
+      expect(view).toHaveBeenCalledTimes(3);
+      expect(store.getSnapshot()?.project.name).toBe('six');
+      edit('plain');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(100);
+      edit('spaced capture');
+      store.trackSnapshotSync(Promise.resolve());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).toHaveBeenCalledTimes(5);
+    } finally {
+      store.flushPresentation();
+      off();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it('exposes the last saved Project snapshot while newer edits remain dirty', () => {
     const store = new EditorProjectStore();
     const formalProject = migrateProject(exampleProject);

@@ -139,7 +139,12 @@ describe('guarded hidden Stage dirty pixels', () => {
     filtered.children.push(effect);
     const painter = new StageDirtyRectPainter();
     const draw = () => painter.drawPreviewScene(scene.layer, 'editor', scene.drawPartial).mode;
-    expect(draw()).toBe('full');
+    // Konva populates the filter cache lazily, inside the first full draw.
+    effect._filterUpToDate = false;
+    expect(painter.drawPreviewScene(scene.layer, 'editor', () => {
+      scene.drawPartial();
+      effect._filterUpToDate = true;
+    }).mode).toBe('full');
     scene.world.children[1]!.move(22);
     expect(draw()).toBe('partial');
     expect(scene.pixels).toEqual(scene.reference());

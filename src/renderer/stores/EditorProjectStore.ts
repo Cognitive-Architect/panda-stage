@@ -82,6 +82,7 @@ interface ActiveEditorProjectOperation {
   committed: boolean;
 }
 
+const PRESENTATION_DEADLINE_MS = 80;
 type Listener = () => void;
 type ChangeListener = (change: EditorProjectChangeSet) => void;
 
@@ -104,7 +105,9 @@ export class EditorProjectStore {
   private presentationTimer?: number;
   private presentationFrame?: number;
   private wroteThisFrame = false;
-  private editFinishedAt = 0;
+  private quietUntil = 0;
+  private lastCaptureAt?: number;
+  private groupCaptures = false;
   private snapshotSync?: Promise<void>;
   private readonly changeListeners = new Set<ChangeListener>();
   private publishedSnapshot: EditorProjectSnapshot | null = null;
@@ -219,7 +222,11 @@ export class EditorProjectStore {
       return edit();
     } finally {
       this.coalesceViews = previous;
-      if (this.presentationTimer !== undefined) this.editFinishedAt = performance.now();
+      if (this.presentationTimer !== undefined) {
+        const now = performance.now();
+        this.quietUntil = now + 16;
+        this.groupCaptures = this.lastCaptureAt === undefined || now - this.lastCaptureAt < PRESENTATION_DEADLINE_MS;
+      }
     }
   }
 
@@ -227,6 +234,11 @@ export class EditorProjectStore {
    * and the original 80 ms deadline can still flush the view immediately. */
   trackSnapshotSync(update: Promise<void>): void {
     if (this.presentationTimer === undefined) return;
+    // Give the first or a closely following capture two quiet frames.
+    // A spaced-out edit keeps the ordinary one-frame wait. Never move
+    // the deadline, or delay the explicit flush on local input.
+    this.lastCaptureAt = performance.now();
+    if (this.groupCaptures) this.quietUntil = this.lastCaptureAt + 32;
     this.snapshotSync = update;
     const settled = () => { if (this.snapshotSync === update) this.snapshotSync = undefined; };
     void update.then(settled, settled);
@@ -241,7 +253,7 @@ export class EditorProjectStore {
       if (this.presentationTimer !== undefined) return;
       // IPC replies may span multiple frames. Present on the first quiet frame,
       // with a non-sliding deadline for continuous writes or a throttled rAF.
-      this.presentationTimer = window.setTimeout(this.flushPresentation, 80);
+      this.presentationTimer = window.setTimeout(this.flushPresentation, PRESENTATION_DEADLINE_MS);
       this.presentationFrame = window.requestAnimationFrame?.(this.afterFrame);
     }
   }
@@ -249,7 +261,7 @@ export class EditorProjectStore {
   private readonly afterFrame = (): void => {
     this.presentationFrame = undefined;
     // A delayed pair of animation callbacks can run almost back-to-back.
-    if (!this.wroteThisFrame && !this.snapshotSync && performance.now() - this.editFinishedAt >= 16) {
+    if (!this.wroteThisFrame && !this.snapshotSync && performance.now() >= this.quietUntil) {
       this.flushPresentation();
       return;
     }
