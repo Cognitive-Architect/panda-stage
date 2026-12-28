@@ -3,6 +3,7 @@ import { IdSchema, NameSchema } from './common';
 import { AssetKeywordsSchema, ImageAssetUsageSchema } from './asset';
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicStructureV1Schema } from './flaGraphicStructure';
+import { FlaGraphicSourceLayerEvidenceSchema } from './flaGraphicSourceEvidence';
 import { ResourceImportProvenanceSchema } from './importProvenance';
 export const ANIMATION_MAX_FRAMES = 256;
 export const FLA_GRAPHIC_MAX_FRAMES = 256;
@@ -376,6 +377,7 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .extend({
     flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
+    sourceLayerEvidence: FlaGraphicSourceLayerEvidenceSchema.optional(),
     sourceFrameLabels: z.array(z.object({
       sourceFrameIndex: z.number().int().nonnegative(),
       text: z.string().trim().min(1).max(120),
@@ -386,6 +388,11 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .strict()
   .superRefine((definition, context) => {
     validateLatestFlaGraphicDefinition(definition, context);
+    if (definition.sourceLayerEvidence && (definition.source.origin === 'native' ||
+        definition.sourceLayerEvidence.rows.some(row => row.startFrame < definition.source.startFrameIndex ||
+          row.endFrameExclusive > definition.source.endFrameIndex + 1))) {
+      context.addIssue({ code: 'custom', path: ['sourceLayerEvidence'], message: 'Imported source evidence must belong to the external Graphic frame range.' });
+    }
     const seen = new Set<number>();
     for (const [index, label] of (definition.sourceFrameLabels ?? []).entries()) {
       if (seen.has(label.sourceFrameIndex) || label.sourceFrameIndex < definition.source.startFrameIndex ||

@@ -1281,6 +1281,7 @@ function independentDefinition(
   const name = uniqueDefinitionName(project, input.name?.trim() || `${definition.name} 副本`);
   const copy = { ...definition, id: input.createId?.() ?? crypto.randomUUID(), name };
   if (definition.source.origin === 'native') return copy;
+  delete copy.sourceLayerEvidence;
 
   // The original owns the FLA and rendered frame media. The private definition
   // plays the same structured parts, registration and timing on every frame.

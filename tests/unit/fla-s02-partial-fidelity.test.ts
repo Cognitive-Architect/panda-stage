@@ -255,6 +255,10 @@ async function setupCommitPipeline(
     sessionId,
     commitUnit,
     getCurrentProject: () => currentProject,
+    replaceCurrentProject: async (next: Project) => {
+      currentRevision++;
+      currentProject = (await projectService.save(projectRoot, next, currentRevision)).project;
+    },
     cleanup: () => {
       partPreviewService.close();
     },
@@ -785,4 +789,75 @@ describe('S02-B (#1299): dynamic complex subtree partial fidelity & time evaluat
       ctx.cleanup();
     }
   });
+});
+
+it('retains direct authored-hidden and local held-start Shape Tween evidence through actual Graphic commit and reopen', async () => {
+  const symbol = '<DOMSymbolItem name="EvidenceCard" symbolType="graphic"><timeline><DOMTimeline name="EvidenceCard"><layers>' +
+    '<DOMLayer name="Hidden drawing" visible="false"><frames><DOMFrame index="0" duration="5"><elements>' +
+    makeRectShapeXml('#ff00ff', 0, 80, 30, 30) + '</elements></DOMFrame></frames></DOMLayer>' +
+    '<DOMLayer name="Incompatible tween"><frames><DOMFrame index="0" duration="4" tweenType="shape"><elements>' +
+    makeRectShapeXml('#ff0000', 60, 0, 30, 30) + '</elements></DOMFrame>' +
+    '<DOMFrame index="4"><elements>' + makeRectShapeXml('#0000ff', 70, 0, 30, 30) +
+    makeRectShapeXml('#0055ff', 100, 0, 20, 20) + '</elements></DOMFrame></frames></DOMLayer>' +
+    '<DOMLayer name="Healthy"><frames><DOMFrame index="0" duration="5"><elements>' +
+    makeRectShapeXml('#00ff00', 0, 0, 30, 30) + '</elements></DOMFrame></frames></DOMLayer>' +
+    '</layers></DOMTimeline></timeline></DOMSymbolItem>';
+  const doc = '<DOMDocument width="300" height="200" frameRate="24"><symbols><Include href="EvidenceCard.xml"/></symbols>' +
+    '<timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="Main"><frames><DOMFrame index="0"><elements>' +
+    '<DOMSymbolInstance libraryItemName="EvidenceCard" symbolType="graphic" loop="single frame" firstFrame="0"/>' +
+    '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>';
+  const ctx = await setupCommitPipeline(await buildFlaBytes(doc, [{ name: 'LIBRARY/EvidenceCard.xml', xml: symbol }]));
+  try {
+    const result = await ctx.commitUnit(0);
+    if (!result.ok) throw Error(result.error.message);
+    const definition = result.project.animations.find((row): row is FlaGraphicDefinition =>
+      'kind' in row && row.kind === 'fla-graphic' && row.id === result.animationId)!;
+    expect(definition.sourceLayerEvidence).toMatchObject({ rows: [
+      { kind: 'authored-hidden', layerIndex: 0, layerName: 'Hidden drawing', startFrame: 0, endFrameExclusive: 5, reason: 'layer-flag' },
+      { kind: 'shape-tween-held-start', layerIndex: 1, layerName: 'Incompatible tween', startFrame: 1, endFrameExclusive: 4,
+        sourceSpanStart: 0, sourceSpanEndExclusive: 4, fallbackFrame: 0 },
+    ], omitted: 0 });
+    expect(definition.structure?.frames).toHaveLength(5);
+    const middle = definition.structure!.frames[2]!;
+    expect(middle.layers.some(layer => layer.name === 'Hidden drawing' && layer.nodes.length)).toBe(false);
+    const healthy = middle.layers.find(layer => layer.name === 'Healthy');
+    expect(healthy?.nodes.length).toBeGreaterThan(0);
+    const baseline = evaluateFlaGraphicVisual({ definition, frameOrdinal: 2, mode: 'instance' });
+    const moved = evaluateFlaGraphicVisual({ definition, frameOrdinal: 2, mode: 'instance',
+      instanceTransformOverrides: { '2': { [JSON.stringify([healthy!.nodes[0]!.id])]:
+        { a: 1, b: 0, c: 0, d: 1, tx: 12, ty: 0 } } } });
+    const healthyBefore = baseline?.layers?.find(layer => layer.name === 'Healthy')?.nodes[0];
+    const healthyAfter = moved?.layers?.find(layer => layer.name === 'Healthy')?.nodes[0];
+    expect(healthyAfter!.worldTransform.tx - healthyBefore!.worldTransform.tx).toBeCloseTo(12, 6);
+    expect(moved?.layers?.find(layer => layer.name === 'Incompatible tween')?.nodes)
+      .toEqual(baseline?.layers?.find(layer => layer.name === 'Incompatible tween')?.nodes);
+    const readFrame = async (ordinal: number) => {
+      const asset = result.project.assets.find(row => row.id === definition.frames[ordinal]!.assetId)!;
+      return fs.readFile(path.join(ctx.projectRoot, asset.relativePath), 'utf8');
+    };
+    expect(await readFrame(2)).toContain('#ff0000');
+    expect(await readFrame(2)).toContain('#00ff00');
+    expect(await readFrame(2)).not.toContain('#ff00ff');
+    expect(await readFrame(4)).toContain('#0000ff');
+    const reopened = await ctx.projectService.open(ctx.projectRoot);
+    const saved = reopened.project.animations.find((row): row is FlaGraphicDefinition =>
+      'kind' in row && row.kind === 'fla-graphic' && row.id === definition.id)!;
+    expect(saved.sourceLayerEvidence).toEqual(definition.sourceLayerEvidence);
+    expect(saved.structure).toEqual(definition.structure);
+    // An older saved definition may lack the receipt. Reimport of the exact
+    // same source/target restores metadata only, not a duplicate occurrence.
+    const legacy = { ...saved };
+    delete legacy.sourceLayerEvidence;
+    await ctx.replaceCurrentProject({ ...reopened.project,
+      animations: reopened.project.animations.map(row => row.id === saved.id ? legacy : row) });
+    const reused = await ctx.commitUnit(0);
+    if (!reused.ok) throw Error(reused.error.message);
+    expect(reused.animationId).toBe(result.animationId);
+    expect(reused.layerId).toBe(result.layerId);
+    expect(reused.project.assets).toHaveLength(result.project.assets.length);
+    const recovered = reused.project.animations.find((row): row is FlaGraphicDefinition =>
+      'kind' in row && row.kind === 'fla-graphic' && row.id === saved.id)!;
+    expect(recovered.sourceLayerEvidence).toEqual(saved.sourceLayerEvidence);
+    expect(recovered.structure).toEqual(saved.structure);
+  } finally { ctx.cleanup(); }
 });

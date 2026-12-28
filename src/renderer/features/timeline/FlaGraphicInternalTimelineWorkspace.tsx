@@ -26,6 +26,7 @@ import { shotStore } from '../../stores/shotStore';
 import { isImeComposingEvent } from '../../ui/keyboard';
 import { buildGraphicExposureCellModel } from './flaGraphicExposureModel';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
+import { FlaGraphicSourceEvidencePanel } from './FlaGraphicSourceEvidencePanel';
 import {
   timelineUiStore,
   type FlaGraphicInternalTimelineContext,
@@ -163,6 +164,11 @@ function GraphicInternalSession({
       setRangeAnchorOrdinal(clamped);
       setSelectedRange({ start: clamped, end: clamped });
     }
+  };
+
+  const sourceFrameCell = (sourceFrame: number) => {
+    const frame = definition?.frames.find(item => item.sourceFrameIndex === sourceFrame);
+    return frame ? cellModel.cells.find(cell => cell.authoredOrdinal === frame.ordinal) : undefined;
   };
 
   // Layout cleanup cancels the old session before a target switch can paint.
@@ -505,6 +511,18 @@ function GraphicInternalSession({
           内部变换键 / 图层
         </button>
       </div>
+
+      {definition.sourceLayerEvidence && !nativeDefinition && <FlaGraphicSourceEvidencePanel
+        evidence={definition.sourceLayerEvidence}
+        currentSourceFrame={definition.frames.find(frame => frame.ordinal === activeCell?.authoredOrdinal)?.sourceFrameIndex}
+        canJump={sourceFrame => !!sourceFrameCell(sourceFrame)}
+        onJump={sourceFrame => {
+          const cell = sourceFrameCell(sourceFrame);
+          if (cell && hasSameGraphicSession(timelineUiStore.getSnapshot().flaGraphicInternalContext, context) && editorProjectStore.getSnapshot()?.project === project) {
+            stopInternalPlayback();
+            selectCell(cell.ordinal);
+          }
+        }} />}
 
       {statusMessage ? (
         <div role="alert" className="graphic-internal-status" data-testid="graphic-internal-status">

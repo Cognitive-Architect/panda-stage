@@ -250,6 +250,7 @@ function buildGraphicDefinition(
     },
     durationMs: batch.target.frameCount * frameDurationMs,
     ...(batch.sourceFrameLabels?.length ? { sourceFrameLabels: batch.sourceFrameLabels } : {}),
+    ...(batch.sourceLayerEvidence ? { sourceLayerEvidence: batch.sourceLayerEvidence } : {}),
     ...(boundStructure ? { structure: boundStructure } : {}),
     frames: batch.frames.map((frame, index) => ({
       ordinal: index,
@@ -624,6 +625,9 @@ export class FlaGraphicInstanceCommitService {
     const reusableMatch = !previousDefinition || reusedMatch?.definition.id === previousDefinition.id ? reusedMatch : null;
     const reused = reusableMatch?.definition ?? previousDefinition ?? null;
     const upgradeStructure = reusableMatch?.upgrade ?? false;
+    const upgradeSourceEvidence = !!(reused && reusableMatch && !reused.sourceLayerEvidence && batch.sourceLayerEvidence &&
+      reused.source.renderTargetId === batch.target.renderTargetId && reused.source.sourceLibraryItemName === batch.target.sourceLibraryItemName &&
+      reused.source.startFrameIndex === 0 && reused.source.endFrameIndex === batch.target.frameCount - 1);
     const instanceColor = batch.unit.instanceColor;
     const existingOccurrence = existingLayer?.source.kind === 'animation' ? existingLayer.source.flaOccurrence : undefined;
     const restoreColor = instanceColor && existingOccurrence && !existingOccurrence.instanceColor ? instanceColor : undefined;
@@ -782,6 +786,7 @@ export class FlaGraphicInstanceCommitService {
         }
         definition = { ...reused, structure: boundStructure };
       }
+      if (upgradeSourceEvidence) definition = { ...definition, sourceLayerEvidence: batch.sourceLayerEvidence };
       const upgradedStructure =
         upgradeStructure &&
         'kind' in definition &&
@@ -820,7 +825,7 @@ export class FlaGraphicInstanceCommitService {
         ...current.project,
         assets: [...current.project.assets, ...assets],
         animations: reused
-          ? upgradeStructure
+          ? upgradeStructure || upgradeSourceEvidence
             ? current.project.animations.map((animation) => animation.id === definition.id ? definition : animation)
             : current.project.animations
           : [...current.project.animations, definition],
@@ -835,7 +840,7 @@ export class FlaGraphicInstanceCommitService {
           ? this.failure('ROLLBACK_FAILED', transaction.projectRoot, 'The Graphic instance was rejected and staged files need recovery.', request)
           : this.failure('TRANSFORM_UNSUPPORTED', transaction.projectRoot, 'The Graphic instance transform or playback mode is outside the supported range.', request);
       }
-      if ((existingLayer || (!request.shotId && reused)) && !upgradeStructure && !restoreColor) {
+      if ((existingLayer || (!request.shotId && reused)) && !upgradeStructure && !upgradeSourceEvidence && !restoreColor) {
         const residualPaths = await this.cleanupFiles(transaction.projectRoot, pendingFiles);
         if (residualPaths.length) {
           return this.failure('ROLLBACK_FAILED', transaction.projectRoot, 'The Graphic instance already exists, but staged files need recovery.', request);

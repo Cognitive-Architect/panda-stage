@@ -1,3 +1,4 @@
+import type { FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { observeFlaSourceMotionRange } from './fla-source-motion-range';
 /**
@@ -151,6 +152,7 @@ export interface BuildSvgSuccess {
   readonly maskWarning?: string;
   readonly ikPoseWarning?: string;
   readonly projectionWarning?: string;
+  readonly sourceLayerEvidence?: FlaGraphicSourceLayerEvidence;
   /** Bounded classic static text items resolved by the sandboxed snapshot rasterizer. */
   readonly staticTexts?: readonly FlaStaticTextRenderItem[];
   readonly hasInstanceFilters?: boolean;
@@ -5126,6 +5128,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     ...(maskWarnings.size ? { maskWarning: [...maskWarnings].join('；').slice(0, 500) } : {}),
     ...(ikPoseWarning ? { ikPoseWarning } : {}),
     ...(projectionWarning ? { projectionWarning } : {}),
+    ...(displayList.sourceLayerEvidence ? { sourceLayerEvidence: displayList.sourceLayerEvidence } : {}),
     ...(staticTexts.length > 0 ? { staticTexts } : {}),
     ...(instanceDefinitions.length > 0 ? { hasInstanceFilters: true } : {}),
     ...([...colorTransformGroups].some((group) => group.rgbTransform?.channelOffsets !== undefined || group.rgbaTransform)
