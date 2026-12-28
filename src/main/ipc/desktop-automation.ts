@@ -2600,6 +2600,7 @@ export async function startDesktopAutomation(options: {
         const available = (name: string) => name === 'export.enqueue' || name === 'export.deliver' || sessionExport(name)
           ? Boolean(options.exportQueue) : Boolean(options.exportJobs);
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
+        let library: { scope: string; visual: Awaited<ReturnType<typeof visualSearch.status>> } | undefined;
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
           const { prefix, category, availability, offset, limit } = command;
@@ -2615,6 +2616,7 @@ export async function startDesktopAutomation(options: {
             const start = offset ?? 0;
             const commands = matches.slice(start, start + (limit ?? 30));
             return { ok: true, data: { ...identity, availabilityScope, commands, total: matches.length,
+              ...(library && { library }),
               nextOffset: start + commands.length < matches.length ? start + commands.length : null } };
           };
         } else {
@@ -2633,12 +2635,20 @@ export async function startDesktopAutomation(options: {
             return;
           }
         }
-        if (!readyWindow) reply(describe(null));
-        else dispatch(readyWindow, { name: 'query', target: { kind: 'project' } },
-          AVAILABILITY_PROBE_TIMEOUT_MS, result => {
-            const context = DesktopAutomationAvailabilityContextSchema.safeParse(result.ok ? result.data.desktopAvailability : undefined);
-            return describe(context.success ? context.data : undefined);
-          });
+        const publish = () => {
+          if (!readyWindow) reply(describe(null));
+          else dispatch(readyWindow, { name: 'query', target: { kind: 'project' } },
+            AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+              const context = DesktopAutomationAvailabilityContextSchema.safeParse(result.ok ? result.data.desktopAvailability : undefined);
+              return describe(context.success ? context.data : undefined);
+            });
+        };
+        if (command.name === 'capabilities' && (command.prefix === 'library' || command.prefix?.startsWith('library.'))) {
+          void visualSearch.status().then(visual => {
+            library = { scope: 'explicit-roots-per-request', visual };
+            publish();
+          }, publish);
+        } else publish();
         return;
       }
       if (!readyWindow) {

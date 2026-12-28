@@ -75,7 +75,9 @@ function frameBitmap(rgba: Uint8Array, side: number) {
 
 export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
   thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader) {
-  const model = createLibraryEncoder(path.join(userData, 'models', 'chinese-clip-vit-b-16'));
+  const settings = { model: 'chinese-clip-vit-b-16', defaultFileLimit: 1000, softDeadlineMs: 8000,
+    fallback: { text: 'filename', image: 'color-layout' } };
+  const model = createLibraryEncoder(path.join(userData, 'models', settings.model));
   const basic = createLibraryEncoder();
   const cache = createVisualCache(userData);
   const inspect = new MediaInspectionService();
@@ -128,7 +130,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
 
   async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
     frameAspect?: Reference['aspect']): Promise<DesktopAutomationResult> {
-    const started = performance.now(), deadline = started + 8_000;
+    const started = performance.now(), deadline = started + settings.softDeadlineMs;
+    const fileLimit = command.fileLimit ?? settings.defaultFileLimit;
     signal.throwIfAborted();
     const text = command.text, references = command.references ?? [];
     const aspects = references.map(r => r.aspect);
@@ -202,7 +205,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       for await (const relativePath of images(root, '')) {
         signal.throwIfAborted();
         if (skipped++ < fileOffset) continue;
-        if (scan.filesScanned >= (command.fileLimit ?? 1000) || (scan.filesScanned > 0 && performance.now() > deadline)) {
+        if (scan.filesScanned >= fileLimit || (scan.filesScanned > 0 && performance.now() > deadline)) {
           scan.nextFileOffset = fileOffset + scan.filesScanned;
           break sources;
         }
@@ -233,7 +236,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }
     await index.flush();
     signal.throwIfAborted();
-    return { ok: true, data: { candidates, scan, evidence, method: encoder.method, framing, limitations,
+    const budget = { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
+      stopReason: scan.nextFileOffset === null ? 'complete' : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+    return { ok: true, data: { candidates, scan, budget, evidence, method: encoder.method, framing, limitations,
       elapsedMs: Math.round(performance.now() - started) } };
   }
 
@@ -243,5 +248,6 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function close() { cache.close(); await model.close(); }
-  return { search, browse, related, close };
+  async function status() { return { ...settings, ...await model.status() }; }
+  return { search, browse, related, close, status };
 }

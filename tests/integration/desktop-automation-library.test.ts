@@ -55,6 +55,13 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = async (command: string, params: Record<string, unknown>) =>
       JSON.parse((await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor), command, JSON.stringify(params)])).stdout);
+    const capabilities = await run('capabilities', { prefix: 'library.' });
+    expect(capabilities).toMatchObject({ ok: true, data: { library: {
+      scope: 'explicit-roots-per-request', visual: { model: 'chinese-clip-vit-b-16',
+        image: 'unavailable', text: 'unavailable', defaultFileLimit: 1000,
+        softDeadlineMs: 8000, fallback: { text: 'filename', image: 'color-layout' } },
+    } } });
+    expect(JSON.stringify(capabilities.data.library)).not.toContain(dir);
     expect(await run('help', { command: 'library.search' })).toMatchObject({
       ok: true, data: { requiresProject: false, requiresEditor: false, availability: { status: 'conditional' } },
     });
