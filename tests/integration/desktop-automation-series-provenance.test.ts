@@ -1882,7 +1882,10 @@ it('restores one local style backup as held history without granting a habit or 
             styleChoice: { purpose: '揭晓', motive: 'intentional' } } } });
     }
     const query = (recommendationStyle: string) => data({ action: 'query', episodeId: 'target', recommendResources: true, recommendationStyle });
-    const [slow, fast] = await Promise.all(['慢', '快'].map(async style => (await query(style)).styleSuggestions as SeriesStyleSuggestion[]));
+    const [slow, fast] = await Promise.all([
+      query('慢').then(result => result.styleSuggestions as SeriesStyleSuggestion[]),
+      query('快').then(result => result.styleSuggestions as SeriesStyleSuggestion[]),
+    ] as const);
     const a = await data({ action: 'decide-style-suggestion', episodeId: 'target', recommendationStyle: '慢', reviewToken: slow[0]!.reviewToken,
       director: '导演', method: '私有方法', decision: 'activate', representativeResourceId: 'a',
       habitScope: { kind: 'habit', key: '习惯', story: { start: 0, end: 500 }, target: { kind: 'series' } } });
@@ -1986,7 +1989,7 @@ it('B54 pins the reviewed finished output and hides its identity from receiving 
       productionOrder: 1, label: '源', story: { start: 0, end: 1000 } } });
     await data({ action: 'link-episode', episode: { episodeId: 'e2', projectId: other.staged.id, projectRoot: receiverRoot,
       productionOrder: 2, label: '续集', story: { start: 1000, end: 2000 } } });
-    for (const [episodeId, objectId] of [['e1', stage.actor.id], ['e2', other.actor.id]])
+    for (const [episodeId, objectId] of [['e1', stage.actor.id], ['e2', other.actor.id]] as const)
       await data({ action: 'bind', binding: { identityId: 'hero', label: '角色', kind: 'character', episodeId, objectId } });
     const resourceRecordId = 'one';
     const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
@@ -2004,7 +2007,8 @@ it('B54 pins the reviewed finished output and hides its identity from receiving 
       expectedDefinitionHash: String(reviewed.definitionHash), expectedPerformanceHash: String(reviewed.performanceHash),
       expectedFinishedEvidenceHash: String(reviewed.finishedEvidenceHash), approval: { director: '导演',
         scope: { kind: 'series' as const }, note: '正式成片', performance: { ...selection, reasonAuthor: '导演', conditions: '原速', usage: 'example' as const } } };
-    const { finishedJobId: _job, expectedFinishedEvidenceHash: _hash, ...legacyApproval } = command;
+    const { finishedJobId, expectedFinishedEvidenceHash, ...legacyApproval } = command;
+    void finishedJobId; void expectedFinishedEvidenceHash;
     await data(legacyApproval);
     const visibleApproval = { note: '正式成片', performance: { ...selection, conditions: '原速' } };
     expect(await data({ action: 'query', episodeId: 'e2', resourceRecordId })).toMatchObject({

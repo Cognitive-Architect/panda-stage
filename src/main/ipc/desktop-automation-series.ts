@@ -529,7 +529,8 @@ function reviewedSuitability(approval: Approval) {
 }
 function visibleApprovalForWork<T extends Approval>(approval: T, sourceEpisodeId: string, receiverEpisodeId: string): T {
   if (sourceEpisodeId === receiverEpisodeId) return approval;
-  const { finishedEvidence: _evidence, ...visible } = approval;
+  const { finishedEvidence, ...visible } = approval;
+  void finishedEvidence;
   return visible as T;
 }
 const approvalContent = (approval?: Approval) => {
