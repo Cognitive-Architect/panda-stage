@@ -1550,10 +1550,14 @@ it('orders only verified approved experience by explicit repetition intent and n
     // A target edit during a later source read must not publish the old
     // estimate. Source recommendation remains available and no false zero.
     const readOriginal = projects.openReadOnly.bind(projects);
+    // The production owner resolves the episode path before openReadOnly.
+    // On Windows TEMP may be an 8.3 alias for the canonical project path.
+    // Match the same realpath so the injected target edit actually fires.
+    const canonicalRepeatRoot = await realpath(repeat.root);
     let changedTarget = false;
     const race = vi.spyOn(projects, 'openReadOnly').mockImplementation(async root => {
       const value = await readOriginal(root);
-      if (!changedTarget && root === repeat.root) {
+      if (!changedTarget && root === canonicalRepeatRoot) {
         changedTarget = true;
         await projects.save(fresh.root, ProjectSchema.parse({ ...fresh.project, name: '目标新修订' }));
       }
