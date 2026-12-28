@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | **Slice 0**：调研报告落库与专用 Draft PR | 已完成 | `8f77b019` | 同步 `origin/main` (`a981915a`)，固化基线数据、架构决策与接手契约，已创建 Draft PR #2398 |
 | **Phase A**：止血零风险性能悬崖 | **实现已合入开发分支** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
-| **Phase B**：状态 / 校验 / 历史大动脉 + 帧合并屏障 | **进行中** | 见下文 | 首批接通编辑器和桌面自动化的对白编辑、位置编辑，保留未改镜头、图层和时间轴事件。 |
+| **Phase B**：状态 / 校验 / 历史大动脉 + 帧合并屏障 | **进行中** | 见下文 | 已接通对白和位置局部校验、普通编辑和撤销的结构比对；后续重点是自动化回执和界面重画。 |
 | **Phase C**：零拷贝观察引擎 + 事件推送 CLI + `panda-asset://` | 待开始 | — | 扩展 `DirectPngBatch` 覆盖 `region`/`layerIds`/`stageSize`/`editorial` + 绕开 `%TEMP%` 复制与三哈希、`stream` Server-Push 与去回环 TCP、`asset.image.read` Main 直读、`panda-asset://` 零拷贝协议、原生薄客户端 `panda-live.exe` |
 | **Phase D**：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点 | 待开始 | — | `ProductPreviewOverlay` 与编辑器回放态接入 `DirectStagePainter`（SSIM ≥ 0.9990）、领域 WeakMap/LRU 索引与纯内存 WAV 静默/口型分析 |
 | **Phase E**：冷启动极致瘦身 + 异步 FLA/AutoRig + 双轴独立复审 | 待开始 | — | Preload 瘦身（2.62 MB → ~25 KB）、Main 单文件打包与首屏置顶、Renderer `React.lazy` 与隐藏窗口去 CSS、FLA 会话常驻 ZIP 与 AutoRig/PSD Worker 化、并行双轴 `code-review`（Standards + Spec）与全量验收 |
@@ -30,8 +30,12 @@
 ### 2026-12-28 接手进展
 
 - **A 收尾**。修正 6 个链接，改按准备后的整镜与对象入口验证发言人跟随。同步主线 `36d5212a` 时保留素材库缩略图、视频截取来源限制，以及语音识别对版本和打开实例的校验。合并后定向单测 51 条、集成 26 条通过。[合并时的 GitHub 检查](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52205865975)。
-- **B 第一批**。在编辑器当前的已验证快照上复用 `tryParseProjectShotEdit`，其他输入保留完整校验。将已有图层复用逻辑移至领域层，先检查校验后的对白锚点归属。编辑器、自动化、对白和位置 6 个文件共 112 条定向用例通过。
+- **B 第一批**（`adb0928e`）。在编辑器当前的已验证快照上复用 `tryParseProjectShotEdit`，其他输入保留完整校验。将已有图层复用逻辑移至领域层，先检查校验后的对白锚点归属。编辑器、自动化、对白和位置 6 个文件共 112 条定向用例通过。
 - **同一操作对照**。取上方域基准的 Large 工程（50 镜、287 素材），Node 24 在正式 `EditorProjectStore` 和 `HistoryStore` 上预热 3 次、重开，再连续 50 次改首镜第一句，订阅变更并验证 50 次撤销和重做。合并版每次中位数 486.43 ms，本批 193.16 ms。未改镜头复用 0 → 49，首镜未改图层 0 → 12。两次进程的回收噪声不同，暂不据此判断内存目标。该计时不含命令传输、画面重绘或保存。
+
+- **B 第二批**。复用自动保存的比较函数并保留编辑器的字段顺序、正负零和未定义字段规则。普通编辑和撤销不再序列化整份工程，历史与保存基准按内容比较，校验过期操作的显式文本凭据保持原样。主进程中两个只查存在或未保存状态的入口改用 `getProjectSnapshotIdentity`。96 条定向单测、62 条保存与恢复等集成测试通过。上一提交的剧本适配测试在 CI 单次超时，原 5 秒限制下本机单测用时 1.44 秒，未调整用例或时限。
+- **同一 50 镜工程复测**。内部对白编辑中位数 **4.81 ms**，未改 49 镜及首镜 12 层均复用，50 步撤销和重做验证通过。保留起止快照、只清空测试进程中的 50 条历史后回收约 0.45 MiB，这只是历史增量估算，整机内存仍待测。
+- **真实 Electron**。字幕验证器在测试副本中移除示例自带的一句和对应音轨，保留空态、单条、批量和历史断言。单条后 1 条待排、1 次撤销，批量后共 3 条待排、2 次撤销。15 镜 65 素材真实窗口用常驻 `stream` 逐条核对回执和版本，15 次关键帧和 5 次对白中位数分别为 **172.95 / 151.42 ms**，查询、撤销、重做、最后一条立即保存、读盘与已保存状态一致。整机目标尚未达成。
 
 ### 0.1 接手施工指引与已踩坑避雷（Phase B → Phase E）
 
@@ -44,7 +48,7 @@
 3. **`HiddenWindowManager` 默认超时合同**：`tests/unit/hidden-window-manager.test.ts:133,157` 用假时钟断言无参构造默认 `FORMAL_REUSE_IDLE_MS = 2_000`；长保活（`10 * 60_000`）务必仅在 `src/main/index.ts` 通过 `formalReuseIdleMs` 选项注入。
 4. **`RecentProjectsService` racy-clean 与 IPC mock**：`tests/unit/recent-projects-service.test.ts:145` 在同毫秒写入等长 `project.json`，因此 stat 缓存必须保留 2 秒 racy-clean 窗口；`tests/unit/recent-projects-ipc-handlers.test.ts` 的 mock 对象仅提供 `record` 未提供 `recordEntry`，保留降级分支。
 
-#### 紧接着开工：Phase B 精确施工清单（预期收益：Agent 单条编辑 `177 ms → 1–2 ms`，50 步历史堆内存 `298 MB → 5–10 MB`，回放消除 6 面板风暴）
+#### Phase B 原始施工清单，实际进展见上方（预期收益：Agent 单条编辑 `177 ms → 1–2 ms`，50 步历史堆内存 `298 MB → 5–10 MB`，回放消除 6 面板风暴）
 1. **O(1) 脏检测与结构等值比较（[EditorProjectStore.ts](../../src/renderer/stores/EditorProjectStore.ts)）**：
    - 当前 `:389-390` 在每次 `commitProject` 无条件跑 `2× JSON.stringify(project)`，`:845` 在每次 `applyHistoryProject` 再跑 `JSON.stringify(project)` 与 `this.savedProjectJson` 比较。
    - **做法**：实现结构引用短路等值比较 `structuralEqual(a, b)`（共享引用 `Object.is(a, b)` 直接 O(1) 返回 `true`，只遍历变更切片），用 `structuralEqual(project, current.project)` 替代双 `JSON.stringify`，用 `this.savedProject` 引用 + `structuralEqual(project, this.savedProject)` 替代 `this.savedProjectJson`（并同样优化 `describeProjectChangeSet`）。

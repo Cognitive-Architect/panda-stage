@@ -368,6 +368,45 @@ describe('EditorProjectStore', () => {
     ).toThrow('STALE_AFTER_CLOSE');
   });
 
+  it('compares canonical content without serializing the project during ordinary edits or replay', () => {
+    const store = new EditorProjectStore();
+    store.open('D:/history.pandastage', buildProject());
+    const initial = store.getSnapshot()!;
+    const observed = vi.fn();
+    store.subscribeChanges(observed);
+    const rename = (name: string) => store.editProject(project => ({
+      ...project, shots: project.shots.map(shot => ({ ...shot, name })),
+    }));
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      // Canonical JSON omits undefined keys and treats signed zeros identically.
+      store.editProject(project => ({ ...project, shots: project.shots.map(shot => ({
+        ...shot, camera: undefined,
+        layers: shot.layers.map(layer => ({ ...layer, rotationDeg: -0 })),
+      })) }));
+      expect(store.getSnapshot()).toBe(initial);
+      expect(observed).not.toHaveBeenCalled();
+
+      const edited = rename('Revised');
+      expect(store.getSnapshot()!.dirty).toBe(true);
+      expect(store.undo()).toBe(true);
+      expect(store.getSnapshot()!.dirty).toBe(false);
+      expect(store.redo()).toBe(true);
+      expect(store.markSaved(structuredClone(edited), 3)).toBe('current');
+      expect(store.getSnapshot()!.project).toBe(edited);
+      rename('Other');
+      const restored = rename('Revised');
+      expect(restored).not.toBe(edited);
+      expect(store.getSnapshot()).toMatchObject({ revision: 5, dirty: false });
+      expect(observed).toHaveBeenLastCalledWith(expect.objectContaining({
+        changedFields: ['shots'], changedShotIds: [IDS.shot], dirtyChanged: true,
+      }));
+      expect(stringify.mock.calls.some(([value]) => value && typeof value === 'object' && 'shots' in value)).toBe(false);
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
   it('preserves coalescing, saved baseline dirty tracking, and Undo/Redo without retaining transient commit JSON (B-R001)', () => {
     const store = new EditorProjectStore();
     const initial = { ...migrateProject(exampleProject), name: 'Initial' };

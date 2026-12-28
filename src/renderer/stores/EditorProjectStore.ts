@@ -1,3 +1,4 @@
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import { shareValidatedShotInputs } from '../../domain/validated-shot-sharing';
 import { projectCompositionShot } from '../../domain/models/shot';
 import { followEffectCues } from '../../domain/services/EffectCueService';
@@ -86,15 +87,13 @@ export class EditorProjectStore {
   private snapshot: EditorProjectSnapshot | null = null;
   private readonly compositionScopes: CompositionEditorScope[] = [];
   private compositionViewCache: { snapshot: EditorProjectSnapshot; scope: CompositionEditorScope; view: EditorProjectSnapshot } | null = null;
-  private savedProjectJson: string | null = null;
+  /** The acknowledged immutable Project may be reached again by Undo at a later revision. */
+  private savedProject: Project | null = null;
   private lastSavedRevision = 0;
-  private cachedSavedProjectJson: string | null = null;
-  private cachedSavedProject: Project | null = null;
   /** Runtime-only identity for one open Project instance. */
   private nextProjectInstanceId = 0;
   private activeProjectInstanceId: number | null = null;
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
-  private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
   private assetDeletion: { readonly assetIds: ReadonlySet<string>; readonly primaryId: string } | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly changeListeners = new Set<ChangeListener>();
@@ -166,18 +165,8 @@ export class EditorProjectStore {
   /** Read the last acknowledged save from this store's existing saved baseline. */
   readonly getSavedProjectSnapshot = (): SavedEditorProjectSnapshot | null => {
     const snapshot = this.snapshot;
-    const savedProjectJson = this.savedProjectJson;
-    if (!snapshot || !savedProjectJson) return null;
-    if (this.cachedSavedProjectJson !== savedProjectJson || !this.cachedSavedProject) {
-      this.cachedSavedProjectJson = savedProjectJson;
-      this.cachedSavedProject = ProjectSchema.parse(
-        JSON.parse(savedProjectJson),
-      );
-    }
-    return {
-      projectRoot: snapshot.projectRoot,
-      project: this.cachedSavedProject,
-    };
+    if (!snapshot || !this.savedProject) return null;
+    return { projectRoot: snapshot.projectRoot, project: this.savedProject };
   };
 
   /**
@@ -207,7 +196,7 @@ export class EditorProjectStore {
     const project = ProjectSchema.parse(rawProject);
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
-    this.savedProjectJson = JSON.stringify(project);
+    this.savedProject = project;
     this.lastSavedRevision = 0;
     this.snapshot = {
       projectRoot,
@@ -285,7 +274,6 @@ export class EditorProjectStore {
       result.label ?? opts.label ?? 'Edit project',
       result.history ?? opts.history,
       result.replayEffects ?? opts.replayEffects,
-      beforeJson,
       opts.beforeCommit,
     );
     return {
@@ -312,7 +300,6 @@ export class EditorProjectStore {
     label: string,
     options: ExecuteHistoryOptions = {},
     replayEffects: HistoryReplayEffects = {},
-    beforeJson?: string,
     beforeCommit?: EditorProjectEditOptions['beforeCommit'],
   ): { project: Project; changed: boolean } {
     if (rawProject === current.project) {
@@ -338,26 +325,20 @@ export class EditorProjectStore {
       reconcileFlaGraphicLayerOverrides(previous, canonical),
     ));
     guardFinalShots(previous, project);
-    const nextJson = JSON.stringify(project);
-    if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
+    if (sameSerializedValue(project, current.project)) {
       return { project: current.project, changed: false };
     }
     beforeCommit?.(current.project, project);
-    this.pendingCommitJson = { project, json: nextJson };
-    try {
-      this.history.execute(
-        new ProjectCommand(
-          label,
-          current.project,
-          project,
-          (next) => this.applyHistoryProject(next),
-          replayEffects,
-        ),
-        options,
-      );
-    } finally {
-      this.pendingCommitJson = null;
-    }
+    this.history.execute(
+      new ProjectCommand(
+        label,
+        current.project,
+        project,
+        (next) => this.applyHistoryProject(next),
+        replayEffects,
+      ),
+      options,
+    );
     return { project, changed: true };
   }
 
@@ -470,11 +451,10 @@ export class EditorProjectStore {
     ) {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
-    const savedProjectJson = JSON.stringify(project);
-    if (savedProjectJson === JSON.stringify(current.project)) {
+    if (sameSerializedValue(project, current.project)) {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
-    this.savedProjectJson = savedProjectJson;
+    this.savedProject = project;
     this.lastSavedRevision = savedRevision;
     this.snapshot = {
       ...current,
@@ -530,7 +510,7 @@ export class EditorProjectStore {
     }
     this.history.clear();
     if (current.revision === baseRevision) {
-      this.savedProjectJson = JSON.stringify(savedProject);
+      this.savedProject = savedProject;
       this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
@@ -591,7 +571,7 @@ export class EditorProjectStore {
     }
     this.history.clear();
     if (current.revision === baseRevision) {
-      this.savedProjectJson = JSON.stringify(savedProject);
+      this.savedProject = savedProject;
       this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
@@ -666,7 +646,7 @@ export class EditorProjectStore {
     }
     if (current.revision === baseRevision) {
       this.history.clear();
-      this.savedProjectJson = JSON.stringify(savedProject);
+      this.savedProject = savedProject;
       this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
@@ -725,7 +705,7 @@ export class EditorProjectStore {
     if (savedRevision < this.lastSavedRevision) return 'stale';
     this.lastSavedRevision = savedRevision;
     if (savedRevision < current.revision) {
-      this.savedProjectJson = JSON.stringify(project);
+      this.savedProject = project;
       this.snapshot = {
         ...current,
         dirty: true,
@@ -733,15 +713,14 @@ export class EditorProjectStore {
       this.emit();
       return 'stale';
     }
-    const savedJson = JSON.stringify(project);
+    this.savedProject = sameSerializedValue(project, current.project) ? current.project : project;
     this.snapshot = {
       ...current,
       // An acknowledgement still creates a new snapshot wrapper for stale
       // guards, but identical canonical data need not discard runtime inputs.
-      project: savedJson === JSON.stringify(current.project) ? current.project : project,
+      project: this.savedProject,
       dirty: false,
     };
-    this.savedProjectJson = savedJson;
     this.emit();
     return 'current';
   }
@@ -749,10 +728,8 @@ export class EditorProjectStore {
   clear(): void {
     this.assertNoProjectOperation();
     this.history.clear();
-    this.savedProjectJson = null;
+    this.savedProject = null;
     this.lastSavedRevision = 0;
-    this.cachedSavedProjectJson = null;
-    this.cachedSavedProject = null;
     this.compositionScopes.length = 0;
     this.compositionViewCache = null;
     this.snapshot = null;
@@ -800,13 +777,10 @@ export class EditorProjectStore {
     while (this.compositionScopes.length && !project.compositions?.some(item => item.id === this.compositionScopes.at(-1)?.definitionId))
       this.compositionScopes.pop();
     this.assertAssetDeleteCompatible(current.project, project);
-    const pending = this.pendingCommitJson;
-    this.pendingCommitJson = null;
-    const projectJson = pending && pending.project === project ? pending.json : JSON.stringify(project);
     this.snapshot = {
       ...current,
       project,
-      dirty: projectJson !== this.savedProjectJson,
+      dirty: !sameSerializedValue(project, this.savedProject),
       revision: current.revision + 1,
     };
     this.emit();

@@ -22,6 +22,10 @@ app.setPath('userData', profile);
 
 const demo = JSON.parse(fs.readFileSync(path.join(root, 'demo-project/project-v1.example.json'), 'utf8'));
 demo.name = 'R06 Subtitles';
+// The shipping demo already has a timed line. Start the isolated authoring
+// fixture with an empty subtitle workspace and no linked dialogue audio.
+demo.shots[0].dialogues = [];
+demo.shots[0].audioClips = demo.shots[0].audioClips.filter(clip => clip.role !== 'dialogue');
 demo.assets = demo.assets.map(asset => ({
   ...asset,
   sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
