@@ -75,17 +75,19 @@ const NO_PROJECT_MESSAGE = '请先打开项目。';
 const NO_SHOT_MESSAGE = '请先打开项目并选择镜头。';
 
 export class LayerStore {
-  private readonly motionService = new LayerMotionService();
+  private readonly motionService: LayerMotionService;
   private clipboard: { project: Project; shotId: string; layerId: string; timeMs: number; instance: number | null } | null = null;
 
   constructor(
     private readonly editorStore: EditorProjectStore,
     private readonly shotSelection: CurrentShotSelection,
     private readonly service = new LayerService({
-      ownsValidatedSnapshot: project => editorStore.getSnapshot()?.project === project,
+      ownsValidatedSnapshot: editorStore.ownsValidatedSnapshot,
     }),
     private readonly layerSelection: LayerSelection = noopLayerSelection,
-  ) {}
+  ) {
+    this.motionService = new LayerMotionService({ ownsValidatedSnapshot: editorStore.ownsValidatedSnapshot });
+  }
 
   createControl(): Layer {
     return this.commitCreatedLayer((project, shotId) => this.service.createControl(project, shotId), 'Create layer', true);
@@ -923,7 +925,7 @@ export class LayerStore {
   }
 
   private context(): { project: Project; projectRoot: string; shotId: string } {
-    const snapshot = this.editorStore.getSnapshot();
+    const snapshot = this.editorStore.getEditingSnapshot();
     const shotId = this.shotSelection.getCurrentShotId();
     if (!snapshot || !shotId) throw new Error(NO_SHOT_MESSAGE);
     return { project: snapshot.project, projectRoot: snapshot.projectRoot, shotId };

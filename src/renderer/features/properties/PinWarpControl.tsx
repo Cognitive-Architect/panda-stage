@@ -13,7 +13,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button, Stepper } from '../../ui';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import './inspector-layer-details.css';
 
 function poseStatusLabel(
@@ -49,7 +49,7 @@ export function PinWarpControl({
   layer: Layer;
   shot: Shot;
 }): React.JSX.Element | null {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [error, setError] = useState('');
   const [pointId, setPointId] = useState('');
   const editing = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);

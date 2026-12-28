@@ -1,5 +1,6 @@
+import { editorShotAtTime } from '../canvas/editorShotFrame';
 import {
-  evaluateLayerPreTrackState, evaluateShotAtTime, isValidFrameTime, LayerMotionService,
+  evaluateLayerPreTrackState, isValidFrameTime, LayerMotionService,
   LayerService, LAYER_MAX_SCALE, LAYER_MIN_SCALE, normalizeLayerRotation,
   PositionProjectService, PROJECT_HEIGHT, PROJECT_WIDTH, recognizePositionChain,
   resolveLayerParentBindingAtTime, type Layer, type Project,
@@ -58,7 +59,7 @@ function projectBatchProperties(
   if (!shot || !Number.isFinite(timeMs) || timeMs < 0 || timeMs > shot.durationMs) return [];
   const layers = new Map(shot.layers.map(layer => [layer.id, layer]));
   const selected = [...new Set(ids)];
-  const evaluated = new Map(evaluateShotAtTime(shot, timeMs, project).layers.map(pose => [pose.id, pose]));
+  const evaluated = new Map(editorShotAtTime(shot, timeMs, project).layers.map(pose => [pose.id, pose]));
   const fields = only ? [only] : properties;
   const candidates = new Map<BatchProperty, Candidate[]>(fields.map(property => [property, []]));
 

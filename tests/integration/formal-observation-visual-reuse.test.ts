@@ -63,7 +63,7 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
   const exporter = new ExportService(renderer, fileSystem, undefined, undefined, undefined, cache);
   const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: getSnapshot });
 
-  async function exportSequence(projectRoot: string, label: string, width = 16) {
+  async function exportSequence(projectRoot: string, label: string, width = 16, stageSize?: { width: number; height: number }) {
     const snapshot = snapshots.get(projectRoot)!;
     const scope = { kind: 'shot' as const, shotId: IDS.shot };
     const output = path.join(temp, label);
@@ -77,6 +77,7 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
     const { snapshotId } = prepared.candidate;
     try {
       const frozen = await preparation.acquireCandidateForExport(snapshotId);
+      if (stageSize) frozen.candidate = { ...frozen.candidate, stageSize };
       const handle = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapshotId));
       await handle.completion;
       const stats = exporter.getJob(handle.jobId)?.exportStats;
@@ -144,6 +145,17 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
     expect(await readFile(observedPath)).not.toEqual(observed);
     expect(await exportSequence(root, 'with-guide')).toEqual(Array(12).fill(observed));
 
+    // Each shifted stage has its own composition. Twelve holds can borrow
+    // the first capture, but neither the ordinary output nor a previous stage.
+    const before = captures.length;
+    for (const width of [32, 48]) {
+      const stageSize = { width, height: 24 };
+      const shifted = await exportSequence(root, 'shifted-' + width, 16, stageSize);
+      expect(loaded!.stageSize).toEqual(stageSize);
+      expect(loaded!.renderSettings).toMatchObject({ width: 16, height: 16 });
+      expect(shifted).toEqual(Array(12).fill(shifted[0]));
+    }
+    expect(captures.length - before).toBe(2);
     const temporary = await makeSnapshot(root, 30, 2, 4);
     temporary.project.shots[0]!.layers[0]!.visualPlaceholder = true;
     snapshots.set(root, temporary);

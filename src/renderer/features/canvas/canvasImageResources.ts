@@ -91,12 +91,20 @@ export interface CanvasImageReconcileInput {
   retainedAssets?: readonly CanvasImageAssetSource[];
 }
 
-function defaultReadCanvasImage(request: {
+type DisplayImage = { ok: true; status: 'ready'; url: string };
+
+async function defaultReadCanvasImage(request: {
   projectRoot: string;
   assetId: string;
   sha256: string;
-}): Promise<AssetCanvasImageReadResponse> {
-  return window.pandaStage.assets.readCanvasImage(request);
+}): Promise<AssetCanvasImageReadResponse | DisplayImage> {
+  const assets = window.pandaStage.assets;
+  // A sampled video frame has a composite id, not a still-image UUID.
+  if (!assets.displayImage || request.assetId.includes('#frame:')) return assets.readCanvasImage(request);
+  const display = await assets.displayImage({ ...request, purpose: 'canvas' });
+  if (display.status === 'stale') throw Error('Canvas image source changed.');
+  if (display.status === 'ready') return { ok: true, status: 'ready', url: display.url };
+  return assets.readCanvasImage(request);
 }
 
 /**
@@ -106,9 +114,7 @@ function defaultReadCanvasImage(request: {
  * runtime version in the same session rather than a second global image cache.
  */
 export class CanvasImageResourceSession {
-  private readonly readCanvasImage: NonNullable<
-    CanvasImageResourceSessionOptions['readCanvasImage']
-  >;
+  private readonly readCanvasImage: typeof defaultReadCanvasImage;
   private readonly createImage: () => HTMLImageElement;
   private readonly createObjectUrl: (blob: Blob) => string;
   private readonly revokeObjectUrl: (url: string) => void;
@@ -364,7 +370,7 @@ export class CanvasImageResourceSession {
 
         let objectUrl: string;
         try {
-          objectUrl = this.createObjectUrl(
+          objectUrl = 'url' in response ? response.url : this.createObjectUrl(
             new Blob([response.bytes], { type: response.mimeType }),
           );
         } catch {
@@ -372,7 +378,7 @@ export class CanvasImageResourceSession {
           return;
         }
         if (!this.isCurrent(resourceKey, assetId, sourceKey, token)) {
-          this.revokeObjectUrl(objectUrl);
+          if (!('url' in response)) this.revokeObjectUrl(objectUrl);
           return;
         }
 
@@ -380,12 +386,12 @@ export class CanvasImageResourceSession {
         try {
           image = this.createImage();
         } catch {
-          this.revokeObjectUrl(objectUrl);
+          if (!('url' in response)) this.revokeObjectUrl(objectUrl);
           this.failCurrentLoad(resourceKey, assetId, sourceKey, token);
           return;
         }
         const decodedSvgText =
-          response.mimeType === 'image/svg+xml'
+          !('url' in response) && response.mimeType === 'image/svg+xml'
             ? svgTextDecoder.decode(response.bytes)
             : undefined;
         if (decodedSvgText !== undefined) {
@@ -438,6 +444,7 @@ export class CanvasImageResourceSession {
           }
           this.emit();
         };
+        if ('url' in response) image.crossOrigin = 'anonymous';
         image.src = objectUrl;
       })
       .catch(() => {
@@ -529,7 +536,7 @@ export class CanvasImageResourceSession {
     resource.image.onload = null;
     resource.image.onerror = null;
     if (!resource.loaded) resource.image.src = '';
-    this.revokeObjectUrl(resource.objectUrl);
+    if (!resource.objectUrl.startsWith('panda-asset:')) this.revokeObjectUrl(resource.objectUrl);
   }
 
   private emit(): void {

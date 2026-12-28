@@ -544,7 +544,7 @@ export function CharacterMotionLane({
   authoringSuspended = false,
 }: CharacterMotionLaneProps): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const instanceId = editorProjectStore.getProjectInstanceId();
@@ -553,10 +553,10 @@ export function CharacterMotionLane({
   const selectedActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const partId = adaptivePartIdForNodeId(nodeId);
   const revealNonce = useSyncExternalStore(
-    timelineUiStore.subscribe,
+    timelineUiStore.subscribeSettings,
     () => timelineUiStore.getSnapshot().characterMotionRevealNonce,
   );
-  const sourceJump = useSyncExternalStore(timelineUiStore.subscribe, () => timelineUiStore.getSnapshot().motionSourceKeyJump);
+  const sourceJump = useSyncExternalStore(timelineUiStore.subscribeSettings, () => timelineUiStore.getSnapshot().motionSourceKeyJump);
   const applySourceJump = useRef<((request: MotionSourceKeyJump) => void) | undefined>(undefined);
   const [groupExpanded, setGroupExpanded] = useState(true);
   const [selectedKey, setSelectedKey] = useState<MotionKeySelection | null>(null);

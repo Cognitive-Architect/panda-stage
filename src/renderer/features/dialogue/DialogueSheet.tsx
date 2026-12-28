@@ -45,7 +45,7 @@ import {
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
 import subtitleEmptyStateArt from './assets/subtitle-empty-state.png';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { formatTimecode, integerFrameSpanMs } from '../timeline/timeGeometry';
 import type { PendingTrayInteractionController } from '../timeline/PendingDialoguePlacement';
 
@@ -272,7 +272,7 @@ export function DialogueSheet({
 }: DialogueSheetProps = {}): React.JSX.Element {
   const rightWorkspace = presentation === 'right-workspace';
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const currentShotId = useSyncExternalStore(
@@ -287,7 +287,7 @@ export function DialogueSheet({
     dialogueSelectionStore.subscribe,
     dialogueSelectionStore.getSelectedDialogueIds,
   );
-  const timelineUi = useTimelineUi();
+  const playheadTimeMs = useTimelineCurrentTime();
   const [formalBatchByScope, setFormalBatchByScope] = useState<Record<string, readonly string[]>>({});
   const [dialogueSearch, setDialogueSearch] = useState('');
   const [inlineEdit, setInlineEdit] = useState<{
@@ -1124,10 +1124,10 @@ export function DialogueSheet({
                       <div>
                         <span>当前播放头</span>
                         <output
-                          data-current-time={timelineUi.currentTimeMs}
+                          data-current-time={playheadTimeMs}
                           data-testid="dialogue-authoring-playhead"
                         >
-                          {formatTimecode(timelineUi.currentTimeMs)}
+                          {formatTimecode(playheadTimeMs)}
                         </output>
                       </div>
                     </section>

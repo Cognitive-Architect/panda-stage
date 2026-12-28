@@ -39,7 +39,7 @@ function call(port, request, timeout = commandTimeoutMs(request.command.name, re
 
 // The installed bootstrap stays alive; each request still uses the formal local dispatcher.
 function streamTransport(descriptor) {
-  let socket, active;
+  let socket, active, changeToken, observationWait = false;
   let chunks = [], bytes = 0;
   const clear = () => { chunks = []; bytes = 0; };
   function disconnect(link, error) {
@@ -74,6 +74,8 @@ function streamTransport(descriptor) {
         chunks.push(chunk.subarray(0, end));
         const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
+        observationWait = frame.observationWait === true;
+        changeToken = typeof frame.changeToken === 'string' ? frame.changeToken : undefined;
         const { id, resolve, timer, started, connected, connectMs } = active;
         active = undefined;
         clearTimeout(timer);
@@ -88,9 +90,13 @@ function streamTransport(descriptor) {
   }
 
   return {
-    send(command, timings) {
+    get observationWait() { return observationWait; },
+    get changeToken() { return changeToken; },
+    send(command, timings, waitForObservationMs, waitForChangeMs) {
+      const waitForChange = changeToken && waitForChangeMs ? { since: changeToken, timeoutMs: waitForChangeMs } : undefined;
+      const wait = waitForChange?.timeoutMs ?? waitForObservationMs;
       const id = randomUUID();
-      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings }, command });
+      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings, waitForObservationMs, waitForChange }, command });
       if (Buffer.byteLength(frame) + 1 > 64 * 1024) return Promise.resolve({
         result: { ok: false, code: 'INVALID_REQUEST', message: 'Request exceeds the local command size limit.' },
       });
@@ -99,7 +105,7 @@ function streamTransport(descriptor) {
       const connected = Boolean(socket);
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), commandTimeoutMs(command.name, command.action));
+        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), (wait ?? 0) + commandTimeoutMs(command.name, command.action));
         active = { id, resolve, reject, timer, started, connected, timings };
         link.write(frame + '\n');
       });
@@ -160,7 +166,7 @@ const watchedReceiptCommands = new Set(['job.status', 'production.status', 'libr
 const activeReceiptStatuses = new Set(['pending', 'running', 'cancelling']);
 const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'partial', 'unknown']);
 
-function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release) {
+function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, release, timings) {
   const transport = streamTransport(descriptor);
   let paused, deadline, stopped = false, last, sequence = 0;
   function stop() {
@@ -171,14 +177,15 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
     transport.close();
     release();
   }
-  async function notify(state, result) {
+  async function notify(state, result, timing) {
     if (stopped) return;
     if (state !== 'progress') stop();
-    await emit({ id, event: 'receipt', state, sequence: ++sequence, result });
+    await emit({ id, event: 'receipt', state, sequence: ++sequence, result, ...(timings && timing && { timing }) });
   }
   async function poll() {
     try {
-      const { result } = await transport.send(command, false);
+      const { result, timing } = await transport.send(command, timings,
+        transport.observationWait && !transport.changeToken ? timeoutMs : undefined, timeoutMs);
       if (stopped) return;
       const status = result.data?.status;
       if (!result.ok) return await notify('unavailable', result);
@@ -188,7 +195,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
           (command.name === 'library.inspect.queue' && ['stopped', 'budget-paused'].includes(status))) {
         return await notify('interrupted', result);
       }
-      if (settledReceiptStatuses.has(status)) return await notify('settled', result);
+      if (settledReceiptStatuses.has(status)) return await notify('settled', result, timing);
       if (!activeReceiptStatuses.has(status) &&
           !(command.name === 'library.inspect.queue' && ['queued', 'draining', 'foreground-paused'].includes(status)))
         return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
@@ -198,7 +205,9 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
         last = snapshot;
         await notify('progress', result);
       }
-      if (!stopped) paused = setTimeout(() => void poll(), intervalMs);
+      if (stopped) return;
+      if (transport.changeToken || transport.observationWait) void poll();
+      else paused = setTimeout(() => void poll(), intervalMs);
     } catch {
       if (stopped) return;
       await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
@@ -238,7 +247,7 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
   }
   async function read(guard) {
     const target = delta ? { ...command.target, incremental: lastToken ? { since: lastToken } : {} } : command.target;
-    const { result } = await transport.send({ ...command, snapshot: guard, target }, false);
+    const { result } = await transport.send({ ...command, snapshot: guard, target }, false, undefined, timeoutMs);
     if (!result.ok) return result;
     const actual = result.data;
     const scope = actual?.session;
@@ -290,7 +299,10 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
       if (stopped) return;
       if (!result.ok) return await terminal('unavailable', result);
       if (accept(result)) await emit({ id, event: 'projection', state: 'updated', result, ...(scoped && { sequence: ++sequence }) });
-      if (!stopped) pending = setTimeout(() => void poll(), intervalMs);
+      if (!stopped) {
+        if (transport.changeToken) void poll();
+        else pending = setTimeout(() => void poll(), intervalMs);
+      }
     } catch {
       if (!stopped) await terminal('unavailable', projectionUnavailable(
         'Could not read the original Project projection; it was not rebound.')).catch(stop);
@@ -313,7 +325,8 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
       deadline = setTimeout(() => {
         if (!stopped) void terminal('expired', { ok: false, code: 'TIMEOUT', message: 'The local Project watch ended.' }).catch(stop);
       }, timeoutMs);
-      pending = setTimeout(() => void poll(), intervalMs);
+      if (transport.changeToken) void poll();
+      else pending = setTimeout(() => void poll(), intervalMs);
     },
     stop,
   };
@@ -338,6 +351,7 @@ const streamHelp = {
     'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
     bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
     watch: { name: 'watch',
+      updates: 'Waits for change notifications when supported. Older sessions use intervalMs.',
       parameters: `Exactly one of status (job.status, production.status or library.inspect.queue with action:{type:"status",batchId}) or projection (production-context, shot or object query). Only production-context supports delta and resumeFrom: delivery:"delta", resumeFrom:{contextToken,revision} for delta reconnection; shot and object use snapshots. Optional integer milliseconds: intervalMs ${timingRange(watchTiming.intervalMs)} (default ${watchTiming.intervalMs.default}), timeoutMs ${timingRange(watchTiming.timeoutMs)} (default ${watchTiming.timeoutMs.default}).`,
       ...watchTiming },
     unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
@@ -348,6 +362,8 @@ const streamHelpResult = () => ({ ok: true, data: streamHelp });
 async function runStream(descriptor, findSessions, input, output, startupTiming) {
   let transport = streamTransport(descriptor);
   const watches = new Map();
+  const idleReads = [];
+  function closeReads() { for (const connection of idleReads.splice(0)) connection.close(); }
   function stopWatches() { for (const watch of watches.values()) watch.stop(); }
   let needsRebind = false;
   let bound;
@@ -356,6 +372,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
     needsRebind = true;
     bound = undefined;
     stopWatches();
+    closeReads();
     transport.close();
     try {
       const sessions = (await findSessions()).map(session => session.info);
@@ -374,6 +391,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       const answer = await candidate.send({ name: 'query', target: { kind: 'project' } }, timings);
       // Never install a discovered endpoint without rechecking all requested identities.
       if (answer.result.ok && adopt?.(answer.result.data)) {
+        closeReads();
         transport.close();
         transport = candidate;
         descriptor = selected.descriptor;
@@ -396,7 +414,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
   };
 
   async function dispatchParallel(frame, includeStartup) {
-    const readTransport = streamTransport(descriptor);
+    const readTransport = idleReads.pop() ?? streamTransport(descriptor);
     try {
       let answer;
       if (needsRebind) {
@@ -414,7 +432,10 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
       }
       await writeResult(output, { id: frame.id, ...answer, ...(includeStartup && answer.timing
         ? { timing: { ...answer.timing, ...startupTiming } } : {}) });
-    } finally { readTransport.close(); }
+    } finally {
+      if (needsRebind || idleReads.length >= MAX_PARALLEL_STREAM_READS) readTransport.close();
+      else idleReads.push(readTransport);
+    }
   }
 
   try {
@@ -501,7 +522,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
                   Object.keys(status).some(key => !['name', 'action'].includes(key))))) {
               throw new Error('watch status only accepts a formal job.status, production.status summary or one library inspection batch status.');
             }
-            const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
+            const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id), parsed.timings === true);
             watches.set(id, watch);
             startWatch = watch.start;
             answer = { result: { ok: true, data: { watching: id, kind: 'receipt', sequence: 0 } } };
@@ -593,7 +614,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
     }
   } finally {
     try { await drain(); }
-    finally { stopWatches(); transport.close(); }
+    finally { stopWatches(); closeReads(); transport.close(); }
   }
   return 0;
 }
@@ -615,7 +636,7 @@ async function readDescriptor(file) {
     typeof credential !== 'string' || !/^[a-f0-9]{64}$/u.test(credential)) {
     throw new Error('Open the desktop tool drawer and copy the current session command.');
   }
-  return { protocol, port, credential };
+  return { protocol, port, credential, processId: descriptor.processId };
 }
 
 function command(descriptor, name, params, timeout) {
@@ -670,6 +691,10 @@ async function discover(dir, deadline) {
     const results = await Promise.all(candidates.slice(offset, offset + 16).map(async entry => {
       try {
         const descriptor = await readDescriptor(path.join(dir, entry.name));
+        if (Number.isSafeInteger(descriptor.processId) && descriptor.processId > 0) {
+          try { process.kill(descriptor.processId, 0); }
+          catch (error) { if (error.code === 'ESRCH') return; }
+        }
         // A packaged auto-start must resolve every candidate before deciding
         // that no editor (or just one editor) is live. Share one startup budget.
         const timeout = deadline === undefined ? 700 : Math.max(1, Math.ceil(deadline - performance.now()));
@@ -805,10 +830,17 @@ async function runStoryboard(descriptor, input, folder) {
         samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
       const deadline = Date.now() + 90_000;
-      while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 250));
-        current = await command(descriptor, 'job.status', { jobId });
-      }
+      const observer = current.ok && current.data.kind === 'frame-observation' ? streamTransport(descriptor) : undefined;
+      try {
+        let first = true;
+        while (current.ok && current.data.status === 'running' && Date.now() < deadline) {
+          const wait = observer?.observationWait ? Math.max(1, deadline - Date.now()) : undefined;
+          if (!wait && !(first && observer)) await new Promise(resolve => setTimeout(resolve, 250));
+          first = false;
+          current = observer ? (await observer.send({ name: 'job.status', jobId }, false, wait)).result
+            : await command(descriptor, 'job.status', { jobId });
+        }
+      } finally { observer?.close(); }
       if (!current.ok) {
         record.code = current.code;
         throw new Error(current.message);

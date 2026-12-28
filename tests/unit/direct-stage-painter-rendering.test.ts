@@ -31,6 +31,42 @@ function bitmap() {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('retains only acknowledged, byte-identical PNG media on the same worker', async () => {
+  const { DirectBatchCoordinator } = await import('../../src/export-renderer/direct-batch-coordinator');
+  const inits: { sent: number[]; kept: string[] }[] = [];
+  vi.stubGlobal('OffscreenCanvas', class {});
+  vi.stubGlobal('Worker', class {
+    onmessage?: (event: { data: unknown }) => void;
+    terminate() {}
+    postMessage(message: { type: string; jobId: string; chunkId: number; media: { bytes: Uint8Array }[]; retainIds?: string[] }) {
+      const { jobId, chunkId } = message;
+      if (message.type === 'init') {
+        inits.push({ sent: message.media.map(entry => entry.bytes[0]!), kept: message.retainIds ?? [] });
+        this.onmessage?.({ data: { type: 'ready', jobId } });
+      } else this.onmessage?.({ data: { type: 'png-chunk-done', jobId, chunkId, frameIndices: [0], frameUniqueMap: [0],
+        uniquePngs: new Uint8Array(16), uniquePngSizes: [16], paintedFrames: 1, paintMs: 1, encodeMs: 1 } });
+    }
+  });
+  const project = buildProject(), pool = new DirectBatchCoordinator();
+  const bytes = new Uint8Array([1]);
+  const capture = () => pool.encodePngBatch({
+    requestId: crypto.randomUUID(), jobId: crypto.randomUUID(), project, cameraMode: 'static',
+    renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+    media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes }],
+    frames: [{ frameIndex: 0, timeMs: 0, shotId: project.shots[0]!.id, shotLocalTimeMs: 0 }],
+  });
+  try {
+    await capture();
+    await capture();
+    bytes[0] = 2;
+    await capture();
+    pool.dispose();
+    await capture();
+    expect(inits).toEqual([{ sent: [1], kept: [] }, { sent: [], kept: [IDS.assetBg] },
+      { sent: [2], kept: [] }, { sent: [2], kept: [] }]);
+  } finally { pool.dispose(); }
+});
+
 describe('DirectStagePainter media ownership', () => {
   it('reuses an unchanged URL, then draws the replacement at the same ID and releases the old bitmap', async () => {
     const { model, assetId } = singleImageModel();

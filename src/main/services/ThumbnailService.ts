@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   CacheService,
@@ -8,6 +9,81 @@ import { MediaInspectionService } from './MediaInspectionService';
 import { renderSvgPng } from './SafeImageConversionService';
 
 const MAX_STDERR_CHARS = 8_000;
+const DEFAULT_MAX_THUMBNAIL_CONCURRENCY = 4;
+
+export interface NativeImageLike {
+  isEmpty(): boolean;
+  getSize(): { width: number; height: number };
+  resize(options: { width?: number; height?: number; quality?: 'good' | 'better' | 'best' }): {
+    toPNG(): Buffer;
+  };
+  toPNG(): Buffer;
+}
+
+export interface NativeImageFactory {
+  createFromBuffer(buffer: Buffer): NativeImageLike;
+}
+
+/** Fast in-process PNG/JPEG thumbnail generator using Electron nativeImage,
+ * transparently falling back to FFmpeg when unsupported or empty. */
+export class NativeImageThumbnailGenerator implements ThumbnailGenerator {
+  constructor(
+    private readonly fallback: ThumbnailGenerator,
+    private readonly nativeImageFactory: NativeImageFactory,
+  ) {}
+
+  async generate(
+    sourcePath: string,
+    outputPath: string,
+    sourceWidth: number,
+    sourceHeight: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      throw new ThumbnailGenerationError(
+        'cancelled',
+        `Thumbnail generation was cancelled for ${path.basename(sourcePath)}.`,
+      );
+    }
+    const ext = path.extname(sourcePath).toLowerCase();
+    if (ext === '.png' || ext === '.jpg' || ext === '.jpeg') {
+      try {
+        const bytes = await readFile(path.resolve(sourcePath));
+        if (signal?.aborted) {
+          throw new ThumbnailGenerationError(
+            'cancelled',
+            `Thumbnail generation was cancelled for ${path.basename(sourcePath)}.`,
+          );
+        }
+        const decoded = this.nativeImageFactory.createFromBuffer(bytes);
+        if (!decoded.isEmpty()) {
+          const measured = decoded.getSize();
+          const width = measured.width > 0 ? measured.width : sourceWidth;
+          const height = measured.height > 0 ? measured.height : sourceHeight;
+          if (width > 0 && height > 0) {
+            const scale = Math.min(1, THUMBNAIL_MAX_EDGE / Math.max(width, height));
+            const targetWidth = Math.max(1, Math.min(THUMBNAIL_MAX_EDGE, Math.round(width * scale)));
+            const targetHeight = Math.max(1, Math.min(THUMBNAIL_MAX_EDGE, Math.round(height * scale)));
+            const png =
+              scale < 1
+                ? decoded.resize({ width: targetWidth, height: targetHeight, quality: 'good' }).toPNG()
+                : decoded.toPNG();
+            if (png.byteLength > 0) {
+              await writeFile(path.resolve(outputPath), png);
+              return;
+            }
+          }
+        }
+      } catch (error) {
+        if (error instanceof ThumbnailGenerationError && error.kind === 'cancelled') {
+          throw error;
+        }
+        // Fall through to FFmpeg for any non-standard or undecodable image.
+      }
+    }
+    await this.fallback.generate(sourcePath, outputPath, sourceWidth, sourceHeight, signal);
+  }
+}
 
 export interface ThumbnailGenerator {
   generate(
@@ -140,12 +216,58 @@ export interface ThumbnailDescriptor {
   cacheHit: boolean;
 }
 
+export interface ThumbnailServiceOptions {
+  maxConcurrency?: number;
+}
+
 export class ThumbnailService {
+  private readonly maxConcurrency: number;
+  private activeGenerations = 0;
+  private readonly generationQueue: Array<() => void> = [];
+
   constructor(
     private readonly cache: CacheService,
     private readonly generator: ThumbnailGenerator,
     private readonly inspection = new MediaInspectionService(),
-  ) {}
+    options: ThumbnailServiceOptions = {},
+  ) {
+    this.maxConcurrency = Math.max(
+      1,
+      Math.floor(options.maxConcurrency ?? DEFAULT_MAX_THUMBNAIL_CONCURRENCY),
+    );
+  }
+
+  private async withGenerationSlot<T>(
+    signal: AbortSignal | undefined,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw new ThumbnailGenerationError('cancelled', 'Thumbnail generation was cancelled.');
+    }
+    if (this.activeGenerations >= this.maxConcurrency) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const index = this.generationQueue.indexOf(grant);
+          if (index >= 0) this.generationQueue.splice(index, 1);
+          reject(new ThumbnailGenerationError('cancelled', 'Thumbnail generation was cancelled.'));
+        };
+        const grant = () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        this.generationQueue.push(grant);
+      });
+    }
+    this.activeGenerations += 1;
+    try {
+      return await task();
+    } finally {
+      this.activeGenerations -= 1;
+      const next = this.generationQueue.shift();
+      next?.();
+    }
+  }
 
   async ensureThumbnail(input: {
     projectRoot: string;
@@ -181,15 +303,17 @@ export class ThumbnailService {
       input.projectRoot,
       cacheKey,
       async (temporaryPath) => {
-        await this.generator.generate(
-          input.sourcePath,
-          temporaryPath,
-          input.width,
-          input.height,
-          input.signal,
-        );
-        generatedDimensions =
-          await this.inspectThumbnail(temporaryPath);
+        await this.withGenerationSlot(input.signal, async () => {
+          await this.generator.generate(
+            input.sourcePath,
+            temporaryPath,
+            input.width,
+            input.height,
+            input.signal,
+          );
+          generatedDimensions =
+            await this.inspectThumbnail(temporaryPath);
+        });
       },
     );
     const dimensions =

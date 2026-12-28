@@ -104,6 +104,14 @@ export const assetsInvoke = {
     request: BatchAssetDeleteRequestSchema,
     response: BatchAssetDeleteResponseSchema,
   },
+  displayImage: {
+    channel: IPC_CHANNELS.ASSET_DISPLAY_IMAGE,
+    request: AssetThumbnailReadRequestSchema.required().extend({ purpose: z.enum(['thumbnail', 'canvas']) }),
+    response: z.union([
+      z.object({ status: z.literal('ready'), url: z.string().regex(/^panda-asset:\/\/display\/[0-9a-f-]{36}$/u) }).strict(),
+      z.object({ status: z.enum(['unsupported', 'stale']) }).strict(),
+    ]),
+  },
   readThumbnail: {
     channel: IPC_CHANNELS.ASSET_THUMBNAIL_READ,
     request: AssetThumbnailReadRequestSchema,

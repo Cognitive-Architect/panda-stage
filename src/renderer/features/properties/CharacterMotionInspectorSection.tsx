@@ -7,7 +7,7 @@ import {
   type CharacterNode,
 } from '../characters/characterView';
 import { selectionStore } from '../../stores/selectionStore';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineSettings } from '../timeline/timelineUiStore';
 import { Button } from '../../ui/Button';
 import { DecorativeIcon } from '../../ui';
 
@@ -18,7 +18,7 @@ function optionValue(node: CharacterNode): string {
 export function CharacterMotionInspectorSection({ project, shot, layerId }: { project: Project; shot: Shot; layerId: string | null }) {
   const selectorId = useId();
   const nodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
-  const ui = useTimelineUi();
+  const ui = useTimelineSettings();
   const layer = shot.layers.find(l => l.id === layerId);
   const view = resolveCharacterView(project, layer);
   if (!layer || !view?.nodes.length) return null;

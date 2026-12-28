@@ -1,9 +1,8 @@
+import { editorShotAtTime } from './editorShotFrame';
 import {
   applyResolvedCoverageMasks,
   evaluateLayerMotionAtTime,
   buildEditorStageRenderModel,
-  evaluatePreparedShotAtTime,
-  prepareShotCached,
   projectShotDialogueVisual,
   resolveLayerImageAsset,
   resolveShotCoverageMasks,
@@ -158,12 +157,12 @@ export function evaluateEditorCanvasShot(
     return projectShotDialogueVisual(
       project,
       shot,
-      evaluatePreparedShotAtTime(prepareShotCached(project, shot), currentTimeMs),
+      editorShotAtTime(shot, currentTimeMs, project),
       activeDialogueId,
       dialogueSilence,
     );
   }
-  const atZero = evaluatePreparedShotAtTime(prepareShotCached(project, shot), 0);
+  const atZero = editorShotAtTime(shot, 0, project);
   const baseEditorShot = buildBaseEditorShot(project, shot, atZero);
   let projectedAtZero: EvaluatedShot | undefined;
   const dialogueAtZero = (): EvaluatedShot => projectedAtZero ??=

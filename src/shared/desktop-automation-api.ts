@@ -77,7 +77,7 @@ import { DeliveryProvenanceActionSchema } from './delivery-provenance';
 import { IdleModeSchema, IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSilhouetteWindowSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, ObservationSequenceSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSilhouetteWindowSchema, ObservationSamplesSchema } from './desktop-frame-observation';
 import { AssetReplacementInputFields } from './desktop-automation-asset-replacement-api';
 import { makeDesktopRehearsalSchema, rehearseSequenceStart, RetainedBatchScreeningSchema, RehearsalDraftSchema, ShotArtworkReturnInputSchema } from './desktop-automation-rehearsal-api';
 import { ActionRecipeStepSchema } from '../domain/models/actionRecipe';
@@ -495,7 +495,7 @@ const IntentBindingShape = {
 };
 
 export const DesktopFrameObservationCommandSchema = z.strictObject({
-  name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema]),
+  name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema, ObservationSequenceSchema]),
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
@@ -503,6 +503,9 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
 }).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+  .refine(command => command.samples.kind !== 'sequence' || command.samples.count <= MAX_OBSERVATION_SAMPLES ||
+    !(command.delivery === 'geometry' || command.silhouetteProbe || command.compareToJobId),
+  'Long sequences require ordinary PNG delivery.')
   .refine(command => command.samples.kind !== 'reach-window' || !!command.reachProbe && command.delivery === 'geometry', 'Reach window requires a native geometry reach probe.')
   .refine(command => command.samples.kind !== 'silhouette-window' || !!command.silhouetteProbe, 'Silhouette window requires a native silhouette probe.')
   .refine(command => !command.silhouetteProbe || !(command.output || command.region || command.compareToJobId ||
@@ -2361,7 +2364,11 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   }),
   z.strictObject({ name: z.literal('help'), command: z.string().min(1).max(100) }),
 ]);
-export const DesktopAutomationStreamSchema = z.strictObject({ id: z.uuid(), timings: z.boolean().optional() });
+export const DesktopAutomationStreamSchema = z.strictObject({
+  id: z.uuid(), timings: z.boolean().optional(),
+  waitForObservationMs: z.number().int().min(1).max(1_800_000).optional(),
+  waitForChange: z.strictObject({ since: z.uuid(), timeoutMs: z.number().int().min(1).max(1_800_000) }).optional(),
+});
 export const DesktopAutomationSocketRequestSchema = z.object({
   protocol: z.literal(DESKTOP_AUTOMATION_PROTOCOL),
   credential: z.string().regex(/^[a-f0-9]{64}$/u),

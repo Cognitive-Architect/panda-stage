@@ -11,11 +11,13 @@ import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevi
 import { saveEditorialSequence } from '../../domain/services/EditorialSequenceService';
 import { insertIsolatedPlacementGuards, planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
 import { shotTakeOverrides } from '../../domain/services/RehearsalChanges';
+import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
 type KeyframeCommand = Extract<ProductionEdit, { name: 'layer.keyframe' }>;
 type RootProperty = keyof Extract<KeyframeCommand['edit'], { kind: 'upsert' }>['values'];
-const motion = new LayerMotionService();
+const { ownsValidatedSnapshot } = editorProjectStore;
+const motion = new LayerMotionService({ ownsValidatedSnapshot });
 
 /** Work in authored Shot-local frame times and root-relative values, independent of GUI playhead or selection. */
 export function applyDesktopLayerKeyframe(
@@ -264,7 +266,7 @@ export function applyDesktopLayerKeyframe(
         const key = tracks.find(track => track.property === property)?.keys.find(key => key.timeMs === timeMs);
         if (key) {
           // The curve panel seam preserves existing outgoing curves and dialogue ownership.
-          result = editAnimationPropertyKey(result, { shotId, target, property, keyTimeMs: timeMs }, { value });
+          result = editAnimationPropertyKey(result, { shotId, target, property, keyTimeMs: timeMs }, { value }, ownsValidatedSnapshot);
         } else {
           missing[property] = value;
         }
@@ -303,7 +305,7 @@ export function applyDesktopLayerKeyframe(
       }
       result = editAnimationPropertyKey(project, { shotId, target, property: edit.property, keyTimeMs: timeMs },
         edit.curve.kind === 'bezier' ? { curveToNext: { bezier: edit.curve.bezier } }
-          : { interpolationToNext: edit.curve.easing, curveToNext: undefined });
+          : { interpolationToNext: edit.curve.easing, curveToNext: undefined }, ownsValidatedSnapshot);
       break;
     }
   }

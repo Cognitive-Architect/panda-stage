@@ -43,9 +43,9 @@ describe('Desktop EditorShell contract', () => {
     const workbench = readSource('src/renderer/shell/EditorWorkbench.tsx');
     const preference = readSource('src/renderer/shell/editorWorkbenchLayout.ts');
 
-    expect(workbench).toContain(
-      'createPortal(panels[id], mounts.nodes[id], id)',
-    );
+    expect(workbench).toContain('createPortal(');
+    expect(workbench).toContain('{panels[id]}</RetainedPanel>');
+    expect(workbench).toContain('mounts.nodes[id], id');
     expect(preference).toContain('panda-stage:editor-workbench:v1');
     for (const layoutSource of [workbench, preference]) {
       expect(layoutSource).not.toMatch(

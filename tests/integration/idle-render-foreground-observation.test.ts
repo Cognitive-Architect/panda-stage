@@ -80,8 +80,11 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
   const observer = new ExportService(renderer, fs);
   let requestingTurn!: () => void;
   const turnRequested = new Promise<void>(resolve => { requestingTurn = resolve; });
+  // Main may still have the previous snapshot when an edit is followed immediately by observe.frames.
+  let synchronized = getSnapshot(root);
+  const observationSnapshot = (candidateRoot: string) => candidateRoot === root ? synchronized : null;
   const captureActivity = vi.fn();
-  const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), (signal, priority) => {
+  const observation = createDesktopFrameObservationJobs(observer, observationSnapshot, dir, () => !background.reservesFrameRenderer(), (signal, priority) => {
     requestingTurn();
     return background.acquireForegroundRenderer(signal, priority);
   }, undefined, undefined, undefined, undefined, captureActivity);
@@ -90,6 +93,7 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
   const senderFrame = { routingId: 4 };
   const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    if (request.captureProductionBaseline && request.command.name === 'query') synchronized = getSnapshot(root);
     const result = executeDesktopAutomation(request, () => false);
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
       hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
@@ -122,7 +126,9 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
     await observation.whenSettled(jobId);
     await vi.waitFor(() => expect(captureActivity.mock.calls).toEqual([[true], [false]]));
     const observed = (await run('job.status', { jobId })).data;
-    expect(observed).toMatchObject({ status: 'completed' });
+    expect(observed).toMatchObject({ status: 'completed', revision: edited.revision });
+    await expect(run('observe.frames', { session, expectedRevision: revision, jobId: randomUUID(), shotId: laterId,
+      samples: { kind: 'times', timesMs: [0] } })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     expect(decodeRgbaPng(await readFile(observed.frames[0].path)).data[0]).toBe(143);
     expect((await dispatchIdle({ kind: 'status' }, edited.revision)).data).toMatchObject({ revision: edited.revision, interruptions: 0 });
     const leaseOrder = loads.map(load => load.jobId);

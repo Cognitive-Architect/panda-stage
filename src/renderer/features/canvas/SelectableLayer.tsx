@@ -218,6 +218,61 @@ interface LayerGesture {
   cancelled: boolean;
 }
 
+interface LayerGestureController {
+  start(node: Konva.Node, kind: 'drag' | 'transform'): void;
+  end(): LayerGesture | null;
+  current(): LayerGesture | null;
+}
+
+interface AppliedVisualCacheEntry {
+  mode: 'effects' | 'composite';
+  boundsX: number;
+  boundsY: number;
+  boundsWidth: number;
+  boundsHeight: number;
+  effectsKey: string;
+  contentKey: string;
+  objectRefs: readonly unknown[];
+}
+
+const appliedVisualCache = new WeakMap<Konva.Group, AppliedVisualCacheEntry>();
+
+function serializeEffectsKey(
+  effects: LayerVisualEffects | undefined,
+  effectStack: readonly EvaluatedLayerEffect[] | undefined,
+): string {
+  const legacy = effects
+    ? `${effects.blur}|${effects.feather}|${effects.silhouette ?? ''}|${effects.blend}|${effects.glow.radius}:${effects.glow.color}|${effects.outline.radius}:${effects.outline.color}`
+    : '';
+  const stack = effectStack?.length ? JSON.stringify(effectStack) : '';
+  return `${legacy}#${stack}`;
+}
+
+function sameCacheEntry(
+  previous: AppliedVisualCacheEntry | undefined,
+  next: AppliedVisualCacheEntry,
+): boolean {
+  if (
+    !previous ||
+    previous.mode !== next.mode ||
+    previous.boundsX !== next.boundsX ||
+    previous.boundsY !== next.boundsY ||
+    previous.boundsWidth !== next.boundsWidth ||
+    previous.boundsHeight !== next.boundsHeight ||
+    previous.effectsKey !== next.effectsKey ||
+    previous.contentKey !== next.contentKey ||
+    previous.objectRefs.length !== next.objectRefs.length
+  ) {
+    return false;
+  }
+  for (let index = 0; index < next.objectRefs.length; index += 1) {
+    if (!Object.is(previous.objectRefs[index], next.objectRefs[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function restoreLayerNode(node: Konva.Node, render: StageLayerRenderInstruction): void {
   node.position({ x: render.x, y: render.y });
   node.scale({ x: render.scaleX, y: render.scaleY });
@@ -228,39 +283,86 @@ export function InteractiveSelectableLayer(props: SelectableLayerProps): React.J
   const { gestureContext, nodeRef, render, positionAuthoringSession } = props;
   const cancelledNode = useRef<Konva.Node | null>(null);
   const activeGesture = useRef<LayerGesture | null>(null);
-  useLayoutEffect(() => {
-    if (cancelledNode.current && cancelledNode.current === nodeRef.current) restoreLayerNode(cancelledNode.current, render);
-    cancelledNode.current = null;
-    const cancel = () => {
-      const active = activeGesture.current;
-      if (!active || active.cancelled) return;
-      active.cancelled = true;
-      const { node, kind } = active;
-      restoreLayerNode(node, render);
-      if (kind === 'drag') node.stopDrag();
-      else {
-        const transformer = node.getStage()?.findOne<Konva.Transformer>('.layer-transformer');
-        if (transformer?.nodes().includes(node)) transformer.stopTransform();
-      }
-      positionAuthoringSession?.cancel();
+  const latest = useRef({ render, positionAuthoringSession });
+  latest.current = { render, positionAuthoringSession };
+  const listenersCleanup = useRef<(() => void) | null>(null);
+
+  const detachListeners = () => {
+    listenersCleanup.current?.();
+    listenersCleanup.current = null;
+  };
+
+  const cancelActiveGesture = () => {
+    const active = activeGesture.current;
+    if (!active || active.cancelled) return;
+    active.cancelled = true;
+    detachListeners();
+    const { node, kind } = active;
+    restoreLayerNode(node, latest.current.render);
+    if (kind === 'drag') node.stopDrag();
+    else {
+      const transformer = node.getStage()?.findOne<Konva.Transformer>('.layer-transformer');
+      if (transformer?.nodes().includes(node)) transformer.stopTransform();
+    }
+    latest.current.positionAuthoringSession?.cancel();
+  };
+
+  const attachListeners = () => {
+    if (listenersCleanup.current) return;
+    const cancel = () => cancelActiveGesture();
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') cancelActiveGesture();
     };
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') cancel(); };
     window.addEventListener('blur', cancel);
     window.addEventListener('pointercancel', cancel, true);
     window.addEventListener('lostpointercapture', cancel, true);
     window.addEventListener('keydown', escape, true);
-    return () => {
-      cancelledNode.current = activeGesture.current?.node ?? null;
-      cancel();
+    listenersCleanup.current = () => {
       window.removeEventListener('blur', cancel);
       window.removeEventListener('pointercancel', cancel, true);
       window.removeEventListener('lostpointercapture', cancel, true);
       window.removeEventListener('keydown', escape, true);
     };
+  };
+
+  const gestureController = useRef<LayerGestureController | null>(null);
+  if (!gestureController.current) {
+    gestureController.current = {
+      start(node, kind) {
+        activeGesture.current = { node, kind, cancelled: false };
+        attachListeners();
+      },
+      end() {
+        const active = activeGesture.current;
+        activeGesture.current = null;
+        detachListeners();
+        return active;
+      },
+      current() {
+        return activeGesture.current;
+      },
+    };
+  }
+
+  useLayoutEffect(() => {
+    if (cancelledNode.current && cancelledNode.current === nodeRef.current) {
+      restoreLayerNode(cancelledNode.current, latest.current.render);
+    }
+    cancelledNode.current = null;
+    return () => {
+      if (activeGesture.current) {
+        cancelledNode.current = activeGesture.current.node;
+        cancelActiveGesture();
+      }
+    };
     // The context identifies the baseline evaluated values for the active gesture.
   }, [gestureContext, positionAuthoringSession]);
 
-  return <SelectableLayer {...props} gesture={activeGesture} />;
+  useLayoutEffect(() => () => {
+    detachListeners();
+  }, []);
+
+  return <SelectableLayer {...props} gesture={gestureController.current} />;
 }
 
 export function SelectableLayer({
@@ -300,7 +402,7 @@ export function SelectableLayer({
   pinWarpEditing = null,
   onPositionAuthoringCommit = () => undefined,
   onError,
-}: SelectableLayerProps & { gesture?: React.RefObject<LayerGesture | null> }): React.JSX.Element {
+}: SelectableLayerProps & { gesture?: LayerGestureController }): React.JSX.Element {
   const pixel = 1 / Math.max(0.001, viewportScale);
   const selectionStroke = readCanvasControlColor('action-primary');
   const guideStroke = readCanvasControlColor('text-secondary');
@@ -405,10 +507,50 @@ export function SelectableLayer({
     : null;
   const headGroup = visual?.headGroup ?? null;
   const headPartIds = new Set(headGroup?.partIds ?? []);
+  // Motion handlers are rebuilt on each project revision. Only a selected
+  // part draws handles or holds a drag draft inside the filtered group.
+  const motionOverlay = characterMotion && (characterMotion.selectedTargetId ||
+    characterMotion.selectedPartId || characterMotion.selectedPartIds?.length);
+  const buildLocalCacheSignature = (): { contentKey: string; objectRefs: unknown[] } => {
+    const objectRefs: unknown[] = [
+      structuredCanvas?.canvas ?? null,
+      pinWarp?.committed ?? null,
+      motionOverlay ? characterMotion : Boolean(characterMotion),
+      hiddenCharacterPartIds ?? null,
+      onlyCharacterPartIds ?? null,
+    ];
+    const partsKey: string[] = [];
+    for (const { part, image: partImage, flaGraphicCanvas } of resolvedPartImages) {
+      objectRefs.push(
+        partImage ?? null,
+        flaGraphicCanvas?.canvas ?? null,
+        part.bitmapSkin ?? null,
+        part.particleBatch ?? null,
+        part.compositionClips ?? null,
+        part.nestedGroup ?? null,
+      );
+      if (part.imageTransform) {
+        const { a, b, c, d, tx, ty } = part.imageTransform;
+        partsKey.push([a, b, c, d, tx, ty].join(','));
+      }
+      partsKey.push(
+        `${part.partId}:${part.assetId ?? ''}:${part.visible === false ? 0 : 1}:${part.opacity ?? 1}:${part.rotationDeg}:${part.flipX ? 1 : 0}:${part.localRect.x},${part.localRect.y},${part.localRect.width},${part.localRect.height}:${partImage?.naturalWidth ?? 0}x${partImage?.naturalHeight ?? 0}`,
+      );
+    }
+    const headKey = headGroup
+      ? `${headGroup.pivot.x},${headGroup.pivot.y},${headGroup.transform.translateX},${headGroup.transform.translateY},${headGroup.transform.rotationDeg},${headGroup.transform.scaleX},${headGroup.transform.scaleY},${headGroup.partIds.join(',')}`
+      : '';
+    const cropKey = visual?.compositionCrop
+      ? `${visual.compositionCrop.x},${visual.compositionCrop.y},${visual.compositionCrop.width},${visual.compositionCrop.height}:${visual.explicitCompositionCrop ? 1 : 0}`
+      : '';
+    const contentKey = `${completeVisualReady ? 1 : 0}|${compositeVisual ? 1 : 0}|${flaGraphicEditPartId ?? ''}|${headKey}|${cropKey}|${partsKey.join(';')}`;
+    return { contentKey, objectRefs };
+  };
   const cacheCompositeVisual = (visualNode: Konva.Group | null): void => {
     if (!visualNode) return;
-    visualNode.clearCache();
     if (characterMotion || flaGraphicEditPartId) {
+      appliedVisualCache.delete(visualNode);
+      visualNode.clearCache();
       // Refresh per-Part hit targets after all children have committed, including
       // on an unselected Layer. Avoid retaining the previous composite hit map.
       queueMicrotask(() => visualNode.getLayer()?.drawHit());
@@ -419,17 +561,37 @@ export function SelectableLayer({
       !completeVisualReady ||
       visualBounds.width <= 0 ||
       visualBounds.height <= 0
-    ) return;
+    ) {
+      appliedVisualCache.delete(visualNode);
+      visualNode.clearCache();
+      return;
+    }
+    const signature = buildLocalCacheSignature();
+    const nextEntry: AppliedVisualCacheEntry = {
+      mode: 'composite',
+      boundsX: visualBounds.x,
+      boundsY: visualBounds.y,
+      boundsWidth: visualBounds.width,
+      boundsHeight: visualBounds.height,
+      effectsKey: '',
+      contentKey: signature.contentKey,
+      objectRefs: signature.objectRefs,
+    };
+    if (visualNode.isCached() && sameCacheEntry(appliedVisualCache.get(visualNode), nextEntry)) {
+      return;
+    }
     // Konva applies a Group opacity while drawing each child. Cache the
     // complete Body+Head+Face group first so the logical Character opacity is
     // applied once to the flattened overlap, while the outer root remains
     // the only transform/interaction owner.
+    visualNode.clearCache();
     visualNode.cache({
       height: visualBounds.height,
       width: visualBounds.width,
       x: visualBounds.x,
       y: visualBounds.y,
     });
+    appliedVisualCache.set(visualNode, nextEntry);
     visualNode.getLayer()?.batchDraw();
   };
   const selectVisualPart = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>, part: LayerVisualParts['parts'][number]) => {
@@ -588,7 +750,7 @@ export function SelectableLayer({
     };
     return (
       <CharacterMotionPart
-        key={part.partId + characterMotion.contextKey}
+        key={motionOverlay ? part.partId + characterMotion.contextKey : part.partId}
         part={part}
         targetId={targetId}
         capabilities={node?.capabilities}
@@ -755,7 +917,7 @@ export function SelectableLayer({
       name="selectable-canvas-layer"
       onDragStart={(event) => {
         if (gesture && event.target !== nodeRef.current) return;
-        if (gesture) gesture.current = { node: event.target, kind: 'drag', cancelled: false };
+        if (gesture) gesture.start(event.target, 'drag');
         event.cancelBubble = true;
         onSelect(layer.id, undefined, { source: 'drag-start' });
       }}
@@ -769,8 +931,7 @@ export function SelectableLayer({
       onDragEnd={(event) => {
         if (gesture && event.target !== nodeRef.current) return;
         if (gesture) {
-          const active = gesture.current;
-          gesture.current = null;
+          const active = gesture.end();
           if (!active || active.cancelled) return;
         }
         if (positionAuthoringSession) {
@@ -807,7 +968,7 @@ export function SelectableLayer({
         }
       }}
       onDragMove={(event) => {
-        if (gesture && (event.target !== nodeRef.current || gesture.current?.cancelled)) return;
+        if (gesture && (event.target !== nodeRef.current || gesture.current()?.cancelled)) return;
         if (positionAuthoringSession) {
           clampPositionAuthoringNode(event.target);
         } else {
@@ -827,13 +988,12 @@ export function SelectableLayer({
       }
       opacity={render.opacity}
       onTransformStart={(event) => {
-        if (gesture && event.target === nodeRef.current) gesture.current = { node: event.target, kind: 'transform', cancelled: false };
+        if (gesture && event.target === nodeRef.current) gesture.start(event.target, 'transform');
       }}
       onTransformEnd={(event) => {
         if (gesture && event.target !== nodeRef.current) return;
         if (gesture) {
-          const active = gesture.current;
-          gesture.current = null;
+          const active = gesture.end();
           if (!active || active.cancelled) return;
         }
         const node = event.target as Konva.Group;
@@ -901,7 +1061,22 @@ export function SelectableLayer({
           {orderedHistory && images ? <StageTemporalVisual bounds={visual.compositionCrop} sourceClip={visual.compositionCrop}
             effects={effects} stack={effectStack!} groups={historyGroups} images={images}>{compositionContents}</StageTemporalVisual> :
           <Group ref={effects || effectStack?.length ? node => {
-            if (node) cacheLayerVisualEffects(node, visual.compositionCrop!, effects, effectStack);
+            if (!node) return;
+            const signature = buildLocalCacheSignature();
+            const historyRef = historyGroups.length > 0 ? historyGroups : null;
+            const nextEntry: AppliedVisualCacheEntry = {
+              mode: 'effects',
+              boundsX: visual.compositionCrop!.x,
+              boundsY: visual.compositionCrop!.y,
+              boundsWidth: visual.compositionCrop!.width,
+              boundsHeight: visual.compositionCrop!.height,
+              effectsKey: serializeEffectsKey(effects, effectStack),
+              contentKey: signature.contentKey,
+              objectRefs: [...signature.objectRefs, historyRef],
+            };
+            if (node.isCached() && sameCacheEntry(appliedVisualCache.get(node), nextEntry)) return;
+            cacheLayerVisualEffects(node, visual.compositionCrop!, effects, effectStack);
+            appliedVisualCache.set(node, nextEntry);
           } : cacheCompositeVisual}>
             {compositionContents}
           </Group>}
@@ -914,7 +1089,21 @@ export function SelectableLayer({
         ) : (effects && !pinWarpOwnsEffects || effectStack?.length) && (structuredVisual || completeVisualReady) ? (
           <Group name="selectable-layer-effects" ref={(node) => {
             if (!node) return;
-            cacheLayerVisualEffects(node, effectBounds, pinWarpOwnsEffects ? undefined : effects, effectStack);
+            const activeEffects = pinWarpOwnsEffects ? undefined : effects;
+            const signature = buildLocalCacheSignature();
+            const nextEntry: AppliedVisualCacheEntry = {
+              mode: 'effects',
+              boundsX: effectBounds.x,
+              boundsY: effectBounds.y,
+              boundsWidth: effectBounds.width,
+              boundsHeight: effectBounds.height,
+              effectsKey: serializeEffectsKey(activeEffects, effectStack),
+              contentKey: signature.contentKey,
+              objectRefs: signature.objectRefs,
+            };
+            if (node.isCached() && sameCacheEntry(appliedVisualCache.get(node), nextEntry)) return;
+            cacheLayerVisualEffects(node, effectBounds, activeEffects, effectStack);
+            appliedVisualCache.set(node, nextEntry);
             node.getLayer()?.batchDraw();
           }}>
             {structuredVisual ?? renderedParts}

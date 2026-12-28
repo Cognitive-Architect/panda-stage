@@ -16,7 +16,7 @@ import {
   type Layer,
   type Shot,
 } from '../../../domain';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -194,7 +194,7 @@ export function AfterimagePanel({
   onCancel, targetLayerId, initialTimeMs, suspended, onPreview, onInvalidatePreview, onApplied,
 }: AfterimagePanelProps): React.JSX.Element {
   useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
@@ -202,7 +202,7 @@ export function AfterimagePanel({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const draftTimeMs = initialTimeMs ?? currentTimeMs;
 
   const targetState = resolveAfterimageTarget(targetLayerId);

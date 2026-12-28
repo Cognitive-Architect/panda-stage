@@ -64,7 +64,7 @@ export function TimelineSpacerBar({
   disabled = false,
   onClose,
 }: TimelineSpacerBarProps): React.JSX.Element {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const shot = snapshot?.project.shots.find((candidate) => candidate.id === shotId);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();

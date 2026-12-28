@@ -1,5 +1,6 @@
 import {
   selectH264LevelHex,
+  applyPngOffsets, type PngBatchMessage,
   type ExportEncodePngBatchRequest,
   type ExportEncodePngBatchResult,
   type ExportEncodeVideoBatchRequest,
@@ -103,6 +104,11 @@ async function rasterizeSvgToPngBytes(bytes: Uint8Array): Promise<Uint8Array | n
   }
 }
 
+function equalMediaBytes(a: Uint8Array, b: Uint8Array): boolean {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /**
  * Resident multi-worker coordinator inside the single hidden Chromium window.
  * Fans out closed 2s GOP segments across up to 8 dedicated Web Workers running
@@ -110,6 +116,12 @@ async function rasterizeSvgToPngBytes(bytes: Uint8Array): Promise<Uint8Array | n
  */
 export class DirectBatchCoordinator {
   private readonly workers: Worker[] = [];
+  // One bounded, immutable comparison set shared by all workers in the last
+  // successful PNG pool. Never assume a project-local asset ID denotes bytes.
+  private pngMedia?: {
+    projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
+    entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>;
+  };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
@@ -167,6 +179,7 @@ export class DirectBatchCoordinator {
   }
 
   private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
+    this.pngMedia = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -385,8 +398,13 @@ export class DirectBatchCoordinator {
     }
   }
 
-  async encodePngBatch(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
-    return this.runSerialized(() => this.encodePngBatchInternal(request));
+  async encodePngBatch(message: PngBatchMessage): Promise<ExportEncodePngBatchResult> {
+    return this.runSerialized(async () => {
+      const request = 'previousRequestId' in message ? applyPngOffsets(this.pngMedia?.request, message) : message;
+      if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
+        error: 'The prior PNG batch is no longer resident.' };
+      return this.encodePngBatchInternal(request);
+    });
   }
 
   private async encodePngBatchInternal(request: ExportEncodePngBatchRequest): Promise<ExportEncodePngBatchResult> {
@@ -445,6 +463,23 @@ export class DirectBatchCoordinator {
     }
     const workerCount = Math.max(1, Math.min(maxWorkers, chunks.length));
     const pool = this.ensureWorkers(workerCount);
+    const previous = this.pngMedia;
+    this.pngMedia = undefined;
+    const retainIds: string[] = [];
+    const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>();
+    const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
+    const changed = bounded ? workerMedia.filter(entry => {
+      const old = previous?.projectId === request.project.id ? previous.entries.get(entry.assetId) : undefined;
+      if (old && old.mimeType === entry.mimeType && old.bytes.length === entry.bytes.length &&
+          equalMediaBytes(old.bytes, entry.bytes)) {
+        retainIds.push(entry.assetId);
+        entries.set(entry.assetId, old);
+        return false;
+      }
+      entries.set(entry.assetId, { ...entry, bytes: entry.bytes.slice() });
+      return true;
+    }) : workerMedia;
+    const reusable = entries.size === workerMedia.length && retainIds.length > 0;
     this.activeJobId = jobId;
 
     const doneChunks: Array<{
@@ -553,7 +588,8 @@ export class DirectBatchCoordinator {
             renderSettings: request.renderSettings,
             dialogueSilence: request.dialogueSilence,
             solidClear: request.solidClear,
-            media: workerMedia,
+            ...(reusable && previous?.pool.has(worker)
+              ? { media: changed, retainIds } : { media: workerMedia }),
             encoderConfig: null,
           } satisfies DirectBatchWorkerInMessage);
         }
@@ -578,6 +614,11 @@ export class DirectBatchCoordinator {
         };
       }
 
+      if (entries.size === workerMedia.length && entries.size) {
+        const keep = request.project.shots.length === 1 && request.media.every(m => m.mimeType !== 'image/svg+xml');
+        this.pngMedia = { projectId: request.project.id, pool: new Set(pool), entries,
+          ...(keep && { request: { ...request, media: request.media.map(m => ({ ...m, bytes: entries.get(m.assetId)!.bytes })) } }) };
+      }
       doneChunks.sort((a, b) => a.chunkId - b.chunkId);
       const frameIndices: number[] = [];
       const frameUniqueMap: number[] = [];
@@ -622,6 +663,7 @@ export class DirectBatchCoordinator {
   }
 
   dispose(): void {
+    this.pngMedia = undefined;
     for (const worker of this.workers) {
       try {
         worker.terminate();

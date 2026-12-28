@@ -120,6 +120,38 @@ function reconcile(
 }
 
 describe('Canvas image resource lifecycle — Issue #450', () => {
+  it('uses anonymous display URLs only for stills and never retries a stale source as bytes', async () => {
+    const url = 'panda-asset://display/00000000-0000-4000-8000-000000000001';
+    const displayImage = vi.fn().mockResolvedValueOnce({ status: 'ready', url }).mockResolvedValue({ status: 'stale' });
+    const readCanvasImage = vi.fn(async () => readyImage());
+    vi.stubGlobal('window', { pandaStage: { assets: { displayImage, readCanvasImage } } });
+    const images: FakeImage[] = [];
+    const session = new CanvasImageResourceSession({
+      createImage: () => {
+        const image = createFakeImage();
+        images.push(image);
+        return image as unknown as HTMLImageElement;
+      },
+      createObjectUrl: () => 'blob:sample',
+      revokeObjectUrl: vi.fn(),
+    });
+    try {
+      const frame = ASSET_ID + '#frame:1';
+      session.reconcile({ contextKey: CONTEXT, projectRoot: PROJECT_ROOT,
+        assets: [{ id: ASSET_ID, sha256: HASH_A }, { id: frame, sha256: HASH_B }] }, () => undefined);
+      await flushMicrotasks();
+      expect(images).toContainEqual(expect.objectContaining({ crossOrigin: 'anonymous', src: url }));
+      expect(readCanvasImage).toHaveBeenCalledWith(expect.objectContaining({ assetId: frame }));
+      session.reconcile({ contextKey: CONTEXT, projectRoot: PROJECT_ROOT, assets: [{ id: ASSET_ID, sha256: HASH_B }] }, () => undefined);
+      await flushMicrotasks();
+      expect(displayImage).toHaveBeenCalledTimes(2);
+      expect(readCanvasImage).toHaveBeenCalledTimes(1);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('invalidates only the relevant exact image and ignores a superseded read', async () => {
     const otherId = '10000000-0000-4000-8000-000000000002';
     const superseded = deferred<AssetCanvasImageReadResponse>();

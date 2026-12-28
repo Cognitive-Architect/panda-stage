@@ -17,13 +17,13 @@ import {
  * the Project, dirty state, revision, or History.
  */
 export function useStructuredGraphicSelection() {
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const parentScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const partId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterPartId);
   const scope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getStructuredEditScope);
-  const shotTimeMs = useSyncExternalStore(timelineUiStore.subscribe,
+  const shotTimeMs = useSyncExternalStore(timelineUiStore.subscribeTime,
     () => scope?.partOccurrence ? timelineUiStore.getSnapshot().currentTimeMs : undefined);
   const path = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredNodePath);
   const regionRef = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredRegionRef);
@@ -34,7 +34,7 @@ export function useStructuredGraphicSelection() {
     selectionStore.isFlaShapeTweenHintEditActive,
   );
   const internalContext = useSyncExternalStore<FlaGraphicInternalTimelineContext | null>(
-    timelineUiStore.subscribe,
+    timelineUiStore.subscribeSettings,
     () => timelineUiStore.getSnapshot().flaGraphicInternalContext,
   );
   const exposure = flaGraphicExposureSelectionFromContext(internalContext, layerId);

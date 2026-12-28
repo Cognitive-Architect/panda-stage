@@ -844,6 +844,8 @@ export class EditorShellSession {
   }
 
   private async flushAutosave(): Promise<void> {
+    // A session transition can precede the React effect that queues autosave.
+    if (this.store.flushPresentation()) await this.syncAutosave(this.store.getSnapshot());
     await this.autosaveUpdateQueue;
     const failure = this.autosaveUpdateFailure;
     this.autosaveUpdateFailure = null;
@@ -968,7 +970,7 @@ export function EditorShell(): React.JSX.Element {
     setPanelVisibility(current => current[panel] === visible ? current : { ...current, [panel]: visible });
   }, [clearCreativeStagePick]);
   const projectSnapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -4408,7 +4410,7 @@ export function EditorShell(): React.JSX.Element {
           <PendingDialoguePlacementProvider desktopWorkbench>
             <GraphicFrameTargetProvider>
               <div className="workbench-body" data-testid="editor-body" inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}>
-                <EditorWorkbench onPanelVisibilityChange={updatePanelVisibility}
+                <EditorWorkbench onPanelVisibilityChange={updatePanelVisibility} panelVisibility={panelVisibility}
                   controls={workbench}
                   canHide={(panel) => {
                     if (panel === 'assets') return !assemblyActive && !characterFloatMode && !flaCharacterCommitActiveRef.current;
@@ -4537,7 +4539,7 @@ export function EditorShell(): React.JSX.Element {
                           <AdjustmentLayerControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                           <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         </div>
-                        <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
+                        <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence} panelVisible={panelVisibility.stage !== false}
                           onPreviewDraft={openDraftPreview}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}

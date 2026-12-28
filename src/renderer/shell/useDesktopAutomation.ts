@@ -48,6 +48,11 @@ interface EditorTransportState {
 }
 type EditorState = { closePreview?: () => void; readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
+function canCoalescePresentation(name: DesktopAutomationRendererRequest['command']['name']): boolean {
+  return name === 'dialogue.update' || name === 'dialogue.anchor' || name === 'dialogue.timing' ||
+    name === 'layer.keyframe' || name === 'shot.rename' || name === 'audio.edit' || name === 'camera.edit';
+}
+
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
   const latest = useRef(state);
@@ -60,6 +65,7 @@ export function useDesktopAutomation(state: EditorState): void {
     const pointers = new Set<number>();
     let htmlDrag = false;
     let dispatching = false;
+    let afterCapture = false;
     let disposed = false;
     function rejectPaused(request: DesktopAutomationRendererRequest): void {
       bridge?.respond({ requestId: request.requestId, result: {
@@ -82,6 +88,8 @@ export function useDesktopAutomation(state: EditorState): void {
           return;
         }
         queue.shift();
+        // A previously busy queue can drain several writes before a save or undo.
+        if (!canCoalescePresentation(request.command.name)) editorProjectStore.flushPresentation();
         const pauseGeneration = getDesktopAutomationPauseGeneration();
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
@@ -213,11 +221,26 @@ export function useDesktopAutomation(state: EditorState): void {
           });
           return;
         }
-        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview) });
+        const execute = () => executeDesktopAutomationEdit(
+          request, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview,
+        );
+        const result = canCoalescePresentation(name)
+          ? editorProjectStore.runCoalescedPresentation(execute)
+          : execute();
+        bridge?.respond({ requestId: request.requestId, result });
+        // During alternating edits and captures, start the existing queued
+        // autosave delta on the edit turn. A subsequent scope read still
+        // checks the editor and awaits the matching revision (or retries).
+        if (afterCapture && name === 'layer.keyframe' && result.ok && syncAssetImport) {
+          const current = editorProjectStore.getSnapshot();
+          if (current) editorProjectStore.trackSnapshotSync(syncAssetImport(current).catch(() => undefined));
+        }
+        afterCapture = false;
       }
     }
 
     function onDown(event: PointerEvent): void {
+      editorProjectStore.flushPresentation();
       if (event.isPrimary && event.button === 0) pointers.add(event.pointerId);
     }
     function onEnd(event: PointerEvent): void {
@@ -229,6 +252,8 @@ export function useDesktopAutomation(state: EditorState): void {
     function onBlur(): void { pointers.clear(); onDragEnd(); }
 
     window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', editorProjectStore.flushPresentation, true);
+    document.addEventListener('visibilitychange', editorProjectStore.flushPresentation);
     window.addEventListener('pointerup', onEnd, true);
     window.addEventListener('pointercancel', onEnd, true);
     window.addEventListener('lostpointercapture', onEnd, true);
@@ -237,6 +262,15 @@ export function useDesktopAutomation(state: EditorState): void {
     window.addEventListener('drop', onDragEnd, true);
     window.addEventListener('blur', onBlur);
     const unsubscribe = bridge.onRequest(request => {
+      // The internal capture barrier reads and synchronizes the current store below.
+      // Leave pending presentation to its normal frame/deadline instead of forcing
+      // React and Konva to redraw before the snapshot can be acknowledged.
+      const snapshotRead = request.captureProductionBaseline && request.command.name === 'query' &&
+        request.command.target.kind === 'project';
+      if (request.command.name !== 'layer.keyframe') afterCapture = Boolean(snapshotRead);
+      if (!snapshotRead && !canCoalescePresentation(request.command.name)) {
+        editorProjectStore.flushPresentation();
+      }
       if (request.command.name === 'production.reconcile') {
         const actions = latest.current.genesisScript;
         const send = (result: import('../../shared/desktop-automation-api').DesktopAutomationResult) => {
@@ -301,11 +335,13 @@ export function useDesktopAutomation(state: EditorState): void {
           const respond = () => {
             if (!disposed) bridge.respond({ requestId: request.requestId, result: projectResult });
           };
-          // For an accepted durable submit, publish this exact editor revision
+          // For frame observation or a durable submit, publish this editor revision
           // to Main before acknowledging the scope query. This does not save it.
           if (request.captureProductionBaseline && snapshot && state.syncAssetImport &&
               !desktopAvailability.busy && !desktopAvailability.paused) {
-            void state.syncAssetImport(snapshot).then(respond, respond);
+            const update = state.syncAssetImport(snapshot);
+            editorProjectStore.trackSnapshotSync(update);
+            void update.then(respond, respond);
           } else respond();
         } else {
           bridge.respond({ requestId: request.requestId, result });
@@ -317,20 +353,29 @@ export function useDesktopAutomation(state: EditorState): void {
         return;
       }
       queue.push(request);
-      schedule();
+      // On an idle IPC turn flush can check gestures and busy state immediately.
+      if (!dispatching && timer === undefined) flush();
     });
 
+    const unsubscribeChanges = editorProjectStore.subscribeChanges(() => bridge.projectChanged?.());
     const unsubscribePause = subscribeDesktopAutomationPause(() => {
+      bridge.projectChanged?.();
       if (isDesktopAutomationPaused()) {
+        if (timer !== undefined) window.clearTimeout(timer);
+        timer = undefined;
+        editorProjectStore.flushPresentation();
         for (const request of queue.splice(0)) rejectPaused(request);
       }
     });
     return () => {
       disposed = true;
+      unsubscribeChanges();
       unsubscribePause();
       unsubscribe();
       if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', editorProjectStore.flushPresentation, true);
+      document.removeEventListener('visibilitychange', editorProjectStore.flushPresentation);
       window.removeEventListener('pointerup', onEnd, true);
       window.removeEventListener('pointercancel', onEnd, true);
       window.removeEventListener('lostpointercapture', onEnd, true);

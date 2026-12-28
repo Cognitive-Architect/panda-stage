@@ -7,6 +7,26 @@ import {
 } from '../../../../src/renderer/features/timeline/timelineUiStore';
 
 describe('timelineUiStore seek boundaries', () => {
+  it('publishes time and settings independently, and resets both together', () => {
+    timelineUiStore.resetForShot();
+    const settings = timelineUiStore.getSettings();
+    const times: number[] = [], scroll: number[] = [];
+    const offTime = timelineUiStore.subscribeTime(() => times.push(timelineUiStore.getCurrentTime()));
+    const offSettings = timelineUiStore.subscribeSettings(() => scroll.push(timelineUiStore.getSettings().scrollPx));
+    try {
+      timelineUiStore.seek(500, 1000);
+      timelineUiStore.seek(500, 1000);
+      expect(timelineUiStore.getSettings()).toBe(settings);
+      expect(scroll).toEqual([]);
+      timelineUiStore.setScrollPx(10);
+      expect(times).toEqual([500]);
+      expect(scroll).toEqual([10]);
+      timelineUiStore.resetForShot();
+      expect(times).toEqual([500, 0]);
+      expect(scroll).toEqual([10, 0]);
+    } finally { offTime(); offSettings(); }
+  });
+
   it('clamps and snaps seek into [0, durationMs] without touching the project', () => {
     const before = editorProjectStore.getSnapshot();
     timelineUiStore.seek(5000, 3000);

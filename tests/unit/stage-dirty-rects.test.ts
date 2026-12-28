@@ -127,6 +127,39 @@ describe('guarded hidden Stage dirty pixels', () => {
     expect(scene.pixels).toEqual(scene.reference());
   });
 
+  it('patches editor moves beside a stable filtered bitmap and invalidates changed filters and backdrop draws', () => {
+    const scene = plate();
+    scene.layer.getAttrs().name = 'project-artwork';
+    const cache = { x: 0, y: 0, scene: { width: 6, height: 5, pixelRatio: 1 } };
+    const effect = Object.assign(new SceneNode('Group', { filters: [() => undefined] }), {
+      isCached: () => true, _filterUpToDate: true, _getCanvasCache: () => cache,
+      _transformedRect: () => row(9, 2, 6, 5),
+    });
+    const filtered = scene.world.children[2]!;
+    filtered.children.push(effect);
+    const painter = new StageDirtyRectPainter();
+    const draw = () => painter.drawPreviewScene(scene.layer, 'editor', scene.drawPartial).mode;
+    // Konva populates the filter cache lazily, inside the first full draw.
+    effect._filterUpToDate = false;
+    expect(painter.drawPreviewScene(scene.layer, 'editor', () => {
+      scene.drawPartial();
+      effect._filterUpToDate = true;
+    }).mode).toBe('full');
+    scene.world.children[1]!.move(22);
+    expect(draw()).toBe('partial');
+    expect(scene.pixels).toEqual(scene.reference());
+    filtered.shade++;
+    effect.attrs.filters = [() => undefined];
+    expect(draw()).toBe('partial');
+    expect(scene.pixels).toEqual(scene.reference());
+    effect._filterUpToDate = false;
+    expect(draw()).toBe('full');
+    effect._filterUpToDate = true;
+    Object.assign(effect, { _drawCachedSceneCanvas: () => undefined });
+    expect(draw()).toBe('full');
+    expect(draw()).toBe('full');
+  });
+
   it('falls back on reordered survivors, custom drawing, masks and a changed scope', () => {
     const scene = plate(), painter = new StageDirtyRectPainter();
     expect(painter.draw([scene.layer], 'job-a').mode).toBe('full');

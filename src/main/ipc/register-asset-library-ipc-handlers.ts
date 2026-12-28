@@ -32,6 +32,7 @@ import { createIpcRegistrar } from './registration';
 export interface AssetLibraryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetDeleteService: AssetDeleteService;
+  displayImage?: import('../services/AssetDisplayProtocol').AssetDisplayProtocol;
   assetThumbnailService: AssetThumbnailService;
   assetCanvasImageService: AssetCanvasImageService;
   assetPreviewAudioService: AssetPreviewAudioService;
@@ -249,6 +250,13 @@ export function registerAssetLibraryIpcHandlers(
       }
     },
   );
+
+  ipc.handle(assetsInvoke.displayImage, (event, rawRequest: unknown) => {
+    const window = assertUntrustedSenderOnly(event, dependencies.getMainWindow(), assetsInvoke.displayImage.channel);
+    if (event.senderFrame !== window.webContents.mainFrame) throw Error('Invalid asset frame.');
+    const request = assetsInvoke.displayImage.request.parse(rawRequest);
+    return assetsInvoke.displayImage.response.parse(dependencies.displayImage?.issue(request) ?? { status: 'unsupported' });
+  });
 
   ipc.handle(
     assetsInvoke.readThumbnail,

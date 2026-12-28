@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { Window } from 'happy-dom';
-import { CharacterService, DialogueService, evaluateShotAtTime, ProjectSchema, saveActionRecipe, type Project } from '../../src/domain';
+import { CharacterService, DialogueService, evaluateShotAtTime, ProjectSchema, ShotService, saveActionRecipe, type Project } from '../../src/domain';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { dialogueStore } from '../../src/renderer/stores/dialogueStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
@@ -142,6 +143,43 @@ it('queries a different Shot by stable ID and leaves Project, History and the cu
     shotId: secondId, layerId, timeMs: 500 })).toMatchObject({ ok: true, data: { shotId: secondId, layerId, timeMs: 500, changed: false } });
   expect(shotStore.getCurrentShotId()).toBe(secondId);
   expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('shares untouched content across inspector and automation dialogue edits and their history', () => {
+  const source = new ShotService().create(buildProject(), { name: 'Other', durationMs: 2000 });
+  const project = new DialogueService({ createId: () => dialogueId }).create(source, {
+    shotId: IDS.shot, text: 'Original', pointTimeMs: 500, speakerType: 'narrator',
+  });
+  editorProjectStore.open('C:/tmp/dialogue-history.pandastage', project);
+  shotStore.select(IDS.shot);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  const before = editorProjectStore.getSnapshot()!.project;
+  const inspect = (text: string) => {
+    const current = editorProjectStore.getSnapshot()!.project;
+    expect(current.shots[0]!.dialogues[0]!.text).toBe(text);
+    expect(current.shots[0]!.layers).toBe(before.shots[0]!.layers);
+    expect(current.shots[0]!.timelineEvents).toBe(before.shots[0]!.timelineEvents);
+    expect(current.shots[1]).toBe(before.shots[1]);
+    expect(current.assets).toBe(before.assets);
+    expect(current.characters).toBe(before.characters);
+    return current;
+  };
+  dialogueStore.update(dialogueId, { text: 'Manual' });
+  const manual = inspect('Manual');
+  const update = { name: 'dialogue.update', session: state.data.session, shotId: IDS.shot, dialogueId, text: 'CLI' };
+  expect(command(update).ok).toBe(true);
+  const automated = inspect('CLI');
+  expect(command(update).ok).toBe(true);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(inspect('Manual')).toBe(manual);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(inspect('Original')).toBe(before);
+  expect(editorProjectStore.getSnapshot()!.dirty).toBe(false);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(inspect('CLI')).toBe(automated);
 });
 
 it('checks the revision before redoing the editor’s existing History entry', () => {

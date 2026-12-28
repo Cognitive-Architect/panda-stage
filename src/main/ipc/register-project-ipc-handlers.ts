@@ -307,6 +307,12 @@ export function registerProjectIpcHandlers(
           ? await dependencies.projectService.saveTracked(request)
           : await dependencies.projectService.save(request.projectRoot, request.project, request.revision);
         await recordProjectAccess(dependencies, value);
+        if ('updateToken' in request && request.receiptOnly) {
+          const { project, ...receipt } = value;
+          return projectInvoke.save.response.parse({
+            ok: true, receipt, proof: { ...request, projectId: project.id },
+          });
+        }
         return projectInvoke.save.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.projectRoot, 'SAVE_FAILED');

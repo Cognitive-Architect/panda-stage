@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { Layer, Shot } from '../../../domain';
 import { inspectActorPerformance } from '../../../domain/services/ActorPerformanceService';
 import { useActionWorkbench } from '../actions/actionWorkbench';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -16,7 +16,7 @@ export function ActorPerformanceOptions({ snapshot, shot, layer, suspended }: {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState('');
   const [pose, setPose] = useState('');
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const workbench = useActionWorkbench();
   const instance = editorProjectStore.getProjectInstanceId();
   const fit = open ? inspectActorPerformance(snapshot.project, shot, layer, { timeMs: currentTimeMs, includeRehearsalPlan: true }) : undefined;

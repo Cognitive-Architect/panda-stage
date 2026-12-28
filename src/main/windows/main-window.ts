@@ -30,10 +30,12 @@ export async function createMainWindow(
     window.once('ready-to-show', () => window.show());
   }
 
+  const displayThumbnails = process.env.PANDA_STAGE_PROTOCOL_THUMBNAILS === '1';
   const previewDirtyRects = process.env.PANDA_STAGE_PREVIEW_DIRTY_RECTS === '1';
   const developmentUrl = process.env.VITE_DEV_SERVER_URL;
   if (developmentUrl) {
     const url = new URL(developmentUrl);
+    if (displayThumbnails) url.searchParams.set('protocolThumbnails', '1');
     if (options.gateA) url.searchParams.set('gateA', '1');
     if (previewDirtyRects) url.searchParams.set(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY, '1');
     if (options.issue816Acceptance) {
@@ -42,6 +44,7 @@ export async function createMainWindow(
     await window.loadURL(url.toString());
   } else {
     const query = {
+      ...(displayThumbnails ? { protocolThumbnails: '1' } : {}),
       ...(options.gateA ? { gateA: '1' } : {}),
       ...(previewDirtyRects ? { [PRODUCT_PREVIEW_DIRTY_RECTS_QUERY]: '1' } : {}),
       ...(options.issue816Acceptance ? { issue816Acceptance: '1' } : {}),

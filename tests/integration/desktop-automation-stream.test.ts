@@ -163,7 +163,8 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   readLiveProjectSnapshot?: Parameters<typeof startDesktopAutomation>[0]['readLiveProjectSnapshot'],
   seriesContinuity?: Parameters<typeof startDesktopAutomation>[0]['seriesContinuity'],
   directorReviews?: Parameters<typeof startDesktopAutomation>[0]['directorReviews'],
-  frameObservation?: Parameters<typeof startDesktopAutomation>[0]['frameObservation']) {
+  frameObservation?: Parameters<typeof startDesktopAutomation>[0]['frameObservation'],
+  extra: Pick<Parameters<typeof startDesktopAutomation>[0], 'readStill' | 'projectChangeEvents'> = {}) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -174,14 +175,15 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
       { sender, senderFrame }, { requestId: request.requestId, result }));
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity, directorReviews, frameObservation,
+    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity, directorReviews, frameObservation, ...extra,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   const rehearsal = (command: unknown, trusted = true) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1](
     { sender, senderFrame: trusted ? senderFrame : { routingId: -1 } }, command);
   const observationControl = (command: unknown) => ipc.handle.mock.calls.find(([channel]) =>
     channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL)![1]({ sender, senderFrame }, command);
-  return { stop, file: path.join(dir, filename), rehearsal, observationControl, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
+  const changed = () => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, { sender, senderFrame });
+  return { stop, changed, file: path.join(dir, filename), rehearsal, observationControl, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
 it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
@@ -1098,6 +1100,39 @@ it('does not present a mismatched wire receipt as the current stream result', as
   }
 });
 
+it('delivers the authorized observation as soon as its files settle, even across watch registration', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-observe-notify-'));
+  const jobId = randomUUID();
+  let finish!: () => void;
+  const complete = new Promise<void>(resolve => { finish = resolve; });
+  const jobs = createDesktopFrameObservationJobs({
+    getActiveJobId: () => null, getJob: () => null, cancelJob: () => false, startPngSequenceExport: () => { throw Error('No replay'); },
+  }, () => null, dir);
+  let ready = false;
+  const wire = await openWire(dir, () => { throw Error('No editor dispatch'); }, undefined, undefined, undefined, undefined, undefined, {
+    ...jobs, has: id => id === jobId, whenSettled: id => id === jobId ? complete : undefined,
+    inspectAuthorized: async () => ({ ok: true, data: { kind: 'frame-observation', jobId,
+      status: ready ? 'completed' : 'running', ...(ready && { frames: [{ path: 'verified.png' }] }) } }),
+  });
+  const client = startClient(wire.file);
+  const watch = () => client.send({ name: 'watch', status: { name: 'job.status', jobId }, intervalMs: 10_000, timeoutMs: 1_500 });
+  try {
+    const { id } = await watch();
+    expect(await client.event()).toMatchObject({ id, state: 'progress', sequence: 1 });
+    ready = true;
+    finish();
+    expect(await client.event()).toMatchObject({ id, state: 'settled', sequence: 2,
+      result: { data: { status: 'completed', frames: [{ path: 'verified.png' }] } } });
+    const again = await watch();
+    expect(await client.event()).toMatchObject({ id: again.id, state: 'settled', sequence: 1 });
+  } finally {
+    finish();
+    client.stop();
+    wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('sends correlated changes from formal receipt reads without blocking foreground commands or replaying any write', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-watch-'));
   const jobId = randomUUID(), failedId = randomUUID(), ongoingId = randomUUID(), projectId = randomUUID();
@@ -1179,11 +1214,55 @@ it('reports a settled formal production receipt issued once by Main without re-s
   }
 });
 
+it('reads stills in Main, rejects replacement and oversized replies, and keeps the stream usable', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-image-'));
+  const project = buildProject();
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  project.assets[0]!.sha256 = sha256;
+  let revision = 5, replace = false, large = false, stale = false;
+  const wire = await openWire(dir, ({ command, sessionId }) => {
+    if (command.name === 'asset.image.read') return { ok: true, data: { fallback: true } };
+    expect(command.name).toBe('query');
+    return { ok: true, data: { session: { sessionId, projectId: project.id, instanceId: 2 }, revision, project: { root: dir },
+      desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true } } };
+  }, undefined, undefined, () => ({ project, revision: stale ? 0 : revision, dirty: false, openInstanceId: 2 }),
+  undefined, undefined, undefined, { readStill: async (_, request) => {
+    expect(request).toEqual({ projectRoot: dir, assetId: IDS.assetBg, sha256 });
+    revision++; // An unrelated edit does not change the source.
+    if (replace) project.assets[0]!.sha256 = 'c'.repeat(64);
+    return { ok: true, assetId: IDS.assetBg, status: 'ready', width: 1920, height: 1080, mimeType: 'image/png',
+      byteLength: large ? 48 * 1024 * 1024 : bytes.length, bytes };
+  } });
+  const client = startClient(wire.file);
+  const command = { name: 'asset.image.read', session: { sessionId: wire.sessionId, projectId: project.id, instanceId: 2 },
+    assetId: IDS.assetBg };
+  try {
+    expect((await client.send(command)).result).toEqual({ ok: true, data: { assetId: IDS.assetBg, width: 1920, height: 1080,
+      mimeType: 'image/png', bytesBase64: 'AQIDBA==', byteLength: 4 } });
+    replace = true;
+    expect((await client.send(command)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    replace = false;
+    project.assets[0]!.sha256 = sha256;
+    large = true;
+    expect((await client.send(command)).result).toMatchObject({ ok: false, message: expect.stringContaining('--image-dir') });
+    stale = true;
+    expect((await client.send(command)).result).toMatchObject({ ok: true, data: { fallback: true } });
+    expect((await client.send({ name: 'session.info' })).result.ok).toBe(true);
+  } finally {
+    client.stop(); wire.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('ACKs only an actually captured projection, reports versioned updates and stops on an instance switch', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-projection-'));
   const project = buildProject();
   editorProjectStore.open(path.join(dir, 'first.pandastage'), project);
-  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false),
+    undefined, undefined, undefined, undefined, undefined, undefined, { projectChangeEvents: true });
+  const off = editorProjectStore.subscribeChanges(wire.changed);
   const client = startClient(wire.file);
   try {
     const session = { sessionId: wire.sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
@@ -1200,7 +1279,7 @@ it('ACKs only an actually captured projection, reports versioned updates and sto
     expect((await client.send(query, true)).result).toMatchObject({ ok: true, data: { session, revision,
       sections: { shots: { items: [expect.objectContaining({ id: IDS.shot })] }, characters: { items: expect.any(Array) } },
     } });
-    const subscription = await client.send({ name: 'watch', projection: query, intervalMs: 250, timeoutMs: 2000 }, true);
+    const subscription = await client.send({ name: 'watch', projection: query, intervalMs: 10000, timeoutMs: 3000 }, true);
     expect(subscription).toMatchObject({ result: { ok: true, data: { kind: 'projection',
       initial: { session, revision, contextMode: 'snapshot', sections: { shots: { items: expect.any(Array) } } } } } });
 
@@ -1216,6 +1295,7 @@ it('ACKs only an actually captured projection, reports versioned updates and sto
       result: { ok: false, code: 'STALE_SESSION' } });
     expect((await client.send({ name: 'unwatch', watchId: subscription.id })).result.data).toEqual({ released: false });
   } finally {
+    off();
     client.stop();
     wire.stop();
     await rm(dir, { force: true, recursive: true });

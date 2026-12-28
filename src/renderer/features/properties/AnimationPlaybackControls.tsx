@@ -122,7 +122,7 @@ export function AnimationPlaybackControls({ suspended = false }: { suspended?: b
   const copyRef = useRef<HTMLButtonElement>(null);
   const startInputRef = useRef<HTMLInputElement>(null);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
   );
   const shotId = useSyncExternalStore(

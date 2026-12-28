@@ -1,10 +1,55 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DialogueService, ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import { DialogueService, ShotService, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { buildProject, IDS } from './domain/testProject';
 
 describe('EditorProjectStore', () => {
+  it('gives captures a second quiet frame without delaying a local flush or sliding the deadline', async () => {
+    const store = new EditorProjectStore();
+    const project = migrateProject(exampleProject);
+    store.open('D:/capture.pandastage', project);
+    const view = vi.fn();
+    const off = store.subscribePresentation(view);
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { document: { hidden: false }, setTimeout, clearTimeout,
+      requestAnimationFrame: (fn: () => void) => setTimeout(fn, 10), cancelAnimationFrame: clearTimeout });
+    const edit = (name: string) => store.runCoalescedPresentation(() => store.updateProject({ ...project, name }));
+    try {
+      edit('one');
+      store.trackSnapshotSync(Promise.resolve());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).not.toHaveBeenCalled();
+      expect(store.getSnapshot()?.project.name).toBe('one');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).toHaveBeenCalledTimes(1);
+      edit('two');
+      store.trackSnapshotSync(Promise.resolve());
+      expect(store.flushPresentation()).toBe(true);
+      expect(view).toHaveBeenCalledTimes(2);
+      for (const name of ['three', 'four', 'five', 'six']) {
+        edit(name);
+        store.trackSnapshotSync(Promise.resolve());
+        await vi.advanceTimersByTimeAsync(20);
+      }
+      expect(view).toHaveBeenCalledTimes(3);
+      expect(store.getSnapshot()?.project.name).toBe('six');
+      edit('plain');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(100);
+      edit('spaced capture');
+      store.trackSnapshotSync(Promise.resolve());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(view).toHaveBeenCalledTimes(5);
+    } finally {
+      store.flushPresentation();
+      off();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it('exposes the last saved Project snapshot while newer edits remain dirty', () => {
     const store = new EditorProjectStore();
     const formalProject = migrateProject(exampleProject);
@@ -368,6 +413,45 @@ describe('EditorProjectStore', () => {
     ).toThrow('STALE_AFTER_CLOSE');
   });
 
+  it('compares canonical content without serializing the project during ordinary edits or replay', () => {
+    const store = new EditorProjectStore();
+    store.open('D:/history.pandastage', buildProject());
+    const initial = store.getSnapshot()!;
+    const observed = vi.fn();
+    store.subscribeChanges(observed);
+    const rename = (name: string) => store.editProject(project => ({
+      ...project, shots: project.shots.map(shot => ({ ...shot, name })),
+    }));
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      // Canonical JSON omits undefined keys and treats signed zeros identically.
+      store.editProject(project => ({ ...project, shots: project.shots.map(shot => ({
+        ...shot, camera: undefined,
+        layers: shot.layers.map(layer => ({ ...layer, rotationDeg: -0 })),
+      })) }));
+      expect(store.getSnapshot()).toBe(initial);
+      expect(observed).not.toHaveBeenCalled();
+
+      const edited = rename('Revised');
+      expect(store.getSnapshot()!.dirty).toBe(true);
+      expect(store.undo()).toBe(true);
+      expect(store.getSnapshot()!.dirty).toBe(false);
+      expect(store.redo()).toBe(true);
+      expect(store.markSaved(structuredClone(edited), 3)).toBe('current');
+      expect(store.getSnapshot()!.project).toBe(edited);
+      rename('Other');
+      const restored = rename('Revised');
+      expect(restored).not.toBe(edited);
+      expect(store.getSnapshot()).toMatchObject({ revision: 5, dirty: false });
+      expect(observed).toHaveBeenLastCalledWith(expect.objectContaining({
+        changedFields: ['shots'], changedShotIds: [IDS.shot], dirtyChanged: true,
+      }));
+      expect(stringify.mock.calls.some(([value]) => value && typeof value === 'object' && 'shots' in value)).toBe(false);
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
   it('preserves coalescing, saved baseline dirty tracking, and Undo/Redo without retaining transient commit JSON (B-R001)', () => {
     const store = new EditorProjectStore();
     const initial = { ...migrateProject(exampleProject), name: 'Initial' };
@@ -578,4 +662,53 @@ it('validates changed Shots locally and falls back to full guards on reference o
   } finally {
     fullParse.mockRestore();
   }
+});
+
+it('keeps the current shot and catalog identities, and revalidates stale inputs and cross-project references', () => {
+  const store = new EditorProjectStore();
+  store.open('D:/local.pandastage', buildProject());
+  const first = store.getSnapshot()!.project;
+  const service = new ShotService();
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    store.editProject(base => service.rename(base, IDS.shot, 'Changed'));
+    const changed = store.getSnapshot()!.project;
+    expect(changed.assets).toBe(first.assets);
+    const styles = changed.subtitleStyles.map(style => ({ ...style, name: 'Subtitles' }));
+    const catalog = store.editProject(base => ({ ...base, subtitleStyles: styles }));
+    expect(catalog.shots).toBe(changed.shots);
+    expect(catalog.characters).toBe(changed.characters);
+    expect(catalog.subtitleStyles[0]!.name).toBe('Subtitles');
+    expect(parse).not.toHaveBeenCalled();
+    expect(() => store.editProject(base => ({ ...base, characters: [] }))).toThrow();
+    expect(store.getSnapshot()?.project).toBe(catalog);
+    expect(parse).toHaveBeenCalledTimes(1);
+    service.rename(first, IDS.shot, 'Detached');
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project).toBe(changed);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()?.project).toBe(catalog);
+  } finally { parse.mockRestore(); }
+});
+
+it('checks replaced layers and retains unchanged arrays on an anchor-free shot', () => {
+  const store = new EditorProjectStore();
+  store.open('D:/local.pandastage', buildProject());
+  const project = store.getSnapshot()!.project;
+  const shot = project.shots[0]!;
+  const move = (x: number) => ({ ...project, shots: project.shots.map(before => before !== shot ? before : {
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x } : layer),
+  }) });
+  expect(() => store.updateProject(move(NaN))).toThrow();
+  expect(store.getSnapshot()!.project).toBe(project);
+  const candidate = move(413);
+  store.updateProject(candidate);
+  const edited = store.getSnapshot()!.project;
+  expect(edited).toEqual(ProjectSchema.parse(candidate));
+  expect(edited.shots[0]!.dialogues).toBe(shot.dialogues);
+  expect(edited.shots[0]!.audioClips).toBe(shot.audioClips);
+  expect(edited.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.x).toBe(413);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toBe(project);
 });

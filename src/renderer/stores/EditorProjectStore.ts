@@ -1,3 +1,6 @@
+import { bindEditorSnapshot } from '../../domain/editor-project-edit';
+import { sameSerializedValue } from '../../shared/json-value-equality';
+import { shareValidatedShotInputs } from '../../domain/validated-shot-sharing';
 import { projectCompositionShot } from '../../domain/models/shot';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import { guardFinalShots } from '../../domain/services/ShotFinalService';
@@ -7,9 +10,8 @@ import {
   reconcileFlaGraphicLayerOverrides,
   reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
-  tryParseProjectShotEdit,
+  tryParseProjectEdit,
   type Asset,
-  type Layer,
   type Project,
 } from '../../domain';
 import type {
@@ -19,54 +21,6 @@ import type {
 import { HistoryStore } from '../../history/HistoryStore';
 import { ProjectCommand } from '../../history/commands/ProjectCommand';
 import { describeProjectChangeSet, type EditorProjectChangeSet } from './editorProjectChangeSet';
-
-function reuseUnchangedArray<T>(previous: T[], next: T[]): T[] {
-  return previous.length === next.length && next.every((value, index) => value === previous[index])
-    ? previous : next;
-}
-
-function preservesMotionOwnership(previous: Layer, parsed: Layer): boolean {
-  // Shot's cross-field normalization can strip a key's dialogue owner when
-  // another field changes. Ask the parsed result, rather than reconstructing
-  // dialogue/retained-key rules or sharing the raw Layer behind its back.
-  const input = previous.shotMotion?.tracks;
-  const canonical = parsed.shotMotion?.tracks;
-  if (!input || !canonical) return input === canonical;
-  return input.length === canonical.length && input.every((track, i) => {
-    const keys = canonical[i]?.keys;
-    return keys?.length === track.keys.length &&
-      track.keys.every((key, j) => key.dialogueAnchorId === keys[j]?.dialogueAnchorId);
-  });
-}
-
-// Full Project validation still owns cross-object constraints. Recover only
-// exact references already accepted by the previous transaction, after parsing.
-function shareValidatedShotInputs(previous: Project, proposed: Project, parsed: Project): Project['shots'] {
-  if (proposed.shots === previous.shots) return previous.shots;
-  const oldShots = new Map(previous.shots.map(shot => [shot.id, shot]));
-  const shots = parsed.shots.map((shot, i) => {
-    const candidate = proposed.shots[i];
-    const prior = oldShots.get(shot.id);
-    if (!prior || candidate?.id !== shot.id) return shot;
-    if (prior === candidate) return prior;
-    const oldLayers = new Set(prior.layers);
-    const layers = shot.layers.map((layer, j) => {
-      const input = candidate.layers[j];
-      return input && layer.id === input.id && oldLayers.has(input) && preservesMotionOwnership(input, layer)
-        ? input : layer;
-    });
-    let timelineEvents = prior.timelineEvents;
-    if (candidate.timelineEvents !== prior.timelineEvents) {
-      const oldEvents = new Set(prior.timelineEvents);
-      timelineEvents = reuseUnchangedArray(prior.timelineEvents, shot.timelineEvents.map((event, j) => {
-        const input = candidate.timelineEvents?.[j];
-        return input && event.id === input.id && oldEvents.has(input) ? input : event;
-      }));
-    }
-    return { ...shot, layers: reuseUnchangedArray(prior.layers, layers), timelineEvents };
-  });
-  return reuseUnchangedArray(previous.shots, shots);
-}
 
 export interface EditorProjectSnapshot {
   projectRoot: string;
@@ -90,6 +44,8 @@ export interface EditorProjectStaleGuard {
 }
 
 export interface EditorProjectEditOptions {
+  /** Guard the formal revision but apply a scoped edit to the active projection. */
+  readonly editProjection?: boolean;
   /** Validate or capture a receipt from the final canonical state without publishing it first. */
   beforeCommit?: (current: Project, next: Project) => void;
   readonly label?: string;
@@ -126,6 +82,7 @@ interface ActiveEditorProjectOperation {
   committed: boolean;
 }
 
+const PRESENTATION_DEADLINE_MS = 80;
 type Listener = () => void;
 type ChangeListener = (change: EditorProjectChangeSet) => void;
 
@@ -134,17 +91,24 @@ export class EditorProjectStore {
   private snapshot: EditorProjectSnapshot | null = null;
   private readonly compositionScopes: CompositionEditorScope[] = [];
   private compositionViewCache: { snapshot: EditorProjectSnapshot; scope: CompositionEditorScope; view: EditorProjectSnapshot } | null = null;
-  private savedProjectJson: string | null = null;
+  /** The acknowledged immutable Project may be reached again by Undo at a later revision. */
+  private savedProject: Project | null = null;
   private lastSavedRevision = 0;
-  private cachedSavedProjectJson: string | null = null;
-  private cachedSavedProject: Project | null = null;
   /** Runtime-only identity for one open Project instance. */
   private nextProjectInstanceId = 0;
   private activeProjectInstanceId: number | null = null;
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
-  private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
   private assetDeletion: { readonly assetIds: ReadonlySet<string>; readonly primaryId: string } | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly views = new Set<Listener>();
+  private coalesceViews = false;
+  private presentationTimer?: number;
+  private presentationFrame?: number;
+  private wroteThisFrame = false;
+  private quietUntil = 0;
+  private lastCaptureAt?: number;
+  private groupCaptures = false;
+  private snapshotSync?: Promise<void>;
   private readonly changeListeners = new Set<ChangeListener>();
   private publishedSnapshot: EditorProjectSnapshot | null = null;
   private publishedInstanceId: number | null = null;
@@ -152,6 +116,12 @@ export class EditorProjectStore {
   constructor(readonly history = new HistoryStore()) {}
 
   readonly getSnapshot = (): EditorProjectSnapshot | null => this.snapshot;
+
+  readonly ownsValidatedSnapshot = (project: Project): boolean => {
+    const cache = this.compositionViewCache;
+    return this.snapshot?.project === project || Boolean(cache && cache.snapshot === this.snapshot &&
+      cache.scope === this.compositionScopes.at(-1) && cache.view.project === project);
+  };
 
   readonly getCompositionDefinition = () => {
     const active = this.compositionScopes.at(-1);
@@ -169,6 +139,7 @@ export class EditorProjectStore {
       shots: [...snapshot.project.shots, projectCompositionShot(definition.content, scope.editShotId, definition.id)],
     } };
     this.compositionViewCache = { snapshot, scope, view };
+    bindEditorSnapshot(view.project, this.ownsValidatedSnapshot);
     return view;
   };
 
@@ -177,14 +148,14 @@ export class EditorProjectStore {
     if (!this.requireSnapshot().project.compositions?.some(item => item.id === definitionId)) throw new Error('找不到合成。');
     const scope = { definitionId, editShotId: crypto.randomUUID() };
     this.compositionScopes.push(scope);
-    for (const listener of this.listeners) listener();
+    this.notifyListeners();
     return scope.editShotId;
   }
 
   exitComposition() {
     this.compositionScopes.pop();
     this.compositionViewCache = null;
-    for (const listener of this.listeners) listener();
+    this.notifyListeners();
   }
 
   private unwrapCompositionEdit(current: Project, view: Project): Project {
@@ -212,18 +183,8 @@ export class EditorProjectStore {
   /** Read the last acknowledged save from this store's existing saved baseline. */
   readonly getSavedProjectSnapshot = (): SavedEditorProjectSnapshot | null => {
     const snapshot = this.snapshot;
-    const savedProjectJson = this.savedProjectJson;
-    if (!snapshot || !savedProjectJson) return null;
-    if (this.cachedSavedProjectJson !== savedProjectJson || !this.cachedSavedProject) {
-      this.cachedSavedProjectJson = savedProjectJson;
-      this.cachedSavedProject = ProjectSchema.parse(
-        JSON.parse(savedProjectJson),
-      );
-    }
-    return {
-      projectRoot: snapshot.projectRoot,
-      project: this.cachedSavedProject,
-    };
+    if (!snapshot || !this.savedProject) return null;
+    return { projectRoot: snapshot.projectRoot, project: this.savedProject };
   };
 
   /**
@@ -239,6 +200,94 @@ export class EditorProjectStore {
     return () => this.listeners.delete(listener);
   };
 
+  /** Only React views opt in. Selection, transactions and change subscribers stay synchronous. */
+  readonly subscribePresentation = (listener: Listener): (() => void) => {
+    this.views.add(listener);
+    return () => this.views.delete(listener);
+  };
+
+  /** History itself is synchronous. Only its toolbar can wait for the pending view. */
+  readonly subscribeHistoryPresentation = (listener: Listener): (() => void) => {
+    const offView = this.subscribePresentation(listener);
+    const offHistory = this.history.subscribe(() => {
+      if (this.presentationTimer === undefined) listener();
+    });
+    return () => { offView(); offHistory(); };
+  };
+
+  runCoalescedPresentation<T>(edit: () => T): T {
+    const previous = this.coalesceViews;
+    this.coalesceViews = true;
+    try {
+      return edit();
+    } finally {
+      this.coalesceViews = previous;
+      if (this.presentationTimer !== undefined) {
+        const now = performance.now();
+        this.quietUntil = now + 16;
+        this.groupCaptures = this.lastCaptureAt === undefined || now - this.lastCaptureAt < PRESENTATION_DEADLINE_MS;
+      }
+    }
+  }
+
+  /** Keep a pending automation read ahead of a quiet-frame repaint. Input
+   * and the original 80 ms deadline can still flush the view immediately. */
+  trackSnapshotSync(update: Promise<void>): void {
+    if (this.presentationTimer === undefined) return;
+    // Give the first or a closely following capture two quiet frames.
+    // A spaced-out edit keeps the ordinary one-frame wait. Never move
+    // the deadline, or delay the explicit flush on local input.
+    this.lastCaptureAt = performance.now();
+    if (this.groupCaptures) this.quietUntil = this.lastCaptureAt + 32;
+    this.snapshotSync = update;
+    const settled = () => { if (this.snapshotSync === update) this.snapshotSync = undefined; };
+    void update.then(settled, settled);
+  }
+
+  private notifyListeners(): void {
+    for (const listener of this.listeners) listener();
+    if (!this.coalesceViews || typeof window === 'undefined' || window.document.hidden) {
+      this.present();
+    } else if (this.views.size) {
+      this.wroteThisFrame = true;
+      if (this.presentationTimer !== undefined) return;
+      // IPC replies may span multiple frames. Present on the first quiet frame,
+      // with a non-sliding deadline for continuous writes or a throttled rAF.
+      this.presentationTimer = window.setTimeout(this.flushPresentation, PRESENTATION_DEADLINE_MS);
+      this.presentationFrame = window.requestAnimationFrame?.(this.afterFrame);
+    }
+  }
+
+  private readonly afterFrame = (): void => {
+    this.presentationFrame = undefined;
+    // A delayed pair of animation callbacks can run almost back-to-back.
+    if (!this.wroteThisFrame && !this.snapshotSync && performance.now() >= this.quietUntil) {
+      this.flushPresentation();
+      return;
+    }
+    this.wroteThisFrame = false;
+    this.presentationFrame = window.requestAnimationFrame(this.afterFrame);
+  };
+
+  readonly flushPresentation = (): boolean => {
+    if (this.presentationTimer === undefined) return false;
+    this.present();
+    return true;
+  };
+
+  private present(): void {
+    this.snapshotSync = undefined;
+    if (this.presentationFrame !== undefined) {
+      window.cancelAnimationFrame(this.presentationFrame);
+      this.presentationFrame = undefined;
+    }
+    if (this.presentationTimer !== undefined) {
+      window.clearTimeout(this.presentationTimer);
+      this.presentationTimer = undefined;
+    }
+    for (const listener of this.views) listener();
+  }
+
   /** Scoped consumers can ignore unaffected Project edits without another store. */
   readonly subscribeChanges = (listener: ChangeListener): (() => void) => {
     this.changeListeners.add(listener);
@@ -253,7 +302,7 @@ export class EditorProjectStore {
     const project = ProjectSchema.parse(rawProject);
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
-    this.savedProjectJson = JSON.stringify(project);
+    this.savedProject = project;
     this.lastSavedRevision = 0;
     this.snapshot = {
       projectRoot,
@@ -309,7 +358,7 @@ export class EditorProjectStore {
     const beforeJson = opts.guard
       ? (opts.guard.projectJson ?? JSON.stringify(current.project))
       : undefined;
-    const editing = opts.guard ? current : this.getEditingSnapshot() ?? current;
+    const editing = opts.guard && !opts.editProjection ? current : this.getEditingSnapshot() ?? current;
     const result = transform(editing.project, editing);
     const editedProject = result.project === editing.project ? current.project : this.unwrapCompositionEdit(current.project, result.project);
     if (opts.guard) {
@@ -331,7 +380,6 @@ export class EditorProjectStore {
       result.label ?? opts.label ?? 'Edit project',
       result.history ?? opts.history,
       result.replayEffects ?? opts.replayEffects,
-      beforeJson,
       opts.beforeCommit,
     );
     return {
@@ -358,14 +406,14 @@ export class EditorProjectStore {
     label: string,
     options: ExecuteHistoryOptions = {},
     replayEffects: HistoryReplayEffects = {},
-    beforeJson?: string,
     beforeCommit?: EditorProjectEditOptions['beforeCommit'],
   ): { project: Project; changed: boolean } {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
     rawProject = followEffectCues(current.project, rawProject);
-    const parsedProject = tryParseProjectShotEdit(current.project, rawProject) ?? ProjectSchema.parse(rawProject);
+    const local = tryParseProjectEdit(current.project, rawProject);
+    const parsedProject = local ?? ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     // Validated immutable catalogs that the domain transform did not replace
     // keep their original identity across motion-only commits and History.
@@ -373,7 +421,7 @@ export class EditorProjectStore {
     const previous = current.project;
     const canonical = {
       ...parsedProject,
-      shots: shareValidatedShotInputs(previous, rawProject, parsedProject),
+      shots: local?.shots ?? shareValidatedShotInputs(previous, rawProject, parsedProject),
       assets: rawProject.assets === previous.assets ? previous.assets : parsedProject.assets,
       animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
       characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,
@@ -383,26 +431,20 @@ export class EditorProjectStore {
       reconcileFlaGraphicLayerOverrides(previous, canonical),
     ));
     guardFinalShots(previous, project);
-    const nextJson = JSON.stringify(project);
-    if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
+    if (sameSerializedValue(project, current.project)) {
       return { project: current.project, changed: false };
     }
     beforeCommit?.(current.project, project);
-    this.pendingCommitJson = { project, json: nextJson };
-    try {
-      this.history.execute(
-        new ProjectCommand(
-          label,
-          current.project,
-          project,
-          (next) => this.applyHistoryProject(next),
-          replayEffects,
-        ),
-        options,
-      );
-    } finally {
-      this.pendingCommitJson = null;
-    }
+    this.history.execute(
+      new ProjectCommand(
+        label,
+        current.project,
+        project,
+        (next) => this.applyHistoryProject(next),
+        replayEffects,
+      ),
+      options,
+    );
     return { project, changed: true };
   }
 
@@ -515,11 +557,10 @@ export class EditorProjectStore {
     ) {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
-    const savedProjectJson = JSON.stringify(project);
-    if (savedProjectJson === JSON.stringify(current.project)) {
+    if (sameSerializedValue(project, current.project)) {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
-    this.savedProjectJson = savedProjectJson;
+    this.savedProject = project;
     this.lastSavedRevision = savedRevision;
     this.snapshot = {
       ...current,
@@ -575,7 +616,7 @@ export class EditorProjectStore {
     }
     this.history.clear();
     if (current.revision === baseRevision) {
-      this.savedProjectJson = JSON.stringify(savedProject);
+      this.savedProject = savedProject;
       this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
@@ -636,7 +677,7 @@ export class EditorProjectStore {
     }
     this.history.clear();
     if (current.revision === baseRevision) {
-      this.savedProjectJson = JSON.stringify(savedProject);
+      this.savedProject = savedProject;
       this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
@@ -711,7 +752,7 @@ export class EditorProjectStore {
     }
     if (current.revision === baseRevision) {
       this.history.clear();
-      this.savedProjectJson = JSON.stringify(savedProject);
+      this.savedProject = savedProject;
       this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
@@ -753,7 +794,7 @@ export class EditorProjectStore {
   ): SaveAcknowledgement {
     if (this.activeProjectOperation?.committed) return 'stale';
     const current = this.requireSnapshot();
-    const project = ProjectSchema.parse(rawProject);
+    const project = rawProject === current.project ? current.project : ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, project);
     if (!Number.isInteger(savedRevision) || savedRevision < 0) {
       throw new Error(
@@ -770,7 +811,7 @@ export class EditorProjectStore {
     if (savedRevision < this.lastSavedRevision) return 'stale';
     this.lastSavedRevision = savedRevision;
     if (savedRevision < current.revision) {
-      this.savedProjectJson = JSON.stringify(project);
+      this.savedProject = project;
       this.snapshot = {
         ...current,
         dirty: true,
@@ -778,15 +819,14 @@ export class EditorProjectStore {
       this.emit();
       return 'stale';
     }
-    const savedJson = JSON.stringify(project);
+    this.savedProject = sameSerializedValue(project, current.project) ? current.project : project;
     this.snapshot = {
       ...current,
       // An acknowledgement still creates a new snapshot wrapper for stale
       // guards, but identical canonical data need not discard runtime inputs.
-      project: savedJson === JSON.stringify(current.project) ? current.project : project,
+      project: this.savedProject,
       dirty: false,
     };
-    this.savedProjectJson = savedJson;
     this.emit();
     return 'current';
   }
@@ -794,10 +834,8 @@ export class EditorProjectStore {
   clear(): void {
     this.assertNoProjectOperation();
     this.history.clear();
-    this.savedProjectJson = null;
+    this.savedProject = null;
     this.lastSavedRevision = 0;
-    this.cachedSavedProjectJson = null;
-    this.cachedSavedProject = null;
     this.compositionScopes.length = 0;
     this.compositionViewCache = null;
     this.snapshot = null;
@@ -845,13 +883,10 @@ export class EditorProjectStore {
     while (this.compositionScopes.length && !project.compositions?.some(item => item.id === this.compositionScopes.at(-1)?.definitionId))
       this.compositionScopes.pop();
     this.assertAssetDeleteCompatible(current.project, project);
-    const pending = this.pendingCommitJson;
-    this.pendingCommitJson = null;
-    const projectJson = pending && pending.project === project ? pending.json : JSON.stringify(project);
     this.snapshot = {
       ...current,
       project,
-      dirty: projectJson !== this.savedProjectJson,
+      dirty: !sameSerializedValue(project, this.savedProject),
       revision: current.revision + 1,
     };
     this.emit();
@@ -861,6 +896,7 @@ export class EditorProjectStore {
     const before = this.publishedSnapshot;
     const beforeInstanceId = this.publishedInstanceId;
     this.publishedSnapshot = this.snapshot;
+    if (this.snapshot) bindEditorSnapshot(this.snapshot.project, this.ownsValidatedSnapshot);
     this.publishedInstanceId = this.activeProjectInstanceId;
     if (this.changeListeners.size) {
       const change = describeProjectChangeSet(
@@ -868,7 +904,7 @@ export class EditorProjectStore {
       );
       for (const listener of this.changeListeners) listener(change);
     }
-    for (const listener of this.listeners) listener();
+    this.notifyListeners();
   }
 }
 

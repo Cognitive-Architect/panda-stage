@@ -382,7 +382,7 @@ export function RightInspector({
   autoCameraEnabled = false,
 }: RightInspectorProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getEditingSnapshot,
   );
   const currentShotId = useSyncExternalStore(

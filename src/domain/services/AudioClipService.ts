@@ -1,5 +1,6 @@
+import { validateProjectEdit } from '../editor-project-edit';
 import { planAudioClipTrimWithCueSync, setAudioClipSyncPoint } from './EffectCueService';
-import { ProjectSchema, type Project } from '../models/project';
+import { type Project } from '../models/project';
 import type { AudioClip } from '../models/audio';
 import type { Shot } from '../models/shot';
 import { audioClipDurationMs, audioClipGain } from '../audio-contract';
@@ -280,7 +281,7 @@ export class AudioClipService {
   }
 
   private commit(project: Project, shot: Shot, audioClips: AudioClip[]): Project {
-    return ProjectSchema.parse({
+    return validateProjectEdit(project, {
       ...project,
       updatedAt: (this.options.now ?? (() => new Date()))().toISOString(),
       shots: project.shots.map((candidate) =>

@@ -66,7 +66,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   }, []);
   const [notice, setNotice] = useState('');
   const refresh = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.recordedVersion(receiptScope));
-  const projectDirty = useSyncExternalStore(editorProjectStore.subscribe, () => editorProjectStore.getSnapshot()?.dirty);
+  const projectDirty = useSyncExternalStore(editorProjectStore.subscribePresentation, () => editorProjectStore.getSnapshot()?.dirty);
   const scope = JSON.stringify([shotId, revision, cursor, refresh, tab, reload, content, draftOffset, storyTarget, productionOwner, (tab === 'saved' || !!storyTarget) && projectDirty]);
   const reviews = page?.scope === scope ? page.reviews : [];
   const unreadable = page?.scope === scope ? page.unreadable : 0;

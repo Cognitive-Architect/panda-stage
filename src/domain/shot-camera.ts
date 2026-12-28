@@ -1,8 +1,9 @@
+import { validateProjectEdit } from './editor-project-edit';
 import { shotWithRetainedInterpolation } from './retained-shot-interpolation';
 import type { EvaluatedLayer } from './evaluate-shot-at-time';
 import { evaluateAnimationEase, sliceAnimationCurve } from './evaluate-animation-core';
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from './constants';
-import { ProjectSchema, type Project, type Shot } from './models';
+import { type Project, type Shot } from './models';
 import type { AnimationCurve, AnimationInterpolation } from './models/animationCore';
 import {
   ShotCameraAutoFramingSchema,
@@ -247,7 +248,7 @@ export function resolveLayerCameraTransform(
 function editCamera(project: Project, shotId: string, edit: (shot: Shot) => Shot['camera']): Project {
   const shot = project.shots.find((entry) => entry.id === shotId);
   if (!shot) throw new Error('找不到当前镜头。');
-  return ProjectSchema.parse({
+  return validateProjectEdit(project, {
     ...project,
     shots: project.shots.map((entry) => entry === shot ? { ...shot, camera: edit(shot) } : entry),
   });

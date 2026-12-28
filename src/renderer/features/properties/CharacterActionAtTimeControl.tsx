@@ -21,7 +21,7 @@ import { AnimationInterpolationSchema, AnimationPropertySchema } from '../../../
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../../domain/models/animation';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -55,7 +55,7 @@ export function CharacterActionAtTimeControl({
   layer,
   docked = false, enableStageAudition = false, suspended = false,
 }: CharacterActionAtTimeControlProps): React.JSX.Element | null {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
   const character = characterId ? project.characters.find((candidate) => candidate.id === characterId) : null;
   const allActions: readonly CharacterAction[] = character?.actions ?? [];

@@ -11,7 +11,7 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 const reactions = {
   rebound: '弹一次', graze: '擦过', block: '阻挡后再放行', impact: '撞击后直落', 'pass-through': '穿过',
@@ -28,7 +28,7 @@ type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspen
 type Preview = ReturnType<typeof planPropRebound>;
 
 export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs));
   const playhead = Math.min(maxFrame, frameIndexForTimeMs(currentTimeMs));
   const [options, setOptions] = useState({

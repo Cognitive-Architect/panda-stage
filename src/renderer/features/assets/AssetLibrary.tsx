@@ -219,7 +219,7 @@ export function AssetLibrary({
   onGraphicCharacterCreated,
 }: AssetLibraryProps): React.JSX.Element {
   const liveSnapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );
@@ -1025,6 +1025,10 @@ export function AssetLibrary({
     setThumbnails({});
     if (!thumbnailProjectRoot) return;
     const requested = new Map<string, { sha256: string | undefined }>();
+    // Bulk thumbnail display is faster on the original reader in the
+    // packaged grid. Keep the protocol experiment independent of Canvas.
+    const useProtocol = new URLSearchParams(window.location.search).get('protocolThumbnails') === '1';
+    const urls = new Map<string, string>();
     const isCurrentInput = (assetId: string, sha256: string | undefined) => {
       if (!active || editorProjectStore.getProjectInstanceId() !== projectInstanceId) return false;
       const current = editorProjectStore.getSnapshot();
@@ -1037,12 +1041,33 @@ export function AssetLibrary({
       if (!force && previous && previous.sha256 === sha256) return;
       const request = { sha256 };
       requested.set(assetId, request);
+      const previousUrl = urls.get(assetId);
+      if (previousUrl) {
+        urls.delete(assetId);
+        URL.revokeObjectURL(previousUrl);
+      }
       setThumbnails(current => ({ ...current, [assetId]: { status: 'loading' } }));
       let thumbnail: ThumbnailState;
       try {
-        thumbnail = thumbnailStateFromResponse(await window.pandaStage.assets.readThumbnail({
-          projectRoot: thumbnailProjectRoot, assetId, sha256,
-        }));
+        const assets = window.pandaStage.assets;
+        const source = { projectRoot: thumbnailProjectRoot, assetId, sha256 };
+        const display = useProtocol && sha256 && assets.displayImage
+          ? await assets.displayImage({ ...source, sha256, purpose: 'thumbnail' }) : undefined;
+        if (display?.status === 'ready') {
+          // The grid can unmount and later re-show this card. Consume its
+          // single-use ticket now and keep just a browser-owned Blob URL.
+          const response = await fetch(display.url, { credentials: 'omit' });
+          if (response.ok) {
+            const blob = await response.blob();
+            if (requested.get(assetId) !== request || !isCurrentInput(assetId, sha256)) return;
+            const url = URL.createObjectURL(blob);
+            urls.set(assetId, url);
+            thumbnail = { status: 'ready', dataUrl: url };
+          } else if (response.status === 404) {
+            thumbnail = thumbnailStateFromResponse(await response.json());
+          } else thumbnail = { status: 'missing', reason: 'error' };
+        } else if (display?.status === 'stale') thumbnail = { status: 'missing', reason: 'error' };
+        else thumbnail = thumbnailStateFromResponse(await assets.readThumbnail(source));
       } catch {
         thumbnail = { status: 'missing', reason: 'error' };
       }
@@ -1052,6 +1077,7 @@ export function AssetLibrary({
     };
     return () => {
       active = false;
+      for (const url of urls.values()) URL.revokeObjectURL(url);
       requestVisibleThumbnail.current = async () => undefined;
     };
   }, [projectIdentity, projectInstanceId, thumbnailProjectId, thumbnailProjectRoot]);
@@ -1147,7 +1173,7 @@ export function AssetLibrary({
   };
 
   const playheadAtStart = useSyncExternalStore(
-    timelineUiStore.subscribe,
+    timelineUiStore.subscribeTime,
     () => !compactImport || timelineUiStore.getSnapshot().currentTimeMs === 0,
     () => true,
   );

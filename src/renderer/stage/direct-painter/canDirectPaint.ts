@@ -83,6 +83,7 @@ export function buildLocalEffectsCacheKey(
       p.asset.id,
       p.asset.sha256 ?? p.sourceUrl,
       p.drawOrder,
+      p.render.zIndex,
       p.render.x,
       p.render.y,
       p.render.width,
@@ -95,12 +96,7 @@ export function buildLocalEffectsCacheKey(
       p.render.skewX ?? 0,
       p.render.skewY ?? 0,
       p.render.opacity,
-      p.bitmapSkin
-        ? [
-            p.bitmapSkin.flippedTriangleCount,
-            p.bitmapSkin.vertices.map((v) => [Math.round(v.x * 100), Math.round(v.y * 100)]),
-          ]
-        : null,
+      p.bitmapSkin ?? null,
     ]);
   const fx = layer.visualEffects
     ? [
@@ -113,21 +109,11 @@ export function buildLocalEffectsCacheKey(
         layer.visualEffects.outline.color,
       ]
     : null;
-  const warpKey = pinWarp
-    ? [
-        pinWarp.flippedTriangleCount,
-        pinWarp.rect.x,
-        pinWarp.rect.y,
-        pinWarp.rect.width,
-        pinWarp.rect.height,
-        pinWarp.vertices.map((v) => [Math.round(v.x * 100), Math.round(v.y * 100)]),
-      ]
-    : null;
   const headKey = head
     ? [head.partIds, head.pivot, head.transform]
     : null;
   const cropKey = layer.visual?.compositionCrop
     ? [Boolean(layer.visual.explicitCompositionCrop), layer.visual.compositionCrop]
     : null;
-  return JSON.stringify([layer.id, parts, fx, warpKey, headKey, cropKey]);
+  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds]);
 }

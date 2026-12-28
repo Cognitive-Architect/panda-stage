@@ -31,6 +31,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type Konva from 'konva';
+import { attachProductPreviewDirtyCanvas } from '../../stage/product-preview-dirty-canvas';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { CharacterMotionGesture, selectedPartActionTarget } from './characterMotionGesture';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
@@ -167,7 +168,6 @@ import { SubtitleStack } from '../subtitles/SubtitleRenderer';
 import {
   flaGraphicExposureSelectionFromContext,
   timelineUiStore,
-  useTimelineUi,
 } from '../timeline/timelineUiStore';
 import { subtitleStackNeedsRoom } from '../../../shared/preview/subtitle-layout';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
@@ -407,7 +407,10 @@ function isCurrentCanvasAssetReady(
   );
 }
 
+const skipSubscription = () => () => undefined;
+
 export interface CanvasStageProps {
+  panelVisible?: boolean;
   objectToolbarSuspended?: boolean;
   /** Suspend only Rig/deformation tools when their workbench surfaces are hidden. */
   rigToolsSuspended?: boolean;
@@ -457,6 +460,7 @@ export function characterPartGroupPointerIssue(
 }
 
 export function CanvasStage({
+  panelVisible = true,
   objectToolbarSuspended = false,
   rigToolsSuspended = false,
   playbackActive = false,
@@ -480,27 +484,32 @@ export function CanvasStage({
   const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
   const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
-    if (layer) {
-      configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
-      // Only native artwork can serve as a reference. Keep both layers on the editor's pixel ratio.
-      if (layer.hasName?.('project-artwork')) layer.getNativeCanvasElement().dataset.stageContent = 'true';
-    }
+    if (!layer) return;
+    configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
+    // Both layers share the editor ratio. Only a native artwork layer
+    // owns the scene pixels and its matching ref cleanup.
+    if (!layer.hasName?.('project-artwork') || !layer.getNativeCanvasElement) return;
+    layer.getNativeCanvasElement().dataset.stageContent = 'true';
+    return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined);
   }, []);
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
     editorProjectStore.getEditingSnapshot,
   );
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const { requestConfirm, confirmDialog } = useConfirmDialog();
   const currentShotId = useSyncExternalStore(
-    shotStore.subscribe,
+    panelVisible ? shotStore.subscribe : skipSubscription,
     shotStore.getCurrentShotId,
   );
   const viewport = useSyncExternalStore(
-    canvasViewportStore.subscribe,
+    panelVisible ? canvasViewportStore.subscribe : skipSubscription,
     canvasViewportStore.getSnapshot,
   );
-  const timelineUi = useTimelineUi();
+  const timelineUi = useSyncExternalStore(
+    panelVisible ? timelineUiStore.subscribe : skipSubscription, timelineUiStore.getSnapshot,
+  );
+  const subscribeSelection = panelVisible ? selectionStore.subscribe : skipSubscription;
   const positionAuthoringSnapshot = usePositionAuthoringSession();
   const positionAuthoringSession =
     positionAuthoringSessionStore.getActiveSessionHandle();
@@ -512,22 +521,22 @@ export function CanvasStage({
   const [dropPreview, setDropPreview] =
     useState<CanvasDropPreview | null>(null);
   const storedFlaGraphicEditScope = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getStructuredEditScope,
+    subscribeSelection, selectionStore.getStructuredEditScope,
   );
   const selectedFlaGraphicNodePath = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getSelectedStructuredNodePath,
+    subscribeSelection, selectionStore.getSelectedStructuredNodePath,
   );
   const selectedFlaGraphicRegionRef = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getSelectedStructuredRegionRef,
+    subscribeSelection, selectionStore.getSelectedStructuredRegionRef,
   );
   const flaShapeVertexEditActive = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.isFlaShapeVertexEditActive,
+    subscribeSelection, selectionStore.isFlaShapeVertexEditActive,
   );
   const selectedFlaShapeVertex = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.getSelectedFlaShapeVertex,
+    subscribeSelection, selectionStore.getSelectedFlaShapeVertex,
   );
   const flaShapeTweenHintEditActive = useSyncExternalStore(
-    selectionStore.subscribe, selectionStore.isFlaShapeTweenHintEditActive,
+    subscribeSelection, selectionStore.isFlaShapeTweenHintEditActive,
   );
   const [flaShapeTweenHintDraftState, setFlaShapeTweenHintDraftState] =
     useState<FlaShapeTweenHintDraftState | null>(null);
@@ -550,19 +559,19 @@ export function CanvasStage({
     '从素材库拖入图片或动画，或点击普通图层进行选择。',
   );
   const selectedLayerId = useSyncExternalStore(
-    selectionStore.subscribe,
+    subscribeSelection,
     selectionStore.getSelectedLayerId,
   );
-  const selectedLayerIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
-  const characterInstanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
-  const characterInstanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
-  const characterInstanceTool = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceTool);
+  const selectedLayerIds = useSyncExternalStore(subscribeSelection, selectionStore.getSelectedLayerIds);
+  const characterInstanceScope = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterInstanceEditScope);
+  const characterInstanceSelection = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterInstanceSelection);
+  const characterInstanceTool = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterInstanceTool);
   const [boneGuideHiddenScope, setBoneGuideHiddenScope] = useState<typeof characterInstanceScope>(null);
   const showScopedBoneGuides = !characterInstanceScope || boneGuideHiddenScope !== characterInstanceScope;
   const konvaStageRef = useRef<Konva.Stage>(null);
-  const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
-  const selectedCharacterActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
-  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const selectedCharacterNodeId = useSyncExternalStore(subscribeSelection, selectionStore.getSelectedCharacterNodeId);
+  const selectedCharacterActionTarget = useSyncExternalStore(subscribeSelection, selectionStore.getCharacterPartActionTarget);
+  const selectedBoneId = useSyncExternalStore(subscribeSelection, selectionStore.getSelectedBoneId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const armDraft = useCharacterArmAssembly();
   const { setAssembly, readAssemblyParts, chainId: armChainId } = useCharacterArmTool({
@@ -604,7 +613,7 @@ export function CanvasStage({
   const activeEffects = !playbackActive && !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
     effectsPreview?.revision === snapshot?.revision && effectsPreview?.shotId === currentShotId &&
     effectsPreview?.layerId === selectedLayerId ? effectsPreview : null;
-  const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
+  const pinWarpEditActive = useSyncExternalStore(subscribeSelection, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const [motionError, setMotionError] = useState('');
   const opacityPreview = useOpacityPreview();
@@ -2098,13 +2107,16 @@ export function CanvasStage({
         !shot?.timelineEvents.some((event) => event.layerId === stageLayer.layer.id &&
           (event.type === 'move' || event.type === 'scale' || event.type === 'shake'));
     }
-    const evaluated = shot && snapshot
-      ? evaluateShotAtTime(
-          shot,
-          timelineUi.currentTimeMs,
-          snapshot.project,
-        ).layers.find((candidate) => candidate.id === stageLayer.layer.id)
-      : undefined;
+    const evaluated =
+      temporalCanvasModel?.evaluatedShot.timeMs === timelineUi.currentTimeMs
+        ? stageLayer.evaluated
+        : shot && snapshot
+          ? evaluateShotAtTime(
+              shot,
+              timelineUi.currentTimeMs,
+              snapshot.project,
+            ).layers.find((candidate) => candidate.id === stageLayer.layer.id)
+          : undefined;
     return Boolean(
       snapshot &&
         shot &&
@@ -2859,6 +2871,86 @@ export function CanvasStage({
   const selectionLocationLabel = !selectionLocation ? undefined : selectionLocation.occurrenceStatus === 'ambiguous'
     ? '重复出场 · 仅源图层' : selectionSequence && selectionOccurrenceIndex >= 0
       ? `${selectionSequence.name} · 出场 ${selectionOccurrenceIndex + 1}` : '仅源图层';
+  const layerJson = useMemo(() => JSON.stringify(shot?.layers ?? []), [shot?.layers]);
+  const renderedAssetDebug = useMemo(() => ({
+    intrinsicSizes: JSON.stringify(
+      [...currentReadyImages.entries()].map(([assetId, image]) => ({
+        assetId,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+      })),
+    ),
+    assetIds: JSON.stringify([...currentReadyImages.keys()]),
+  }), [currentReadyImages]);
+  const lastLiveStageDebugRef = useRef({
+    coverageMaskLayerIds: '[]',
+    coverageMaskTargetJson: '[]',
+    pinWarpLayerIds: '[]',
+    pinWarpInvalidLayerIds: '[]',
+    coverageMaskUnresolvedLayerIds: '[]',
+    evaluatedLayerJson: '[]',
+    compositeLayerIds: '[]',
+    incompleteVisualLayerIds: '[]',
+    visualStatusJson: '[]',
+    targetReadyLayerIds: '[]',
+    cameraView: '',
+  });
+  const liveStageDebug = useMemo(() => {
+    if (playbackActive) return lastLiveStageDebugRef.current;
+    const next = {
+      coverageMaskLayerIds: JSON.stringify(
+        (stageModel?.layers ?? [])
+          .filter((stageLayer) => stageLayer.evaluated.coverageMask?.role === 'mask-layer')
+          .map((stageLayer) => stageLayer.layer.id),
+      ),
+      coverageMaskTargetJson: JSON.stringify(
+        [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
+          targetLayerId,
+          maskLayerId: clip.maskLayerId,
+        })),
+      ),
+      pinWarpLayerIds: JSON.stringify(
+        (stageModel?.layers ?? [])
+          .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'valid')
+          .map((stageLayer) => stageLayer.layer.id),
+      ),
+      pinWarpInvalidLayerIds: JSON.stringify(
+        (stageModel?.layers ?? [])
+          .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'invalid')
+          .map((stageLayer) => stageLayer.layer.id),
+      ),
+      coverageMaskUnresolvedLayerIds: JSON.stringify([
+        ...coverageMaskClips.unresolvedMaskLayerIds,
+      ]),
+      evaluatedLayerJson: JSON.stringify(
+        temporalCanvasModel?.evaluatedShot.layers ?? [],
+      ),
+      compositeLayerIds: JSON.stringify(
+        stageModel?.layers
+          .filter(({ visual }) => visual.kind === 'composite-character')
+          .map(({ layer }) => layer.id) ?? [],
+      ),
+      incompleteVisualLayerIds: JSON.stringify(
+        incompleteVisualLayers.map(({ layer }) => layer.id),
+      ),
+      visualStatusJson: JSON.stringify(
+        [...(temporalCanvasModel?.visualStatusByLayer.entries() ?? [])],
+      ),
+      targetReadyLayerIds: JSON.stringify([
+        ...(temporalCanvasModel?.targetReadyLayerIds ?? []),
+      ]),
+      cameraView: displayCamera ? JSON.stringify(displayCamera) : '',
+    };
+    lastLiveStageDebugRef.current = next;
+    return next;
+  }, [
+    coverageMaskClips,
+    displayCamera,
+    incompleteVisualLayers,
+    playbackActive,
+    stageModel,
+    temporalCanvasModel,
+  ]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}
@@ -3150,60 +3242,21 @@ export function CanvasStage({
               data-direct-canvas-editing={String(directEditingEnabled && !activeScenePreview)}
               data-scene-preview-active={String(Boolean(activeScenePreview))}
               data-scene-preview-shot-id={activeScenePreview?.previewShotId ?? ''}
-              data-layer-json={JSON.stringify(shot?.layers ?? [])}
-              data-coverage-mask-layer-ids={JSON.stringify(
-                (stageModel?.layers ?? [])
-                  .filter((stageLayer) => stageLayer.evaluated.coverageMask?.role === 'mask-layer')
-                  .map((stageLayer) => stageLayer.layer.id),
-              )}
-              data-coverage-mask-target-json={JSON.stringify(
-                [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
-                  targetLayerId,
-                  maskLayerId: clip.maskLayerId,
-                })),
-              )}
-              data-pin-warp-layer-ids={JSON.stringify(
-                (stageModel?.layers ?? [])
-                  .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'valid')
-                  .map((stageLayer) => stageLayer.layer.id),
-              )}
-              data-pin-warp-invalid-layer-ids={JSON.stringify(
-                (stageModel?.layers ?? [])
-                  .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'invalid')
-                  .map((stageLayer) => stageLayer.layer.id),
-              )}
-              data-coverage-mask-unresolved-layer-ids={JSON.stringify([
-                ...coverageMaskClips.unresolvedMaskLayerIds,
-              ])}
-              data-evaluated-layer-json={JSON.stringify(
-                temporalCanvasModel?.evaluatedShot.layers ?? [],
-              )}
+              data-layer-json={layerJson}
+              data-coverage-mask-layer-ids={liveStageDebug.coverageMaskLayerIds}
+              data-coverage-mask-target-json={liveStageDebug.coverageMaskTargetJson}
+              data-pin-warp-layer-ids={liveStageDebug.pinWarpLayerIds}
+              data-pin-warp-invalid-layer-ids={liveStageDebug.pinWarpInvalidLayerIds}
+              data-coverage-mask-unresolved-layer-ids={liveStageDebug.coverageMaskUnresolvedLayerIds}
+              data-evaluated-layer-json={liveStageDebug.evaluatedLayerJson}
               data-project-revision={snapshot?.revision ?? -1}
               data-render-source="project-assets-original"
-              data-rendered-asset-intrinsic-sizes={JSON.stringify(
-                [...currentReadyImages.entries()].map(([assetId, image]) => ({
-                  assetId,
-                  width: image.naturalWidth,
-                  height: image.naturalHeight,
-                })),
-              )}
-              data-rendered-asset-ids={JSON.stringify([
-                ...currentReadyImages.keys(),
-              ])}
-              data-composite-layer-ids={JSON.stringify(
-                stageModel?.layers
-                  .filter(({ visual }) => visual.kind === 'composite-character')
-                  .map(({ layer }) => layer.id) ?? [],
-              )}
-              data-incomplete-visual-layer-ids={JSON.stringify(
-                incompleteVisualLayers.map(({ layer }) => layer.id),
-              )}
-              data-visual-status-json={JSON.stringify(
-                [...(temporalCanvasModel?.visualStatusByLayer.entries() ?? [])],
-              )}
-              data-target-ready-layer-ids={JSON.stringify([
-                ...(temporalCanvasModel?.targetReadyLayerIds ?? []),
-              ])}
+              data-rendered-asset-intrinsic-sizes={renderedAssetDebug.intrinsicSizes}
+              data-rendered-asset-ids={renderedAssetDebug.assetIds}
+              data-composite-layer-ids={liveStageDebug.compositeLayerIds}
+              data-incomplete-visual-layer-ids={liveStageDebug.incompleteVisualLayerIds}
+              data-visual-status-json={liveStageDebug.visualStatusJson}
+              data-target-ready-layer-ids={liveStageDebug.targetReadyLayerIds}
               data-render-contract="shared-stage-layer-v1"
               data-selected-layer-id={selectedLayerId ?? ''}
               data-stage-center="960,540"
@@ -3212,7 +3265,7 @@ export function CanvasStage({
                 transformerVisible,
               )}
               data-testid="project-canvas-stage"
-              data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
+              data-camera-view={liveStageDebug.cameraView}
               data-camera-tool={cameraTool ? 'active' : undefined}
               id="project-canvas-stage"
               ref={canvasStageElementRef}
@@ -3351,7 +3404,7 @@ export function CanvasStage({
                     onTap={clearCanvasSelection}
                     width={stageWidth}
                   />
-                  <Group listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
+                  <Group name="camera-world" listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
                   {stageModel
                     ? (() => {
                         const sortedStageLayers = [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated));

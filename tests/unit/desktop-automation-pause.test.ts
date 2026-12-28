@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { DesktopAutomationCard } from '../../src/renderer/shell/DesktopAutomationCard';
 import { useDesktopAutomation } from '../../src/renderer/shell/useDesktopAutomation';
 import type { DesktopAutomationRendererRequest } from '../../src/shared/desktop-automation-api';
+import { DialogueService } from '../../src/domain';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -73,6 +74,93 @@ it('cancels queued edits from the tool drawer, keeps reads available and does no
     await act(async () => { root.unmount(); });
     container.remove();
     editorProjectStore.clear();
+    Object.defineProperty(window, 'pandaStage', { configurable: true, value: saved });
+  }
+});
+
+it('acknowledges each idle write immediately and coalesces only presentation until the next read or input', async () => {
+  const saved = window.pandaStage;
+  const respond = vi.fn();
+  let receive!: (request: DesktopAutomationRendererRequest) => void;
+  Object.defineProperty(window, 'pandaStage', { configurable: true, value: { desktopAutomation: {
+    onRequest: (handler: typeof receive) => { receive = handler; return () => undefined; }, respond,
+  } } });
+  const root = createRoot(document.createElement('div'));
+  const synced: number[] = [];
+  let finishSync!: () => void;
+  const sync = new Promise<void>(resolve => { finishSync = resolve; });
+  function Harness() {
+    useDesktopAutomation({ isBusy: () => false, previewDraft: () => false,
+      syncAssetImport: snapshot => { synced.push(snapshot.revision); return sync; } });
+    return null;
+  }
+  const dialogueId = crypto.randomUUID();
+  const project = new DialogueService({ createId: () => dialogueId }).create(buildProject(), {
+    shotId: IDS.shot, text: 'Original', pointTimeMs: 500, speakerType: 'narrator',
+  });
+  editorProjectStore.open('C:/tmp/stream.pandastage', project);
+  const sessionId = crypto.randomUUID();
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const send = (command: DesktopAutomationRendererRequest['command']) =>
+    receive({ appVersion: '0.1.0', requestId: crypto.randomUUID(), sessionId, deadlineMs: Date.now() + 5000, command });
+  const write = (expectedRevision: number) => {
+    send({ name: 'dialogue.update', session, expectedRevision, shotId: IDS.shot, dialogueId, text: 'Line ' + expectedRevision });
+    expect(respond.mock.lastCall?.[0].result).toMatchObject({ ok: true, data: { revision: expectedRevision + 1 } });
+  };
+  const revisions: number[] = [];
+  const displayed: number[] = [];
+  const off = editorProjectStore.subscribe(() => revisions.push(editorProjectStore.getSnapshot()!.revision));
+  const toolbar = vi.fn();
+  const offToolbar = editorProjectStore.subscribeHistoryPresentation(toolbar);
+  const offView = editorProjectStore.subscribePresentation(() => displayed.push(editorProjectStore.getSnapshot()!.revision));
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+    vi.useFakeTimers();
+    write(0);
+    write(1);
+    expect(revisions).toEqual([1, 2]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    expect(displayed).toEqual([]);
+    expect(toolbar).not.toHaveBeenCalled();
+    const captureId = crypto.randomUUID();
+    receive({ appVersion: '0.1.0', requestId: captureId, sessionId, deadlineMs: Date.now() + 5000,
+      command: { name: 'query', target: { kind: 'project' } }, captureProductionBaseline: true });
+    vi.advanceTimersByTime(48);
+    expect(displayed).toEqual([]);
+    finishSync();
+    await Promise.resolve();
+    expect(synced).toEqual([2]);
+    expect(respond.mock.lastCall?.[0]).toMatchObject({ requestId: captureId, result: { ok: true, data: { revision: 2 } } });
+    expect(displayed).toEqual([]);
+    send({ name: 'query', target: { kind: 'project' } });
+    expect(respond.mock.lastCall?.[0].result).toMatchObject({ ok: true, data: { revision: 2 } });
+    expect(displayed).toEqual([2]);
+    expect(toolbar).toHaveBeenCalledTimes(1);
+    write(2);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
+    expect(displayed).toEqual([2, 3]);
+    write(3);
+    vi.advanceTimersToNextFrame();
+    expect(displayed).toEqual([2, 3]);
+    vi.advanceTimersToNextFrame();
+    expect(displayed).toEqual([2, 3, 4]);
+    for (let i = 4; i < 12; i++) {
+      write(i);
+      vi.advanceTimersByTime(10);
+    }
+    expect(displayed).toEqual([2, 3, 4, 12]);
+    write(12);
+    editorProjectStore.undo();
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('Line 11');
+    vi.advanceTimersByTime(100);
+    expect(displayed).toEqual([2, 3, 4, 12, 14]);
+  } finally {
+    off();
+    offView();
+    offToolbar();
+    editorProjectStore.clear();
+    vi.useRealTimers();
+    await act(async () => { root.unmount(); });
     Object.defineProperty(window, 'pandaStage', { configurable: true, value: saved });
   }
 });

@@ -103,7 +103,13 @@ export function registerRecentProjectsIpcHandlers(
             'The project at this path no longer matches the recent-project record.',
           );
         }
-        if (request.mode !== 'read-only') await dependencies.recentProjectsService.record(document);
+        if (request.mode !== 'read-only') {
+          if (typeof dependencies.recentProjectsService.recordEntry === 'function') {
+            await dependencies.recentProjectsService.recordEntry(document);
+          } else {
+            await dependencies.recentProjectsService.record(document);
+          }
+        }
         return recentProjectsInvoke.open.response.parse({
           ok: true,
           document,

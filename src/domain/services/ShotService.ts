@@ -1,3 +1,4 @@
+import { validateProjectEdit } from '../editor-project-edit';
 import { sequencesReferencingShot } from './EditorialSequenceService';
 import { withoutDialogueAnchorKey } from '../models/dialogueAnchor';
 import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
@@ -5,7 +6,6 @@ import { parkedRigRecords } from '../selectors/parkedRigResources';
 import type { ParkedRigPerformance } from '../models/layer';
 import type { CharacterNodeId } from '../models/animationCore';
 import {
-  ProjectSchema,
   type Project,
   type CharacterPartVisualSource,
   type Shot,
@@ -1411,7 +1411,7 @@ export class ShotService {
     project: Project,
     patch: Partial<Pick<Project, 'shots' | 'shotTemplates'>>,
   ): Project {
-    return ProjectSchema.parse({
+    return validateProjectEdit(project, {
       ...project,
       ...patch,
       updatedAt: this.now().toISOString(),

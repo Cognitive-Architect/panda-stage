@@ -465,7 +465,7 @@ export function CharacterEditor({
   const [talkingPreviewElapsedMs, setTalkingPreviewElapsedMs] = useState(0);
   const [precisionTarget, setPrecisionTarget] = useState<HTMLDivElement | null>(null);
   const storeSnapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );

@@ -4,7 +4,7 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
 import { trackDrawingProgress } from './drawing-progress';
-import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
+import { hasSimpleEditorialCuts, resolveDirectExportViewport, supportsBitmapProjection } from '../../shared/stage/direct-export-viewport';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -24,6 +24,7 @@ import {
 import {
   planDirectBatchSegments,
   runDirectPngSequenceBatch,
+  unpackPngBatchResult,
   runDirectWebCodecsBatch,
   runParallelWebmAlphaBatch,
 } from './export-direct-batch';
@@ -46,6 +47,7 @@ import {
   type ExportVideoFrameSupply,
 } from './FlaEmbeddedVideoService';
 import {
+  ProjectSchema,
   buildExportAudioMixPlan,
   buildFormalExportAudioMixPlan,
 } from '../../domain';
@@ -142,6 +144,7 @@ export interface FrameRenderer {
   encodeDirectPngBatch?(
     request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    observationRepair?: boolean,
   ): Promise<ExportEncodePngBatchResult>;
 }
 
@@ -924,13 +927,54 @@ export class ExportService {
       ? this.executePackedSpriteSheet(active, input, schedule, atlasOptions, assertOutputTargetUnchanged)
       : spriteSheetPlan
         ? this.executeSpriteSheet(active, input, schedule, spriteSheetPlan, assertOutputTargetUnchanged)
-        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion);
+        : this.executePngSequence(active, input, schedule, assertOutputTargetUnchanged, observationRegion, Boolean(observationTimesMs));
     active.completion = completion;
     return { jobId: active.jobId, completion };
   }
 
+  /** A resident, static observation already owns its media. Return just the
+   * missing raster to its private publisher, never a prior output path. */
+  async tryObservationFrame(input: FrozenExportInput, project: FrozenExportInput['candidate']['project'],
+    timeMs: number, signal: AbortSignal): Promise<Uint8Array | undefined> {
+    const { scope, pngSequence, renderSettings, cameraMode } = input.candidate;
+    if (!this.renderer.encodeDirectPngBatch || process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH === '0' ||
+        this.renderer.directTargetOutput || this.activeJob || this.cacheChange || this.foregroundOwnsRenderer ||
+        this.foregroundRequest || cameraMode !== 'static' || scope?.kind !== 'shot' ||
+        !pngSequence || pngSequence.shotId !== scope.shotId || pngSequence.spriteSheet || pngSequence.layerId ||
+        project.activeEditorialSequenceId || input.candidate.stageSize || input.candidate.dialogueSilence ||
+        input.media.some(m => m.kind !== 'image')) return;
+    const shot = project.shots.find(s => s.id === scope.shotId);
+    if (!shot || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= shot.durationMs) return;
+    const local = { ...project, shots: [shot] };
+    // The original batch validated this one-shot projection. Its owner
+    // verified all references and only numeric offset edits may differ.
+    const release = await this.acquireForegroundRenderer(signal);
+    const jobId = randomUUID();
+    try {
+      await this.renderer.prepareJob?.('formal');
+      signal.throwIfAborted();
+      const solidClear = !(pngSequence.transparent || ('background' in renderSettings && renderSettings.background));
+      const result = await this.renderer.encodeDirectPngBatch({
+        jobId, project: local, cameraMode, renderSettings, media: ExportService.formalImageMedia(input.media),
+        ...(solidClear && { solidClear: true }),
+        frames: [{ frameIndex: 0, timeMs, shotId: shot.id, shotLocalTimeMs: timeMs }],
+      }, signal, true);
+      signal.throwIfAborted();
+      if (!result.ok || result.jobId !== jobId || result.frameIndices.length !== 1) return;
+      const png = unpackPngBatchResult(result)?.frameToPng.get(0);
+      if (png) assertExportPngSize(png, renderSettings.width, renderSettings.height);
+      return png;
+    } catch {
+      signal.throwIfAborted();
+      return; // Unsupported jobs use the normal full export and its fallback.
+    } finally {
+      try { this.renderer.releaseJob?.(jobId); } finally { release(); }
+    }
+  }
+
   private async executePngSequence(active: ActiveJob, input: FrozenExportInput, schedule: ReturnType<typeof planPngSequenceFrames>,
-    assertOutputTargetUnchanged: () => Promise<void>, observationRegion?: ExportObservationRegion): Promise<{ outputPath: string }> {
+    assertOutputTargetUnchanged: () => Promise<void>, observationRegion: ExportObservationRegion | undefined,
+    observation: boolean): Promise<{ outputPath: string }> {
     const record = this.requireJob(active.jobId);
     const outputPath = input.candidate.outputIntent.targetPath;
     let staging: string | null = null;
@@ -951,6 +995,19 @@ export class ExportService {
       const pngEditorialScope =
         input.candidate.scope?.kind === 'sequence' ||
         Boolean(input.candidate.project.activeEditorialSequenceId);
+      // The worker maps each absolute sample to its occurrence and local
+      // authoring time. Sequence text (including explicit suppression),
+      // custom placement and blends still require formal composition.
+      const { project, renderSettings, cameraMode } = input.candidate;
+      const sequence = editorialSequence(project);
+      const simpleCuts = observation && input.candidate.scope?.kind === 'range' && sequence &&
+        process.env.PANDA_STAGE_EXPORT_DIRECT_PAINTER !== '0' && hasSimpleEditorialCuts(project) &&
+        sequence.subtitleCues === undefined && !sequence.subtitleViewport &&
+        schedule.shots.every(shot => renderSettings.width === project.width && renderSettings.height === project.height
+          ? supportsBitmapProjection(project, shot)
+          : Boolean(resolveDirectExportViewport({ jobId: active.jobId, project, cameraMode, renderSettings,
+            initialSourceTimeMs: this.firstPngSourceTime(schedule), media: ExportService.formalImageMedia(input.media) },
+          shot, 'explicit-sync')));
       const canUseDirectPngBatch = Boolean(
         process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH !== '0' &&
         typeof this.renderer.encodeDirectPngBatch === 'function' &&
@@ -958,14 +1015,21 @@ export class ExportService {
         !observationRegion &&
         !schedule.selectedLayer &&
         !input.candidate.stageSize &&
-        !pngEditorialScope &&
+        (!pngEditorialScope || simpleCuts) &&
         !this.renderer.directTargetOutput,
       );
 
       let directPngResult: Awaited<ReturnType<typeof runDirectPngSequenceBatch>> | undefined;
+      let localShot = false;
       if (canUseDirectPngBatch && this.renderer.encodeDirectPngBatch) {
         const localProject = { ...input.candidate.project, shots: schedule.shots };
-        const sourceProject = this.pngSourceProject(input, localProject);
+        // Scoped export normally uses absolute project time. For a self-contained
+        // ordinary observation, send only its validated shot and local clock.
+        const local = input.observationBatch && input.candidate.scope?.kind === 'shot' &&
+          !input.candidate.project.activeEditorialSequenceId && localProject.shots.length === 1 &&
+          input.candidate.project.shots.length > 1 && ProjectSchema.safeParse(localProject).success;
+        localShot = Boolean(local || project.shots.length === 1);
+        const sourceProject = local ? localProject : this.pngSourceProject(input, localProject);
         const cleanupPng = (fileName: string) =>
           rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
         directPngResult = await runDirectPngSequenceBatch({
@@ -976,7 +1040,9 @@ export class ExportService {
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           solidClear,
           media: ExportService.formalImageMedia(input.media),
-          frames: [...schedule.frames()],
+          frames: local ? [...schedule.frames()].map(frame => ({ ...frame, sourceTimeMs: frame.shotLocalTimeMs }))
+            : [...schedule.frames()],
+          observationPngs: input.observationBatch?.pngs,
           encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
           writeFrame: writePng,
           cleanupFrame: cleanupPng,
@@ -994,6 +1060,7 @@ export class ExportService {
       let visualReuse: Awaited<ReturnType<typeof this.renderPngExportFrames>>['visualReuse'];
       let render: Awaited<ReturnType<typeof this.renderPngExportFrames>>['render'] | undefined;
       if (directPngResult?.status === 'completed') {
+        input.observationBatch?.onDirectComplete(localShot);
         record.completedFrames = record.totalFrames;
       } else {
         record.completedFrames = 0;
@@ -1152,7 +1219,15 @@ export class ExportService {
     );
     const solidClear = !(input.candidate.pngSequence?.transparent ||
       ('background' in input.candidate.renderSettings && input.candidate.renderSettings.background));
-    const visualReuse = observationRegion ? undefined : this.pngVisualReuse(input, schedule, solidClear);
+    // The formal renderer still composes and crops the original stage. An
+    // unchanged hold on this grid may repeat within the job only. Never
+    // read or publish it as an ordinary full-size raster.
+    const privateStage = observationRegion || input.candidate.stageSize;
+    const visualReuse = !privateStage ? this.pngVisualReuse(input, schedule, solidClear)
+      : !input.candidate.project.activeEditorialSequenceId && !schedule.selectedLayer &&
+        !this.renderer.directTargetOutput && !videoSupply
+        ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, new ExportVisualCache(0))
+        : undefined;
     const sourceProject = this.pngSourceProject(input, project);
     const render = await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
@@ -1168,6 +1243,14 @@ export class ExportService {
         media: ExportService.formalImageMedia(input.media),
       }), project, {
         frames: schedule.frames(), totalFrames: schedule.totalFrames, maxPendingWrites: 1, write,
+        // Only a crop made by this same formal path may fill a cropped slot.
+        skipFrame: observationRegion && input.observationBatch?.pngs.size ? async index => {
+          const bytes = input.observationBatch?.pngs.get(index);
+          if (!bytes) return false;
+          assertExportPngSize(bytes, observationRegion.width, observationRegion.height);
+          await write(formatFrameFileName(index), bytes);
+          return true;
+        } : undefined,
         videoSupply,
         visualReuse,
         outputLayerId: schedule.selectedLayer?.id,

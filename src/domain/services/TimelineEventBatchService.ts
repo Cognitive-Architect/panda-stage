@@ -1,9 +1,9 @@
+import { validateProjectEdit } from '../editor-project-edit';
 import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
 import { applyTargetKeyMoves, compositeKeyTimesForTarget, planTargetKeysRetime, planTargetKeySpanDuration } from '../animation-track-ops';
 import { animationTargetIdentity, type AnimationTargetRef } from '../models/animationCore';
 import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
-  ProjectSchema,
   type CharacterActionEvent,
   type CharacterPartAttachmentEvent,
   type ExpressionEvent,
@@ -1142,7 +1142,7 @@ export class TimelineEventBatchService {
         return entry ? retimeEvent(event, entry) : event;
       }),
     };
-    const candidate = ProjectSchema.parse({
+    const candidate = validateProjectEdit(project, {
       ...project,
       shots: project.shots.map((entry) => entry === shot ? nextShot : entry),
       updatedAt: this.now().toISOString(),
@@ -1425,7 +1425,7 @@ export class TimelineEventBatchService {
     }
     if (plan.audioMoves?.length && plan.deltaMs !== 0) {
       const ids = new Set(plan.audioMoves.map(clip => clip.clipId));
-      candidate = ProjectSchema.parse({ ...candidate, updatedAt: this.now().toISOString(),
+      candidate = validateProjectEdit(candidate, { ...candidate, updatedAt: this.now().toISOString(),
         shots: candidate.shots.map(current => current.id === plan.shotId
           ? { ...current, audioClips: shiftAudioClips(current.audioClips, ids, plan.deltaMs) } : current),
       });

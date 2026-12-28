@@ -22,70 +22,120 @@ type AssetPathResolution =
   | { status: 'error' };
 
 export interface AssetThumbnailServiceOptions {
-  getCurrentProjectSnapshot: (
+  getCurrentProjectSnapshot?: (
     projectRoot: string,
   ) => { project: Project } | null;
+  /** Main-only fast path borrowing an already validated tracked Project without cloning/re-parsing. */
+  borrowValidatedProject?: (projectRoot: string) => Project | null;
   cache?: CacheService;
   thumbnailService?: Pick<ThumbnailService, 'ensureThumbnail'>;
 }
 
+type ThumbnailBytes = Exclude<AssetThumbnailReadResponse, { status: 'ready' }> |
+  { ok: true; status: 'ready'; assetId: string; bytes: Buffer<ArrayBuffer> };
+
 export class AssetThumbnailService {
-  private readonly getCurrentProjectSnapshot: (
-    projectRoot: string,
-  ) => { project: Project } | null;
+  private readonly getCurrentProjectSnapshot:
+    | ((projectRoot: string) => { project: Project } | null)
+    | null;
+  private readonly borrowValidatedProject:
+    | ((projectRoot: string) => Project | null)
+    | null;
   private readonly cache: CacheService;
   private readonly thumbnailService:
     | Pick<ThumbnailService, 'ensureThumbnail'>
     | null;
+  private readonly activeReads = new Map<
+    string,
+    Promise<AssetThumbnailReadResponse>
+  >();
 
   constructor(options: AssetThumbnailServiceOptions) {
     this.getCurrentProjectSnapshot =
-      options.getCurrentProjectSnapshot;
+      options.getCurrentProjectSnapshot ?? null;
+    this.borrowValidatedProject =
+      options.borrowValidatedProject ?? null;
     this.cache = options.cache ?? new CacheService();
     this.thumbnailService = options.thumbnailService ?? null;
   }
 
-  async read(
+  read(
     rawRequest: unknown,
   ): Promise<AssetThumbnailReadResponse> {
     let request: AssetThumbnailReadRequest;
     try {
       request = AssetThumbnailReadRequestSchema.parse(rawRequest);
     } catch {
-      return this.failure(
+      return Promise.resolve(this.failure(
         'ASSET_THUMBNAIL_INVALID_REQUEST',
         this.requestAssetId(rawRequest),
         '缩略图请求格式无效。',
-      );
+      ));
     }
 
-    let snapshot: { project: Project } | null;
-    try {
-      snapshot = this.getCurrentProjectSnapshot(request.projectRoot);
-    } catch (error) {
-      return this.failure(
-        'ASSET_THUMBNAIL_READ_FAILED',
-        request.assetId,
-        `Unable to read the current project snapshot: ${this.errorText(error)}`,
-      );
-    }
-    if (!snapshot) {
-      return this.failure(
-        'ASSET_THUMBNAIL_PROJECT_NOT_TRACKED',
-        request.assetId,
-        '当前项目尚未在 Main Process 中打开。',
-      );
-    }
+    const dedupeKey = `${request.projectRoot}\u0000${request.assetId}\u0000${request.sha256 ?? ''}`;
+    const existing = this.activeReads.get(dedupeKey);
+    if (existing) return existing;
+    const pending = this.readBytes(request).then((result): AssetThumbnailReadResponse =>
+      result.ok && result.status === 'ready'
+        ? { ok: true, status: 'ready', assetId: result.assetId, dataUrl: `data:image/png;base64,${result.bytes.toString('base64')}` }
+        : result,
+    ).finally(() => {
+      this.activeReads.delete(dedupeKey);
+    });
+    this.activeReads.set(dedupeKey, pending);
+    return pending;
+  }
 
+  async readBytes(request: AssetThumbnailReadRequest): Promise<ThumbnailBytes> {
     let project: Project;
-    try {
-      project = ProjectSchema.parse(snapshot.project);
-    } catch (error) {
-      return this.failure(
-        'ASSET_THUMBNAIL_READ_FAILED',
-        request.assetId,
-        `The current project snapshot is invalid: ${this.errorText(error)}`,
-      );
+    if (this.borrowValidatedProject) {
+      let borrowed: Project | null;
+      try {
+        borrowed = this.borrowValidatedProject(request.projectRoot);
+      } catch (error) {
+        return this.failure(
+          'ASSET_THUMBNAIL_READ_FAILED',
+          request.assetId,
+          `Unable to read the current project snapshot: ${this.errorText(error)}`,
+        );
+      }
+      if (!borrowed) {
+        return this.failure(
+          'ASSET_THUMBNAIL_PROJECT_NOT_TRACKED',
+          request.assetId,
+          '当前项目尚未在 Main Process 中打开。',
+        );
+      }
+      project = borrowed;
+    } else {
+      let snapshot: { project: Project } | null;
+      try {
+        snapshot = this.getCurrentProjectSnapshot?.(request.projectRoot) ?? null;
+      } catch (error) {
+        return this.failure(
+          'ASSET_THUMBNAIL_READ_FAILED',
+          request.assetId,
+          `Unable to read the current project snapshot: ${this.errorText(error)}`,
+        );
+      }
+      if (!snapshot) {
+        return this.failure(
+          'ASSET_THUMBNAIL_PROJECT_NOT_TRACKED',
+          request.assetId,
+          '当前项目尚未在 Main Process 中打开。',
+        );
+      }
+
+      try {
+        project = ProjectSchema.parse(snapshot.project);
+      } catch (error) {
+        return this.failure(
+          'ASSET_THUMBNAIL_READ_FAILED',
+          request.assetId,
+          `The current project snapshot is invalid: ${this.errorText(error)}`,
+        );
+      }
     }
 
     const asset = project.assets.find(
@@ -136,13 +186,13 @@ export class AssetThumbnailService {
       const cacheKey = asset.sha256
         ? this.cache.thumbnailKey(asset.sha256)
         : null;
-      let dataUrl = cacheKey
+      let bytes = cacheKey
         ? await this.readCachedThumbnail(
             request.projectRoot,
             cacheKey,
           )
         : null;
-      if (!dataUrl && this.thumbnailService && asset.sha256 && cacheKey) {
+      if (!bytes && this.thumbnailService && asset.sha256 && cacheKey) {
         await this.cache.removeThumbnail(request.projectRoot, cacheKey);
         await this.thumbnailService.ensureThumbnail({
           projectRoot: request.projectRoot,
@@ -151,17 +201,17 @@ export class AssetThumbnailService {
           width: asset.width,
           height: asset.height,
         });
-        dataUrl = await this.readCachedThumbnail(
+        bytes = await this.readCachedThumbnail(
           request.projectRoot,
           cacheKey,
         );
       }
-      return dataUrl
+      return bytes
         ? {
             ok: true,
             status: 'ready',
             assetId: request.assetId,
-            dataUrl,
+            bytes,
           }
         : { ok: true, status: 'missing', assetId: request.assetId };
     } catch (error) {
@@ -177,7 +227,7 @@ export class AssetThumbnailService {
   private async readCachedThumbnail(
     projectRoot: string,
     cacheKey: string,
-  ): Promise<string | null> {
+  ): Promise<Buffer<ArrayBuffer> | null> {
     if (!(await this.cache.hasThumbnail(projectRoot, cacheKey))) {
       return null;
     }
@@ -190,7 +240,7 @@ export class AssetThumbnailService {
     ) {
       return null;
     }
-    return `data:image/png;base64,${bytes.toString('base64')}`;
+    return bytes;
   }
 
   private async resolveAssetPath(
@@ -273,7 +323,7 @@ export class AssetThumbnailService {
     assetId: string,
     message: string,
     relativePath?: string,
-  ): AssetThumbnailReadResponse {
+  ): Extract<AssetThumbnailReadResponse, { ok: false }> {
     return {
       ok: false,
       error: {

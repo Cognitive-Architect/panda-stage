@@ -1,5 +1,5 @@
 import {
-  createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState,
+  Activity, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState,
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -102,7 +102,19 @@ function FoldControl({ activePanel, panels, containerApi }: IDockviewHeaderActio
 
 const panelComponents = Object.fromEntries(WORKBENCH_PANELS.map((panel) => [panel, PanelSlot]));
 
+// Activity disconnects external subscriptions and effects while retaining local
+// state. Ignore new shell props until the panel is visible again.
+const RetainedPanel = memo(function RetainedPanel({ visible, stage, children }: {
+  visible: boolean; stage: boolean; children: ReactNode;
+}) {
+  // React-Konva destroys its Stage on layout-effect cleanup. Its owner
+  // disconnects the hot subscriptions directly and keeps the canvas alive.
+  if (stage) return children;
+  return <Activity mode={visible ? 'visible' : 'hidden'}>{children}</Activity>;
+}, (before, after) => !before.visible && !after.visible);
+
 interface EditorWorkbenchProps {
+  panelVisibility?: Partial<Record<WorkbenchPanel, boolean>>;
   controls: { current: WorkbenchControls | null };
   canHide(panel: WorkbenchPanel): boolean;
   onPanelVisibilityChange(panel: WorkbenchPanel, visible: boolean): void;
@@ -110,7 +122,7 @@ interface EditorWorkbenchProps {
   panels: Record<WorkbenchPanel, ReactNode>;
 }
 
-export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, header, panels }: EditorWorkbenchProps) {
+export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, header, panels, panelVisibility }: EditorWorkbenchProps) {
   const [task, setTask] = useState<WorkbenchTask>('staging');
   const taskRef = useRef<WorkbenchTask>('staging');
   const stagingLayout = useRef<SerializedDockview | null>(null);
@@ -187,6 +199,10 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
     dock.current = readyApi;
     restoreWorkbenchLayout(readyApi);
     setApi(readyApi);
+    // Closed panels have no slot to emit an initial visibility event.
+    for (const id of WORKBENCH_PANELS) {
+      if (!readyApi.getPanel(id)) onPanelVisibilityChange(id, false);
+    }
     setShown(WORKBENCH_PANELS.filter((id) => readyApi.getPanel(id)));
   }
 
@@ -286,7 +302,10 @@ export function EditorWorkbench({ controls, canHide, onPanelVisibilityChange, he
         </PanelHideContext.Provider>
       </PanelContext.Provider>
       <div hidden ref={parkPanels} />
-      {WORKBENCH_PANELS.map((id) => createPortal(panels[id], mounts.nodes[id], id))}
+      {WORKBENCH_PANELS.map((id) => createPortal(
+        <RetainedPanel stage={id === 'stage'} visible={panelVisibility?.[id] !== false}>{panels[id]}</RetainedPanel>,
+        mounts.nodes[id], id,
+      ))}
     </>
   );
 }

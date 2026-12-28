@@ -1,9 +1,28 @@
+import { isDeepStrictEqual } from 'node:util';
+import { mapPngOffsets } from '../../shared/export-types';
+import { evaluateExportShotAtTime } from '../../domain/selectors/formalShotFrame';
 import { createHash } from 'node:crypto';
 import { hasVerifiedEffectCues } from '../../domain/models/effectCue';
 import type { Asset, Project, Shot } from '../../domain';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 
 export type FlatShotProof = { key: string; assets: Asset[] };
+
+// Only the numeric values of existing layer translation keys can change.
+// This preserves the frozen asset set. Compare complete evaluated poses at
+// the formal clock, including interpolation, inherited transforms and dialogue.
+export function unchangedOffsetFrames(before: Project, after: Project, shotId: string) {
+  const previous = before.shots.find(shot => shot.id === shotId);
+  const current = after.shots.find(shot => shot.id === shotId);
+  if (!previous || !current || before.activeEditorialSequenceId || after.activeEditorialSequenceId) return;
+  const withoutOffsets = (project: Project, selected: Shot) => ({
+    ...project, shots: project.shots.map(shot => shot === selected
+      ? mapPngOffsets({ ...project, shots: [shot] }, () => 0).shots[0] : shot),
+  });
+  if (!isDeepStrictEqual(withoutOffsets(before, previous), withoutOffsets(after, current))) return;
+  return (time: number) => isDeepStrictEqual(
+    evaluateExportShotAtTime(before, previous, time), evaluateExportShotAtTime(after, current, time));
+}
 
 const SHA256_HEX = /^[a-f0-9]{64}$/u;
 

@@ -49,6 +49,10 @@ export function useCanvasSelectionGeometry(
     latestMeasure.current = measure;
     const node = nodeRef?.current;
     const current = owner.current;
+    if (!target && !current) {
+      setGeometry((previous) => (previous === null ? previous : null));
+      return;
+    }
     if (!target || !node || !node.getStage() || !node.isVisible() ||
       current?.node !== node || current.target !== target || current.context !== context) {
       current?.node.off('.selectionGeometry');

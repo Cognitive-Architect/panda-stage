@@ -36,10 +36,18 @@ describe('AutosaveService', () => {
       expect(service.getProjectSnapshotIdentity(PROJECT_ROOT)).toEqual({
         project: { id: base.project.id }, openInstanceId: 11, dirty: false, revision: 0,
       });
+      const borrowed = service.borrowValidatedSnapshot(PROJECT_ROOT);
+      expect(borrowed?.project).toBe(service.borrowProjectForCanvas(PROJECT_ROOT));
+      expect(borrowed).toMatchObject({ revision: 0, dirty: false, openInstanceId: 11 });
       expect(clone).not.toHaveBeenCalled();
+      const copy = service.getProjectSnapshot(PROJECT_ROOT)!;
+      copy.project.name = 'Detached';
+      expect(borrowed?.project.name).toBe('First');
     } finally { clone.mockRestore(); }
     service.update({ ...base, project: { ...base.project, name: 'Edited' }, revision: 1, dirty: true });
     expect(service.getProjectSnapshotIdentity(PROJECT_ROOT)).toMatchObject({ revision: 1, dirty: true });
+    expect(service.borrowValidatedSnapshot(PROJECT_ROOT)).toMatchObject({ project: { name: 'Edited' }, revision: 1 });
+    expect(service.borrowValidatedSnapshot(PROJECT_ROOT + '-other')).toBeNull();
     expect(service.getProjectSnapshotIdentity(PROJECT_ROOT + '-other')).toBeNull();
     service.stopAll();
   });

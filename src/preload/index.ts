@@ -111,6 +111,7 @@ const pandaStageApi = {
         },
         callback,
       ),
+    projectChanged: () => ipcRenderer.send(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED),
     respond: (value: DesktopAutomationRendererResponse): void => {
       sendValidated(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, DesktopAutomationRendererResponseSchema, value);
     },
@@ -158,12 +159,13 @@ const pandaStageApi = {
         }
       >,
     ) => {
-      const projectRequest = AssetImportProjectRequestSchema.parse(rawRequest);
-      // The binding validates the constructed dropped request once; parsing it
-      // here as well would validate the same payload, including its Project,
-      // twice on one side of the same trust boundary.
+      if (!rawRequest || typeof rawRequest !== 'object' || Array.isArray(rawRequest)) {
+        AssetImportProjectRequestSchema.parse(rawRequest);
+      }
+      // The `importDropped` contract binding validates the complete dropped
+      // request (including ProjectSchema) once at this trust boundary.
       return importDropped({
-        ...projectRequest,
+        ...(rawRequest as AssetImportProjectRequest),
         candidates: files.map((file) => ({
           sourcePath: webUtils.getPathForFile(file),
           declaredMimeType:
@@ -177,6 +179,7 @@ const pandaStageApi = {
     cancelMetadata: (requestId: string) => invokeContract(assetsInvoke.cancelMetadata)({ requestId }),
     delete: invokeContract(assetsInvoke.remove),
     deleteBatch: invokeContract(assetsInvoke.removeBatch),
+    displayImage: invokeContract(assetsInvoke.displayImage),
     readThumbnail: invokeContract(assetsInvoke.readThumbnail),
     readCanvasImage: invokeContract(assetsInvoke.readCanvasImage),
     onCanvasImageSourceChanges: (callback: (changes: AssetCanvasImageSourceChanges) => void) =>

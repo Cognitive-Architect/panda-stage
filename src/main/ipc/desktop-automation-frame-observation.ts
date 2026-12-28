@@ -13,8 +13,8 @@ import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { flatSilhouetteProjection, planFlatSilhouette, silhouetteUnavailableReason } from '../../domain/services/FlatSilhouetteObservation';
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
 import { localFontSession } from '../services/export-visual-inputs';
-import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
-import { editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
+import { ExportVisualCache, isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
+import { unchangedOffsetFrames, editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-audio-metadata';
 import { compareFaceRepairFrames } from '../services/FaceRepairMediaProof';
@@ -32,8 +32,8 @@ import { detectFrameObservationAnomalies } from '../../domain/services/observati
 import { comparisonHtml, continuousFootRegions, relativePlaybackSource, writeContinuousComparison } from './desktop-automation-continuous-observation';
 import { writeRehearsalContactSheet } from './desktop-automation-rehearsal-observation';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
-import { closeSync, fstatSync, lstatSync, openSync, realpathSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rmdir, unlink } from 'node:fs/promises';
+import { constants, closeSync, fstatSync, lstatSync, openSync, realpathSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -47,13 +47,13 @@ import { screeningObservationScope } from '../../shared/screening-observation-co
 import type { ScreeningObservationEvidence, ScreeningObservationTerminalProof, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
-import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, peakFocusForeground, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
+import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, MAX_OBSERVATION_SEQUENCE_FRAMES, MAX_SILHOUETTE_WINDOW_FRAMES, observationRegionFits, peakFocusForeground, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
 import type { ExportPreparationIssue, ExportPreparationMediaManifestEntry } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
-import { ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader } from '../services/ExportPreparationService';
+import { assertFrozenOutputUnchanged, type FrozenExportInput, ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader } from '../services/ExportPreparationService';
 import { resolveProjectAssetPath } from '../services/project-asset-path';
 import { NodeExportPreparationFileStore } from '../services/ExportPreparationFileStore';
 import type { ExportService, ForegroundRenderPriority } from '../services/ExportService';
@@ -65,7 +65,7 @@ type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean>
 type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; approvedEndMs?: number; soundScope?: 'approved-range' | 'none' };
 type JobCommand = { name: 'job.status'; jobId: string; receiptMode?: ReceiptMode } | { name: 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'> &
-  Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
+  Partial<Pick<ExportService, 'renderObservationSoundtrack' | 'tryObservationFrame' | 'subscribe'>>;
 const retentionMs = 15 * 60_000;
 const maxReceipts = 12;
 const SAVED_OBSERVATION_READ_BYTES = 1024 * 1024;
@@ -139,7 +139,8 @@ type ObservationCommand = DesktopFrameObservationCommand;
 type Samples = ObservationCommand['samples'];
 type Marker = 'opening' | 'closing' | 'dialogue-start' | 'dialogue-end' | 'event-start' | 'event-end' | 'camera-key' | 'spacing';
 type Milestone = { timeMs: number; reasons: Marker[] };
-function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, durationMs: number, fps: number): number[] {
+function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, durationMs: number, fps: number,
+  limit = MAX_OBSERVATION_SAMPLES): number[] {
   if (samples.kind === 'silhouette-window') {
     const { startFrame, endFrame } = samples;
     if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(endFrame) || startFrame < 0 ||
@@ -158,8 +159,9 @@ function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, dur
   }
   const count = samples.kind === 'sequence' ? samples.count
     : samples.kind === 'times' ? samples.timesMs.length : samples.frameIndexes.length;
-  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_OBSERVATION_SAMPLES) {
-    throw new Error('Observation requires one to twelve samples.');
+  if (!Number.isSafeInteger(count) || count < 1 || count > limit) {
+    throw new Error(limit === MAX_OBSERVATION_SAMPLES ? 'Observation requires one to twelve samples.'
+      : 'Observation sequence exceeds its frame budget.');
   }
   const toTime = (frame: number) => frameTimeMs(frame, fps);
   const times = samples.kind === 'times' ? samples.timesMs : samples.kind === 'frames'
@@ -389,8 +391,10 @@ type Job = {
   stillConsumers?: number; consumerCancelled?: true;
   recordMotionFrames?: true;
   motionFrameKeys?: Map<number, string>;
-  cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
-  timing?: { pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
+  cancelling: boolean; waitingForRenderer?: AbortController; repair?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
+  ordinaryMedia?: FrozenObservationMedia;
+  segment?: Job; segmentOffset?: number;
+  timing?: { reusedFrames?: number; queuedMs?: number; elapsedMs?: number; prepareMs?: number; acquireMs?: number; pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   silhouetteStageSize?: { width: number; height: number };
@@ -914,7 +918,7 @@ function checkedFramePaths(job: Job) {
 }
 
 /** App-managed temporary frames. Never follow or delete replacements in the returned folder. */
-async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promise<void> {
+async function clearObservation(job: Job, partial?: ReadonlySet<string>, keepParent = false): Promise<void> {
   if (!job.parent || !job.parentIdentity ||
       !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) return;
   const owned = job.owned;
@@ -931,7 +935,7 @@ async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promis
     if (partial) return;
     await rmdir(owned.directory).catch(() => undefined);
   }
-  if (job.parent) await rmdir(job.parent).catch(() => undefined);
+  if (job.parent && !keepParent) await rmdir(job.parent).catch(() => undefined);
 }
 
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
@@ -975,8 +979,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   // foreground request: an Agent still or a validated target-local comparison
   // (bounded by the normal observation budgets). It must return to the
   // preceding context at the next stage, never recursively lend a turn.
-  async function serveWaitingForeground(batch: Batch) {
-    if (disposed || batch.cancelling || activeBatch !== batch || active || lendingForeground) return;
+  async function serveWaitingForeground(batch?: Batch) {
+    if (disposed || batch?.cancelling || activeBatch !== batch || active || lendingForeground) return;
     const selected = [...waiting.entries()].find(([owner]) => 'assessment' in owner
       ? owner.foregroundTarget : owner.count === 1);
     if (!selected) return;
@@ -990,7 +994,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       entry.resolve();
       lendingForeground = false;
       activeBatch = batch;
-      if (disposed) batch.cancelling = true;
+      if (disposed && batch) batch.cancelling = true;
     }
   }
 
@@ -1105,7 +1109,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
   // Independent of ordinary export selections. The batch splits the same
   // resident-image budget between shared source bytes and per-render staging.
-  const preparation = makePreparation(OBSERVATION_IMAGE_BUDGET);
+  const preparation = makePreparation(OBSERVATION_IMAGE_BUDGET, {
+    getByteLength: (root, asset) => mediaReader.getByteLength(root, asset),
+    read: (root, project, asset) => (active?.ordinaryMedia ?? mediaReader).read(root, project, asset),
+  });
+  // Only the most recent ordinary capture can seed another observation. Never
+  // share paths or publication rights with another job or a formal export.
+  let recent: { owner: Job; key: string; dirty: boolean; project: WeakRef<Project>; direct: boolean; localShot: boolean; input?: FrozenExportInput;
+    freeze: StageFreeze; png: ExportVisualCache } | undefined;
+  function releaseRecent() {
+    const prior = recent;
+    recent = undefined;
+    const lease = prior?.freeze.leases.get(prior.freeze.candidateId);
+    if (lease) void preparation.finalizeCandidateExport(lease.snapshotId).catch(() => undefined);
+  }
   const waitingForTurn = (owner: RenderRequest) => waiting.has(owner) || ('assessment' in owner
     ? activeBatch === owner && Boolean(active?.waitingForRenderer) : Boolean(owner.waitingForRenderer));
   const describe = (job: Job) => {
@@ -1119,7 +1136,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         frameSamples, coverage: summarizeSilhouetteCoverage(frameSamples, fps),
       };
     }
-    const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
+    const nativeId = job.segment?.nativeJobId ?? job.nativeJobId;
+    const native = nativeId ? exporter.getJob(nativeId) : null;
     const paths = job.frames ? checkedFramePaths(job) : undefined;
     const frames = paths && job.frames?.map(frame => ({ ...frame, path: paths.get(frame.path) ?? null }));
     const comparison = job.comparison && paths ? retainedComparison(job, jobs.get(job.comparison.jobId), paths) : undefined;
@@ -1131,7 +1149,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
         : { revision: job.revision, instanceId: job.instanceId }),
       shotId: job.shotId, snapshotId: job.snapshotId,
-      nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
+      nativeJobId: nativeId, totalFrames: job.count,
+      completedFrames: job.status === 'completed' ? job.count : (job.segmentOffset ?? 0) + (native?.completedFrames ?? 0),
       ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error, ...mediaWarnings(job),
       ...(native?.exportStats?.captureWork?.raster && { rasterWork: mergeRasterWork([native.exportStats.captureWork]) }),
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
@@ -1601,6 +1620,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     if (job.expiry) clearTimeout(job.expiry);
     jobs.delete(job.id);
+    if (recent?.owner === job) releaseRecent();
     if (job.stillBorrowed && job.stillSource) releaseComparisonSource(job.stillSource);
     else void clearObservation(job);
   };
@@ -1684,18 +1704,280 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return true;
   };
 
+  async function claimRenderer(job: Job, priority: ForegroundRenderPriority) {
+    // Claim even a free Main turn. Testing for availability alone would
+    // let an idle preflight finish and claim the same hidden renderer.
+    if (waitForRenderer) {
+      const waiting = new AbortController();
+      job.waitingForRenderer = waiting;
+      const timeout = AbortSignal.timeout(30_000);
+      try { return await waitForRenderer(AbortSignal.any([waiting.signal, timeout]), priority); }
+      catch (error) {
+        if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.', { cause: error });
+        throw error;
+      } finally { delete job.waitingForRenderer; }
+    }
+  }
+
+  async function reuseObservation(job: Job, root: string, snapshot: Snapshot, cmd: ObservationCommand,
+    times: number[], prepareOutput: () => Promise<string>, key: string, epoch: string, partial: Map<number, Uint8Array>,
+    priority: ForegroundRenderPriority, unchanged?: (time: number) => boolean) {
+    const cached = recent;
+    if (!cached || cached.key !== key || cached.owner.status !== 'completed' ||
+        cached.owner.consumerCancelled || !cached.freeze.media.canAttach()) return false;
+    const source = cached.owner;
+    const frames = await Promise.all(times.map(async time => {
+      if (unchanged && !unchanged(time)) return;
+      const bytes = cached.png.get(String(time));
+      if (bytes) return bytes;
+      const frame = source.frames?.find(item => item.shotTimeMs === time);
+      if (!frame) return;
+      const read = await readCapturedFrame(source, frame.path);
+      if (read) cached.png.retain(String(time), read);
+      return read;
+    }));
+    if (cached !== recent || job.cancelling || readVisualEpoch?.() !== epoch) return false;
+    let paintMs = 0;
+    let paint: Promise<void> | undefined;
+    const missing = frames.findIndex(bytes => !bytes);
+    if (missing >= 0) {
+      // Never splice a formal-stage raster into a direct batch.
+      if (cached.direct || job.region) frames.forEach((bytes, i) => { if (bytes) partial.set(i, bytes); });
+      if (!cached.input || !cached.localShot || !cached.direct || job.region || !exporter.tryObservationFrame ||
+          !partial.size || partial.size !== times.length - 1) return false;
+      paint = (async () => {
+        const release = await claimRenderer(job, priority);
+        let finish: (() => void) | undefined;
+        try {
+          if (job.cancelling || !canLeaseRenderer() || cached !== recent ||
+              epoch !== readVisualEpoch?.() || !cached.freeze.media.canAttach()) return;
+          finish = beginBoundedRendererReuse?.();
+          const controller = job.repair = new AbortController();
+          const paintStart = performance.now();
+          frames[missing] = await exporter.tryObservationFrame!(cached.input!, snapshot.project, times[missing]!, controller.signal);
+          paintMs = performance.now() - paintStart;
+        } finally {
+          delete job.repair;
+          finish?.();
+          release?.();
+        }
+      })();
+    }
+    const started = performance.now();
+    const publish = async () => {
+      const output = await prepareOutput();
+      await mkdir(output);
+      const identity = await lstat(output, { bigint: true });
+      if (!identity.isDirectory() || !job.parent || !job.parentIdentity ||
+          !sameDirectoryIdentity(localStat(job.parent), job.parentIdentity)) throw Error('Observation destination changed.');
+      const owned: OwnedFrames = { directory: output, identity, files: new Map() };
+      job.owned = owned;
+      const shot = snapshot.project.shots.find(row => row.id === job.shotId)!;
+      const camera = prepareShotCamera(snapshot.project, shot, cmd.cameraMode ?? 'static');
+      const layers = cmd.layerIds && new Set(cmd.layerIds);
+      const { width, height } = job.region ?? job.renderSettings;
+      // Settle all exclusive writes before cleanup can touch the directory.
+      const writes = await Promise.allSettled(frames.map(async (_, index) => {
+        const shotTimeMs = times[index]!;
+        const sample = evaluateSample(snapshot.project, shot, shotTimeMs, camera, layers);
+        // Reserve the missing frame alongside its neighbours while the worker
+        // encodes it. Even an empty reservation is owned and cleaned on fallback.
+        if (job.cancelling) throw Error('Observation cancelled.');
+        const file = path.join(output, formatFrameFileName(index));
+        const handle = await open(file, 'wx');
+        try {
+          if (index === missing) await paint;
+          if (job.cancelling) throw Error('Observation cancelled.');
+          const bytes = frames[index];
+          if (!bytes) return;
+          await handle.writeFile(bytes);
+        } finally {
+          try { owned.files.set(file, await handle.stat({ bigint: true })); }
+          finally { await handle.close(); }
+        }
+        return { path: file, width, height, ...sample };
+      }));
+      const published = writes.flatMap(write => {
+        if (write.status === 'rejected') throw write.reason;
+        return write.value ? [write.value] : [];
+      });
+      if (published.length !== times.length) return;
+      if (job.cancelling || cached !== recent || !sameSnapshot(getIdentity(root), snapshot) ||
+          getSnapshot(root)?.project !== snapshot.project || epoch !== readVisualEpoch?.() ||
+          !cached.freeze.media.canAttach() || !sameDirectoryIdentity(localStat(output), identity) ||
+          !sameDirectoryIdentity(localStat(job.parent), job.parentIdentity) ||
+          published.some(frame => !sameFileIdentity(localStat(frame.path), owned.files.get(frame.path)!))) {
+        throw Error('The observation source or destination changed during delivery.');
+      }
+      job.frames = published;
+      job.outputPath = output;
+      job.snapshotId = unchanged ? randomUUID() : source.snapshotId;
+      if (unchanged && cached.input) {
+        // Drop even unrequested rasters from the prior revision.
+        cached.png = new ExportVisualCache(OBSERVATION_IMAGE_BUDGET);
+        cached.input = { ...cached.input, candidate: { ...cached.input.candidate, project: snapshot.project,
+          revision: job.revision, dirtyAtCapture: snapshot.dirty, snapshotId: job.snapshotId! } };
+        cached.project = new WeakRef(snapshot.project);
+        cached.dirty = snapshot.dirty;
+        frames.forEach((bytes, index) => cached.png.retain(String(times[index]!), bytes!));
+      } else if (missing >= 0) cached.png.retain(String(times[missing]!), frames[missing]!);
+      cached.owner = job;
+    };
+    // Drain both sides even on early filesystem failure or cancellation.
+    const results = await Promise.allSettled([publish(), paint]);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    if (missing >= 0 && !frames[missing]) {
+      await clearObservation(job, undefined, true);
+      delete job.owned;
+      return false;
+    }
+    if (job.timing) {
+      job.timing.reusedFrames = frames.length - Number(missing >= 0);
+      job.timing.frozenInput = 'reused';
+      job.timing.pictureCaptureMs = paintMs;
+      job.timing.pictureVerifyMs = Math.max(0, performance.now() - started - paintMs);
+    }
+    return true;
+  }
+
+  // One public job, one verified input and one output directory. Each native
+  // turn finishes completely before a waiting still can borrow the renderer.
+  async function runSequence(job: Job, root: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[]) {
+    const frames: ObservedFrame[] = [];
+    const epoch = readVisualEpoch?.();
+    const freeze: StageFreeze = { candidateId: job.id, leases: new Map(), budget: OBSERVATION_IMAGE_BUDGET,
+      media: new FrozenObservationMedia(mediaReader, 0, true, true),
+      invalidate: error => { job.error = error; } };
+    const assertCurrent = () => {
+      if (disposed || job.cancelling) throw Error('Observation cancelled.');
+      if (job.error || !sameSnapshot(getIdentity(root), snapshot) || getSnapshot(root)?.project !== snapshot.project ||
+          epoch !== readVisualEpoch?.()) throw Error(job.error ?? 'The observation changed between segments.');
+    };
+    try {
+      for (let start = 0; start < times.length; start += MAX_OBSERVATION_SAMPLES) {
+        if (start) await serveWaitingForeground();
+        assertCurrent();
+        const slice = times.slice(start, start + MAX_OBSERVATION_SAMPLES);
+        const part: Job = { id: randomUUID(), signature: job.signature, comparisonKey: job.comparisonKey,
+          projectId: job.projectId, instanceId: job.instanceId, revision: job.revision, shotId: job.shotId,
+          count: slice.length, region: job.region, renderSettings: job.renderSettings, status: 'running',
+          cancelling: false, ordinaryMedia: freeze.media, timing: {} };
+        active = job.segment = part;
+        job.segmentOffset = start;
+        try {
+          await run(part, root, snapshot, cmd, slice, undefined, preparation, undefined, 'batch-analysis', freeze);
+          if (part.status === 'cancelled') job.cancelling = true;
+          assertCurrent();
+          if (part.status !== 'completed' || !part.owned || part.frames?.length !== slice.length) {
+            job.issues = part.issues;
+            throw Error(part.error ?? part.issues?.[0]?.problem ?? 'Incomplete observation segment.');
+          }
+          if (job.timing) {
+            for (const key of ['pictureFreezeMs', 'pictureCaptureMs', 'pictureVerifyMs'] as const) {
+              job.timing[key] = (job.timing[key] ?? 0) + (part.timing?.[key] ?? 0);
+            }
+          }
+          if (!job.owned) {
+            job.parent = part.parent;
+            job.parentIdentity = part.parentIdentity;
+            job.owned = part.owned;
+            job.snapshotId = part.snapshotId;
+            frames.push(...part.frames);
+          } else {
+            const verify = verifiedFrameReader(part);
+            const target = job.owned;
+            for (const frame of part.frames) {
+              if (job.cancelling || !verify(frame.path) || !sameDirectoryIdentity(localStat(target.directory), target.identity)) {
+                throw Error('Observation segment changed during delivery.');
+              }
+              const file = path.join(target.directory, formatFrameFileName(frames.length));
+              await copyFile(frame.path, file, constants.COPYFILE_EXCL);
+              target.files.set(file, await lstat(file, { bigint: true }));
+              if (!verify(frame.path)) throw Error('Observation frame changed during delivery.');
+              frames.push({ ...frame, path: file });
+            }
+          }
+        } finally {
+          if (part.owned && part.owned !== job.owned) await clearObservation(part);
+          delete job.segment;
+          job.segmentOffset = frames.length;
+        }
+      }
+      assertCurrent();
+      job.frames = frames;
+      job.outputPath = job.owned!.directory;
+      job.status = 'completed';
+    } catch (error) {
+      await clearObservation(job);
+      job.error = error instanceof Error ? error.message : 'Sequence observation failed.';
+      job.status = job.cancelling || disposed ? 'cancelled' : 'failed';
+    } finally {
+      const lease = freeze.leases.get(job.id);
+      if (lease) await preparation.finalizeCandidateExport(lease.snapshotId).catch(() => undefined);
+      if (active === job) active = undefined;
+      if (jobs.get(job.id) === job) {
+        job.expiry = setTimeout(() => retire(job), retentionMs);
+        job.expiry.unref();
+      }
+    }
+  }
+
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
     prior?: Job, workspace = preparation, editorial?: EditorialObservation,
     priority: ForegroundRenderPriority = job.count === 1 ? 'agent-awaited' : 'batch-analysis', stageFreeze?: StageFreeze) {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
     let keepFreeze: StageFreezeLease | undefined;
+    let detached = false;
     const freezeStarted = performance.now();
     try {
-      job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-observe-'));
-      job.parentIdentity = await lstat(job.parent, { bigint: true });
-      if (job.cancelling) return;
-      const outputPath = path.join(job.parent, 'frames');
+      // The private destination can be opened while the worker rasterizes.
+      const prepareOutput = async () => {
+        if (!job.parent) {
+          job.parent = await mkdtemp(path.join(await realpath(tempDirectory), 'panda-observe-'));
+          job.parentIdentity = await lstat(job.parent, { bigint: true });
+        }
+        return path.join(job.parent, 'frames');
+      };
+      const partial = new Map<number, Uint8Array>();
+      let direct = false;
+      let localShot = false;
+      let resident: FrozenExportInput | undefined;
+      let unchanged: ((time: number) => boolean) | undefined;
+      const ordinaryEpoch = workspace === preparation && !job.saved && !job.rehearsal &&
+        !editorial && !prior && !job.stillSource && !stageFreeze && !snapshot.project.activeEditorialSequenceId
+        ? readVisualEpoch?.() : undefined;
+      const ordinaryKey = ordinaryEpoch && JSON.stringify([projectRoot, cmd.session,
+        job.shotId, job.renderSettings, cmd.cameraMode ?? 'static', job.region, ordinaryEpoch]);
+      if (ordinaryEpoch && ordinaryKey) {
+        // Only Main's immutable live snapshot, or a proven translation-only
+        // edit on a newer revision, can borrow this private capture.
+        if (recent && recent.key === ordinaryKey && recent.input && job.revision > recent.owner.revision) {
+          unchanged = unchangedOffsetFrames(recent.input.candidate.project, snapshot.project, job.shotId);
+        }
+        if (recent && !unchanged && (recent.key !== ordinaryKey || recent.owner.revision !== job.revision ||
+            recent.dirty !== snapshot.dirty || recent.project.deref() !== snapshot.project)) releaseRecent();
+        if (await reuseObservation(job, projectRoot, snapshot, cmd, times, prepareOutput, ordinaryKey, ordinaryEpoch, partial, priority, unchanged)) {
+          detached = true;
+          if (!job.cancelling) terminal = 'completed';
+          return;
+        }
+        if (job.cancelling) return;
+        if (recent && (!recent.freeze.media.canAttach() || recent.owner.consumerCancelled || recent.owner.status !== 'completed' ||
+            ordinaryEpoch !== readVisualEpoch?.())) releaseRecent();
+        resident = recent?.input;
+        if (!recent) partial.clear();
+        // Every new render gets a private destination. Keep the retry lease
+        // only when the verified stills cannot be carried directly.
+        stageFreeze = recent?.freeze ?? {
+          candidateId: job.id, leases: new Map(), budget: OBSERVATION_IMAGE_BUDGET,
+          media: new FrozenObservationMedia(mediaReader, 0, true, true),
+          invalidate: () => { recent = undefined; },
+        };
+        job.ordinaryMedia = stageFreeze.media;
+      }
+      const outputPath = await prepareOutput();
+      if (job.cancelling || !job.parent || !job.parentIdentity) return;
       const pngSequence = { shotId: cmd.shotId, transparent: job.renderSettings.transparent };
       // The same candidate/range can span target, short-window and remainder
       // jobs. Keep its formal frozen input, not its old output authorization.
@@ -1703,6 +1985,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // and the single existing renderer turn.
       let priorFreeze = stageFreeze?.leases.get(stageFreeze.candidateId);
       const freezeEpoch = stageFreeze && readVisualEpoch?.();
+      const candidateId = stageFreeze?.candidateId;
       const scope = editorial?.scope ?? { kind: 'shot' as const, shotId: cmd.shotId };
       const scopeKey = JSON.stringify([scope, pngSequence, job.renderSettings, cmd.cameraMode ?? 'static']);
       if (priorFreeze && stageFreeze) {
@@ -1724,6 +2007,21 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (job.cancelling) return;
       const acquire = async (loan?: StageFreezeLease) => {
+        if (resident) {
+          // Only the bounded in-memory stills survive. The live project,
+          // snapshot ID and private destination all belong to this capture.
+          const candidate = await workspace.retargetFrozen({
+            ...resident.candidate, project: snapshot.project, snapshotId: randomUUID(), jobId: randomUUID(),
+            attemptId: job.id, revision: snapshot.revision, dirtyAtCapture: snapshot.dirty,
+            capturedAt: new Date().toISOString(),
+          }, outputPath);
+          if (!sameSnapshot(getIdentity(projectRoot), snapshot) || getSnapshot(projectRoot)?.project !== snapshot.project) {
+            throw Error('The observation source changed during preparation.');
+          }
+          job.snapshotId = candidate.snapshotId;
+          detached = true; // No preparation-store entry for the detached input.
+          return { candidate, media: resident.media };
+        }
         const selected = await workspace.selectOutput({
           projectRoot, projectId: job.projectId, projectName: snapshot.project.name, openInstanceId: job.instanceId, pngSequence,
           ...(loan && { snapshotId: loan.snapshotId }),
@@ -1737,11 +2035,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (loan) job.snapshotId = loan.snapshotId;
         if (job.cancelling) return;
         if (!job.snapshotId) {
+          const prepareStart = performance.now();
           const prepared = await workspace.prepare({
             selectionId, attemptId: job.id, projectRoot, projectId: job.projectId, openInstanceId: job.instanceId,
             revision: job.revision, dirty: snapshot.dirty, project: snapshot.project, cameraMode: cmd.cameraMode ?? 'static',
             scope, output: job.renderSettings,
           });
+          if (job.timing) job.timing.prepareMs = performance.now() - prepareStart;
           if (prepared.status !== 'PREPARATION_READY') {
             if (prepared.status === 'BLOCK') {
               job.issues = prepared.issues;
@@ -1752,14 +2052,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           job.snapshotId = prepared.candidate.snapshotId;
         }
         if (job.cancelling) return;
-        return workspace.acquireCandidateForExport(job.snapshotId);
+        const acquireStart = performance.now();
+        const candidate = await workspace.acquireCandidateForExport(job.snapshotId);
+        if (job.timing) job.timing.acquireMs = performance.now() - acquireStart;
+        return candidate;
       };
       const frozen = await acquire(priorFreeze).catch(async error => {
         // This is an optimization, not a new preparation gate. Rebuild from
         // the current candidate on an unavailable or incompatible freeze,
         // never on changed output authorization or a stale source.
-        if (!priorFreeze || !stageFreeze || job.cancelling || !job.rehearsal ||
-            !sameSnapshot(getIdentity(projectRoot), job.rehearsal.baseline) ||
+        const baseline = job.rehearsal?.baseline ?? (ordinaryKey ? snapshot : undefined);
+        if (!priorFreeze || !stageFreeze || job.cancelling || !baseline ||
+            !sameSnapshot(getIdentity(projectRoot), baseline) ||
             !(error instanceof Error) || !['PROJECT_SNAPSHOT_CHANGED', 'EXPORT_SNAPSHOT_UNAVAILABLE',
               'FROZEN_MEDIA_UNAVAILABLE', 'FROZEN_MEDIA_CHANGED'].includes(error.message)) throw error;
         if (await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, priorFreeze.manifest) !== 'verified') {
@@ -1773,9 +2077,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return acquire();
       });
       if (!frozen || job.cancelling) return;
-      if (stageFreeze && freezeEpoch && freezeEpoch === readVisualEpoch?.() && !frozen.candidate.stageSize &&
+      if (!resident && stageFreeze && freezeEpoch && freezeEpoch === readVisualEpoch?.() && !frozen.candidate.stageSize &&
           frozen.media.every(isFrozenStill) && frozen.candidate.totalMediaBytes <= stageFreeze.budget -
-            [...stageFreeze.leases.entries()].reduce((sum, [id, lease]) => sum + (id === stageFreeze.candidateId ? 0 : lease.bytes), 0)) {
+            [...stageFreeze.leases.entries()].reduce((sum, [id, lease]) => sum + (id === candidateId ? 0 : lease.bytes), 0)) {
         const proof = await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, frozen.candidate.mediaManifest);
         if (proof === 'changed') {
           stageFreeze.invalidate('The frozen observation source changed during the staged observation.');
@@ -1792,7 +2096,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (job.timing) {
         job.timing.pictureFreezeMs = Math.round(performance.now() - freezeStarted);
-        job.timing.frozenInput = priorFreeze ? 'reused' : 'built';
+        job.timing.frozenInput = priorFreeze || resident ? 'reused' : 'built';
       }
       if (job.cancelling) return;
       // Each admitted still independently freezes its actual media. Only a request
@@ -1832,26 +2136,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let finishReview: (() => void) | undefined;
       let completed: Awaited<ReturnType<RendererOwner['startPngSequenceExport']>['completion']>;
       try {
-        // Claim even a free Main turn. Testing for availability alone would
-        // let an idle preflight finish and claim the same hidden renderer.
-        if (waitForRenderer) {
-          const waiting = new AbortController();
-          job.waitingForRenderer = waiting;
-          const timeout = AbortSignal.timeout(30_000);
-          try { releaseRenderer = await waitForRenderer(AbortSignal.any([waiting.signal, timeout]), priority); }
-          catch (error) {
-            if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.', { cause: error });
-            throw error;
-          } finally { delete job.waitingForRenderer; }
-        }
+        releaseRenderer = await claimRenderer(job, priority);
         if (job.cancelling) return;
         if (job.allowPartialFrames && job.rehearsal && !sameSnapshot(getIdentity(projectRoot), job.rehearsal.baseline)) {
           throw new Error('The Project identity changed while waiting for the renderer.');
         }
         if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
-        // Candidate batches already hold their own reuse scope. Standalone
-        // frame requests commonly follow one another as the director edits.
-        if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
+        // Keep the formal hidden renderer warm across consecutive observation
+        // and rehearsal turns rather than cold-booting Chromium each turn.
+        finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const epoch = job.allowPartialFrames || job.stillKey ? readVisualEpoch?.() : undefined;
         // The private full-contour lane uses the existing formal Stage size
@@ -1862,10 +2155,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const follow = job.followTargets?.length && !editorial && !job.region && !cmd.layerIds;
         const capture = job.silhouetteStageSize ? { ...frozen,
           candidate: { ...frozen.candidate, stageSize: job.silhouetteStageSize } }
-          : follow ? { ...frozen, followObservation: true as const } : frozen;
+          : follow ? { ...frozen, followObservation: true as const }
+          : ordinaryKey && ordinaryEpoch === readVisualEpoch?.()
+            ? { ...frozen, observationBatch: { pngs: partial, onDirectComplete: (local: boolean) => { direct = true; localShot = local; } } }
+            : frozen;
+        const checkOutput = resident ? () => assertFrozenOutputUnchanged(frozen.candidate)
+          : () => workspace.assertOutputTargetUnchanged(job.snapshotId!);
         const native = job.silhouetteWindow
-          ? exporter.startPngSequenceExport(capture, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region, true)
-          : exporter.startPngSequenceExport(capture, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
+          ? exporter.startPngSequenceExport(capture, checkOutput, times, job.region, true)
+          : exporter.startPngSequenceExport(capture, checkOutput, times, job.region);
         job.nativeJobId = native.jobId;
         const captureStarted = performance.now();
         completed = await native.completion;
@@ -1999,11 +2297,37 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (keepFreeze.epoch !== readVisualEpoch?.() ||
             await stageFreeze.media.verifyStillSources(projectRoot, snapshot.project, keepFreeze.manifest) !== 'verified') {
           stageFreeze.invalidate('The frozen observation source or rendering context changed during capture.');
-          throw new Error('The frozen observation source or rendering context changed; request a fresh observation.');
+          // A normal job already captured its authorized frozen revision. A
+          // later file change invalidates its next loan, not those pixels.
+          if (!ordinaryKey || ((direct || job.region) && partial.size)) {
+            throw new Error('The frozen observation source or rendering context changed; request a fresh observation.');
+          }
+          keepFreeze = undefined;
         }
       }
       if (job.cancelling) return;
       job.outputPath = completed.outputPath;
+      if (resident || ((direct || job.region) && partial.size)) {
+        if (ordinaryEpoch !== readVisualEpoch?.() || !job.ordinaryMedia?.canAttach() ||
+            (resident && (!sameSnapshot(getIdentity(projectRoot), snapshot) || getSnapshot(projectRoot)?.project !== snapshot.project))) {
+          throw Error('The inputs changed while completing a partial observation.');
+        }
+        if ((direct || job.region) && partial.size && job.timing) job.timing.reusedFrames = partial.size;
+      }
+      if (!disposed && ordinaryKey && stageFreeze && (resident || (keepFreeze && stageFreeze.media.canAttach()))) {
+        const input = direct && !priorFreeze && !frozen.candidate.dialogueSilence &&
+          frozen.candidate.cameraMode === 'static' && frozen.candidate.totalMediaBytes <= OBSERVATION_IMAGE_BUDGET &&
+          isDeepStrictEqual(frozen.candidate.project, snapshot.project)
+          ? { ...frozen, candidate: { ...frozen.candidate, project: snapshot.project } } : undefined;
+        recent = { key: ordinaryKey, dirty: snapshot.dirty, project: new WeakRef(snapshot.project), owner: job,
+          direct, localShot, freeze: stageFreeze, input,
+          png: !unchanged && recent?.key === ordinaryKey && ((direct && recent.direct) || job.region)
+            ? recent.png : new ExportVisualCache(OBSERVATION_IMAGE_BUDGET) };
+        if (direct && unchanged) {
+          for (const [index, bytes] of partial) recent.png.retain(String(times[index]!), bytes);
+        }
+        if (input) keepFreeze = undefined; // Resident bytes replace the retry lease.
+      }
       terminal = 'completed';
     } catch (error) {
       job.error = error instanceof Error ? error.message : 'Formal frame observation did not complete.';
@@ -2012,7 +2336,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         terminal = job.cancelling || (job.nativeJobId && exporter.getJob(job.nativeJobId)?.status === 'cancelled') ? 'cancelled' : 'failed';
         await clearObservation(job);
       }
-      if (job.snapshotId) {
+      if (disposed && job.ordinaryMedia) keepFreeze = undefined;
+      delete job.ordinaryMedia;
+      if (job.snapshotId && !detached) {
         try {
           if (stageFreeze && keepFreeze && terminal === 'completed' && keepFreeze.epoch === readVisualEpoch?.()) {
             await workspace.retainCandidateForRetry(job.snapshotId);
@@ -2084,7 +2410,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!Number.isSafeInteger(limit) || limit < 2 || limit > MAX_OBSERVATION_SAMPLES) throw new Error('Milestone limit must be two to twelve samples.');
         milestones = milestoneSamples(shot, snapshot.project.fps, limit, cmd.layerIds);
         times = milestones.map(sample => sample.timeMs);
-      } else times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps);
+      } else {
+        const longSequence = !saved && !geometryOnly && !cmd.silhouetteProbe && !cmd.compareToJobId &&
+          cmd.samples.kind === 'sequence';
+        times = observationTimes(cmd.samples, shot.durationMs, snapshot.project.fps,
+          longSequence ? MAX_OBSERVATION_SEQUENCE_FRAMES : MAX_OBSERVATION_SAMPLES);
+        const size = cmd.output ?? DEFAULT_OBSERVATION_OUTPUT_SIZE;
+        if (longSequence && size.width * size.height * times.length > BATCH_OBSERVATION_PIXELS) {
+          throw Error('Observation sequence exceeds the composed pixel budget.');
+        }
+      }
     } catch (error) { return fail('INVALID_REQUEST', (error as Error).message); }
     if (cmd.silhouetteProbe) {
       if (saved || times.length > (cmd.samples.kind === 'silhouette-window' ? MAX_SILHOUETTE_WINDOW_FRAMES : MAX_OBSERVATION_SAMPLES) || new Set(times).size !== times.length || snapshot.project.width * snapshot.project.height > 1920 * 1080 ||
@@ -2164,7 +2499,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Pin the exact base from admission through cancellation or settlement,
       // not just during the synchronous receipt capacity check.
       if (prior) comparisonUses.set(prior, (comparisonUses.get(prior) ?? 0) + 1);
+      const admittedAt = performance.now();
       const completion = enqueueRender(job, async () => {
+        if (!saved) job.timing = { queuedMs: performance.now() - admittedAt };
         if ((!saved && !sameSnapshot(getIdentity(projectRoot), snapshot)) ||
             (prior && jobs.get(prior.id) !== prior)) {
           job.status = 'failed';
@@ -2174,9 +2511,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           return;
         }
         active = job;
-        await run(job, projectRoot, snapshot, cmd, times, prior);
+        if (cmd.samples.kind === 'sequence' && times.length > MAX_OBSERVATION_SAMPLES) {
+          await runSequence(job, projectRoot, snapshot, cmd, times);
+        } else await run(job, projectRoot, snapshot, cmd, times, prior);
       });
       job.completion = completion.finally(() => {
+        if (job.timing) job.timing.elapsedMs = performance.now() - admittedAt;
         if (prior) releaseComparisonSource(prior);
         if (job.stillSource) {
           const source = job.stillSource;
@@ -2184,6 +2524,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           if (source.consumerCancelled && source.stillConsumers === 0 && source.status === 'running' && !cancelWaiting(source)) {
             source.cancelling = true;
             source.waitingForRenderer?.abort();
+            source.repair?.abort();
             if (source.nativeJobId) exporter.cancelJob(source.nativeJobId);
             else preparation.cancel(source.id);
           }
@@ -4069,6 +4410,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (!active) return;
     active.cancelling = true;
     active.waitingForRenderer?.abort();
+    active.repair?.abort();
     if (active.nativeJobId) exporter.cancelJob(active.nativeJobId);
     else if (!activeBatch) preparation.cancel(active.id);
     else activeBatch.cancelPreparation?.(active.id);
@@ -4145,8 +4487,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
     if (accepted) {
       job.cancelling = true;
+      if (job.segment) {
+        job.segment.cancelling = true;
+        job.segment.waitingForRenderer?.abort();
+        job.segment.repair?.abort();
+        if (job.segment.nativeJobId) exporter.cancelJob(job.segment.nativeJobId);
+      }
       job.waitingForRenderer?.abort();
-      if (!job.nativeJobId) preparation.cancel(job.id);
+      job.repair?.abort();
+      if (!job.nativeJobId) preparation.cancel(job.segment?.id ?? job.id);
     }
     return ok({ ...describeProgress(job), accepted });
   }
@@ -4519,6 +4868,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     hasActiveCapture(): boolean { return rendering; },
     cancelActiveCapture() {
       disposed = true;
+      if (!active?.ordinaryMedia) releaseRecent();
       for (const owner of waiting.keys()) cancelWaiting(owner);
       cancelCapture();
     },
@@ -4538,6 +4888,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       } finally { clearTimeout(timer); }
     },
     /** Main-only lifecycle join; it does not change the CLI polling contract. */
+    observationTiming(jobId: string) {
+      const job = jobs.get(jobId);
+      return job?.status === 'completed' && !job.savedVersion && !job.authorization ? job.timing : undefined;
+    },
+    subscribe: (listener: () => void) => exporter.subscribe?.(listener),
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion ?? accessibleBatch(jobId)?.completion; },
     request,
     requestRehearsal,

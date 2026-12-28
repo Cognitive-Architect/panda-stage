@@ -74,7 +74,7 @@ it('controls the same idle job from both clients and rejects stale, untrusted or
 it('shares one dirty-aware series delivery service between the desktop workbench and automation', () => {
   const main = readFileSync('src/main/index.ts', 'utf8');
   expect(main.match(/new SeriesDeliveryService\(/gu)).toHaveLength(1);
-  expect(main).toMatch(/seriesDelivery = new SeriesDeliveryService\(projectService, queue, root =>\s*autosaveService\?\.getProjectSnapshot\(root\)\?\.dirty === true\)/u);
+  expect(main).toMatch(/seriesDelivery = new SeriesDeliveryService\(projectService, queue, root =>\s*autosaveService\?\.getProjectSnapshotIdentity\(root\)\?\.dirty === true\)/u);
   expect(main).toMatch(/registerExportPreparationIpcHandlers\(\{\s*getSeriesDelivery: \(\) => seriesDelivery,/u);
   expect(main).toMatch(/startDesktopAutomation\(\{[\s\S]*?\n\s*seriesDelivery,/u);
 });

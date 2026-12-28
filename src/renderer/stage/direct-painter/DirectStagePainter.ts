@@ -561,8 +561,8 @@ export class DirectStagePainter {
     ctx.restore();
   }
 
-  clearCaches(): void {
-    this.effectsPool.clear();
+  clearCaches(retainEffects = false): void {
+    if (!retainEffects) this.effectsPool.clear();
     this.subtitles.clear();
   }
 

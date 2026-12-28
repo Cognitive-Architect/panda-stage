@@ -3,9 +3,8 @@ import { StageDirtyRectPainter, type StageDirtyDraw } from './stage-dirty-rects'
 
 const fullPaint: StageDirtyDraw = { mode: 'full', pixelUpperBound: null };
 
-/** A local adapter for the read-only Preview scene Layer's existing draw
- * calls. Auto-draw, RAF, all editor Layers and hit-canvas behavior are
- * unchanged. An unknown writer or reset returns us to a full scene draw. */
+/** Clip only the native artwork draw in Preview or the editor. Konva still
+ * owns scheduling, hit testing and overlays. Resets force a full draw. */
 export function attachProductPreviewDirtyCanvas(
   layer: Konva.Layer,
   scopeAtDraw: () => string | undefined,

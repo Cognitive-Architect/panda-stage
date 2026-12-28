@@ -3,6 +3,7 @@ import { releaseExportBuffer } from '../../shared/release-export-buffer';
 import { RgbParts } from '../services/export-encoder-write';
 import { randomUUID } from 'node:crypto';
 import { endianness } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import {
   ExportEncodeAacRequestSchema,
@@ -10,6 +11,7 @@ import {
   ExportEncodeVideoBatchRequestSchema,
   ExportEncodeVideoBatchResultSchema,
   ExportEncodePngBatchRequestSchema,
+  applyPngOffsets, mapPngOffsets, type PngOffsetRequest,
   ExportEncodePngBatchResultSchema,
   ExportFrameFailedSchema,
   ExportFrameTransportReadySchema,
@@ -107,8 +109,10 @@ export class HiddenWindowManager {
     rgbParts?: { buffer: Uint8Array<ArrayBuffer> | Uint8Array<ArrayBuffer>[]; width: number; size: number; next: number };
   } | null = null;
   private formalReuseScopes = 0;
+  private readonly formalReuseIdleMs: number;
   private formalReuseIdle: NodeJS.Timeout | null = null;
   private canRetainLoadedWindow = false;
+  private canRetainDirectBatchWindow = false;
   private formalLoadVisualGeneration = '0';
   private retiredWindowJobId: string | null = null;
   private readonly cancelledJobIds = new Set<string>();
@@ -137,9 +141,11 @@ export class HiddenWindowManager {
       formalDrawMode?: ExportDrawMode;
       formalPngMode?: ExportPngMode;
       frameTiming?: boolean;
+      formalReuseIdleMs?: number;
     } = {},
   ) {
     this.frameTiming = options.frameTiming ?? (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1');
+    this.formalReuseIdleMs = Math.max(0, Math.floor(options.formalReuseIdleMs ?? FORMAL_REUSE_IDLE_MS));
     this.nextFormalDrawMode =
       options.formalDrawMode ??
       resolveFormalExportDrawMode(process.env.PANDA_STAGE_EXPORT_DRAW_MODE);
@@ -179,6 +185,7 @@ export class HiddenWindowManager {
     // Different processes must not collide after the same number of events.
     this.visualCacheGeneration = randomUUID();
     this.canRetainLoadedWindow = false;
+    this.canRetainDirectBatchWindow = false;
     this.previousFormalMedia = undefined;
     if (!this.jobModeLock && this.formalReuseIdle) this.close();
   }
@@ -223,6 +230,7 @@ export class HiddenWindowManager {
     if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
     this.clearFormalReuseIdle();
     this.closeAfterPendingWork = false;
+    this.canRetainDirectBatchWindow = false;
     const jobModeLock = { drawMode, pngMode, kind };
     this.jobModeLock = jobModeLock;
     try {
@@ -241,8 +249,10 @@ export class HiddenWindowManager {
     this.jobModeLock = null;
     const window = this.getWindow();
     const retain = this.formalReuseScopes > 0 && lock?.kind === 'formal' && window &&
-      !window.webContents.isCrashed?.() && this.canRetainLoadedWindow && this.loadedJobId &&
-      !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame;
+      !window.webContents.isCrashed?.() &&
+      ((this.canRetainLoadedWindow && Boolean(this.loadedJobId)) || this.canRetainDirectBatchWindow) &&
+      !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame && !this.hasPendingAsyncWork();
+    this.canRetainDirectBatchWindow = false;
     if (!retain) {
       if (this.hasPendingAsyncWork()) {
         this.closeAfterPendingWork = true;
@@ -258,7 +268,7 @@ export class HiddenWindowManager {
     this.clearFormalReuseIdle();
     this.formalReuseIdle = setTimeout(() => {
       if (!this.jobModeLock && this.getWindow() === window) this.close();
-    }, FORMAL_REUSE_IDLE_MS);
+    }, this.formalReuseIdleMs);
     this.formalReuseIdle.unref();
   }
 
@@ -329,12 +339,14 @@ export class HiddenWindowManager {
 
     window.once('closed', () => {
       if (this.window !== window) return;
+      this.lastStill = undefined;
       this.window = null;
       this.windowDrawMode = null;
       this.windowPngMode = null;
       this.loadedJobId = null;
       this.retiredWindowJobId = null;
       this.canRetainLoadedWindow = false;
+      this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
       this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
@@ -787,6 +799,7 @@ export class HiddenWindowManager {
       hasPendingBatch;
     if (ownsJob) {
       this.canRetainLoadedWindow = false;
+      this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
     }
     this.cancelledJobIds.add(jobId);
@@ -853,6 +866,7 @@ export class HiddenWindowManager {
     this.retiredWindowJobId = null;
     this.cancelledJobIds.clear();
     const window = this.getWindow();
+    this.lastStill = undefined;
     this.window = null;
     if (window) {
       window.destroy();
@@ -1054,13 +1068,19 @@ export class HiddenWindowManager {
     }
     clearTimeout(pending.timeout);
     this.pendingVideoBatches.delete(payload.requestId);
+    if (payload.ok && this.jobModeLock?.kind === 'formal') {
+      this.canRetainDirectBatchWindow = true;
+    }
     pending.resolve(payload);
     this.maybeCloseAfterPendingWork();
   }
 
+  private lastStill?: ExportEncodePngBatchRequest;
+
   async encodeDirectPngBatch(
     rawRequest: Omit<ExportEncodePngBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    observationRepair = false,
   ): Promise<ExportEncodePngBatchResult> {
     signal?.throwIfAborted();
     if (this.cancelledJobIds.has(rawRequest.jobId)) {
@@ -1079,10 +1099,16 @@ export class HiddenWindowManager {
       };
     }
     const requestId = randomUUID();
-    const request = ExportEncodePngBatchRequestSchema.parse({
-      ...rawRequest,
-      requestId,
-    });
+    const request = ExportEncodePngBatchRequestSchema.parse({ ...rawRequest, requestId }) as ExportEncodePngBatchRequest;
+    const previous = this.lastStill;
+    this.lastStill = undefined;
+    let continuation: PngOffsetRequest | undefined;
+    if (observationRepair && previous && request.frames.length === 1) {
+      const offsets: number[] = [];
+      mapPngOffsets(request.project, value => { offsets.push(value); return value; });
+      const update = { previousRequestId: previous.requestId, requestId, jobId: request.jobId, frames: request.frames, offsets };
+      if (offsets.length <= 4096 && isDeepStrictEqual(applyPngOffsets(previous, update), request)) continuation = update;
+    }
     const timeoutMs = Math.max(60_000, rawRequest.frames.length * 1_000);
     return new Promise<ExportEncodePngBatchResult>((resolve, reject) => {
       const cleanup = () => {
@@ -1117,13 +1143,21 @@ export class HiddenWindowManager {
       timeout.unref();
       this.pendingPngBatches.set(requestId, {
         jobId: rawRequest.jobId,
-        resolve: (value) => { cleanup(); resolve(value); },
+        resolve: value => {
+          cleanup();
+          if (value.ok && observationRepair && request.project.shots.length === 1 &&
+              request.media.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024) {
+            this.lastStill = continuation ? { ...request, media: previous!.media }
+              : { ...request, media: request.media.map(m => ({ ...m, bytes: new Uint8Array(m.bytes) })) };
+          }
+          resolve(value);
+        },
         reject: (err) => { cleanup(); reject(err); },
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, request);
+        window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH, continuation ?? request);
       } catch (error) {
         const entry = this.pendingPngBatches.get(requestId);
         if (entry) {
@@ -1150,6 +1184,9 @@ export class HiddenWindowManager {
     }
     clearTimeout(pending.timeout);
     this.pendingPngBatches.delete(payload.requestId);
+    if (payload.ok && this.jobModeLock?.kind === 'formal') {
+      this.canRetainDirectBatchWindow = true;
+    }
     pending.resolve(payload);
     this.maybeCloseAfterPendingWork();
   }

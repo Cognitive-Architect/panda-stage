@@ -174,4 +174,39 @@ describe('RecentProjectsService', () => {
       second.project.id,
     );
   });
+
+  it('recordEntry persists the updated entry without re-inspecting other recent project files', async () => {
+    const { parent, projectRoot, configPath, projectService, recentProjects } =
+      await harness();
+    const otherRoot = path.join(parent, 'other-unreadable.pandastage');
+    const first = await projectService.create(projectRoot, { name: 'First' });
+    const second = await projectService.create(otherRoot, { name: 'Second' });
+    await recentProjects.recordEntry(first);
+    await recentProjects.recordEntry(second);
+
+    // Corrupt the other project's project.json and verify recordEntry on `first`
+    // succeeds without re-listing/reading the other project while list() still detects it.
+    await writeFile(path.join(otherRoot, 'project.json'), '{broken', 'utf8');
+    await recentProjects.recordEntry({
+      ...first,
+      project: { ...first.project, name: 'First Renamed' },
+    });
+
+    const persisted = JSON.parse(await readFile(configPath, 'utf8')) as {
+      entries: Array<{ projectId: string; projectName: string }>;
+    };
+    expect(persisted.entries.map((entry) => entry.projectName)).toEqual([
+      'First Renamed',
+      'Second',
+    ]);
+    await expect(recentProjects.list()).resolves.toEqual([
+      expect.objectContaining({ projectId: first.project.id, status: 'available' }),
+      expect.objectContaining({ projectId: second.project.id, status: 'invalid' }),
+    ]);
+
+    // Identity conflicts must still be rejected by recordEntry.
+    await expect(
+      recentProjects.recordEntry({ ...second, projectRoot }),
+    ).rejects.toMatchObject({ code: 'RECENT_PROJECT_MISMATCH' });
+  });
 });

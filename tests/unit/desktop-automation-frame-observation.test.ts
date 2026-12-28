@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../../src/domain';
+import { unchangedOffsetFrames } from '../../src/main/ipc/desktop-automation-flat-reuse';
 import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
@@ -16,7 +17,7 @@ import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
   type DesktopAutomationResult, type DesktopFrameObservationCommand,
 } from '../../src/shared/desktop-automation-api';
-import { ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
+import { applyPngOffsets, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
@@ -49,6 +50,7 @@ async function fixture(run: (setup: {
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
   reopenProject(): void;
+  replaceSnapshot(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
   waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound: boolean | number = false, readVisualEpoch?: () => string | undefined) {
@@ -141,7 +143,8 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, nativeStarts, soundtrackMixes, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
+    await run({ request, root, observation, renders, nativeStarts, soundtrackMixes, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; },
+      replaceSnapshot: () => { project = structuredClone(project); }, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -197,6 +200,89 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
+  it('sends a self-contained observed shot on its local clock while keeping the full project for fallback', async () => {
+    await fixture(async ({ observation, request, root, renderer, result, loads }) => {
+      const clocks: number[][] = [], shots: string[][] = [];
+      renderer.encodeDirectPngBatch = async args => {
+        clocks.push(args.frames.map(frame => frame.timeMs));
+        shots.push(args.project.shots.map(shot => shot.id));
+        return { requestId: randomUUID(), jobId: args.jobId, ok: false, error: 'use formal' };
+      };
+      expect(observation.request(request, root).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed' });
+      expect(clocks).toEqual([[42, 1251]]);
+      expect(shots).toEqual([[request.shotId]]);
+      expect(loads[0]!.project.shots).toHaveLength(2);
+    }, false, false, undefined, undefined, undefined, false, () => 'epoch');
+  });
+
+  it('rechecks the full evaluated pose between offset keys and rejects simultaneous artwork edits', () => {
+    const initial = buildProject();
+    const id = initial.shots[0]!.id;
+    const offset = (value: number): Project => ProjectSchema.parse({ ...initial,
+      shots: initial.shots.map(shot => shot.id !== id ? shot : { ...shot,
+        layers: shot.layers.map((layer, i) => i !== 1 ? layer : { ...layer,
+          shotMotion: { tracks: [{ property: 'transform.offsetX', target: { kind: 'layer', layerId: layer.id },
+            keys: [0, 500, 1000].map(timeMs => ({ timeMs, value: timeMs ? 50 : value, interpolationToNext: 'linear' })) }] } }),
+      }) });
+    const a = offset(0), b = offset(100);
+    const base = { project: a, requestId: jobId } as ExportEncodePngBatchRequest;
+    const next = { previousRequestId: jobId, requestId: secondJobId, jobId, frames: [], offsets: [100, 50, 50] };
+    expect(applyPngOffsets(base, next)?.project).toEqual(b);
+    expect(applyPngOffsets(base, { ...next, previousRequestId: secondJobId })).toBeUndefined();
+    expect(applyPngOffsets(base, { ...next, offsets: [100] })).toBeUndefined();
+    expect(base.project).toEqual(offset(0));
+    const same = unchangedOffsetFrames(a, b, id)!;
+    expect([0, 250, 500, 1000].map(same)).toEqual([false, false, true, true]);
+    const changed = structuredClone(b);
+    changed.shots[0]!.layers[0]!.opacity = 0.4;
+    expect(unchangedOffsetFrames(a, changed, id)).toBeUndefined();
+    expect(unchangedOffsetFrames(a, { ...b, name: 'different project metadata' }, id)).toBeUndefined();
+  });
+
+  it('publishes same-version observations separately and never serves stale pixels after replacement', async () => {
+    const base = buildProject();
+    const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const asset = { ...base.assets.find(row => row.id === IDS.assetBg)!, relativePath: 'assets/image.png',
+      sha256: createHash('sha256').update(png).digest('hex'), width: 2, height: 2 };
+    const original = base.shots[0]!;
+    const project = ProjectSchema.parse({ ...base, assets: [asset], characters: [], voiceProfiles: [], shots: [{
+      ...original, id: secondShotId, layers: [original.layers.find(layer => layer.source.kind === 'asset')!],
+      timelineEvents: [], dialogues: [], audioClips: [],
+    }] });
+    let epoch = 'renderer-1';
+    await fixture(async ({ observation, request, root, result, nativeStarts, replaceSnapshot }) => {
+      await mkdir(path.join(root, 'assets'));
+      const source = path.join(root, asset.relativePath);
+      await writeFile(source, png);
+      const sample = async () => {
+        const cmd = { ...request, layerIds: undefined, jobId: randomUUID() };
+        expect(observation.request(cmd, root).ok).toBe(true);
+        return await result(cmd.jobId) as { status: string; frames: { path: string; state: unknown }[] };
+      };
+      const first = await sample(), second = await sample();
+      expect(first.status).toBe('completed');
+      expect(second.status).toBe('completed');
+      expect(second.frames[0]!.path).not.toEqual(first.frames[0]!.path);
+      expect(second.frames[0]!.state).toEqual(first.frames[0]!.state);
+      expect(await readFile(second.frames[0]!.path)).toEqual(await readFile(first.frames[0]!.path));
+      expect(nativeStarts).toHaveBeenCalledTimes(1);
+      const more = { ...request, jobId: randomUUID(), layerIds: undefined,
+        samples: { kind: 'times' as const, timesMs: [42, 875] } };
+      expect(observation.request(more, root).ok).toBe(true);
+      expect(await result(more.jobId)).toMatchObject({ status: 'completed' });
+      expect(observation.observationTiming(more.jobId)).toMatchObject({ frozenInput: 'reused' });
+      epoch = 'renderer-2';
+      expect((await sample()).status).toBe('completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(3);
+      replaceSnapshot();
+      expect((await sample()).status).toBe('completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(4);
+      await writeFile(source, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(77) }));
+      expect((await sample()).status).toBe('failed');
+    }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
   it('takes the existing renderer once background media work no longer reserves it', async () => {
     let reservedByExport = true;
     await fixture(async ({ observation, request, root, result, renders }) => {
@@ -209,6 +295,41 @@ describe('formal desktop frame observation', () => {
       expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251]);
       expect(observation.hasActiveCapture()).toBe(false);
     }, false, false, () => !reservedByExport);
+  });
+
+  it.each(['repair', 'unsupported', 'replaced', 'cancel'] as const)('publishes a single missing PNG from the verified worker: %s', async mode => {
+    await fixture(async ({ observation, renderer, request, root, result, nativeStarts, replaceSnapshot }) => {
+      const batches: number[][] = [];
+      renderer.encodeDirectPngBatch = async ({ jobId, frames }) => {
+        batches.push(frames.map(frame => frame.timeMs));
+        const requestId = randomUUID();
+        if (batches.length === 2) {
+          if (mode === 'unsupported') return { ok: false, jobId, requestId, error: 'not supported' };
+          if (mode === 'replaced') replaceSnapshot();
+          if (mode === 'cancel') {
+            expect(data(observation.inspect({ name: 'job.status', jobId: secondJobId }))).not.toHaveProperty('waitingForRenderer');
+            expect(data(observation.inspect({ name: 'job.cancel', jobId: secondJobId })).accepted).toBe(true);
+          }
+        }
+        const png = encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(batches.length) });
+        return { ok: true, jobId, requestId, frameIndices: frames.map(frame => frame.frameIndex),
+          frameUniqueMap: frames.map(() => 0), workerCount: 1, paintedFrames: 1, paintMs: 1, encodeMs: 1,
+          uniquePngs: new Uint8Array(png), uniquePngSizes: [png.byteLength] };
+      };
+      const first = { ...request, layerIds: undefined };
+      expect(observation.request(first, root).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'completed' });
+      const next = { ...first, jobId: secondJobId, samples: { kind: 'times' as const, timesMs: [42, 875] } };
+      expect(observation.request(next, root).ok).toBe(true);
+      const receipt = await result(secondJobId);
+      expect(receipt.status).toBe(mode === 'replaced' ? 'failed' : mode === 'cancel' ? 'cancelled' : 'completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(mode === 'unsupported' ? 2 : 1);
+      expect(batches[1]).toEqual([875]);
+      if (mode === 'repair') {
+        const [first, second] = receipt.frames as { path: string }[];
+        expect(await readFile(first!.path)).not.toEqual(await readFile(second!.path));
+      }
+    }, false, false, undefined, undefined, undefined, false, () => 'test-renderer');
   });
 
   it('projects four ordinary observation receipt modes without re-rendering or leaking diagnostic paths', async () => {
@@ -562,11 +683,80 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, undefined, 3);
   });
 
+  it('reuses only matching composed crop pixels and recomputes the layer metadata for each request', async () => {
+    await fixture(async ({ request, root, observation, renders, result }) => {
+      const region = { x: 11, y: 7, width: 26, height: 13 };
+      const capture = async (x: number, timesMs: number[], layerIds?: string[]) => {
+        const cmd = { ...request, jobId: randomUUID(), region: { ...region, x }, layerIds,
+          samples: { kind: 'times' as const, timesMs } };
+        expect(observation.request(cmd, root).ok).toBe(true);
+        const final = await result(cmd.jobId);
+        expect(final.status).toBe('completed');
+        return final.frames as { path: string; width: number; height: number; state: { layers: unknown[] } }[];
+      };
+      const first = await capture(11, [42, 1251], [controlId]);
+      const again = await capture(11, [42, 1251]);
+      expect(again[0]).toMatchObject({ width: 26, height: 13 });
+      expect(again[0]!.path).not.toEqual(first[0]!.path);
+      expect(await readFile(again[0]!.path)).toEqual(await readFile(first[0]!.path));
+      expect(renders).toHaveLength(2);
+      await capture(11, [42, 900]);
+      expect(renders.map(render => render.shotLocalTimeMs)).toEqual([42, 1251, 900]);
+      await capture(12, [42, 900]);
+      expect(renders).toHaveLength(5);
+    }, false, false, undefined, undefined, undefined, false, () => 'renderer');
+  });
+
+  it.each([13, 25])('publishes a single ordered %i-frame sequence in short native turns', async count => {
+    await fixture(async ({ request, root, observation, result, nativeStarts, renders }) => {
+      const command = { ...request, samples: { kind: 'sequence' as const, startFrame: 1, count, step: 2 } };
+      expect(DesktopAutomationSocketCommandSchema.parse(command)).toEqual(command);
+      expect(observation.request(command, root).ok).toBe(true);
+      const done = await result();
+      expect(done, String(done.error)).toMatchObject({ status: 'completed', completedFrames: count });
+      const frames = done.frames as { path: string; frameIndex: number }[];
+      expect(nativeStarts.mock.calls.map(call => call[2]!.length)).toEqual(count === 13 ? [12, 1] : [12, 12, 1]);
+      expect(frames.map(row => row.frameIndex)).toEqual(Array.from({ length: count }, (_, i) => 1 + i * 2));
+      expect(renders).toHaveLength(count);
+      expect((await readdir(String(done.outputPath))).sort()).toEqual(frames.map(row => path.basename(row.path)));
+      expect(path.basename(frames.at(-1)!.path)).toBe('frame_' + String(count - 1).padStart(6, '0') + '.png');
+      expect(new Set(nativeStarts.mock.calls.map(call => call[0].candidate.snapshotId)).size).toBe(1);
+    }, false, false, undefined, undefined, undefined, false, () => 'same-renderer');
+  });
+
+  it.each(['cancel', 'edit', 'foreground'])('settles a long observation safely at a batch boundary: %s', async mode => {
+    await fixture(async ({ request, root, observation, result, renderer, moveControl, renders }) => {
+      const original = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async arg => {
+        const frame = await original(arg);
+        if (renders.length === 12) {
+          if (mode === 'cancel') observation.inspect({ name: 'job.cancel', jobId });
+          if (mode === 'edit') moveControl(70);
+          if (mode === 'foreground') expect(observation.request({ ...request, jobId: secondJobId,
+            samples: { kind: 'times', timesMs: [1777] } }, root).ok).toBe(true);
+        }
+        return frame;
+      };
+      expect(observation.request({ ...request, samples: { kind: 'sequence', startFrame: 0, count: 25 } }, root).ok).toBe(true);
+      const done = await result();
+      if (mode === 'foreground') {
+        expect(done.status, String(done.error)).toBe('completed');
+        expect((await result(secondJobId)).status).toBe('completed');
+        expect(renders[12]!.shotLocalTimeMs).toBe(1777);
+      } else {
+        expect(done.status).toBe(mode === 'edit' ? 'failed' : 'cancelled');
+        expect(done.outputPath).toBeFalsy();
+        expect(renders.length).toBeLessThanOrEqual(12);
+        expect((await readdir(root)).filter(name => name.startsWith('panda-observe-'))).toEqual([]);
+      }
+    });
+  });
+
   it('captures twelve requested frames with a pixel crop after the whole formal scene is composed', async () => {
     await fixture(async ({ request, root, observation, renders, loads, result }) => {
       const region = { x: 11, y: 7, width: 26, height: 13 };
       const sample = { ...request, samples: { kind: 'sequence' as const, startFrame: 1, count: 12 }, region };
-      expect(observation.request({ ...sample, samples: { ...sample.samples, count: 13 } }, root))
+      expect(observation.request({ ...sample, samples: { ...sample.samples, count: 121 } }, root))
         .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
       expect(observation.request({ ...sample, region: { ...region, x: 90 } }, root))
         .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });

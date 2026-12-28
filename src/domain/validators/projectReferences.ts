@@ -119,6 +119,12 @@ export function validateProjectReferences(
   const characters = new Map(
     project.characters.map((character) => [character.id, character]),
   );
+  const expressionIds = new Map(project.characters.map(owner =>
+    [owner.id, new Set(owner.expressions?.map(row => row.id))]));
+  const poseIds = new Map(project.characters.map(owner =>
+    [owner.id, new Set(owner.mouthPoseSet?.poses.map(row => row.id))]));
+  const actionIndex = new Map(project.characters.map(owner =>
+    [owner.id, new Map(owner.actions?.map(row => [row.id, row] as const))]));
   const voiceProfiles = new Map(
     project.voiceProfiles.map((profile) => [profile.id, profile]),
   );
@@ -518,6 +524,7 @@ export function validateProjectReferences(
     validateUniqueIds(sequences, ['editorialSequences'], context);
     validateUniqueNames(sequences, ['editorialSequences'], context);
     const sourceShots = new Map(project.shots.map(shot => [shot.id, shot]));
+    const takes = new Map(project.shotTakes?.map(set => [set.shotId, new Set(set.takes.map(row => row.id))]));
     sequences.forEach((sequence, index) => {
       const path = ['editorialSequences', index] as const;
       validateUniqueIds(sequence.occurrences, [...path, 'occurrences'], context);
@@ -528,7 +535,7 @@ export function validateProjectReferences(
       sequence.occurrences.forEach((row, occurrence) => {
         const shot = sourceShots.get(row.shotId);
         if (shot && (row.sourceOutMs > shot.durationMs ||
-          row.takeId && !project.shotTakes?.some(set => set.shotId === row.shotId && set.takes.some(take => take.id === row.takeId))))
+          row.takeId && !takes.get(row.shotId)?.has(row.takeId)))
           addIssue(context, [...path, 'occurrences', occurrence], '引用超出源镜头或演法不存在。');
         if (!shot && validateCatalogs) addIssue(context, [...path, 'occurrences', occurrence], '引用的源镜头不存在。');
       });
@@ -636,7 +643,7 @@ export function validateProjectReferences(
       const emitterPath = [...pathPrefix, 'layers', layerIndex, 'particleEmitter', 'appearance'];
       if (appearance?.kind === 'sequence' && appearance.assetIds.some(id => assets.get(id)?.kind !== 'image'))
         addIssue(context, emitterPath, 'Particle sequence references an unknown or non-image asset.');
-      if (appearance?.kind === 'graphic' && !(project.animations ?? []).some(row => row.id === appearance.animationId))
+      if (appearance?.kind === 'graphic' && !animations.has(appearance.animationId))
         addIssue(context, emitterPath, 'Particle Graphic source does not exist.');
 
       if (layer.source.kind === 'asset') {
@@ -740,9 +747,7 @@ export function validateProjectReferences(
               `Adaptive Parts Layer ${layer.id} must not reference an Expression.`,
             );
           } else if (
-            !expressions.some(
-              (expression) => expression.id === characterSource.expressionId,
-            )
+            !expressionIds.get(character.id)?.has(characterSource.expressionId)
           ) {
             addIssue(
               context,
@@ -753,9 +758,7 @@ export function validateProjectReferences(
         }
       } else if (
         !characterSource.expressionId ||
-        !character.expressions.some(
-          (expression) => expression.id === characterSource.expressionId,
-        )
+        !expressionIds.get(character.id)?.has(characterSource.expressionId)
       ) {
         addIssue(
           context,
@@ -924,6 +927,17 @@ export function validateProjectReferences(
       }
     });
 
+    const dialogues = new Map(shot.dialogues.map(row => [row.id, row]));
+    const clipOwners = new Map<string, string | null>();
+    if (shot.dialogues.some(row => row.voiceSplice)) {
+      for (const row of shot.dialogues) {
+        for (const id of [row.audioClipId, ...(row.voiceSplice?.clips.map(part => part.id) ?? [])]) {
+          if (!id) continue;
+          const owner = clipOwners.get(id);
+          clipOwners.set(id, owner === undefined || owner === row.id ? row.id : null);
+        }
+      }
+    }
     shot.dialogues.forEach((dialogue, dialogueIndex) => {
       // Narration has no Character and no VoiceProfile by contract; it must not
       // be forced through the Character reference checks. Character dialogues
@@ -969,7 +983,7 @@ export function validateProjectReferences(
         );
       }
       if (typeof dialogue.speakerLayerId === 'string') {
-        const speakerLayer = shot.layers.find((layer) => layer.id === dialogue.speakerLayerId);
+        const speakerLayer = layers.get(dialogue.speakerLayerId);
         if (!speakerLayer || speakerLayer.id === shot.backgroundLayerId ||
           speakerLayer.source.kind !== 'character' ||
           speakerLayer.source.characterId !== dialogue.characterId) {
@@ -995,8 +1009,7 @@ export function validateProjectReferences(
         if (original?.kind !== 'audio' || material.some((clip, index) => !clip || clip.role !== 'dialogue' ||
           clip.assetId !== receipt.clips[index]!.assetId || clip.startMs !== receipt.clips[index]!.startMs ||
           clip.endMs !== receipt.clips[index]!.endMs || clip.offsetMs !== receipt.clips[index]!.offsetMs ||
-          shot.dialogues.some(other => other.id !== dialogue.id &&
-            (other.audioClipId === clip.id || other.voiceSplice?.clips.some(part => part.id === clip.id))))) {
+          clipOwners.get(clip.id) !== dialogue.id)) {
           addIssue(context, [...pathPrefix, 'dialogues', dialogueIndex, 'voiceSplice'],
             'Native splice clips must remain exact and exclusively owned; restore source before structural audio edits.');
         }
@@ -1030,6 +1043,8 @@ export function validateProjectReferences(
       }
     });
 
+    const voiceParts = new Map<string, ReturnType<typeof resolveDialogueVoiceParts>>();
+    const actionRanges = new Map<string, { start: number; end: number; mixable: boolean; index: number }[]>();
     const graphicFrameKeys = new Set<string>();
     const partAttachmentKeys = new Set<string>();
     const graphicPlaybackRanges = new Map<string, { startMs: number; endMs: number; index: number }[]>();
@@ -1114,9 +1129,7 @@ export function validateProjectReferences(
           const character = characters.get(layer.source.characterId);
           // Adaptive Parts can suspend face playback while unbound. The
           // persisted event still needs a valid expression on its owner.
-          if (!(character?.expressions ?? []).some(
-            (expression) => expression.id === event.expressionId,
-          )) {
+          if (!character || !expressionIds.get(character.id)?.has(event.expressionId)) {
             addIssue(
               context,
               [...pathPrefix, 'timelineEvents', eventIndex, 'expressionId'],
@@ -1139,14 +1152,15 @@ export function validateProjectReferences(
       if (event.type === 'mouth-pose') {
         const path = [...pathPrefix, 'timelineEvents', eventIndex];
         const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
-        const owner = characterId ? characters.get(characterId) : undefined;
-        if (!owner?.mouthPoseSet?.poses.some((pose) => pose.id === event.poseId)) {
+        if (!characterId || !poseIds.get(characterId)?.has(event.poseId)) {
           addIssue(context, [...path, 'poseId'], 'Mouth pose is not defined on the instance character.');
         }
         if (event.dialogueId) {
-          const dialogue = shot.dialogues.find((item) => item.id === event.dialogueId);
-          const voice = dialogue && event.origin === 'generated'
-            ? resolveDialogueVoiceParts(shot, dialogue, id => assets.get(id)) : [];
+          const dialogue = dialogues.get(event.dialogueId);
+          if (dialogue && event.origin === 'generated' && !voiceParts.has(dialogue.id)) {
+            voiceParts.set(dialogue.id, resolveDialogueVoiceParts(shot, dialogue, id => assets.get(id), audioClips));
+          }
+          const voice = voiceParts.get(event.dialogueId) ?? [];
           const fits = (window: { startMs: number; endMs: number } | undefined) =>
             window !== undefined && window.startMs <= event.startMs && event.endMs <= window.endMs;
           // Older projects could persist generated rest segments anywhere in
@@ -1164,7 +1178,7 @@ export function validateProjectReferences(
         const owner = layer?.source.kind === 'character'
           ? characters.get(layer.source.characterId)
           : undefined;
-        const action = owner?.actions?.find((candidate) => candidate.id === event.actionId);
+        const action = owner && actionIndex.get(owner.id)?.get(event.actionId);
         if (layer?.source.kind !== 'character') {
           addIssue(context, [...path, 'layerId'], 'Character actions require a character layer.');
         } else if (!action) {
@@ -1224,25 +1238,33 @@ export function validateProjectReferences(
         }
         // V5 / #1522: overlapping layered character actions are legal (NLA stacking/masking),
         // while whole-image (baked) actions cannot overlap another action on one layer.
-        const overlaps = shot.timelineEvents.filter((candidate, candidateIndex) =>
-          candidateIndex !== eventIndex &&
-          candidate.type === 'character-action' &&
-          candidate.layerId === event.layerId &&
-          candidate.startMs < event.endMs &&
-          event.startMs < candidate.endMs,
-        );
-        for (const candidate of overlaps) {
-          const other = candidate as typeof event;
-          const otherAction = owner?.actions?.find((entry) => entry.id === other.actionId);
-          const unmixable = owner?.mode !== 'adaptive-parts' || !action || !('kind' in action) ||
-            !otherAction || !('kind' in otherAction);
-          if (unmixable) {
-            addIssue(context, [...path, 'startMs'], 'A whole-image action cannot overlap another action on one layer.');
-            break;
-          }
-        }
+        const ranges = actionRanges.get(event.layerId) ?? [];
+        ranges.push({ start: event.startMs, end: event.endMs, index: eventIndex,
+          mixable: owner?.mode === 'adaptive-parts' && !!action && 'kind' in action });
+        actionRanges.set(event.layerId, ranges);
       }
     });
+    // A layered action conflicts only with whole-image actions. Check both
+    // neighbours in start order, including a long interval spanning many keys.
+    for (const ranges of actionRanges.values()) {
+      if (ranges.length < 2 || ranges.every(row => row.mixable)) continue;
+      ranges.sort((a, b) => a.start - b.start);
+      const conflicts = new Set<number>();
+      let anyEnd = -Infinity, wholeEnd = -Infinity;
+      for (const row of ranges) {
+        if (row.start < (row.mixable ? wholeEnd : anyEnd)) conflicts.add(row.index);
+        anyEnd = Math.max(anyEnd, row.end);
+        if (!row.mixable) wholeEnd = Math.max(wholeEnd, row.end);
+      }
+      let anyStart = Infinity, wholeStart = Infinity;
+      for (const row of ranges.reverse()) {
+        if (row.end > (row.mixable ? wholeStart : anyStart)) conflicts.add(row.index);
+        anyStart = row.start;
+        if (!row.mixable) wholeStart = row.start;
+      }
+      for (const index of conflicts) addIssue(context, [...pathPrefix, 'timelineEvents', index, 'startMs'],
+        'A whole-image action cannot overlap another action on one layer.');
+    }
     for (const ranges of graphicPlaybackRanges.values()) {
       let previousEnd = 0;
       for (const range of ranges.sort((left, right) => left.startMs - right.startMs)) {
@@ -1347,7 +1369,7 @@ export function validateProjectReferences(
           addIssue(context, [...sourcePath, 'characterId'], `Unknown shared scene character: ${charId}`);
         } else if (
           exprId &&
-          !(character.expressions ?? []).some((expr) => expr.id === exprId)
+          !expressionIds.get(character.id)?.has(exprId)
         ) {
           addIssue(context, [...sourcePath, 'expressionId'], `Unknown shared scene expression: ${exprId}`);
         }

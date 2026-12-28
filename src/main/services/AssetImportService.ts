@@ -300,14 +300,14 @@ export class AssetImportService {
             const scopedImageIdentity = !!completion?.imageSourceOrigins;
             const installed = scopedImageIdentity ? new Set(baseProject.libraryInstallations?.map(row => row.targetId)) : undefined;
             const extract = completion?.videoExtract;
-            const duplicates = completion?.freshImageIds ? new Map<string, Asset>() : await this.indexExistingDuplicates(
+            const duplicateLookup = this.createExistingDuplicateLookup(
               transaction.projectRoot,
-              extract ? baseProject.assets.filter(asset => asset.kind !== 'video' &&
-                asset.videoExtract?.sourceSha256 === extract.source.sourceSha256 &&
-                asset.videoExtract.sourceBasename === extract.source.sourceBasename &&
-                asset.videoExtract.startMs === extract.source.startMs && asset.videoExtract.endMs === extract.source.endMs)
-              : completion
-                ? baseProject.assets.filter(asset => asset.kind === 'image' &&
+              completion?.freshImageIds ? []
+                : extract ? baseProject.assets.filter(asset => asset.kind !== 'video' &&
+                    asset.videoExtract?.sourceSha256 === extract.source.sourceSha256 &&
+                    asset.videoExtract.sourceBasename === extract.source.sourceBasename &&
+                    asset.videoExtract.startMs === extract.source.startMs && asset.videoExtract.endMs === extract.source.endMs)
+                : completion ? baseProject.assets.filter(asset => asset.kind === 'image' &&
                     (!asset.sha256 || completion.imageHashes.has(asset.sha256)) && !installed?.has(asset.id))
                 : baseProject.assets,
               scopedImageIdentity ? baseProject.id : undefined,
@@ -426,7 +426,7 @@ export class AssetImportService {
               }
               const rawKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
               const duplicateKey = origin ? JSON.stringify([rawKey, origin.projectId, origin.assetId, origin.version]) : rawKey;
-              const duplicate = duplicates.get(duplicateKey);
+              const duplicate = await duplicateLookup.find(sha256, duplicateKey);
               if (duplicate && !restoreTarget && !(completion?.freshImageIds && inspected.kind === 'image')) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 // Earlier large batches could run out of probe time. Reuse
@@ -591,7 +591,7 @@ export class AssetImportService {
               });
               pending.asset = asset;
               pending.resultIndex = resultIndex;
-              duplicates.set(duplicateKey, asset);
+              duplicateLookup.register(duplicateKey, asset);
               occupiedNames.add(targetFileName.toLowerCase());
             }
 
@@ -771,38 +771,85 @@ export class AssetImportService {
     return current;
   }
 
-  private async indexExistingDuplicates(
+  /** Lazily verifies on-disk hashes only for existing assets whose stored
+   * `sha256` matches an incoming candidate (or legacy assets without a stored
+   * hash), avoiding O(total existing asset bytes) full-disk re-hashing on every
+   * import while preserving exact corruption/deletion detection. */
+  private createExistingDuplicateLookup(
     projectRoot: string,
     assets: Asset[],
     sourceProjectId?: string,
-  ): Promise<Map<string, Asset>> {
-    const duplicates = new Map<string, Asset>();
+  ): {
+    find(candidateSha256: string, duplicateKey: string): Promise<Asset | undefined>;
+    register(duplicateKey: string, asset: Asset): void;
+  } {
+    const assetsDir = path.resolve(projectRoot, 'assets');
+    const assetsRoot = `${assetsDir}${path.sep}`;
+    const byStoredHash = new Map<string, Asset[]>();
+    const unhashed: Asset[] = [];
     for (const asset of assets) {
       const assetPath = path.resolve(projectRoot, asset.relativePath);
-      const assetsRoot = `${path.resolve(projectRoot, 'assets')}${path.sep}`;
       if (
-        assetPath !== path.resolve(projectRoot, 'assets') &&
+        assetPath !== assetsDir &&
         !assetPath.toLowerCase().startsWith(assetsRoot.toLowerCase())
       ) {
         continue;
       }
+      if (asset.sha256) {
+        const bucket = byStoredHash.get(asset.sha256);
+        if (bucket) bucket.push(asset);
+        else byStoredHash.set(asset.sha256, [asset]);
+      } else {
+        unhashed.push(asset);
+      }
+    }
+
+    const verified = new Map<string, Asset>();
+    const verifiedBuckets = new Set<string>();
+    let verifiedUnhashed = false;
+
+    const indexAssetOnDisk = async (asset: Asset): Promise<void> => {
+      const assetPath = path.resolve(projectRoot, asset.relativePath);
       try {
         const sha256 = (await this.hashService.hashFile(assetPath)).hex;
         // Video timing (including the selected window) is pinned to the verified bytes.
         // Changed or missing copies must not reuse that timing or masquerade as duplicates.
-        if (asset.kind === 'video' && asset.sha256 !== sha256) continue;
+        if (asset.kind === 'video' && asset.sha256 !== sha256) return;
         const rawKey = assetDeduplicationKey(sha256, asset.kind,
           asset.kind === 'video' ? asset.videoTiming.referenceRange : undefined);
         const origin = sourceProjectId && asset.kind === 'image' && asset.sha256 === sha256
           ? imageSourceIdentity(sourceProjectId, asset, sha256) : undefined;
-        if (sourceProjectId && !origin) continue;
+        if (sourceProjectId && !origin) return;
         const key = origin ? JSON.stringify([rawKey, origin.projectId, origin.assetId, origin.version]) : rawKey;
-        if (asset.kind !== 'video' || !duplicates.has(key)) duplicates.set(key, asset);
+        if (asset.kind !== 'video' || !verified.has(key)) verified.set(key, asset);
       } catch {
         // A broken existing reference must not be treated as a duplicate.
       }
-    }
-    return duplicates;
+    };
+
+    return {
+      async find(candidateSha256: string, duplicateKey: string): Promise<Asset | undefined> {
+        const hit = verified.get(duplicateKey);
+        if (hit) return hit;
+        if (!verifiedBuckets.has(candidateSha256)) {
+          verifiedBuckets.add(candidateSha256);
+          const bucket = byStoredHash.get(candidateSha256);
+          if (bucket) {
+            for (const asset of bucket) await indexAssetOnDisk(asset);
+          }
+        }
+        const bucketHit = verified.get(duplicateKey);
+        if (bucketHit) return bucketHit;
+        if (!verifiedUnhashed && unhashed.length > 0) {
+          verifiedUnhashed = true;
+          for (const asset of unhashed) await indexAssetOnDisk(asset);
+        }
+        return verified.get(duplicateKey);
+      },
+      register(duplicateKey: string, asset: Asset): void {
+        verified.set(duplicateKey, asset);
+      },
+    };
   }
 
   private async availableTargetName(

@@ -44,7 +44,7 @@ import { exportFrameIndexAtOrAfter, frameIndexForTimeMs, frameTimeMs, lastValidF
 import type { Shot } from '../../domain/models/shot';
 import type { RehearsalSelector } from '../../domain/models/shotTake';
 import type { Project } from '../../domain/models/project';
-import { timelineUiStore, useTimelineUi } from '../features/timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
 import type { DesktopRehearsalSchema, DesktopRehearsalOperationSchema } from '../../shared/desktop-automation-api';
 import { Button, useConfirmDialog } from '../ui';
 import './rehearsal-workbench.css';
@@ -162,7 +162,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const [repairReadOnly, setRepairReadOnly] = useState(false);
   const [groundLocalYOffset, setGroundLocalYOffset] = useState(0);
   const [audition, setAudition] = useState<CastingAuditionReceipt>();
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const parts = shot.layers.flatMap(layer => {
     if (layer.locked || layer.source.kind !== 'character') return [];
     const source = layer.source;

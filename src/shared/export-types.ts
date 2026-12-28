@@ -585,6 +585,35 @@ export type ExportEncodePngBatchRequest = Omit<
 > & {
   project: Project;
 };
+// A continuation carries no asset IDs or paths. Only existing translation
+// values may vary. Main compares the reconstructed request before sending.
+export const PngOffsetRequestSchema = z.object({
+  requestId: JobIdSchema, jobId: JobIdSchema, previousRequestId: JobIdSchema,
+  frames: z.array(ExportVideoBatchFrameSchema).length(1),
+  offsets: z.array(z.number().finite()).max(4096),
+}).strict();
+export type PngOffsetRequest = z.infer<typeof PngOffsetRequestSchema>;
+export type PngBatchMessage = ExportEncodePngBatchRequest | PngOffsetRequest;
+
+export function mapPngOffsets(project: Project, map: (value: number) => number): Project {
+  return { ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
+    const motion = layer.shotMotion;
+    if (!motion || motion.graphicBasis || motion.adaptiveBasis) return layer;
+    return { ...layer, shotMotion: { ...motion, tracks: motion.tracks.map(track =>
+      track.target.kind === 'layer' && track.target.layerId === layer.id &&
+        (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')
+        ? { ...track, keys: track.keys.map(key => ({ ...key, value: map(key.value) })) } : track) } };
+  }) })) };
+}
+
+export function applyPngOffsets(previous: ExportEncodePngBatchRequest | undefined, update: PngOffsetRequest) {
+  if (!previous || previous.requestId !== update.previousRequestId) return;
+  let index = 0;
+  const project = mapPngOffsets(previous.project, value => update.offsets[index++] ?? value);
+  if (index !== update.offsets.length) return;
+  return { ...previous, project, requestId: update.requestId, jobId: update.jobId, frames: update.frames };
+}
+
 export type ExportEncodePngBatchResult = z.infer<typeof ExportEncodePngBatchResultSchema>;
 
 export function resolveDirectBatchBitrateKbps(settings: {

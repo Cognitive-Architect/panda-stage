@@ -736,7 +736,7 @@ export function planMillisecondAlignedWebmGops(
   return ranges;
 }
 
-function unpackPngBatchResult(
+export function unpackPngBatchResult(
   result: Extract<ExportEncodePngBatchResult, { ok: true }>,
 ): { readonly frameToPng: Map<number, Uint8Array>; readonly uniqueCount: number } | null {
   if (result.frameIndices.length !== result.frameUniqueMap.length) return null;
@@ -777,6 +777,7 @@ export async function runDirectPngSequenceBatch(options: {
   ) => Promise<ExportEncodePngBatchResult>;
   readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
   readonly cleanupFrame?: (fileName: string) => Promise<void>;
+  readonly observationPngs?: ReadonlyMap<number, Uint8Array>;
   readonly signal: AbortSignal;
   readonly onProgress?: (completedFrames: number) => void;
 }): Promise<
@@ -807,6 +808,10 @@ export async function runDirectPngSequenceBatch(options: {
     for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
       signal.throwIfAborted();
       const slice = frames.slice(start, start + CHUNK_SIZE);
+      // Full hits were already published by the observer. Only the missing
+      // original indices go to the worker; rollback still covers every file.
+      const cached = options.observationPngs;
+      const missing = cached?.size ? slice.filter(f => !cached.has(f.frameIndex)) : slice;
       const res = await encodeDirectPngBatch(
         {
           jobId: options.jobId,
@@ -816,7 +821,7 @@ export async function runDirectPngSequenceBatch(options: {
           ...(options.dialogueSilence ? { dialogueSilence: options.dialogueSilence } : {}),
           ...(options.solidClear ? { solidClear: true } : {}),
           media: options.media,
-          frames: slice.map((f) => ({
+          frames: missing.map((f) => ({
             frameIndex: f.frameIndex,
             timeMs: f.sourceTimeMs ?? f.timeMs,
             shotId: f.shotId,
@@ -847,7 +852,7 @@ export async function runDirectPngSequenceBatch(options: {
           const idx = cursor++;
           if (idx >= slice.length) break;
           const entry = slice[idx]!;
-          const bytes = unpacked.frameToPng.get(entry.frameIndex);
+          const bytes = cached?.get(entry.frameIndex) ?? unpacked.frameToPng.get(entry.frameIndex);
           if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
           await writeFrame(entry.fileName, bytes);
           writtenFiles.push(entry.fileName);

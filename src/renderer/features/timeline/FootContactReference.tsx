@@ -9,7 +9,7 @@ import { footContactPhaseLabel, setFootContactMarker } from '../../../domain/ser
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { useTimelineUi, timelineUiStore } from './timelineUiStore';
+import { useTimelineCurrentTime, timelineUiStore } from './timelineUiStore';
 
 const resultSchema = z.object({
   proposals: z.array(FootContactSchema.omit({ layerId: true })),
@@ -30,7 +30,7 @@ const isCurrent = (token: Token, shotId: string) => {
 };
 
 export function FootContactReference({ shot, layerId, suspended }: { shot: Shot; layerId: string; suspended: boolean }) {
-  const ui = useTimelineUi();
+  const playheadTimeMs = useTimelineCurrentTime();
   const videos = editorProjectStore.getEditingSnapshot()?.project.assets.filter(asset => asset.kind === 'video') ?? [];
   const [assetId, setAssetId] = useState('');
   const asset = videos.find(row => row.id === assetId) ?? videos[0];
@@ -52,7 +52,7 @@ export function FootContactReference({ shot, layerId, suspended }: { shot: Shot;
     if (!token || pending) return;
     const existing = local ? analysis : undefined;
     if (local && (!existing || !anchors.length || !isCurrent(existing.token, shot.id))) return;
-    const anchorFrame = existing?.anchorFrame ?? frameIndexForTimeMs(ui.currentTimeMs);
+    const anchorFrame = existing?.anchorFrame ?? frameIndexForTimeMs(playheadTimeMs);
     const begin = local ? Math.max(firstFrame, Math.min(...anchors.map(anchor => anchor.frame)) - 10) : firstFrame;
     const end = local ? Math.min(last, Math.max(...anchors.map(anchor => anchor.frame)) + 10) : last;
     setPending(true); setNotice(''); if (!existing) setAnalysis(undefined); setProposalIndex(0);

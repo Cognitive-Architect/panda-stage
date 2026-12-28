@@ -224,7 +224,7 @@ export function CharacterAvatar({
   onThumbnailError = () => undefined,
 }: CharacterAvatarProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
+    editorProjectStore.subscribePresentation,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );

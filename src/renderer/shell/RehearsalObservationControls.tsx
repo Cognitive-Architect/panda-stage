@@ -661,7 +661,7 @@ export function RehearsalObservationControls({
   const [methodCondition, setMethodCondition] = useState('');
   const [methodOccludedAdvice, setMethodOccludedAdvice] = useState('');
   const [methodNotice, setMethodNotice] = useState('');
-  const methodSnapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const methodSnapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot);
   const methodWritable = methodSnapshot?.project.id === projectId && methodSnapshot.revision === revision &&
     editorProjectStore.getProjectInstanceId() === instanceId;
   const methodLibrary = methodWritable && methodSnapshot ? readFollowMethodLibrary(methodSnapshot.project) : undefined;

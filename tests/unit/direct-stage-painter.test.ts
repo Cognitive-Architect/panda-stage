@@ -103,5 +103,14 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
 
     expect(keyA).toBe(keyB);
     expect(keyA).not.toBe(keyC);
+
+    const layer = modelA.layers[1]!;
+    const part = layer.parts.find(row => row.render.visible)!;
+    const reordered = { ...part, render: { ...part.render, zIndex: part.render.zIndex + 1 } };
+    expect(buildLocalEffectsCacheKey({ ...layer, parts: layer.parts.map(row => row === part ? reordered : row) }, null))
+      .not.toBe(keyA);
+    const bounds = layer.visual!.combinedLocalBounds;
+    expect(buildLocalEffectsCacheKey({ ...layer, visual: { ...layer.visual!,
+      combinedLocalBounds: { ...bounds, width: bounds.width + 1 } } }, null)).not.toBe(keyA);
   });
 });

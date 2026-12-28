@@ -1,6 +1,6 @@
+import { validateProjectEdit } from '../editor-project-edit';
 import { evaluateManualCamera, setShotCameraKey } from '../shot-camera';
 import type { Project, Shot } from '../models';
-import { ProjectSchema } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
 import { effectDriverTime, normalizeEffectCues, FootContactEditSchema, type FootContact, type FootContactEdit, type EffectCue, type EffectDriver } from '../models/effectCue';
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
@@ -9,7 +9,7 @@ import { LayerService, type RadialBurstInput } from './LayerService';
 import { isAirborneFootContactPhase, summarizeFootSupportTimeline } from './FootContactAlignment';
 
 const update = (project: Project, shot: Shot) =>
-  ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row), updatedAt: new Date().toISOString() });
+  validateProjectEdit(project, { ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row), updatedAt: new Date().toISOString() });
 const findShot = (project: Project, id: string) => {
   const shot = project.shots.find(row => row.id === id);
   if (!shot) throw new Error('找不到用于特效关联的镜头。');

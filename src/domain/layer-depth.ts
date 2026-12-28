@@ -84,13 +84,14 @@ export function resolveLayerDepthSource(
   shot: Shot,
   layer: Layer,
   timeMs: number,
+  layersById?: ReadonlyMap<string, Layer>,
 ): LayerDepthSourceInfo {
   if (layer.depthKeys?.length) {
     return { kind: 'depth-keys' };
   }
   const binding = resolveLayerParentBindingAtTime(layer, timeMs);
   const parentLayer = binding.parentLayerId
-    ? shot.layers.find((candidate) => candidate.id === binding.parentLayerId)
+    ? layersById ? layersById.get(binding.parentLayerId) : shot.layers.find((candidate) => candidate.id === binding.parentLayerId)
     : undefined;
   if (binding.source === 'key') {
     if (binding.depthMode === 'preserve') {
