@@ -15,8 +15,9 @@ export type SpriteCell = z.infer<typeof SpriteCell>;
 
 export const ImageSequenceWindow = z.strictObject({
   sheet: SpriteGrid.optional(),
+  atlasAction: z.string().min(1).max(120).optional(),
   offset: z.int().nonnegative().optional(), limit: z.int().positive().max(ANIMATION_MAX_FRAMES).optional(),
-});
+}).refine(value => !value.atlasAction || !!value.sheet, 'Atlas actions require a sprite grid.');
 export const ImageSequenceSummary = z.strictObject({
   prefix: z.string(), count: z.int().positive(), first: z.int().nonnegative(), last: z.int().nonnegative(),
   missing: z.int().nonnegative(), duplicates: z.int().nonnegative(),
@@ -28,6 +29,12 @@ export const ImageSequenceFrame = z.strictObject({
   number: z.int().nonnegative(), relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
 });
 export const ImageSequencePage = ImageSequenceSummary.extend({
+  atlas: z.strictObject({
+    actions: z.array(z.strictObject({ name: z.string().min(1).max(120), count: z.int().positive(), missing: z.int().nonnegative(), tooLong: z.literal(true).optional() })).max(64),
+    selected: z.string().optional(),
+    omittedActions: z.int().positive().optional(),
+    issue: z.enum(['invalid-action', 'unmatched-table', 'table-unavailable']).optional(),
+  }).optional(),
   sheet: z.strictObject({ layout: SpriteGrid, width: z.int().positive(), height: z.int().positive(),
     cells: z.array(SpriteCell).max(ANIMATION_MAX_FRAMES) }).optional(),
   frames: z.array(ImageSequenceFrame).max(ANIMATION_MAX_FRAMES), next: z.int().nonnegative().nullable(),

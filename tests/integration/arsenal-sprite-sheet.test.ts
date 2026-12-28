@@ -29,13 +29,13 @@ function sheet() {
   return encodeRgbaPng({ width, height, data });
 }
 
-async function cut(root: string, layout = grid, offset = 0, limit = 256) {
+async function cut(root: string, layout = grid, offset = 0, limit = 256, atlasAction?: string, mayPreview?: (source: string) => boolean) {
   const expectedSource = selectedSourceVersion(await lstat(path.join(root, relativePath), { bigint: true }));
   const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates: [
-    { root, relativePath, expectedSource, sequence: { sheet: layout, offset, limit } },
+    { root, relativePath, expectedSource, sequence: { sheet: layout, offset, limit, ...(atlasAction && { atlasAction }) } },
   ] });
   if (command.name !== 'library.preview') throw Error('Expected preview');
-  const response = await previewDesktopLibrary(command, undefined, new AbortController().signal);
+  const response = await previewDesktopLibrary(command, undefined, new AbortController().signal, undefined, undefined, undefined, mayPreview);
   if (!response.ok) throw Error(response.message);
   return (response.data.results as { status: string; nextCommand: { params: { paths: string[];
     imageSequence: { sheet: typeof grid; frames: { number: number; relativePath: string; sourceVersion: string }[] } } } }[])[0]!;
@@ -58,6 +58,40 @@ it('previews only the requested grid cells, excluding margins and gaps, without 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it('reads an adjacent Pixi action table against the exact grid, preserving repeated cells and explicit invalid actions', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-atlas-actions-')));
+  try {
+    await writeFile(path.join(root, relativePath), sheet());
+    const frame = (x: number, y: number) => ({ frame: { x, y, w: 8, h: 6 }, rotated: false, trimmed: false });
+    const table = { meta: { image: relativePath }, frames: { a: frame(1, 1), b: frame(10, 1), c: frame(1, 8), d: frame(10, 8) },
+      animations: { blink: ['d', 'b', 'd'], wrong: ['d', 'missing'] } };
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify(table));
+    expect(await cut(root)).toMatchObject({ sequence: { atlas: { actions: [
+      { name: 'blink', count: 3, missing: 0 }, { name: 'wrong', count: 2, missing: 1 },
+    ] } } });
+    const picked = await cut(root, grid, 0, 256, 'blink');
+    expect(picked).toMatchObject({ sequence: { atlas: { selected: 'blink' }, frames: [
+      { number: 4 }, { number: 2 }, { number: 4 },
+    ] }, nextCommand: { params: { imageSequence: { frames: [{ number: 4 }, { number: 2 }, { number: 4 }] } } } });
+    const wrong = await cut(root, grid, 0, 256, 'wrong');
+    expect(wrong).toMatchObject({ sequence: { atlas: { issue: 'invalid-action' },
+      frames: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] } });
+    expect(wrong.nextCommand).toBeUndefined();
+    const denied = await cut(root, grid, 0, 256, 'blink', source => !source.endsWith('.json'));
+    expect(denied).toMatchObject({ sequence: { atlas: { issue: 'table-unavailable', actions: [] } } });
+    expect(denied.nextCommand).toBeUndefined();
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify({ ...table, frames: {
+      ...table.frames, d: { ...table.frames.d, rotated: 'true' },
+    } }));
+    expect(await cut(root, grid, 0, 256, 'blink')).toMatchObject({ sequence: { atlas: { issue: 'invalid-action' } } });
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.preview', candidates: [
+      { root, relativePath, sequence: { atlasAction: 'blink' } },
+    ] }).success).toBe(false);
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify({ ...table, meta: { image: 'other.png' } }));
+    expect(await cut(root)).toMatchObject({ sequence: { atlas: { issue: 'unmatched-table' } } });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('places the selected cells in the requested order and keeps alpha and the crop after the source disappears', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-sheet-in-')));
   try {
@@ -71,7 +105,12 @@ it('places the selected cells in the requested order and keeps alpha and the cro
     }), snapshot);
     const file = path.join(root, relativePath);
     await writeFile(file, sheet());
+    const frame = (x: number, y: number) => ({ frame: { x, y, w: 8, h: 6 }, rotated: false, trimmed: false });
+    await writeFile(path.join(root, '灯花.json'), JSON.stringify({ meta: { image: relativePath },
+      frames: { a: frame(1, 1), b: frame(10, 1), c: frame(1, 8), d: frame(10, 8) },
+      animations: { blink: ['d', 'b', 'd'] } }));
     const { imageSequence } = (await cut(root)).nextCommand.params;
+    const picked = (await cut(root, grid, 0, 256, 'blink')).nextCommand.params.imageSequence.frames;
     const frames = imageSequence.frames;
     const session = { sessionId: randomUUID(), projectId: project.id, instanceId: store.getProjectInstanceId() };
     const submit = async (order: typeof frames) => {
@@ -90,7 +129,7 @@ it('places the selected cells in the requested order and keeps alpha and the cro
     expect((await submit([first, { ...first, relativePath: '../灯花.png' }])).ok).toBe(false);
     expect((await submit([{ ...first, sourceVersion: 'stale' }])).ok).toBe(false);
     expect(store.getSnapshot()!.project).toEqual(project);
-    const added = await submit([frames[3]!, frames[1]!, frames[3]!]);
+    const added = await submit(picked);
     expect(added).toMatchObject({ ok: true, data: { editorSynced: true, allSucceeded: true,
       layerId: expect.any(String), results: [{ status: 'imported' }, { status: 'imported' }, { status: 'duplicate' }] } });
     const saved = store.getSnapshot()!.project;

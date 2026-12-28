@@ -20,7 +20,7 @@ import type { FFmpegAdapter } from '../services/FFmpegAdapter';
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { createDesktopLibraryDirectoryIndex, identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
-import { readSequencePage, siblingSequences, spriteGridPage } from './library-image-sequences';
+import { atlasActionPage, readSequencePage, siblingSequences, spriteGridPage } from './library-image-sequences';
 import type { ImageSequenceSummary } from '../../shared/library-image-sequence-api';
 import { listZipFlas, outerZipVersion, type ZipFlaMember } from '../services/fla-library-zip';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
@@ -760,14 +760,37 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             if (mime !== 'image/png') throw Error('请选择静态 PNG 图集。');
             const { width, height } = await inspection.inspect(source, mime);
             if (!width || !height || width * height > MAX_IMAGE_PIXELS) throw Error('请检查图集尺寸。');
-            return spriteGridPage(candidate.relativePath, selectedVersion, width, height, sheet, candidate.sequence!);
+            const page = spriteGridPage(candidate.relativePath, selectedVersion, width, height, sheet, candidate.sequence!);
+            const sidecar = source.slice(0, -path.extname(source).length) + '.json';
+            if (mayPreview && !mayPreview(sidecar)) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
+            const stat = await checkedFile(root, sidecar);
+            if (!stat) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
+            // Read only the nominated PNG's same-stem, bounded JSON. It is data,
+            // never a trusted path, command, or executable instruction.
+            try {
+              if (stat.size > 1_048_576n) throw Error('ATLAS_TABLE_TOO_LARGE');
+              const file = await open(sidecar, 'r');
+              try {
+                const version = selectedSourceVersion(stat);
+                if (selectedSourceVersion(await file.stat({ bigint: true })) !== version) throw Error('ATLAS_TABLE_CHANGED');
+                const bytes = Buffer.alloc(Number(stat.size));
+                if ((await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length ||
+                    !await matchesSelectedSource(sidecar, version)) throw Error('ATLAS_TABLE_CHANGED');
+                signal.throwIfAborted();
+                if (mayPreview && !mayPreview(sidecar)) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
+                return atlasActionPage(page, candidate.relativePath, selectedVersion, sheet, width, height, candidate.sequence!, JSON.parse(bytes.toString('utf8')));
+              } finally { await file.close(); }
+            } catch {
+              signal.throwIfAborted();
+              return { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } };
+            }
           })() : await readSequencePage(source, candidate.relativePath, candidate.sequence, async file => {
             const stat = await checkedFile(root, file);
             if (!stat) throw Error('Frame changed.');
             return selectedSourceVersion(stat);
           }, signal);
           await assertSameSource();
-          return { ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length ? {
+          return { ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length && (!candidate.sequence.atlasAction || sequence.atlas?.selected) ? {
             nextCommand: { name: 'asset.import', params: { paths: [root], imageSequence: { frames: sequence.frames, fps: 12, ...(sheet && { sheet }) } } },
           } : {}) };
         }
