@@ -42,7 +42,7 @@ const Sound = z.strictObject({
 export const DeliveryProvenanceArchiveSchema = z.strictObject({
   version: z.literal(1), jobId: z.uuid(), projectId: z.uuid(), revision: Time, capturedAt: z.string().datetime(),
   projectRoot: z.string().min(1), sequenceId: z.uuid(), sequenceName: z.string(), startMs: Time, endMs: Time, fps: ExportOutputFpsSchema,
-  audioEvidence: AudioEvidence, librarySources: LibrarySources.optional(), picture: z.array(Span).min(1).max(2048), sound: z.array(Sound).max(32_768),
+  sourceProjectSha256: z.hash("sha256").optional(), sourceCameraMode: z.enum(['static', 'speaker-focus']).optional(), audioEvidence: AudioEvidence, librarySources: LibrarySources.optional(), picture: z.array(Span).min(1).max(2048), sound: z.array(Sound).max(32_768),
 });
 export type DeliveryProvenanceArchive = z.infer<typeof DeliveryProvenanceArchiveSchema>;
 const ReviewPoint = z.strictObject({

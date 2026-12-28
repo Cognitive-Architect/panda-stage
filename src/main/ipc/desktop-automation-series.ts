@@ -1,3 +1,4 @@
+import { savedDeliveryProjectDigest } from '../services/delivery-provenance';
 import { resolveCharacterPartAttachmentAtTime } from '../../domain/character-part-instance';
 import { planAssemblyHandRepair } from '../../domain/services/AssemblyHandRepairService';
 import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
@@ -525,6 +526,11 @@ function samePerformance(left: Resource['selection'], right: Resource['selection
 function reviewedSuitability(approval: Approval) {
   return approval.performance?.purpose ?? approval.performance?.conditions ?? '';
 }
+function visibleApprovalForWork<T extends Approval>(approval: T, sourceEpisodeId: string, receiverEpisodeId: string): T {
+  if (sourceEpisodeId === receiverEpisodeId) return approval;
+  const { finishedEvidence: _evidence, ...visible } = approval;
+  return visible as T;
+}
 const approvalContent = (approval?: Approval) => {
   if (!approval?.performance) return approval ?? null;
   const { comparisonId, ...performance } = approval.performance;
@@ -607,6 +613,7 @@ export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill' | 'readSavedFrameWindow' | 'readSavedSoundtrack'>>;
   exportUsesJobId?: (jobId: string) => boolean;
+  performanceDeliveryEvidence?: import('../services/ExportQueue').ExportQueue['performanceDeliveryEvidence'];
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   selectFlashback?: (...args: Parameters<ProjectResourceImportService['selectSourceProject']>) => ReturnType<ProjectResourceImportService['selectSourceProject']>;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
@@ -1604,13 +1611,26 @@ export function createDesktopAutomationSeries(options: {
         const shot = reviewed && saved.project.shots.find(row => row.id === reviewed.shotId);
         const sceneContextHash = shot && (command.action === 'review-performance' || command.expectedSceneContextHash)
           ? approvedSceneEvidence(saved.project, shot, saved.version) : undefined;
+        let finishedEvidence: Approval['finishedEvidence'];
+        if (command.finishedJobId) {
+          if (!reviewed || !resource.selection || !samePerformance(resource.selection, reviewed) ||
+              motionHandoffRestricted(resource) || (workbench && !matchedEditor(workbench)) ||
+              !await verifySavedAssemblyMedia(saved.project, saved.root, reviewed.shotId))
+            return reject('成片证据必须对应本集已保存、可验证的正式选段。');
+          finishedEvidence = await options.performanceDeliveryEvidence?.(command.finishedJobId, saved.root, saved.project, reviewed);
+          if (!finishedEvidence || saved.version !== await projectFileVersion(saved.root).catch(() => undefined) ||
+              (workbench && !matchedEditor(workbench)))
+            return reject('该成片没有可验证的相同版本及完整选段证据。');
+          if (command.action === 'approve-resource' && fingerprint(finishedEvidence) !== command.expectedFinishedEvidenceHash)
+            return reject('成片证据已变化，请重新查看后认可。');
+        }
         if (command.action === 'review-performance') {
           if (!performanceHash || !definitionHash) return reject('Record a formal saved occurrence before reviewing.');
           const { comparisonId, ...position } = reviewed!;
           const privateReview = motionHandoffRestricted(resource) &&
             !(workbench && workbench.episodeId === resource.episodeId && matchedEditor(workbench));
           return ok({ resourceRecordId: resource.id, selection: { ...position, ...(!privateReview && comparisonId && { comparisonId }) },
-            definitionHash, performanceHash, sceneContextHash });
+            definitionHash, performanceHash, sceneContextHash, ...(finishedEvidence && { finishedEvidence, finishedEvidenceHash: fingerprint(finishedEvidence) }) });
         }
         if ((command.expectedDefinitionHash && command.expectedDefinitionHash !== definitionHash) ||
           (reviewed && (command.expectedPerformanceHash !== performanceHash || command.expectedDefinitionHash !== definitionHash))) {
@@ -1618,7 +1638,7 @@ export function createDesktopAutomationSeries(options: {
         }
         if (command.expectedSceneContextHash && command.expectedSceneContextHash !== sceneContextHash)
           return reject('整镜上下文已变化，请重新查看后再允许回看。');
-        const approval = { ...command.approval, performanceHash, sceneContextHash: command.expectedSceneContextHash };
+        const approval = { ...command.approval, performanceHash, sceneContextHash: command.expectedSceneContextHash, ...(finishedEvidence && { finishedEvidence }) };
         const match = (row: Approval) => sameScope(row.scope, approval.scope) && row.performance?.usage === approval.performance?.usage;
         const prior = approval.performance ? resource.scopedApprovals?.find(match) : resource.approval;
         if (fingerprint(prior ?? null) !== fingerprint(approval)) {
@@ -2478,11 +2498,16 @@ export function createDesktopAutomationSeries(options: {
         if (receiving && restricted && !activeApprovals.length) continue;
         const displayApproval = <T extends Approval>(row: T, pinned = resource) => {
           if (pinned.kind !== 'character-action') return row;
+          const isActive = activeApprovals.includes(row);
+          const { finishedEvidence: evidence, ...withoutFinishedEvidence } = row;
+          if (receiving) row = withoutFinishedEvidence as T;
+          else if (evidence) row = { ...row, finishedEvidenceSource: verified.status === 'verified' &&
+            evidence.projectSha256 === savedDeliveryProjectDigest(verified.project) ? 'same-saved-version' : 'old-or-unavailable-version' };
           const range = row.performance;
           const inScope = matchesRecommendationScope(row.scope, command) || (row.scope.kind === 'habit' || row.scope.kind === 'work-motion') && !receiving;
           // A superseded reason can belong to a live review only while the
           // exact range, source version, scope and usage are still approved.
-          const reviewable = !('outcome' in row) ? activeApprovals.includes(row) : row.outcome === 'superseded' &&
+          const reviewable = !('outcome' in row) ? isActive : row.outcome === 'superseded' &&
             fingerprint(pinned.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null) &&
             activeApprovals.some(active => sameScope(active.scope, row.scope) &&
               samePerformance(active.performance, range) && active.performance?.usage === range?.usage &&
@@ -2679,7 +2704,7 @@ export function createDesktopAutomationSeries(options: {
                 saved: { root: targetCheck.root, version: targetCheck.version } });
             }
             list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
-              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork,
+              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval: visibleApprovalForWork(approval, resource.episodeId, current.episodeId), excludedInCurrentWork,
               ...(ranked && { cost: 'unmeasured', ...(echoRef && { echoRef }),
                 ...(shot && layer && action && { sourceDetails: { episodeLabel: episode.label, shotName: shot.name, layerName: layer.name, actionName: action.name } }) }) });
           }
@@ -2734,7 +2759,7 @@ export function createDesktopAutomationSeries(options: {
         const sourceLayer = sourceShot?.layers.find(layer => layer.id === approval.performance?.layerId);
         const action = findResource(saved.project, resource) as { name?: string } | undefined;
         row.recommendation = { resourceRecordId: resource.id, resourceId: resource.resourceId, episodeId: resource.episodeId,
-          sourcePin: resource.sourcePin, approval, sourceDetails: { episodeLabel: episode.label,
+          sourcePin: resource.sourcePin, approval: visibleApprovalForWork(approval, resource.episodeId, current.episodeId), sourceDetails: { episodeLabel: episode.label,
             shotName: sourceShot?.name ?? approval.performance.shotId, layerName: sourceLayer?.name ?? approval.performance.layerId,
             actionName: action?.name ?? resource.resourceId } };
       }

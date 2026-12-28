@@ -630,6 +630,10 @@ async function initialize(): Promise<void> {
     selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
+    // The shared continuity owner is constructed before the queue opens.
+    // Resolve the live worker at each verification; an unavailable queue
+    // cannot grant a finished-output witness to either client.
+    performanceDeliveryEvidence: async (...args) => productionQueue?.performanceDeliveryEvidence(...args),
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,
     readLiveOpeningSnapshot: root => autosaveService?.borrowValidatedSnapshot(root) ?? null,
   });

@@ -1946,3 +1946,73 @@ it('restores one local style backup as held history without granting a habit or 
     for (const stage of stages) expect(await readFile(path.join(stage.root, 'project.json'))).toEqual(stage.bytes);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('B54 pins the reviewed finished output and hides its identity from receiving works', async () => {
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-series-finished-performance-')));
+  try {
+    const projects = new ProjectService(), root = path.join(folder, 'source.pandastage');
+    const stage = await stagePerformance(projects, root);
+    for (const item of stage.staged.assets) await writeFile(path.join(root, item.relativePath), stage.image);
+    const receiverRoot = path.join(folder, 'other.pandastage');
+    const other = await stagePerformance(projects, receiverRoot);
+    for (const item of other.staged.assets) await writeFile(path.join(receiverRoot, item.relativePath), other.image);
+    const saved = await projects.openReadOnly(root);
+    const { savedDeliveryProjectDigest } = await import('../../src/main/services/delivery-provenance');
+    const proof = { jobId: randomUUID(), projectSha256: savedDeliveryProjectDigest(saved.project), occurrenceId: randomUUID(),
+      startFrame: 3, endFrame: 8, capturedAt: '2026-01-01T00:00:00.000Z', cameraMode: 'static' as const };
+    let revision = 1;
+    const verify = vi.fn(async () => proof);
+    const run = createDesktopAutomationSeries({ userData: folder, performanceDeliveryEvidence: verify,
+      readLiveOpeningSnapshot: rootPath => rootPath === root ? { project: saved.project, revision, dirty: false, openInstanceId: 10 } : null });
+    const send = (command: Spec) => run({ name: 'series.continuity', seriesId: 'finished', ...command });
+    const data = async (command: Spec) => { const result = await send(command); if (!result.ok) throw Error(result.message); return result.data; };
+    await data({ action: 'link-episode', episode: { episodeId: 'e1', projectId: stage.staged.id, projectRoot: root,
+      productionOrder: 1, label: '源', story: { start: 0, end: 1000 } } });
+    await data({ action: 'link-episode', episode: { episodeId: 'e2', projectId: other.staged.id, projectRoot: receiverRoot,
+      productionOrder: 2, label: '续集', story: { start: 1000, end: 2000 } } });
+    for (const [episodeId, objectId] of [['e1', stage.actor.id], ['e2', other.actor.id]])
+      await data({ action: 'bind', binding: { identityId: 'hero', label: '角色', kind: 'character', episodeId, objectId } });
+    const resourceRecordId = 'one';
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
+    await data({ action: 'save-resource', resource: { id: resourceRecordId, episodeId: 'e1', resourceId: stage.actionId,
+      kind: 'character-action', status: 'unused-candidate', recordedBy: '导演', suitability: '表演', selection },
+      sourceLocation: { shotId: IDS.shot, timeMs: 0 } });
+    verify.mockImplementationOnce(async () => { revision++; return proof; });
+    const ui = WorkbenchPerformanceRequestSchema.parse({ editor: { episodeId: 'e1', projectRoot: root,
+      projectId: saved.project.id, revision, openInstanceId: 10 },
+      command: { name: 'series.continuity', seriesId: 'finished', action: 'review-performance', resourceRecordId, finishedJobId: proof.jobId } });
+    expect(await run(ui.command, ui.editor)).toMatchObject({ ok: false });
+    const reviewed = await data({ action: 'review-performance', resourceRecordId, finishedJobId: proof.jobId });
+    expect(reviewed.finishedEvidence).toEqual(proof);
+    const command = { action: 'approve-resource' as const, resourceRecordId, finishedJobId: proof.jobId,
+      expectedDefinitionHash: String(reviewed.definitionHash), expectedPerformanceHash: String(reviewed.performanceHash),
+      expectedFinishedEvidenceHash: String(reviewed.finishedEvidenceHash), approval: { director: '导演',
+        scope: { kind: 'series' as const }, note: '正式成片', performance: { ...selection, reasonAuthor: '导演', conditions: '原速', usage: 'example' as const } } };
+    const { finishedJobId: _job, expectedFinishedEvidenceHash: _hash, ...legacyApproval } = command;
+    await data(legacyApproval);
+    const visibleApproval = { note: '正式成片', performance: { ...selection, conditions: '原速' } };
+    expect(await data({ action: 'query', episodeId: 'e2', resourceRecordId })).toMatchObject({
+      resources: [{ approval: visibleApproval, scopedApprovals: [visibleApproval] }],
+    });
+    expect(await send({ ...command, expectedFinishedEvidenceHash: '0'.repeat(64) })).toMatchObject({ ok: false });
+    expect(await data(command)).toMatchObject({ approval: { finishedEvidence: proof } });
+    expect(await data({ action: 'query', episodeId: 'e1', resourceRecordId })).toMatchObject({ resources: [{ scopedApprovals: [{ ...visibleApproval, finishedEvidence: proof, finishedEvidenceSource: 'same-saved-version' }] }] });
+    const receiver = await data({ action: 'query', episodeId: 'e2', resourceRecordId, recommendResources: true });
+    expect(receiver).toMatchObject({ resources: [{ approval: visibleApproval, scopedApprovals: [visibleApproval] }],
+      recommendations: [{ approval: visibleApproval }] });
+    expect(JSON.stringify(receiver)).not.toContain(proof.jobId);
+    expect(JSON.stringify(receiver)).not.toContain(proof.occurrenceId);
+    for (const target of [{ kind: 'series' as const }, { kind: 'character' as const, identityId: 'hero' }])
+      await data({ ...command, approval: { ...command.approval, scope: { kind: 'habit', key: 'B54-habit', target, story: { start: 1000, end: 2000 } } } });
+    const habitResult = await data({ action: 'query', episodeId: 'e2', openingShotId: IDS.shot, storyTime: 1200,
+      habitKey: 'B54-habit', recommendResources: true });
+    expect(habitResult).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: visibleApproval }],
+      yielded: [{ recommendation: { approval: visibleApproval } }] } });
+    for (const privateValue of [proof.jobId, proof.projectSha256, proof.occurrenceId])
+      expect(JSON.stringify(habitResult)).not.toContain(privateValue);
+    await projects.save(root, { ...saved.project, name: '更新版' });
+    expect(await data({ action: 'query', episodeId: 'e1', resourceRecordId })).toMatchObject({ resources: [{ scopedApprovals: expect.arrayContaining([expect.objectContaining({ finishedEvidenceSource: 'old-or-unavailable-version' })]) }] });
+    await data({ action: 'withdraw-approval', resourceRecordId, approvalScope: { kind: 'series' }, performanceUsage: 'example' });
+    expect(JSON.stringify(await data({ action: 'query', episodeId: 'e2', resourceRecordId, recommendResources: true }))).not.toContain(proof.jobId);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

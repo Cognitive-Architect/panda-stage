@@ -641,3 +641,83 @@ it('links each freshly saved work from the director dialog, then refreshes the r
     expect(host.textContent).toContain('跨设备表演交接清单');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('B54 selects only eligible completed files and rejects a late receipt after the reviewed choice changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject(), actor = project.characters[0]!;
+  const action = { id: 'action-a', name: 'A', animationId: FACE_GRAPHIC_ID,
+    placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+  const event = { type: 'character-action' as const, id: 'same-event', actionId: action.id, layerId: IDS.layerChar, startMs: 0, endMs: 500 };
+  const source = { ...project, characters: [{ ...actor, actions: [action] }, ...project.characters.slice(1)],
+    shots: project.shots.map(shot => ({ ...shot, timelineEvents: [event] })) };
+  const first = '91000000-0000-4000-8000-000000000011', second = '91000000-0000-4000-8000-000000000012';
+  const fileRow = { projectId: project.id, state: 'completed', canReview: true, dirty: false, format: 'mp4',
+    deliverySpec: { scope: { kind: 'project' } }, capturedAt: '2026-01-01T00:00:00.000Z' };
+  const queue = vi.fn(async () => ({ ok: true, data: { offset: 0, total: 4, items: [
+    { ...fileRow, jobId: first, outputPath: 'C:\\output\\first.mp4' },
+    { ...fileRow, jobId: second, outputPath: '/output/second.mp4' },
+    { ...fileRow, projectId: 'other', jobId: 'excluded-project', outputPath: '/output/private.mp4' },
+    { ...fileRow, format: 'gif', jobId: 'excluded-gif', outputPath: '/output/silent.gif' },
+  ] } }));
+  const answer = (jobId?: string) => ({ ok: true, data: {
+    definitionHash: 'd'.repeat(64), performanceHash: 'e'.repeat(64),
+    ...(jobId && { finishedEvidence: { jobId, projectSha256: 'a'.repeat(64), occurrenceId: '91000000-0000-4000-8000-000000000013',
+      startFrame: 2, endFrame: 6, capturedAt: '2026-01-01T00:00:00.000Z', cameraMode: 'static' }, finishedEvidenceHash: 'b'.repeat(64) }),
+  } });
+  let finish!: (value: ReturnType<typeof answer>) => void;
+  const delayed = new Promise<ReturnType<typeof answer>>(resolve => { finish = resolve; });
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [{ episodeId: 'e2', label: 'E2' }] }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [], retainedMethods: [] } };
+    if (command.action === 'review-performance') return command.finishedJobId === first ? delayed : answer(command.finishedJobId);
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls }, exportPreparation: { queue } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const label = (name: string) => [...host.querySelectorAll('label')].find(row => row.firstChild?.textContent?.trim() === name)!;
+  const choice = () => label('正式成片（选填）').querySelector('select')!;
+  const button = (name: string) => [...host.querySelectorAll('button')].find(row => row.textContent === name)!;
+  const setText = async (name: string, value: string) => act(async () => {
+    const input = label(name).querySelector('input')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const select = async (node: HTMLSelectElement, value: string) => act(async () => {
+    node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project: source, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    await select(label('动作').querySelector('select')!, event.id);
+    await setText('记录人', '导演'); await setText('理由', '理由'); await setText('适用条件', '条件');
+    await act(async () => button('查看已完成成片').click());
+    expect([...choice().options].map(row => row.value)).toEqual(['', first, second]);
+    expect(choice().textContent).toContain('first.mp4');
+    expect(choice().textContent).not.toContain('private.mp4');
+    await select(choice(), first);
+    await act(async () => button('确认评审此已保存片段').click());
+    expect(choice().disabled).toBe(true);
+    // Scope can change to a motion-only review while the queue proof is in
+    // flight; the previously selected film may no longer authorize anything.
+    await select(label('范围').querySelector('select')!, 'work-motion');
+    await act(async () => finish(answer(first)));
+    await select(label('范围').querySelector('select')!, 'series');
+    expect(button('认可本段').disabled).toBe(true);
+    expect(host.textContent).not.toContain('已核对成片帧');
+    await select(choice(), second);
+    await act(async () => button('确认评审此已保存片段').click());
+    expect(button('认可本段').disabled).toBe(false);
+    expect(host.textContent).toContain('已核对成片帧 2–6');
+    await act(async () => button('认可本段').click());
+    const approvals = () => calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource');
+    expect(approvals()).toEqual([expect.objectContaining({ finishedJobId: second, expectedFinishedEvidenceHash: 'b'.repeat(64) })]);
+    await select(choice(), '');
+    expect(button('认可本段').disabled).toBe(true);
+    await act(async () => button('确认评审此已保存片段').click());
+    await act(async () => button('认可本段').click());
+    expect(approvals().at(-1)).not.toHaveProperty('finishedJobId');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

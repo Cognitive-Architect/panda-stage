@@ -733,3 +733,37 @@ it('freezes distinct exact direct-layer library origins for repeated names witho
       omittedLibrarySources: 0 }] });
   }
 });
+
+it('B54 verifies a sealed complete-project delivery only for the exact saved, unambiguous editable range', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-finished-performance-'));
+  const root = path.join(folder, 'source.pandastage');
+  const service = new ProjectService();
+  const store = () => new ExportQueueStore(path.join(folder, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  let queue = new ExportQueue(store(), exporter(false, 24));
+  try {
+    const created = await service.create(root, { name: '成片源' });
+    const seed = new ShotService().create(created.project, { name: '单次', durationMs: 1000 });
+    const shot = seed.shots.at(-1)!, sequenceId = randomUUID(), occurrenceId = randomUUID(), jobId = randomUUID();
+    const project = ProjectSchema.parse({ ...seed, shots: [shot], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '成片', occurrences: [{ id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 }] }] });
+    const saved = await service.save(root, project, 1);
+    await queue.open();
+    const outputPath = path.join(folder, 'finished.mp4');
+    await queue.submit(root, { project: saved.project, revision: 1, dirty: false, openInstanceId: 1 }, {
+      jobId, outputPath, target: { format: 'mp4', scope: { kind: 'project' } },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+      { timeout: 10_000, interval: 25 });
+    queue.close(); queue = new ExportQueue(store(), exporter(false, 24)); await queue.open();
+    const range = { shotId: shot.id, startMs: 250, endMs: 750 };
+    const evidence = await queue.performanceDeliveryEvidence(jobId, root, saved.project, range);
+    expect(evidence).toMatchObject({ jobId, occurrenceId, startFrame: 6, endFrame: 18, projectSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(await queue.performanceDeliveryEvidence(jobId, root, { ...saved.project, name: '更新' }, range)).toBeUndefined();
+    expect(await queue.performanceDeliveryEvidence(jobId, root, saved.project, { ...range, endMs: 2000 })).toBeUndefined();
+    await writeFile(outputPath, 'replacement file with different bytes');
+    expect(await queue.performanceDeliveryEvidence(jobId, root, saved.project, range)).toBeUndefined();
+  } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
+});

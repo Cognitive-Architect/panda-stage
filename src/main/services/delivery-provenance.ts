@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { impactShotDigest } from '../../domain/services/ImpactReworkService';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
@@ -112,6 +115,13 @@ export function freezeDeliveryProvenance(jobId: string, candidate: ExportPrepara
   return DeliveryProvenanceArchiveSchema.parse({
     version: 1, jobId, projectId: candidate.projectId, revision: candidate.revision, capturedAt: candidate.capturedAt,
     projectRoot: candidate.projectRoot, sequenceId: sequence.id, sequenceName: sequence.name, startMs: range.startMs, endMs: range.endMs, fps: candidate.renderSettings.fps,
+    ...(candidate.dirtyAtCapture === false && !candidate.presentationId && !candidate.actorDelivery &&
+      !candidate.mediaScope && !candidate.dialogueSilence && !candidate.mutedRoles?.length &&
+      wanted.kind === 'project' && hasAudio !== undefined &&
+      'format' in candidate.renderSettings && (candidate.renderSettings.format === 'mp4' || candidate.renderSettings.format === 'webm') &&
+      (!('audio' in candidate.renderSettings) || candidate.renderSettings.audio) &&
+      completePerformanceMedia(candidate, source, range, manifest, hasAudio) &&
+      { sourceProjectSha256: savedDeliveryProjectDigest(source), sourceCameraMode: candidate.cameraMode }),
     audioEvidence: hasAudio === undefined ? 'unverified' : hasAudio ? 'stream-present' : 'stream-absent', picture: spans, sound, ...(librarySources.rows.length ? { librarySources } : {}),
   });
 }
@@ -490,4 +500,43 @@ export function equivalentDeliveryRanges(declarations: readonly Range[], before:
     }
   }
   return result;
+}
+
+/** The preparation owner permits absent optional expression assets and
+ * substitutes originals. Such a file is valid delivery, but not proof of the
+ * unchanged saved Performance. Use the same effective graph/audio groups as
+ * preparation and require all captured dependencies before sealing this pin. */
+function completePerformanceMedia(candidate: ExportPreparationCandidate, source: ReturnType<typeof ProjectSchema.parse>,
+  range: ReturnType<typeof resolveExportScope>, manifest: Map<string, string>, hasAudio: boolean) {
+  const groups = selectEditorialAudioBus(selectExportAudioGroups(source, candidate.scope ? range : undefined));
+  if (!hasAudio && groups.some(group => group.clips.some(clip => clip.volume > 0))) return false;
+  const selectedShots = candidate.scope ? range.shots : source.shots;
+  const required = collectExportPreparationMedia({ ...source, shots: selectedShots }, undefined, undefined, groups);
+  return required.every(({ asset }) => !!asset.sha256 && manifest.get(asset.id) === asset.sha256);
+}
+
+/** Only new, exact unprojected full-project outputs may witness a saved editable selection. */
+export function savedDeliveryProjectDigest(project: unknown) {
+  return createHash('sha256').update(stableReceiptJson(ProjectSchema.parse(project))).digest('hex');
+}
+
+export function sealedPerformanceRange(archive: DeliveryProvenanceArchive, project: unknown,
+  range: { shotId: string; startMs: number; endMs: number }, frames: number | null) {
+  if (!archive.sourceCameraMode || !archive.sourceProjectSha256 || archive.sourceProjectSha256 !== savedDeliveryProjectDigest(project) ||
+      !frames || range.startMs >= range.endMs) return undefined;
+  const candidates = archive.picture.filter(row => row.shotId === range.shotId);
+  // Repeated/Take-specific occurrences are ambiguous without a chosen occurrence identity.
+  if (candidates.length !== 1) return undefined;
+  const row = candidates[0]!;
+  if (row.takeId || row.reverse || row.rate !== 1 || row.transitionMs ||
+      range.startMs < row.sourceInMs || range.endMs > row.sourceOutMs) return undefined;
+  const start = row.startMs + range.startMs - row.sourceInMs;
+  const end = row.startMs + range.endMs - row.sourceInMs;
+  if (start < archive.startMs || end > archive.endMs || end > row.endMs || archive.picture.some(other =>
+      other !== row && other.startMs < end && other.endMs > start)) return undefined;
+  const startFrame = exportFrameIndexAtOrAfter(start - archive.startMs, archive.fps);
+  const endFrame = exportFrameIndexAtOrAfter(end - archive.startMs, archive.fps);
+  if (startFrame >= endFrame || endFrame > frames) return undefined;
+  return { jobId: archive.jobId, projectSha256: archive.sourceProjectSha256,
+    occurrenceId: row.occurrenceId, startFrame, endFrame, capturedAt: archive.capturedAt, cameraMode: archive.sourceCameraMode };
 }

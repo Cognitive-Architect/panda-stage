@@ -15,6 +15,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
 import type { DesktopSeriesCommand, SeriesRecommendationIntent, SeriesRecommendationEcho, SeriesRecommendationAdjustmentCost, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
+import type { QueueReceipt } from '../../shared/export-queue';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
@@ -27,10 +28,12 @@ type Selection = { seriesId: string; episodeId: string; label: string; handoffRe
 type Habit = { key: string; status: string; candidates: Recommendation[];
   classifiedHints?: {kind:'genre'|'studio';label:string;usage?:'example'|'counterexample';yielded:boolean;motionAccess:'not-granted'}[]; yielded: { recommendation: Recommendation; reason: string }[] };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
+type FinishProof = import('zod').infer<typeof import('../../shared/desktop-automation-series-api').SeriesFinishedPerformanceSchema>;
+type DisplayApproval = Approval & { finishedEvidence?: FinishProof; finishedEvidenceSource?: string };
 type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost;
   usageEvidence?: { scope: 'action-resource'; verifiedCount: number; status: 'recorded-checked' | 'partial' | 'not-recorded' } };
-type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number; sceneContextHash?: string };
-type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: Approval; scopedApprovals?: Approval[]; approvalHistory?: (Approval & { outcome: string })[]; useStatus?: string };
+type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number; intent: string; finishedJobId: string; sceneContextHash?: string; finishedEvidence?: FinishProof; finishedEvidenceHash?: string };
+type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: DisplayApproval; scopedApprovals?: DisplayApproval[]; approvalHistory?: (DisplayApproval & { outcome: string })[]; useStatus?: string };
 type Removal = { historyHash: string; historyIndex?: number; approvalCount: number; actualUseCount: number; canClear: boolean };
 
 async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof WorkbenchPerformanceCommandSchema>) {
@@ -326,6 +329,11 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; styleDecisions: StyleDecisionRow[]; retainedMethods: SeriesRetainedMethod[]; retainedNextOffset: number | null; retainedOffset: number; contextKey: string; styleSourceLimit?: boolean; selectionKey?: string; recommendationIncomplete?: boolean; echoUnavailable?: boolean }>();
   const [methodPage, setMethodPage] = useState<{ context: string; offset: number }>();
   const [reviewed, setReviewed] = useState<Review>();
+  const [finishedJobId, setFinishedJobId] = useState('');
+  const [finishedEntries, setFinishedEntries] = useState<QueueReceipt[]>([]);
+  const [finishedOffset, setFinishedOffset] = useState<number | null>(0);
+  const [finishedLoading, setFinishedLoading] = useState(false);
+  const [finishedUnavailable, setFinishedUnavailable] = useState(false);
   const [removal, setRemoval] = useState<Removal>();
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
@@ -356,7 +364,36 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const resourceRecordId = currentRecord?.id ?? selectionKey;
   const { projectRoot, revision } = snapshot;
   const projectId = snapshot.project.id;
-  const reviewCurrent = reviewed?.resourceRecordId === resourceRecordId && reviewed?.revision === revision;
+  const effectiveFinishedJobId = scope === 'work-motion' ? '' : finishedJobId.trim();
+  const reviewIntent = JSON.stringify([projectRoot, projectId, openInstanceId, resourceRecordId, revision, effectiveFinishedJobId]);
+  const latestReviewIntent = useRef(reviewIntent);
+  useLayoutEffect(() => { latestReviewIntent.current = reviewIntent; }, [reviewIntent]);
+  const reviewCurrent = reviewed?.resourceRecordId === resourceRecordId && reviewed?.revision === revision &&
+    reviewed?.finishedJobId === effectiveFinishedJobId && reviewed?.intent === reviewIntent;
+  const finishedQueueEpoch = useRef(0);
+  useEffect(() => {
+    setFinishedEntries([]); setFinishedOffset(0); setFinishedLoading(false); setFinishedUnavailable(false);
+    setFinishedJobId(''); setReviewed(undefined);
+    return () => { finishedQueueEpoch.current++; };
+  }, [projectRoot, projectId, openInstanceId]);
+  async function loadFinishedEntries() {
+    if (finishedOffset === null || finishedLoading || busy) return;
+    const epoch = ++finishedQueueEpoch.current;
+    setFinishedLoading(true); setFinishedUnavailable(false);
+    try {
+      const reply = await window.pandaStage.exportPreparation.queue({ kind: 'list', offset: finishedOffset, limit: 100 });
+      if (epoch !== finishedQueueEpoch.current) return;
+      if (!reply.ok || !('items' in reply.data)) { setFinishedUnavailable(true); return; }
+      const entries = reply.data.items.filter(row => row.projectId === projectId && row.state === 'completed' &&
+        row.canReview && !row.sourceJobId && !row.dirty && (row.format === 'mp4' || row.format === 'webm') &&
+        !row.actorDelivery && row.deliverySpec?.scope.kind === 'project' && !row.deliverySpec?.composition &&
+        !row.deliverySpec?.presentationId && !row.deliverySpec?.audioBus && !row.deliverySpec?.mutedRoles?.length);
+      setFinishedEntries(previous => [...previous, ...entries.filter(row => !previous.some(old => old.jobId === row.jobId))]);
+      const next = reply.data.offset + reply.data.items.length;
+      setFinishedOffset(next < reply.data.total && next > finishedOffset ? next : null);
+    } catch { if (epoch === finishedQueueEpoch.current) setFinishedUnavailable(true); }
+    finally { if (epoch === finishedQueueEpoch.current) setFinishedLoading(false); }
+  }
   const editorScope: WorkbenchPerformanceScope = { projectRoot, projectId, revision, openInstanceId, episodeId };
   const styleTag = scope === 'style' ? style.trim() : '';
   const handoffRecipients = link?.handoffRecipients ?? [];
@@ -516,9 +553,15 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       if (operation === 'use') await invoke({ ...base, action: 'record-resource-use', resourceRecordId,
         use: { episodeId, shotId: shot.id, layerId: event.layerId, eventId: event.id } });
       if (operation === 'review') {
-        const result = await invoke({ ...base, action: 'review-performance', resourceRecordId });
-        setReviewed({ resourceRecordId, revision, definitionHash: result.definitionHash as string,
+        const result = await invoke({ ...base, action: 'review-performance', resourceRecordId, ...(effectiveFinishedJobId && { finishedJobId: effectiveFinishedJobId }) });
+        if (latestReviewIntent.current !== reviewIntent) return;
+        if (effectiveFinishedJobId && (!(result.finishedEvidence as FinishProof | undefined) ||
+            (result.finishedEvidence as FinishProof).jobId !== effectiveFinishedJobId || typeof result.finishedEvidenceHash !== 'string'))
+          throw new Error('成片证据不匹配，请重新评审。');
+        setReviewed({ resourceRecordId, revision, intent: reviewIntent, finishedJobId: effectiveFinishedJobId, definitionHash: result.definitionHash as string,
           performanceHash: result.performanceHash as string,
+          finishedEvidence: result.finishedEvidence as FinishProof | undefined,
+          finishedEvidenceHash: result.finishedEvidenceHash as string | undefined,
           sceneContextHash: typeof result.sceneContextHash === 'string' ? result.sceneContextHash : undefined });
         setShareScene(false);
         setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
@@ -526,6 +569,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       if (operation === 'approve' && reviewed && reviewCurrent && (scope !== 'work-motion' || motionRecipientValid)) {
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
           expectedPerformanceHash: reviewed.performanceHash,
+          ...(reviewed.finishedJobId && reviewed.finishedEvidence && reviewed.finishedEvidenceHash && scope !== 'work-motion' && { finishedJobId: reviewed.finishedJobId, expectedFinishedEvidenceHash: reviewed.finishedEvidenceHash }),
           ...(shareScene && (scope === 'series' || scope === 'work') && reviewed.sceneContextHash
             ? { expectedSceneContextHash: reviewed.sceneContextHash } : {}),
           approval: { director: director.trim(), note: reason.trim(),
@@ -645,7 +689,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>
             </select></label>
-            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'work-motion' ? 'work-motion' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setMotionRecipient(''); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
+            <label>范围<select value={scope} onChange={e => { if (finishedJobId.trim() && ((scope === 'work-motion') !== (e.target.value === 'work-motion'))) { latestReviewIntent.current = ''; setReviewed(undefined); } setScope(e.target.value === 'work' ? 'work' : e.target.value === 'work-motion' ? 'work-motion' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setMotionRecipient(''); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option><option value="habit">定时表演习惯</option>
               {handoffRecipients.length > 0 && <option value="work-motion">另一作品仅借动作</option>}
             </select></label>
@@ -685,6 +729,18 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             {scope !== 'habit' && scope !== 'work-motion' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint') && reviewCurrent &&
               <label><input type="checkbox" checked={retainMethod} onChange={e => setRetainMethod(e.target.checked)}/>
                 例片失效时仍可在所选范围阅读这条理由</label>}
+            {scope !== 'work-motion' && <>
+              <label>正式成片（选填）<select value={finishedJobId} disabled={busy}
+                onChange={e => { latestReviewIntent.current = ''; setFinishedJobId(e.target.value); setReviewed(undefined); }}>
+                <option value="">只评审工程内选段</option>
+                {finishedEntries.map(row => <option key={row.jobId} value={row.jobId}>{row.outputPath.split(/[\\/]/u).at(-1)} · {row.completedAt ?? row.capturedAt}</option>)}
+              </select></label>
+              {finishedOffset !== null && <Button variant="secondary" disabled={busy || finishedLoading} onClick={() => void loadFinishedEntries()}>
+                {finishedOffset === 0 ? '查看已完成成片' : '查看更多成片'}</Button>}
+              {finishedUnavailable && <p>暂时无法读取正式成片列表；仍可仅评审工程内选段。</p>}
+              {finishedOffset === null && !finishedEntries.length && <p>未找到可选的本工程完整成片。</p>}
+            </>}
+            {reviewCurrent && reviewed?.finishedEvidence && scope !== 'work-motion' && <p>已核对成片帧 {reviewed.finishedEvidence.startFrame}–{reviewed.finishedEvidence.endFrame}（不含终点），与本次保存版本一致。导出运镜：{reviewed.finishedEvidence.cameraMode === 'speaker-focus' ? '讲话人聚焦' : '静态'}；不代表创作观影验收。</p>}
             <Button variant="secondary" disabled={!named} onClick={() => void operate('review')}>确认评审此已保存片段</Button>
             <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag) || (scope === 'habit' && !habitValid) || (scope === 'work-motion' && !motionRecipientValid)}
               onClick={() => void operate('approve')}>认可本段</Button>
@@ -695,12 +751,14 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             .map((approval, index) => <Button key={index} variant="secondary" disabled={!ready}
               onClick={() => void operate('withdraw', approval)}>撤认 · {
                 approval.scope.kind === 'habit' ? approval.scope.key + ' · ' + approval.scope.target.kind : approval.scope.kind === 'style' ? approval.scope.label : approval.scope.kind === 'series' ? '系列' : approval.scope.kind === 'work-motion' ? '仅借动作 · ' + (recipientLabels.get(approval.scope.episodeId) ?? '原接收作品') : '本集'} · {
-                approval.performance?.usage === 'counterexample' ? '反例' : '可复用'}</Button>)}
+                approval.performance?.usage === 'counterexample' ? '反例' : '可复用'}{approval.finishedEvidence && ' · 成片证据 ' +
+                  (approval.finishedEvidenceSource === 'same-saved-version' ? '同保存版本（当前文件未复查）' : '旧版或不可核实')}</Button>)}
         </div>}
         {!!current?.approvalHistory?.length && <details><summary>历史认可</summary>
           <ul>{current.approvalHistory.map((row, index) => <li key={index}>
             {row.note || '未附理由'} · {row.performance?.reasonAuthor ?? row.director} · {
               row.outcome === 'source-replaced' ? '源版本已换' : row.outcome === 'withdrawn' ? '已撤认' : '已更新'}
+            {row.finishedEvidence && <span> · 历史成片帧 {row.finishedEvidence.startFrame}–{row.finishedEvidence.endFrame}（不含终点）</span>}
             <Button variant="secondary" disabled={!ready} onClick={() => void operate('preview', undefined, index)}>查看清理影响</Button>
           </li>)}</ul>
         </details>}

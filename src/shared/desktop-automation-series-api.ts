@@ -141,8 +141,12 @@ const recommendationScope = z.discriminatedUnion('kind', [
 ]);
 const reviewHash = z.string().regex(/^[0-9a-f]{64}$/u);
 const usage = z.enum(['example', 'counterexample']);
+export const SeriesFinishedPerformanceSchema = z.strictObject({
+  jobId: z.uuid(), projectSha256: reviewHash, occurrenceId: z.uuid(), startFrame: clock, endFrame: clock,
+  capturedAt: z.string().datetime(), cameraMode: z.enum(['static', 'speaker-focus']),
+}).refine(row => row.startFrame < row.endFrame);
 const approval = z.strictObject({ director: label, scope: recommendationScope, note: z.string().trim().max(512).optional(), performance: performanceContext.optional(),
-  performanceHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(), sceneContextHash: reviewHash.optional(),
+  performanceHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(), sceneContextHash: reviewHash.optional(), finishedEvidence: SeriesFinishedPerformanceSchema.optional(),
   retainMethodText: z.literal(true).optional(),
   retainCounterexampleEvidence: z.literal(true).optional(), allowCounterexampleBorrow: z.literal(true).optional() });
 export interface SeriesRetainedMethod {
@@ -223,11 +227,15 @@ const suggestCloseout = z.strictObject({ ...base, action: z.literal('suggest-clo
 const decideCloseout = z.strictObject({ ...base, action: z.literal('decide-closeout'), episodeId: id,
   shotId: z.uuid(), token: reviewHash, decision: z.enum(['keep', 'dismiss']), recordedBy: label });
 const saveResource = z.strictObject({ ...base, action: z.literal('save-resource'), resource: SeriesResourceSchema, sourceLocation: sourceLocation.optional() });
-const reviewPerformance = z.strictObject({ ...base, action: z.literal('review-performance'), resourceRecordId: id });
+const reviewPerformance = z.strictObject({ ...base, action: z.literal('review-performance'), resourceRecordId: id, finishedJobId: z.uuid().optional() });
 const recordUse = z.strictObject({ ...base, action: z.literal('record-resource-use'), resourceRecordId: id, use: useTarget });
-const approve = z.strictObject({ ...base, action: z.literal('approve-resource'), resourceRecordId: id, approval: approval.omit({ sceneContextHash: true }),
+const approve = z.strictObject({ ...base, action: z.literal('approve-resource'), resourceRecordId: id, approval: approval.omit({ sceneContextHash: true, finishedEvidence: true }),
+  finishedJobId: z.uuid().optional(), expectedFinishedEvidenceHash: reviewHash.optional(),
   expectedDefinitionHash: reviewHash.optional(), expectedPerformanceHash: reviewHash.optional(), expectedSceneContextHash: reviewHash.optional(),
-}).refine(item => !item.approval.performance?.styleChoice || item.approval.scope.kind === 'style',
+}).refine(item => Boolean(item.finishedJobId) === Boolean(item.expectedFinishedEvidenceHash) &&
+  (!item.finishedJobId || Boolean(item.approval.performance && item.approval.scope.kind !== 'work-motion')),
+  'Finished evidence requires a reviewed output and a non-motion-only approval.')
+.refine(item => !item.approval.performance?.styleChoice || item.approval.scope.kind === 'style',
   'Style-choice evidence requires an explicit style scope.')
   .refine(item => !item.approval.performance || Boolean(item.expectedDefinitionHash && item.expectedPerformanceHash && item.approval.note),
   'A selected performance requires a reviewed version and a reason.')
