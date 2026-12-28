@@ -261,7 +261,7 @@ export class AssetPreviewAudioService {
         if (directPcm) {
           if (directPcm.byteLength <= 0 || directPcm.byteLength > maximumBytes + 2) return null;
           signal.throwIfAborted();
-          return analyzeMouthPosePcm(directPcm, request.durationMs);
+          return await analyzeMouthPosePcm(directPcm, request.durationMs, signal);
         }
       }
       directory = await mkdtemp(path.join(tmpdir(), 'panda-mouth-pose-'));
@@ -273,7 +273,7 @@ export class AssetPreviewAudioService {
       if (info.size <= 0 || info.size > maximumBytes + 2) return null;
       const pcm = await readFile(output);
       signal.throwIfAborted();
-      return analyzeMouthPosePcm(pcm, request.durationMs);
+      return await analyzeMouthPosePcm(pcm, request.durationMs, signal);
     } catch {
       return null;
     } finally {
@@ -296,6 +296,7 @@ export class AssetPreviewAudioService {
       try {
         timing = await this.audioTiming.analyzeAudioTiming('in-memory.wav', signal, source.bytes);
       } catch {
+        signal.throwIfAborted();
         // Fall through to temp-file FFmpeg path if the WAV payload is non-standard.
         timing = undefined;
       }

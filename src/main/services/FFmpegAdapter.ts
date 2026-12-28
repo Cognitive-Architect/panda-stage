@@ -985,7 +985,10 @@ export class FFmpegAdapter {
     const outputExt = path.extname(outputPath).toLowerCase();
     if (!this.customRunner && process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO !== '0') {
       const startedInProcess = performance.now();
-      const canMixWav = !videoPath && outputExt === '.wav';
+      // The in-process writer is stereo-only. Observation WAVs must retain
+      // the mono channel layout and gain of an all-mono dialogue mix.
+      const canMixWav = !videoPath && outputExt === '.wav' &&
+        (exactStereo || audioInputs.some(input => input.channels !== 1));
       const canMixAac = Boolean(this.aacEncoder) && audioInputs.length > 0 &&
         (outputExt === '.m4a' || (outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4'))));
       if (canMixWav || canMixAac) {
@@ -1936,8 +1939,9 @@ export class FFmpegAdapter {
     signal.throwIfAborted();
     if (this.customRunner) return null;
     try {
-      return decodeWavMouthPosePcm(bytes, startMs, durationMs);
+      return await decodeWavMouthPosePcm(bytes, startMs, durationMs, signal);
     } catch {
+      signal.throwIfAborted();
       return null;
     }
   }
@@ -1950,7 +1954,7 @@ export class FFmpegAdapter {
       try {
         const bytes = await readFile(path.resolve(input));
         signal.throwIfAborted();
-        const pcm = decodeWavMouthPosePcm(bytes, startMs, durationMs);
+        const pcm = await decodeWavMouthPosePcm(bytes, startMs, durationMs, signal);
         signal.throwIfAborted();
         await writeFile(output, pcm, { flag: 'wx' });
         return;
@@ -1996,7 +2000,7 @@ export class FFmpegAdapter {
         if (signal?.aborted) {
           throw this.cancelledError(this.ffmpegPath, args, null, 'SIGTERM');
         }
-        const analyzed = detectWavSilences(bytes);
+        const analyzed = await detectWavSilences(bytes, undefined, undefined, signal);
         return {
           leadingSilenceEndSeconds: analyzed.leadingSilenceEndSeconds,
           silenceStartsSeconds: analyzed.silenceStartsSeconds,
@@ -2004,7 +2008,8 @@ export class FFmpegAdapter {
           stderr: '',
         };
       } catch (error) {
-        if (signal?.aborted || error instanceof FFmpegAdapterError) throw error;
+        if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, args, null, 'SIGTERM');
+        if (error instanceof FFmpegAdapterError) throw error;
         if (preloadedWavBytes) throw error;
         // Fall through to FFmpeg if the .wav file is non-standard or mislabeled.
       }

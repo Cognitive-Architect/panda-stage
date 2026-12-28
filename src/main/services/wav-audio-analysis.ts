@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
 import { probeWavBytes, type ParsedWavInfo } from './audio-inprocess-mixer';
 
@@ -10,8 +11,11 @@ export interface WavSilenceAnalysisResult {
 const DEFAULT_NOISE_DB = -50;
 const DEFAULT_MIN_SILENCE_SECONDS = 0.05;
 const SILENCE_AMPLITUDE_THRESHOLD = Math.pow(10, DEFAULT_NOISE_DB / 20); // ~0.00316227766
-// For pcm_s16le, |s / 32768| < 0.00316227766 iff |s| <= 103.
-const SILENCE_S16_MAX = Math.floor(SILENCE_AMPLITUDE_THRESHOLD * 32768);
+// FFmpeg truncates integer thresholds, then compares strictly inside ±threshold.
+const SILENCE_S16_LIMIT = Math.floor(SILENCE_AMPLITUDE_THRESHOLD * 32767);
+// Yield between batches without resetting silence runs or filter history.
+const SAMPLES_PER_TURN = 65_536;
+const FILTERED_SAMPLES_PER_TURN = 2_048;
 
 function readNormalizedSample(
   bytes: Uint8Array,
@@ -44,15 +48,17 @@ function readNormalizedSample(
  * In-process WAV silence detector matching FFmpeg's
  * `-af silencedetect=noise=-50dB:d=0.05` (sample-peak across all channels).
  */
-export function detectWavSilences(
+export async function detectWavSilences(
   bytes: Uint8Array,
   noiseAmplitude = SILENCE_AMPLITUDE_THRESHOLD,
   minSilenceSeconds = DEFAULT_MIN_SILENCE_SECONDS,
-): WavSilenceAnalysisResult {
+  signal?: AbortSignal,
+): Promise<WavSilenceAnalysisResult> {
   const info = probeWavBytes(bytes);
   const { frameCount, channels, sampleRate, codecName, dataOffset, dataBytes } = info;
   const dv = new DataView(bytes.buffer, bytes.byteOffset + dataOffset, dataBytes);
   const minSilentFrames = Math.max(1, Math.round(minSilenceSeconds * sampleRate));
+  const framesPerTurn = Math.floor(SAMPLES_PER_TURN / channels);
 
   const silenceStartsSeconds: number[] = [];
   const silenceEndsSeconds: number[] = [];
@@ -62,11 +68,12 @@ export function detectWavSilences(
   if (codecName === 'pcm_s16le' && noiseAmplitude === SILENCE_AMPLITUDE_THRESHOLD) {
     const frameStride = channels * 2;
     for (let f = 0; f < frameCount; f++) {
+      if (f && f % framesPerTurn === 0) await setImmediate(undefined, { signal });
       const base = f * frameStride;
       let isSilent = true;
       for (let ch = 0; ch < channels; ch++) {
         const sample = dv.getInt16(base + ch * 2, true);
-        if (sample > SILENCE_S16_MAX || sample < -SILENCE_S16_MAX) {
+        if (sample >= SILENCE_S16_LIMIT || sample <= -SILENCE_S16_LIMIT) {
           isSilent = false;
           break;
         }
@@ -88,12 +95,15 @@ export function detectWavSilences(
   } else {
     const bytesPerSample = info.bitsPerSample / 8;
     const frameStride = channels * bytesPerSample;
+    const threshold = codecName === 'pcm_s32le'
+      ? Math.floor(noiseAmplitude * 2147483647) / 2147483648 : noiseAmplitude;
     for (let f = 0; f < frameCount; f++) {
+      if (f && f % framesPerTurn === 0) await setImmediate(undefined, { signal });
       const base = f * frameStride;
       let isSilent = true;
       for (let ch = 0; ch < channels; ch++) {
         const s = readNormalizedSample(bytes, dv, codecName, dataOffset, base + ch * bytesPerSample);
-        if (Math.abs(s) >= noiseAmplitude) {
+        if (Math.abs(s) >= threshold) {
           isSilent = false;
           break;
         }
@@ -114,6 +124,8 @@ export function detectWavSilences(
     }
   }
 
+  // FFmpeg closes an active silence at EOF even without catalog metadata.
+  if (inSilence) silenceEndsSeconds.push(info.durationSeconds);
   const hasLeadingSilence =
     (silenceStartsSeconds[0] ?? Number.POSITIVE_INFINITY) <= 0.001 &&
     Number.isFinite(silenceEndsSeconds[0]);
@@ -128,11 +140,12 @@ export function detectWavSilences(
  * In-process WAV slice + mono downmix + anti-aliased 8kHz s16le resampler
  * matching `ffmpeg -ss <start> -i <wav> -t <dur> -ac 1 -ar 8000 -c:a pcm_s16le -f s16le`.
  */
-export function decodeWavMouthPosePcm(
+export async function decodeWavMouthPosePcm(
   bytes: Uint8Array,
   startMs: number,
   durationMs: number,
-): Buffer {
+  signal?: AbortSignal,
+): Promise<Buffer> {
   const info = probeWavBytes(bytes);
   const { frameCount, channels, sampleRate, codecName, dataOffset, dataBytes } = info;
   const dv = new DataView(bytes.buffer, bytes.byteOffset + dataOffset, dataBytes);
@@ -155,15 +168,18 @@ export function decodeWavMouthPosePcm(
   );
   const winLen = srcWinEnd - srcWinStart;
   const mono = new Float32Array(winLen);
+  const framesPerTurn = Math.floor(SAMPLES_PER_TURN / channels);
 
   if (codecName === 'pcm_s16le') {
     if (channels === 1) {
       for (let i = 0; i < winLen; i++) {
+        if (i && i % framesPerTurn === 0) await setImmediate(undefined, { signal });
         mono[i] = dv.getInt16((srcWinStart + i) * 2, true) / 32768;
       }
     } else {
       const invCh = 1 / channels;
       for (let i = 0; i < winLen; i++) {
+        if (i && i % framesPerTurn === 0) await setImmediate(undefined, { signal });
         const base = (srcWinStart + i) * frameStride;
         let sum = 0;
         for (let ch = 0; ch < channels; ch++) sum += dv.getInt16(base + ch * 2, true);
@@ -173,6 +189,7 @@ export function decodeWavMouthPosePcm(
   } else {
     const invCh = 1 / channels;
     for (let i = 0; i < winLen; i++) {
+      if (i && i % framesPerTurn === 0) await setImmediate(undefined, { signal });
       const base = (srcWinStart + i) * frameStride;
       let sum = 0;
       for (let ch = 0; ch < channels; ch++) {
@@ -186,6 +203,7 @@ export function decodeWavMouthPosePcm(
   if (sampleRate === MOUTH_POSE_SAMPLE_RATE) {
     const baseOffset = startFrame - srcWinStart;
     for (let i = 0; i < outSamples; i++) {
+      if (i && i % SAMPLES_PER_TURN === 0) await setImmediate(undefined, { signal });
       const v = mono[baseOffset + i] ?? 0;
       const clamped = Math.max(-1, Math.min(1, v));
       out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(clamped * 32767))), i * 2);
@@ -198,7 +216,15 @@ export function decodeWavMouthPosePcm(
     const cutoff = 0.45 / ratio;
     const twoPiCutoff = 2 * Math.PI * cutoff;
     const invHalf = 1 / kernelHalf;
+    const weightAt = (distance: number) => {
+      const win = 0.5 * (1 + Math.cos(Math.PI * distance * invHalf));
+      const phase = twoPiCutoff * distance;
+      return distance < 1e-7 ? win : win * (Math.sin(phase) / phase);
+    };
+    // 48/16 kHz inputs always sample at the same integer distances.
+    const weights = Number.isInteger(ratio) ? Array.from({ length: kernelHalf }, (_, d) => weightAt(d)) : null;
     for (let i = 0; i < outSamples; i++) {
+      if (i && i % FILTERED_SAMPLES_PER_TURN === 0) await setImmediate(undefined, { signal });
       const srcPos = startFrame + i * ratio - srcWinStart;
       const center = Math.round(srcPos);
       const lo = Math.max(0, center - kernelHalf);
@@ -209,9 +235,7 @@ export function decodeWavMouthPosePcm(
         const dx = k - srcPos;
         const absDx = Math.abs(dx);
         if (absDx >= kernelHalf) continue;
-        const win = 0.5 * (1 + Math.cos(Math.PI * absDx * invHalf));
-        const sinc = absDx < 1e-7 ? 1 : Math.sin(twoPiCutoff * dx) / (twoPiCutoff * dx);
-        const w = win * sinc;
+        const w = weights ? weights[absDx]! : weightAt(absDx);
         acc += mono[k]! * w;
         weightSum += w;
       }
@@ -222,6 +246,7 @@ export function decodeWavMouthPosePcm(
   } else {
     // Upsampling (< 8kHz source): linear interpolation
     for (let i = 0; i < outSamples; i++) {
+      if (i && i % SAMPLES_PER_TURN === 0) await setImmediate(undefined, { signal });
       const srcPos = startFrame + i * ratio - srcWinStart;
       const i0 = Math.max(0, Math.min(winLen - 1, Math.floor(srcPos)));
       const i1 = Math.min(winLen - 1, i0 + 1);
