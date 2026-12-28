@@ -1,10 +1,10 @@
+import { editorLayerAtTime } from '../canvas/editorShotFrame';
 import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
 import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   applyScopedLayerDepthEdit,
   canEditLayerDepth,
   depthToParallaxSlider,
-  evaluateShotAtTime,
   LAYER_DEPTH_MAX,
   LAYER_DEPTH_MIN,
   PARALLAX_SLIDER_ZERO_POSITION,
@@ -72,9 +72,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
 
   const evaluatedLayer = useMemo(
     () =>
-      evaluateShotAtTime(shot, currentTimeMs, snapshot.project).layers.find(
-        ({ id }) => id === layer.id,
-      ),
+      editorLayerAtTime(shot, currentTimeMs, snapshot.project, layer.id),
     [currentTimeMs, layer.id, shot, snapshot.project],
   );
   const evaluatedDepth = evaluatedLayer?.effectiveDepth ?? 0;

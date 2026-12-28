@@ -1,3 +1,4 @@
+import { editorLayerAtTime } from '../canvas/editorShotFrame';
 import './inspector-transform-animation.css';
 import {
   useEffect,
@@ -11,7 +12,6 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  evaluateShotAtTime,
   LAYER_MAX_SCALE,
   LAYER_MIN_SCALE,
   PROJECT_HEIGHT,
@@ -279,8 +279,7 @@ export function useLayerTransformController({
   const layerMotionAutoKey = timelineUi.layerMotionAutoKey;
   const evaluatedMotionLayer =
     supportedLayerMotion && snapshot && shot && layer
-      ? evaluateShotAtTime(shot, timelineUi.currentTimeMs, snapshot.project)
-          .layers.find((candidate) => candidate.id === layer.id) ?? null
+      ? editorLayerAtTime(shot, timelineUi.currentTimeMs, snapshot.project, layer.id) ?? null
       : null;
   const displayLayerX = evaluatedMotionLayer ? evaluatedMotionLayer.x : layer?.x;
   const displayLayerY = evaluatedMotionLayer ? evaluatedMotionLayer.y : layer?.y;
@@ -749,9 +748,7 @@ export function useLayerTransformController({
       const currentProject = editorProjectStore.getSnapshot()?.project;
       const currentShot = currentProject?.shots.find((candidate) => candidate.id === shotId);
       const currentEvaluated = currentProject && currentShot
-        ? evaluateShotAtTime(currentShot, liveTimeMs, currentProject).layers.find(
-            (candidate) => candidate.id === layer.id,
-          )
+        ? editorLayerAtTime(currentShot, liveTimeMs, currentProject, layer.id)
         : undefined;
       const patch: {
         x?: number;

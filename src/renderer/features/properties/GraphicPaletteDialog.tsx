@@ -1,7 +1,7 @@
+import { editorShotAtTime } from '../canvas/editorShotFrame';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowRight, Eye, EyeOff, Palette, RotateCcw, Shield, X } from 'lucide-react';
-import { evaluateShotAtTime } from '../../../domain';
 import type { PalettePair } from '../../../domain/graphic-palette';
 import { createGraphicPaletteSession } from '../../shell/graphicPaletteSource';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -39,7 +39,7 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
   const [ordinal, setOrdinal] = useState(() => {
     const shot = snapshot.project.shots.find(s => s.id === shotId);
     const playhead = timelineUiStore.getSnapshot().currentTimeMs;
-    return shot ? evaluateShotAtTime(shot, playhead, snapshot.project).layers
+    return shot ? editorShotAtTime(shot, playhead, snapshot.project).layers
       .find(l => l.id === layerId)?.animationFrame?.frameOrdinal ?? 0 : 0;
   });
   const [parts, setParts] = useState<string[]>();

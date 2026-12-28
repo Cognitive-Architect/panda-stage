@@ -230,6 +230,14 @@ export function ShotLayerListPanel({
     dragSessionRef.current = null;
   }, [contextKey]);
 
+  const { fullContentLayersDesc, positions, layersById } = useMemo(() => {
+    const content = shot ? getContentLayersDescending(shot) : [];
+    return {
+      fullContentLayersDesc: content,
+      positions: new Map(content.map((layer, index) => [layer.id, index])),
+      layersById: new Map(shot?.layers.map(layer => [layer.id, layer])),
+    };
+  }, [shot]);
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
   // Compute visible layer IDs when search is active (matches name or real layer type label).
@@ -388,11 +396,14 @@ export function ShotLayerListPanel({
   useLayoutEffect(() => {
     measureRowGeometries();
   }, [
+    // Playback changes the links and labels, not the row order or geometry.
     measureRowGeometries,
-    viewModel,
-    activeRename,
-    activePendingDelete,
-    activeParentPicker,
+    shot?.layers,
+    visibleLayerIdSet,
+    instanceScope,
+    activeRename?.layerId,
+    activePendingDelete?.layerId,
+    activeParentPicker?.layerId,
   ]);
 
   useEffect(() => {
@@ -492,16 +503,13 @@ export function ShotLayerListPanel({
   }
 
 
-  const fullContentLayersDesc = getContentLayersDescending(shot);
   const visibleLayerIds = viewModel.rows.map((row) => row.layer.id);
   const selectedContentIds = selectedLayerIds.filter((id) => id !== shot.backgroundLayerId);
   const hiddenSelectedCount = visibleLayerIdSet
     ? selectedContentIds.filter((id) => !visibleLayerIdSet.has(id)).length
     : 0;
 
-  const primaryMovableIndex = fullContentLayersDesc.findIndex(
-    (layer) => layer.id === selectedLayerId,
-  );
+  const primaryMovableIndex = selectedLayerId ? positions.get(selectedLayerId) ?? -1 : -1;
   const primaryMovableLayer =
     primaryMovableIndex >= 0 ? fullContentLayersDesc[primaryMovableIndex]! : null;
 
@@ -1247,13 +1255,11 @@ export function ShotLayerListPanel({
             {viewModel.rows.map((row) => {
               const { layer } = row;
               const editable = !row.isBackground && !row.isLocked;
-              const fullIndex = fullContentLayersDesc.findIndex(
-                (candidate) => candidate.id === layer.id,
-              );
+              const fullIndex = positions.get(layer.id) ?? -1;
               const type = resolveLayerVisualKind(snapshot.project, layer, row.isBackground);
               const { icon, label } = LAYER_TYPES[type];
               const depthSource = parentChainVisible
-                ? resolveLayerDepthSource(shot, layer, currentTimeMs)
+                ? resolveLayerDepthSource(shot, layer, currentTimeMs, layersById)
                 : null;
               let depthLabel: number | string = layer.depth ?? 0;
               if (depthSource?.kind === 'dynamic-preserve') depthLabel = '保持';

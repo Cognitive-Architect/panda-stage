@@ -1,7 +1,7 @@
+import { editorShotAtTime } from '../canvas/editorShotFrame';
 import { useContext, useMemo, useState } from 'react';
 import { MoveHorizontal, RotateCcw, Trash2 } from 'lucide-react';
 import {
-  evaluateShotAtTime,
   layerAttachmentTargetKey,
   projectShotDialogueVisual,
   resolveLayerAttachmentTargets,
@@ -50,7 +50,7 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
 
   const evaluatedLayers = useMemo(() => {
     try {
-      return projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, snappedTimeMs, project)).layers;
+      return projectShotDialogueVisual(project, shot, editorShotAtTime(shot, snappedTimeMs, project)).layers;
     } catch {
       return [];
     }

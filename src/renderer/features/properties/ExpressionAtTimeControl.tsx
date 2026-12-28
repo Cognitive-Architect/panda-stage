@@ -1,7 +1,7 @@
+import { editorLayerAtTime } from '../canvas/editorShotFrame';
 import { useEffect, useState } from 'react';
 import {
   characterHasMouthOpenVisual,
-  evaluateShotAtTime,
   resolveEffectiveMouthCue,
   resolveTimelineFrameTime,
   type ExpressionEvent,
@@ -50,8 +50,7 @@ export function ExpressionAtTimeControl({
     currentTimeMs >= 0 &&
     currentTimeMs < shot.durationMs &&
     timeMs < shot.durationMs;
-  const activeExpressionId = evaluateShotAtTime(shot, currentTimeMs, project)
-    .layers.find((candidate) => candidate.id === layer.id)?.currentExpressionId;
+  const activeExpressionId = editorLayerAtTime(shot, currentTimeMs, project, layer.id)?.currentExpressionId;
   const activeExpression = expressions.find(
     (expression) => expression.id === activeExpressionId,
   );

@@ -1,5 +1,5 @@
+import { editorLayerAtTime } from '../canvas/editorShotFrame';
 import {
-  evaluateShotAtTime,
   canAuthorLayerRootMotion,
   canInsertLayerRootMotion,
   findLayerMotionGraphic,
@@ -54,9 +54,7 @@ function canEditLayerMotionAtTime(
   ) {
     return false;
   }
-  const evaluated = evaluateShotAtTime(shot, currentTimeMs, project).layers.find(
-    (candidate) => candidate.id === layerId,
-  );
+  const evaluated = editorLayerAtTime(shot, currentTimeMs, project, layerId);
   return Boolean(evaluated?.visible && !evaluated.parentSpaceUnavailable);
 }
 
@@ -92,9 +90,7 @@ export function isAnimationBaseTransformEditableAtTime(
     return false;
   }
 
-  const evaluated = evaluateShotAtTime(shot, currentTimeMs, project).layers.find(
-    (candidate) => candidate.id === layerId,
-  );
+  const evaluated = editorLayerAtTime(shot, currentTimeMs, project, layerId);
   if (!evaluated?.visible) return false;
 
   const unchanged = (evaluatedValue: number, baseValue: number): boolean =>
