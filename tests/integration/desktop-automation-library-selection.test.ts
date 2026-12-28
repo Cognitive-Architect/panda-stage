@@ -1957,8 +1957,27 @@ it('reuses one guarded inspection for repeated board frames, keeps order and pub
     const base = ['scripts/panda-live.cjs', '--session-file', descriptor, '--image-dir', dir, 'library.board'];
     const input = { progress: true, keep: true, candidates: [params, params, { ...params, frameIndex: 1 },
       { ...params, frameIndex: 1 }, { ...params, frameIndex: 99 }] };
+    // Reproduce a Windows reader temporarily holding the existing page even
+    // on hosts where reading an open file normally permits atomic replacement.
+    const probe = path.join(dir, 'board-reader-lock.cjs');
+    const lockLog = path.join(dir, 'board-reader-lock.log');
+    await writeFile(probe, `
+      const fs = require('node:fs/promises');
+      const rename = fs.rename;
+      let blocked = 0;
+      fs.rename = async (source, destination) => {
+        if (destination.endsWith('index.html') &&
+            (await fs.readFile(source, 'utf8')).includes('src="01.png"') &&
+            (blocked < 3 || process.env.PANDA_TEST_PERSISTENT_BOARD_LOCK === '1')) {
+          blocked++;
+          await fs.appendFile(${JSON.stringify(lockLog)}, 'EPERM\\n');
+          throw Object.assign(Error('Reader temporarily holds the previous page'), { code: 'EPERM' });
+        }
+        return rename(source, destination);
+      };
+    `);
     const startedAt = performance.now();
-    const running = promisify(execFile)(process.execPath, [...base, JSON.stringify(input)]).catch((error: { stdout: string }) => error);
+    const running = promisify(execFile)(process.execPath, ['--require', probe, ...base, JSON.stringify(input)]).catch((error: { stdout: string }) => error);
     const firstPublishedMs = await vi.waitFor(async () => {
       const folder = (await readdir(dir)).find(name => name.startsWith('panda-board-'));
       expect(folder).toBeTruthy();
@@ -1975,6 +1994,7 @@ it('reuses one guarded inspection for repeated board frames, keeps order and pub
       { number: '04', status: 'completed', selectedFrameIndex: 1 },
       { number: '05', status: 'failed' },
     ]);
+    expect(await readFile(lockLog, 'utf8')).toBe('EPERM\n'.repeat(3));
     expect(parses).toHaveBeenCalledTimes(1);
     expect(rasterize).toHaveBeenCalledTimes(2);
     expect(visibleBeforeSlow).toContain('src="01.png"');
@@ -1992,6 +2012,25 @@ it('reuses one guarded inspection for repeated board frames, keeps order and pub
     expect(result.items[2].shelfId).toBe(result.items[3].shelfId);
     expect(result.items[0].shelfId).not.toBe(result.items[2].shelfId);
     expect(JSON.parse(await readFile(result.remainingPath, 'utf8')).candidates).toEqual([input.candidates[4]]);
+
+    // If the lock outlasts the retry budget, retain the previous complete
+    // page and the already-published recovery receipt, not a half-written file.
+    const lockedOutput = await mkdtemp(path.join(dir, 'held-output-'));
+    const locked = await promisify(execFile)(process.execPath, ['--require', probe, 'scripts/panda-live.cjs',
+      '--session-file', descriptor, '--image-dir', lockedOutput, 'library.board',
+      JSON.stringify({ progress: true, candidates: [params] })], {
+      env: { ...process.env, PANDA_TEST_PERSISTENT_BOARD_LOCK: '1' }, timeout: 10_000,
+    }).catch((error: { stdout: string }) => error);
+    expect(JSON.parse(locked.stdout)).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+    const lockedBoard = path.join(lockedOutput, (await readdir(lockedOutput)).find(name => name.startsWith('panda-board-'))!);
+    const lockedHtml = await readFile(path.join(lockedBoard, 'index.html'), 'utf8');
+    expect(lockedHtml).toContain('待预览');
+    expect(lockedHtml).not.toContain('src="01.png"');
+    expect(lockedHtml).toContain('</main></html>');
+    expect(JSON.parse(await readFile(path.join(lockedBoard, 'remaining.json'), 'utf8'))).toMatchObject({
+      candidates: [], checkpointItems: [{ number: '01', status: 'completed', imageSha256: expect.stringMatching(/^[a-f0-9]{64}$/u) }],
+    });
+    expect(await readdir(lockedBoard)).not.toEqual(expect.arrayContaining([expect.stringMatching(/\.tmp$/u)]));
 
     // Revoke while the second frame is being rendered. Its bytes may be
     // prepared internally, but Main must not return them to the board CLI.

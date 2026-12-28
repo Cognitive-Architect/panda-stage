@@ -1133,8 +1133,19 @@ async function buildLibraryBoard(descriptor, input, folder, checkpointFile) {
 async function updateBoardFile(file, contents) {
   const temp = file + '.' + randomUUID() + '.tmp';
   await fs.writeFile(temp, contents, { flag: 'wx', mode: 0o600 });
-  try { await fs.rename(temp, file); }
-  catch (error) {
+  try {
+    // Windows readers (including the director's open board page) can
+    // temporarily deny replacement. Retry the same complete file, never
+    // remove the previous page/checkpoint to force publication.
+    const delays = [20, 40, 80, 160, 320, 500];
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(temp, file); return; }
+      catch (error) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt >= delays.length) throw error;
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+      }
+    }
+  } catch (error) {
     await fs.unlink(temp).catch(() => undefined);
     throw error;
   }
