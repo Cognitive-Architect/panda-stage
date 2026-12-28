@@ -96,6 +96,7 @@ describe('IPC channel registry', () => {
       'genesis:plan-visual',
       'genesis:commit-visual',
       'genesis:plan-script',
+      'genesis:compare-script',
       'genesis:commit-script',
       'asset-import:dropped',
       'project-resource-library:published',
