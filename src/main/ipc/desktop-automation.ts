@@ -8,6 +8,8 @@ import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalSho
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import type { Project } from '../../domain';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
+import { inspectDialogueAlignment } from '../../shared/dialogue-alignment';
+import { localDialogueFailure } from '../../shared/local-dialogue-timing';
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
@@ -34,16 +36,18 @@ import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../d
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
 import { screeningObservationUnstarted, RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, ScreeningObservationEvidenceSchema, type ScreeningObservationJournal, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
-  RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+  faceRepairComparison, RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
 import { RepairCurveFingerprintSchema, type FaceRepairScope, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
+import { faceRepairCaptureRange } from '../../domain/services/RehearsalFaceRepairPolicy';
 import { createRehearsalDraftStore, ScreeningObservationCapacityError } from './desktop-automation-rehearsal-drafts';
 import { gridCatalogDigest, gridMediaConflict, gridMediaReady, isolatedGridMediaChanges, pinGridMedia, pinProjectMedia, pinProjectMediaForCommit, type GridMediaPin } from './desktop-automation-grid-media';
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
 import type { DirectorStyleComparison, DirectorStyleGazeReceipt, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { directorStyleOccurrenceScope, DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { occurrenceTakeSource, type OccurrenceTakeTarget } from '../../domain/services/EditorialOccurrenceTake';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
@@ -417,8 +421,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -621,18 +625,19 @@ export async function startDesktopAutomation(options: {
     return { ...data, ranking: { ...parsed.data.ranking, observationProposal: next } };
   }
   type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
-    receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
+    receipt: DirectorStyleReactionReceipt; media: GridMediaPin; privateOccurrence?: OccurrenceTakeTarget };
   const styleGazeProofs = new Map<string, { session: ProductionReceipt['session']; root: string; revision: number; receipt: DirectorStyleGazeReceipt }>();
   const styleSoundProofs = new Map<string, StyleProof>();
   async function pinStyleSound(root: string, session: ProductionReceipt['session'], revision: number,
-    input: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>): Promise<StyleProof | undefined> {
+    input: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>, privateOccurrence?: OccurrenceTakeTarget): Promise<StyleProof | undefined> {
     const live = () => {
       const snapshot = options.readLiveProjectSnapshot?.(root);
       return snapshot?.openInstanceId === session.instanceId && snapshot.project.id === session.projectId &&
         snapshot.revision === revision ? snapshot.project : undefined;
     };
     const project = live();
-    const shot = project?.shots.find(row => row.id === input.shotId);
+    const shot = project && privateOccurrence ? occurrenceTakeSource(project, input.shotId, privateOccurrence, input.segment).span.shot
+      : project?.shots.find(row => row.id === input.shotId);
     const line = shot?.dialogues.find(row => row.id === input.dialogueId);
     const clip = shot?.audioClips.find(row => row.id === input.clipId);
     if (!project || !shot || !line || clip?.role !== 'sfx' || clip.muted || !clip.volume) return;
@@ -647,7 +652,7 @@ export async function startDesktopAutomation(options: {
     const media = await pinProjectMedia(root, project, ids);
     const current = live();
     if (!gridMediaReady(media) || !current || gridCatalogDigest(current) !== gridCatalogDigest(project)) return;
-    return { root, session, revision, media, receipt: { ...input, sourceExitMs: Math.max(...voices.map(row => row.endMs)) } };
+    return { root, session, revision, media, privateOccurrence, receipt: { ...input, sourceExitMs: Math.max(...voices.map(row => row.endMs)) } };
   }
 
   async function verifiedStyleComparison(comparison: DirectorStyleComparison, root: string,
@@ -668,10 +673,14 @@ export async function startDesktopAutomation(options: {
       throw new Error('当前工程快照已变。');
     await verifyFaceRepairMedia(root, snapshot.project, focus);
     const latest = options.readLiveProjectSnapshot?.(root);
-    if (!latest || latest.project !== snapshot.project || latest.openInstanceId !== session.instanceId || latest.revision !== revision)
+    if (!latest || latest.openInstanceId !== session.instanceId || latest.revision !== revision ||
+        !isDeepStrictEqual(latest.project, snapshot.project))
       throw new Error('工程在素材核验期间变化。');
+    return latest.project.editorialSequences?.filter(sequence => sequence.occurrences.some(row =>
+      row.id === focus.occurrence?.occurrenceId && row.shotId === focus.shotId)).length === 1;
   }
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string; faceOccurrence?: string; faceScope?: FaceRepairScope;
+    faceOriginal?: { id: string; version: number };
     limit: number; revision: number; instanceId: number; scopeFingerprint: string; candidates: Map<string, LocalRepairReservation> }>();
   // One transient evidence/commit permission per exact marker in this Main.
   // A competing set can still preview, but cannot dispatch a new trial,
@@ -3121,19 +3130,17 @@ export async function startDesktopAutomation(options: {
             const current = await scopeNow();
             if (!current.ok) return current;
             if (current.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
-            const output = await recognition.recognize(scope.root, { relativePath: asset.relativePath, sha256: asset.sha256 }, range);
+            const cancellation = new AbortController();
+            const cancel = () => cancellation.abort();
+            socket.once('close', cancel);
+            const output = await recognition.recognize(scope.root, { relativePath: asset.relativePath, sha256: asset.sha256 }, range,
+              cancellation.signal).finally(() => socket.off('close', cancel));
             if (!same()) return failure('REVISION_CONFLICT', '录音或工程版本已变化。');
             if (output.status !== 'recognized') {
               const after = await scopeNow();
               if (!after.ok) return after;
               if (after.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
-              const message = {
-                busy: '本地识别正在处理另一段录音，请稍后重试或手工校对。',
-                failed: '本地识别执行失败，请使用 SRT、时间表或手工校对。',
-                unavailable: '当前没有完整且已核验的本地识别运行时及模型，请使用 SRT、时间表或手工校对。',
-                'unsupported-window-or-format': '本地识别目前仅支持不超过 64 MiB 的 WAV 录音及最长 30 秒的目标小窗，请手工校对。',
-                'recording-changed': '录音文件缺失、不可读或版本已变化，请重新核对录音后再识别。',
-              }[output.status];
+              const message = localDialogueFailure[output.status];
               return { ...result, data: { ...result.data, engineStatus: output.status, issues: [{ block: 0, message }] } };
             }
             const pin = await pinProjectMedia(scope.root, project, new Set([asset.id]));
@@ -3142,10 +3149,10 @@ export async function startDesktopAutomation(options: {
             const after = await scopeNow();
             if (!after.ok) return after;
             if (after.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
-            return { ...result, data: { ...result.data, recognized: true, method: 'local-asr-token-starts',
-              engineStatus: 'recognized', recordingMediaEvidence: 'actual-file-digest', recognition: output,
-              // Token starts alone are not trustworthy dialogue end times.
-              fallback: 'manual', issues: [{ block: 0, message: '本地识别提供词元起点；结束时间及说话人需试听校对。' }] } };
+            const inspected = inspectDialogueAlignment(project, command, output);
+            return { ...result, data: { revision: command.expectedRevision, ...inspected,
+              recordingMediaEvidence: 'actual-file-digest', recognition: output,
+              ...(!inspected.rows.some(row => row.recordingReviewCandidate) && { fallback: 'manual' }) } };
           });
         });
         return;
@@ -4042,12 +4049,12 @@ export async function startDesktopAutomation(options: {
         if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
           const expectedRevision = action.expectedRevision;
           const gaze = action.kind === 'style-scene-start' ? action.gaze : action.kind === 'style-gaze-start' ? (() => {
-            const { kind, expectedRevision, ...receipt } = action;
-            void kind; void expectedRevision; return receipt;
+            const { kind, expectedRevision, replaceReviewId, privateOccurrence, ...receipt } = action;
+            void kind; void expectedRevision; void replaceReviewId; void privateOccurrence; return receipt;
           })() : undefined;
           const sound = action.kind === 'style-scene-start' ? action.sound : action.kind === 'style-sound-start' ? (() => {
-            const { kind, expectedRevision, replaceReviewId, ...receipt } = action;
-            void kind; void expectedRevision; void replaceReviewId; return receipt;
+            const { kind, expectedRevision, replaceReviewId, privateOccurrence, ...receipt } = action;
+            void kind; void expectedRevision; void replaceReviewId; void privateOccurrence; return receipt;
           })() : undefined;
           if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新打开当前排练。')); return; }
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
@@ -4059,11 +4066,11 @@ export async function startDesktopAutomation(options: {
                   reply(failure('REVISION_CONFLICT', '对照的已认可原戏或授权已变化，请重新查找。')); return;
                 }
               }
-              const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound) : undefined;
+              const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound, action.privateOccurrence) : undefined;
               if (sound && !proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
-              const previous = action.kind === 'style-sound-start' && action.replaceReviewId
+              const previous = action.replaceReviewId
                 ? await directorReviews.get(command.session.projectId, scope.root, action.replaceReviewId) : undefined;
-              if (action.kind === 'style-sound-start' && action.replaceReviewId && !previous) {
+              if (action.replaceReviewId && !previous) {
                 reply(failure('NOT_FOUND', '旧风格的正式回执不可用。')); return;
               }
               if (socket.destroyed) return;
@@ -4626,11 +4633,13 @@ export async function startDesktopAutomation(options: {
                 const faceScope = 'facePartId' in starting.scope ? starting.scope : undefined;
                 const markerId = 'facePartId' in starting.scope ? starting.scope.expressionEventId : starting.scope.markerId;
                 const faceOccurrence = faceScope ? faceScope.occurrence?.occurrenceId ?? 'source' : undefined;
+                let singleOwner = false;
                 if (faceScope) {
-                  try { await verifyFaceRepair(scope.root, command.session, starting.expectedRevision, faceScope); }
+                  try { singleOwner = await verifyFaceRepair(scope.root, command.session, starting.expectedRevision, faceScope); }
                   catch { reply(failure('REVISION_CONFLICT', '没有核验到同一处实际缺件、唯一获准原脸及保护范围。')); return; }
                 }
-                const directory = await repairBudget.locate({ ...bound, shotId, markerId, faceOccurrence });
+                const directory = await repairBudget.locate({ ...bound, shotId, markerId, faceOccurrence,
+                  faceSequenceId: faceScope?.occurrence?.sequenceId, singleOwner });
                 if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
                 const status = await repairBudget.read(directory);
                 if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
@@ -4645,7 +4654,10 @@ export async function startDesktopAutomation(options: {
                     if (!original.success || original.data.shotId !== shotId || original.data.markerId !== markerId ||
                         result.data.revision !== starting.expectedRevision)
                       return failure('REVISION_CONFLICT', '未核对到原试修范围。');
+                    const originals = faceScope && z.array(z.object({ id: z.uuid(), version: z.int().positive(), changed: z.literal(0) })).length(1)
+                      .safeParse(result.data.candidates);
                     trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit, faceOccurrence, faceScope,
+                      faceOriginal: originals?.success ? originals.data[0] : undefined,
                       revision: starting.expectedRevision, instanceId: command.session.instanceId, scopeFingerprint: createHash('sha256').update(stableReceiptJson({ ...starting.scope, durableLocalBudget: true })).digest('hex'), candidates: new Map() });
                     if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
                   }
@@ -4654,7 +4666,8 @@ export async function startDesktopAutomation(options: {
                 return;
               }
               if (!follow || !tracked) return;
-              const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId, faceOccurrence: tracked.faceOccurrence });
+              const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId,
+                faceOccurrence: tracked.faceOccurrence, faceSequenceId: tracked.faceScope?.occurrence?.sequenceId });
               if (directory !== tracked.directory) {
                 reply(failure('REVISION_CONFLICT', '同一疑点的工程位置已变，请重新授权。'));
                 return;
@@ -5237,7 +5250,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
-        const { observeAfter, setId, candidateId, acceptPartialMedia, adoption, reviewOccurrence } = command.action;
+        const { observeAfter, setId, candidateId, acceptPartialMedia, adoption, reviewOccurrence, faceComparisonJobId, repairApproval } = command.action;
         const crossConfirmationProof = crossBatchProofs.get(setId);
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
@@ -5248,6 +5261,9 @@ export async function startDesktopAutomation(options: {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
           const tracked = trackedRepairs.get(setId);
+          if (faceComparisonJobId && (!tracked?.faceScope?.allowVerifiedRestore || !repairApproval || adoption || acceptPartialMedia)) {
+            reply(failure('INVALID_REQUEST', '仅已预授权的原脸试修可以核对完整画面后采纳。')); return;
+          }
           if (tracked && unconfirmedRepairStops.has(tracked.directory)) { reply(unconfirmedRepairStop()); return; }
           if (tracked && repairScopeBusy.has(tracked.directory)) { reply(repairBusy()); return; }
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async prepared => {
@@ -5343,7 +5359,7 @@ export async function startDesktopAutomation(options: {
                   styleProof.root !== scope.root || styleProof.revision !== beforeRevision || !isDeepStrictEqual(styleProof.receipt, reaction)) return false;
               const { sourceExitMs: _exit, ...input } = reaction;
               void _exit;
-              const checked = await pinStyleSound(scope.root, command.session, beforeRevision, input);
+              const checked = await pinStyleSound(scope.root, command.session, beforeRevision, input, styleProof.privateOccurrence);
               return !!checked && isDeepStrictEqual(checked.receipt, reaction) && isDeepStrictEqual(checked.media, styleProof.media);
             };
             if ((reaction || styleProof) && !await currentStyleSound())
@@ -5402,9 +5418,11 @@ export async function startDesktopAutomation(options: {
             if (socket.destroyed) return;
             let permit: MainRepairBudget | undefined;
             let release: (() => void) | undefined;
+            let faceEvidence: Awaited<ReturnType<ReturnType<typeof createDesktopFrameObservationJobs>['reviewFaceRepair']>>;
             if (tracked) {
               const directory = await repairBudget.locate({ root: scope.root, projectId: command.session.projectId,
-                shotId: tracked.shotId, markerId: tracked.markerId, faceOccurrence: tracked.faceOccurrence }).catch(() => undefined);
+                shotId: tracked.shotId, markerId: tracked.markerId, faceOccurrence: tracked.faceOccurrence,
+                faceSequenceId: tracked.faceScope?.occurrence?.sequenceId }).catch(() => undefined);
               if (directory !== tracked.directory || tracked.instanceId !== command.session.instanceId || tracked.revision !== beforeRevision)
                 return failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。');
               release = acquireRepairScope(directory);
@@ -5418,6 +5436,44 @@ export async function startDesktopAutomation(options: {
                   attempts: status.consumed, durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } };
               }
               permit = { kind: 'checked', action: 'confirm', setId, ...repairBudgetCounts(status), limit: tracked.limit };
+              if (tracked.faceScope) {
+                const settled = tracked.candidates.get(candidateId);
+                if (!faceComparisonJobId || !tracked.faceOriginal || !settled) {
+                  release();
+                  return failure('UNAVAILABLE', '缺少本次原脸试修与正式对照片的对应记录。');
+                }
+                const version = stored.source.candidateVersion;
+                try {
+                  const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+                  const range = snapshot && faceRepairCaptureRange(snapshot.project, tracked.faceScope);
+                  if (range) {
+                    const expected = faceRepairComparison(setId, faceComparisonJobId, beforeRevision, tracked.shotId,
+                      range, tracked.faceOriginal, { id: candidateId, version }, tracked.faceScope.occurrence);
+                    faceEvidence = await options.frameObservation?.reviewFaceRepair?.(expected, scope.root, command.session);
+                  }
+                  await verifyFaceRepair(scope.root, command.session, beforeRevision, tracked.faceScope);
+                } catch {
+                  release();
+                  return failure('REVISION_CONFLICT', '原脸、素材或对照范围已变，请重新试验。');
+                }
+                if (faceEvidence?.verdict === 'no-gain') {
+                  unconfirmedRepairStops.add(directory);
+                  try {
+                    const stopped = await repairBudget.recordStop(directory, settled, candidateId, 'no-gain', 'native-face-comparison');
+                    if (!stopped.stopped) return unconfirmedRepairStop();
+                    unconfirmedRepairStops.delete(directory);
+                    return { ok: true, data: { status: 'repair-stopped', reason: stopped.stopped, faceEvidence,
+                      attempts: stopped.consumed, durableBudget: { ...repairBudgetCounts(stopped), limit: tracked.limit } } };
+                  } catch { return unconfirmedRepairStop(); }
+                  finally { release(); }
+                }
+                if (faceEvidence?.verdict !== 'improved') {
+                  release();
+                  return { ok: true, data: { status: 'repair-authorization-required', faceEvidence,
+                    message: '邻帧、对照画面或声音尚未核实，请保留原版与试修供复看。' } };
+                }
+                permit.verifiedFace = { jobId: faceComparisonJobId, candidateId, version };
+              }
             }
             if (stored.assemblyHandRepair) {
               const guard = stored.assemblyHandRepair;
@@ -5459,6 +5515,7 @@ export async function startDesktopAutomation(options: {
               const { directorReceipt, ...data } = result.data;
               if (data.status !== 'confirmed') return { ok: true, data };
               data.retainedDraftId = draft.data.id;
+              if (faceEvidence) data.faceEvidence = faceEvidence;
               Object.assign(data, coverage);
               if (requirements) data.requirements = requirements;
               if (stored.adoptionGate?.deferred) data.deferredRehearsalBeats = stored.adoptionGate.deferred;

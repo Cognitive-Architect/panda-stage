@@ -1,4 +1,5 @@
 import { imageSourceIdentity } from '../models/partSourceEvidence';
+import { flaGraphicImageReference } from '../models/flaGraphicStructure';
 import { captureBorrowedGaitRhythms, sameGaitRhythmSource } from './CharacterGaitRhythm';
 import { MAX_BORROWED_GAIT_RHYTHMS, type GaitRhythm, type GaitRhythmSource } from '../models/gaitRhythm';
 import { actionBindingHash, actionDefinitionHash, borrowedActionContentHash } from './BorrowedCharacterAction';
@@ -552,10 +553,9 @@ function animationDependencyIds(animation: ProjectAnimationDefinition, catalogs:
     const visitedDefs = new Set<string>();
     const walk = (nodes: readonly FlaGraphicStructureNode[]): void => {
       for (const node of nodes) {
-        if (node.type === 'bitmap' && node.assetId) ids.add(node.assetId);
-        else if (node.type === 'opaque' && node.fallbackAssetId && node.fallbackScope && node.fallbackViewBox) {
-          ids.add(node.fallbackAssetId);
-        } else if (node.type === 'group') walk(node.children);
+        const image = flaGraphicImageReference(node);
+        if (image?.drawable) ids.add(image.id);
+        else if (node.type === 'group') walk(node.children);
         else if (node.type === 'symbol') {
           if (node.nestedDefinitionId) {
             if (visitedDefs.has(node.nestedDefinitionId)) continue;

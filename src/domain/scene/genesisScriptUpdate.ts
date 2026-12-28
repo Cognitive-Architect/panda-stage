@@ -131,6 +131,22 @@ export function matchesGenesisDialogueBaseline(shot: Shot, dialogue: Dialogue, b
   return dialogue.id === baseline.dialogueId && dialogueSnapshot(shot, dialogue) === baseline.snapshot;
 }
 
+/** A first script import stamps every line, including lines with no audio.
+ * This permits audition of unchanged text only. Later revisions stay protected. */
+export function allowsFirstRecording(source: GenesisScriptSource, origin: GenesisScriptShotBaseline,
+  line: GenesisScriptDialogueBaseline): boolean {
+  if (line.creationReceipt) return false;
+  if (!line.confirmationReceipt) return true;
+  if (source.lastOperationId || !origin.confirmationReceipt) return false;
+  try {
+    const block: unknown = JSON.parse(origin.confirmationReceipt);
+    const row: unknown = JSON.parse(line.confirmationReceipt);
+    return Array.isArray(block) && block.length === 2 && /^[a-f0-9]{64}$/u.test(block[0]) &&
+      /^block:\d+$/u.test(block[1]) && Array.isArray(row) && row.length === 4 && row[0] === block[0] &&
+      row[1] === origin.shotId && row[2] === 'dialogue' && Number.isSafeInteger(row[3]) && row[3] > 0;
+  } catch { return false; }
+}
+
 function speaker(dialogue: Dialogue): Pick<GenesisScriptDialogueBaseline, 'characterId' | 'speakerType' | 'speakerLayerId'> {
   return { characterId: dialogue.characterId ?? null, speakerType: dialogue.speakerType, speakerLayerId: dialogue.speakerLayerId };
 }
@@ -194,7 +210,8 @@ function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceR
     parsed?.cameraPreset, parsed?.cameraAmplitude, bindings,
     ...(parsed?.shotTimeMs === undefined ? [] : [parsed.shotTimeMs]),
     ...(parsed?.recipePresetOverrides ? [parsed.recipePresetOverrides] : []),
-    ...(parsed?.positionReference ? [parsed.positionReference] : [])]);
+    ...(parsed?.positionReference ? [parsed.positionReference] : []),
+    ...(parsed?.cameraPreset === 'follow' ? [parsed.targetSlot] : [])]);
 }
 
 function anchorSnapshot(shot: Shot, anchor: DialogueAnchor): string {
@@ -495,6 +512,7 @@ function applyScriptCamera(project: Project, shot: Shot, original: Shot,
   });
   const input = {
     preset: row.cameraPreset as Parameters<typeof planCameraMotionPreset>[2]['preset'],
+    ...(row.cameraPreset === 'follow' && row.layerId && { targetLayerId: row.layerId }),
     startTimeMs: startMs,
     durationMs: row.endMs - row.startMs,
     ...(amplitude === undefined ? {} : { amplitude }),
@@ -932,7 +950,13 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
 
     const claimedPerformances = new Set<string>();
     const unclaimedEnsembles = [...shotSource.ensembleGroups ?? []];
-    for (const row of block.performances) {
+    // Follow uses the accepted actor motion in this Shot, including a move
+    // written after the camera instruction. Preserve the report's script order.
+    const performanceOrder = new Map(block.performances.map((row, i) => ['performance:' + row.directiveId, i]));
+    const firstPerformance = rows.length;
+    const performances = [...block.performances].sort((a, b) =>
+      Number(a.cameraPreset === 'follow') - Number(b.cameraPreset === 'follow'));
+    for (const row of performances) {
       const rowKey = 'performance:' + row.directiveId;
       if (row.status === 'skipped') continue;
       const rowLabel = row.raw || row.actionLabel;
@@ -994,7 +1018,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       }
       if (oldId) claimedPerformances.add(oldId);
       const currentTarget = shotAt(next, found)!;
-      const mappedTarget = row.cameraKeyTimes?.length ? null : resolveMappedLayer(temporary, currentTarget, shotSource, row.layerId);
+      const mappedTarget = resolveMappedLayer(temporary, currentTarget, shotSource, row.layerId);
       const stableTarget = mappedTarget !== undefined && mappedTarget === baseRow?.layerId;
       if (scope) {
         const existingEvents = currentTarget.timelineEvents.filter(event => baseRow?.events.some(saved => saved.id === event.id));
@@ -1014,9 +1038,14 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         addRow('conflict', ['不会用剧本预览位置覆盖存量镜头的相对走位；请在时间轴检查当前参照对象后调整。']);
         continue;
       }
-      if (stableTarget && baseRow?.intent === performanceIntent(fresh, row, lineId) &&
-        (baseRow.recipeSignature === undefined || baseRow.recipeSignature === recipeSignature(fresh, row))) {
-        addRow('noop'); continue;
+      const sameIntent = stableTarget && baseRow?.intent === performanceIntent(fresh, row, lineId) &&
+        (baseRow.recipeSignature === undefined || baseRow.recipeSignature === recipeSignature(fresh, row));
+      if (sameIntent) {
+        if (row.cameraPreset !== 'follow') { addRow('noop'); continue; }
+        if (isAbsolute || scope || !cleanPerformance(shotAt(project, found)!, baseRow)) {
+          addRow('retained', ['已保留现有跟拍机位。若演员走位有变，请核对手调关键帧和跟拍范围。']);
+          continue;
+        }
       }
       if (selected && !selected.has(rowKey)) { addRow('retained'); continue; }
       if (baseRow && !stableTarget) {
@@ -1038,8 +1067,12 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         if (row.cameraKeyTimes?.length) {
           if (scope) throw new Error('局部表演返工保留既有运镜；运镜须单独确认。');
           if (!lineId) throw new Error('相机精修需要已确认的关键帧归属。');
-          const changed = applyScriptCamera(next, current, original, row, baseRow, row.startMs! + delta,
+          if (row.cameraPreset === 'follow' && !mappedTarget) throw new Error('无法确认跟拍的原演员，请保留已有机位。');
+          const changed = applyScriptCamera(next, current, original, { ...row, layerId: mappedTarget ?? null }, baseRow, row.startMs! + delta,
             edge, lineId, directive?.cameraAmplitude);
+          if (sameIntent && snapshot(current.camera) === snapshot(shotAt(changed.project, found)?.camera)) {
+            addRow('noop'); continue;
+          }
           next = changed.project;
           const entry = performanceBaseline(fresh, shotAt(next, found)!, changed.row, baseRow?.id ?? crypto.randomUUID(),
             baseRow?.creationReceipt ?? receiptKey);
@@ -1139,6 +1172,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         rows[shrink.rowIndex] = { ...row, status: row.status === 'update' ? 'update' : 'conflict',
           details: [...row.details ?? [], errorText(error)] };
       }
+    }
+
+    if (performances.some(row => row.cameraPreset === 'follow')) {
+      const reports = rows.splice(firstPerformance);
+      rows.push(...reports.sort((a, b) => (performanceOrder.get(a.key) ?? Infinity) - (performanceOrder.get(b.key) ?? Infinity)));
     }
 
     // Only unchanged baseline events may follow an accepted dialogue timing

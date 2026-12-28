@@ -33,7 +33,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const [problem, setProblem] = useState('');
   const [pending, setPending] = useState(false);
   const serial = useRef(0);
-  const previousPhase = useRef<ExportIdleStatus['phase']>(undefined);
+  const previousIdle = useRef<ExportIdleStatus>(undefined);
   const control = useCallback(async (command: { operation: 'idle'; action: IdleRenderAction }
     | { operation: 'cache'; action: ExportCacheAction }, poll = false) => {
     const id = ++serial.current;
@@ -57,10 +57,13 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   }, [control]);
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
-    const last = previousPhase.current;
-    previousPhase.current = idle?.phase;
-    if (last && idle && last !== idle.phase && !pending && !confirm &&
-        ['ready', 'partial', 'paused', 'cancelled', 'inactive'].includes(idle.phase)) {
+    if (!idle || pending || confirm) return;
+    const last = previousIdle.current;
+    previousIdle.current = idle;
+    if (!last) return;
+    const cleaned = (idle.reclaimed?.cacheBytes ?? 0) > (last.reclaimed?.cacheBytes ?? 0) ||
+      (idle.reclaimed?.expiredCandidates ?? 0) > (last.reclaimed?.expiredCandidates ?? 0);
+    if (cleaned || (last.phase !== idle.phase && ['ready', 'partial', 'paused', 'cancelled', 'inactive'].includes(idle.phase))) {
       void control({ operation: 'cache', action: { kind: 'inspect' } });
     }
   }, [idle, control, pending, confirm]);
@@ -83,7 +86,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes : 0;
   return <div className="export-resource-controls">
     {active && <div>
-      <span>{scope === 'project' ? '全片' : scope === 'range' ? '选段' : '单镜头'} · {modeNames[idle.mode ?? 'balanced']} · {phases[idle.phase]}</span>
+      <span>{scope === 'project' ? '全片' : scope === 'range' ? '选段' : '单镜头'} · {modeNames[idle.mode ?? 'balanced']} · {idle.phase === 'skipped' && idle.result?.reason === 'gpu-lost' ? '显卡进程退出，重启应用后重试' : phases[idle.phase]}</span>
       {working && <IconButton variant="secondary" disabled={pending}
         title={paused ? '继续准备' : '暂停准备'} aria-label={paused ? '继续准备' : '暂停准备'}
         icon={paused ? <Play size={15} /> : <Pause size={15} />} onClick={() => run({ kind: paused ? 'resume' : 'pause' })} />}
@@ -103,7 +106,8 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
         idle.pressure.state === 'recovering' ? '等待资源恢复' : idle.pressure.state === 'low-disk' ? '磁盘空间不足，暂缓后台准备' : '可用内存不足，暂缓后台准备'}
     </small>}
     {active && idle.reclaimed && <small>
-      已释放过期临时快照 {idle.reclaimed.expiredCandidates} 个 · 缓存无独占归属证明，未自动删除
+      已清理过期快照 {idle.reclaimed.expiredCandidates} 个 · {idle.reclaimed.cacheBytes
+        ? `已移除画面缓存 ${size(idle.reclaimed.cacheBytes)}` : '未自动删除缓存'}
     </small>}
     {active && idle.prediction && <small>
       相邻镜头预测 · 已复用 {idle.prediction.hitFrames} 帧 · 未获收益 {idle.prediction.unusedFrames} 帧

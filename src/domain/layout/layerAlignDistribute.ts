@@ -159,9 +159,6 @@ interface EffectiveGroup {
 const POSITION_EPSILON = 1e-4;
 const SCALE_EPSILON = 1e-5;
 
-const motionService = new LayerMotionService();
-const positionProjectService = new PositionProjectService();
-
 export function layoutActionMinimumSelection(action: LayerLayoutAction): number {
   switch (action) {
     case 'distribute-horizontal':
@@ -519,7 +516,9 @@ function applySingleLayerTransform(
     findLayerMotionGraphic(project, layer) || canAuthorLayerRootMotion(layer),
   );
   if (useMotionService) {
-    return motionService.applyTransform(
+    // Camera framing imports the read-only measurements while motion modules
+    // are still loading. Construct editing services only when writing a patch.
+    return new LayerMotionService().applyTransform(
       project,
       { shotId, layerId, timeMs, autoKey },
       patch,
@@ -572,7 +571,7 @@ function applySingleLayerTransform(
     );
   }
 
-  return positionProjectService.applyBaseBoundLayerChange(project, shotId, layerId, {
+  return new PositionProjectService().applyBaseBoundLayerChange(project, shotId, layerId, {
     x: nextX,
     y: nextY,
     scaleX: nextScaleX,
@@ -1009,7 +1008,7 @@ export function planLayerLayout(
         ? (input.standingOptions.canvasHeight ?? PROJECT_HEIGHT) *
           input.standingOptions.targetHeightRatio
         : null;
-    const standingTargetHeight =
+    const sharedTargetHeight =
       explicitTargetHeight ??
       (matchHeight
         ? referenceBoundsFromExplicit?.height ?? movableGroups[0]!.groupBounds.height
@@ -1018,6 +1017,17 @@ export function planLayerLayout(
     for (let i = 0; i < movableGroups.length; i += 1) {
       const group = movableGroups[i]!;
       const slot = slotTargets[i]!;
+      let standingTargetHeight = sharedTargetHeight;
+      if (input.standingOptions?.fitOversizedCast && explicitTargetHeight === null) {
+        const width = input.standingOptions.canvasWidth ?? PROJECT_WIDTH;
+        const room = 2 * Math.min(slot.centerX, width - slot.centerX);
+        const { width: w, height: h } = group.groupBounds;
+        const limit = Math.min(slot.groundY, w > 0 ? room * h / w : Infinity);
+        if ((sharedTargetHeight ?? h) > limit && limit > 0) {
+          // Keep some headroom for a tighter camera when a large portrait must shrink.
+          standingTargetHeight = Math.min(limit, (input.standingOptions.canvasHeight ?? PROJECT_HEIGHT) * 0.8);
+        }
+      }
       if (
         standingTargetHeight !== null &&
         Number.isFinite(standingTargetHeight) &&

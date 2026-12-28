@@ -381,6 +381,12 @@ export function registerAssetLibraryIpcHandlers(
     }
   });
 
+  ipc.handle(assetsInvoke.recognizeDialogue, async (event, payload: unknown) => {
+    assertUntrustedSenderOnly(event, dependencies.getMainWindow(), assetsInvoke.recognizeDialogue.channel);
+    const request = assetsInvoke.recognizeDialogue.request.parse(payload);
+    return assetsInvoke.recognizeDialogue.response.parse(await dependencies.assetPreviewAudioService.recognizeDialogue(request));
+  });
+
   ipc.handle(assetsInvoke.analyzeMouthPoses, async (event, payload: unknown) => {
     assertUntrustedSenderOnly(event, dependencies.getMainWindow(), assetsInvoke.analyzeMouthPoses.channel);
     const request = assetsInvoke.analyzeMouthPoses.request.parse(payload);

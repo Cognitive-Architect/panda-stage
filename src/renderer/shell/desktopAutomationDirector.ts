@@ -1,4 +1,6 @@
-import { AnimationTrackSchema } from '../../domain/models/animationCore';
+import { AnimationTrackSchema, ShotMotionSchema, type AnimationTrack } from '../../domain/models/animationCore';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { exclusiveOccurrenceTake, occurrenceTakeSource, writeOccurrenceTake } from '../../domain/services/EditorialOccurrenceTake';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { artworkReturnShotBlock } from '../../domain/services/ShotArtworkReturnService';
 import type { Project } from '../../domain/models/project';
@@ -8,7 +10,7 @@ import { effectCueFollowingAudioIds } from '../../domain/services/EffectCueServi
 import { ShotService } from '../../domain/services/ShotService';
 import {
   analyzeRehearsalSharedImpact, applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue, rehearsalChanges, rehearsalTrackIdentity,
-  rebaseRecordedArtworkInverse, rehearsalSharedSceneDependencyConflicts, type RehearsalScopeOptions,
+  rebaseRecordedArtworkInverse, rehearsalSharedSceneDependencyConflicts, type RehearsalChange, type RehearsalScopeOptions,
 } from '../../domain/services/RehearsalChanges';
 import { captureStyleOccurrence, directorStyleOccurrenceScope, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, directorSelectionKey, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt, type DirectorReviewLocation, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 
@@ -340,15 +342,77 @@ export function directorReverseGroups(receipt: DirectorReceipt): DirectorReverse
     .map(shotId => ({ shotId, kind: 'sound' as const }))];
 }
 
+// The first gaze on a layer creates a whole motion or track. A later beat
+// can add keys to it. Remove only the original keys and keep the shared seed.
+function rebaseGazeInverse(current: Project, change: RehearsalChange, scope: NonNullable<DirectorReceipt['styleChoice']>) {
+  const { path, before, after } = change;
+  if (after !== undefined || fieldOf(path[4]) !== 'shotMotion' ||
+    !(path.length === 5 || path.length === 7 && path[6] && 'track' in path[6])) return change;
+  const live = readRehearsalValue(current, path);
+  if (!live.found || !live.value || stableReceiptJson(live.value) === stableReceiptJson(before)) return change;
+  const motion = (value: unknown) => path.length === 5 ? ShotMotionSchema.safeParse(value) :
+    AnimationTrackSchema.transform(track => ({ tracks: [track] })).safeParse(value);
+  const recorded = motion(before), existing = motion(live.value);
+  if (!recorded.success || !existing.success) return change;
+  const { tracks: generated, ...basis } = recorded.data, { tracks: tracksNow, ...liveBasis } = existing.data;
+  if (stableReceiptJson(basis) !== stableReceiptJson(liveBasis)) return change;
+  const tracks: AnimationTrack[] = [];
+  const owned = new Map(generated.map(track => [rehearsalTrackIdentity(track), track]));
+  for (const track of tracksNow) {
+    const id = rehearsalTrackIdentity(track), old = owned.get(id);
+    if (!old) { tracks.push(track); continue; }
+    owned.delete(id);
+    const keys = new Map(old.keys.map(key => [key.timeMs, key]));
+    if (stableReceiptJson({ ...old, keys: [] }) !== stableReceiptJson({ ...track, keys: [] }) ||
+      stableReceiptJson(track.keys.filter(key => keys.has(key.timeMs))) !== stableReceiptJson(old.keys)) return change;
+    const extra = track.keys.filter(key => !keys.has(key.timeMs));
+    if (extra.some(key => key.timeMs >= scope.startMs && key.timeMs < scope.endMs)) return change;
+    if (extra.length) tracks.push({ ...track, keys: track.keys.filter(key => key.timeMs === 0 || !keys.has(key.timeMs)) });
+  }
+  if (owned.size || !tracks.length) return change;
+  return { ...change, before: live.value, after: path.length === 5 ? { ...liveBasis, tracks } : tracks[0] };
+}
+
+function privateReviewView(project: Project, receipt: DirectorReceipt) {
+  const scope = directorStyleOccurrenceScope(receipt);
+  const at = scope?.occurrence;
+  if (!scope || !at?.takeId || at.takeId === at.nativeTakeId) return;
+  const view = occurrenceTakeSource(project, scope.shotId, at, scope);
+  if (exclusiveOccurrenceTake(project, view) !== at.takeId || at.nativeTakeId !== view.existing?.activeId ||
+      at.sourceInMs !== view.picked.sourceInMs || at.sourceOutMs !== view.picked.sourceOutMs)
+    throw Error('本次演法已变动或被其他出场引用，保留原版。');
+  return view;
+}
+
+export function directorReviewSource(project: Project, receipt: DirectorReceipt) {
+  return privateReviewView(project, receipt)?.source ?? project;
+}
+
 export function reverseDirectorReview(current: Project, receipt: DirectorReceipt,
   groups?: readonly DirectorReverseGroup[], selection?: DirectorSelection, preserveConflicts?: true) {
   const styleScope = directorStyleOccurrenceScope(receipt);
+  const conflict = () => ({ project: current, conflicts: receipt.changes.map(change => change.path), keptConflicts: [] });
+  if (styleScope?.occurrence.takeId && styleScope.occurrence.takeId !== styleScope.occurrence.nativeTakeId) {
+    let view;
+    try { view = privateReviewView(current, receipt); } catch { return conflict(); }
+    if (!view) return conflict();
+    const result = reverseNativeReview(view.source, receipt, groups, selection, preserveConflicts);
+    if (result.conflicts.length || result.project === view.source) return { ...result, project: current };
+    const edited = result.project.shots.find(row => row.id === styleScope.shotId)!;
+    return { ...result, project: writeOccurrenceTake(current, view, edited,
+      { activeTakeId: view.existing!.activeId, takeId: styleScope.occurrence.takeId }) };
+  }
   if (styleScope) {
     const actual = captureStyleOccurrence(current, styleScope, { shotId: styleScope.shotId,
       sequenceId: styleScope.occurrence.sequenceId, occurrenceId: styleScope.occurrence.occurrenceId });
     if (!actual || Object.entries(styleScope.occurrence).some(([key, value]) => actual[key as keyof typeof actual] !== value))
-      return { project: current, conflicts: receipt.changes.map(change => change.path), keptConflicts: [] };
+      return conflict();
   }
+  return reverseNativeReview(current, receipt, groups, selection, preserveConflicts);
+}
+
+function reverseNativeReview(current: Project, receipt: DirectorReceipt,
+  groups?: readonly DirectorReverseGroup[], selection?: DirectorSelection, preserveConflicts?: true) {
   // Callers choose a recorded scope, never arbitrary inverse paths. The
   // legacy Shot-level content group stays whole; newer source selections use
   // the stored dependency groups (including linked clips and retimed keys).
@@ -411,7 +475,9 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
       return owner && artworkReturnShotBlock(current, owner) ? [change.path] : [];
     }) : [];
     if (protectedPaths.length) return { project: current, conflicts: protectedPaths, applied: [] };
-    const inverse = invertRehearsalChanges(items);
+    const style = receipt.styleChoice;
+    const inverse = invertRehearsalChanges(items).map(change => style && (style.mode === 'style-gaze' || style.mode === 'style-scene')
+      ? rebaseGazeInverse(current, change, style) : change);
     return applyRehearsalChanges(current, receipt.artworkVersions?.length
       ? inverse.map(change => rebaseRecordedArtworkInverse(current, change, receipt.artworkVersions!, inverse)) : inverse, {
       requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope,

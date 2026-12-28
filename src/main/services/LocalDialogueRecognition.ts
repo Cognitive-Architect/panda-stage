@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { HashService } from './HashService';
 import { selectedSourceVersion } from './selected-source-version';
+import { detectedSilences } from './ffmpeg-silence';
 
 const executable = 'sherpa-onnx-offline.exe';
 const model = 'model.int8.onnx';
@@ -41,7 +42,7 @@ export class LocalDialogueRecognition {
   private busy = false;
   constructor(private readonly installDirectory: string, private readonly ffmpegPath: string) {}
 
-  private async installed(deadline: number) {
+  private async installed(signal: AbortSignal) {
     const dir = await realpath(this.installDirectory);
     // Windows may expand an ordinary 8.3 alias (for example a CI TEMP
     // ancestor) without redirecting the runtime. A spelling difference alone
@@ -72,7 +73,6 @@ export class LocalDialogueRecognition {
     const actual = await readdir(dir);
     if (actual.length !== names.length + 1 || actual.some(name => name !== manifestName && !names.includes(name)))
       throw new Error('Unexpected runtime contents');
-    const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
     for (const name of names) {
       const file = path.join(dir, name);
       const stat = await lstat(file, { bigint: true });
@@ -83,18 +83,25 @@ export class LocalDialogueRecognition {
     return { dir, version: manifest.version, modelRelease: manifest.modelRelease, modelSha256: manifest.files[model]! };
   }
 
-  async recognize(root: string, asset: { relativePath: string; sha256: string }, range: { startMs: number; endMs: number }) {
+  async recognize(root: string, asset: { relativePath: string; sha256: string }, range: { startMs: number; endMs: number },
+    cancelled?: AbortSignal) {
+    if (cancelled?.aborted) return { status: 'cancelled' as const };
     if (this.busy) return { status: 'busy' as const };
     if (!Number.isSafeInteger(range.startMs) || !Number.isSafeInteger(range.endMs) || range.startMs < 0 ||
         range.endMs <= range.startMs || range.endMs - range.startMs > 30_000 ||
         !asset.relativePath.toLowerCase().endsWith('.wav')) return { status: 'unsupported-window-or-format' as const };
     this.busy = true;
     const deadline = Date.now() + 35_000;
+    const timeout = AbortSignal.timeout(35_000);
+    const signal = cancelled ? AbortSignal.any([timeout, cancelled]) : timeout;
     const remaining = () => Math.max(1, deadline - Date.now());
     let temp: string | undefined;
     try {
       let runtime: Awaited<ReturnType<LocalDialogueRecognition['installed']>>;
-      try { runtime = await this.installed(deadline); } catch { return { status: 'unavailable' as const }; }
+      try { runtime = await this.installed(signal); } catch {
+        signal.throwIfAborted();
+        return { status: 'unavailable' as const };
+      }
       const source = await resolveProjectAssetPath(root, asset.relativePath);
       if (!source) return { status: 'recording-changed' as const };
       const details = await lstat(source);
@@ -106,6 +113,7 @@ export class LocalDialogueRecognition {
         const bounded = Buffer.alloc(details.size + 1);
         let offset = 0;
         while (offset < bounded.length) {
+          signal.throwIfAborted();
           const { bytesRead } = await file.read(bounded, offset, bounded.length - offset, offset);
           if (!bytesRead) break;
           offset += bytesRead;
@@ -118,20 +126,42 @@ export class LocalDialogueRecognition {
       const input = path.join(temp, 'source.wav');
       const clip = path.join(temp, 'window.wav');
       await writeFile(input, data, { flag: 'wx', mode: 0o600 });
-      const bounded = { timeout: remaining(), maxBuffer: 1024 * 1024, windowsHide: true, cwd: temp };
-      await run(this.ffmpegPath, ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'wav',
-        '-i', input, '-ss', (range.startMs / 1000).toFixed(3), '-t', ((range.endMs - range.startMs) / 1000).toFixed(3),
-        '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', clip], bounded);
+      const bounded = { signal, timeout: remaining(), maxBuffer: 1024 * 1024, windowsHide: true, cwd: temp };
+      const decoded = await run(this.ffmpegPath, ['-nostdin', '-hide_banner', '-nostats', '-protocol_whitelist', 'file', '-f', 'wav',
+        '-ss', (range.startMs / 1000).toFixed(3), '-t', ((range.endMs - range.startMs) / 1000).toFixed(3), '-i', input,
+        '-map', '0:a:0', '-af', 'asetpts=PTS-STARTPTS,silencedetect=noise=-40dB:d=0.20',
+        '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', clip], bounded);
+      const { silenceStartsSeconds, silenceEndsSeconds } = detectedSilences(decoded.stderr);
+      const sourceMs = (seconds: number) => range.startMs + Math.round(seconds * 1000);
+      const pauses: [number, number][] = silenceStartsSeconds.length === silenceEndsSeconds.length
+        ? silenceStartsSeconds.map((start, i) => [sourceMs(start), sourceMs(silenceEndsSeconds[i]!)]) : [];
+
+      // The Windows CLI accepts a Unicode working directory but decodes argv
+      // via the active code page. Keep filenames ASCII on either volume.
+      const ascii = (value: string) => /^[\x20-\x7e]+$/u.test(value);
+      const relative = path.relative(runtime.dir, clip);
+      const inRuntime = ascii(clip) || ascii(relative);
+      const cwd = inRuntime ? runtime.dir : temp;
+      const assetPath = (name: string) => !inRuntime && ascii(runtime.dir) ? path.join(runtime.dir, name) : name;
+      if (!inRuntime && !ascii(runtime.dir)) {
+        // Both directories contain non-ASCII names, with no usable relative path.
+        for (const name of [model, tokens]) {
+          signal.throwIfAborted();
+          await copyFile(path.join(runtime.dir, name), path.join(temp, name));
+        }
+      }
       const result = await run(path.join(runtime.dir, executable), [
-        '--zipformer-ctc-model=' + path.join(runtime.dir, model), '--tokens=' + path.join(runtime.dir, tokens),
-        '--num-threads=2', '--provider=cpu', clip,
-      ], { ...bounded, timeout: remaining(), cwd: runtime.dir, env: { SystemRoot: process.env.SystemRoot,
+        '--zipformer-ctc-model=' + assetPath(model), '--tokens=' + assetPath(tokens),
+        '--num-threads=2', '--provider=cpu', inRuntime ? (ascii(clip) ? clip : relative) : path.basename(clip),
+      ], { ...bounded, timeout: remaining(), cwd, env: { SystemRoot: process.env.SystemRoot,
         PATH: path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32') } });
+      signal.throwIfAborted();
       const recognized = parseLocalRecognition(result.stdout, range.endMs - range.startMs);
       return { status: 'recognized' as const, engine: 'sherpa-onnx' as const, version: runtime.version,
         modelRelease: runtime.modelRelease, modelSha256: runtime.modelSha256,
-        text: recognized.text, tokenStarts: recognized.tokenStarts.map(row => ({ ...row, startMs: range.startMs + row.startMs })) };
+        pauses, text: recognized.text, tokenStarts: recognized.tokenStarts.map(row => ({ ...row, startMs: range.startMs + row.startMs })) };
     } catch {
+      if (cancelled?.aborted) return { status: 'cancelled' as const };
       return { status: 'failed' as const };
     } finally {
       if (temp) await rm(temp, { recursive: true, force: true }).catch(() => undefined);

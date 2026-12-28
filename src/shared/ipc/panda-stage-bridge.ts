@@ -110,6 +110,7 @@ export interface PandaStageBridge {
     onCanvasImageSourceChanges?(callback: (changes: AssetCanvasImageSourceChanges) => void): Unsubscribe;
     readAudio: ContractInvoke<typeof assetsInvoke.readAudio>;
     analyzeMouthPoses: ContractInvoke<typeof assetsInvoke.analyzeMouthPoses>;
+    recognizeDialogue: ContractInvoke<typeof assetsInvoke.recognizeDialogue>;
     /** Fire-and-forget: the channel answers with nothing. */
     cancelMouthPoseAnalysis(requestId: string): Promise<void>;
     analyzeDialogueSilence: ContractInvoke<typeof assetsInvoke.analyzeDialogueSilence>;

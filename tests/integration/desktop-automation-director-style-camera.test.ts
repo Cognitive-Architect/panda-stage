@@ -359,9 +359,10 @@ it.each([{ repeated: false, splice: false }, { repeated: true, splice: false }, 
     const scoped = { ...sourceWide, reviewOccurrence };
     if (repeated) {
       expect(run(scoped)).toMatchObject({ ok: true, data: { status: 'adoption-blocked' } });
+      expect(run(sourceWide)).toMatchObject({ ok: true, data: { status: 'adoption-blocked' } });
       expect(editor.getSnapshot()).toEqual(original);
     }
-    const confirm = repeated ? sourceWide : scoped;
+    const confirm = repeated ? { ...sourceWide, styleSourceWide: true } : scoped;
     const prepared = run(confirm, { prepareRehearsalConfirmation: true });
     expect(prepared).toMatchObject({ ok: true, data: { status: 'confirmation-draft-ready', retainedDraft: { repairReadOnly: true,
       styleReaction: { shotId: shot.id, dialogueId: lineId, clipId: sfxId, sourceExitMs: 800, segment: start.segment, inheritedStyleId: rule.id, inheritedReactionMs: 150, exceptionDelayMs: 500 } } } });

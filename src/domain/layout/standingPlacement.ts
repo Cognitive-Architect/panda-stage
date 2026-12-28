@@ -46,6 +46,8 @@ export interface StandingPlacementOptions {
    * anchoring its visible bottom to the ground line.
    */
   readonly targetHeightRatio?: number;
+  /** Fit oversized portraits to their standing slots during automatic scene creation. */
+  readonly fitOversizedCast?: boolean;
 }
 
 export interface StandingSlotTarget {

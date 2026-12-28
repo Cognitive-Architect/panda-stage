@@ -505,6 +505,17 @@ export interface ReconstructedFlaStructureNode {
   readonly worldTransform: AffineMatrix2D;
 }
 
+/** Incomplete fallback images are still referenced for deletion, but have no drawable region to copy or validate. */
+export function flaGraphicImageReference(node: FlaGraphicStructureNode) {
+  if (node.type === 'bitmap' && node.assetId !== undefined) {
+    return { field: 'assetId', id: node.assetId, drawable: true } as const;
+  }
+  if (node.type === 'opaque' && node.fallbackAssetId !== undefined) {
+    return { field: 'fallbackAssetId', id: node.fallbackAssetId, drawable: Boolean(node.fallbackScope && node.fallbackViewBox) } as const;
+  }
+  return undefined;
+}
+
 /**
  * Resolve a symbol node's authored children from `symbolDefinitions` when
  * normalized, falling back to inline `children` for legacy structures or `[]`

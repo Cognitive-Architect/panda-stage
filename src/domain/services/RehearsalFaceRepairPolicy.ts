@@ -1,6 +1,7 @@
 import type { FaceRepairScope } from '../../shared/rehearsal-repair-api';
 import type { Project } from '../models/project';
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { mapProjectTime } from '../selectors/projectTime';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { resolveLayerVisualParts } from '../selectors/visualParts';
 import { resolveExpressionVisualSource } from '../models/character';
@@ -8,7 +9,72 @@ import { editorialSequence, editorialClock, editorialView } from '../selectors/e
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 import { readImageSourceEvidence } from './PartSourceEvidenceService';
-import { artworkReturnShotBlock } from './ShotArtworkReturnService';
+import { sharedOrFinalShotBlock } from './ShotArtworkReturnService';
+
+export function faceRepairNeedsPrivateTake(project: Project, shotId: string) {
+  return !!project.shotTakes?.some(row => row.shotId === shotId) ||
+    (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shotId)).length > 1;
+}
+
+/** Locate a bounded key under the playhead. This is a request to check for
+ * a missing file, never evidence that a normal expression should be changed. */
+export function faceRepairTargetsAt(project: Project, shotId: string, timeMs: number) {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || sharedOrFinalShotBlock(project, shot)) return [];
+  const takes = project.shotTakes?.find(row => row.shotId === shotId);
+  const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.flatMap((row, i) =>
+    row.shotId !== shotId ? [] : [{ sequenceId: sequence.id, occurrenceId: row.id, takeId: row.takeId, label: sequence.name + ' · ' + (i + 1) }]));
+  const choices = occurrences.filter(row => !row.takeId || row.takeId === takes?.activeId);
+  if (!choices.length && (occurrences.length || takes)) return [];
+  const keys = shot.timelineEvents.filter(event => event.type === 'expression').sort((a, b) => a.startMs - b.startMs);
+  if (!keys.length) return [];
+  return shot.layers.flatMap(layer => {
+    const source = layer.source;
+    if (layer.locked || source.kind !== 'character') return [];
+    const actor = project.characters.find(row => row.id === source.characterId);
+    if (actor?.mode !== 'adaptive-parts' || !actor.faceBinding) return [];
+    const events = keys.filter(key => key.layerId === layer.id);
+    const nextIndex = events.findIndex(key => key.startMs > timeMs);
+    const key = events[nextIndex - 1], next = events[nextIndex];
+    if (!key || !next || key.localControllerBakeId || key.expressionId === next.expressionId ||
+        (events[nextIndex - 2]?.expressionId ?? actor.defaultExpressionId) !== next.expressionId) return [];
+    const original = actor.expressions?.find(expression => expression.id === next.expressionId);
+    const face = original && resolveExpressionVisualSource(original);
+    if (face?.kind !== 'image') return [];
+    const image = project.assets.find(asset => asset.id === face.assetId);
+    const startFrame = frameIndexForTimeMs(key.startMs, project.fps), endFrame = frameIndexForTimeMs(next.startMs, project.fps) - 1;
+    if (!image?.sha256 || startFrame < 1 || endFrame < startFrame || endFrame - startFrame >= 24 ||
+        readImageSourceEvidence(project, image.id, 'project-use').status !== 'allowed') return [];
+    const scope: FaceRepairScope = { shotId, layerId: layer.id, facePartId: actor.faceBinding.targetPartId, expressionEventId: key.id,
+      originalAssetId: image.id, originalSha256: image.sha256, range: { startFrame, endFrame },
+      tier: 'continuous', durableLocalBudget: true,
+      maxAttempts: 3, maxElapsedMs: 60_000, maxCostMinor: 0 };
+    return [{ label: layer.name, scope, choices }];
+  });
+}
+
+/** Use the actual sequence grid after a trim. A blended or retimed edit
+ * stays available as a source preview without committing the shared key. */
+export function faceRepairCaptureRange(project: Project, scope: FaceRepairScope) {
+  if (!scope.occurrence) return scope.range;
+  const { sequenceId, occurrenceId } = scope.occurrence;
+  const view = editorialView(project, sequenceId);
+  const clock = editorialClock(view);
+  const span = clock.spans.find(row => row.occurrence?.id === occurrenceId);
+  if (!span || span.shot.id !== scope.shotId || span.rate !== 1 || span.reverse || span.occurrence?.exchange?.gap) return;
+  const start = frameTimeMs(scope.range.startFrame, project.fps), end = frameTimeMs(scope.range.endFrame + 1, project.fps);
+  if (frameTimeMs(scope.range.startFrame - 1, project.fps) < span.sourceInMs || end >= span.sourceOutMs) return;
+  const index = (ms: number) => exportFrameIndexAtOrAfter(span.startMs + ms - span.sourceInMs, project.fps);
+  const first = index(start), after = index(end);
+  if (first < 1 || after <= first || after - first > 24) return;
+  for (let frame = first - 1; frame <= after; frame++) {
+    const time = exportFrameTimeMs(frame, project.fps);
+    const position = mapProjectTime(view, time);
+    if (time >= clock.durationMs || position.transition || position.occurrenceId !== occurrenceId ||
+        (position.shotLocalTimeMs >= start && position.shotLocalTimeMs < end) !== (frame >= first && frame < after)) return;
+  }
+  return { startFrame: first, endFrame: after - 1 };
+}
 
 /** A missing managed expression is not interchangeable with an intentional
  * disappearance. The real neighboring native part and explicitly approved
@@ -20,11 +86,11 @@ export function planRehearsalFaceRepair(project: Project, scope: FaceRepairScope
   const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
   const character = project.characters.find(row => row.id === characterId);
   if (!shot || !layer || layer.locked || !character || character.mode !== 'adaptive-parts' ||
-      character.faceBinding?.targetPartId !== scope.facePartId || artworkReturnShotBlock(project, shot))
+      character.faceBinding?.targetPartId !== scope.facePartId || sharedOrFinalShotBlock(project, shot))
     throw new Error('请选择原生未锁定脸部及可独立编辑的镜头。');
   const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id));
-  if (occurrences.length > 1 || project.shotTakes?.some(row => row.shotId === shot.id))
-    throw new Error('此镜头含独立演法或重复出镜；先隔离原场次，避免修改其他出镜。');
+  const takes = project.shotTakes?.find(row => row.shotId === shot.id);
+  if (takes && !scope.occurrence) throw new Error('有独立演法时须指定使用原版的出镜。');
   if (Boolean(occurrences.length) !== Boolean(scope.occurrence)) throw new Error('须明确唯一原出镜身份。');
   const key = shot.timelineEvents.find(row => row.type === 'expression' && row.id === scope.expressionEventId);
   if (!key || key.type !== 'expression' || key.layerId !== layer.id || key.localControllerBakeId ||
@@ -40,10 +106,17 @@ export function planRehearsalFaceRepair(project: Project, scope: FaceRepairScope
       scope.protectedRanges?.some(range => first <= range.endFrame && after > range.startFrame))
     throw new Error('故障须是有完整邻帧且不跨保护区的确定有界表情段。');
   if (scope.occurrence) {
+    if (shot.reviewMarks?.some(mark => mark.intentionalOcclusion?.some(({ authoring, retainedPicture, frames }) =>
+      (authoring.target.layerId === layer.id || retainedPicture?.subjectLayerId === layer.id) &&
+      authoring.occurrence.sequenceId === scope.occurrence?.sequenceId &&
+      authoring.occurrence.occurrenceId === scope.occurrence?.occurrenceId &&
+      frames.some(({ frame }) => first <= frame && frame < after))))
+      throw new Error('已标明故意遮挡的片段不能自动恢复原脸。');
     const { sequenceId, occurrenceId } = scope.occurrence;
     const span = editorialSequence(project, sequenceId) && editorialClock(editorialView(project, sequenceId)).spans
       .find(row => row.occurrence?.id === occurrenceId);
-    if (!span || span.shot.id !== shot.id || frameTimeMs(first-1, project.fps) < span.sourceInMs ||
+    if (!span || span.shot.id !== shot.id || span.occurrence?.takeId && span.occurrence.takeId !== takes?.activeId ||
+        frameTimeMs(first-1, project.fps) < span.sourceInMs ||
         nextKey.startMs >= span.sourceOutMs) throw new Error('原出镜及其邻帧已变化。');
   }
   const missingExpression = character.expressions?.find(row => row.id === key.expressionId);

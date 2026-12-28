@@ -87,6 +87,7 @@ it('reuses a published PNG raster in a new formal MP4 while delivering all CFR s
     let captures = 0;
     let projectLoads = 0;
     const renderer: FrameRenderer = {
+      visualCacheIdentity: 'fixture-formal-video-png',
       loadProbe: async () => { throw new Error('Expected formal export'); },
       loadFormal: async ({ jobId }) => { projectLoads++; return { jobId, acknowledged: true }; },
       renderFrame: async request => { captures++; return { ...request, width, height, pngBytes }; },

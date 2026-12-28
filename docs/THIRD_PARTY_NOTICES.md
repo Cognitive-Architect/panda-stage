@@ -370,3 +370,13 @@ and runtime are shipped together as trusted application resources; do not
 accept a manifest from a project or Renderer. Until these release artifacts
 are approved and staged the recognizer is unavailable; no download or
 network fallback occurs.
+
+Local verification used the publisher's [v1.13.8 Windows x64 shared MD CPU
+build without TTS](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8)
+([Apache-2.0](https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.8/LICENSE)),
+the model release above including its bundled tokens.txt, and its sample speech.
+The byte order for comparing Zipformer token pieces with the recognized text
+follows the [sherpa-onnx byte alphabet generator](https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.8/scripts/bbpe/generate_bbpe_table.py).
+The runtime archive includes [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)
+(MIT). These test files remain outside the repository and the application package.
+Testing this combination does not provision a distributable runtime.

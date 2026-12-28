@@ -1,6 +1,7 @@
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
 import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
+import { detectedSilences } from './ffmpeg-silence';
 import type { ReviewWork } from '../../shared/export-review';
 import { inspectDeliveryAudioWindow, processDelivery } from './delivery-review';
 import type { DeliveryAudioWindow } from '../../shared/series-delivery-api';
@@ -1915,14 +1916,7 @@ export class FFmpegAdapter {
       );
     }
     const stderr = technicalTail(result.stderr);
-    const silenceStartsSeconds = Array.from(
-      result.stderr.matchAll(/silence_start:\s*([0-9]+(?:\.[0-9]+)?)/giu),
-      (match) => Number(match[1]),
-    );
-    const silenceEndsSeconds = Array.from(
-      result.stderr.matchAll(/silence_end:\s*([0-9]+(?:\.[0-9]+)?)/giu),
-      (match) => Number(match[1]),
-    );
+    const { silenceStartsSeconds, silenceEndsSeconds } = detectedSilences(result.stderr);
     const hasLeadingSilence =
       (silenceStartsSeconds[0] ?? Number.POSITIVE_INFINITY) <= 0.001 &&
       Number.isFinite(silenceEndsSeconds[0]);

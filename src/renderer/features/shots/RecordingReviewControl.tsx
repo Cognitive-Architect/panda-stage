@@ -5,7 +5,8 @@ import { RecordingReviewRowSchema } from '../../../domain/models/genesisScriptSo
 import { prepareRecordingDecision, recordingDecision, reviewDialogueRecording } from '../../shell/desktopAutomationRecordingReview';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { verifyCurrentAudioPins } from '../../shell/desktopAutomationDialogueSplice';
-import { inspectDialogueAlignment } from '../../shell/desktopAutomationDialogueAlignment';
+import { inspectDialogueAlignment } from '../../../shared/dialogue-alignment';
+import { localDialogueFailure } from '../../../shared/local-dialogue-timing';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 
 const REVIEW_STATUS: Record<string, string> = {
@@ -37,25 +38,28 @@ export function RecordingReviewControl({ snapshot, source, disabled }: {
   const [attested, setAttested] = useState(false);
   const [preview, setPreview] = useState<{ snapshot: EditorProjectSnapshot; input: Parameters<typeof prepareRecordingDecision>[1] }>();
   const request = useRef<string | undefined>(undefined);
+  const localRequest = useRef<string | undefined>(undefined);
+  const [recognizing, setRecognizing] = useState(false);
   const instance = editorProjectStore.getProjectInstanceId();
   const selected = source.shots.find(row => row.shotId === shotId);
   const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && !!row.sha256 && !!row.durationMs);
   const asset = assets.find(row => row.id === assetId);
   const receipt = recordingDecision(snapshot.project, source.id, shotId, dialogueId);
-  const invalidate = () => {
-    // Every source/form change revokes a pending candidate read as well as
-    // a shown preview. An uncancellable native read may settle, but cannot
-    // populate a newly selected row.
+  const cancelRequest = () => {
     const id = request.current;
-    if (id) {
-      request.current = undefined; setBusy(false);
+    request.current = undefined;
+    if (id && id === localRequest.current) {
+      localRequest.current = undefined;
+      void window.pandaStage?.assets?.recognizeDialogue?.({ kind: 'cancel', requestId: id }).catch(() => undefined);
+    } else if (id) {
       void window.pandaStage?.assets?.cancelMouthPoseAnalysis?.(id)?.catch(() => undefined);
     }
+  };
+  const invalidate = () => {
+    cancelRequest(); setBusy(false); setRecognizing(false);
     setPreview(undefined); setAudition(false); setAuditionOpened(false); setAttested(false); setError('');
   };
-  useEffect(() => { setBusy(false); return () => { const id = request.current; request.current = undefined;
-    if (id) void window.pandaStage?.assets?.cancelMouthPoseAnalysis?.(id)?.catch(() => undefined);
-  }; }, [snapshot, disabled, instance]);
+  useEffect(() => { setBusy(false); setRecognizing(false); return cancelRequest; }, [snapshot, disabled, instance]);
   const ready = preview?.snapshot === snapshot ? preview : undefined;
   let review: ReturnType<typeof reviewDialogueRecording>['rows'][number] | undefined;
   if (ready) review = reviewDialogueRecording(snapshot.project, { ...ready.input, rows: [ready.input.row] }).rows[0];
@@ -66,13 +70,22 @@ export function RecordingReviewControl({ snapshot, source, disabled }: {
     const live = () => request.current === id && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance;
     try {
       const dialogue = selected?.dialogues.find(row => row.dialogueId === dialogueId);
-      if (!dialogue || !asset || !srt.trim() || srt.length > 128_000) throw Error('先选择原稿对白、录音及 SRT 时间表。');
+      if (!dialogue || !asset?.sha256 || srt.length > 128_000) throw Error('先选择原稿对白和录音。');
       const offset = episodeStart.trim() ? Number(episodeStart) : NaN;
       if (!Number.isSafeInteger(offset) || offset < 0) throw Error('请输入录音整集起点。');
+      if (!srt.trim()) { setRecognizing(true); localRequest.current = id; }
+      const local = srt.trim() ? undefined : await window.pandaStage.assets.recognizeDialogue({
+        kind: 'recognize', requestId: id, projectRoot: snapshot.projectRoot, projectId: snapshot.project.id,
+        revision: snapshot.revision, instanceId: instance, assetId: asset.id, sha256: asset.sha256,
+        shotId, recordingEpisodeStartMs: offset,
+      });
+      if (!live()) return;
+      if (local && local.status !== 'recognized') throw Error(localDialogueFailure[local.status]);
       const result = inspectDialogueAlignment(snapshot.project, {
         shotId, scriptSourceId: source.id, recordingAssetId: asset.id,
-        recordingEpisodeStartMs: offset, lines: [{ ordinal: 1, dialogueId, text: dialogue.text }], timing: { kind: 'srt', text: srt },
-      });
+        recordingEpisodeStartMs: offset, lines: [{ ordinal: 1, dialogueId, text: dialogue.text }],
+        timing: local ? { kind: 'local-asr' } : { kind: 'srt', text: srt },
+      }, local);
       const candidate = result.rows[0]?.recordingReviewCandidate?.row.heard;
       if (!candidate) throw Error('未找到唯一完整且未确认的精确文本时间范围，保留手工校对。');
       await verifyCurrentAudioPins(snapshot, [{ assetId: asset.id, sha256: asset.sha256 }], window.pandaStage.assets, live);
@@ -80,7 +93,11 @@ export function RecordingReviewControl({ snapshot, source, disabled }: {
       setHeardText(candidate.text); setStart(String(candidate.sourceStartMs)); setEnd(String(candidate.sourceEndMs));
       setSpeaker(''); setMeaning('uncertain'); setBasis(''); setMissing(false);
     } catch (failure) { if (live()) setError(failure instanceof Error ? failure.message : '未生成时间候选。'); }
-    finally { if (request.current === id) { request.current = undefined; setBusy(false); } }
+    finally {
+      if (request.current === id) {
+        request.current = localRequest.current = undefined; setBusy(false); setRecognizing(false);
+      }
+    }
   }
   function inspect() {
     try {
@@ -114,7 +131,6 @@ export function RecordingReviewControl({ snapshot, source, disabled }: {
   }
   const frozen = disabled || busy;
   return <details><summary>按实录逐句校对</summary>
-    <p>手工提供实录和时间表，不自动识别说话人或判断语义。</p>
     <label>镜头<select value={shotId} disabled={frozen} onChange={event => { setShotId(event.target.value); setDialogueId(''); invalidate(); }}>
       <option value="">选择镜头</option>{source.shots.map(row => <option key={row.shotId} value={row.shotId}>{row.name}</option>)}
     </select></label>
@@ -128,7 +144,9 @@ export function RecordingReviewControl({ snapshot, source, disabled }: {
     </select></label>
     <label>录音整集起点（ms）<input type="number" min={0} value={episodeStart} disabled={frozen} onChange={event => { setEpisodeStart(event.target.value); invalidate(); }} /></label>
     <label>可选 SRT 时间表<textarea value={srt} maxLength={128_000} disabled={frozen} onChange={event => { setSrt(event.target.value); invalidate(); }} /></label>
-    <button type="button" disabled={frozen || !dialogueId || !assetId || !srt.trim()} onClick={() => void suggestTime()}>提取本句时间候选（需试听确认）</button>
+    {recognizing ? <button type="button" onClick={invalidate}>取消识别</button> :
+      <button type="button" disabled={frozen || !dialogueId || !assetId || receipt?.decision === 'accepted'}
+        onClick={() => void suggestTime()}>{srt.trim() ? '提取本句时间候选（需试听确认）' : '本机识别本句'}</button>}
     <label><input type="checkbox" checked={missing} disabled={frozen} onChange={event => { setMissing(event.target.checked); invalidate(); }} />整句遗漏</label>
     {!missing && <>
       <label>实录文本<input value={heardText} disabled={frozen} onChange={event => { setHeardText(event.target.value); invalidate(); }} /></label>

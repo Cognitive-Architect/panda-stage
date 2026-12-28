@@ -22,11 +22,15 @@ import { resolveProjectAssetPath } from './project-asset-path';
 
 import { MOUTH_POSE_SAMPLE_RATE, MouthPoseAnalysisRequestSchema, type MouthPoseAnalysisResponse } from '../../shared/mouth-pose-analysis-api';
 import { analyzeMouthPosePcm } from './analyze-mouth-pose-pcm';
+import { locateDialogueRecording } from '../../shared/dialogue-alignment';
+import { LocalDialogueRequestSchema, type LocalDialogueResponse } from '../../shared/local-dialogue-timing';
+import type { LocalDialogueRecognition } from './LocalDialogueRecognition';
 
 export interface AssetPreviewAudioServiceOptions {
   getCurrentProjectSnapshot: (
     projectRoot: string,
-  ) => { project: Project } | null;
+  ) => { project: Project; revision?: number; openInstanceId?: number } | null;
+  localDialogueRecognition?: Pick<LocalDialogueRecognition, 'recognize'>;
   inspectionService?: MediaInspectionService;
   /** Reuse only a successful hash check for the same immutable project/file identity. */
   enableValidatedHashIndex?: boolean;
@@ -52,9 +56,9 @@ const MAX_BRIDGED_SOUND_MS = 40;
  * signature and a byte limit; no filesystem path or raw error crosses IPC.
  */
 export class AssetPreviewAudioService {
-  private readonly getCurrentProjectSnapshot: (
-    projectRoot: string,
-  ) => { project: Project } | null;
+  private readonly getCurrentProjectSnapshot: AssetPreviewAudioServiceOptions['getCurrentProjectSnapshot'];
+  private readonly recognition: AssetPreviewAudioServiceOptions['localDialogueRecognition'];
+  private activeRecognition?: { requestId: string; controller: AbortController };
   private readonly inspectionService: MediaInspectionService;
   private readonly enableValidatedHashIndex: boolean;
   private readonly validatedHashes = new Map<string, string>();
@@ -72,6 +76,7 @@ export class AssetPreviewAudioService {
 
   constructor(options: AssetPreviewAudioServiceOptions) {
     this.getCurrentProjectSnapshot = options.getCurrentProjectSnapshot;
+    this.recognition = options.localDialogueRecognition;
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
     this.enableValidatedHashIndex = options.enableValidatedHashIndex ?? false;
@@ -118,6 +123,40 @@ export class AssetPreviewAudioService {
     const result = DialogueSilenceIntervalsSchema.safeParse(purpose ? joined :
       joined.filter(([start, end]) => end - start >= MIN_DIALOGUE_PAUSE_MS));
     return result.success ? result.data : null;
+  }
+
+  async recognizeDialogue(raw: unknown): Promise<LocalDialogueResponse> {
+    const request = LocalDialogueRequestSchema.parse(raw);
+    if (request.kind === 'cancel') {
+      if (request.requestId === this.activeRecognition?.requestId) this.activeRecognition.controller.abort();
+      return { status: 'cancelled' };
+    }
+    if (!this.recognition) return { status: 'unavailable' };
+    if (this.activeRecognition) return { status: 'busy' };
+    const { requestId, assetId, projectRoot, sha256 } = request;
+    const current = () => {
+      const snapshot = this.getCurrentProjectSnapshot(projectRoot);
+      return snapshot?.project.id === request.projectId && snapshot.revision === request.revision &&
+        snapshot.openInstanceId === request.instanceId ? snapshot.project : undefined;
+    };
+    const project = current();
+    if (!project) return { status: 'recording-changed' };
+    const controller = new AbortController();
+    this.activeRecognition = { requestId, controller };
+    try {
+      const { asset, startMs, endMs } = locateDialogueRecording(project, { ...request, recordingAssetId: assetId });
+      if (sha256 !== asset.sha256) return { status: 'recording-changed' };
+      const result = await this.recognition.recognize(projectRoot, { relativePath: asset.relativePath, sha256 },
+        { startMs, endMs }, controller.signal);
+      if (result.status === 'recognized') {
+        if (!current() || !(await this.read({ projectRoot, assetId, sha256 })).ok || !current()) return { status: 'recording-changed' };
+      }
+      return controller.signal.aborted ? { status: 'cancelled' } : result;
+    } catch {
+      return controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed' };
+    } finally {
+      this.activeRecognition = undefined;
+    }
   }
 
   cancelMouthPoseAnalysis(requestId: string): void {

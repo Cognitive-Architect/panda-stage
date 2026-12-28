@@ -30,7 +30,7 @@ import type { AssemblyHandRepairOperationGuardSchema } from '../../shared/series
 import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, isMixedSequenceStep, mixedTargetKeys, sequenceKeyOutput } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
-import { assertEditorialReviewRange, captureDirectorReviewLocations, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, captureDirectorReviewLocations, isolateEditorialOccurrenceShot, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { validRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -38,12 +38,13 @@ import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planGazeFollow } from '../../domain/services/GazeFollowService';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
-import type { DirectorStyleGazeReceipt, DirectorStyleReactionReceipt, IntentNote } from '../../shared/director-intent-rehearsal-api';
+import { gazeLocation, type DirectorStyleGazeReceipt, type DirectorStyleReactionReceipt, type IntentNote } from '../../shared/director-intent-rehearsal-api';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { artworkReturnShotBlock, groupArtworkReturnMatches, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
-import { planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
+import { faceRepairCaptureRange, faceRepairNeedsPrivateTake, planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
+import { faceRepairComparison } from '../../shared/desktop-automation-rehearsal-api';
 import type { MainRepairBudget, RehearsalRepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
@@ -51,8 +52,9 @@ import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehe
 import { ProjectSchema } from '../../domain';
 import { type RetainedBatchScreening, BatchScreeningCheckpointSchema, ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
-import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections, reverseDirectorReview } from './desktopAutomationDirector';
-import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, type DirectorReceipt, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
+import { directorReviewSource, nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections, reverseDirectorReview } from './desktopAutomationDirector';
+import { exclusiveOccurrenceTake, occurrenceTakeSource, writeOccurrenceTake, type OccurrenceTakeTarget } from '../../domain/services/EditorialOccurrenceTake';
+import { captureStyleOccurrence, needsExplicitStyleScope, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, type DirectorReceipt, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -121,7 +123,9 @@ type SequencePlan = {
   candidateId?: string;
   inputCost: number;
 };
+type StyleSwitch = { previousReviewId: string; free: Project; keptChannel?: 'sound' | 'gaze' };
 type Set = {
+  privateStyle?: OccurrenceTakeTarget;
   assetReplacement?: true;
   occurrenceKey?: { input: OccurrenceKeyReworkInput; review?: { revision: number; source: Project;
     plan: Extract<ReturnType<typeof planOccurrenceKeyRework>, { status: 'ready' }>; viewed: boolean; returned?: boolean };
@@ -160,7 +164,7 @@ type Set = {
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleCameraTimeMs?: number; styleRuleId?: string; cameraSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['cameraSwitch']>; soundSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['soundSwitch']>; replacedStyleOccurrence?: NonNullable<DirectorReceipt['styleChoice']>['occurrence']; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleCameraTimeMs?: number; styleRuleId?: string; cameraSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['cameraSwitch']>; soundSwitch?: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['soundSwitch']>; styleSwitch?: StyleSwitch; replacedStyleOccurrence?: NonNullable<DirectorReceipt['styleChoice']>['occurrence']; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -1771,8 +1775,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     if (action.kind === 'intent-start' || action.kind === 'style-camera-start' || action.kind === 'style-sound-start' || action.kind === 'style-gaze-start' || action.kind === 'style-scene-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
-      const base = editor.current.project;
       const style = action.kind !== 'intent-start';
+      const privateStyle = style && action.privateOccurrence;
+      const range = !style ? undefined : action.kind === 'style-camera-start' ? { startMs: action.timeMs, endMs: action.timeMs }
+        : action.kind === 'style-scene-start' ? action.gaze.segment : action.segment;
+      const original = privateStyle ? occurrenceTakeSource(editor.current.project, action.shotId, privateStyle, range).source : editor.current.project;
+      if (style && action.replaceReviewId) {
+        const at = editor.directorReceipt?.styleChoice?.occurrence;
+        const previousPrivate = at?.takeId && at.takeId !== at.nativeTakeId ? at : undefined;
+        if (privateStyle ? !previousPrivate || previousPrivate.sequenceId !== privateStyle.sequenceId ||
+          previousPrivate.occurrenceId !== privateStyle.occurrenceId || previousPrivate.takeId !== privateStyle.takeId : previousPrivate)
+          throw Error('请选择旧风格的确切出场和演法。');
+      }
+      let base = original;
       let styleGaze: DirectorStyleGazeReceipt | undefined;
       let styleReaction: DirectorStyleReactionReceipt | undefined;
       let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
@@ -1780,6 +1795,57 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       let cameraSwitch: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['cameraSwitch']> | undefined;
       let soundSwitch: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['soundSwitch']> | undefined;
       let replacedStyleOccurrence: NonNullable<DirectorReceipt['styleChoice']>['occurrence'];
+      let styleSwitch: StyleSwitch | undefined;
+      if ((action.kind === 'style-gaze-start' || action.kind === 'style-scene-start') && action.replaceReviewId) {
+        const previous = editor.directorReceipt, choice = previous?.styleChoice;
+        const scene = action.kind === 'style-scene-start', gaze = scene ? action.gaze : action;
+        const location = choice?.soundLocation;
+        if (!previous || previous.id !== action.replaceReviewId || !choice || choice.shotId !== action.shotId ||
+          choice.mode !== (scene ? 'style-scene' : 'style-gaze') || choice.startMs !== gaze.segment.startMs ||
+          choice.endMs !== gaze.segment.endMs || !choice.gazeLocation ||
+          stableReceiptJson(choice.gazeLocation) !== stableReceiptJson(gazeLocation(gaze)) ||
+          (location && (!scene || location.clipId !== action.sound.clipId || location.anchorDialogueId !== action.sound.dialogueId)))
+          throw Error('旧风格与原戏段、目光对象或反应声不匹配。');
+        const kept = new Set<'sound' | 'gaze'>();
+        if (location && !sameSoundSource(original, action.shotId, location)) kept.add('sound');
+        if (previous.styleSwitch?.keptChannel) kept.add(previous.styleSwitch.keptChannel);
+        const channel = (path: RehearsalChange['path']) =>
+          path[2] && 'field' in path[2] && path[2].field === 'audioClips' ? 'sound' : 'gaze';
+        // Check the last transaction too. Returning to free has no owned
+        // delta, but a later hand edit must still win over that old review.
+        const reverse = (receipt: DirectorReceipt) => {
+          // Ordinary undo is idempotent. A manual return to the old value
+          // instead means this style no longer owns that channel.
+          for (const { path, before } of receipt.changes) {
+            const live = readRehearsalValue(original, path);
+            if (live.found && (live.value === before || live.value !== undefined && before !== undefined &&
+                stableReceiptJson(live.value) === stableReceiptJson(before))) kept.add(channel(path));
+          }
+          if (kept.size && (!scene || kept.size > 1)) throw Error('旧风格已有手修或依据变化，保留当前表演。');
+          const changes = receipt.changes.filter(change => !kept.has(channel(change.path)));
+          if (!changes.length) return original;
+          const result = reverseDirectorReview(editor.current.project, { ...receipt, changes, sourceSelectionIds: undefined }, undefined, undefined, true);
+          if (result.conflicts.length) throw Error('旧风格依据已变化，保留当前表演。');
+          for (const path of result.keptConflicts) kept.add(channel(path));
+          if (kept.size && (!scene || kept.size > 1)) throw Error('旧风格已有手修或依据变化，保留当前表演。');
+          return directorReviewSource(result.project, receipt);
+        };
+        base = reverse(previous);
+        if (previous.styleSwitch) base = reverse({ ...previous, changes: previous.styleSwitch.owned });
+        styleSwitch = { previousReviewId: previous.id, free: base, keptChannel: [...kept][0] };
+        replacedStyleOccurrence = choice.occurrence;
+      }
+      function sameSoundSource(project: Project, shotId: string, location: NonNullable<NonNullable<DirectorReceipt['styleChoice']>['soundLocation']>) {
+        const shot = project.shots.find(row => row.id === shotId);
+        const line = shot?.dialogues.find(row => row.id === location.anchorDialogueId);
+        const clip = shot?.audioClips.find(row => row.id === location.clipId);
+        if (!shot || !line || !clip || clip.assetId !== location.assetId || location.offsetMs !== clip.offsetMs ||
+            line.audioClipId !== location.anchorVoiceClipId) return false;
+        const parts = resolveDialogueVoiceParts(shot, line, id => project.assets.find(row => row.id === id));
+        return stableReceiptJson(location.anchorVoiceParts) === stableReceiptJson(parts.map(part => ({
+          clipId: part.clip.id, assetId: part.asset.id, name: part.clip.name, startMs: part.startMs, endMs: part.endMs, offsetMs: part.clip.offsetMs,
+        })));
+      }
       function soundTrial(action: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>, replaceReviewId?: string) {
         const shot = base.shots.find(row => row.id === action.shotId);
         if (!shot || shot.sharedSceneLink) throw Error('请选择独立可编辑镜头。');
@@ -1812,19 +1878,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ]));
           const start = owned('startMs'), end = owned('endMs');
           const uses = (base.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id));
-          const voiceParts = voices.map(part => ({ clipId: part.clip.id, assetId: part.asset.id, name: part.clip.name,
-            startMs: part.startMs, endMs: part.endMs, offsetMs: part.clip.offsetMs }));
           if (!prior || prior.id !== replaceReviewId || choice?.mode !== 'style-sound' ||
               choice.shotId !== shot.id || choice.startMs !== segment.startMs || choice.endMs !== segment.endMs ||
-              !location || location.clipId !== clip.id || location.assetId !== clip.assetId || location.anchorDialogueId !== line.id ||
-              location.anchorVoiceClipId !== line.audioClipId || location.offsetMs !== clip.offsetMs ||
-              stableReceiptJson(location.anchorVoiceParts) !== stableReceiptJson(voiceParts) ||
+              !location || location.clipId !== clip.id || location.anchorDialogueId !== line.id || !sameSoundSource(base, shot.id, location) ||
               prior.changes.length !== 2 || typeof start?.before !== 'number' || typeof start.after !== 'number' ||
               typeof end?.before !== 'number' || typeof end.after !== 'number' ||
               end.before - start.before !== duration || end.after - start.after !== duration ||
               uses.length > 1 || base.shotTakes?.some(set => set.shotId === shot.id))
             throw Error('旧反应声只支持确切的独立音效和原录音依据；私有或重复出镜保持不动。');
-          const reversed = reverseDirectorReview(base, prior, undefined, undefined, true);
+          const reversed = reverseDirectorReview(editor.current.project, prior, undefined, undefined, true);
           if (reversed.conflicts.length || reversed.keptConflicts.length || start.after !== clip.startMs ||
               end.after !== clip.endMs || location.startMs !== clip.startMs || location.endMs !== clip.endMs)
             throw Error('反应声时点已有后手修或旧依据已变化，保留手修，不切换。');
@@ -1833,10 +1895,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           replacedStyleOccurrence = choice.occurrence;
         }
         const clocks = [freeStartMs, inherited, exception];
-        if (segment.endMs > shot.durationMs || sourceExitMs < segment.startMs || sourceExitMs >= segment.endMs ||
-            new Set(clocks).size !== 3 || clocks.some(time => time < segment.startMs || time + duration > segment.endMs))
+        if (styleSwitch?.keptChannel !== 'sound' && (segment.endMs > shot.durationMs || sourceExitMs < segment.startMs || sourceExitMs >= segment.endMs ||
+            new Set(clocks).size !== 3 || clocks.some(time => time < segment.startMs || time + duration > segment.endMs)))
           throw Error('三版反应声必须各不相同且完整落在所选戏段内。');
         const trial = (title: string, time: number) => {
+          if (styleSwitch?.keptChannel === 'sound') return { title, project: base };
           const project = editor.edit(base, { name: 'audio.edit', shotId: shot.id, clipId: clip.id, edit: { kind: 'move', startMs: time } });
           const desired = { ...shot, audioClips: shot.audioClips.map(row => row.id === clip.id ? { ...row, startMs: time, endMs: time + duration } : row) };
           const changes = rehearsalChanges(base, project, [shot.id]);
@@ -1868,6 +1931,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             frames.some(frame => frame < 1 || frameTimeMs(frame - 1) < action.segment.startMs || frameTimeMs(frame + action.holdFrames) >= action.segment.endMs))
           throw Error('两种目光节拍、保护帧及恢复帧必须完整落在所选戏段内，且落在不同帧。');
         const trial = (title: string, frame: number) => {
+          if (styleSwitch?.keptChannel === 'gaze') return { title, project: base };
           const planned = planGazeFollow(base, shot.id, { layerId: action.layerId, targetLayerId: action.targetLayerId,
             originPartId: action.originPartId, headPartIds: action.headPartIds, eyePartIds: action.eyePartIds,
             headStartFrame: frame, endFrame: frame + action.holdFrames, leadFrames: 0, eyeTravel: action.eyeTravel,
@@ -1909,7 +1973,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               uses.length > 1 || base.shotTakes?.some(set => set.shotId === shot.id)) {
             return { ok: false, code: 'INVALID_REQUEST', message: '旧风格只能切换确切的独立机位关键帧；私有或重复出镜保持不动。' };
           }
-          const reversed = reverseDirectorReview(base, prior, undefined, undefined, true);
+          const reversed = reverseDirectorReview(editor.current.project, prior, undefined, undefined, true);
           if (reversed.conflicts.length || reversed.keptConflicts.length || key.zoom !== owned.after) {
             return { ok: false, code: 'REVISION_CONFLICT', message: '该倍率已有后手修或旧风格依据已变化，保留手修，不切换。' };
           }
@@ -1946,8 +2010,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         styleReaction = row.receipt; styleGoal = row.goal;
         draft = { trials: [row.original, row.inherited, row.exception], skipped: [] };
       } else if (action.kind === 'style-gaze-start') {
-        const { kind: _kind, expectedRevision: _revision, ...input } = action;
-        void _kind; void _revision;
+        const { kind: _kind, expectedRevision: _revision, replaceReviewId: _review, privateOccurrence: _at, ...input } = action;
+        void _kind; void _revision; void _review; void _at;
         const row = gazeTrial(input);
         styleGaze = row.receipt; styleGoal = row.goal;
         draft = { trials: [row.original, row.inherited, row.exception], skipped: [] };
@@ -1963,7 +2027,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               stableReceiptJson(exact(changes))) throw Error('声画变量不能安全合并，请分别试演。');
           return { title, project: combined.project };
         };
-        draft = { trials: [{ title: '自由 · 全不要，保留原表演', project: base },
+        const remaining = styleSwitch?.keptChannel === 'sound' ? gaze : styleSwitch?.keptChannel === 'gaze' ? sound : undefined;
+        draft = { trials: remaining ? [remaining.original, remaining.inherited, remaining.exception] : [
+          { title: '自由 · 全不要，保留原表演', project: base },
           both('继承 · 目光与反应声', gaze.inherited.project, sound.inherited.project),
           both('破例 · 只改反应声节拍，保留继承目光', gaze.inherited.project, sound.exception.project),
           { title: '局部采用 · 只留继承目光', project: gaze.inherited.project },
@@ -1971,12 +2037,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           both('破例 · 只改目光节拍，保留继承反应声', gaze.exception.project, sound.inherited.project),
         ], skipped: [] };
       } else draft = planDirectorIntentTrials(base, action);
-      const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
+      const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base: original, revision: editor.current.revision,
+        ...(privateStyle && { privateStyle }),
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
           ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : action.kind === 'style-scene-start' ? 'style-scene' as const : 'style-camera' as const } : {}),
           ...(action.kind === 'style-camera-start' && { styleCameraTimeMs: action.timeMs, styleRuleId: action.inheritedStyleId }),
           ...(cameraSwitch && { cameraSwitch, replacedStyleOccurrence }),
           ...(soundSwitch && { soundSwitch, replacedStyleOccurrence }),
+          ...(styleSwitch && { styleSwitch, replacedStyleOccurrence }),
           ...(styleReaction && { styleReaction }), ...(styleGaze && { styleGaze }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
@@ -1986,6 +2054,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       });
       sets.set(set.id, set);
       return result({ setId: set.id, revision: set.revision, candidates, blind: true, countUnavailable: draft.skipped.length,
+        ...(styleSwitch?.keptChannel && { keptStyleChannel: styleSwitch.keptChannel }),
         ...((styleReaction || styleGaze) && { comparisonStatus: (styleReaction?.comparison || styleGaze?.comparison) ? 'requested-not-verified' : 'local-only' }) });
     }
 
@@ -3089,7 +3158,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const retained = basis !== undefined ? set.batch.measurement : undefined;
       const maxNewMeasurements = ranking?.maxNewMeasurements ?? MAX_GRID_CANDIDATES;
       let newMeasurements = 0, reusedMeasurements = 0;
-      let stopReason: 'measurement-count' | 'measurement-time' | 'sufficient-benefit' | undefined;
+      let stopReason: RetainedBatchScreening['measurement']['stopReason'];
+      let bestError = Infinity, withoutImprovement = 0;
       const measurementStarted = performance.now();
       const remainingIds: string[] = [];
       const limit = action.limit ?? 5;
@@ -3157,10 +3227,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               reusedMeasurements++;
               score = weightRehearsalBatchMeasurement(cached.value, ranking);
             } else {
-              const reason = newMeasurements >= maxNewMeasurements ? 'measurement-count' :
+              const reason: typeof stopReason = stopReason ?? (newMeasurements >= maxNewMeasurements ? 'measurement-count' :
                 ranking.maxMeasurementMs !== undefined && performance.now() - measurementStarted >= ranking.maxMeasurementMs ? 'measurement-time' :
                 ranking.stopAtError !== undefined && ranked.filter(item => item.error !== undefined && item.error <= ranking.stopAtError!).length >= limit ?
-                  'sufficient-benefit' : undefined;
+                  'sufficient-benefit' :
+                ranking.stopAfterNoImprovement !== undefined &&
+                  withoutImprovement >= ranking.stopAfterNoImprovement ? 'no-improvement' : undefined);
               if (reason) {
                 stopReason ??= reason;
                 remainingIds.push(row.id);
@@ -3175,7 +3247,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           } else score = scoreRehearsalBatchCandidate(candidate.project, ranking);
           evidence.push({ id: row.id, version: candidate.version, ...score,
             status: score.error === undefined ? 'insufficient-evidence' : 'scored' });
-          if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error, score });
+          if (score.error !== undefined) {
+            // Rebuild from exact versioned measurements in this request's order.
+            // A new target or weights can change which candidate actually improved.
+            withoutImprovement = score.error < bestError ? 0 : withoutImprovement + 1;
+            bestError = Math.min(bestError, score.error);
+            ranked.push({ row, version: candidate.version, tier: 0, error: score.error, score });
+          }
           continue;
         }
         let tier = 0;
@@ -3679,7 +3757,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!entry || action.shotId !== set.shotIds[0] || !editor.preview(silent ? silentIntentPreview(entry.project) : entry.project, action.shotId))
           return { ok: false, code: 'INVALID_REQUEST', message: '只可播放这个盲看集合内的候选。请先关闭其他预览。' };
         blind.viewed.set(entry.id, entry.version);
+        set.previewGeneration = editor.readPreviewGeneration?.();
         return result({ status: 'previewed', candidateId: entry.id, version: entry.version, revision: set.revision,
+          ...(set.previewGeneration && { previewGeneration: set.previewGeneration }),
           silent, subtitlesHidden: silent, artisticApproval: false });
       }
       if (action.kind === 'retain' && blind.mode)
@@ -3910,8 +3990,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             repair.stopped = 'oscillation';
             return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, curveFingerprint, ...repairReceipt() });
           }
+          const original = [...set.candidates.values()].find(row => !row.changes.length);
+          if (!original) throw new Error('原始演法已释放，请重新打开本处。');
           const candidate = makeCandidate(set, '恢复原脸 · 待正式复看', planned.candidate, []);
+          const range = faceRepairCaptureRange(set.base, repair.scope);
           return result({ status: 'repair-candidate', setId: set.id, candidate: summary(candidate, set.base),
+            ...(range && { faceComparison: faceRepairComparison(set.id, crypto.randomUUID(), set.revision, repair.scope.shotId,
+              range, original, candidate, repair.scope.occurrence) }),
             curveFingerprint, verdict: 'needs-human-review', evidence: { frames: planned.frames, neighborFrames: planned.neighborFrames,
               source: 'verified-native-expression-and-managed-file', pixelImprovementVerified: false, audioListeningVerified: false },
             ...repairReceipt() });
@@ -4605,7 +4690,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'INVALID_REQUEST', message: '局部候选须先实际原速试听，原候选与来源版本仍须有效。' };
         if (set.assetReplacement && !editor.prepareConfirmation && !editor.confirmationId)
           return { ok: false, code: 'UNAVAILABLE', message: '换源采纳须由正式主进程核对真实画稿。' };
-        const current = editor.current.project;
+        const current = set.privateStyle ? set.base : editor.current.project;
         if (set.comicOccurrenceScope) {
           const projection = candidate.comicListenerOccurrence;
           if (!projection || !candidate.localListenerPreviewed || action.acceptPartialMedia || action.reviewOccurrence || action.adoption ||
@@ -4636,10 +4721,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'conflict', revision: editor.current.revision,
             message: '移拍所依据的镜头或声音关系已变，请从当前镜头重新试演。' });
         }
-        if (repair && 'facePartId' in repair.scope)
-          return result({ status: 'repair-authorization-required', ...repairReceipt(),
-            message: '掉脸候选仅供导演正式复看与留存；尚无真实邻帧像素改善及原声核验证据，不自动采纳。' });
-        if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
+        if (repair && 'facePartId' in repair.scope) {
+          const checked = editor.mainRepairBudget?.kind === 'checked' && editor.mainRepairBudget.verifiedFace;
+          if (!repair.scope.allowVerifiedRestore || !action.repairApproval || !action.faceComparisonJobId ||
+              !candidate.changes.length || repair.accepted || repair.stopped || set.revision !== editor.current.revision ||
+              Date.now() - repair.started >= repair.scope.maxElapsedMs ||
+              !editor.prepareConfirmation && (!editor.confirmationId || !checked || checked.jobId !== action.faceComparisonJobId ||
+                checked.candidateId !== candidate.id || checked.version !== candidate.version))
+            return result({ status: 'repair-authorization-required', ...repairReceipt(),
+              message: '须先明确授权并核验同一原脸、邻帧和声音，保留候选供复看。' });
+        } else if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
             repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
             repair.previewed.get(candidate.id)?.revision !== editor.current.revision || repair.accepted || repair.stopped ||
             set.revision !== editor.current.revision || Date.now() - repair.started >= repair.scope.maxElapsedMs)) {
@@ -4695,9 +4786,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // A location is optional. Explicit selection is checked against the
         // actual rebased picture, not inferred from a source name or playhead.
         const requestedLocation = action.reviewOccurrence;
+        if (set.intent?.mode && (action.styleSourceWide ? requestedLocation || set.privateStyle :
+            !set.privateStyle && !requestedLocation && needsExplicitStyleScope(current, set.shotIds[0]!)))
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '请选择单次出场，或明确采纳到所有引用的源镜头。' });
         const styleSegment = set.intent?.styleReaction?.segment ?? set.intent?.styleGaze?.segment;
         const reaction = set.intent?.styleReaction;
-        const ownsReaction = reaction && candidate.changes.some(({ path: [, shot, field, member] }) =>
+        const styleSwitch = set.intent?.styleSwitch;
+        const switched = styleSwitch && DirectorReceiptSchema.shape.styleSwitch.parse({ previousReviewId: styleSwitch.previousReviewId,
+          ...(styleSwitch.keptChannel && { keptChannel: styleSwitch.keptChannel }),
+          owned: nativeReceiptChanges(rehearsalChanges(styleSwitch.free, candidate.project, set.shotIds)) });
+        const ownsReaction = reaction && [...candidate.changes, ...switched?.owned ?? []].some(({ path: [, shot, field, member] }) =>
           shot && 'id' in shot && shot.id === reaction.shotId && field && 'field' in field && field.field === 'audioClips' &&
           member && 'id' in member && member.id === reaction.clipId);
         const resolvedAnchor = (project: Project) => {
@@ -4725,14 +4824,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           startMs: styleSegment?.startMs ?? set.intent.styleCameraTimeMs!,
           endMs: styleSegment?.endMs ?? set.intent.styleCameraTimeMs!,
         } : undefined;
-        const styleOccurrence = styleScope && requestedLocation
+        const privateView = set.privateStyle && styleScope && occurrenceTakeSource(editor.current.project, styleScope.shotId, set.privateStyle, styleScope);
+        if (privateView && (requestedLocation?.shotId !== styleScope!.shotId || requestedLocation.sequenceId !== privateView.sequence.id ||
+            requestedLocation.occurrenceId !== privateView.picked.id))
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '仅可采纳到盲看时选定的出场。' });
+        const styleOccurrence = privateView ? {
+          sequenceId: privateView.sequence.id, occurrenceId: privateView.picked.id,
+          takeId: exclusiveOccurrenceTake(editor.current.project, privateView) ?? crypto.randomUUID(),
+          nativeTakeId: privateView.existing?.activeId ?? crypto.randomUUID(),
+          sourceInMs: privateView.picked.sourceInMs, sourceOutMs: privateView.picked.sourceOutMs,
+        } : styleScope && requestedLocation
           ? captureStyleOccurrence(rebased.project, styleScope, requestedLocation) : undefined;
-        if ((set.intent?.cameraSwitch || set.intent?.soundSwitch) && stableReceiptJson(styleOccurrence ?? null) !== stableReceiptJson(set.intent.replacedStyleOccurrence ?? null))
+        if ((set.intent?.cameraSwitch || set.intent?.soundSwitch || set.intent?.styleSwitch) && stableReceiptJson(styleOccurrence ?? null) !== stableReceiptJson(set.intent.replacedStyleOccurrence ?? null))
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
             message: '请使用旧风格的确切采纳范围；不会改变其他出场。' });
         if (styleScope && requestedLocation && !styleOccurrence)
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
-            message: '此原生镜头不能仅归属于选中的出镜或戏段；重复出镜的独立方案尚不可采纳，未修改源镜头。' });
+            message: '未改动源镜头。请在开始盲看前先指定这一次出场。' });
         const candidateKeys = candidate.changes.flatMap(change => {
           const key = directorMotionKeyLocator(change.path);
           return key ? [key] : [];
@@ -4798,9 +4907,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
           preparedConfirmations.set(candidate, confirmationId);
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
-            ...(proof && { adoptionProof: proof, adoptionTargets }), ...(set.sequence?.mixed && { sequenceMedia: set.sequence.media }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
+            ...(proof && { adoptionProof: proof, adoptionTargets }), ...(set.sequence?.mixed && { sequenceMedia: set.sequence.media }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true, current) });
         }
-        const namedReview = action.directorNote ?? (set.intent?.mode ? '风格采纳 · ' + candidate.label : repair ? '脚步试修 · ' + candidate.label :
+        if (repair && 'facePartId' in repair.scope && repair.scope.occurrence && faceRepairNeedsPrivateTake(current, repair.scope.shotId)) {
+          // Commit the very same occurrence projection used for the comparison.
+          // A source-shot director receipt would point at the unedited siblings.
+          const { shotId, occurrence: { sequenceId, occurrenceId } } = repair.scope;
+          const takeId = crypto.randomUUID();
+          const isolated = isolateEditorialOccurrenceShot(current, rebased.project, sequenceId, occurrenceId,
+            shotId, candidate.changes, set.scopeOptions, { takeId, baseTakeId: crypto.randomUUID() });
+          const revision = editor.commit(ProjectSchema.parse(isolated));
+          repair.accepted = candidate.id;
+          return result({ status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
+            occurrence: { sequenceId, occurrenceId, takeId } });
+        }
+        const namedReview = action.directorNote ?? (set.intent?.mode ? '风格采纳 · ' + candidate.label : repair ? ('facePartId' in repair.scope ? '恢复原脸' : '脚步试修 · ' + candidate.label) :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
             adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         // Comic Cue deliberately has no reusable Director receipt; ordinary,
@@ -4817,18 +4938,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             ['sound', 'audioClips', set.intent?.styleReaction?.comparison],
             ['gaze', 'layers', set.intent?.styleGaze?.comparison],
           ] as const).flatMap(([channel, field, reference]) => reference &&
-            preparedReceipt.changes.some(({ path }) => path[2] && 'field' in path[2] && path[2].field === field)
+            (switched?.owned ?? preparedReceipt.changes).some(({ path }) => path[2] && 'field' in path[2] && path[2].field === field)
             ? [{ channel, selection: reference.selection, relationship: reference.relationship }] : []);
           const sound = set.intent?.styleReaction;
           const changedShot = sound && rebased.project.shots.find(shot => shot.id === sound.shotId);
           const clip = changedShot?.audioClips.find(clip => clip.id === sound?.clipId);
           const line = changedShot?.dialogues.find(line => line.id === sound?.dialogueId);
-          const soundLocation = clip && line && anchor && preparedReceipt.changes.some(({ path: [, shot, field, member] }) =>
-            shot && 'id' in shot && shot.id === sound?.shotId && field && 'field' in field && field.field === 'audioClips' &&
-            member && 'id' in member && member.id === clip.id)
+          const soundLocation = clip && line && anchor
             ? { clipId: clip.id, assetId: clip.assetId, anchorDialogueId: line.id, anchorVoiceClipId: anchor.primaryId, anchorVoiceParts: anchor.parts,
               startMs: clip.startMs, endMs: clip.endMs, offsetMs: clip.offsetMs } : undefined;
           const styleChoice = style && {
+            ...(set.intent?.styleGaze && { gazeLocation: gazeLocation(set.intent.styleGaze) }),
             ...(references.length && { references }),
             ...(styleOccurrence && { occurrence: styleOccurrence }),
             ...(set.intent?.cameraSwitch && { cameraSwitch: set.intent.cameraSwitch }),
@@ -4838,6 +4958,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             candidateVersion: candidate.version, ...styleScope!,
           };
           let receipt = recordDirectorSourceSelections({ ...preparedReceipt,
+            ...(switched && { styleSwitch: switched }),
             ...(styleChoice && { styleChoice }),
             ...(deferred && { deferredRehearsalBeats: deferred }),
             ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
@@ -4887,7 +5008,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             defaultReviewUnavailable = true;
           }
         }
-        const revision = rebased.project === editor.current.project ? editor.current.revision : editor.commit(rebased.project);
+        const adopted = privateView && rebased.project !== current ? writeOccurrenceTake(editor.current.project, privateView,
+          rebased.project.shots.find(row => row.id === privateView.original.id)!, {
+            activeTakeId: styleOccurrence!.nativeTakeId!, takeId: styleOccurrence!.takeId!,
+          }) : rebased.project;
+        const revision = rebased.project === current ? editor.current.revision : editor.commit(adopted);
         if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
         const castRow = set.batch?.rows.find(row => row.id === candidate.id && row.producerVersion);
         if (castRow) castRow.confirmedRevision = revision;

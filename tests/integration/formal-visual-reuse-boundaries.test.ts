@@ -54,6 +54,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     // The hidden Chromium transport is replaced with a 4×2 software fixture.
     // The formal Shot evaluator, fitted geometry, PNG/atlas sinks and disk I/O are real.
     const renderer: FrameRenderer = {
+      visualCacheIdentity: 'fixture-software-png',
       loadProbe: async () => { throw new Error('Expected formal rendering'); },
       loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async ({ jobId, frameIndex, timeMs, shotId, shotLocalTimeMs }) => {
@@ -99,15 +100,22 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     const deliver = async (name: string, options: {
       settings?: Partial<ExportOutputConfiguration>; transparent?: boolean; region?: ExportObservationRegion;
       isolated?: boolean; atlas?: boolean; bytes?: Uint8Array<ArrayBuffer>; instance?: number;
-      rejectPublish?: boolean; dirty?: boolean; authoredShot?: typeof shot;
+      rejectPublish?: boolean; dirty?: boolean; authoredShot?: typeof shot; repeatInCut?: boolean;
     } = {}) => {
       const { bytes = image, instance = 1, region, isolated, atlas, transparent = true } = options;
       const outputPath = path.join(root, name);
+      const sequenceId = randomUUID();
+      const source = { ...project, shots: [options.authoredShot ?? shot], ...(options.repeatInCut && {
+        activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '同镜两次',
+          occurrences: [0, 1].map(() => ({ id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 125 })),
+          subtitleCues: [{ id: randomUUID(), startMs: 125, endMs: 250, text: '只在后半段出现' }],
+        }],
+      }) };
       const candidate = ExportPreparationCandidateSchema.parse({
         version: 1, snapshotId: randomUUID(), jobId: randomUUID(), attemptId: randomUUID(),
         projectId: project.id, projectName: project.name, projectRoot: root,
         openInstanceId: instance, revision: 1, dirtyAtCapture: options.dirty ?? false, capturedAt: new Date().toISOString(),
-        project: { ...project, shots: [options.authoredShot ?? shot] }, cameraMode: 'static', scope: { kind: 'shot', shotId: shot.id },
+        project: source, cameraMode: 'static', scope: options.repeatInCut ? { kind: 'sequence', sequenceId } : { kind: 'shot', shotId: shot.id },
         renderSettings: configureFormalOutput({ ...originalSettings, ...options.settings }, 'images'),
         pngSequence: { shotId: shot.id, transparent, ...(isolated ? { layerId: IDS.layerAsset } : {}),
           ...(atlas ? { spriteSheet: true, spriteSheetOptions: SpriteSheetAtlasOptionsSchema.parse({
@@ -122,7 +130,7 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
         totalMediaBytes: bytes.byteLength,
       });
       const input: FrozenExportInput = {
-        candidate: { ...candidate, project: { ...project, shots: [options.authoredShot ?? shot] } },
+        candidate: { ...candidate, project: source },
         media: [{ assetId: IDS.assetBg, kind: 'image', mimeType: 'image/png', bytes }],
       };
       captures = [];
@@ -176,6 +184,9 @@ it('publishes the right PNG and atlas pixels across composition, event and froze
     expect(await atlas(0, 0, 1)).toEqual(red);
     expect(await atlas(0, 4, 1)).toEqual(red);
     expect(await atlas(0, 8, 1)).toEqual(yellow);
+    // A source pose doesn't certify the same pixels in two different appearances.
+    await deliver('atlas-cut', { atlas: true, repeatInCut: true });
+    expect(captures).toHaveLength(6);
 
     const nextInstance = await deliver('new-instance', { instance: 2 });
     expect(captures).toEqual([0, 42, 84]);

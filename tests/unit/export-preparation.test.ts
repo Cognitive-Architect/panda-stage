@@ -675,7 +675,7 @@ it('F08: prepares and draws the selected character’s dialogue mouth at 100ms',
   expect(model.layers.map(({ assetId }) => assetId)).toEqual([IDS.assetChar2]);
 });
 
-it('rejects an atlas over an explicit non-shot scope and contradictory PNG anchors while preserving legacy shot ranges', async () => {
+it('uses the full PNG clock for whole and cross-shot atlases while rejecting conflicting anchors and preserving shot ranges', async () => {
   const media = new Map<string, Uint8Array>();
   const base = projectWithMedia(media);
   const second = { ...base.shots[0]!, id: randomUUID(), name: '另一个镜头' };
@@ -690,7 +690,16 @@ it('rejects an atlas over an explicit non-shot scope and contradictory PNG ancho
   };
   const shot = { shotId: IDS.shot, transparent: true };
   const range = { startMs: 42, endMs: 166 };
-  expect(await prepare('atlas-invalid', { ...shot, spriteSheet: true }, { kind: 'project' })).toMatchObject({ status: 'BLOCK' });
+  const cut = project.shots[0]!.durationMs;
+  const across = { kind: 'range', startMs: cut - 51, endMs: cut + 74 } as const;
+  for (const scope of [{ kind: 'project' } as const, across]) {
+    const atlas = await prepare('atlas-' + scope.kind, { ...shot, spriteSheet: true }, scope);
+    expect(atlas).toMatchObject({ status: 'PREPARATION_READY', candidate: { scope, pngSequence: { spriteSheet: true } } });
+    if (atlas.status === 'PREPARATION_READY') await fixture.service.finalizeCandidateExport(atlas.candidate.snapshotId);
+  }
+  expect(await prepare('atlas-layer', { ...shot, spriteSheet: true, layerId: IDS.layerChar }, across)).toMatchObject({ status: 'BLOCK' });
+  expect(await prepare('atlas-invalid', { ...shot, spriteSheet: true, range }, across)).toMatchObject({ status: 'BLOCK' });
+  expect(await prepare('atlas-other', { ...shot, spriteSheet: true, shotId: second.id }, across)).toMatchObject({ status: 'BLOCK' });
   expect(await prepare('wrong-anchor', shot, { kind: 'shot', shotId: second.id })).toMatchObject({ status: 'BLOCK' });
   expect(await prepare('wrong-range', { ...shot, range }, { kind: 'shot', shotId: IDS.shot })).toMatchObject({ status: 'BLOCK' });
   const legacy = await prepare('legacy-range', { ...shot, range, spriteSheet: true });

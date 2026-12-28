@@ -8,6 +8,7 @@ import { SegmentInput, writeEncoderFrame, type EncoderFrame } from './export-enc
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
+import type { ExportVideoFrameSupply } from './FlaEmbeddedVideoService';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
 import { hasAudioDrivenParticleClock } from '../../domain/models/particleEmitter';
@@ -228,14 +229,15 @@ export async function planMixedMp4Segments(input: FrozenExportInput, frames: Ite
   return plan?.some(chunk => chunk.cacheable !== false) && plan.some(chunk => chunk.cacheable === false) ? plan : undefined;
 }
 
-/** Qualified saved editorial stills. R5 supplies the exact global frame clock.
+/** Qualified saved editorial cuts. R5 supplies the exact global frame clock.
  * For independent plain-image shots, bind the resolved shot and the remaining
  * frozen catalog instead of unrelated shot contents. Complex/retimed groups
  * use the verified resolved picture document when its sound-only dependencies
  * are provable, otherwise keep the conservative document identity. Transitions remain private. */
 export async function planEditorialMp4Segments(input: FrozenExportInput,
   frameCount: number, route: string, encoder: string, signal?: AbortSignal,
-  fontEnvironment?: string, audioMixPlan?: ExportAudioMixPlan | null): Promise<Layout[] | undefined> {
+  fontEnvironment?: string, audioMixPlan?: ExportAudioMixPlan | null,
+  videoSupply?: ExportVideoFrameSupply): Promise<Layout[] | undefined> {
   const { candidate } = input;
   const scope = candidate.scope ?? { kind: 'project' as const };
   // Legacy full-Project and explicit project use the same formal floor
@@ -243,13 +245,26 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   const sequenceId = scope.kind === 'sequence' && !scope.profileId ? scope.sequenceId
     : (scope.kind === 'project' || scope.kind === 'range' && scope.sampleDurationMs === undefined) ? candidate.project.activeEditorialSequenceId : undefined;
   if (!sequenceId || candidate.dirtyAtCapture !== false ||
-      candidate.actorDelivery || candidate.stageSize || candidate.composition ||
-      input.media.some(row => row.kind === 'video')) return;
+      candidate.actorDelivery || candidate.stageSize || candidate.composition) return;
+  const videos = input.media.filter(row => row.kind === 'video');
+  const decodedVideos = videos.length ? new Set<string>() : undefined;
+  if (decodedVideos) {
+    const frozen = candidate.mediaManifest.filter(row => row.kind === 'video');
+    if (frozen.length !== videos.length) return;
+    for (const video of videos) {
+      const asset = candidate.project.assets.find(row => row.id === video.assetId);
+      if (asset?.kind !== 'video' || !asset.sha256 || video.mimeType !== asset.mimeType ||
+          !frozen.some(row => row.assetId === video.assetId && row.sha256 === asset.sha256 && row.mimeType === asset.mimeType) ||
+          !videoSupply?.matchesFrozenVideo(asset.id, asset.sha256, asset.videoTiming.presentationTicks.length)) return;
+      decodedVideos.add(asset.id);
+    }
+    if (decodedVideos.size !== videos.length) return;
+  }
   const settings = pictureSettings(candidate.renderSettings);
   if (!('format' in settings) || settings.format !== 'mp4') return;
   const clocks = new Map<number, string>();
   const plan = await planEditorialSegmentQualification(candidate, route, encoder, fontEnvironment, signal,
-    (from, key) => clocks.set(from, key));
+    (from, key) => clocks.set(from, key), decodedVideos);
   if (plan?.status !== 'planned' || plan.totalFrames !== frameCount || plan.rows.length < 2 ||
       plan.rows.some(row => row.eligibility !== 'metadata-candidate')) return;
   // The entire project (including inactive takes and transition inputs) is a
@@ -288,7 +303,8 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   if (!candidate.scope) {
     try {
       const actualVisualSources = collectExportPreparationMedia({ ...view, shots: spans.map(span => span.shot) }, undefined, undefined, []);
-      if (actualVisualSources.some(({ asset }) => asset.kind !== 'image' || !bitmapIds.has(asset.id))) return;
+      if (actualVisualSources.some(({ asset }) => asset.kind === 'video' ? !decodedVideos?.has(asset.id)
+        : asset.kind !== 'image' || !bitmapIds.has(asset.id))) return;
     } catch { return; }
   }
 
@@ -326,7 +342,7 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   // original source or its visual media cannot be established as well.
   let resolvedIdentity: string | undefined;
   try {
-    const resolvedInputs = resolvedEditorialPictureInputs(pictureCandidate, view, spans.map(span => span.shot), fontEnvironment);
+    const resolvedInputs = resolvedEditorialPictureInputs(pictureCandidate, view, spans.map(span => span.shot), fontEnvironment, undefined, decodedVideos);
     if (resolvedInputs) resolvedIdentity = hash(['editorial-still-resolved-picture-v2', route, encoder,
       pictureCandidate.scope, settings, resolvedInputs]);
   } catch { /* A missing visual dependency cannot authorize reuse. */ }
@@ -341,7 +357,7 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
   const editorialDependencies: NonNullable<ExportSegmentEvidence['editorialDependencies']> = {
     sessionId: editorialDiagnosticSession,
     scope: token('scope', [candidate.scope ?? 'legacy-project', scope.kind === 'sequence' && scope.selectedRange ? sequence.range : undefined]),
-    visualSources: token('image-source', images),
+    visualSources: token('image-source', decodedVideos ? [images, stableMedia.filter(row => row.kind === 'video')] : images),
     soundSources: token('audio-source', audioSources),
     renderer: token('renderer', [route, fontEnvironment]),
     encoder: token('encoder', encoder),
@@ -357,7 +373,7 @@ export async function planEditorialMp4Segments(input: FrozenExportInput,
     const clock = clocks.get(row.fromFrame);
     if (!localResolved.has(row.occurrenceId)) {
       try {
-        const proof = resolvedEditorialPictureInputs(pictureCandidate, view, spans.map(span => span.shot), fontEnvironment, row.occurrenceId);
+        const proof = resolvedEditorialPictureInputs(pictureCandidate, view, spans.map(span => span.shot), fontEnvironment, row.occurrenceId, decodedVideos);
         localResolved.set(row.occurrenceId, proof && hash(['editorial-occurrence-picture-v1', route, encoder,
           pictureCandidate.scope, settings, proof]));
       } catch { localResolved.set(row.occurrenceId, undefined); }

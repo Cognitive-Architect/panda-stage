@@ -119,11 +119,18 @@ function cleanCandidate() {
   // Reuse only within this invocation, for a clean exact Git candidate.
   // Dirty or unknown states run original standalone verifier commands instead.
   try {
-    if (execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: root, encoding: 'utf8' }).trim()) return null;
+    // Porcelain v2 includes HEAD in the same sample as the worktree.
+    // Keep all before/after samples, even when they are only milliseconds apart.
+    const status = execFileSync('git', ['status', '--porcelain=v2', '--branch', '--no-ahead-behind', '--untracked-files=all'],
+      { cwd: root, encoding: 'utf8' }).split(/\r?\n/u);
+    if (status.some(line => line && !line.startsWith('# '))) return null;
+    const head = status.find(line => line.startsWith('# branch.oid '))?.slice('# branch.oid '.length);
+    if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(head)) return null;
     // Vite copies public inputs even when a local file is ignored by Git.
-    if (execFileSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--', 'public'], { cwd: root, encoding: 'utf8' }).trim()) return null;
+    if (lstatSync(path.join(root, 'public'), { throwIfNoEntry: false }) &&
+        execFileSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--', 'public'], { cwd: root, encoding: 'utf8' }).trim()) return null;
     return [
-      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+      head,
       inputKey('renderer-types'), inputKey('electron-types'),
       ...['.env', '.env.local', '.env.production', '.env.production.local'].map(file => existsSync(path.join(root, file))
         ? createHash('sha256').update(readFileSync(path.join(root, file))).digest('hex') : ''),

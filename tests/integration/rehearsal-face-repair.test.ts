@@ -43,7 +43,9 @@ it('does not dispatch a face candidate when the missing source reappears during 
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
     } };
     stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'test', userData: dir, appVersion: 'test',
-      readLiveProjectSnapshot: root => root === projectPath ? { ...editor.getSnapshot()!, openInstanceId: editor.getProjectInstanceId()! } : null,
+      // Real AutosaveService hands out a fresh clone for each read.
+      readLiveProjectSnapshot: root => root === projectPath ? { ...editor.getSnapshot()!,
+        project: structuredClone(editor.getSnapshot()!.project), openInstanceId: editor.getProjectInstanceId()! } : null,
       getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
     const socket = await desktopAutomationSocket(path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!));
     const { data } = await socket('query', { target: { kind: 'project' } });

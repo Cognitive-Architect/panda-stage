@@ -114,6 +114,35 @@ afterEach(async () => {
 });
 
 describe('AssetPreviewAudioService', () => {
+  it('keeps local recognition bound to the original window, editor instance and actual WAV bytes', async () => {
+    const input = await createAudioProject({ bytes: createWav(1000) });
+    const tracked = { project: input.project, revision: 3, openInstanceId: 7 };
+    const payload = { ...request(input), kind: 'recognize', requestId: crypto.randomUUID(),
+      projectId: tracked.project.id, shotId: tracked.project.shots[0]!.id, recordingEpisodeStartMs: 0,
+      revision: 3, instanceId: 7 };
+    const result = { status: 'recognized' as const, engine: 'sherpa-onnx' as const, version: 'fixture',
+      modelRelease: 'sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03' as const,
+      modelSha256: 'a'.repeat(64), text: '', pauses: [], tokenStarts: [] };
+    const recognize = vi.fn(async () => result);
+    const service = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => tracked, localDialogueRecognition: { recognize } });
+    expect(await service.recognizeDialogue({ ...payload, revision: 2 })).toEqual({ status: 'recording-changed' });
+    expect(recognize).not.toHaveBeenCalled();
+    expect(await service.recognizeDialogue(payload)).toEqual(result);
+    expect(recognize).toHaveBeenCalledWith(input.projectRoot,
+      { relativePath: 'assets/source.wav', sha256: input.sha256 }, { startMs: 0, endMs: 1000 }, expect.any(AbortSignal));
+    const pending = service.recognizeDialogue(payload);
+    await service.recognizeDialogue({ kind: 'cancel', requestId: payload.requestId });
+    expect(await pending).toEqual({ status: 'cancelled' });
+    const switched = service.recognizeDialogue(payload);
+    tracked.openInstanceId++;
+    expect(await switched).toEqual({ status: 'recording-changed' });
+    tracked.openInstanceId--;
+    recognize.mockImplementationOnce(async () => {
+      await writeFile(input.sourcePath, createWav(1000, [[0, 400]]));
+      return result;
+    });
+    expect(await service.recognizeDialogue(payload)).toEqual({ status: 'recording-changed' });
+  });
   it.skipIf(process.platform !== 'win32')('analyzes real voiced and silent PCM once per verified audio source', async () => {
     const input = await createAudioProject({
       durationMs: 1_300,

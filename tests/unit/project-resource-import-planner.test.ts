@@ -443,6 +443,31 @@ describe('ProjectResourceImportPlanner', () => {
     expect(store.undo()).toBe(false);
   });
 
+  it('checks, protects and carries the same structured images, retaining an incomplete fallback for deletion only', () => {
+    const src = createGraphicSourceProject();
+    const { project, bitmapAssetId, fallbackAssetId } = src;
+    const original = structuredClone(project);
+    const dependencies = (source: Project) => collectProjectResourceClosure(source, [
+      { kind: 'animation', id: src.graphicId },
+    ]).assetIds;
+    for (const id of [bitmapAssetId, fallbackAssetId]) {
+      expect(scanAssetReferences(project, id)).toContainEqual(expect.objectContaining({ kind: 'animation-structure' }));
+      expect(dependencies(project)).toContain(id);
+      const missing = ProjectSchema.safeParse({ ...project, assets: project.assets.filter(asset => asset.id !== id) });
+      expect(missing.success).toBe(false);
+      expect(missing.error?.issues.map(issue => issue.path.at(-1))).toContain(id === bitmapAssetId ? 'assetId' : 'fallbackAssetId');
+    }
+    expect(project).toEqual(original);
+
+    const draft = structuredClone(project);
+    const graphic = draft.animations.find(isFlaGraphicDefinition)!;
+    const fallback = graphic.structure!.frames[0]!.layers[0]!.nodes.find(node => node.type === 'opaque')!;
+    delete fallback.fallbackViewBox;
+    expect(scanAssetReferences(draft, fallbackAssetId)).toContainEqual(expect.objectContaining({ kind: 'animation-structure' }));
+    expect(dependencies(draft)).not.toContain(fallbackAssetId);
+    expect(ProjectSchema.safeParse({ ...draft, assets: draft.assets.filter(asset => asset.id !== fallbackAssetId) }).success).toBe(true);
+  });
+
   it('collects complete forward dependency closure for a Graphic character, background, and prop with shared dependency deduplication', () => {
     const src = createGraphicSourceProject();
     // Selecting BOTH the character and the Graphic it already depends on must deduplicate the Graphic and all its assets.

@@ -6,8 +6,58 @@ import { DialogueService, ProjectSchema, planScriptPerformance } from '../../src
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { resolveMuseAdaptation } from '../../src/domain/scene/museAdaptation';
 import { RecordingReviewControl } from '../../src/renderer/features/shots/RecordingReviewControl';
+import { inspectDialogueAlignment } from '../../src/shared/dialogue-alignment';
+import { reviewDialogueRecording } from '../../src/renderer/shell/desktopAutomationRecordingReview';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
+
+it('distinguishes automatic script creation receipts from a confirmed voice or revised row', () => {
+  const project = buildProject(), recordingAssetId = crypto.randomUUID();
+  project.assets.push({ id: recordingAssetId, kind: 'audio', relativePath: 'assets/voice.wav', name: '实录',
+    durationMs: 2000, mimeType: 'audio/wav', sha256: 'a'.repeat(64) });
+  const plan = planScriptPerformance({ ...project, shots: [] }, '镜头：开场\n时长：2s\n对白：\n旁白：继续');
+  const fresh = captureGenesisScriptSource(plan, crypto.randomUUID(), 'b'.repeat(64))!;
+  const source = fresh.genesisScriptSources![0]!, shot = fresh.shots[0]!, id = shot.dialogues[0]!.id;
+  const args = { scriptSourceId: source.id, shotId: shot.id, recordingAssetId, recordingEpisodeStartMs: 0 };
+  const inspect = () => inspectDialogueAlignment(fresh, { ...args, lines: [{ ordinal: 1, dialogueId: id, text: '继续' }],
+    timing: { kind: 'time-table', cues: [{ text: '继续', startMs: 150, endMs: 890 }] } }).rows[0]!;
+  const review = (text = '继续') => reviewDialogueRecording(fresh, { ...args, rows: [{ rowId: id, dialogueId: id,
+    heard: { text, speaker: { kind: 'narrator' }, sourceStartMs: 150, sourceEndMs: 890,
+      judgment: { meaning: 'unchanged', basis: '试音' } } }] }).rows[0]!;
+  expect(source.shots[0]!.dialogues[0]!.confirmationReceipt).toBeTruthy();
+  expect(inspect().recordingReviewCandidate?.row.dialogueId).toBe(id);
+  expect(review()).toMatchObject({ mayConfirmTiming: true, protected: true });
+  expect(review('改词')).toMatchObject({ status: 'keep-script', mayConfirmTiming: false });
+  source.shots[0]!.dialogues[0]!.confirmationReceipt = 'later';
+  expect(inspect().recordingReviewCandidate).toBeUndefined();
+  expect(review().mayConfirmTiming).toBe(false);
+});
+
+it.each([['继续！', '继续', true], ['好，继续。', '好继续', true], ['3.5', '35', false]])(
+  'preserves script punctuation on an exact voice match without joining numbers: %s', (script, text, match) => {
+    const project = buildProject(), recordingAssetId = crypto.randomUUID();
+    project.assets.push({ id: recordingAssetId, kind: 'audio', relativePath: 'assets/voice.wav', name: '实录',
+      durationMs: 2000, mimeType: 'audio/wav', sha256: 'a'.repeat(64) });
+    const plan = planScriptPerformance({ ...project, shots: [] }, '镜头：开场\n时长：2s\n对白：\n旁白：' + script);
+    const fresh = captureGenesisScriptSource(plan, crypto.randomUUID(), 'b'.repeat(64))!;
+    const source = fresh.genesisScriptSources![0]!, shot = fresh.shots[0]!, dialogueId = shot.dialogues[0]!.id;
+    const args = { scriptSourceId: source.id, shotId: shot.id, recordingAssetId, recordingEpisodeStartMs: 0 };
+    const result = inspectDialogueAlignment(fresh, { ...args, lines: [{ ordinal: 1, dialogueId, text: script }],
+      timing: { kind: 'local-asr' } }, { status: 'recognized', engine: 'sherpa-onnx', version: '1.13.8',
+      modelRelease: 'sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03', modelSha256: 'c'.repeat(64),
+      text, tokenStarts: [...text].map((token, i) => ({ token, startMs: 100 + i * 200 })), pauses: [[900, 1300]] });
+    const row = result.rows[0]!, candidate = row.recordingReviewCandidate?.row;
+    if (!match) {
+      expect(row.status).toBe('window-unresolved');
+      expect(candidate).toBeUndefined();
+      return;
+    }
+    expect(row.candidates[0]?.text).toBe(text);
+    expect(candidate?.heard.text).toBe(script);
+    const review = reviewDialogueRecording(fresh, { ...args, rows: [{ ...candidate!, heard: { ...candidate!.heard,
+      speaker: { kind: 'narrator' }, judgment: { meaning: 'unchanged', basis: '试音' } } }] });
+    expect(review.rows[0]?.mayConfirmTiming).toBe(true);
+  });
 
 it('manual review and native adoption use exact selected row; another line can be returned without changing it', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -26,7 +76,11 @@ it('manual review and native adoption use exact selected row; another line can b
   const before = editor.getSnapshot()!;
   let unreadable = false;
   let delayRead: Promise<void> | undefined;
-  vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => {
+  const recognizeDialogue = vi.fn(async () => ({
+    status: 'recognized', version: '1.13.8', engine: 'sherpa-onnx', text: '继续', pauses: [[0, 2490], [2900, 3300]],
+    tokenStarts: [{ token: '继', startMs: 2600 }, { token: '续', startMs: 2760 }],
+  }));
+  vi.stubGlobal('pandaStage', { assets: { recognizeDialogue, readAudio: vi.fn(async ({ assetId }: { assetId: string }) => {
     await delayRead;
     return unreadable ? { ok: false, status: 'failed', assetId }
       : { ok: true, status: 'ready', assetId, mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 };
@@ -133,6 +187,25 @@ it('manual review and native adoption use exact selected row; another line can b
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[2]).toMatchObject({ text: '继续', startMs: 2700, endMs: 3000 });
     expect(editor.getSnapshot()!.project.genesisScriptSources![0]!.recordingReviews!.slice(0, -1)).toEqual(oldReviews);
     act(() => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(declined);
+    expect(recognizeDialogue).not.toHaveBeenCalled();
+    textarea('');
+    await act(async () => button('本机识别本句').click());
+    expect(recognizeDialogue).toHaveBeenCalledWith(expect.objectContaining({ kind: 'recognize', assetId: audio, shotId: shot.id }));
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2600');
+    expect(label('录音源终点').querySelector('input')!.value).toBe('2900');
+    expect(label('实录说话人').querySelector('select')!.value).toBe('');
+    expect(editor.getSnapshot()!.project).toEqual(declined);
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    const recognize = recognizeDialogue.getMockImplementation()!;
+    recognizeDialogue.mockImplementationOnce(async () => { await delayed; return recognize(); });
+    act(() => button('本机识别本句').click());
+    act(() => button('取消识别').click());
+    expect(recognizeDialogue).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'cancel' }));
+    input('录音源起点', '2740');
+    await act(async () => { release(); await delayed; });
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2740');
     expect(editor.getSnapshot()!.project).toEqual(declined);
   } finally { await act(() => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });

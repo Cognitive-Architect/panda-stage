@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
+import { removeExclusivePixelSnapshot } from './windows-volume';
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { release } from 'node:os';
@@ -54,6 +56,7 @@ export async function fingerprintPackagedVisualRenderer(
 export class ExportVisualIntermediate {
   private reads: Promise<Map<string, Uint8Array>> | undefined;
   private tail = Promise.resolve();
+  private published?: { file: BigIntStats; checksum: string };
   private unusable = false;
   private fontIdentity?: string;
 
@@ -128,6 +131,24 @@ export class ExportVisualIntermediate {
     return info.size;
   }
 
+  // Readers retain their decoded bytes. Never claim another process's publication,
+  // an adopted disk hit, a pending file, or an encoded checkpoint.
+  async reclaimPublishedPixels(canContinue: () => boolean, remove = removeExclusivePixelSnapshot) {
+    const owned = this.published;
+    if (!owned || !this.active || !canContinue()) return 0;
+    const prior = this.tail;
+    await prior;
+    if (prior !== this.tail || !await this.isOwnedDirectory()) return 0;
+    const current = await lstat(path.join(this.directory, 'visuals.bin'), { bigint: true }).catch(() => undefined);
+    if (!current?.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !current.ino ||
+        current.dev !== owned.file.dev || current.ino !== owned.file.ino || current.size !== owned.file.size ||
+        current.mtimeNs !== owned.file.mtimeNs || !this.active || this.tail !== prior || this.published !== owned || !canContinue()) return 0;
+    const removed = await remove(this.directory, current, owned.checksum).catch(() => false);
+    if (!removed) return 0;
+    if (this.published === owned) this.published = undefined;
+    return Number(current.size);
+  }
+
   private async isOwnedDirectory(): Promise<boolean> {
     const info = await lstat(this.directory).catch(() => null);
     return Boolean(info?.isDirectory() && !info.isSymbolicLink());
@@ -181,6 +202,8 @@ export class ExportVisualIntermediate {
       await unlink(temporary).catch(() => {});
     }
     const file = await open(temporary, 'wx', 0o600);
+    let checksum: string;
+    let written: BigIntStats;
     try {
       try {
         const data = Buffer.alloc(headerBytes + entries.size * entryHeaderBytes + pixelBytes);
@@ -193,11 +216,20 @@ export class ExportVisualIntermediate {
           data.set(value, offset);
           offset += value.byteLength;
         }
-        digest(data.subarray(headerBytes)).copy(data, magic.length);
+        const hash = digest(data.subarray(headerBytes));
+        hash.copy(data, magic.length);
+        checksum = hash.toString('hex');
         await file.writeFile(data);
         await file.sync();
+        written = await file.stat({ bigint: true });
       } finally { await file.close(); }
-      if (this.active) await rename(temporary, path.join(this.directory, 'visuals.bin'));
+      if (this.active) {
+        const filename = path.join(this.directory, 'visuals.bin');
+        await rename(temporary, filename);
+        const next = await lstat(filename, { bigint: true });
+        this.published = next.ino === written.ino && next.dev === written.dev && next.size === written.size
+          ? { file: next, checksum } : undefined;
+      }
     } finally {
       await unlink(temporary).catch(() => {});
     }

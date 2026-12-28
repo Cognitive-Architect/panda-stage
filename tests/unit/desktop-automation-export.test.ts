@@ -143,7 +143,7 @@ describe('CLI over formal export preparation (native renderer start observed at 
     const jobId = randomUUID();
     const outputPath = path.join(h.root, format === 'png-sequence' || format === 'sprite-sheet' ? format : '成片 预览.' + format);
     const target = format === 'png-sequence' || format === 'sprite-sheet'
-      ? { format, options: { shotId: h.project.shots[0]!.id, transparent: format === 'sprite-sheet',
+      ? { format, scope: { kind: 'project' }, options: { shotId: h.project.shots[0]!.id, transparent: format === 'sprite-sheet',
         ...(format === 'sprite-sheet' && { spriteSheetOptions: { format: 'panda' } }) } }
       : { format, scope: { kind: 'range', startMs: 0, endMs: 700 } };
     const prepare = { name: 'export.prepare', ...h.parameters, jobId, outputPath, target };

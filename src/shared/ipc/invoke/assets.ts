@@ -41,6 +41,7 @@ import {
   MouthPoseAnalysisResponseSchema,
 } from '../../mouth-pose-analysis-api';
 import { DialogueSilenceIntervalsSchema } from '../../dialogue-silence';
+import { LocalDialogueRequestSchema, LocalDialogueResponseSchema } from '../../local-dialogue-timing';
 import type { InvokeContract } from '../invoke-contract';
 
 /**
@@ -121,6 +122,11 @@ export const assetsInvoke = {
     channel: IPC_CHANNELS.ASSET_PREVIEW_AUDIO_INFO,
     request: AssetPreviewAudioReadRequestSchema,
     response: AssetPreviewAudioInfoResponseSchema,
+  },
+  recognizeDialogue: {
+    channel: IPC_CHANNELS.ASSET_DIALOGUE_RECOGNITION,
+    request: LocalDialogueRequestSchema,
+    response: LocalDialogueResponseSchema,
   },
   analyzeMouthPoses: {
     channel: IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS,

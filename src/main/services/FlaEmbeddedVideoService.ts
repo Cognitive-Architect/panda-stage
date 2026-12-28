@@ -1086,6 +1086,13 @@ export class ExportVideoFrameSupply {
     return this.decodedByAssetId.size > 0 || this.diagnostics.size > 0;
   }
 
+  /** Only a complete sequential decode can back an independently retained cut. */
+  matchesFrozenVideo(id: string, sha256: string, samples: number): boolean {
+    const decoded = this.decodedByAssetId.get(id);
+    return !this.diagnostics.size && !!decoded && decoded.sha256 === sha256 &&
+      samples > 0 && decoded.framePaths.length === samples;
+  }
+
   getDiagnostics(): string[] {
     return [...this.diagnostics];
   }
@@ -1306,6 +1313,7 @@ export async function prepareExportVideoFrameSupply(input: {
     readonly kind: 'image' | 'audio' | 'video';
     readonly mimeType: string;
     readonly bytes?: Uint8Array;
+    readonly verifiedOnRead?: string;
     readBytes?(): Promise<Uint8Array>;
   }[];
   readonly jobDirectory: string;
@@ -1348,7 +1356,9 @@ export async function prepareExportVideoFrameSupply(input: {
       );
       decodedByAssetId.set(asset.id, {
         assetName: asset.name,
-        sha256: asset.sha256 ?? sha256Hex(bytes),
+        // The lazy reader checks its digest on every read. Direct in-memory
+        // input has no such guarantee, so use the bytes actually decoded.
+        sha256: (!entry.bytes && entry.verifiedOnRead) || sha256Hex(bytes),
         framePaths: decoded.framePaths,
       });
     } catch (error) {

@@ -36,7 +36,8 @@ export function frameTimeMs(
 
 /** Export samples at the start of each frame, rounded down to milliseconds. */
 export function exportFrameTimeMs(frameIndex: number, fps: number = TIMELINE_FPS): number {
-  return Math.floor((frameIndex / safeFps(fps)) * 1_000);
+  // Keep integer millisecond boundaries exact before rounding (201 at 25 fps is 8040).
+  return Math.floor((frameIndex * 1_000) / safeFps(fps));
 }
 
 /** First frame index on the formal export grid at or after an integer millisecond. */

@@ -13,7 +13,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
-import { inspectDialogueAlignment } from '../../src/renderer/shell/desktopAutomationDialogueAlignment';
+import { inspectDialogueAlignment } from '../../src/shared/dialogue-alignment';
 import { executeRecordingDecision, recordingDecision, reviewDialogueRecording } from '../../src/renderer/shell/desktopAutomationRecordingReview';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from '../unit/domain/testProject';

@@ -5,7 +5,7 @@ import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import { resolveCharacterPartVisualSource } from '../models/character';
 import type { Project } from '../models/project';
 import type { ProjectAnimationDefinition } from '../models/animation';
-import { reconstructFlaGraphicStructure } from '../models/flaGraphicStructure';
+import { flaGraphicImageReference, reconstructFlaGraphicStructure } from '../models/flaGraphicStructure';
 import { findTalkingAnimation, listTalkingAnimationImageIds, resolveCharacterFaceSource, resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
 
 export type AssetReferenceKind =
@@ -112,8 +112,8 @@ function structureAssetIds(structure: FlaStructure, until?: string): ReadonlySet
   while (prepared.nextFrame < structure.frames.length) {
     const frame = structure.frames[prepared.nextFrame]!;
     for (const { node } of reconstructFlaGraphicStructure(structure, frame.ordinal)) {
-      if (node.type === 'bitmap' && node.assetId !== undefined) prepared.ids.add(node.assetId);
-      if (node.type === 'opaque' && node.fallbackAssetId !== undefined) prepared.ids.add(node.fallbackAssetId);
+      const image = flaGraphicImageReference(node);
+      if (image) prepared.ids.add(image.id);
     }
     prepared.nextFrame++;
     if (until !== undefined && prepared.ids.has(until)) return prepared.ids;

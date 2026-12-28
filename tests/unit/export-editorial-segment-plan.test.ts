@@ -109,6 +109,33 @@ it('retains qualified picture dependencies across an audio-only take but not cha
     return plan!.map(row => row.cacheKey);
   };
   const original = await layout();
+  // A later hard cut with an independent still must not own the earlier
+  // shot's picture, even when the replacement changes the asset catalog.
+  const tailId = randomUUID();
+  const variantKeys = async (color: number, sourceOutMs: number) => {
+    const bytes = Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(color) }));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const project = ProjectSchema.parse({ ...source,
+      assets: source.assets.map(row => row.id === IDS.assetChar2 ? { ...row, sha256: digest } : row),
+      shots: [shot, { ...shot, id: tailId, backgroundLayerId: null, layers: [
+        { ...shot.layers[0]!, source: { kind: 'asset', assetId: IDS.assetChar2 } },
+      ] }],
+      editorialSequences: source.editorialSequences!.map(sequence => ({ ...sequence, occurrences:
+        sequence.occurrences.map((row, i) => i === 1 ? { ...row, shotId: tailId, sourceOutMs } : row) })),
+    });
+    const input = frozen(project);
+    input.media.find(row => row.assetId === IDS.assetChar2)!.bytes = bytes;
+    input.candidate.mediaManifest.find(row => row.assetId === IDS.assetChar2)!.sha256 = digest;
+    const plan = await planEditorialMp4Segments(input, 36 + (sourceOutMs - 100) * 24 / 1000, 'renderer', 'encoder', undefined, 'fonts');
+    expect(plan).toHaveLength(3);
+    return plan!.map(row => row.cacheKey);
+  };
+  const beforeTail = await variantKeys(32, 3600);
+  const newTail = await variantKeys(90, 3600);
+  expect(newTail.map((key, i) => key !== beforeTail[i])).toEqual([false, true, true]);
+  const shorterTail = await variantKeys(90, 3100);
+  expect(shorterTail[0]).toBe(newTail[0]);
+  expect(shorterTail.at(-1)).not.toBe(newTail.at(-1));
   expect(await layout(selected(sound))).toEqual(original);
   const revised = await layout(selected(picture));
   expect(revised[0]).toBe(original[0]);
@@ -200,6 +227,23 @@ it('retains qualified picture dependencies across an audio-only take but not cha
   const keys = (plan: Awaited<ReturnType<typeof rows>>) => plan.map(row => row.cacheKey);
   const unchanged = await rows(settled);
   expect(unchanged.every(row => row.editorial?.identityBasis === 'resolved-sequence-picture')).toBe(true);
+  const captions = (startMs: number, endMs: number, text: string) => ProjectSchema.parse({
+    ...settled, editorialSequences: settled.editorialSequences!.map(sequence => ({
+      ...sequence, subtitleCues: text ? [{ id: captionId, startMs, endMs, text }] : [],
+    })),
+  });
+  const captionRevision = keys(await rows(captions(650, 950, 'Revised')));
+  const clearedCaptions = keys(await rows(captions(0, 0, '')));
+  expect(captionRevision[0]).not.toBe(keys(unchanged)[0]);
+  expect(captionRevision.slice(1)).toEqual(keys(unchanged).slice(1));
+  expect(clearedCaptions[0]).not.toBe(captionRevision[0]);
+  expect(clearedCaptions.slice(1)).toEqual(captionRevision.slice(1));
+  // The second appearance spans two encoded chunks. A caption that
+  // crosses the cut must affect both sides, but never the later tail.
+  const acrossCut = keys(await rows(captions(1450, 2000, 'Across the cut')));
+  expect(acrossCut.map((key, i) => key !== clearedCaptions[i])).toEqual([true, true, false]);
+  const lastCaption = keys(await rows(captions(3500, 3900, 'Tail only')));
+  expect(lastCaption.map((key, i) => key !== clearedCaptions[i])).toEqual([false, false, true]);
   // A hard cut with native characters, captions from ordinary dialogue and a
   // manual camera. Only the second appearance has a four-frame reaction.
   const cut = (project: typeof settled) => ProjectSchema.parse({ ...project, editorialSequences:

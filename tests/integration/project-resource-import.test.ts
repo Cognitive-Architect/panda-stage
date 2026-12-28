@@ -1402,6 +1402,7 @@ describe('ProjectResourceImportService integration', () => {
   });
 
   async function prepareLibraryTargets() {
+    const phase = resourceImportPhaseTrace('three-library-modes');
     const dir = await makeTempDir('panda-library-follow-');
     const { sourceRoot, sourceProject, characterId, bgAssetId, propAssetId } = await createSourceFixture(dir);
     const catalog = path.join(dir, 'library');
@@ -1425,6 +1426,7 @@ describe('ProjectResourceImportService integration', () => {
     await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(old));
     const issued = await library.publishCharacter({ libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId });
 
+    phase('publish');
     const openTarget = async (name: string) => {
       const doc = await projects.createAt(dir, name, { name });
       let scope = { projectRoot: doc.projectRoot, project: doc.project, baseRevision: 0, openInstanceId: 41 };
@@ -1446,11 +1448,15 @@ describe('ProjectResourceImportService integration', () => {
       };
       return { doc, installed, importer, access, scope: () => scope, replace };
     };
-    const follower = await openTarget('跟随');
-    const frozen = await openTarget('冻结');
-    const independent = await openTarget('独立');
+    // All three importers read the same published version but write separate
+    // projects. Drain every writer before fixture cleanup, even on failure.
+    const installs = [openTarget('跟随'), openTarget('冻结'), openTarget('独立')] as const;
+    await Promise.allSettled(installs);
+    const [follower, frozen, independent] = await Promise.all(installs);
+    phase('install-three-projects');
     await frozen.replace(setResourceLibraryCharacterMode(frozen.scope().project, frozen.installed.id, issued.entry.id, issued.version.id, 'frozen'));
     await independent.replace(setResourceLibraryCharacterMode(independent.scope().project, independent.installed.id, issued.entry.id, issued.version.id, 'independent'));
+    phase('save-independent-modes');
     return { dir, sourceRoot, sourceProject, characterId, bgAssetId, propAssetId, catalog, first, second,
       part, sourceAt, projects, library, issued, follower, frozen, independent };
   }

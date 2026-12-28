@@ -79,7 +79,11 @@ export const PERFORMANCE_ACTION_LABELS: Readonly<
   'camera-motion': '运镜',
 };
 
-const CAMERA_PRESET_BY_LABEL: Readonly<Record<string, CameraMotionPresetId>> = {
+type ScriptCameraPreset = CameraMotionPresetId | 'follow';
+const CAMERA_PRESET_BY_LABEL: Readonly<Record<string, ScriptCameraPreset>> = {
+  跟随: 'follow',
+  跟拍: 'follow',
+  follow: 'follow',
   推近: 'push-in',
   拉近: 'push-in',
   拉远: 'pull-out',
@@ -90,7 +94,7 @@ const CAMERA_PRESET_BY_LABEL: Readonly<Record<string, CameraMotionPresetId>> = {
   回全景: 'return-to-full-stage',
 };
 
-function resolveCameraPreset(value: string): CameraMotionPresetId | null {
+function resolveCameraPreset(value: string): ScriptCameraPreset | null {
   const trimmed = value.trim();
   if (trimmed in CAMERA_MOTION_PRESET_LABELS) {
     return trimmed as CameraMotionPresetId;
@@ -114,6 +118,8 @@ const ACTION_BY_LABEL: Readonly<Record<string, PerformanceDirectiveAction>> = {
   配方: 'action-recipe',
   操作配方: 'action-recipe',
   运镜: 'camera-motion',
+  跟拍: 'camera-motion',
+  跟随: 'camera-motion',
   镜头运动: 'camera-motion',
   推近: 'camera-motion',
   拉近: 'camera-motion',
@@ -194,7 +200,7 @@ export interface ParsedPerformanceDirective {
   readonly expressionName?: string;
   readonly characterActionName?: string;
   readonly recipeName?: string;
-  readonly cameraPreset?: CameraMotionPresetId;
+  readonly cameraPreset?: ScriptCameraPreset;
   readonly cameraAmplitude?: number;
   readonly parseIssue?: {
     readonly code: PerformanceParseIssueCode;
@@ -504,6 +510,7 @@ function parsePerformanceDirectiveLine(
       const val = token.slice(eqIndex + 1).trim();
       const objectOption = scriptPerformanceObjectOption(key);
       if (objectOption === 'target') {
+        if (targetSlot && action === 'camera-motion') return makeIssue('PERFORMANCE_EMPTY_TARGET', '请只指定一个跟拍角色。');
         targetSlot = parsePerformanceTarget(val);
         if (/^已移除(?:草稿)?(?:角色|道具)\d+$/u.test(val))
           return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
@@ -784,7 +791,7 @@ function parsePerformanceDirectiveLine(
   }
 
   if (action === 'camera-motion') {
-    let cameraPreset: CameraMotionPresetId | null = null;
+    let cameraPreset: ScriptCameraPreset | null = null;
     let cameraAmplitude: number | undefined;
     const defaultPreset =
       actionLabel === '拉远' ? 'pull-out' : resolveCameraPreset(actionLabel);
@@ -842,9 +849,13 @@ function parsePerformanceDirectiveLine(
       );
     }
 
+    const preset = cameraPreset ?? defaultPreset ?? 'push-in';
+    if (preset === 'follow' && (targetSlot?.kind !== 'cast' || cameraAmplitude !== undefined)) {
+      return makeIssue('PERFORMANCE_EMPTY_TARGET', '跟拍须指定一个角色，例「运镜｜预设=跟随｜目标=角色1」，无需幅度。', dialogueOrdinal, actionLabel, action);
+    }
     return {
       ...base,
-      cameraPreset: cameraPreset ?? defaultPreset ?? 'push-in',
+      cameraPreset: preset,
       ...(cameraAmplitude !== undefined ? { cameraAmplitude } : {}),
     };
   }
