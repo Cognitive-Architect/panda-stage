@@ -72,6 +72,11 @@ const SeriesStoreSchema = z.strictObject({
     })).optional(),
   })),
 });
+// Local continuity backup, deliberately not an export/handoff or a new approval owner.
+const StyleBackupStoreSchema = z.strictObject({ version: z.literal(1), backups: z.array(z.strictObject({
+  id: z.uuid(), seriesId: z.string(), episode: SeriesEpisodeSchema,
+  decisions: z.array(SeriesStyleDecisionSchema).min(1).max(24),
+})).max(16) });
 type Store = z.infer<typeof SeriesStoreSchema>;
 type Series = Store['series'][number];
 type Binding = Series['bindings'][number];
@@ -617,6 +622,7 @@ export function createDesktopAutomationSeries(options: {
   const assetGraph = createSavedProjectAssetGraph(options.userData);
   const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, options.userData);
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
+  const styleBackupFile = path.join(options.userData, 'creative-studio-continuity-style-backups.json');
   let tail: Promise<unknown> = Promise.resolve();
   const read = async () => await readBoundedJsonFile(filename, MAX_STORE_BYTES, SeriesStoreSchema, 'Series continuity') ??
     { version: 1 as const, series: [] };
@@ -862,7 +868,8 @@ export function createDesktopAutomationSeries(options: {
           return { ok: false, code: 'REVISION_CONFLICT', message: '当前工程未绑定到所选分集，旧定位已失效。' };
         return reject('当前工程未绑定到所选分集。');
       }
-      const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision';
+      const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision' || command.action === 'backup-style-decisions' ||
+        command.action === 'preview-style-decision-backup' || command.action === 'restore-style-decision-backup';
       const methodEvidence = command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence';
       const closeout = command.action === 'suggest-closeout' || command.action === 'decide-closeout';
       const forTarget = closeout || styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
@@ -1195,6 +1202,55 @@ export function createDesktopAutomationSeries(options: {
     }
     if (command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence')
       return methodEvidence(store, series, command, workbench);
+    if (command.action === 'backup-style-decisions' || command.action === 'preview-style-decision-backup' ||
+        command.action === 'restore-style-decision-backup') {
+      const episode = series.episodes.find(row => row.episodeId === command.episodeId);
+      const proof = episode && await pinnedPerformanceEpisode(episode);
+      if (!episode || proof?.status !== 'verified' || !samePath(proof.root, episode.projectRoot))
+        return reject('原决定所属作品身份无法核对。');
+      const verifyOwner = async () => {
+        const latest = await pinnedPerformanceEpisode(episode);
+        if (latest.status !== 'verified' || latest.root !== proof.root || !samePath(latest.root, episode.projectRoot) || latest.version !== proof.version ||
+            workbench && !matchedEditor(workbench)) throw Error('决定所属作品或编辑范围已变化。');
+      };
+      const backups = await readBoundedJsonFile(styleBackupFile, MAX_STORE_BYTES, StyleBackupStoreSchema, 'Local style backups') ??
+        { version: 1 as const, backups: [] };
+      if (command.action === 'backup-style-decisions') {
+        const decisions = command.decisionKeys.map(key => series.styleDecisions?.find(row => row.key === key && row.episodeId === episode.episodeId));
+        if (decisions.some(row => !row) || backups.backups.length >= 16) return reject('所选决定不存在或本地备份容量已满。');
+        const backup = { id: randomUUID(), seriesId: series.id, episode, decisions: decisions.filter(row => row !== undefined) };
+        await writeDurableJsonFile({ ...backups, backups: [...backups.backups, backup] }, {
+          targetPath: styleBackupFile, temporaryPath: path.join(options.userData, `.continuity-backup-${randomUUID()}.tmp`),
+          maxBytes: MAX_STORE_BYTES, label: 'Local style backups', afterSync: verifyOwner,
+        });
+        return ok({ status: 'backed-up', backupId: backup.id, decisionKeys: command.decisionKeys, affectsSavedProjects: false });
+      }
+      const backup = backups.backups.find(row => row.id === command.backupId && row.seriesId === series.id &&
+        row.episode.episodeId === episode.episodeId && row.episode.projectId === episode.projectId &&
+        samePath(row.episode.projectRoot, proof.root));
+      if (!backup) return reject('备份不属于当前作品或已不可用。');
+      const status = (row: SeriesStyleDecision) =>
+        row.episodeId !== episode.episodeId || row.state === 'discarded' || series.styleRejections?.some(rejection => rejection.key === row.key)
+          ? 'denied' : series.styleDecisions?.some(current => current.key === row.key && current.episodeId === episode.episodeId)
+            ? 'already-recorded' : 'held-only';
+      // Preview is metadata only; no source examples, private methods, or approval grants cross this boundary.
+      const rows = backup.decisions.map(row => ({ key: row.key, originalState: row.state, restoreStatus: status(row),
+        token: fingerprint([backup.id, episode.projectId, row, status(row)]) }));
+      await verifyOwner();
+      if (command.action === 'preview-style-decision-backup') return ok({ status: 'preview', backupId: backup.id, rows, affectsSavedProjects: false });
+      const selected = backup.decisions.find(row => row.key === command.decisionKey);
+      const receipt = rows.find(row => row.key === command.decisionKey);
+      if (!selected || receipt?.token !== command.expectedToken || status(selected) !== 'held-only' ||
+          (series.styleDecisions?.length ?? 0) >= 128) return reject('所选历史决定不可恢复，请重新核对。');
+      const { habit, ...historical } = selected;
+      const restored = SeriesStyleDecisionSchema.parse({ ...historical, state: 'held',
+        ...((habit || selected.hadHabit) && { hadHabit: true }) });
+      series.styleDecisions = [...(series.styleDecisions ?? []), restored];
+      // No scoped approval is inserted or updated: even a previously active habit
+      // returns only as an inert history decision, never as a recommendation.
+      await save(store, workbench, verifyOwner);
+      return ok({ status: 'restored-held', decisionKey: restored.key, affectsSavedProjects: false });
+    }
     if (command.action === 'withdraw-style-decision') {
       const decision = series.styleDecisions?.find(row => row.key === command.decisionKey &&
         row.episodeId === command.episodeId && row.reviewToken === command.expectedReviewToken && fingerprint(row) === command.expectedDispositionHash);

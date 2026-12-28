@@ -1841,3 +1841,108 @@ it('limits classified habits to exact explicitly selected works without sharing 
     expect(await query('other')).toMatchObject({habit:{status:'recommended',classifiedHints:[{kind:'studio'}]}});
   } finally {await rm(folder,{recursive:true,force:true});}
 });
+
+it('restores one local style backup as held history without granting a habit or overwriting a later veto', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-style-backup-'));
+  try {
+    const userData = path.join(folder, 'app');
+    const projects = new ProjectService();
+    const stages = await Promise.all(['a', 'b', 'c', 'd', 'target'].map(async (episodeId, index) => {
+      const root = path.join(folder, episodeId + '.pandastage');
+      const stage = await stagePerformance(projects, root);
+      return { ...stage, episodeId, root, index, bytes: await readFile(path.join(root, 'project.json')) };
+    }));
+    let series = createDesktopAutomationSeries({ userData });
+    const send = (command: Spec) => series({ name: 'series.continuity', seriesId: 'series', ...command });
+    const data = async (command: Spec) => {
+      const result = await send(command);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const stage of stages) await data({ action: 'link-episode', episode: { episodeId: stage.episodeId, projectRoot: stage.root,
+      projectId: stage.staged.id, productionOrder: stage.index + 1, label: stage.episodeId, story: { start: 0, end: 500 } } });
+    for (const stage of stages.slice(0, 4)) {
+      const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
+      await data({ action: 'save-resource', resource: { id: stage.episodeId, episodeId: stage.episodeId, resourceId: stage.actionId,
+        kind: 'character-action', status: 'unused-candidate', recordedBy: '导演', suitability: '停顿', selection } });
+      const proof = await data({ action: 'review-performance', resourceRecordId: stage.episodeId });
+      await data({ action: 'approve-resource', resourceRecordId: stage.episodeId, expectedDefinitionHash: String(proof.definitionHash),
+        expectedPerformanceHash: String(proof.performanceHash), approval: { director: '导演', scope: { kind: 'style', label: stage.index < 2 ? '慢' : '快' },
+          note: '私有理由', performance: { ...selection, reasonAuthor: '导演', conditions: '普通戏', usage: 'example',
+            styleChoice: { purpose: '揭晓', motive: 'intentional' } } } });
+    }
+    const query = (recommendationStyle: string) => data({ action: 'query', episodeId: 'target', recommendResources: true, recommendationStyle });
+    const [slow, fast] = await Promise.all(['慢', '快'].map(async style => (await query(style)).styleSuggestions as SeriesStyleSuggestion[]));
+    const a = await data({ action: 'decide-style-suggestion', episodeId: 'target', recommendationStyle: '慢', reviewToken: slow[0]!.reviewToken,
+      director: '导演', method: '私有方法', decision: 'activate', representativeResourceId: 'a',
+      habitScope: { kind: 'habit', key: '习惯', story: { start: 0, end: 500 }, target: { kind: 'series' } } });
+    const b = await data({ action: 'decide-style-suggestion', episodeId: 'target', recommendationStyle: '快', reviewToken: fast[0]!.reviewToken,
+      director: '导演', method: '另一个决定', decision: 'hold' });
+    const keyA = (a.decision as { key: string }).key;
+    const keyB = (b.decision as { key: string }).key;
+    const backup = await data({ action: 'backup-style-decisions', episodeId: 'target', decisionKeys: [keyA, keyB] });
+    const backupId = String(backup.backupId);
+    const select = { episodeId: 'target', backupId };
+    const preview = () => data({ action: 'preview-style-decision-backup', ...select });
+    expect((await preview()).rows).toMatchObject([{ key: keyA, restoreStatus: 'already-recorded' }, { key: keyB, restoreStatus: 'already-recorded' }]);
+    expect(await send({ action: 'preview-style-decision-backup', ...select, episodeId: 'a' })).toMatchObject({ ok: false });
+    const file = path.join(userData, 'creative-studio-continuity.json');
+    const backupFile = path.join(userData, 'creative-studio-continuity-style-backups.json');
+    const target = stages[4]!;
+    const otherRoot = target.root + '.relocated';
+    const withAliasedOwner = async (operation: () => Promise<void>) => {
+      const priorContinuity = await readFile(file), priorBackup = await readFile(backupFile);
+      await rename(target.root, otherRoot);
+      await symlink(otherRoot, target.root, 'junction');
+      try {
+        // The registered path still resolves to the same UUID and exact
+        // project bytes, but no longer resolves to the registered root.
+        expect(await readFile(path.join(target.root, 'project.json'))).toEqual(target.bytes);
+        await operation();
+        expect(await readFile(file)).toEqual(priorContinuity);
+        expect(await readFile(backupFile)).toEqual(priorBackup);
+      } finally {
+        await rm(target.root);
+        await rename(otherRoot, target.root);
+      }
+    };
+    await withAliasedOwner(async () => {
+      expect(await send({ action: 'backup-style-decisions', episodeId: 'target', decisionKeys: [keyA] })).toMatchObject({ ok: false });
+      expect(await send({ action: 'preview-style-decision-backup', ...select })).toMatchObject({ ok: false });
+    });
+    // Simulate a missing local record after the backup, not an undo of
+    // an authored decision. The normal recovery action has no arbitrary path.
+    const local = JSON.parse(await readFile(file, 'utf8'));
+    local.series[0].styleDecisions = [];
+    local.series[0].resources[0].scopedApprovals = local.series[0].resources[0].scopedApprovals.filter(
+      (row: { scope: { kind: string } }) => row.scope.kind !== 'habit');
+    await writeFile(file, JSON.stringify(local));
+    series = createDesktopAutomationSeries({ userData });
+    const ready = await preview();
+    expect(JSON.stringify(ready)).not.toContain('私有');
+    const rows = ready.rows as { key: string; token: string; restoreStatus: string }[];
+    expect(rows.map(row => row.restoreStatus)).toEqual(['held-only', 'held-only']);
+    await withAliasedOwner(async () => {
+      expect(await send({ action: 'restore-style-decision-backup', ...select, decisionKey: keyA, expectedToken: rows[0]!.token }))
+        .toMatchObject({ ok: false });
+    });
+    expect(await data({ action: 'restore-style-decision-backup', ...select, decisionKey: keyA, expectedToken: rows[0]!.token }))
+      .toMatchObject({ status: 'restored-held', affectsSavedProjects: false });
+    const restored = JSON.parse(await readFile(file, 'utf8'));
+    expect(restored.series[0].styleDecisions).toMatchObject([{ key: keyA, state: 'held', hadHabit: true }]);
+    expect(restored.series[0].styleDecisions[0]).not.toHaveProperty('habit');
+    expect(restored.series[0].resources).toEqual(local.series[0].resources);
+    expect(await send({ action: 'restore-style-decision-backup', ...select, decisionKey: keyA, expectedToken: rows[0]!.token }))
+      .toMatchObject({ ok: false });
+    await data({ action: 'reject-style-suggestion', episodeId: 'target', recommendationStyle: '快', reviewToken: fast[0]!.reviewToken });
+    const refused = await preview();
+    expect(refused.rows).toMatchObject([{ key: keyA, restoreStatus: 'already-recorded' }, { key: keyB, restoreStatus: 'denied' }]);
+    const before = await readFile(file);
+    expect(await send({ action: 'restore-style-decision-backup', ...select, decisionKey: keyB, expectedToken: rows[1]!.token })).toMatchObject({ ok: false });
+    expect(await readFile(file)).toEqual(before);
+    await rename(target.root, target.root + '.missing');
+    expect(await send({ action: 'preview-style-decision-backup', ...select })).toMatchObject({ ok: false });
+    await rename(target.root + '.missing', target.root);
+    for (const stage of stages) expect(await readFile(path.join(stage.root, 'project.json'))).toEqual(stage.bytes);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
