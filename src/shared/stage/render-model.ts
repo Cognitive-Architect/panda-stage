@@ -21,6 +21,7 @@ import {
   buildStageLayerRenderInstruction,
   type StageLayerRenderInstruction,
 } from './layer-render-contract';
+import { findAssetById, findShotById } from '../../domain/selectors/projectCollectionIndex';
 import { parseFlaVideoFrameAssetKey } from '../fla-video-clock';
 
 /**
@@ -124,7 +125,7 @@ function imageAsset(
 ): RenderModelAsset {
   const videoFrame = parseFlaVideoFrameAssetKey(assetId);
   if (videoFrame) {
-    const videoAsset = project.assets.find((candidate) => candidate.id === videoFrame.assetId);
+    const videoAsset = findAssetById(project.assets, videoFrame.assetId);
     if (
       videoAsset &&
       videoAsset.kind === 'video' &&
@@ -139,7 +140,7 @@ function imageAsset(
       };
     }
   }
-  const asset = project.assets.find((candidate) => candidate.id === assetId);
+  const asset = findAssetById(project.assets, assetId);
   if (
     !asset ||
     asset.kind !== 'image' ||
@@ -222,7 +223,7 @@ export function buildStageNestedGroup(project: Pick<RenderModelProject, 'assets'
   assetUrls: StageAssetUrlMap = {}, identity?: string): StageHistoryGroup {
     const owner = identity ?? `${sample.visual.ownerLayerId}:visual-group:${sample.id}`;
     const parts = sample.visual.parts.map((part): StageRenderPart => {
-      const asset = part.assetId ? project.assets.find(row => row.id === part.assetId) : undefined;
+      const asset = part.assetId ? findAssetById(project.assets, part.assetId) : undefined;
       const id = `${owner}:${part.partId}`;
       return { id, slot: part.slot, drawOrder: part.drawOrder,
         ...('characterPartId' in part.source ? { characterPartId: part.source.characterPartId } : {}),
@@ -236,7 +237,7 @@ export function buildStageNestedGroup(project: Pick<RenderModelProject, 'assets'
     });
     const ids = new Set(sample.visual.resources.required.map(row => row.assetId));
     const resources = [...ids].flatMap(assetId => {
-      const asset = project.assets.find(row => row.id === assetId);
+      const asset = findAssetById(project.assets, assetId);
       return asset && !parts.some(part => !part.flaGraphic && !part.nestedGroup && part.asset.id === assetId)
         ? [{ id: `${owner}:resource:${assetId}`, asset, sourceUrl: assetUrls[assetId] ?? '' }] : [];
     });
@@ -249,9 +250,7 @@ function isFormalCompositeProject(
   evaluatedShot: EvaluatedShot,
 ): project is FormalProject {
   const candidate = project as Partial<FormalProject>;
-  const shot = candidate.shots?.find(
-    (item) => item.id === evaluatedShot.shotId,
-  );
+  const shot = findShotById(candidate.shots, evaluatedShot.shotId);
   return Boolean(
     Array.isArray(candidate.characters) &&
       shot &&
@@ -348,9 +347,7 @@ function buildFormalStageRenderModel(
   failedImageAssetIds?: ReadonlySet<string>,
   options?: { collectCandidates?: boolean; camera?: CameraView },
 ): StageRenderModel {
-  const shot = project.shots.find(
-    (candidate) => candidate.id === evaluatedShot.shotId,
-  );
+  const shot = findShotById(project.shots, evaluatedShot.shotId);
   if (!shot) {
     throw new StageAssetError(
       'UNKNOWN_SHOT',

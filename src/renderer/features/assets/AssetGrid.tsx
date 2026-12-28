@@ -9,7 +9,7 @@ import {
 import { AnimationLibraryCard } from './AnimationLibraryPanel';
 import { AssetObjectMenu, type AssetObjectCommand } from './AssetObjectMenu';
 import { assetSelectionMode } from './useAssetBrowserSelection';
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 
 export interface AssetGridProps {
   items: readonly AssetLibraryItem[];
@@ -39,9 +39,10 @@ export interface AssetGridProps {
   animationPreviewItemId?: string | null;
   previewAvailable?: boolean;
   onCloseAnimationPreview?(): void;
+  commandsKey?: string;
 }
 
-export function AssetGrid({
+function AssetGridImpl({
   items,
   project,
   projectRoot,
@@ -151,3 +152,29 @@ export function AssetGrid({
     </div>
   );
 }
+
+export const AssetGrid = memo(AssetGridImpl, (prev, next) =>
+  prev.items === next.items &&
+  prev.projectRoot === next.projectRoot &&
+  prev.project.assets === next.project.assets &&
+  prev.project.animations === next.project.animations &&
+  prev.project.characters === next.project.characters &&
+  prev.selectedAssetId === next.selectedAssetId &&
+  prev.selectedItemIds === next.selectedItemIds &&
+  prev.draggingAssetId === next.draggingAssetId &&
+  prev.thumbnails === next.thumbnails &&
+  prev.rebuildingThumbnails === next.rebuildingThumbnails &&
+  prev.display === next.display &&
+  prev.sharedImageIds === next.sharedImageIds &&
+  prev.metadataErrors === next.metadataErrors &&
+  prev.animationPreviewItemId === next.animationPreviewItemId &&
+  prev.previewAvailable === next.previewAvailable &&
+  prev.commandsKey === next.commandsKey &&
+  prev.emptyMessage === next.emptyMessage &&
+  prev.emptyDescription === next.emptyDescription &&
+  prev.itemEditor === next.itemEditor &&
+  Boolean(prev.itemCommands) === Boolean(next.itemCommands) &&
+  Boolean(prev.onItemSelect) === Boolean(next.onItemSelect) &&
+  Boolean(prev.onItemActivate) === Boolean(next.onItemActivate) &&
+  Boolean(prev.onItemDragStart) === Boolean(next.onItemDragStart),
+);

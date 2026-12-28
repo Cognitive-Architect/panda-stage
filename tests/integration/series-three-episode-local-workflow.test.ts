@@ -140,7 +140,7 @@ it.each(['preparing', 'rendering'] as const)('hands two frozen local episodes ov
     queue = new ExportQueue(store, exporter);
     await queue.open();
     delivery = new SeriesDeliveryService(projects, queue);
-    production = new SeriesProductionService(journal, projects, undefined, undefined, folder, () => delivery);
+    production = new SeriesProductionService(journal, projects, undefined, undefined, folder, async () => delivery);
     expect(await view()).toMatchObject({ paused: true, items: [
       { jobId: normal.jobId, attempts: 0 }, { jobId: promoted.jobId, attempts: 0 },
     ] });

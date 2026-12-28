@@ -4,13 +4,11 @@ import { compositeEditorialCanvases } from './editorial-transition-canvas';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Konva from 'konva';
-import {
-  evaluateShotAtTime,
-  mapProjectTime,
-  prepareShotCamera,
-  resolveExportFrameAuthoringTime,
-  type Project,
-} from '../domain';
+import { evaluateShotAtTime } from '../domain/evaluate-shot-at-time';
+import { mapProjectTime } from '../domain/selectors/projectTime';
+import { prepareShotCamera } from '../domain/shot-camera';
+import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
+import type { Project } from '../domain/models/project';
 import type {
   ExportLoadFormalRequest,
   ExportLoadProbeRequest,

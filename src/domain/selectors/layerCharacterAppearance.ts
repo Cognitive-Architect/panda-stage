@@ -1,4 +1,5 @@
 import { isBundledGenesisFace } from '../services/genesis-face-art';
+import { findAssetById, findCharacterById } from './projectCollectionIndex';
 import { resolveCharacterPartVisualSource, type Character, type CharacterFaceSource, type AdaptivePartsCharacter, type CharacterSkin, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
 import type { Project } from '../models/project';
@@ -120,7 +121,7 @@ export function resolveLayerCharacter(
 ): Character | undefined {
   const source = layer.source;
   if (source.kind !== 'character') return;
-  let character = project.characters.find(item => item.id === source.characterId);
+  let character = findCharacterById(project.characters, source.characterId);
   if (character?.mode === 'adaptive-parts') {
     const rigless = activeRiglessAppearance(character, layer);
     if (rigless) return riglessProjection(character, rigless);
@@ -131,7 +132,7 @@ export function resolveLayerCharacter(
     if (visual?.kind === 'image' && project.assets) {
       const assets = project.assets;
       const replace = (id: string | undefined) => {
-        const asset = assets.find(item => item.id === id);
+        const asset = findAssetById(assets, id);
         return asset?.kind === 'image' && isBundledGenesisFace(asset, 'rig');
       };
       character = { ...applied,

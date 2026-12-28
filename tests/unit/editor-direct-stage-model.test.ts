@@ -1,0 +1,164 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  buildEditorStageRenderModel,
+  evaluateShotAtTime,
+} from '../../src/domain';
+import { buildEditorDirectStagePlan } from '../../src/renderer/features/canvas/editorDirectStageModel';
+import { canvasImageResourceKey } from '../../src/renderer/features/canvas/canvasImageResources';
+import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { buildProject } from './domain/testProject';
+
+describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing store', () => {
+  it('adapts EditorStageRenderModel to StageRenderModel reusing decoded images and continuity resource keys', () => {
+    const project = buildProject();
+    const shot = project.shots[0]!;
+    shot.layers[1]!.visualEffects = {
+      blend: 'normal',
+      blur: 2,
+      feather: 0,
+      glow: { radius: 6, color: '#66ccff' },
+      outline: { radius: 2, color: '#111111' },
+    };
+    const evaluatedShot = evaluateShotAtTime(shot, 0, project);
+    const stageModel = buildEditorStageRenderModel(project, shot, evaluatedShot);
+
+    const currentReadyImages = new Map<string, HTMLImageElement>();
+    const imagesByResourceKey = new Map<string, HTMLImageElement>();
+    const visualSourceKeysByLayer = new Map<string, ReadonlyMap<string, string>>();
+    for (const asset of project.assets) {
+      if (asset.kind !== 'image') continue;
+      currentReadyImages.set(asset.id, { width: asset.width, height: asset.height } as HTMLImageElement);
+    }
+    // Simulate a retained continuity image version for layer 1
+    const layer1AssetId = stageModel.layers[1]!.visual.parts[0]!.assetId!;
+    const retainedImg = { width: 128, height: 128 } as HTMLImageElement;
+    imagesByResourceKey.set(canvasImageResourceKey(layer1AssetId, 'retained-sha'), retainedImg);
+    visualSourceKeysByLayer.set(stageModel.layers[1]!.layer.id, new Map([[layer1AssetId, 'retained-sha']]));
+
+    const plan = buildEditorDirectStagePlan({
+      project,
+      stageModel,
+      evaluatedShot,
+      stageWidth: project.width,
+      stageHeight: project.height,
+      currentReadyImages,
+      imagesByResourceKey,
+      visualSourceKeysByLayer,
+      hasCoverageMasks: false,
+      hasOcclusionSplits: false,
+    });
+
+    expect(plan.supported).toBe(true);
+    if (!plan.supported) return;
+    expect(plan.model.layers.length).toBe(stageModel.layers.length);
+    const layer1Adapted = plan.model.layers.find((l) => l.id === stageModel.layers[1]!.layer.id)!;
+    expect(layer1Adapted.visualEffects?.blur).toBe(2);
+    expect(plan.borrowedImages.get(layer1Adapted.parts[0]!.asset.id)).toBe(retainedImg);
+
+    // Smoke-paint through DirectStagePainter with editor backgroundColor & DPR
+    const drawImage = vi.fn();
+    const fillRect = vi.fn();
+    const ctx = {
+      fillStyle: '',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect,
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      transform: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      clip: vi.fn(),
+      drawImage,
+    };
+    const target = { width: 0, height: 0, getContext: () => ctx } as unknown as HTMLCanvasElement;
+    const painter = new DirectStagePainter();
+    painter.syncBorrowedAssets(plan.borrowedImages);
+    // Strip visualEffects just for node-env smoke (no OffscreenCanvas in node)
+    const plainModel = {
+      ...plan.model,
+      layers: plan.model.layers.map((l) => ({ ...l, visualEffects: undefined })),
+    };
+    painter.paintFrame(target, plainModel, { pixelRatio: 1.5, backgroundColor: '#111914' });
+    expect(target.width).toBe(Math.round(project.width * 1.5));
+    expect(fillRect).toHaveBeenCalledWith(0, 0, project.width, project.height);
+    expect(drawImage).toHaveBeenCalled();
+    painter.dispose();
+  });
+
+  it('rejects missing decoded images, coverage masks, occlusion splits, or unsupported effect stacks cleanly', () => {
+    const project = buildProject();
+    const shot = project.shots[0]!;
+    const evaluatedShot = evaluateShotAtTime(shot, 0, project);
+    const stageModel = buildEditorStageRenderModel(project, shot, evaluatedShot);
+    const currentReadyImages = new Map<string, HTMLImageElement>();
+    for (const asset of project.assets) {
+      if (asset.kind !== 'image') continue;
+      currentReadyImages.set(asset.id, { width: asset.width, height: asset.height } as HTMLImageElement);
+    }
+
+    // Missing image falls back to Konva
+    expect(
+      buildEditorDirectStagePlan({
+        project,
+        stageModel,
+        evaluatedShot,
+        stageWidth: project.width,
+        stageHeight: project.height,
+        currentReadyImages: new Map(),
+        imagesByResourceKey: new Map(),
+        hasCoverageMasks: false,
+        hasOcclusionSplits: false,
+      }).supported,
+    ).toBe(false);
+
+    // Coverage mask falls back to Konva
+    expect(
+      buildEditorDirectStagePlan({
+        project,
+        stageModel,
+        evaluatedShot,
+        stageWidth: project.width,
+        stageHeight: project.height,
+        currentReadyImages,
+        imagesByResourceKey: new Map(),
+        hasCoverageMasks: true,
+        hasOcclusionSplits: false,
+      }).supported,
+    ).toBe(false);
+
+    // Occlusion splits fall back to Konva
+    expect(
+      buildEditorDirectStagePlan({
+        project,
+        stageModel,
+        evaluatedShot,
+        stageWidth: project.width,
+        stageHeight: project.height,
+        currentReadyImages,
+        imagesByResourceKey: new Map(),
+        hasCoverageMasks: false,
+        hasOcclusionSplits: true,
+      }).supported,
+    ).toBe(false);
+  });
+
+  it('tracks session-only timeline scrubbing state and resets on shot change', () => {
+    timelineUiStore.setScrubbing(false);
+    expect(timelineUiStore.getSnapshot().scrubbing).toBe(false);
+
+    timelineUiStore.setScrubbing(true);
+    expect(timelineUiStore.getSnapshot().scrubbing).toBe(true);
+
+    timelineUiStore.resetForShot();
+    expect(timelineUiStore.getSnapshot().scrubbing).toBe(false);
+  });
+});

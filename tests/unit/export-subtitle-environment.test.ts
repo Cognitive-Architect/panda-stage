@@ -2,7 +2,15 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { fingerprintSubtitleFonts } from '../../src/main/services/export-subtitle-environment';
+import { fingerprintSubtitleFonts, windowsSubtitleEnvironment } from '../../src/main/services/export-subtitle-environment';
+
+it.runIf(process.platform === 'win32')('uses the registry fallback without a helper and rejects external font registrations', async () => {
+  const fallback = await windowsSubtitleEnvironment('zh-CN', async () => undefined);
+  expect(fallback).toHaveLength(64);
+  const native = (file: string) => windowsSubtitleEnvironment('zh-CN', async () => ({ files: [file], configuration: 'registered' }));
+  expect(await native('arial.ttf')).toHaveLength(64);
+  expect(await native('D:\\outside\\arial.ttf')).toBeUndefined();
+});
 
 it('accounts for font files, fallback registrations and locale without depending on unrelated files', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-fonts-'));

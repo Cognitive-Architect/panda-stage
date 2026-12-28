@@ -65,7 +65,7 @@ import { AssetSequenceReference } from './AssetVideoReference';
 import { AssetGrid } from './AssetGrid';
 import { AssetInlineRename } from './AssetInlineRename';
 import type { AssetObjectCommand } from './AssetObjectMenu';
-import { useAssetBrowserSelection } from './useAssetBrowserSelection';
+import { type assetSelectionMode, useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
 import { useImportFeedbackDismiss } from './useImportFeedbackDismiss';
 import {
@@ -1082,7 +1082,9 @@ export function AssetLibrary({
     };
   }, [projectIdentity, projectInstanceId, thumbnailProjectId, thumbnailProjectRoot]);
 
+  const hasSnapshot = Boolean(snapshot);
   useEffect(() => {
+    if (!hasSnapshot) return;
     const requestThumbnail = (assetId: string) => {
       if (thumbnailInputs.has(assetId)) void requestVisibleThumbnail.current(assetId, thumbnailInputs.get(assetId));
     };
@@ -1110,7 +1112,7 @@ export function AssetLibrary({
     if (observer) cards.forEach(card => observer.observe(card));
     else cards.forEach(requestCardThumbnail);
     return () => observer?.disconnect();
-  }, [compactImport, pageItems, projectIdentity, selectedAssetId, snapshot, thumbnailInputs, view]);
+  }, [compactImport, hasSnapshot, pageItems, projectIdentity, selectedAssetId, thumbnailInputs, view]);
 
   const openAssetDetails = (assetId: string, itemId?: string): void => {
     setSelectedAssetId(assetId);
@@ -1785,6 +1787,79 @@ export function AssetLibrary({
     }
   }, [dismissBriefStatus, hideHeading, onViewChange, projectIdentity, projectInstanceId]);
 
+  const gridActionsRef = useRef<{
+    findCurrentItem: typeof findCurrentItem;
+    selectItem: typeof browserSelection.select;
+    activateItem: typeof activateItem;
+    itemCommands: typeof itemCommands;
+    closeAnimationPreview: typeof closeAnimationPreview;
+    refreshAssetMetadata: typeof refreshAssetMetadata;
+    selectAsset: typeof selectAsset;
+    projectInstanceId: number | null;
+  } | null>(null);
+  gridActionsRef.current = {
+    findCurrentItem,
+    selectItem: browserSelection.select,
+    activateItem,
+    itemCommands,
+    closeAnimationPreview,
+    refreshAssetMetadata,
+    selectAsset,
+    projectInstanceId,
+  };
+  const handleGridItemSelect = useCallback((item: AssetLibraryItem, mode?: ReturnType<typeof assetSelectionMode> | 'context') => {
+    const actions = gridActionsRef.current;
+    if (actions?.findCurrentItem(item.id)) actions.selectItem(item.id, mode);
+  }, []);
+  const handleGridItemActivate = useCallback((item: AssetLibraryItem) => {
+    gridActionsRef.current?.activateItem(item);
+  }, []);
+  const handleGridItemDragStart = useCallback((item: AssetLibraryItem, dataTransfer: DataTransfer) => {
+    const actions = gridActionsRef.current;
+    if (!actions?.findCurrentItem(item.id)) return false;
+    const current = editorProjectStore.getSnapshot();
+    const targetShot = shotStore.getCurrentShotId();
+    actions.selectItem(item.id);
+    if (current && actions.projectInstanceId !== null && targetShot) {
+      writeAssetBrowserDropTarget(dataTransfer, {
+        projectId: current.project.id,
+        projectInstanceId: actions.projectInstanceId,
+        projectRevision: current.revision,
+        shotId: targetShot,
+      });
+    }
+    return Boolean(current && actions.projectInstanceId !== null && targetShot);
+  }, []);
+  const handleGridItemCommands = useCallback((item: AssetLibraryItem) => {
+    return (gridActionsRef.current?.itemCommands(item) ?? []).map((command) => ({
+      ...command,
+      run: () => {
+        const latest = gridActionsRef.current?.itemCommands(item).find((candidate) => candidate.id === command.id);
+        return latest?.run();
+      },
+    }));
+  }, []);
+  const handleGridCloseAnimationPreview = useCallback(() => {
+    gridActionsRef.current?.closeAnimationPreview();
+  }, []);
+  const handleGridCanDragAsset = useCallback((assetId: string) => !editorProjectStore.isAssetDeletePending(assetId), []);
+  const handleGridDragEnd = useCallback(() => {
+    setDraggingAssetId(null);
+    setDragOver(false);
+  }, []);
+  const handleGridRebuildThumbnail = useCallback((assetId: string) => {
+    void gridActionsRef.current?.refreshAssetMetadata(assetId);
+  }, []);
+  const handleGridSelectAsset = useCallback((assetId: string) => {
+    gridActionsRef.current?.selectAsset(assetId);
+  }, []);
+  const handleGridThumbnailError = useCallback((assetId: string, attempted: ThumbnailState) => {
+    setThumbnails(current => current[assetId] === attempted
+      ? { ...current, [assetId]: thumbnailStateAfterDecodeError(attempted) }
+      : current);
+  }, []);
+  const assetGridCommandsKey = `${busy}:${playheadAtStart}:${mediaPreviewAvailable}:${editorProjectStore.getPendingAssetDeleteId() ?? ''}:${shotStore.getCurrentShotId() ?? ''}`;
+
   return (
     <section
       className={[
@@ -2152,48 +2227,27 @@ export function AssetLibrary({
                 projectRoot={snapshot.projectRoot}
                 display={compactImport ? display : undefined}
                 selectedItemIds={browserSelection.selectedIds}
-                onItemSelect={compactImport ? (item, mode) => {
-                  if (findCurrentItem(item.id)) browserSelection.select(item.id, mode);
-                } : undefined}
-                onItemActivate={compactImport ? activateItem : undefined}
+                onItemSelect={compactImport ? handleGridItemSelect : undefined}
+                onItemActivate={compactImport ? handleGridItemActivate : undefined}
                 sharedImageIds={sharedImageIds}
-                canDragAsset={assetId => !editorProjectStore.isAssetDeletePending(assetId)}
-                onItemDragStart={compactImport ? (item, dataTransfer) => {
-                  if (!findCurrentItem(item.id)) return false;
-                  const current = editorProjectStore.getSnapshot();
-                  const targetShot = shotStore.getCurrentShotId();
-                  browserSelection.select(item.id);
-                  if (current && projectInstanceId !== null && targetShot) {
-                    writeAssetBrowserDropTarget(dataTransfer, {
-                      projectId: current.project.id, projectInstanceId, projectRevision: current.revision, shotId: targetShot,
-                    });
-                  }
-                  return Boolean(current && projectInstanceId !== null && targetShot);
-                } : undefined}
-                itemCommands={compactImport ? itemCommands : undefined}
+                canDragAsset={handleGridCanDragAsset}
+                onItemDragStart={compactImport ? handleGridItemDragStart : undefined}
+                itemCommands={compactImport ? handleGridItemCommands : undefined}
+                commandsKey={assetGridCommandsKey}
                 animationPreviewItemId={animationPreview?.projectIdentity === projectIdentity ? animationPreview.itemId : null}
                 previewAvailable={compactImport ? mediaPreviewAvailable : undefined}
-                onCloseAnimationPreview={compactImport ? closeAnimationPreview : undefined}
+                onCloseAnimationPreview={compactImport ? handleGridCloseAnimationPreview : undefined}
                 itemEditor={activeRenameDraft ? item => item.id === activeRenameDraft.itemId ? (
                   <AssetInlineRename name={activeRenameDraft.originalName} draft={activeRenameDraft.value}
                     onChange={value => setRenameDraft(current => current ? { ...current, value } : null)}
                     onSave={() => saveInlineRename(activeRenameDraft)} onCancel={() => finishInlineRename(activeRenameDraft)} />
                 ) : null : undefined}
                 draggingAssetId={draggingAssetId}
-                onDragEnd={() => {
-                  setDraggingAssetId(null);
-                  setDragOver(false);
-                }}
+                onDragEnd={handleGridDragEnd}
                 onDragStart={setDraggingAssetId}
-                onRebuildThumbnail={(assetId) =>
-                  void refreshAssetMetadata(assetId)
-                }
-                onSelect={selectAsset}
-                onThumbnailError={(assetId, attempted) => {
-                  setThumbnails(current => current[assetId] === attempted
-                    ? { ...current, [assetId]: thumbnailStateAfterDecodeError(attempted) }
-                    : current);
-                }}
+                onRebuildThumbnail={handleGridRebuildThumbnail}
+                onSelect={handleGridSelectAsset}
+                onThumbnailError={handleGridThumbnailError}
                 emptyMessage={
                   isSearchActive
                     ? '没有匹配的素材'

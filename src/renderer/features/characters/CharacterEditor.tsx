@@ -26,7 +26,7 @@ import {
 import type { ThumbnailState } from '../assets/AssetCard';
 import type { CharacterAssemblyEditTarget, CharacterAssemblySnapshot } from '../../stores/characterAssemblySessionStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
-import { CharacterAssemblyWorkbench } from './CharacterAssemblyWorkbench';
+import { CharacterAssemblyWorkbench } from '../../shell/lazyWorkspaces';
 import { Button } from '../../ui/Button';
 import { CharacterCompactObjectRow } from './CharacterCompactObjectRow';
 import { CharacterExpressionThumbnail } from './CharacterIdentity';

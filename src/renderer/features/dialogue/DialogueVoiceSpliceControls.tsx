@@ -7,7 +7,7 @@ import {
 } from '../../../domain/services/DialogueVoiceSplice';
 import type { AudioAsset, Dialogue, Project, Shot } from '../../../domain/models';
 import { prepareVerifiedDialogueSplice } from '../../shell/desktopAutomationDialogueSplice';
-import { ProductPreviewOverlay } from '../../shell/ProductPreviewOverlay';
+import { ProductPreviewOverlay } from '../../shell/lazyWorkspaces';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 
 type Plan = ReturnType<typeof planDialogueVoiceSplice>;

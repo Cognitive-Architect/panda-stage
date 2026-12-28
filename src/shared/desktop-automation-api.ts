@@ -55,7 +55,7 @@ import { ComicExtractionSchema, EnsembleRecipeRunSchema, EnsembleRecipeSchema } 
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinAnchorEditSchema, VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
 import { NativeBitmapTraceOptionsSchema } from '../domain/models/nativeBitmapTrace';
-import { NativeGraphicBooleanOperationSchema } from '../domain/native-graphic-boolean';
+import { NativeGraphicBooleanOperationSchema } from '../domain/models/nativeGraphicBoolean';
 import { NativeGraphicDrawingSchema, NativeGraphicPaintEditsSchema } from '../domain/models/nativeGraphicDrawing';
 import { LayerAdjustmentSchema } from '../domain/models/layerAdjustment';
 import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';

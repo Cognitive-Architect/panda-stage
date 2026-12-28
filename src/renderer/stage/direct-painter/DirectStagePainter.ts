@@ -17,11 +17,14 @@ import {
   type DirectCanvas2D,
   type DirectCanvasSurface,
 } from './effectsDirectCanvas';
-import { CachedSubtitlePainter } from './subtitleDirectCanvas';
+import { CachedSubtitlePainter, textBaselineOffset } from './subtitleDirectCanvas';
 
 export interface DirectPaintFrameOptions {
   readonly camera?: CameraView | null;
   readonly solidClear?: boolean;
+  readonly backgroundColor?: string;
+  readonly pixelRatio?: number;
+  readonly showStageLabel?: boolean;
   readonly directOutput?: DirectExportViewport | null;
   readonly captions?: readonly ActiveSubtitleCaption[];
   readonly captionArea?: CaptionArea;
@@ -287,6 +290,24 @@ export class DirectStagePainter {
     this.imagesByAssetId.set(assetId, { image: source, owned: false });
   }
 
+  /**
+   * Synchronize borrowed (caller-owned) decoded image assets without clearing
+   * the local visual-effects cache when asset references are unchanged.
+   */
+  syncBorrowedAssets(assets: ReadonlyMap<string, CanvasImageSource>): void {
+    for (const [id, entry] of this.imagesByAssetId) {
+      if (!entry.owned && !assets.has(id)) {
+        this.releaseAsset(id);
+      }
+    }
+    for (const [id, source] of assets) {
+      if (this.imagesByAssetId.get(id)?.image !== source) {
+        this.releaseAsset(id);
+        this.imagesByAssetId.set(id, { image: source, owned: false });
+      }
+    }
+  }
+
   private releaseAsset(assetId: string): void {
     const asset = this.imagesByAssetId.get(assetId);
     if (!asset) return;
@@ -358,14 +379,20 @@ export class DirectStagePainter {
     const directOutput = options.directOutput ?? null;
     const outWidth = directOutput?.width ?? model.width;
     const outHeight = directOutput?.height ?? model.height;
-    if (target.width !== outWidth || target.height !== outHeight) {
-      target.width = outWidth;
-      target.height = outHeight;
+    const pixelRatio =
+      options.pixelRatio !== undefined && Number.isFinite(options.pixelRatio) && options.pixelRatio > 0
+        ? options.pixelRatio
+        : 1;
+    const backingWidth = Math.max(1, Math.round(outWidth * pixelRatio));
+    const backingHeight = Math.max(1, Math.round(outHeight * pixelRatio));
+    if (target.width !== backingWidth || target.height !== backingHeight) {
+      target.width = backingWidth;
+      target.height = backingHeight;
     }
     const ctx = target.getContext('2d', { willReadFrequently: false }) as DirectCanvas2D | null;
     if (!ctx) throw new Error('DirectStagePainter: target canvas has no 2D context.');
 
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.imageSmoothingEnabled = true;
@@ -374,6 +401,9 @@ export class DirectStagePainter {
 
     if (directOutput?.fill) {
       ctx.fillStyle = directOutput.fill;
+      ctx.fillRect(0, 0, outWidth, outHeight);
+    } else if (!directOutput && options.backgroundColor) {
+      ctx.fillStyle = options.backgroundColor;
       ctx.fillRect(0, 0, outWidth, outHeight);
     } else if (!directOutput && options.solidClear) {
       ctx.fillStyle = '#000000';
@@ -405,7 +435,27 @@ export class DirectStagePainter {
     if (options.captions && options.captions.length > 0) {
       ctx.save();
       applyOutputSpace();
-      this.subtitles.paint(ctx, model.width, model.height, options.captions, options.captionArea, options.defaultAnchorY);
+      const subtitleScale = (directOutput ? directOutput.scale : 1) * pixelRatio;
+      this.subtitles.paint(
+        ctx,
+        model.width,
+        model.height,
+        options.captions,
+        options.captionArea,
+        options.defaultAnchorY,
+        subtitleScale,
+      );
+      ctx.restore();
+    }
+
+    // 3. Optional preview stage label chrome (matches StageRenderer Konva Text).
+    if (options.showStageLabel) {
+      ctx.save();
+      ctx.font = '24px "Segoe UI", sans-serif';
+      ctx.fillStyle = '#e3e7ed';
+      ctx.textBaseline = 'alphabetic';
+      ctx.textAlign = 'left';
+      ctx.fillText('PANDA STAGE · 1920 × 1080', 42, 36 + textBaselineOffset(ctx, 24));
       ctx.restore();
     }
   }
@@ -476,6 +526,11 @@ export class DirectStagePainter {
       (visibleParts.length > 1 && render.opacity < 1);
 
     if (needsLocalCache) {
+      // A first decode does not replace an existing bitmap. Never cache a partial composite.
+      if (visibleParts.some(part => !this.hasAsset(part.asset.id))) {
+        ctx.restore();
+        return;
+      }
       const bounds = pinWarp ? pinWarpMeshDrawBounds(pinWarp) : layer.visual.combinedLocalBounds;
       const cacheKey = buildLocalEffectsCacheKey(layer, pinWarp);
       const cached = this.effectsPool.renderAndCacheLocal(cacheKey, bounds, fx, (localCtx) => {

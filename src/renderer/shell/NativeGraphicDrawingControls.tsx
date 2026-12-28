@@ -1,16 +1,18 @@
 import { previewNativeBitmapTrace } from './nativeBitmapTraceSource';
 import type { NativeBitmapTraceOptions } from '../../domain/models/nativeBitmapTrace';
 import { EditableGeometryPreview } from '../features/assets/EditableGeometryPreview';
-import { exportNativeGraphicSvg, planEditableSvg, type NativeSvgPlan, type NativeSvgWarning } from '../../domain/native-graphic-svg';
+import { exportNativeGraphicSvg } from '../../domain/native-graphic-svg-export';
+import type { NativeSvgPlan, NativeSvgWarning } from '../../domain/native-graphic-svg';
+import type { nativeGraphicBoolean } from '../../domain/native-graphic-geometry';
 import type { NativeGraphicBooleanOperation } from '../../domain/native-graphic-boolean';
-import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { commandsToSvgPathD, type FlaEditableShapeRegion, type FlaVectorPathCommand } from '../../domain/fla-shape-vector';
 import { isNativeFlaGraphicDefinition, type FlaGraphicDefinition } from '../../domain/models/animation';
 import type { FlaGraphicStructureNode } from '../../domain/models/flaGraphicStructure';
 import type { NativeGraphicDrawing, NativeGraphicGeometry, NativeGraphicPaintEdit } from '../../domain/models/nativeGraphicDrawing';
 import { editNativeGraphicRegion, nativeGraphicContours } from '../../domain/native-graphic-drawing';
 import {
-  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes, nativeGraphicBoolean,
+  addNativeGraphicBlankKeyframe, attachNativeGraphicPart, createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, extendNativeGraphicExposure, setNativeGraphicDrawing, groupNativeGraphicNodes,
 } from '../../domain/services/NativeGraphicDefinitionService';
 import { resolveFlaGraphicStructureFrame } from '../../domain/models/flaGraphicStructure';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -52,7 +54,10 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
   const [exportWarnings, setExportWarnings] = useState<NativeSvgWarning[]>([]);
   const [marked, setMarked] = useState<string[]>([]);
   const [booleanOp, chooseBooleanOp] = useState<NativeGraphicBooleanOperation>('union');
-  const [booleanDraft, setBooleanDraft] = useState<{ revision: number; operation: NativeGraphicBooleanOperation;
+  const booleanRequest = useRef(0);
+  useLayoutEffect(() => () => { booleanRequest.current++; }, [definition, disabled, frameOrdinal, booleanOp, marked]);
+  const [booleanDraft, setBooleanDraft] = useState<{ revision: number; instanceId: number | null;
+    operation: NativeGraphicBooleanOperation; compute: typeof nativeGraphicBoolean;
     args: { leftPath: string[]; rightPath: string[] }; data: ReturnType<typeof nativeGraphicBoolean> }>();
   const [actorId, setActor] = useState('');
   const [partTitle, setPartTitle] = useState(definition.name);
@@ -228,20 +233,29 @@ function DrawingBoard({ definition, disabled }: { definition: FlaGraphicDefiniti
         <option value="union">联合</option><option value="difference">相减（第一条减第二条）</option>
         <option value="intersect">相交</option><option value="exclude">排除重叠</option>
       </select></label>
-      <Button type="button" variant="secondary" disabled={disabled || marked.length !== 2} onClick={() => run(() => {
+      <Button type="button" variant="secondary" disabled={disabled || marked.length !== 2} onClick={() => {
         const snapshot = editorProjectStore.getSnapshot();
         if (!snapshot) return;
+        const instanceId = editorProjectStore.getProjectInstanceId();
+        const token = ++booleanRequest.current;
         const args = { leftPath: [marked[0]!], rightPath: [marked[1]!] };
-        const data = nativeGraphicBoolean(snapshot.project, { animationId: definition.id, frameOrdinal, operation: booleanOp, ...args });
-        setBooleanDraft({ revision: snapshot.revision, operation: booleanOp, args, data });
-      })}>预览两条轮廓</Button>
+        setBooleanDraft(undefined);
+        void import('../../domain/native-graphic-geometry').then(({ nativeGraphicBoolean }) => {
+          if (token !== booleanRequest.current || editorProjectStore.getSnapshot() !== snapshot) return;
+          run(() => {
+            const data = nativeGraphicBoolean(snapshot.project, { animationId: definition.id, frameOrdinal, operation: booleanOp, ...args });
+            setBooleanDraft({ revision: snapshot.revision, instanceId, operation: booleanOp, args, data, compute: nativeGraphicBoolean });
+          });
+        }, () => { if (token === booleanRequest.current) setError('无法加载矢量绘图工具，请重试。'); });
+      }}>预览两条轮廓</Button>
       {booleanDraft && <><span role="status">{booleanDraft.data.empty ? '结果为空，原轮廓未改。'
         : `可编辑结果：${booleanDraft.data.regions.length} 个样式区。`}</span>
         {booleanDraft.data.invalidatedTweenIds.length > 0 && <small>失效形状补间：{booleanDraft.data.invalidatedTweenIds.join('、')}</small>}
         <Button type="button" variant="secondary" onClick={() => setBooleanDraft(undefined)}>取消预览</Button>
         <Button type="button" disabled={disabled || booleanDraft.data.empty} onClick={() => run(() => {
-          if (editorProjectStore.getSnapshot()?.revision !== booleanDraft.revision) throw new Error('源轮廓已变化，请重新预览。');
-          editorProjectStore.editProject(project => nativeGraphicBoolean(project, { animationId: definition.id, frameOrdinal,
+          if (editorProjectStore.getSnapshot()?.revision !== booleanDraft.revision ||
+            editorProjectStore.getProjectInstanceId() !== booleanDraft.instanceId) throw new Error('源轮廓已变化，请重新预览。');
+          editorProjectStore.editProject(project => booleanDraft.compute(project, { animationId: definition.id, frameOrdinal,
             operation: booleanDraft.operation, ...booleanDraft.args, apply: true }).project, '提交矢量布尔结果');
           setBooleanDraft(undefined); setMarked([]); reset();
         })}>提交布尔结果</Button>
@@ -349,7 +363,7 @@ export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: 
   const [name, setName] = useState('');
   const [size, setSize] = useState({ width: 360, height: 320 });
   const [error, setError] = useState('');
-  const [svgDraft, setSvgDraft] = useState<{ plan: NativeSvgPlan; revision: number; name: string }>();
+  const [svgDraft, setSvgDraft] = useState<{ plan: NativeSvgPlan; revision: number; instanceId: number | null; name: string }>();
   const svgRequest = useRef(0);
   if (!snapshot) return null;
   const graphics = snapshot.project.animations.filter(isNativeFlaGraphicDefinition);
@@ -378,12 +392,13 @@ export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: 
         if (!file) return;
         const request = ++svgRequest.current;
         const revision = snapshot.revision;
+        const instanceId = editorProjectStore.getProjectInstanceId();
         setSvgDraft(undefined);
         setError('');
         if (file.size > 1_000_000) { setError('SVG 超过 1 MB；请先拆分绘图。'); return; }
-        void file.text().then(source => {
-          if (request !== svgRequest.current) return;
-          setSvgDraft({ plan: planEditableSvg(source), revision, name: file.name.replace(/\.svg$/iu, '') });
+        void Promise.all([file.text(), import('../../domain/native-graphic-geometry')]).then(([source, { planEditableSvg }]) => {
+          if (request !== svgRequest.current || editorProjectStore.getSnapshot() !== snapshot) return;
+          setSvgDraft({ plan: planEditableSvg(source), revision, instanceId, name: file.name.replace(/\.svg$/iu, '') });
         }).catch(cause => {
           if (request === svgRequest.current) setError(cause instanceof Error ? cause.message : '无法读取 SVG。');
         });
@@ -396,7 +411,8 @@ export function NativeGraphicDrawingControls({ disabled = false }: { disabled?: 
       <Button type="button" variant="secondary" onClick={() => { svgRequest.current++; setSvgDraft(undefined); }}>取消 SVG 预览</Button>
       <Button type="button" disabled={disabled || !svgDraft.plan.shapes.length} onClick={() => {
         try {
-          if (editorProjectStore.getSnapshot()?.revision !== svgDraft.revision) throw new Error('工程已更改，请重新预览 SVG。');
+          if (editorProjectStore.getSnapshot()?.revision !== svgDraft.revision ||
+            editorProjectStore.getProjectInstanceId() !== svgDraft.instanceId) throw new Error('工程已更改，请重新预览 SVG。');
           const change = editorProjectStore.editProjectWithResult(project => {
             const result = createNativeGraphicFromSvgPlan(project, svgDraft.plan, { name: svgDraft.name });
             return { project: result.project, value: result.animationId };

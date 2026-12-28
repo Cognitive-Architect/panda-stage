@@ -27,6 +27,8 @@ import {
 } from '../../src/renderer/features/properties/layerReorder';
 import { buildParentChainViewModel } from '../../src/renderer/features/properties/parentChainModel';
 import { ShotLayerListPanel } from '../../src/renderer/features/properties/ShotLayerListPanel';
+import { LayerObjectContextMenu, LayerObjectMenuTrigger } from '../../src/renderer/features/properties/LayerObjectMenu';
+import { Lock } from 'lucide-react';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { layerListUiStore } from '../../src/renderer/stores/layerListUiStore';
 import { layerStore } from '../../src/renderer/stores/layerStore';
@@ -111,6 +113,39 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
     act(() => root.unmount());
     container.remove();
     selectionStore.clear();
+  });
+
+  it.each(['more', 'context'])('builds commands only for the open %s menu and keeps actions current across edits', mode => {
+    const reads: string[] = [];
+    let applied = '';
+    const render = (label: string) => act(() => {
+      const trigger = createElement(LayerObjectMenuTrigger, { layerId: 'layer', layerName: '角色' });
+      root.render(createElement(LayerObjectContextMenu, {
+        layerName: '角色',
+        children: createElement('div', null, trigger),
+        getCommands: () => {
+          reads.push(label);
+          return [{ id: 'lock', label, group: 'state' as const, icon: Lock, run: () => { applied = label; } }];
+        },
+      }));
+    });
+    render('旧操作');
+    render('锁定');
+    expect(reads).toEqual([]);
+    const more = container.querySelector<HTMLButtonElement>('[data-testid="layer-row-more-trigger"]')!;
+    act(() => {
+      if (mode === 'context') {
+        more.parentElement!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+        return;
+      }
+      more.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      more.click();
+    });
+    const action = () => document.body.querySelector<HTMLButtonElement>('[data-testid="layer-menu-lock"]')!;
+    expect(action().textContent).toBe('锁定');
+    render('解锁');
+    act(() => action().click());
+    expect(applied).toBe('解锁');
   });
 
   it('#1580 S01: renders empty legal shot with toolbar and standalone createControl (1 History + undoable)', () => {

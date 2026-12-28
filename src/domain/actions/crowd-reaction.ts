@@ -9,7 +9,8 @@ import { LayerService } from '../services/LayerService';
 import { AudioClipService } from '../services/AudioClipService';
 import { frameTimeMs } from '../timeline/frame-grid';
 
-const service = new LayerService();
+let layers: LayerService | undefined;
+const layerService = () => (layers ??= new LayerService());
 const shotIn = (project: Project, id: string) => {
   const shot = project.shots.find(row => row.id === id);
   if (!shot) throw Error('找不到群演所在镜头。');
@@ -92,7 +93,7 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
     if (edit.kind === 'extract') {
       const chosen = members.find(row => row.id === edit.layerId);
       if (!chosen || chosen.locked || chosen.parentKeys?.some(key => key.timeMs >= timeMs)) throw Error('角色已脱组、锁定或存在该帧及后续交接，请保留原动作。');
-      const next = service.setParentKey(project, shotId, chosen.id, timeMs, null, { depthMode: 'preserve' });
+      const next = layerService().setParentKey(project, shotId, chosen.id, timeMs, null, { depthMode: 'preserve' });
       return { project: next, receipt: { kind: edit.kind, layerId: chosen.id, controllerId: controller.id, timeMs } };
     }
     if (members.length < 2) throw Error('当前帧需要至少两名组内群演。');
@@ -127,6 +128,7 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
     return { layerId, actionId, startMs, endMs, ...(directionSign === -1 ? { directionSign } : {}), ...(amplitudeScale !== undefined && amplitudeScale !== 1 ? { amplitudeScale } : {}) };
   });
   let next = edit.lane ? form(project, shot, physicalOrder, timeMs, edit.lane, false) : project;
+  const service = layerService();
   const bound = service.createControllerAndBindLayers(next, shot.id, order, timeMs);
   next = service.renameContentLayers(bound.project, shot.id, new Map([[bound.layer.id, '群演控制层']]));
   for (const row of reactions) if (row.actionId) next = upsertCharacterActionEvent(next, shot.id, row.layerId,

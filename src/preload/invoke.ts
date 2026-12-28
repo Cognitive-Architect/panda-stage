@@ -28,9 +28,10 @@ export function invokeContract<Request extends z.ZodType, Response extends z.Zod
    * place a request is parsed.
    */
   finalize?: (request: z.infer<Request>) => z.infer<Request>,
+  parseOptions?: { readonly jitless: true },
 ): (request: z.infer<Request>) => Promise<z.output<Response>> {
   return async (request: z.infer<Request>): Promise<z.output<Response>> => {
-    const parsedRequest = contract.request.parse(request);
+    const parsedRequest = contract.request.parse(request, parseOptions);
     const payload = finalize ? finalize(parsedRequest) : parsedRequest;
     const response: unknown = await ipcRenderer.invoke(contract.channel, payload);
     return contract.response.parse(response);

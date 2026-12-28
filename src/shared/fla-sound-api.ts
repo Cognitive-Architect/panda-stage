@@ -1,5 +1,5 @@
 ﻿import { z } from 'zod';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 import { AssetImportErrorSchema, AssetImportProjectRequestSchema } from './asset-import-api';
 import { FlaFrameSoundSyncSchema, FlaImportErrorSchema } from './fla-import-api';
 

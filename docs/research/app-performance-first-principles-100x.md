@@ -11,21 +11,62 @@
 ## 0. 实时施工进度与接手清单（Handoff Tracker）
 
 > **致接手 Agent（无缝续接指南）**
-> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1 至 C5 的 9 个提交已于 2026-12-28 快进合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/2b0f3e45e5be33671dfc172bd084b687ea4b6432)。随后完成[画布兼容修正](https://github.com/Cognitive-Architect/panda-stage/commit/0bd8ecdba8e56758c5a206cf82c8c80f710b032b)。下一步先查密集编辑写入等待，再查间隔取图超时。详见 [C 阶段合并后接手文档](./pr-2398-phase-c-handoff-2026-12-28.md)。
-> - **工作树路径**：`C:\Users\admin\.gemini\antigravity\worktrees\panda-stage-main\export_performance_first_principles`
-> - **重要纪律**：每完成一个 Phase（或独立验证通过的切片）立即 `git commit` + `git push origin app_performance_first_principles` 并同步更新本节；绝不 force-push，后续交付按 Owner 最新授权执行；运行 `pnpm typecheck` 务必设置 `$env:NODE_OPTIONS='--max-old-space-size=8192'`；编译 Electron 务必运行 `pnpm build:electron`（确保全部 5 个 preload 同步打包）；Shell 为 Windows PowerShell 5.1（用 `;` 与 `$LASTEXITCODE`，不用 `&&`/`||`）。
-> - **复测基准脚本（本机现成可重跑）**：
->   - 域/主进程 I/O 微基准：`C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-domain-io.cjs`
->   - 真实 Electron 端到端基准（冷启 / CLI / 编辑 / 观察 / 可见主窗口回放 / V8 覆盖率）：`C:\Users\admin\.gemini\antigravity\brain\3920514d-3cd9-4e6d-9425-4cb531541aa5\scratch\bench-app-electron-live.cjs`
+> - **已完成合并**：[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398)（Phase A/B）与 Phase C（C1–C5 + 画布兼容修正）均已合入 `main`（`836ea08b`）。
+
+### 2026-12-28 · [#2495 联合复审与实测](https://github.com/Cognitive-Architect/panda-stage/issues/2495)
+
+[PR #2482](https://github.com/Cognitive-Architect/panda-stage/pull/2482) 的代码候选为 `857c6cd6`，文档提交 `72d8a0d8` 是 Phase E 起点。[PR #2561](https://github.com/Cognitive-Architect/panda-stage/pull/2561) 从 `perf/app-100x-phase-e` 提交到 `perf/app-100x-phase-cd`。两份 PR 均为草稿。
+
+两路独立复审覆盖 `72d8a0d8..95be7b4e` 及与 #2482 的交互。至 `010f7fa6` 已修复弹窗按键误清字幕、跨工程绑骨、蒙皮取消与超时、首次打开排练和 PSD 保存期间的取消反馈。三帧取图求值从 9 次降至 6 次。`e8fbdccc` 补齐自动化启动失败时排练与工程交接的不可用提示。
+
+**T1 最终代码 `6470a255`**　单帧 PNG 跳过用于去重的画面签名计算，13 项定向测试通过。可见 Windows 工作台，64 Hz、150% 缩放、软件渲染。两轮 **144/144 张画面正确，取图仍未稳定达到每笔 ≤25 ms**。下列时间为取图中位数 / 峰值，单位 ms。
+
+- **正式轮**　间隔组 12/12（14.806 / 22.276），密集组 11/12（14.406 / 26.688）。密集首笔超标。两组写入峰值另计 48.428 / 46.853 ms。
+- **倒序对照**　同一构建另启客户端，预热和计时方式不变。先测密集组 12/12（13.126 / 19.957），再测间隔组 12/12（15.146 / 18.904）。保留正式轮判定。
+
+**分版本实测**　除另注外，见 [`010f7fa6` 实测记录](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8152790257)。
+
+- **T1 此前慢样本**　`010f7fa6` 与 [`e751500f`](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8153182039) 密集组首笔分别为 27.735 / 28.530 ms。[`e8fbdccc` 复测](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8153467998) 间隔组第 8 笔 29.773 ms。
+- **T2 画质与回放**　预览与编辑器的 SSIM / PSNR 分别为 0.999983 / 57.74 dB、0.999999 / 72.76 dB，均达标。帧间隔 P95 分别为 31.3 / 93.8 ms，主线程 P95 为 4.76 / 27.58 ms，工作台回放未达 8 ms。
+- **T3 领域与读盘**　预处理后每帧求值 0.337 → 0.088 ms。打开 15 镜工程 35.9 ms，25 MB WAV 读头 0.40 ms。50 镜工程撤销、重做各 50 步正确，历史独占约 0.432 MiB。
+- **T4 启动与写入**　主预加载 771,506 字节，执行 528.3 ms，均未达标。关键帧与对白写入 P50 分别为 2.778 / 1.15 ms，仅对白达标。保存后读回修订 23。`e8fbdccc` 主窗口就绪 3587 ms，仍超 700 ms，首次点击响应 37.90 ms。
+- **[T4 图层菜单 `25514c43`](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8153733740)**　菜单关闭时触发按钮的重复渲染从 3120 次降至 0 次。关键帧 / 对白写入 P50 为 2.032 / 16.718 ms。另做同条件前后对照，分别从 2.454 / 1.226 变为 2.273 / 2.936 ms，写入仍有卡顿。
+- **资源与导入**　隐藏窗口样式降至 710 字节，三张透明插图共 391,832 字节，均达标。双图 FLA 连续导入 900 → 468 ms。22.8 MB PSD 导入时主进程最慢响应 996 → 93 ms，导入总耗时从 1611 增至 1878 ms。
+- **T5 隔离安装**　`e8fbdccc` 外部首次观测窗口可见为 2817 ms。取图、字体、FLA / PSD 导入、独立线程绑骨、取消重试、跨工程保护和保存重开通过。恢复、字幕预览与三轮 MP4 导出沿用 `5285066c`，兼容路径导出 3 秒样片约需 166 秒。未覆盖正式签名、安装器升级和负责人手验。
+- **持续集成**　[`95be7b4e`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52305674296)、[`010f7fa6`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52309548281) 和 [`e8fbdccc`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52313834612) 均 20/20 通过。中间版 [`e751500f`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52311916624) 17 项通过，1 项超时，汇总失败。最终候选的检查结果另记于 #2495 和 PR #2561。
+
+### 2026-12-28 · [#2488 联合验收](https://github.com/Cognitive-Architect/panda-stage/issues/2488)（Phase E 前的历史结果）
+
+[草稿 PR #2482](https://github.com/Cognitive-Architect/panda-stage/pull/2482) 的累计范围为 `836ea08b..857c6cd6`，`f5fd3cda` 合入 main `d80f9d5c`。[两路独立初审](https://github.com/Cognitive-Architect/panda-stage/issues/2484#issuecomment-8148426894)覆盖 `836ea08b..d8bad551`。规范复审后修复了角色漏画、回退失效、字幕重画和长音频阻塞，移除了临时路径。规格复审后修正了字幕底色、跳键、拖动、静默尾段和索引。
+
+**Phase E 起点**为 `perf/app-100x-phase-cd` 上紧接 `857c6cd6` 的 #2488 仅文档提交。从该点切出 `perf/app-100x-phase-e`，以 `perf/app-100x-phase-cd` 为目标分支，按[实施规格](./pr-2482-phase-de-spec-2026-12-28.md)推进。两份 PR 保持草稿。[代码候选 CI](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52293854731) 与实机、负责人手验分别记录。
+
+**[T1 编辑后立即取三帧](https://github.com/Cognitive-Architect/panda-stage/issues/2485#issuecomment-8150120383)** · `857c6cd6`，可见 Windows Electron，15 镜 65 素材，首镜 10 层含特效。第 0、12、24 帧共 72 张与独立参照逐像素一致。表中耗时为中位数 / 最大值，单位 ms。取图计至三张图片就绪，合计逐笔直接计时。
+
+| 组别 | 写入 | 取图 | 合计 | 取图 ≤25 ms |
+| --- | --- | --- | --- | --- |
+| 间隔 | 20.38 / 42.37 | 17.23 / 24.25 | 40.14 / 59.23 | 12/12 |
+| 密集 | 2.49 / 53.97 | 14.25 / 19.92 | 16.72 / 69.50 | 12/12 |
+
+预热另计 523.15 / 491.11 ms。此前同代码隔离运行两组各 11/12，慢样本 25.14 / 27.46 ms。正式一轮达标，仍有波动。
+
+- **[T2 画质与回放](https://github.com/Cognitive-Architect/panda-stage/issues/2487#issuecomment-8149004085)**　沿用界面 `8b3c44c7` 与 Electron `6ddfd3bd` 的对照。64 Hz、150%、Microsoft Basic Render Driver。预览与工作台分别对照同尺寸 Konva，SSIM / PSNR 为 0.999983 / 57.74 dB、0.999999 / 72.76 dB。帧间隔 P95 为 31.3 / 93.9 ms，主线程 P95 为 5.22 / 29.50 ms。画质达标，工作台回放未达 8 ms。
+- **[T3 领域、声音与历史](https://github.com/Cognitive-Architect/panda-stage/issues/2486#issuecomment-8149015032)**　沿用 `6324edde`。预处理后每帧求值 0.073 ms，主进程打开 15 镜 37.2 ms，25 MB WAV 读头 0.41 ms。对白拼接 2/2。50 镜 50 步历史独占估计 0.074 MiB，低于 10 MB，撤销和重做各 50 步正确。
+- **T4 可见编辑**　`857c6cd6`，15 笔关键帧与 5 笔对白的常驻 stream 回执 P50 为 2.335 / 1.225 ms，按 ≤2 ms 仅对白达标。外部往返 P50 为 2.752 / 1.609 ms。20 笔共 309.92 ms，首笔最慢 142.31 ms。查询、撤销、重做通过，末笔编辑后立即保存并读回修订 23。启动至主窗口就绪 3722.19 ms，首次点击至新建项目输入框可用 38.34 ms，启动仍超出 Phase E 的 700 ms 目标。
+- **T4 覆盖边界**　沿用 [`d718c923` 自动化会话验证](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52288760897/job/161706996207)、[`a71f1310` 未保存关闭控制器](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52290257789/job/161712070763)、[`2d9652c9` 崩溃恢复](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52291398645/job/161715797318)和[导出快照隔离](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52291398645/job/161715797361)的分项证据。T2、T3 与这些分项均保留原受测版本。T5 安装场景和负责人手验待后续验收。
+
+### 历史进度与分项状态
+
+复测可沿用本机已有的 `bench-app-domain-io.cjs` 和 `bench-app-electron-live.cjs`，具体场景与判定见 [#2483](https://github.com/Cognitive-Architect/panda-stage/issues/2483)。
 
 | 阶段 / 切片 | 状态 | Commit SHA | 核心产出与实测收益 |
 | --- | --- | --- | --- |
 | **Slice 0**：调研报告落库与专用 Draft PR | 已完成 | `8f77b019` | 同步 `origin/main` (`a981915a`)，固化基线数据、架构决策与接手契约，已创建 Draft PR #2398 |
 | **Phase A**：止血零风险性能悬崖 | **已合入 main** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
-| **Phase B**：状态、校验、历史与合并刷新 | **已合入 main，本机达标** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
-| **Phase C** · 观察、事件通知和图片传输 | **C1 至 C5 已合入 main** | 兼容修正后密集中位 19.85 ms，间隔中位 25.15 ms | 25 ms 稳定性仍需改进。缩略图新协议和 Windows 小客户端可选。 |
-| **Phase D**：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点 | 待开始 | — | `ProductPreviewOverlay` 与编辑器回放态接入 `DirectStagePainter`（SSIM ≥ 0.9990）、领域 WeakMap/LRU 索引与纯内存 WAV 静默/口型分析 |
-| **Phase E**：冷启动极致瘦身 + 异步 FLA/AutoRig + 双轴独立复审 | 待开始 | — | Preload 瘦身（2.62 MB → ~25 KB）、Main 单文件打包与首屏置顶、Renderer `React.lazy` 与隐藏窗口去 CSS、FLA 会话常驻 ZIP 与 AutoRig/PSD Worker 化、并行双轴 `code-review`（Standards + Spec）与全量验收 |
+| **Phase B**：状态、校验、历史与合并刷新 | **已合入 main，以下为当时实测** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
+| **Phase C** · 编辑后取图 | 正式一轮达标 | `857c6cd6` | 复用已核对的画面，只补画受影响的帧。两组均 12/12，保留此前慢样本。 |
+| **Phase D** · 求值、WAV 和直绘 | 画质达标，回放仍慢 | `6324edde`、`8b3c44c7` | 领域与音频结果、预览和工作台的性能差距见上方 T2、T3。 |
+| **Phase E** · 启动、导入和打包 | 已实施，部分指标未达 | `72d8a0d8..6470a255` | [草稿 PR #2561](https://github.com/Cognitive-Architect/panda-stage/pull/2561) 已实现按需加载、异步导入和生产打包。分版本结果见上方 #2495。 |
 
 ### 2026-12-28 接手进展
 
@@ -107,7 +148,7 @@
 
 - **合入后兼容修正**（`0bd8ecdb`）。修正两层共享像素比例配置、无原生画布时的回退及旧图片接口的调用时机。3 组远端单元测试中的 14 个失败用例在本机复现，修正后 7 个相关测试文件共 70 项通过。复测密集编辑取图中位 19.85、最长 28.4 ms，11/12 达标。间隔取图中位 25.15、最长 39.8 ms，6/12 达标。密集写入加取图最长 82.79 ms，仍应优先排查写入等待。两轮完整数据见本节开头的接手文档。
 
-### 0.1 接手施工指引与已踩坑避雷（C 阶段取图仍有超时样本）
+### 0.1 既有施工指引与历史超时记录
 
 #### 已确认必须遵守的工程避雷点（Phase A 实测验证）
 1. **`SelectableLayer` 必须保持纯函数无 Hook**：`tests/unit/canvas-composite-character.test.ts:348` 直接以普通函数 `SelectableLayer({...})` 调用它而非通过 React 渲染；任何缓存状态必须通过模块级 `WeakMap<Konva.Group, ...>` 或外层 `InteractiveSelectableLayer` 持有。

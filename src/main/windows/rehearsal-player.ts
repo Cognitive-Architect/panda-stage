@@ -1,5 +1,6 @@
 import { BrowserWindow, shell } from 'electron';
 import path from 'node:path';
+import { preloadDir } from '../runtime-paths';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import { parseRehearsalPlaybackTail, type RehearsalPlaybackSource, type RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 
@@ -79,7 +80,7 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
   const window = new BrowserWindow({
     width: 1120, height: 780, show: false,
     webPreferences: {
-      preload: path.join(__dirname, '../../preload/rehearsal-player.js'),
+      preload: path.join(preloadDir, 'rehearsal-player.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true,
     },
   });

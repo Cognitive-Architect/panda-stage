@@ -1,5 +1,5 @@
 import { contextBridge } from 'electron';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 import {
   ExportEncodeAacRequestSchema,
   ExportEncodeAacResultSchema,
@@ -198,7 +198,7 @@ const hiddenApi = Object.freeze({
       IPC_CHANNELS.EXPORT_ENCODE_PNG_BATCH,
       (payload) => {
         if (payload && typeof payload === 'object' && 'previousRequestId' in payload)
-          return PngOffsetRequestSchema.parse(payload);
+          return PngOffsetRequestSchema.parse(payload, { jitless: true });
         const parsed = ExportEncodePngBatchRequestSchema.parse(payload);
         return {
           ...parsed,

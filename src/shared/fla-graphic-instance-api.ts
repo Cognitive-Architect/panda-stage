@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from '../domain/constants';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);

@@ -5,7 +5,9 @@ import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
 import type { ExportRenderSettings } from '../shared/export-output-profile';
+import { applyPngOffsets } from '../shared/export-png-offsets';
 import type {
+  PngOffsetRequest,
   ExportEncodePngBatchRequest,
   ExportEncodeVideoBatchRequest,
   ExportVideoBatchSegmentSpec,
@@ -57,6 +59,7 @@ export interface DirectBatchWorkerEncoderConfig {
 export interface DirectBatchWorkerInitMessage {
   readonly type: 'init';
   readonly jobId: string;
+  readonly requestId?: string;
   readonly project: Project;
   readonly cameraMode: ExportEncodeVideoBatchRequest['cameraMode'];
   readonly renderSettings: ExportRenderSettings;
@@ -86,6 +89,13 @@ export interface DirectBatchWorkerEncodePngChunkMessage {
   readonly frames: ExportEncodePngBatchRequest['frames'];
 }
 
+export interface DirectBatchWorkerEncodePngContinuationMessage extends PngOffsetRequest {
+  readonly type: 'encode-png-continuation';
+  readonly chunkId: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface DirectBatchWorkerCancelMessage {
   readonly type: 'cancel';
   readonly jobId: string;
@@ -95,6 +105,7 @@ export type DirectBatchWorkerInMessage =
   | DirectBatchWorkerInitMessage
   | DirectBatchWorkerEncodeSegmentMessage
   | DirectBatchWorkerEncodePngChunkMessage
+  | DirectBatchWorkerEncodePngContinuationMessage
   | DirectBatchWorkerCancelMessage;
 
 export type DirectBatchWorkerOutMessage =
@@ -154,6 +165,7 @@ interface EvaluatedUniqueRun {
 let activeJobId: string | null = null;
 let cancelledJobId: string | null = null;
 let currentProject: Project | null = null;
+let pngRequestId: string | undefined;
 let currentCameraMode: ExportEncodeVideoBatchRequest['cameraMode'] = 'static';
 let currentDialogueSilence: ExportEncodeVideoBatchRequest['dialogueSilence'];
 let currentSolidClear = false;
@@ -571,7 +583,8 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
 
     const project = currentProject;
     const canvas = ensureSurface(width, height);
-    const sigToUnique = new Map<string, number>();
+    // A single PNG repair has no other frame to match within this chunk.
+    const sigToUnique = frames.length === 1 ? undefined : new Map<string, number>();
     const uniquePngBuffers: Uint8Array[] = [];
     const uniquePngSizes: number[] = [];
     const frameIndices: number[] = [];
@@ -667,8 +680,8 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         derived.captionShot,
         project.characters,
       );
-      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
-      let uniqueIdx = sigToUnique.get(sig);
+      const sig = sigToUnique ? buildDirectFrameSignature(model, camera ?? null, captions) : '';
+      let uniqueIdx = sigToUnique?.get(sig);
       if (uniqueIdx === undefined) {
         await ensureFontsLoaded(captions);
         const paintT0 = performance.now();
@@ -690,7 +703,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         encodeMs += performance.now() - encT0;
 
         uniqueIdx = uniquePngBuffers.length;
-        sigToUnique.set(sig, uniqueIdx);
+        sigToUnique?.set(sig, uniqueIdx);
         uniquePngBuffers.push(pngBytes);
         uniquePngSizes.push(pngBytes.byteLength);
       }
@@ -730,6 +743,7 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
       activeJobId = msg.jobId;
       if (cancelledJobId === msg.jobId) cancelledJobId = null;
       currentProject = msg.project;
+      pngRequestId = msg.requestId;
       currentCameraMode = msg.cameraMode;
       currentDialogueSilence = msg.dialogueSilence;
       currentSolidClear = Boolean(msg.solidClear);
@@ -765,6 +779,27 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
     await handleEncodeSegment(msg);
   } else if (msg.type === 'encode-png-chunk') {
     await handleEncodePngChunk(msg);
+  } else if (msg.type === 'encode-png-continuation') {
+    const resident = currentProject && pngRequestId ? { project: currentProject, requestId: pngRequestId } : undefined;
+    const next = applyPngOffsets(resident, msg);
+    if (!next) {
+      workerScope.postMessage({ type: 'segment-failed', jobId: msg.jobId, segmentIndex: msg.chunkId,
+        error: 'The prior PNG batch is no longer resident.' });
+      return;
+    }
+    activeJobId = msg.jobId;
+    if (cancelledJobId === msg.jobId) cancelledJobId = null;
+    currentProject = next.project;
+    pngRequestId = next.requestId;
+    shotCache.clear();
+    await handleEncodePngChunk({
+      type: 'encode-png-chunk',
+      jobId: msg.jobId,
+      chunkId: msg.chunkId,
+      width: msg.width,
+      height: msg.height,
+      frames: msg.frames,
+    });
   }
 }
 

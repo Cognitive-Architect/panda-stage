@@ -549,6 +549,8 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   return { planned, slotInputs, unboundSlots };
 }
 
+type OriginalDelivery = Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'> | undefined;
+
 /** Runs the existing two-phase Genesis planner on each independent native Project. The active editor is never switched. */
 export class SeriesProductionService {
   private readonly fileLocks = new Map<string, Promise<unknown>>();
@@ -561,7 +563,7 @@ export class SeriesProductionService {
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
     private readonly recoveryProfile?: string,
-    private readonly originalDelivery?: () => Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'> | undefined,
+    private readonly originalDelivery?: () => OriginalDelivery | Promise<OriginalDelivery>,
     private readonly audioProbe?: AssetImportServiceOptions['audioProbe']) {}
 
   private file(batchId: string) { return path.join(this.directory, validId.parse(batchId).toLowerCase() + '.json'); }
@@ -997,7 +999,7 @@ export class SeriesProductionService {
             })) };
         } catch { return unknown; }
       }));
-      const delivery = this.originalDelivery?.();
+      const delivery = action.deliveries && await this.originalDelivery?.();
       const deliveries = action.deliveries && await Promise.all(action.deliveries.map(async query => {
         const cut = episodes.find(row => row.episodeId === query.episodeId)?.cut;
         if (!cut) return missingOriginalSeriesDelivery(query, 'not-linked');

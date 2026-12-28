@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { ImageAssetSchema, ProjectSchema } from '../domain';
+import { ImageAssetSchema } from '../domain/models/asset';
+import { ProjectSchema } from '../domain/models/project';
 import {
   FLA_IMPORT_LIMITS,
   FlaMediaIdSchema,

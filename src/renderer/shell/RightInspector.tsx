@@ -84,7 +84,7 @@ import {
   type CharacterNodeId,
 } from '../features/characters/characterView';
 import { VisibleBoundsThumbnail } from '../features/characters/VisibleBoundsThumbnail';
-import { timelineUiStore, useTimelineUi } from '../features/timeline/timelineUiStore';
+import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { GraphicPaletteButton } from '../features/properties/GraphicPaletteDialog';
 import { FlaGraphicInspectorPreview } from '../features/properties/FlaGraphicInspectorPreview';
 import { GraphicFrameAtTimeControl, useGraphicFrameTarget } from '../features/properties/GraphicFrameAtTimeControl';
@@ -417,7 +417,10 @@ export function RightInspector({
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const partActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
-  const motionUi = useTimelineUi();
+  const motionUi = useSyncExternalStore(
+    editingSuspended ? timelineUiStore.subscribeSettings : timelineUiStore.subscribe,
+    timelineUiStore.getSnapshot,
+  );
   const dialogueMode = Boolean(selectedDialogueId);
   const selection = getRightInspectorSelection(
     snapshot,

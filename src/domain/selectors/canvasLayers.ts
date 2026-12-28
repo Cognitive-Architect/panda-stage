@@ -7,6 +7,11 @@ import {
 } from '../models';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
+import {
+  findAnimationById,
+  findAssetById,
+  findCharacterById,
+} from './projectCollectionIndex';
 
 export interface BackgroundVisualDimensions {
   width: number;
@@ -18,8 +23,7 @@ export function resolveBackgroundSourceDimensions(
   layer: Pick<Layer, 'source'> & Partial<Pick<Layer, 'animationFirstFrame'>>,
 ): BackgroundVisualDimensions | null {
   if (layer.source.kind === 'asset') {
-    const assetId = layer.source.assetId;
-    const asset = project.assets.find((candidate) => candidate.id === assetId);
+    const asset = findAssetById(project.assets, layer.source.assetId);
     if (!asset || asset.kind !== 'image') {
       return null;
     }
@@ -30,17 +34,13 @@ export function resolveBackgroundSourceDimensions(
   }
 
   if (layer.source.kind === 'video') {
-    const videoAssetId = layer.source.assetId;
-    const asset = project.assets.find((candidate) => candidate.id === videoAssetId);
+    const asset = findAssetById(project.assets, layer.source.assetId);
     if (!asset || asset.kind !== 'video') return null;
     return { width: asset.width, height: asset.height };
   }
 
   if (layer.source.kind === 'animation') {
-    const animationId = layer.source.animationId;
-    const animation = project.animations?.find(
-      (candidate) => candidate.id === animationId,
-    );
+    const animation = findAnimationById(project.animations, layer.source.animationId);
     if (!animation || !isFlaGraphicDefinition(animation)) {
       return null;
     }
@@ -105,9 +105,7 @@ export function resolveLayerImageAsset(
       assetId = source.assetId;
       break;
     case 'character': {
-      const character = project.characters.find(
-        (candidate) => candidate.id === source.characterId,
-      );
+      const character = findCharacterById(project.characters, source.characterId);
       if (!character || character.mode === 'adaptive-parts') return null;
       if (source.expressionId === undefined) return null;
       assetId = character?.expressions.find(
@@ -118,9 +116,7 @@ export function resolveLayerImageAsset(
     case 'video':
       return null;
     case 'animation': {
-      const animation = project.animations.find(
-        (candidate) => candidate.id === source.animationId,
-      );
+      const animation = findAnimationById(project.animations, source.animationId);
       assetId = animation?.frames[0]?.assetId;
       break;
     }
@@ -132,7 +128,7 @@ export function resolveImageAsset(
   project: Project,
   assetId: string | undefined,
 ): ImageAsset | null {
-  const asset = project.assets.find((candidate) => candidate.id === assetId);
+  const asset = findAssetById(project.assets, assetId);
   return asset?.kind === 'image' ? asset : null;
 }
 
@@ -140,7 +136,7 @@ export function resolveImageAsset(
 export function resolveRuntimeImageAsset(project: Project, assetId: string): ImageAsset | null {
   const frame = parseFlaVideoFrameAssetKey(assetId);
   if (!frame) return resolveImageAsset(project, assetId);
-  const asset = project.assets.find((candidate) => candidate.id === frame.assetId);
+  const asset = findAssetById(project.assets, frame.assetId);
   if (asset?.kind !== 'video' || frame.sampleIndex >= asset.videoTiming.presentationTicks.length) return null;
   return {
     id: assetId, name: asset.name, relativePath: asset.relativePath, kind: 'image', mimeType: 'image/png',

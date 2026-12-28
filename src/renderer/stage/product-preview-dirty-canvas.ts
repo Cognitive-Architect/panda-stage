@@ -9,12 +9,29 @@ export function attachProductPreviewDirtyCanvas(
   layer: Konva.Layer,
   scopeAtDraw: () => string | undefined,
   reportPaint: (paint: StageDirtyDraw) => void,
+  coalescedEditorDraw?: () => boolean,
 ): () => void {
   const painter = new StageDirtyRectPainter();
   const canvas = layer.getNativeCanvasElement();
   const draw = layer.drawScene;
   const setSize = layer.setSize;
   const clear = layer.clear;
+  const batch = layer.batchDraw;
+  let queued = false;
+  // The automation view already waited for a frame. Collect React-Konva's
+  // prop changes in that same turn, including the ordinary hit-canvas draw.
+  const drawBatch: typeof layer.batchDraw = () => {
+    if (!coalescedEditorDraw?.()) return batch.call(layer);
+    if (!queued) {
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        if (layer.batchDraw === drawBatch) layer.draw();
+      });
+    }
+    return layer;
+  };
+  if (coalescedEditorDraw) layer.batchDraw = drawBatch;
   let fontGeneration = canvas.ownerDocument.fonts?.ready;
   const reset = () => painter.reset();
   const contextRestored = () => { reset(); layer.batchDraw(); };
@@ -54,6 +71,7 @@ export function attachProductPreviewDirtyCanvas(
   canvas.addEventListener('contextrestored', contextRestored);
   return () => {
     reset();
+    if (layer.batchDraw === drawBatch) layer.batchDraw = batch;
     if (layer.drawScene === drawScene) layer.drawScene = draw;
     if (layer.setSize === resizeScene) layer.setSize = setSize;
     if (layer.clear === clearScene) layer.clear = clear;

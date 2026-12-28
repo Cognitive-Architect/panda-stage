@@ -21,6 +21,7 @@ import { resolveCompositionAudioClips } from '../../src/domain/composition-playb
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { upsertTargetKeyValues } from '../../src/domain/animation-track-ops';
 import { comicListenerEnsembleObservation, rehearseComicPerfCue } from "../../src/domain/services/ComicPerfCueService";
+import { RehearsalWorkbench, type ActorStanceDraft } from '../../src/renderer/shell/RehearsalWorkbench';
 
 function expectRejectedEnsemble(project: Project, shotId: string, alternatives: unknown[], reason: RegExp) {
   editorProjectStore.open('protected-ensemble.pandastage', project);
@@ -1182,7 +1183,6 @@ it('plans ordered independent listeners at one exact SFX anchor without touching
 
 it('keeps the native comic, ordinary and actor stance observation owners independently selectable without losing full/local jobs', async () => {
   const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
-  const { RehearsalWorkbench } = await import('../../src/renderer/shell/RehearsalWorkbench');
   const { createDirectorReceiptChecks } = await import('../../src/renderer/shell/directorReceiptChecks');
   const { useState, useSyncExternalStore } = await import('react');
   const fixture = buildBoneFixture(), [eye, head] = fixture.partIds;
@@ -1218,7 +1218,7 @@ it('keeps the native comic, ordinary and actor stance observation owners indepen
   } });
   const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
   const Harness = () => {
-    const [stanceDrafts, setStanceDrafts] = useState<import('../../src/renderer/shell/RehearsalWorkbench').ActorStanceDraft[]>([]);
+    const [stanceDrafts, setStanceDrafts] = useState<ActorStanceDraft[]>([]);
     const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
     const current = snapshot.project;
     return createElement(RehearsalWorkbench, { projectId: current.id, characters: current.characters, assets: current.assets, shots: current.shots,

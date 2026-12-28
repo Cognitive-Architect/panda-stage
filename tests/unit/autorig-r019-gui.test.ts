@@ -154,6 +154,57 @@ function buildSkinnedGuiProject(): Project {
 }
 
 describe('R019: CharacterAutoRigControl direct interactive canvas editing & single-gesture history', () => {
+  it.each(['reopen', 'session', 'expired'] as const)('rejects queued auto-rig edits after %s without history', async reason => {
+    const project = buildSkinnedGuiProject();
+    const actor = project.characters[0] as AdaptivePartsCharacter;
+    editorProjectStore.open('/tmp/original', project);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const command = { name: 'character.autorig.edit' as const, session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      operation: { kind: 'part-role' as const, characterId: actor.id, partId: actor.parts[0]!.partId, role: 'hand.R' as const } };
+    if (reason === 'reopen') editorProjectStore.open('/tmp/copy', structuredClone(project));
+    const result = await runDesktopAutoRigCommand(command, {
+      sessionId: reason === 'session' ? randomUUID() : session.sessionId,
+      deadlineMs: reason === 'expired' ? Date.now() : Date.now() + 5000,
+    }, () => true);
+    expect(result).toMatchObject({ ok: false, code: reason === 'expired' ? 'TIMEOUT' : 'STALE_SESSION' });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(editorProjectStore.getSnapshot()!.project.characters[0]).toEqual(actor);
+  });
+
+  it.each(['paused', 'expired', 'switched'])('discards a mesh when automation is %s while computing', async reason => {
+    const project = buildSkinnedGuiProject();
+    const actor = project.characters[0] as AdaptivePartsCharacter;
+    const skin = { ...actor.bitmapSkins![0]!, id: randomUUID() };
+    editorProjectStore.open('/tmp/mesh', project);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const request = { sessionId: session.sessionId, deadlineMs: Date.now() + 5000 };
+    let enabled = true;
+    const saved = window.pandaStage;
+    const cancelled: string[] = [];
+    const generateBitmapSkin = async () => {
+      if (reason === 'paused') enabled = false;
+      else if (reason === 'switched') editorProjectStore.open('/tmp/new', structuredClone(project));
+      else request.deadlineMs = Date.now();
+      return { project, skin, partId: skin.partId, skinId: skin.id, sourceAssetId: actor.parts[0]!.assetId,
+        vertexCount: skin.vertices.length, triangleCount: skin.triangles.length };
+    };
+    const cancelJob = async ({ jobId }: { jobId: string }) => {
+      cancelled.push(jobId);
+      return { cancelled: true, status: 'cancelled' };
+    };
+    Object.assign(window, { pandaStage: { autorig: { generateBitmapSkin, cancelJob } } });
+    try {
+      const result = await runDesktopAutoRigCommand({ name: 'character.skin.mesh.generate', session,
+        characterId: actor.id, expectedRevision: editorProjectStore.getSnapshot()!.revision }, request, () => enabled);
+      expect(result).toMatchObject({ ok: false, code: reason === 'expired' ? 'TIMEOUT' :
+        reason === 'switched' ? 'STALE_SESSION' : 'UNAVAILABLE' });
+      if (reason === 'switched') expect(cancelled).toHaveLength(1);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    } finally {
+      Object.assign(window, { pandaStage: saved });
+    }
+  });
+
   let container: HTMLDivElement | null = null;
   let root: ReturnType<typeof createRoot> | null = null;
 
@@ -165,6 +216,50 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     container?.remove();
     container = null;
     editorProjectStore.clear();
+  });
+
+  it.each(['cancel', 'switch'])('stops mesh generation on %s, ignores late replies and allows retry', async action => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const project = buildSkinnedGuiProject();
+    const actor = project.characters[0] as AdaptivePartsCharacter;
+    const skin = { ...actor.bitmapSkins![0]!, id: randomUUID() };
+    const saved = window.pandaStage;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const jobs: string[] = [], cancelled: string[] = [];
+    const generateBitmapSkin = async ({ jobId }: { jobId: string }) => {
+      jobs.push(jobId);
+      await pending;
+      return { project, skin, partId: skin.partId, skinId: skin.id, sourceAssetId: actor.parts[0]!.assetId,
+        vertexCount: skin.vertices.length, triangleCount: skin.triangles.length };
+    };
+    const cancelJob = async ({ jobId }: { jobId: string }) => {
+      cancelled.push(jobId);
+      return { cancelled: true, status: 'cancelled' };
+    };
+    Object.assign(window, { pandaStage: { autorig: { generateBitmapSkin, cancelJob } } });
+    try {
+      editorProjectStore.open('/tmp/mesh', project);
+      const snapshot = editorProjectStore.getSnapshot()!;
+      const shot = snapshot.project.shots[0]!, layer = shot.layers[0]!;
+      container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);
+      act(() => root!.render(createElement(CharacterAutoRigControl, { snapshot, shot, layer })));
+      const button = (label: string) => [...container!.querySelectorAll('button')].find(el => el.textContent?.includes(label))!;
+      act(() => button('重建蒙皮网格').click());
+      if (action === 'switch') act(() => { editorProjectStore.open('/tmp/copy', structuredClone(project)); });
+      else act(() => button('取消生成').click());
+      expect(jobs[0]).toBeTruthy();
+      expect(cancelled).toEqual([jobs[0]]);
+      await act(async () => finish());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      if (action === 'cancel') {
+        await act(async () => button('重建蒙皮网格').click());
+        expect(jobs[1]).not.toBe(jobs[0]);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      }
+    } finally {
+      Object.assign(window, { pandaStage: saved });
+    }
   });
 
   it('corrects an existing Part role without changing its rig or source, with one Undo and Agent parity', async () => {
@@ -187,9 +282,10 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     const session = { sessionId: randomUUID(), projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
     const command = { name: 'character.autorig.edit' as const, session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
       operation: { kind: 'part-role' as const, characterId: actor.id, partId: part.partId, role: 'hand.R' as const } };
-    expect(await runDesktopAutoRigCommand(command)).toMatchObject({ ok: true });
+    const request = { sessionId: session.sessionId, deadlineMs: Date.now() + 5000 };
+    expect(await runDesktopAutoRigCommand(command, request, () => true)).toMatchObject({ ok: true });
     expect((editorProjectStore.getSnapshot()!.project.characters[0] as AdaptivePartsCharacter).semanticSlotRoles).toEqual({ [part.partId]: 'hand.R' });
-    expect(await runDesktopAutoRigCommand(command)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await runDesktopAutoRigCommand(command, request, () => true)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.characters[0]).toEqual(actor);
   });
@@ -245,7 +341,7 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
     const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
     const plan = await runDesktopAutoRigCommand({ name:'character.autorig.prepare', session,
-      operation:{ kind:'parts', characterId:actor.id } });
+      operation:{ kind:'parts', characterId:actor.id } }, { sessionId: session.sessionId, deadlineMs: Date.now() + 5000 }, () => true);
     expect(plan).toMatchObject({ ok:true, data:{ plan:{ parts:expect.arrayContaining([expect.objectContaining({ partId:target.partId, slot:'hand.L',
       motionEvidence:expect.objectContaining({ candidateSlot:'hand.R', sourceFrames:[0,1,2] }) })]) } } });
     expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
@@ -626,10 +722,11 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     };
 
     try {
+      const sessionId = randomUUID();
       const res = await runDesktopAutoRigCommand({
         name: 'character.autorig.apply',
         session: {
-          sessionId: randomUUID(),
+          sessionId,
           projectId: withLockAndBase.id,
           instanceId: editorProjectStore.getProjectInstanceId()!,
         },
@@ -640,7 +737,7 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
           mode: 'rebind',
           operationId: 'op-cli-parity',
         },
-      });
+      }, { sessionId, deadlineMs: Date.now() + 5000 }, () => true);
       expect(res.ok).toBe(true);
       const live = editorProjectStore.getSnapshot()!.project;
       const liveChar = live.characters[0] as AdaptivePartsCharacter;

@@ -5,9 +5,9 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { BrowserWindow, IpcMain } from 'electron';
+import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { registerUnavailableDesktopAutomation, startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { ProjectSchema } from '../../src/domain';
@@ -17,6 +17,116 @@ import { shotStore } from '../../src/renderer/stores/shotStore';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 const exec = promisify(execFile);
+
+it('handles early status requests only for the editor frame still active when automation is ready', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const sender = { id: 11, mainFrame: { routingId: 9 }, isLoadingMainFrame: () => false,
+    send: vi.fn((_channel: string, raw: unknown) => {
+      const { requestId } = DesktopAutomationRendererRequestSchema.parse(raw);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: sender.mainFrame }, {
+        requestId, result: { ok: true, data: { name: 'Current editor' } },
+      });
+    }) };
+  const starting = startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const status = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS)?.[1];
+    expect(status).toBeDefined();
+    const rehearsal = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)?.[1];
+    const handoff = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF)?.[1];
+    expect(rehearsal).toBeDefined();
+    expect(handoff).toBeDefined();
+    const query = { name: 'query', target: { kind: 'project' } };
+    const oldFrame = { sender, senderFrame: sender.mainFrame };
+    const staleQuery = rehearsal(oldFrame, query);
+    const staleHandoff = handoff(oldFrame, { kind: 'handoff', action: { kind: 'inspect',
+      packagePath: 'C:/tmp/demo', sha256: 'a'.repeat(64) } });
+    const stale = status({ sender, senderFrame: sender.mainFrame });
+    sender.mainFrame = { routingId: 10 };
+    const current = status({ sender, senderFrame: sender.mainFrame });
+    const currentQuery = rehearsal({ sender, senderFrame: sender.mainFrame }, query);
+    expect(sender.send).not.toHaveBeenCalled();
+    expect(await staleQuery).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await staleHandoff).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await currentQuery).toMatchObject({ ok: true, data: { name: 'Current editor' } });
+    expect(sender.send).toHaveBeenCalledTimes(1);
+    expect(await stale).toBeNull();
+    expect(await current).toMatchObject({ appVersion: '1.2.3' });
+  } finally {
+    (await starting)();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('returns unavailable to early rehearsal requests when the session file cannot be written', async () => {
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const sender = { id: 11, mainFrame: { routingId: 9 }, send: vi.fn() };
+  const starting = startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain,
+    userData: path.join(tmpdir(), crypto.randomUUID(), 'missing'), cliFile: 'test', appVersion: 'test',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const rehearsal = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+  const result = rehearsal({ sender, senderFrame: sender.mainFrame }, { name: 'query', target: { kind: 'project' } });
+  await expect(starting).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await result).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  expect(sender.send).not.toHaveBeenCalled();
+  expect(ipc.removeHandler).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
+});
+
+it('keeps rehearsal and project handoff unavailable after startup failure until shutdown', async () => {
+  const handlers = new Map<string, Parameters<IpcMain['handle']>[1]>();
+  const ipc = Object.assign(new EventEmitter(), {
+    handle: (channel: string, handler: Parameters<IpcMain['handle']>[1]) => {
+      if (handlers.has(channel)) throw new Error('Duplicate handler');
+      handlers.set(channel, handler);
+    },
+    removeHandler: (channel: string) => handlers.delete(channel),
+  }) as unknown as IpcMain;
+  const sender = { id: 11, mainFrame: { routingId: 9 }, send: vi.fn() };
+  const getWindow = () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow;
+  const event = { sender, senderFrame: sender.mainFrame } as unknown as IpcMainInvokeEvent;
+  await expect(startDesktopAutomation({ ipcMain: ipc, getWindow, userData: path.join(tmpdir(), crypto.randomUUID(), 'missing'),
+    cliFile: 'test', appVersion: 'test' })).rejects.toMatchObject({ code: 'ENOENT' });
+  const stop = registerUnavailableDesktopAutomation(ipc, getWindow);
+  const rehearsal = handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)!;
+  const handoff = handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF)!;
+  const query = { name: 'query', target: { kind: 'project' } };
+  expect(await handlers.get(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS)!(event)).toBeNull();
+  expect(await rehearsal(event, query)).toEqual({ ok: false, code: 'UNAVAILABLE', message: '排练暂不可用。' });
+  expect(await handoff(event, { kind: 'handoff', action: { kind: 'inspect', packagePath: 'C:/tmp/demo',
+    sha256: 'a'.repeat(64) } })).toEqual({ ok: false, code: 'UNAVAILABLE', message: '本机工程交接暂不可用。' });
+  expect(await handoff(event, {})).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  sender.mainFrame = { routingId: 10 };
+  expect(await rehearsal(event, query)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(sender.send).not.toHaveBeenCalled();
+  stop();
+  expect(handlers.size).toBe(0);
+});
+
+it('accepts session queries while export.queue waits for restored jobs', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let finish!: () => void;
+  const queueReady = new Promise<void>(resolve => { finish = resolve; });
+  const worker = { command: vi.fn().mockResolvedValue({ items: [] }), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3', getWindow: () => null,
+    queueReady, exportQueue: { worker, snapshot: () => null } });
+  try {
+    const run = await desktopAutomationSocket(path.join(dir, (await readdir(dir))[0]!));
+    const { sessionId } = (await run('session.info')).data;
+    const pending = run('export.queue', { sessionId, action: { kind: 'list' } });
+    expect((await run('session.info')).data.sessionId).toBe(sessionId);
+    expect(worker.command).not.toHaveBeenCalled();
+    finish();
+    await expect(pending).resolves.toMatchObject({ ok: true, data: { items: [] } });
+  } finally {
+    finish();
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('serves the real CLI over the local session and accepts only the verified editor response', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));

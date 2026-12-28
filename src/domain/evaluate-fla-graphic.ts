@@ -65,6 +65,95 @@ const EMPTY_SHAPE_OVERRIDES: FlaGraphicShapeOverrides = {};
 
 // Project snapshots and their Definition/Layer data are immutable: identity
 // keys let playback reuse the same evaluated tree while scrubbing a held frame.
+const FLA_VISUAL_LRU_MAX_ENTRIES = 512;
+
+function getLruVisual(
+  cache: Map<string, EvaluatedFlaGraphicVisual>,
+  key: string,
+): EvaluatedFlaGraphicVisual | undefined {
+  const hit = cache.get(key);
+  if (!hit) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function setLruVisual(
+  cache: Map<string, EvaluatedFlaGraphicVisual>,
+  key: string,
+  visual: EvaluatedFlaGraphicVisual,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= FLA_VISUAL_LRU_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, visual);
+}
+
+const framesByOrdinalCache = new WeakMap<
+  FlaGraphicDefinition['frames'],
+  { readonly length: number; readonly map: Map<number, FlaGraphicDefinition['frames'][number]> }
+>();
+
+function findGraphicFrameByOrdinal(
+  frames: FlaGraphicDefinition['frames'],
+  ordinal: number,
+): FlaGraphicDefinition['frames'][number] | undefined {
+  let cached = framesByOrdinalCache.get(frames);
+  if (!cached || cached.length !== frames.length) {
+    const map = new Map<number, FlaGraphicDefinition['frames'][number]>();
+    for (const frame of frames) {
+      if (!map.has(frame.ordinal)) map.set(frame.ordinal, frame);
+    }
+    cached = { length: frames.length, map };
+    framesByOrdinalCache.set(frames, cached);
+  }
+  return cached.map.get(ordinal);
+}
+
+const tracksByIdCache = new WeakMap<
+  FlaGraphicInternalTimeline['tracks'],
+  { readonly length: number; readonly map: Map<string, FlaGraphicInternalTimeline['tracks'][number]> }
+>();
+
+function findInternalTrackById(
+  timeline: FlaGraphicInternalTimeline,
+  trackId: string,
+): FlaGraphicInternalTimeline['tracks'][number] | undefined {
+  const tracks = timeline.tracks;
+  let cached = tracksByIdCache.get(tracks);
+  if (!cached || cached.length !== tracks.length) {
+    const map = new Map<string, FlaGraphicInternalTimeline['tracks'][number]>();
+    for (const track of tracks) {
+      if (!map.has(track.trackId)) map.set(track.trackId, track);
+    }
+    cached = { length: tracks.length, map };
+    tracksByIdCache.set(tracks, cached);
+  }
+  return cached.map.get(trackId);
+}
+
+const EMPTY_SHAPE_TWEEN_INDEX = indexFlaShapeTweenTracks(undefined);
+
+const shapeTweenIndexCache = new WeakMap<
+  NonNullable<NonNullable<FlaGraphicDefinition['structure']>['shapeTweenTracks']>,
+  ReturnType<typeof indexFlaShapeTweenTracks>
+>();
+
+function getCachedShapeTweenIndex(
+  tracks: NonNullable<FlaGraphicDefinition['structure']>['shapeTweenTracks'],
+): ReturnType<typeof indexFlaShapeTweenTracks> {
+  if (!tracks || tracks.length === 0) return EMPTY_SHAPE_TWEEN_INDEX;
+  let cached = shapeTweenIndexCache.get(tracks);
+  if (!cached) {
+    cached = indexFlaShapeTweenTracks(tracks);
+    shapeTweenIndexCache.set(tracks, cached);
+  }
+  return cached;
+}
+
 const definitionVisualCache = new WeakMap<
   FlaGraphicDefinition,
   Map<string, EvaluatedFlaGraphicVisual>
@@ -672,9 +761,9 @@ export function evaluateFlaGraphicVisual(input: {
     }
     cache = withText;
   }
-  const cachedVisual = cache.get(cacheKey);
+  const cachedVisual = getLruVisual(cache, cacheKey);
   if (cachedVisual) return cachedVisual;
-  const frame = definition.frames.find((candidate) => candidate.ordinal === frameOrdinal);
+  const frame = findGraphicFrameByOrdinal(definition.frames, frameOrdinal);
   if (!frame) return null;
   // Exposure editing is expressed as structure frames: a held cell resolves to
   // the earlier authored keyframe that is exposed, so playback, seek, Stage,
@@ -704,7 +793,7 @@ export function evaluateFlaGraphicVisual(input: {
       layers: null,
       resourceAssetIds: [...resourceAssetIds],
     };
-    if (cache.size < 256) cache.set(cacheKey, visual);
+    setLruVisual(cache, cacheKey, visual);
     return visual;
   }
 
@@ -725,7 +814,7 @@ export function evaluateFlaGraphicVisual(input: {
     ? resolveInstanceDrawings(input.instanceShapeOverrides)
     : undefined;
   const structure = definition.structure!;
-  const shapeTweenIndex = indexFlaShapeTweenTracks(structure.shapeTweenTracks);
+  const shapeTweenIndex = getCachedShapeTweenIndex(structure.shapeTweenTracks);
   interface TimelineEvaluationContext {
     readonly ownerKind: 'frame' | 'symbol';
     readonly ownerSymbolDefId: string | null;
@@ -770,9 +859,7 @@ export function evaluateFlaGraphicVisual(input: {
           : undefined;
         let authoredLocalTransform = node.localTransform;
         if (nodeTrackId && timelineContext.timeline) {
-          const track = timelineContext.timeline.tracks.find(
-            (candidate) => candidate.trackId === nodeTrackId,
-          );
+          const track = findInternalTrackById(timelineContext.timeline, nodeTrackId);
           const evaluatedMatrix = track
             ? evaluateFlaGraphicTrackAtTime(track, timelineContext.internalTimeMs)
             : null;
@@ -1050,6 +1137,6 @@ export function evaluateFlaGraphicVisual(input: {
     layers,
     resourceAssetIds: [...resourceAssetIds],
   };
-  if (cache.size < 256) cache.set(cacheKey, visual);
+  setLruVisual(cache, cacheKey, visual);
   return visual;
 }

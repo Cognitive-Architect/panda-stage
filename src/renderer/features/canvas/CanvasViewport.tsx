@@ -353,6 +353,7 @@ export function CanvasViewport({
       onLostPointerCapture={() => endPan()}
       ref={viewportRef}
       style={{
+        contain: 'layout style paint',
         '--canvas-viewport-width': container.width + 'px',
         '--canvas-viewport-height': container.height + 'px',
       } as CSSProperties}

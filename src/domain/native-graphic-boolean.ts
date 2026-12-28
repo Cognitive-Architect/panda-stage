@@ -1,10 +1,10 @@
 import paper from 'paper/dist/paper-core';
 import { FlaEditableShapeRegionSchema, commandsToSvgPathD, computeFlaShapeRegionBounds,
   parseSvgPathCommands, type FlaEditableShapeRegion, type FlaVectorContour } from './fla-shape-vector';
-import { z } from 'zod';
+import type { NativeGraphicBooleanOperation } from './models/nativeGraphicBoolean';
 
-export const NativeGraphicBooleanOperationSchema = z.enum(['union', 'difference', 'intersect', 'exclude']);
-export type NativeGraphicBooleanOperation = z.infer<typeof NativeGraphicBooleanOperationSchema>;
+export { NativeGraphicBooleanOperationSchema, type NativeGraphicBooleanOperation } from './models/nativeGraphicBoolean';
+
 const MAX_INPUT_COMMANDS = 2_048;
 const MAX_OUTPUT_COMMANDS = 8_192;
 

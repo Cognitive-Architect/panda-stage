@@ -1,4 +1,4 @@
-import { FLAParser } from './parser-core/fla-parser';
+import { FLAArchive, FLAParser } from './parser-core/fla-parser';
 import type {
   BitmapInstance,
   BitmapItem,
@@ -18,6 +18,8 @@ import {
   type AnimationImportIR,
   type FlaInspectionIR,
   type FlaWorkerInspectionRequest,
+  type FlaWorkerResult,
+  type FlaWorkerStartRequest,
   type FlaWorkerHydrateRequest,
   type FlaBitmapMedia,
   type FlaCompatibilityStatus,
@@ -296,17 +298,31 @@ function unsupportedElement(
   }
 }
 
-function sourceFile(source: FlaAdapterInput): File {
-  const fileBytes = new Uint8Array(source.bytes);
-  return new File([fileBytes], source.basename, { type: 'application/octet-stream' });
+/** One sandbox per inspection. Share only the archive, never the parser's mutable symbol map. */
+export function createFlaParserSession() {
+  let cached: { key: string; archive: FLAArchive } | undefined;
+  return async (request: FlaWorkerStartRequest, progress: FlaProgressCallback,
+    isCancelled: () => boolean): Promise<FlaWorkerResult> => {
+    const { source, sessionId } = request;
+    const key = JSON.stringify([source.sha256, source.byteLength, source.basename]);
+    ensureNotCancelled(isCancelled);
+    if (cached?.key !== key) {
+      cached = { key, archive: await FLAArchive.open(source.bytes, progress) };
+    }
+    ensureNotCancelled(isCancelled);
+    return request.mode === 'hydrate-raster'
+      ? { sessionId, media: await hydrateFlaBitmap(request, progress, isCancelled, cached.archive) }
+      : { sessionId, ir: await adaptFlaDocument(source, progress, isCancelled, request.mode, cached.archive) };
+  };
 }
 
-export async function hydrateFlaBitmap(
+async function hydrateFlaBitmap(
   request: FlaWorkerHydrateRequest,
   onProgress: FlaProgressCallback,
   isCancelled: () => boolean,
+  archive: FLAArchive,
 ): Promise<FlaBitmapMedia> {
-  const { source, bitmap, allowHrefLeafFallback } = request;
+  const { bitmap, allowHrefLeafFallback } = request;
   const item: BitmapItem = {
     name: normalizeReference(bitmap.name),
     href: normalizeReference(bitmap.sourceReference),
@@ -315,7 +331,7 @@ export async function hydrateFlaBitmap(
     height: bitmap.height,
   };
   ensureNotCancelled(isCancelled);
-  await new FLAParser().hydrateBitmap(sourceFile(source), item, onProgress, isCancelled, allowHrefLeafFallback);
+  await new FLAParser().hydrateBitmap(archive, item, onProgress, isCancelled, allowHrefLeafFallback);
   ensureNotCancelled(isCancelled);
   if (!item.imageData) fail('MEDIA_DECODE_FAILED', 'The selected FLA bitmap could not be decoded');
   onProgress('Encoding bitmap ' + bitmap.id);
@@ -333,6 +349,7 @@ export async function adaptFlaDocument(
   onProgress: FlaProgressCallback,
   isCancelled: () => boolean,
   mode?: FlaWorkerInspectionRequest['mode'],
+  archive?: FLAArchive,
 ): Promise<FlaInspectionIR> {
   const structureOnly = mode === 'structure';
   const placements = new WeakMap<SymbolInstance, {
@@ -389,7 +406,7 @@ export async function adaptFlaDocument(
   let document: FLADocument;
   try {
     document = await parser.parse(
-      sourceFile(source),
+      archive ?? new File([new Uint8Array(source.bytes)], source.basename, { type: 'application/octet-stream' }),
       onProgress,
       isCancelled,
       { structureOnly, skipAudio: true },

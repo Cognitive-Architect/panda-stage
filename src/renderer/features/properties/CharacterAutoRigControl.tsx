@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { generateBitmapSkin } from './generateBitmapSkin';
 import {
   AlertTriangle,
   Check,
@@ -270,6 +271,8 @@ export function CharacterAutoRigControl({
   const [personIndex, setPersonIndex] = useState(0);
   const [attachSkin, setAttachSkin] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [skinJob, setSkinJob] = useState<AbortController | null>(null);
+  useEffect(() => () => skinJob?.abort(), [skinJob, character?.id]);
   const [draft, setDraft] = useState<AutoRigDraftSummary | null>(null);
   const [selectedBoneKey, setSelectedBoneKey] = useState<string>('');
   const [selectedReplacePartId, setSelectedReplacePartId] = useState<string>('');
@@ -872,16 +875,19 @@ export function CharacterAutoRigControl({
     const targetAssetId =
       targetPart?.visualSource?.kind === 'image' ? targetPart.visualSource.assetId : targetPart?.assetId;
     const startAssetFp = imageAssetFingerprint(startSnapshot.project, targetAssetId);
+    const controller = new AbortController();
+    setSkinJob(controller);
     setBusy(true);
     setError(null);
     try {
-      const res = await window.pandaStage.autorig.generateBitmapSkin({
+      const res = await generateBitmapSkin({
         projectRoot,
         project: startSnapshot.project,
         characterId: character.id,
         ...(targetPartId ? { partId: targetPartId } : {}),
         mode: 'flexible',
-      });
+      }, controller);
+      if (controller.signal.aborted) return;
       const live = editorProjectStore.getSnapshot();
       const liveInstanceId = editorProjectStore.getProjectInstanceId();
       if (!live || live.project.id !== startProjectId || liveInstanceId !== startInstanceId) {
@@ -907,8 +913,9 @@ export function CharacterAutoRigControl({
       }));
       setSelectedSkinPartId(res.partId);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '生成网格失败');
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : '生成网格失败');
     } finally {
+      setSkinJob(null);
       setBusy(false);
     }
   };
@@ -1681,10 +1688,13 @@ export function CharacterAutoRigControl({
       {character.mode === 'adaptive-parts' && boneCount > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, borderTop: '1px solid var(--ui-color-separator)', paddingTop: 6 }}>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <Button variant="secondary" type="button" onClick={() => void runGenerateBitmapSkin()} disabled={busy || !projectRoot}>
+            {skinJob ? <Button variant="secondary" type="button" onClick={() => skinJob.abort()}>
+              <DecorativeIcon icon={X} size={14} />
+              取消生成
+            </Button> : <Button variant="secondary" type="button" onClick={() => void runGenerateBitmapSkin()} disabled={busy || !projectRoot}>
               <DecorativeIcon icon={Grid3x3} size={14} />
               {skinCount > 0 ? '重建蒙皮网格' : '生成蒙皮网格'}
-            </Button>
+            </Button>}
             {hasBindPose ? (
               <Button variant="secondary" type="button" onClick={runRestoreBindPose} disabled={busy}>
                 <DecorativeIcon icon={RotateCcw} size={14} />

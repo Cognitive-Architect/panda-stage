@@ -47,8 +47,8 @@ describe('Issue #475/#478 landscape Character empty state', () => {
     );
     expect(imageSources).toHaveLength(2);
     expect(imageSources.every(Boolean)).toBe(true);
-    expect(imageSources).not.toContain('/character-empty-normal.png');
-    expect(imageSources).not.toContain('/character-empty-angry.png');
+    expect(imageSources).not.toContain('/character-empty-normal.webp');
+    expect(imageSources).not.toContain('/character-empty-angry.webp');
     expect(markup).not.toMatch(
       /character-empty-state[\s\S]*?<button/gu,
     );
@@ -61,13 +61,13 @@ describe('Issue #475/#478 landscape Character empty state', () => {
 
     expect(list).toContain("presentation === 'landscape' && mode === 'list'");
     expect(list).toContain(
-      "import characterEmptyNormal from './assets/character-empty-normal.png';",
+      "import characterEmptyNormal from './assets/character-empty-normal.webp';",
     );
     expect(list).toContain(
-      "import characterEmptyAngry from './assets/character-empty-angry.png';",
+      "import characterEmptyAngry from './assets/character-empty-angry.webp';",
     );
-    expect(list).not.toContain('src="/character-empty-normal.png"');
-    expect(list).not.toContain('src="/character-empty-angry.png"');
+    expect(list).not.toContain('src="/character-empty-normal.webp"');
+    expect(list).not.toContain('src="/character-empty-angry.webp"');
     expect(list).toContain('normalAssetId !== angryAssetId');
     expect(list).toContain('onCreate({');
   });

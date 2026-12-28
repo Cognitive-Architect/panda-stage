@@ -16,6 +16,7 @@ import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { executeKneeAuditionApply } from '../../src/renderer/shell/KneeAuditionAutomation';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { AutoRigWorkerFailure } from '../../src/main/services/autorig/AutoRigWorkerClient';
 import { AutoRigJobService } from '../../src/main/services/autorig/AutoRigJobService';
 import { importLayeredPsd, readLayeredPsd } from '../../src/main/services/autorig/LayeredPsdImport';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -39,6 +40,51 @@ function layeredFixture(color: number, hiddenShin = false) {
     { hidden: true, name: 'Original guide group', children: [section('Internal guides', 0, 0, 9, 9, 30)] },
   ] });
 }
+
+it('rolls back cancellation during PSD skin generation, preserving the source for retry', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-cancel-'));
+  try {
+    const service = new ProjectService();
+    const projectRoot = path.join(dir, 'actor.pandastage');
+    const initial = await service.create(projectRoot, { name: '原稿' });
+    const scene = new ShotService().create(initial.project, { name: '拆件', durationMs: 3000 });
+    const { project } = await service.save(projectRoot, scene, 1);
+    const snapshot = { project, revision: 1, openInstanceId: 2 };
+    const importer = new AssetImportService({ projectService: service, getCurrentProjectSnapshot: () => snapshot });
+    const sourcePath = path.join(dir, 'actor.psd');
+    const bytes = layeredFixture(200);
+    await writeFile(sourcePath, bytes);
+    const request = { sourcePath, projectRoot, project, shotId: scene.shots[0]!.id, baseRevision: 1,
+      openInstanceId: 2, operationId: randomUUID(), name: '角色' };
+    const controller = new AbortController();
+    await expect(importLayeredPsd(request, importer, () => false, () => snapshot, {
+      async generateAndAttachBitmapSkin() {
+        controller.abort();
+        throw controller.signal.reason;
+      },
+    }, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect((await service.openReadOnly(projectRoot)).project).toEqual(project);
+    expect(await readFile(sourcePath)).toEqual(bytes);
+    await expect(importLayeredPsd({ ...request, operationId: randomUUID() }, importer, () => false, () => snapshot, {
+      async generateAndAttachBitmapSkin() { throw new AutoRigWorkerFailure('worker exited'); },
+    })).rejects.toMatchObject({ cause: { message: 'worker exited' } });
+    expect((await service.openReadOnly(projectRoot)).project).toEqual(project);
+    const rig = new AutoRigJobService({ disableWorkerThreads: true });
+    let active = snapshot;
+    await expect(importLayeredPsd({ ...request, operationId: randomUUID() }, importer, () => false, () => active, {
+      async generateAndAttachBitmapSkin(input) {
+        const result = await rig.generateAndAttachBitmapSkin(input);
+        active = { ...snapshot, openInstanceId: snapshot.openInstanceId + 1 };
+        return result;
+      },
+    })).rejects.toMatchObject({ cause: { message: expect.stringContaining('会话已变化') } });
+    expect((await service.openReadOnly(projectRoot)).project).toEqual(project);
+    const retried = await importLayeredPsd({ ...request, operationId: randomUUID() }, importer,
+      () => false, () => snapshot, new AutoRigJobService({ disableWorkerThreads: true }));
+    expect(retried.skinPartIds).toHaveLength(1);
+    expect(retried.project.assets).toHaveLength(6);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 it('selects original PSD layer paths in paint order and rejects stale sources or unavailable layers', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-pick-'));

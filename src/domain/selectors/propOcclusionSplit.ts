@@ -2,6 +2,7 @@ import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { Layer } from '../models/layer';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
+import { findAssetById, findCharacterById } from './projectCollectionIndex';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 
 type HandSide = 'left' | 'right';
@@ -66,6 +67,11 @@ export interface CharacterPropOcclusionSplit {
   readonly frontOverlaysAfterPropId: ReadonlyMap<string, readonly PropOcclusionFrontOverlay[]>;
 }
 
+const EMPTY_CHARACTER_PROP_OCCLUSION_SPLIT: CharacterPropOcclusionSplit = Object.freeze({
+  hiddenPartIdsByCharacterId: new Map<string, ReadonlySet<string>>(),
+  frontOverlaysAfterPropId: new Map<string, readonly PropOcclusionFrontOverlay[]>(),
+});
+
 /**
  * Splits a character's front-thumb part(s) after a held prop layer so rendering
  * shows palm behind, prop in the middle, and thumb in front. Filters strictly
@@ -79,21 +85,35 @@ export function resolveCharacterPropOcclusionSplits(input: {
   readonly layers: readonly PropOcclusionLayerInput[];
   readonly timeMs: number;
 }): CharacterPropOcclusionSplit {
-  const hiddenPartIdsByCharacterId = new Map<string, Set<string>>();
-  const frontOverlaysAfterPropId = new Map<string, PropOcclusionFrontOverlay[]>();
+  // Zero-allocation fast exit: a split requires at least one visible character
+  // followed by a visible non-character prop with a parent binding.
+  let seenVisibleCharacter = false;
+  let hasCandidateProp = false;
+  for (let i = 0; i < input.layers.length; i++) {
+    const entry = input.layers[i]!;
+    if (entry.control || !entry.visible || entry.opacity <= 0.01) continue;
+    if (entry.layer.source.kind === 'character') {
+      seenVisibleCharacter = true;
+    } else if (seenVisibleCharacter && (entry.layer.parentLayerId || entry.layer.parentKeys?.length)) {
+      hasCandidateProp = true;
+      break;
+    }
+  }
+  if (!hasCandidateProp) return EMPTY_CHARACTER_PROP_OCCLUSION_SPLIT;
+
   const indexById = new Map<string, number>();
   input.layers.forEach((entry, index) => indexById.set(entry.id, index));
-  const assetNameById = new Map(input.project.assets.map((asset) => [asset.id, asset.name]));
 
   // Assign each (characterLayerId, thumbPartId) to at most one prop (the topmost
   // matching prop) so holding two props (one per hand) splits both thumbs cleanly
   // without ever duplicating any single thumb part.
-  const propByCharThumb = new Map<string, { charLayerId: string; propId: string; thumbPartId: string }>();
+  let propByCharThumb: Map<string, { charLayerId: string; propId: string; thumbPartId: string }> | undefined;
 
   for (let propIndex = 0; propIndex < input.layers.length; propIndex++) {
     const prop = input.layers[propIndex]!;
     if (prop.control || !prop.visible || prop.opacity <= 0.01) continue;
     if (prop.layer.source.kind === 'character') continue;
+    if (!prop.layer.parentLayerId && !prop.layer.parentKeys?.length) continue;
 
     const binding = resolveLayerParentBindingAtTime(prop.layer, input.timeMs);
     if (!binding.parentLayerId) continue;
@@ -106,7 +126,7 @@ export function resolveCharacterPropOcclusionSplits(input: {
     if (Math.abs((charEntry.effectiveDepth ?? 0) - (prop.effectiveDepth ?? 0)) > 1e-6) continue;
 
     const charId = charEntry.layer.source.characterId;
-    const rawChar = input.project.characters.find((c) => c.id === charId);
+    const rawChar = findCharacterById(input.project.characters, charId);
     if (rawChar?.mode !== 'adaptive-parts') continue;
     const character = resolveEffectiveRig(rawChar, charEntry.layer);
     const partDefById = new Map(character.parts.map((part) => [part.partId, part]));
@@ -147,7 +167,7 @@ export function resolveCharacterPropOcclusionSplits(input: {
     const labelsOf = (partId: string) => {
       const def = partDefById.get(partId);
       if (!def) return null;
-      const assetName = def.assetId ? assetNameById.get(def.assetId) : undefined;
+      const assetName = def.assetId ? findAssetById(input.project.assets, def.assetId)?.name : undefined;
       const bone = boneByPartId.get(partId);
       return {
         label: bone?.name ?? assetName,
@@ -248,6 +268,7 @@ export function resolveCharacterPropOcclusionSplits(input: {
       const sideMatches = targetSide !== undefined && thumbSide === targetSide;
       const branchMatches = inSameBranch && (targetSide === undefined || thumbSide === undefined || thumbSide === targetSide);
       if (!sideMatches && !branchMatches) continue;
+      if (!propByCharThumb) propByCharThumb = new Map();
       propByCharThumb.set(`${charEntry.id}\u0000${part.characterPartId}`, {
         charLayerId: charEntry.id,
         propId: prop.id,
@@ -256,6 +277,10 @@ export function resolveCharacterPropOcclusionSplits(input: {
     }
   }
 
+  if (!propByCharThumb || propByCharThumb.size === 0) return EMPTY_CHARACTER_PROP_OCCLUSION_SPLIT;
+
+  const hiddenPartIdsByCharacterId = new Map<string, Set<string>>();
+  const frontOverlaysAfterPropId = new Map<string, PropOcclusionFrontOverlay[]>();
   const byPropAndChar = new Map<string, Map<string, Set<string>>>();
   for (const { charLayerId, propId, thumbPartId } of propByCharThumb.values()) {
     let hidden = hiddenPartIdsByCharacterId.get(charLayerId);

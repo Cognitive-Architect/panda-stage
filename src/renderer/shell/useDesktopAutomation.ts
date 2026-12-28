@@ -36,7 +36,7 @@ import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
 import { readDesktopProductionMediaReceipt, rememberDesktopProductionMediaReceipt } from './desktopAutomationMediaReceipt';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { executeDesktopAutomation } from './desktopAutomationCommands';
+import { executeDesktopAutomation, executeDesktopNativeGeometry } from './desktopAutomationCommands';
 import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from './desktopAutomationEditReceipt';
 import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from './desktopAutomationLifecycle';
 import { getDesktopAutomationPauseGeneration, isDesktopAutomationPaused, subscribeDesktopAutomationPause } from './desktopAutomationPause';
@@ -164,6 +164,8 @@ export function useDesktopAutomation(state: EditorState): void {
           ? runDesktopGraphicPalette(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
           ? runDesktopNativeBitmapTrace(request, request.command, window.pandaStage.assets, canCommit)
+          : name === 'graphic.native.boolean' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.import'
+          ? executeDesktopNativeGeometry(request, canCommit, latest.current.previewDraft)
           : request.command.name === 'graphic.shape.edit'
           ? runDesktopGraphicShapeSource(request, request.command, window.pandaStage.assets,
             svg => executeDesktopAutomation(request, latest.current.previewDraft, undefined, svg), canCommit)
@@ -203,7 +205,7 @@ export function useDesktopAutomation(state: EditorState): void {
               : name === 'completion.plan' || name === 'completion.apply'
                 ? executeGenesisCompletionCommand(request, canCommit)
               : isAutoRigDesktopCommand(request.command)
-                ? runDesktopAutoRigCommand(request.command)
+                ? runDesktopAutoRigCommand(request.command, request, canCommit)
                 : prepareDesktopFaceBinding(request, canCommit, prepared => executeDesktopAutomationEdit(
                     prepared, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview,
                   ));
@@ -341,7 +343,10 @@ export function useDesktopAutomation(state: EditorState): void {
               !desktopAvailability.busy && !desktopAvailability.paused) {
             const update = state.syncAssetImport(snapshot);
             editorProjectStore.trackSnapshotSync(update);
-            void update.then(respond, respond);
+            void update.then(() => {
+              respond();
+              if (!disposed) editorProjectStore.flushPresentationAfterCapture(snapshot);
+            }, respond);
           } else respond();
         } else {
           bridge.respond({ requestId: request.requestId, result });

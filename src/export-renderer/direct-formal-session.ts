@@ -1,9 +1,7 @@
-import {
-  mapProjectTime,
-  prepareShotCamera,
-  resolveExportFrameAuthoringTime,
-  type Shot,
-} from '../domain';
+import { mapProjectTime } from '../domain/selectors/projectTime';
+import { prepareShotCamera } from '../domain/shot-camera';
+import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
+import type { Shot } from '../domain/models/shot';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
 import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
 import { sequenceSubtitleCaptions } from '../domain/services/EditorialPresentationService';

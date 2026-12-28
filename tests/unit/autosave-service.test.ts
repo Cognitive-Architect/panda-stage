@@ -6,7 +6,8 @@ import {
   RecoveryService,
   RecoveryServiceError,
 } from '../../src/main/services/RecoveryService';
-import { AUTOSAVE_INTERVAL_MS } from '../../src/shared/recovery-api';
+import { AUTOSAVE_INTERVAL_MS, AutosaveShotUpdateRequestSchema } from '../../src/shared/recovery-api';
+import { buildAutosaveShotUpdate } from '../../src/renderer/features/recovery/buildAutosaveShotUpdate';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -26,6 +27,35 @@ function recoveryService(
 describe('AutosaveService', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('applies only offset values to the acknowledged shot and rejects stale or incomplete edits', () => {
+    const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });
+    const original = project('Offset test');
+    const withOffset = (value: number): Project => ({ ...original, shots: original.shots.map((shot, i) =>
+      i ? shot : { ...shot, layers: shot.layers.map((layer, j) => j ? layer : {
+        ...layer, shotMotion: { tracks: [{ property: 'transform.offsetX', target: { kind: 'layer', layerId: layer.id },
+          keys: [{ timeMs: 0, value, interpolationToNext: 'linear' }] }] },
+      }) }) });
+    const base = { projectRoot: PROJECT_ROOT, project: withOffset(7), openInstanceId: 11, dirty: false, revision: 0 };
+    service.track(base);
+    const token = service.update(base);
+    const next = { ...base, project: withOffset(11), dirty: true, revision: 1 };
+    const patch = AutosaveShotUpdateRequestSchema.parse(buildAutosaveShotUpdate({ snapshot: base, token, instanceId: 11 }, next, 11));
+    const delta = { index: 0, shotId: original.shots[0]!.id, offsets: [11] };
+    expect(patch.replacements).toEqual([delta]);
+    for (const change of [{ shotId: original.id }, { offsets: [9, 1] }, { index: 100 }]) {
+      expect(() => service.updateShots({ ...patch, replacements: [{ ...delta, ...change }] })).toThrow();
+    }
+    expect(() => service.updateShots({ ...patch, openInstanceId: 12 })).toThrow();
+    const first = service.borrowProjectForCanvas(PROJECT_ROOT)!;
+    service.updateShots(patch);
+    const second = service.borrowProjectForCanvas(PROJECT_ROOT)!;
+    expect(second.shots[0]!.layers[1]).toBe(first.shots[0]!.layers[1]);
+    expect(first.shots[0]!.layers[0]!.shotMotion!.tracks[0]!.keys[0]!.value).toBe(7);
+    expect(service.getProjectSnapshot(PROJECT_ROOT)?.project).toEqual(next.project);
+    expect(() => service.updateShots(patch)).toThrow();
+    service.stopAll();
+  });
 
   it('checks the live revision without copying drawings on every frame check', () => {
     const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });

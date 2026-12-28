@@ -9,8 +9,8 @@
  */
 
 import { contextBridge, ipcRenderer } from 'electron';
-import { FLA_STATIC_SNAPSHOT_LIMITS } from '../shared/fla-static-snapshot-api';
-import { IPC_CHANNELS } from '../shared/ipc/channels';
+import { FLA_STATIC_SNAPSHOT_LIMITS } from '../shared/fla-static-snapshot-limits';
+import { FLA_SNAPSHOT_CHANNELS } from '../shared/ipc/fla-snapshot-channels';
 import { subscribeValidated } from './invoke';
 import {
   FLA_STATIC_TEXT_LIMITS,
@@ -123,25 +123,25 @@ function isRenderError(value: unknown): value is FlaSnapshotRenderError {
 const api = {
   issue762ProfileEnabled: process.env.PANDA_STAGE_ISSUE762_PROFILE === '1',
   ready(): void {
-    ipcRenderer.send(IPC_CHANNELS.FLA_SNAPSHOT_RENDERER_READY);
+    ipcRenderer.send(FLA_SNAPSHOT_CHANNELS.FLA_SNAPSHOT_RENDERER_READY);
   },
   onRender(callback: (request: FlaSnapshotRenderRequest) => void): () => void {
     // The structural guard is the contract here, not a Zod schema: the payload
     // carries a bounded SVG string and must stay cheap to check.
     return subscribeValidated(
-      IPC_CHANNELS.FLA_SNAPSHOT_RENDER,
+      FLA_SNAPSHOT_CHANNELS.FLA_SNAPSHOT_RENDER,
       (value) => (isRenderRequest(value) ? value : null),
       callback,
     );
   },
   renderResult(payload: FlaSnapshotRenderResult): void {
     if (isRenderResult(payload)) {
-      ipcRenderer.send(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_RESULT, payload);
+      ipcRenderer.send(FLA_SNAPSHOT_CHANNELS.FLA_SNAPSHOT_RENDER_RESULT, payload);
     }
   },
   renderError(payload: FlaSnapshotRenderError): void {
     if (isRenderError(payload)) {
-      ipcRenderer.send(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_ERROR, payload);
+      ipcRenderer.send(FLA_SNAPSHOT_CHANNELS.FLA_SNAPSHOT_RENDER_ERROR, payload);
     }
   },
 };

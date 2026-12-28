@@ -23,7 +23,8 @@ import { addPinWarpHandle, createPinWarp, evaluatePinWarpAtTime, pinWarpRectForG
 import { createStructuredWarpTexture, drawPinWarpImage } from '../../src/renderer/stage/pinWarpCanvas';
 import { traceBitmapToNativeGraphic } from '../../src/domain/native-bitmap-trace';
 import { exportNativeGraphicSvg, planEditableSvg } from '../../src/domain/native-graphic-svg';
-import { createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { createBlankNativeGraphicDefinition, createNativeGraphicFromSvgPlan, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { nativeGraphicBoolean } from '../../src/domain/native-graphic-geometry';
 import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
 import { renderFlaGraphicCanvas } from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
 import { buildProject } from '../unit/domain/testProject';

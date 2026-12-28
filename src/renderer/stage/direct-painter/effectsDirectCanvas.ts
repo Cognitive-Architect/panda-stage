@@ -29,15 +29,16 @@ export function createDirectSurface(width: number, height: number): {
   if (typeof OffscreenCanvas !== 'undefined') {
     const canvas = new OffscreenCanvas(w, h);
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Cannot create OffscreenCanvas 2D context.');
-    return { canvas, ctx };
+    if (ctx) return { canvas, ctx };
   }
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Cannot create HTMLCanvasElement 2D context.');
-  return { canvas, ctx };
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (ctx) return { canvas, ctx };
+  }
+  throw new Error('Cannot create 2D canvas context.');
 }
 
 export function directEffectPadding(effects?: LayerVisualEffects): number {

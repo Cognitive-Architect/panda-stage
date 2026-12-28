@@ -1,5 +1,5 @@
 import type { NativeSvgPlan } from '../native-graphic-svg';
-import { computeNativeGraphicBoolean, type NativeGraphicBooleanOperation } from '../native-graphic-boolean';
+import type { computeNativeGraphicBoolean, NativeGraphicBooleanOperation } from '../native-graphic-boolean';
 import { NativeGraphicDrawingSchema, type NativeGraphicDrawing, type NativeGraphicPaintEdit } from '../models/nativeGraphicDrawing';
 import { editNativeGraphicRegion, nativeGraphicContours } from '../native-graphic-drawing';
 import { CharacterService } from './CharacterService';
@@ -1044,7 +1044,8 @@ export function setNativeGraphicDrawing(project: Project, input: { animationId: 
   return { animationId: definition.id, authoredFrameOrdinal: authoredOrdinal, nodePath, project: commitNativeStructure(project, definition.id, nextStructure, overrides) };
 }
 
-export function nativeGraphicBoolean(project: Project, input: { animationId: string; frameOrdinal: number;
+export function editNativeGraphicBoolean(compute: typeof computeNativeGraphicBoolean, project: Project,
+  input: { animationId: string; frameOrdinal: number;
   leftPath: readonly string[]; rightPath: readonly string[]; operation: NativeGraphicBooleanOperation; apply?: boolean }) {
   const { definition } = resolveNativeEditableDefinition(project, input.animationId);
   const { authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
@@ -1070,7 +1071,7 @@ export function nativeGraphicBoolean(project: Project, input: { animationId: str
     const strokes = region.strokes.map(stroke => ({ ...stroke, commands: transformCommands(stroke.commands, inLeft) }));
     return { ...region, contours, strokes, bounds: computeFlaShapeRegionBounds({ contours, strokes }) };
   });
-  const result = computeNativeGraphicBoolean(a.shape.regions, right, input.operation);
+  const result = compute(a.shape.regions, right, input.operation);
   const bounds = result.length ? unionFlaShapeRegionBounds(result) : undefined;
   const changesLeft = JSON.stringify(result) !== JSON.stringify(a.shape.regions);
   const track = (path: readonly string[]) => resolveFlaGraphicTimelineTarget(structure, authoredOrdinal, path);

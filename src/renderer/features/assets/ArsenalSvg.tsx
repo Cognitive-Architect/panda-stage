@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { EditableGeometryPreview } from './EditableGeometryPreview';
-import { planEditableSvg, type NativeSvgPlan } from '../../../domain/native-graphic-svg';
+import type { NativeSvgPlan } from '../../../domain/native-graphic-svg';
 import type { FlaLibraryPicture } from '../../../shared/fla-library-api';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -34,6 +34,10 @@ export function PlaceEditableSvg({ file, invoke, locked, onBusy }: {
     try {
       const data = await invoke({ kind: 'editable-svg', relativePath: file.relativePath, sourceVersion: partial?.version ?? file.sourceVersion });
       if (data?.kind !== 'editable-svg') return;
+      const { planEditableSvg } = await import('../../../domain/native-graphic-geometry');
+      const guard = { snapshot, projectInstanceId, onStale: () => Error('工程已变化，请重新选择。') };
+      editorProjectStore.assertSnapshotCurrent(guard);
+      if (shotStore.getCurrentShotId() !== shotId) throw Error('镜头已切换，请重新选择。');
       const plan = planEditableSvg(data.svg);
       if (!plan.shapes.length) throw Error('没有可编辑的图形，可导入整图。');
       if (plan.warnings.length && partial?.version !== data.sourceVersion) {
@@ -41,10 +45,9 @@ export function PlaceEditableSvg({ file, invoke, locked, onBusy }: {
           warning: plan.warnings.slice(0, 5).map(row => row.element + ' · ' + row.reason).join('\n') });
         return;
       }
-      if (shotStore.getCurrentShotId() !== shotId) throw Error('镜头已切换，请重新选择。');
       const edit = editorProjectStore.editProjectWithResult(project =>
         importEditableSvg(project, plan, fileCaption(file.relativePath) || '矢量图', { shotId, startTimeMs }), {
-        label: '矢量入镜', guard: { snapshot, projectInstanceId, onStale: () => Error('工程已变化，请重新选择。') },
+        label: '矢量入镜', guard,
       });
       if (edit.value.layerId) selectionStore.select(edit.value.layerId);
       setPartial(undefined);

@@ -2036,3 +2036,47 @@ it('B54 pins the reviewed finished output and hides its identity from receiving 
     expect(JSON.stringify(await data({ action: 'query', episodeId: 'e2', resourceRecordId, recommendResources: true }))).not.toContain(proof.jobId);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('B54 waits for the late-opened queue in the real fallback automation session', async () => {
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-lazy-finished-performance-')));
+  const { startDesktopAutomation } = await import('../../src/main/ipc/desktop-automation');
+  const { desktopAutomationSocket } = await import('../helpers/desktopAutomationSocket');
+  const { EventEmitter } = await import('node:events');
+  let close: (() => void) | undefined;
+  let finish!: () => void;
+  const queueReady = new Promise<void>(resolve => { finish = resolve; });
+  try {
+    const projects = new ProjectService(), root = path.join(folder, 'source.pandastage');
+    const stage = await stagePerformance(projects, root);
+    for (const item of stage.staged.assets) await writeFile(path.join(root, item.relativePath), stage.image);
+    const saved = await projects.openReadOnly(root);
+    const { savedDeliveryProjectDigest } = await import('../../src/main/services/delivery-provenance');
+    const proof = { jobId: randomUUID(), projectSha256: savedDeliveryProjectDigest(saved.project), occurrenceId: randomUUID(),
+      startFrame: 3, endFrame: 8, capturedAt: '2026-01-01T00:00:00.000Z', cameraMode: 'static' as const };
+    const seed = createDesktopAutomationSeries({ userData: folder });
+    const call = (command: Spec) => seed({ name: 'series.continuity', seriesId: 'lazy-finished', ...command });
+    expect(await call({ action: 'link-episode', episode: { episodeId: 'e1', projectId: stage.staged.id, projectRoot: root,
+      productionOrder: 1, label: '源', story: { start: 0, end: 1000 } } })).toMatchObject({ ok: true });
+    const resourceRecordId = 'one';
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
+    expect(await call({ action: 'save-resource', resource: { id: resourceRecordId, episodeId: 'e1', resourceId: stage.actionId,
+      kind: 'character-action', status: 'unused-candidate', recordedBy: '导演', suitability: '表演', selection } })).toMatchObject({ ok: true });
+    const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(),
+      performanceDeliveryEvidence: vi.fn(async () => proof) };
+    let opened = false;
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    close = await startDesktopAutomation({ ipcMain: ipc as never, getWindow: () => null, userData: folder,
+      cliFile: 'panda-live.cjs', appVersion: 'test', queueReady,
+      get exportQueue() { return opened ? { worker, snapshot: () => null } : undefined; } });
+    const send = await desktopAutomationSocket(path.join(folder, (await readdir(folder)).find(name => name.startsWith('desktop-automation-'))!));
+    const pending = send('series.continuity', { seriesId: 'lazy-finished', action: 'review-performance', resourceRecordId, finishedJobId: proof.jobId });
+    // Attach the handler before releasing the queue so a premature failure is observable.
+    const result = pending.then(value => value, error => ({ error }));
+    expect((await send('session.info')).ok).toBe(true);
+    expect(worker.performanceDeliveryEvidence).not.toHaveBeenCalled();
+    opened = true; finish();
+    expect(await result).toMatchObject({ ok: true, data: { finishedEvidence: proof } });
+    expect(worker.performanceDeliveryEvidence).toHaveBeenCalledTimes(1);
+    expect(worker.performanceDeliveryEvidence).toHaveBeenCalledWith(proof.jobId, root, expect.objectContaining({ id: saved.project.id }), expect.any(Object));
+  } finally { finish(); close?.(); await rm(folder, { recursive: true, force: true }); }
+});

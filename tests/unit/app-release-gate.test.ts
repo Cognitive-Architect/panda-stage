@@ -14,7 +14,7 @@ vi.mock('../../src/renderer/stage/CanvasStage', () => ({
     evaluatedShot,
     caption,
     onReady,
-  }: Parameters<typeof CanvasStage>[0]) {
+  }: Extract<Parameters<typeof CanvasStage>[0], { preferDirectCanvas?: false }>) {
     // Keep the real frame request, evaluation and subtitle pipeline. The canvas draw/ready
     // boundary is stubbed here; the packaged Gate A verifier compares actual pixel output.
     useLayoutEffect(() => {
@@ -60,6 +60,8 @@ describe('renderer entry and packaged Gate A frame handshake', () => {
     await act(async () => root.render(createElement(App)));
 
     expect(container.querySelector('[aria-label="Production Editor"]')).toBeNull();
+    await act(async () => vi.dynamicImportSettled());
+    expect(document.documentElement.dataset.gatePreviewListening).toBe('true');
     expect(document.documentElement.dataset.gatePreviewReady).toBeUndefined();
 
     for (const [timeMs, token, caption] of [
@@ -77,5 +79,7 @@ describe('renderer entry and packaged Gate A frame handshake', () => {
       expect(stage?.textContent).toBe(caption);
       expect(document.documentElement.dataset.gatePreviewReady).toBe(token);
     }
+    await act(async () => root.render(null));
+    expect(document.documentElement.dataset.gatePreviewListening).toBeUndefined();
   });
 });

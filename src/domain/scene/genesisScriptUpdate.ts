@@ -112,9 +112,6 @@ export function retainGenesisActionDependencies(project: Project, authored: Proj
   });
 }
 
-const dialogues = new DialogueService();
-const shots = new ShotService();
-
 function shotAt(project: Project, shotId: string): Shot | undefined {
   return project.shots.find(shot => shot.id === shotId);
 }
@@ -587,6 +584,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       details: fresh.parsed.sceneParseIssues.map(issue => issue.message) });
     return result(project);
   }
+  const dialogues = new DialogueService();
+  const shots = new ShotService();
   const candidate = fresh.candidateProject;
   const selected = request.selected ? new Set(request.selected) : null;
   const removals = new Set(request.removals ?? []);

@@ -16,6 +16,8 @@ export class ArsenalForegroundActivity {
   private deliveryQueueActive = false;
   private windowOpen = false;
   private interaction?: ReturnType<typeof setTimeout>;
+  private warmup?: () => void;
+  private warmupTimer?: ReturnType<typeof setTimeout>;
   private listener?: (blocked: boolean) => void;
   private blocked = true;
 
@@ -24,8 +26,28 @@ export class ArsenalForegroundActivity {
     listener(this.blocked);
   }
 
+  /** The one-time renderer warmup can use a short pause after first paint.
+   * The heavier inspection queue still waits for its full idle interval. */
+  warmOnIdle(warmup: () => void) {
+    this.warmup = warmup;
+    this.update();
+  }
+
   private update() {
-    const blocked = !this.windowOpen || Boolean(this.playback || this.exportJobId || this.directExportPreparations || this.captureActive || this.deliveryQueueActive || this.interaction);
+    const busy = !this.windowOpen || Boolean(this.playback || this.exportJobId || this.directExportPreparations || this.captureActive || this.deliveryQueueActive);
+    if (this.warmup) {
+      clearTimeout(this.warmupTimer);
+      if (!busy) {
+        this.warmupTimer = setTimeout(() => {
+          const run = this.warmup;
+          this.warmup = undefined;
+          this.warmupTimer = undefined;
+          run?.();
+        }, 200);
+        this.warmupTimer.unref?.();
+      }
+    }
+    const blocked = busy || Boolean(this.interaction);
     if (blocked === this.blocked) return;
     this.blocked = blocked;
     this.listener?.(blocked);
@@ -36,6 +58,9 @@ export class ArsenalForegroundActivity {
     this.windowOpen = open;
     if (opened) this.activity();
     if (!open) {
+      clearTimeout(this.warmupTimer);
+      this.warmupTimer = undefined;
+      this.warmup = undefined;
       this.playback = undefined;
       clearTimeout(this.interaction);
       this.interaction = undefined;

@@ -18,7 +18,7 @@ import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automatio
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { serveAnimatedImage } from './animated-image';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
@@ -219,7 +219,7 @@ const pandaStageApi = {
   autosave: {
     track: invokeContract(recoveryInvoke.autosaveTrack),
     update: invokeContract(recoveryInvoke.autosaveUpdate),
-    updateShots: invokeContract(recoveryInvoke.autosaveUpdateShots),
+    updateShots: invokeContract(recoveryInvoke.autosaveUpdateShots, undefined, { jitless: true }),
     stop: (projectRoot: string) => invokeContract(recoveryInvoke.autosaveStop)({ projectRoot }),
     onError: (callback: (error: RecoveryError) => void): Unsubscribe =>
       subscribeStrict(IPC_CHANNELS.AUTOSAVE_ERROR, AutosaveErrorEventSchema.parse, callback),

@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs';
 import path from 'node:path';
+import { rendererDir } from '../runtime-paths';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ExportVisualIntermediate, fingerprintPackagedVisualRenderer } from './export-visual-intermediate';
 import { windowsSubtitleEnvironment } from './export-subtitle-environment';
@@ -15,7 +16,7 @@ interface VisualRuntime {
 
 /** Preview jobs live in memory. Only a packaged static renderer may persist export frames. */
 export function startVisualReuse(app: VisualRuntime, window: { readonly visualCacheIdentity: string; invalidateVisualCache(): void },
-  hiddenPage = path.join(__dirname, '../../../dist/renderer/hidden.html')) {
+  hiddenPage = path.join(rendererDir, 'hidden.html')) {
   const hot = Boolean(process.env.VITE_DEV_SERVER_URL);
   const visualIntermediate = app.isPackaged && !hot ? new ExportVisualIntermediate(
     path.join(app.getPath('userData'), 'export-visual-intermediate'),

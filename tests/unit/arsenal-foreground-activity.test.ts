@@ -5,6 +5,38 @@ import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from '
 
 afterEach(() => { vi.useRealTimers(); });
 
+it('warms once at a short pause after first paint without releasing the inspection queue', () => {
+  vi.useFakeTimers();
+  const gate = new ArsenalForegroundActivity();
+  const blocked = vi.fn(), warm = vi.fn();
+  gate.connect(blocked);
+  gate.setWindowOpen(true);
+  vi.advanceTimersByTime(500);
+  expect(warm).not.toHaveBeenCalled();
+  gate.warmOnIdle(warm);
+  vi.advanceTimersByTime(150);
+  gate.activity();
+  vi.advanceTimersByTime(150);
+  expect(warm).not.toHaveBeenCalled();
+  gate.setCaptureActive(true);
+  vi.advanceTimersByTime(500);
+  expect(warm).not.toHaveBeenCalled();
+  gate.setCaptureActive(false);
+  vi.advanceTimersByTime(250);
+  expect(warm).toHaveBeenCalledOnce();
+  expect(blocked.mock.calls).toEqual([[true]]);
+  vi.advanceTimersByTime(4_000);
+  expect(blocked.mock.calls.at(-1)).toEqual([false]);
+  expect(warm).toHaveBeenCalledOnce();
+
+  gate.warmOnIdle(warm);
+  gate.setWindowOpen(false);
+  gate.setWindowOpen(true);
+  vi.advanceTimersByTime(500);
+  expect(warm).toHaveBeenCalledOnce();
+  gate.stop();
+});
+
 it('only releases the existing batch queue when all actual foreground owners have released', () => {
   vi.useFakeTimers();
   const gate = new ArsenalForegroundActivity();

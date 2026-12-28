@@ -479,6 +479,11 @@ async function main() {
   let response = null;
   let sourceBefore = {};
   try {
+    // Main registers privileged protocols before Electron is ready.
+    process.env.VITE_DEV_SERVER_URL = '';
+    installAcceptanceInstrumentation();
+    require('../dist-electron/main/index.js');
+
     await writeRasterFixture(rasterSource);
     await writeVectorFixture(renderSource);
     await writeVectorFixture(mixedSource, { mixed: true });
@@ -494,9 +499,7 @@ async function main() {
       failure: sha256(failureSource),
     };
 
-    process.env.VITE_DEV_SERVER_URL = '';
-    installAcceptanceInstrumentation();
-    require('../dist-electron/main/index.js');
+    await app.whenReady();
     const mainWindow = await waitForMainWindow();
     const project = await openEmptyFlaProject(mainWindow, acceptanceRoot, `Issue407 Stage A ${Date.now()}`, waitForSelector);
     const initialProject = readProjectState(project.projectRoot);
@@ -840,8 +843,7 @@ async function main() {
 }
 
 app.on('window-all-closed', () => {});
-app.whenReady()
-  .then(main)
+main()
   .then(() => setTimeout(() => app.exit(process.exitCode || 0), 300))
   .catch((caught) => {
     process.stderr.write(`${caught.stack || caught.message}\n`);

@@ -73,9 +73,9 @@ import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
 import { copyCompositionPerformanceRange } from '../../domain/services/CompositionService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { importEditableSvg } from '../features/assets/importEditableSvg';
-import { exportNativeGraphicSvg, planEditableSvg } from '../../domain/native-graphic-svg';
+import { exportNativeGraphicSvg } from '../../domain/native-graphic-svg-export';
 import { isNativeFlaGraphicDefinition } from '../../domain/models/animation';
-import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, nativeGraphicBoolean, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
+import { attachNativeGraphicPart, createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../domain/services/NativeGraphicDefinitionService';
 import { nudgeCompositionAudio } from '../../domain/services/CompositionParameterService';
 import { setAdjustmentLayer } from '../../domain/services/AdjustmentLayerService';
 import { editLayerEffectStack } from '../../domain/services/LayerEffectStackService';
@@ -507,7 +507,18 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
   };
 }
 
-export function executeDesktopAutomation(request: MeasuredEditRequest,
+type NativeGeometry = typeof import('../../domain/native-graphic-geometry');
+
+export async function executeDesktopNativeGeometry(request: DesktopAutomationRendererRequest,
+  canCommit: () => boolean, previewDraft: Parameters<typeof executeDesktopAutomation>[1]): Promise<DesktopAutomationResult> {
+  if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
+  const geometry = await import('../../domain/native-graphic-geometry');
+  if (!canCommit()) return fail('UNAVAILABLE', '编辑已暂停，请重新操作。');
+  // Recheck deadline, live session, revision and operation ownership after loading.
+  return executeDesktopAutomation({ ...request, geometry }, previewDraft);
+}
+
+export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry },
   previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -1614,7 +1625,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
     }
     if (command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') {
       if (typeof command.svg !== 'string') throw Error('请先读取素材库中的 SVG。');
-      const plan = planEditableSvg(command.svg);
+      if (!request.geometry) return fail('UNAVAILABLE', '请先加载矢量绘图工具。');
+      const plan = request.geometry.planEditableSvg(command.svg);
       const groups = new Set(plan.shapes.flatMap(shape => shape.groups?.map(group => group.key) ?? [])).size;
       const report = { width: plan.width, height: plan.height, elements: plan.shapes.length, groups, warnings: plan.warnings };
       if (command.name === 'graphic.native.svg.inspect') return outcome(current.revision, { command: command.name, ...report });
@@ -1632,6 +1644,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest,
       return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'graphic.native.boolean') {
+      if (!request.geometry) return fail('UNAVAILABLE', '请先加载矢量绘图工具。');
+      const { nativeGraphicBoolean } = request.geometry;
       if (!command.apply) {
         const report = nativeGraphicBoolean(current.project, command);
         return outcome(current.revision, { command: command.name, empty: report.empty, authoredFrameOrdinal: report.authoredFrameOrdinal,

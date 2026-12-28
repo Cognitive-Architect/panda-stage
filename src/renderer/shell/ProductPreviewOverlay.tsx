@@ -1341,6 +1341,7 @@ export function ProductPreviewOverlay({
                       <div className="product-preview-angle-stage">
                         <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} camera={cameraAt(activeShotTimeMs)}
                           caption={caption} captionStyle={captionStyle} captions={captions}
+                          preferDirectCanvas
                           project={project} onError={() => setAngleComparisonError(true)}
                           onImageResourceFailure={handleImageResourceFailure} />
                       </div>
@@ -1352,7 +1353,7 @@ export function ProductPreviewOverlay({
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
                         <CanvasStage key={audition ? 'outgoing:' + auditionEpoch : undefined} assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
-                          captions={outgoingEditorialCaptions ?? outgoing.captions} project={project} onError={handleInitialStageError} />
+                          captions={outgoingEditorialCaptions ?? outgoing.captions} preferDirectCanvas project={project} onError={handleInitialStageError} />
                       </div>
                     </div>}
                     <div className={transitionWeights ? 'product-preview-incoming' : undefined}
@@ -1382,6 +1383,7 @@ export function ProductPreviewOverlay({
                           ? handleInitialStageReady
                           : undefined
                       }
+                      preferDirectCanvas
                       project={project}
                       previewDirtyRectScope={incrementalPreview && previewSurfaceActive ? project.id + ':' + renderedShot.shotId : undefined}
                     />
@@ -1416,6 +1418,7 @@ export function ProductPreviewOverlay({
                       }
                       onError={handleInitialStageError}
                       onImageResourceFailure={handleImageResourceFailure}
+                      preferDirectCanvas
                       project={project}
                     />
                     <div
@@ -1454,6 +1457,7 @@ export function ProductPreviewOverlay({
                     overlayCaptions={heldVisual.overlayCaptions}
                     degraded={heldVisual.degraded}
                     evaluatedShot={heldVisual.evaluatedShot}
+                    preferDirectCanvas
                     project={project}
                   />
                 ) : assets.status === 'loading' ? (
@@ -1475,6 +1479,7 @@ export function ProductPreviewOverlay({
                     overlayCaptions={overlayCaptions}
                     degraded={previewDegraded}
                     evaluatedShot={displayedShot}
+                    preferDirectCanvas
                     project={project}
                   />
                 ) : null}

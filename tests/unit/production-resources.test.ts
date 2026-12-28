@@ -1,8 +1,20 @@
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { resolveMediaToolPaths } from '../../src/main/services/production-resources';
 
 describe('production media resources', () => {
+  it('finds the development probe when launched outside the checkout', () => {
+    const expected = path.resolve('public/probe/preview-tone.wav');
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(path.dirname(expected));
+    try {
+      expect(resolveMediaToolPaths({
+        isPackaged: false, resourcesPath: 'ignored', environment: {}, platform: 'linux',
+      }).audioProbePath).toBe(expected);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
   it('ignores development overrides in a packaged application', () => {
     const checked: string[] = [];
     const result = resolveMediaToolPaths({

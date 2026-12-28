@@ -1,9 +1,6 @@
-import {
-  PROJECT_SCHEMA_VERSION,
-  ProjectSchema,
-  type Project,
-  type Shot,
-} from '../../domain';
+import { PROJECT_SCHEMA_VERSION } from '../../domain/constants';
+import { ProjectSchema, type Project } from '../../domain/models/project';
+import type { Shot } from '../../domain/models/shot';
 import { SubtitleTrackSchema } from '../preview/subtitle-engine';
 
 export const PROBE_BACKGROUND_ASSET_ID =

@@ -1032,6 +1032,7 @@ export class ExportService {
         const sourceProject = local ? localProject : this.pngSourceProject(input, localProject);
         const cleanupPng = (fileName: string) =>
           rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
+        const encodeBatch = this.renderer.encodeDirectPngBatch.bind(this.renderer);
         directPngResult = await runDirectPngSequenceBatch({
           jobId: active.jobId,
           project: sourceProject,
@@ -1043,7 +1044,11 @@ export class ExportService {
           frames: local ? [...schedule.frames()].map(frame => ({ ...frame, sourceTimeMs: frame.shotLocalTimeMs }))
             : [...schedule.frames()],
           observationPngs: input.observationBatch?.pngs,
-          encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
+          onObservationPng: localShot ? input.observationBatch?.onPng : undefined,
+          // Seed the bounded continuation from the initial observation too.
+          // Always validate that batch in full before any offset-only repair.
+          encodeDirectPngBatch: (request, signal) => encodeBatch(request, signal,
+            Boolean(input.observationBatch && localShot && request.frames.length > 1)),
           writeFrame: writePng,
           cleanupFrame: cleanupPng,
           signal: active.controller.signal,
