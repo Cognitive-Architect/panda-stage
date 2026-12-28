@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import path from 'node:path';
+import type { ArsenalShelf } from './arsenal-shelf';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
@@ -75,7 +76,9 @@ function frameBitmap(rgba: Uint8Array, side: number) {
 
 export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
   thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader) {
-  const model = createLibraryEncoder(path.join(userData, 'models', 'chinese-clip-vit-b-16'));
+  const settings = { model: 'chinese-clip-vit-b-16', defaultFileLimit: 1000, softDeadlineMs: 8000,
+    fallback: { text: 'filename', image: 'color-layout' } };
+  const model = createLibraryEncoder(path.join(userData, 'models', settings.model));
   const basic = createLibraryEncoder();
   const cache = createVisualCache(userData);
   const inspect = new MediaInspectionService();
@@ -127,8 +130,10 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
-    frameAspect?: Reference['aspect']): Promise<DesktopAutomationResult> {
-    const started = performance.now(), deadline = started + 8_000;
+    frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'>): Promise<DesktopAutomationResult> {
+    const mayPreview = access?.mayPreview;
+    const started = performance.now(), deadline = started + settings.softDeadlineMs;
+    const fileLimit = command.fileLimit ?? settings.defaultFileLimit;
     signal.throwIfAborted();
     const text = command.text, references = command.references ?? [];
     const aspects = references.map(r => r.aspect);
@@ -167,6 +172,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }
     for (const [i, reference] of references.entries()) {
       try {
+        if (mayPreview && !mayPreview(path.resolve(await openLibraryRoot(reference.root), reference.relativePath))) {
+          return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
+        }
         const result = await feature(reference, encoder, framing, signal);
         const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
         terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
@@ -179,7 +187,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }
 
     const fileOffset = command.fileOffset ?? 0;
-    const scan = { fileOffset, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
+    const scan = { fileOffset, restrictedDirectories: 0, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
       nextFileOffset: null as number | null };
     const best: RankedImage[] = [], limit = command.limit ?? 12;
     const query = fold(command.search?.trim() ?? '');
@@ -187,6 +195,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     let skipped = 0;
     async function* images(root: string, prefix: string): AsyncGenerator<string> {
       signal.throwIfAborted();
+      if (mayPreview && !mayPreview(path.join(root, prefix))) { scan.restrictedDirectories++; return; }
       const rows = await index.read(root, path.join(root, prefix)).catch(() => { scan.unavailableDirectories++; return []; });
       for (const item of rows) {
         const file = prefix ? prefix + '/' + item.name : item.name;
@@ -202,9 +211,13 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       for await (const relativePath of images(root, '')) {
         signal.throwIfAborted();
         if (skipped++ < fileOffset) continue;
-        if (scan.filesScanned >= (command.fileLimit ?? 1000) || (scan.filesScanned > 0 && performance.now() > deadline)) {
-          scan.nextFileOffset = fileOffset + scan.filesScanned;
+        if (scan.filesScanned >= fileLimit || (scan.filesScanned + scan.budgetSkipped > 0 && performance.now() > deadline)) {
+          scan.nextFileOffset = fileOffset + scan.filesScanned + scan.budgetSkipped;
           break sources;
+        }
+        if (access && !access.takeVisual(path.join(root, relativePath))) {
+          scan.budgetSkipped++;
+          continue;
         }
         scan.filesScanned++;
         try {
@@ -225,6 +238,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const candidates = [];
     for (const row of best) {
       signal.throwIfAborted();
+      if (mayPreview && !mayPreview(path.join(row.root, row.relativePath))) continue;
       candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
         name: 'library.preview', params: { candidates: [
           { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
@@ -233,7 +247,10 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }
     await index.flush();
     signal.throwIfAborted();
-    return { ok: true, data: { candidates, scan, evidence, method: encoder.method, framing, limitations,
+    const budget = { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
+      stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
+        : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+    return { ok: true, data: { candidates, scan, budget, evidence, method: encoder.method, framing, limitations,
       elapsedMs: Math.round(performance.now() - started) } };
   }
 
@@ -243,5 +260,6 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function close() { cache.close(); await model.close(); }
-  return { search, browse, related, close };
+  async function status() { return { ...settings, ...await model.status() }; }
+  return { search, browse, related, close, status };
 }

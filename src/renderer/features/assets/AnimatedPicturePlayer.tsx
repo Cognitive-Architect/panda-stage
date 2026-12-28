@@ -4,8 +4,8 @@ import { sampleTimedFrames } from '../../../domain/selectors/animationSourceTime
 import type { MediaPreviewFrame } from '../../../shared/fla-library-api';
 import { Button } from '../../ui';
 
-export function AnimatedPicturePlayer({ name, frames, playCount }: {
-  name: string; frames: MediaPreviewFrame[]; playCount: number;
+export function AnimatedPicturePlayer({ name, frames, playCount, positionMs }: {
+  name: string; frames: MediaPreviewFrame[]; playCount: number; positionMs?: { current: number };
 }) {
   const [index, setIndex] = useState(0);
   const [status, setStatus] = useState<'playing' | 'paused' | 'ended'>('playing');
@@ -36,6 +36,9 @@ export function AnimatedPicturePlayer({ name, frames, playCount }: {
     tick();
     return () => { clearTimeout(timer); cursor.current = performance.now() - start; };
   }, [playCount, status, timing]);
+  useEffect(() => {
+    if (positionMs) positionMs.current = timing[index]!.startMs;
+  }, [index, positionMs, timing]);
   const picture = frames[index]!;
   return <>
     <img alt={name} src={'webpBase64' in picture

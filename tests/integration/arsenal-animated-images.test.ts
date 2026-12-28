@@ -75,6 +75,7 @@ it('finds animated PNG and WebP as motion without mixing in static pictures or t
       return result.data.results;
     };
     expect(await preview('preview')).toMatchObject([{ status: 'ready', animatedImage: 'apng', playCount: 3,
+      levels: { preview: 'supported', use: 'supported', edit: 'unverified' },
       frameCount: 3, durationMs: 560, pngBase64: 'AQ==', motionFrames: [
         { durationMs: 50 }, { durationMs: 200 }, { durationMs: 310 },
       ] }]);

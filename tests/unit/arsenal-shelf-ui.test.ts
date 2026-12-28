@@ -2,10 +2,56 @@
 import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { buildProjectWithAnimation, IDS } from './domain/testProject';
+import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
+import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+
+it('traces only the original symbol to current still and animated layers without touching the project', async () => {
+  const project = buildProjectWithAnimation();
+  const image = project.assets.find(asset => asset.id === IDS.assetBg)!;
+  if (image.kind !== 'image') throw Error('expected a background');
+  const digest = 'b'.repeat(64);
+  image.flaSnapshot = { sourceBasename: 'a.fla', sourceSha256: digest, sourceLibraryItemName: '夜市/灯',
+    targetName: '灯', selectedFrameIndex: 0, renderTargetId: 'light', previewSha256: 'a'.repeat(64) };
+  const animation = project.animations[0]!;
+  animation.source.targetKind = 'graphic-symbol';
+  animation.source.targetName = '夜市/灯';
+  const layer = project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)!;
+  layer.source = { kind: 'animation', animationId: animation.id } as typeof layer.source;
+  const before = JSON.stringify(project);
+  expect(usageLabels(project, new Set(['c'.repeat(64) + ':夜市/灯', digest + ':灯']))).toEqual([]);
+  const labels = usageLabels(project, new Set([digest + ':夜市/灯']));
+  expect(labels).toEqual([expect.stringContaining('背景'), expect.stringContaining('道具')]);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const card: ArsenalCard = { id: crypto.randomUUID(), source: 'director', candidate: {
+    libraryItemName: '夜市/灯', code: 'AAA00001', relativePath: '街道/灯笼.zip', archiveEntry: '小样/a.fla', sourceVersion: 'v1',
+  }, frameIndex: 0, frameCount: 3, decision: 'keep', favorite: false, approved: false, note: '', tags: [] };
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') throw Error('Unexpected source read');
+    if (op.action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: [{ id: card.id, cards: 1, confirmed: 0, sourceSha256: digest }] };
+    return { kind: 'shelf' as const, offline: true as const, items: [card], next: null };
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, {
+      project, invoke, query: '', onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0,
+    })));
+    await act(async () => el.querySelector<HTMLButtonElement>('[aria-label=来源与使用记录]')!.click());
+    const history = el.querySelector('[aria-label=素材来源]')!;
+    expect(history.textContent).toContain('街道/灯笼.zip');
+    expect(history.textContent).toContain('小样/a.fla');
+    expect(history.textContent).toContain('当前工程引用 2 处');
+    expect(history.textContent).toContain('道具');
+    expect(history.querySelector('[aria-label=查找原件]')).toBeNull();
+    expect(JSON.stringify(project)).toBe(before);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
 
 it('aligns visible feet despite transparent margins and preserves ratios in original-size mode', () => {
   const actor = { width: 1000, height: 2000, area: { x: .2, y: .25, width: .6, height: .5 } };
@@ -24,20 +70,35 @@ it('aligns visible feet despite transparent margins and preserves ratios in orig
 it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   let filters: ArsenalFilter[] = [];
+  let agentAccess = { level: 5, inherited: false };
+  let agentPreview: 'allowed' | 'blocked' = 'allowed';
   const cards: ArsenalCard[] = ['侠客', '女侠'].map((libraryItemName, index) => ({
     id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
     frameIndex: 0, frameCount: 1, originalSize: { width: 150, height: 250 }, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
   }));
+  cards[0] = { ...cards[0]!, source: 'director', approved: true, approvedBy: 'agent' };
+  cards[1] = { ...cards[1]!, approved: true };
+  expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
   const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'agent-access') {
+      agentAccess = { ...op.scope, inherited: false };
+      return { kind: 'shelf' as const, items: [], next: null, agentAccess };
+    }
+    if (op.kind === 'agent-preview') {
+      agentPreview = op.allowed ? 'allowed' : 'blocked';
+      return { kind: 'shelf' as const, items: [], next: null, agentPreview };
+    }
     if (op.kind !== 'shelf') return null;
     const action = op.action;
+    if (action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: action.ids.map((id: string) => ({ id, cards: 25, confirmed: 1 })) };
     if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
     if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
-    if (action.type === 'batch') for (const edit of action.edits) {
+    if (action.type === 'edit' || action.type === 'batch') for (const edit of action.type === 'edit' ? [action] : action.edits) {
       const row = cards.findIndex(card => card.id === edit.id);
       cards[row] = { ...cards[row]!, ...edit.change };
     }
-    return { kind: 'shelf' as const, items: [...cards], next: null, filters: [...filters] };
+    return { kind: 'shelf' as const, items: [...cards], next: null, agentAccess, agentPreview, filters: [...filters] };
   });
   function Host() {
     const [query, onQuery] = useState('侠');
@@ -51,6 +112,23 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   try {
     await act(async () => root.render(createElement(Host)));
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'list', query: '侠' }) });
+    expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('助手推荐');
+    expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('认可人未知');
+    expect(el.querySelector('[aria-label="认可候选"]')?.getAttribute('aria-pressed')).toBe('false');
+    await click('助手权限');
+    const limit = el.querySelector<HTMLSelectElement>('[aria-label=助手操作上限]')!;
+    await act(async () => { limit.value = '1'; limit.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(el.querySelector('[aria-label=入镜工程]')).toBeNull();
+    el.querySelector<HTMLInputElement>('[aria-label=视觉查找剩余件数]')!.value = '12';
+    await act(async () => limit.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1, visualRemaining: 12 } });
+    expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('仅查找');
+    await click('关闭此目录的助手预览');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-preview', allowed: false });
+    await click('刷新选集');
+    expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('侠客');
+    await click('允许助手预览此目录');
+    expect(agentPreview).toBe('allowed');
     await click('保存智能集合');
     expect(filters).toMatchObject([{ query: '侠', group: 'active' }]);
     await click('加入对比'); await click('加入对比', 1);
@@ -78,11 +156,20 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     const name = el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!;
     name.value = '小陆';
     expect(el.querySelector('.arsenal-batch')?.textContent).toContain('2 个造型');
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('共 50 张卡 · 2 张已锁定或导演认可');
     expect(cards.every(c => !c.actor)).toBe(true);
     await act(async () => name.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(cards.map(c => c.actor)).toEqual(['小陆', '小陆']);
     await click('撤销选集修改');
     expect(cards.map(c => c.actor)).toEqual([null, null]);
+    await click('标签与批注');
+    const preference = el.querySelector<HTMLSelectElement>('[aria-label=长期偏好]')!;
+    preference.value = 'prefer';
+    await act(async () => preference.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards[0]!.preference).toBe('prefer');
+    expect(el.querySelector('.arsenal-shelf-item small')?.textContent).toContain('长期优先');
+    await click('撤销选集修改');
+    expect(cards[0]!.preference).toBeNull();
   } finally {
     await act(async () => root.unmount());
     el.remove(); vi.unstubAllGlobals();
@@ -108,7 +195,13 @@ it('restores selected cards only after a native preview and keeps unavailable fr
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
   const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'search') return { kind: 'page' as const, next: null, skipped: 0, scanned: 3,
+      items: ['港口/新版.fla', '外滩/岸边.fla', '陌生人.fla'].map((relativePath, i) => ({
+        ...card.candidate, relativePath, sourceVersion: 'v' + i, libraryItemName: i === 2 ? '另一个人' : '守夜人',
+      })) };
     if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: [{ id, cards: 1, confirmed: 1, sourceSha256: 'a'.repeat(64) }] };
     if (op.action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
     return { kind: 'shelf' as const, items: restored ? [card] : [], next: null };
   });
@@ -136,5 +229,17 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(onPick).toHaveBeenCalledWith(card, undefined);
     await press('重连原件');
     expect(onPick).toHaveBeenLastCalledWith(card, expect.any(Function));
+    await press('来源与使用记录');
+    await press('查找原件');
+    const area = el.querySelector('[aria-label=素材来源]')!;
+    expect(area.textContent).toContain('港口/新版.fla');
+    expect(area.textContent).toContain('外滩/岸边.fla');
+    expect(area.textContent).not.toContain('陌生人.fla');
+    expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+    await press('外滩/岸边.fla');
+    await act(async () => { await onPick.mock.lastCall![1](); });
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: {
+      type: 'reconnect', id, relativePath: '外滩/岸边.fla', sourceVersion: 'v1',
+    } });
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

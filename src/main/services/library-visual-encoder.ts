@@ -112,23 +112,36 @@ export function createLibraryEncoder(directory?: string) {
     await Promise.allSettled(sessions.map(session => session?.release()));
   }
 
+  const sizes = { 'visual.onnx': 344958414, 'vocab.txt': 109540, 'text.onnx': 408498740 };
+  async function modelFile(name: keyof typeof sizes) {
+    if (!directory) throw Error('No model directory.');
+    const file = path.join(directory, name);
+    const info = await lstat(file);
+    if (!info.isFile() || info.size !== sizes[name]) throw Error('Incomplete optional model.');
+    return file;
+  }
+
+  // Discovery must not load the model, allocate tensors or extend the idle timer.
+  async function status() {
+    const present = (name: keyof typeof sizes) => modelFile(name).then(() => true, () => false);
+    const [visual, language, words] = await Promise.all([present('visual.onnx'), present('text.onnx'), present('vocab.txt')]);
+    return {
+      image: image ? 'loaded' : visual ? 'files-present' : 'unavailable',
+      text: text && image ? 'loaded' : (image || visual) && language && words ? 'files-present' : 'unavailable',
+    };
+  }
+
   async function load(withText: boolean): Promise<VisualEncoder> {
     if (!directory) return basic;
-    const modelFile = async (name: string, size: number) => {
-      const file = path.join(directory, name);
-      const info = await lstat(file);
-      if (!info.isFile() || info.size !== size) throw Error('Incomplete optional model.');
-      return file;
-    };
     try {
-      const file = image ? undefined : await modelFile('visual.onnx', 344958414);
+      const file = image ? undefined : await modelFile('visual.onnx');
       const ort = await import('onnxruntime-node');
       const options = { executionProviders: ['cpu'], intraOpNumThreads: 3 };
       if (!image) image = await ort.InferenceSession.create(file!, options);
       if (withText && !text) {
-        const words = await readFile(await modelFile('vocab.txt', 109540), 'utf8');
+        const words = await readFile(await modelFile('vocab.txt'), 'utf8');
         vocab = new Map(words.split(/\r?\n/u).map((word, i) => [word, i]));
-        text = await ort.InferenceSession.create(await modelFile('text.onnx', 408498740), options);
+        text = await ort.InferenceSession.create(await modelFile('text.onnx'), options);
       }
       const visual = image, language = text, words = vocab;
       const tensor = (data: BigInt64Array) => new ort.Tensor('int64', data, [1, 52]);
@@ -161,5 +174,5 @@ export function createLibraryEncoder(directory?: string) {
       if (image) timer = setTimeout(() => void close(), 120_000).unref();
     }
   }
-  return { acquire, close };
+  return { acquire, close, status };
 }

@@ -7,9 +7,7 @@ import { openLibraryRoot } from './desktop-automation-library';
 export class ShelfNotice extends Error {}
 
 // Actor membership is shared by frames, never by similar-looking names or by a replacement file.
-export function actorKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry' | 'sourceTimelineIndex'>, name: string) {
-  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, source.sourceTimelineIndex ?? name]);
-}
+export { shelfSymbolKey as actorKey } from '../../shared/fla-library-api';
 export const symbolExpression = `json_array(json_extract(card,'$.candidate.relativePath'),
   json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
   coalesce(json_extract(card,'$.candidate.sourceTimelineIndex'),json_extract(card,'$.candidate.libraryItemName')))`;

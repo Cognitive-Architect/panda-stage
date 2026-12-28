@@ -151,6 +151,7 @@ it('previews a portable knowledge backup offline, then restores selected frames 
   const source = await fixture(), next = await fixture();
   try {
     const id = await source.keep('客.fla', 'secret-test-source-bytes', 1);
+    await source.shelf.run(source.root, { type: 'edit', id, change: { approved: true } }, 'director');
     await source.keep('另.fla', 'other');
     await source.shelf.run(source.root, { type: 'save-filter', group: 'favorites', query: '雪山' }, 'agent');
     await rename(source.root, source.root + '-offline');
@@ -176,7 +177,7 @@ it('previews a portable knowledge backup offline, then restores selected frames 
     const subset = { ...restore, ids: [id], apply: true };
     expect(await next.shelf.transfer(root, subset)).toMatchObject({ total: 1, added: 1, missing: 1, detached: 1, filters: 0 });
     const candidate = (await next.list()).items[0]!;
-    expect(candidate).toMatchObject({ actor: '问路人', frameIndex: 1, decision: 'locked', note: '第1帧',
+    expect(candidate).toMatchObject({ approvedBy: 'director', actor: '问路人', frameIndex: 1, decision: 'locked', note: '第1帧',
       candidate: { sourceVersion: expect.stringMatching(/^shelf:/u) } });
     expect(candidate.candidate.sourceVersion).toHaveLength('shelf:11112222'.length);
     const item = { id: candidate.id };

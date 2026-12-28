@@ -346,6 +346,8 @@ function commandExamples(name: string, schema: z.ZodType) {
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
   ] : name === 'library.shelf' ? [
+    { parameters: { root: 'C:/素材库', action: { type: 'access' } },
+      note: 'Check the directory preview policy, operation ceiling, target project and remaining visual allowance without listing cards.' },
     { parameters: { root: 'C:/素材库', action: { type: 'list', group: 'active' } },
       note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Use {type:"reconnect",id,relativePath} after a rename. Reinspect the saved source version and frame before use.' },
     { parameters: { root: 'C:/旧库', action: { type: 'relocate', destination: 'D:/新库' } },
@@ -1117,9 +1119,25 @@ export async function startDesktopAutomation(options: {
     }
   }
 
+  function mayAdopt(command: AssetImportCommand | { inspectionSessionId: string; session: { projectId: string } }) {
+    const { projectId } = command.session;
+    if ('inspectionSessionId' in command) {
+      const source = options.flaInspection?.sourceForSession(command.inspectionSessionId);
+      return !source || libraryShelf.canOperate(source, 4, projectId);
+    }
+    if (!command.paths.every(file => libraryShelf.canOperate(file, 4, projectId))) return false;
+    if (!command.imageSequence) return true;
+    const directories = new Set(command.imageSequence.frames.map(frame => path.dirname(frame.relativePath)));
+    return [...directories].every(directory => libraryShelf.canOperate(path.resolve(command.paths[0]!, directory), 4, projectId));
+  }
+
   function importProductionMedia(target: BrowserWindow, command: AssetImportCommand |
     Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.raster.import' }>, root: string, job: ProductionReceipt,
     onComplete: (result: DesktopAutomationResult) => void, unit: ProductionScriptUnit) {
+    if (!mayAdopt(command)) {
+      onComplete(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L4'));
+      return;
+    }
     const requestId = randomUUID();
     job.write = { kind: command.name, requestId, senderId: target.webContents.id, revision: command.expectedRevision,
       unit: productionReceiptSpec(unit), projectRoot: root,
@@ -1847,7 +1865,15 @@ export async function startDesktopAutomation(options: {
         try { return await work(); }
         finally { rehearsalPhasesMs[phase] = performance.now() - started; }
       };
+      // Look up the actual inspected source, including jobs started before a
+      // director changed access. Cancellation remains available at all times.
+      const inspectSource = command.name === 'fla.inspect.start' ? command.sourcePath
+        : (command.name.startsWith('fla.inspect.') || command.name.startsWith('library.inspect.')) &&
+          !command.name.endsWith('.cancel') && 'jobId' in command && typeof command.jobId === 'string'
+          ? options.flaInspection?.sourceForJob(command.jobId) : undefined;
+      const previewDisabled = () => failure('UNAVAILABLE', 'AGENT_PREVIEW_DISABLED');
       const reply = (result: DesktopAutomationResult) => {
+        if (result.ok && inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) result = previewDisabled();
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (!stream) {
@@ -1871,6 +1897,15 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      const trial = /^fla\.inspect\.(?:parts|sequence|video)(?:\.|$)/u.test(command.name);
+      if (inspectSource && trial && !libraryShelf.canOperate(inspectSource, 3)) {
+        reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L3'));
+        return;
+      }
+      if (inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) {
+        reply(previewDisabled());
+        return;
+      }
       if (command.name === 'rehearsal') {
         const action = command.action;
         if (action.kind === 'occurrence-sound-ack') {
@@ -1932,6 +1967,17 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.shelf') {
         const jobs = options.flaInspection;
         const { action } = command;
+        if ((action.type === 'relocate' || action.type === 'backup' || action.type === 'restore') && action.apply &&
+            (!libraryShelf.canOperate(command.root, 5, undefined, true) ||
+              (action.type === 'relocate' && !libraryShelf.canOperate(action.destination, 5, undefined, true)))) {
+          reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L5'));
+          return;
+        }
+        if ((action.type === 'relocate' || action.type === 'backup') && action.apply &&
+            !libraryShelf.mayTransferCovers(command.root)) {
+          reply(previewDisabled());
+          return;
+        }
         const transfer = action.type === 'relocate' || action.type === 'backup' || action.type === 'restore';
         const control = new AbortController();
         const stop = () => control.abort();
@@ -1982,9 +2028,9 @@ export async function startDesktopAutomation(options: {
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
           : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
-          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
-          : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo);
+          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf)
+          : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -2600,6 +2646,7 @@ export async function startDesktopAutomation(options: {
         const available = (name: string) => name === 'export.enqueue' || name === 'export.deliver' || sessionExport(name)
           ? Boolean(options.exportQueue) : Boolean(options.exportJobs);
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
+        let library: { scope: string; visual: Awaited<ReturnType<typeof visualSearch.status>> } | undefined;
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
           const { prefix, category, availability, offset, limit } = command;
@@ -2615,6 +2662,7 @@ export async function startDesktopAutomation(options: {
             const start = offset ?? 0;
             const commands = matches.slice(start, start + (limit ?? 30));
             return { ok: true, data: { ...identity, availabilityScope, commands, total: matches.length,
+              ...(library && { library }),
               nextOffset: start + commands.length < matches.length ? start + commands.length : null } };
           };
         } else {
@@ -2633,12 +2681,20 @@ export async function startDesktopAutomation(options: {
             return;
           }
         }
-        if (!readyWindow) reply(describe(null));
-        else dispatch(readyWindow, { name: 'query', target: { kind: 'project' } },
-          AVAILABILITY_PROBE_TIMEOUT_MS, result => {
-            const context = DesktopAutomationAvailabilityContextSchema.safeParse(result.ok ? result.data.desktopAvailability : undefined);
-            return describe(context.success ? context.data : undefined);
-          });
+        const publish = () => {
+          if (!readyWindow) reply(describe(null));
+          else dispatch(readyWindow, { name: 'query', target: { kind: 'project' } },
+            AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+              const context = DesktopAutomationAvailabilityContextSchema.safeParse(result.ok ? result.data.desktopAvailability : undefined);
+              return describe(context.success ? context.data : undefined);
+            });
+        };
+        if (command.name === 'capabilities' && (command.prefix === 'library' || command.prefix?.startsWith('library.'))) {
+          void visualSearch.status().then(visual => {
+            library = { scope: 'explicit-roots-per-request', visual };
+            publish();
+          }, publish);
+        } else publish();
         return;
       }
       if (!readyWindow) {
@@ -3242,6 +3298,20 @@ export async function startDesktopAutomation(options: {
                 await savedProductionProject(root, command.session.projectId), command.expectedRevision,
                 reviewId => directorReviews.get(command.session.projectId, root, reviewId)) : undefined));
         return;
+      }
+      if ((command.name === 'asset.import' || command.name === 'fla.raster.import' || command.name === 'fla.sound.import') &&
+          !mayAdopt(command)) {
+        reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L4'));
+        return;
+      }
+      if (command.name === 'fla.snapshot.import' || command.name === 'fla.video.import' || command.name === 'fla.sequence.import' ||
+          command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'character.autorig.import.psd') {
+        const source = command.name === 'character.autorig.import.psd' ? command.sourcePath
+          : options.flaInspection?.sourceForJob(command.jobId);
+        if (source && !libraryShelf.canOperate(source, 4, command.session.projectId)) {
+          reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L4'));
+          return;
+        }
       }
       if (command.name === 'asset.import' && !options.importAssets) {
         reply(failure('UNAVAILABLE', 'Asset import is unavailable in this session.'));
@@ -5962,6 +6032,7 @@ export async function startDesktopAutomation(options: {
     const command = request.fileCommand;
     delete request.fileCommand; // Consume before work begins, even if it fails.
     if (command.name === 'asset.import' && options.importAssets) {
+      if (!mayAdopt(command)) throw Error('AGENT_ACCESS_REQUIRED_L4');
       return AssetImportResponseSchema.parse(await options.importAssets(projectRoot, command));
     }
     if (command.name === 'resource.source' && options.selectResourceSource) {
