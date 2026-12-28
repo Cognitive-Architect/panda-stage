@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -50,7 +50,7 @@ const Related = z.array(z.object({ nextCommand: z.object({ params: z.object({ fi
 const Pictures = z.object({
   candidates: z.array(z.object({
     root: z.string(), relativePath: z.string(), sourceVersion: z.string(), availability: z.enum(['cloud-only', 'unknown']).optional(), score: z.number().optional(),
-    related: Related.optional(),
+    related: Related.optional(), comparisons: z.array(LibraryVisualComparisonSchema).max(10).optional(),
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
@@ -62,10 +62,11 @@ const Pictures = z.object({
 async function findPictures(visual: PictureServices['visual'], directory: string,
   operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
   if (!visual) throw Error('图片检索服务未就绪。');
-  const { text, reference, fileOffset, pixels, aspect, pathFilter } = operation;
+  const { text, reference, fileOffset, pixels, aspect, pathFilter, contrast } = operation;
   const result = text || reference || pixels
     ? await visual.search({ name: 'library.visual', roots: [directory], text, search: pathFilter, fileOffset, limit: 48,
-      references: reference ? [{ root: directory, relativePath: reference.relativePath,
+      references: reference ? contrast ? contrast.map(condition => ({ root: directory, relativePath: reference.relativePath,
+        expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
     : await visual.browse(directory, fileOffset, signal);
   const { candidates, method, modelVersion, textModelVersion, limitations, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));

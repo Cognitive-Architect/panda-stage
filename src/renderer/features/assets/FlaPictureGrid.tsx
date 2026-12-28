@@ -17,6 +17,9 @@ export const pictureKey = (item: Pick<FlaLibraryPicture, 'relativePath' | 'sourc
 type PictureFile = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
 export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ relativePath, sourceVersion });
 const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
+const comparisonBasis = { 'whole-appearance': '外观相似', 'local-color-appearance': '局部配色和外观',
+  'outline-or-appearance': '轮廓（无有效轮廓时为外观）', palette: '配色',
+  'palette-texture-appearance': '配色、纹理和外观', 'spatial-color': '空间色彩', 'text-model': '文本模型' };
 const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
 const methodLimits = { IMAGE_MODEL_FAILED: '图像模型推理失败，已回退',
   TEXT_MODEL_FAILED: '文本模型推理失败', TEXT_MODEL_UNAVAILABLE: '未使用文本模型',
@@ -140,7 +143,9 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, onRetriev
       {page.items.map((item, i) => {
         const key = pictureKey(item), url = cache.get(key);
         return <button key={key} type="button" data-cover-index={i} aria-label={leaf(item.relativePath)}
-          title={item.relativePath} aria-pressed={!!selected && pictureKey(selected) === key}
+          title={[item.relativePath, ...(item.comparisons ?? []).map(row =>
+            (row.avoid ? '变化' : '保留') + ' · ' + comparisonBasis[row.basis] + ' · ' + row.similarity.toFixed(2)),
+            ...(item.comparisons?.length ? ['仅相似依据，不确认演员身份或气质'] : [])].join('\n')} aria-pressed={!!selected && pictureKey(selected) === key}
           onClick={() => select(item)} disabled={locked}>
           <span className="arsenal-cover">
             {url ? <img src={url} alt="" draggable={false} /> :
@@ -148,6 +153,11 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, onRetriev
             {!!item.related.length && <span title="有同名源文件"><FileStack size={14} /></span>}
           </span>
           {showNames && names[i] && <span className="arsenal-caption">{names[i]}</span>}
+          {item.comparisons?.some(row => row.candidateRegion) && <span className="arsenal-caption" title="同相对位置比较，分数仅为相似度，不代表身份或气质确认">
+            {item.comparisons.map((row, j) => <span key={j} style={{ display: 'block' }}>
+              {row.avoid ? '变化' : '保留'} · {comparisonBasis[row.basis]} · {row.similarity.toFixed(2)}
+            </span>)}
+          </span>}
         </button>;
       })}
     </div>

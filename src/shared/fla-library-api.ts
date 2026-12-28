@@ -19,9 +19,24 @@ export const LibraryFrameRegion = z.strictObject({
   width: z.number().positive().max(1), height: z.number().positive().max(1),
 }).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
 
+// Explicit areas on the same relative canvas, not automatic face/pose recognition.
+export const LibraryVisualContrastSchema = z.strictObject({
+  aspect: LibraryAspectSchema, region: LibraryFrameRegion, candidateRegion: LibraryFrameRegion,
+  avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
+});
+export type LibraryVisualContrast = z.infer<typeof LibraryVisualContrastSchema>;
+export const LibraryVisualComparisonSchema = z.strictObject({
+  kind: z.enum(['reference', 'frame', 'text']), aspect: LibraryAspectSchema.optional(),
+  referenceIndex: z.int().nonnegative().optional(), region: LibraryFrameRegion.optional(),
+  candidateRegion: LibraryFrameRegion.optional(), avoid: z.boolean(), weight: z.number().positive(),
+  similarity: z.number().min(-1).max(1), basis: z.enum(['whole-appearance', 'local-color-appearance',
+    'outline-or-appearance', 'palette', 'palette-texture-appearance', 'spatial-color', 'text-model']),
+});
+export type LibraryVisualComparison = z.infer<typeof LibraryVisualComparisonSchema>;
+
 const SourceAvailability = z.enum(['cloud-only', 'unknown']);
 const CloudFile = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional() });
-const Picture = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional(), score: z.number().optional(), related: z.array(FileIdentity.relativePath).max(8) });
+const Picture = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional(), score: z.number().optional(), comparisons: z.array(LibraryVisualComparisonSchema).max(10).optional(), related: z.array(FileIdentity.relativePath).max(8) });
 const CandidateIdentity = {
   ...FileIdentity, archiveEntry: z.string().min(1).max(32_767).optional(), libraryItemName: z.string().min(1).max(32_767),
 };
@@ -219,8 +234,10 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('visual'), pathFilter: z.string().trim().max(260).optional(), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
     aspect: LibraryAspectSchema.optional(),
+    contrast: z.array(LibraryVisualContrastSchema).min(2).max(8).optional(),
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
-    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference)),
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
+      op.contrast.some(row => !row.avoid) && op.contrast.some(row => row.avoid)))),
   z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), pathFilter: z.string().trim().max(260).optional(), exactName: z.literal(true).optional(), includeLibrary: z.boolean().optional(),

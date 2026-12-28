@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
-import type { LibraryAspect } from '../../../shared/fla-library-api';
+import type { LibraryAspect, LibraryVisualContrast } from '../../../shared/fla-library-api';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Crop, Maximize, Minus, Moon, Palette, Plus, Sun, X, Grid2X2 } from 'lucide-react';
 import { Button, IconButton } from '../../ui';
@@ -47,10 +47,10 @@ const aspects = [
 ] as const;
 
 export const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
-export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, cropping, message, fullscreen }: {
+export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, onContrast, cropping, message, fullscreen }: {
   fullscreen?: boolean;
   label: string; png?: string; file?: File; onClose(): void; onStep?(direction: number): void;
-  onFind?(region: Region | undefined, image: HTMLImageElement, aspect: LibraryAspect): void; cropping: boolean; message?: string;
+  onFind?(region: Region | undefined, image: HTMLImageElement, aspect: LibraryAspect): void; onContrast?(conditions: LibraryVisualContrast[]): void; cropping: boolean; message?: string;
 }) {
   const [url, setUrl] = useState<string>();
   const [still, setStill] = useState<string>();
@@ -69,6 +69,7 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
   const [aspect, setAspect] = useState<LibraryAspect>('appearance');
   const [crop, setCrop] = useState(cropping);
   const [area, setArea] = useState<Region>();
+  const [retained, setRetained] = useState<LibraryVisualContrast>();
   const [background, setBackground] = useState('checker');
   const [size, setSize] = useState<{ width: number; height: number }>();
   const [camera, setCamera] = useState(home);
@@ -93,6 +94,7 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
     setCamera(home);
     setMediaError('');
     setArea(undefined);
+    setRetained(undefined);
     setSize(undefined);
     drag.current = null;
     measure();
@@ -144,7 +146,7 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
         </label>
         {onFind && <>
           <IconButton aria-label="圈选找图" title="圈选找图" aria-pressed={crop} variant={crop ? 'primary' : 'secondary'}
-            icon={<Crop size={16} />} onClick={() => { setCrop(!crop); setArea(undefined); }} />
+            icon={<Crop size={16} />} onClick={() => { setCrop(!crop); setArea(undefined); setRetained(undefined); }} />
           {crop && <select aria-label="找图关注点" value={aspect} title={aspects.find(row => row[0] === aspect)?.[2]}
             onChange={event => setAspect(event.currentTarget.value as LibraryAspect)}>
             {aspects.map(([value, name, hint]) => <option key={value} value={value} title={hint}>{name}</option>)}
@@ -154,6 +156,20 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
             try { onFind(area, image.current, aspect); }
             catch { setMediaError('无法读取选区，请换一张图。'); }
           }}>{area ? '搜选区' : '搜全图'}</Button>}
+          {crop && onContrast && <>
+            <Button variant="secondary" disabled={!area || !size || !!mediaError} onClick={() => {
+              if (!area) return;
+              setRetained({ aspect, region: area, candidateRegion: area });
+              setArea(undefined);
+            }}>保留此选区</Button>
+            {retained && <>
+              <span title="仅比较候选图片相同相对位置的像素，不确认演员身份">已记保留区 · 请圈选变化区</span>
+              <Button variant="secondary" onClick={() => setRetained(undefined)}>取消保留区</Button>
+              <Button disabled={!area || !size || !!mediaError} onClick={() => {
+                if (area) onContrast([retained, { aspect, region: area, candidateRegion: area, avoid: true }]);
+              }}>变化此选区并查找</Button>
+            </>}
+          </>}
         </>}
       </>}
       <IconButton aria-label="退出大图" title="退出大图" icon={<X size={16} />} variant="secondary" onClick={onClose} />
@@ -183,6 +199,9 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, crop
         transform: 'translate(' + camera.x + 'px,' + camera.y + 'px) scale(' + camera.zoom + ')' }}>
         <img ref={image} src={src} alt={label} onLoad={measure} draggable={false}
           onError={() => setMediaError('无法读取图片。')} />
+        {crop && retained && <div className="arsenal-region" style={{ borderColor: '#50cd89',
+          left: retained.region.x * 100 + '%', top: retained.region.y * 100 + '%',
+          width: retained.region.width * 100 + '%', height: retained.region.height * 100 + '%' }} />}
         {crop && area && <div className="arsenal-region" style={{
           left: area.x * 100 + '%', top: area.y * 100 + '%', width: area.width * 100 + '%', height: area.height * 100 + '%',
         }} />}

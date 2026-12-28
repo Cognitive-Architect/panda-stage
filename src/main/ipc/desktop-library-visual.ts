@@ -6,7 +6,7 @@ import type { ArsenalShelf } from './arsenal-shelf';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
-import { LIBRARY_FRAME_SIDE, prefersSubject } from '../../shared/fla-library-api';
+import { LIBRARY_FRAME_SIDE, prefersSubject, type LibraryVisualComparison, type LibraryAspect } from '../../shared/fla-library-api';
 import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
@@ -21,8 +21,18 @@ type Visual = Extract<DesktopLibraryCommand, { name: 'library.visual' }>;
 type Reference = NonNullable<Visual['references']>[number];
 type Framing = NonNullable<Visual['framing']>;
 type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
-type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[] };
+type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[]; comparisons: LibraryVisualComparison[] };
 const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif', 'apng'] as const;
+const comparisonBasis = (aspect?: LibraryAspect): LibraryVisualComparison['basis'] => {
+  switch (aspect) {
+    case 'outfit': return 'local-color-appearance';
+    case 'pose': return 'outline-or-appearance';
+    case 'color': return 'palette';
+    case 'style': return 'palette-texture-appearance';
+    case 'composition': return 'spatial-color';
+    default: return 'whole-appearance';
+  }
+};
 const fold = (s: string) => s.normalize('NFC').toLowerCase();
 
 function trimSubject(image: NativeImage) {
@@ -245,11 +255,13 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         return feature({ ...ref, expectedSource: version }, extra, framing, signal, mayPreview);
       };
       const terms: VisualTerm[] = [];
+      const details: Omit<LibraryVisualComparison, 'similarity'>[] = [];
       const evidence: object[] = [], limitations: string[] = fallback ? ['IMAGE_MODEL_FAILED'] : [];
       if (text && encoder.text) {
         try {
           terms.push({ feature: await encoder.text(text), weight: 1 });
           evidence.push({ kind: 'text' });
+          details.push({ kind: 'text', weight: 1, avoid: false, basis: 'text-model' });
         } catch { signal.throwIfAborted(); limitations.push('TEXT_MODEL_FAILED'); }
       } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
       if (pixels) {
@@ -257,6 +269,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
         terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
         evidence.push({ kind: 'frame', aspect: frameAspect });
+        details.push({ kind: 'frame', aspect: frameAspect, weight: 1, avoid: false, basis: comparisonBasis(frameAspect) });
       }
       if (!terms.length && !references.some(ref => !ref.avoid)) {
         if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
@@ -283,7 +296,10 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           if (!referencesAllowed()) return deniedReference;
           terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
           evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
-            avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
+            avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion,
+            region: reference.region, candidateRegion: reference.candidateRegion });
+          details.push({ kind: 'reference', referenceIndex: i, aspect: reference.aspect, weight: reference.weight ?? 1,
+            avoid: reference.avoid ?? false, region: reference.region, candidateRegion: reference.candidateRegion, basis: comparisonBasis(reference.aspect) });
         } catch (error) {
           signal.throwIfAborted();
           if (!referencesAllowed()) return deniedReference;
@@ -331,10 +347,30 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           const layout = extra ? await layoutFor({ root, relativePath }, result.sourceVersion) : undefined;
           if (!referencesAllowed()) return deniedReference;
           if (mayPreview && !mayPreview(candidatePaths.get(file)!)) continue;
-          if (result.reused && (!layout || layout.reused)) scan.reusedFiles++;
-          const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature);
+          // An explicit comparison uses independent candidate crops. Each source is
+          // admitted once; every crop shares its first observed source version.
+          const targets: Array<{ feature: Float32Array; layout?: Float32Array } | undefined> = [];
+          let cropsReused = true;
+          for (const detail of details) {
+            if (!detail.candidateRegion) { targets.push(undefined); continue; }
+            if (!referencesAllowed()) return deniedReference;
+            const ref = { root, relativePath, region: detail.candidateRegion, expectedSource: result.sourceVersion };
+            const checkPin = (version: string, canonical: string) => {
+              if (version !== result.sourceVersion || canonical !== candidatePaths.get(file)) throw Error('SOURCE_CHANGED');
+            };
+            const local = await feature(ref, encoder, framing, signal, mayPreview, checkPin);
+            const localLayout = extra && needsLayout(detail.aspect)
+              ? await feature(ref, extra, framing, signal, mayPreview, checkPin) : undefined;
+            cropsReused &&= local.reused && (!localLayout || localLayout.reused);
+            targets.push({ feature: local.feature, layout: localLayout?.feature });
+          }
+          if (!referencesAllowed()) return deniedReference;
+          if (mayPreview && !mayPreview(candidatePaths.get(file)!)) continue;
+          if (cropsReused && result.reused && (!layout || layout.reused)) scan.reusedFiles++;
+          const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature, targets);
+          const comparisons = details.map((detail, i) => ({ ...detail, similarity: rank.similarities[i]! }));
           if (best.length === limit && rank.score <= best[best.length - 1]!.score) continue;
-          best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank });
+          best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank, comparisons });
           best.sort((a, b) => b.score - a.score);
           if (best.length > limit) best.pop();
         } catch (error) {
@@ -362,6 +398,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           : limitations.some(reason => reason.endsWith('VISUAL_PAUSED') || reason === 'VISUAL_WORKLOAD_PAUSED') ? 'resource-paused'
             : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
       return { ok: true, data: { candidates, scan: { ...scan, ...directories }, budget, evidence, method: encoder.method, framing, limitations,
+        interpretation: { identity: 'not-established', temperament: 'not-assessed', pose: 'outline-proxy' },
         ...(encoder.modelVersion ? { modelVersion: encoder.modelVersion } : {}),
         ...(encoder.textModelVersion && evidence.some(row => 'kind' in row && row.kind === 'text')
           ? { textModelVersion: encoder.textModelVersion } : {}),

@@ -73,20 +73,22 @@ export function imageChannels(bitmap: Uint8Array, clip: boolean) {
   return result;
 }
 
-export function rankVisualMatch(method: VisualMethod, vector: Float32Array, terms: readonly VisualTerm[], layout?: Float32Array) {
+export function rankVisualMatch(method: VisualMethod, vector: Float32Array, terms: readonly VisualTerm[], layout?: Float32Array,
+  targets?: ReadonlyArray<{ feature: Float32Array; layout?: Float32Array } | undefined>) {
   let score = 0, weight = 0;
-  const similarities = terms.map(term => {
+  const similarities = terms.map((term, index) => {
+    const targetVector = targets?.[index]?.feature ?? vector;
     const feature = term.feature;
-    if (vector.length !== feature.length || !vector.length) throw Error('Incompatible visual features.');
+    if (targetVector.length !== feature.length || !targetVector.length) throw Error('Incompatible visual features.');
     let sum = 0;
     if (method === 'color-layout') {
-      for (let i = 0; i < vector.length; i++) sum += (feature[i]! - vector[i]!) ** 2;
-      sum = 1 - Math.sqrt(sum / vector.length);
+      for (let i = 0; i < targetVector.length; i++) sum += (feature[i]! - targetVector[i]!) ** 2;
+      sum = 1 - Math.sqrt(sum / targetVector.length);
     } else {
-      for (let i = 0; i < vector.length; i++) sum += feature[i]! * vector[i]!;
+      for (let i = 0; i < targetVector.length; i++) sum += feature[i]! * targetVector[i]!;
     }
     const source = term.layout ?? (method === 'color-layout' ? feature : undefined);
-    const target = layout ?? (method === 'color-layout' ? vector : undefined);
+    const target = (targets?.[index] ? targets[index]!.layout : layout) ?? (method === 'color-layout' ? targetVector : undefined);
     if (term.aspect && term.aspect !== 'appearance' && source && target) {
       sum = aspectSimilarity(term.aspect, sum, source, target);
     }

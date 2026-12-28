@@ -878,6 +878,16 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
       onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
+      onContrast={viewingPictures && chosen && !reference && !chosen.availability ? conditions => {
+        const request: PictureRequest = { kind: 'visual', reference: pictureFile(chosen), contrast: conditions };
+        closeQuick();
+        setDescription('');
+        setActor(undefined);
+        setExpanded(true);
+        setShelf(false);
+        setPictures(true);
+        void look(request);
+      } : undefined}
       onFind={(region, image, aspect) => {
         const request: PictureRequest = viewingPictures && chosen && !reference
           ? { kind: 'visual', aspect, reference: { ...pictureFile(chosen), region } }
