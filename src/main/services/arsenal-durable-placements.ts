@@ -554,7 +554,8 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
       // Bind both owners before the first operation, even on the original
       // profile. Waiting until relocation would let missing files look new.
       if (!state.knowledge?.active && !state.knowledge?.pending && !knowledgeWitness() && !evidence.owner()) {
-        const witness = await captureKnowledge(knowledgePlace);
+        const legacy = !!databaseIdentity(path.join(knowledgeDirectory, knowledgeDatabase));
+        const witness = await captureKnowledge(knowledgePlace, true, legacy);
         await save(replace('knowledge', undefined, { ...state.knowledge, knowledgeWitness: witness }));
         return;
       }
@@ -632,7 +633,7 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
     queueInitializationAvailable = false;
     queueDataFailure = undefined;
   }
-  async function captureKnowledge(directory: Place): Promise<KnowledgeWitness> {
+  async function captureKnowledge(directory: Place, initialBinding = false, legacy = false): Promise<KnowledgeWitness> {
     checkKnowledgePlace();
     if (knowledgeDataFailure) throw Error(knowledgeDataFailure);
     const db = path.join(directory.directory, knowledgeDatabase), queue = path.join(directory.directory, knowledgeQueue);
@@ -654,12 +655,28 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
     // may instead inspect an extant database without writing to it.
     let proof = openKnowledgeOwner ? openKnowledgeOwner(prior?.databaseOwner ?? evidence.databaseOwner(), evidence.roots())
       : await readDatabaseOwner(directory, checkKnowledgePlace, prior?.databaseOwner ?? evidence.databaseOwner());
-    if (!prior && !evidence.owner() && !state.knowledge?.active && !state.knowledge?.pending && !lstatSync(queue, { throwIfNoEntry: false }))
-      await createEmptyQueue(directory.directory, randomUUID(), checkKnowledgePlace);
-    let observedQueueDigest: string | undefined;
-    const checkedQueue = await readQueueOwner(queue, checkKnowledgePlace, prior?.queue, bytes => {
-      evidence.verifyQueue(bytes); observedQueueDigest = witnessDigest(bytes);
-    });
+    let observedQueueDigest: string | undefined, checkedQueue: QueueOwner | undefined;
+    try {
+      if (legacy && !lstatSync(queue, { throwIfNoEntry: false })) {
+        queueInitializationAvailable = true;
+        throw Error('旧版队列未找到。');
+      }
+      if (!prior && !evidence.owner() && !state.knowledge?.active && !state.knowledge?.pending && !lstatSync(queue, { throwIfNoEntry: false }))
+        await createEmptyQueue(directory.directory, randomUUID(), checkKnowledgePlace);
+      checkedQueue = await readQueueOwner(queue, checkKnowledgePlace, prior?.queue, bytes => {
+        if (legacy && !parseQueueEnvelope(bytes).batches.length) {
+          queueRecoveryCandidateVersion = fileVersion(queue, false);
+          queueRecoveryAvailable = !!queueRecoveryCandidateVersion;
+          throw Error('请先核对旧版空队列。');
+        }
+        evidence.verifyQueue(bytes); observedQueueDigest = witnessDigest(bytes);
+      });
+    } catch (error) {
+      if (!initialBinding) throw error;
+      // An unreadable legacy queue must not disable an intact permission DB.
+      queueDataFailure = queueInitializationAvailable ? '旧版队列未找到，请找回后重启或确认首次初始化。'
+        : queueRecoveryAvailable ? '请确认这是原队列，再继续精查。' : '知识队列待核对，请找回原队列后重启。';
+    }
     if (databaseIdentity(db) !== database) throw Error('迁库前知识资料已变化。');
     if (openKnowledgeOwner) proof = openKnowledgeOwner(prior?.databaseOwner ?? evidence.databaseOwner(), evidence.roots());
     if (proof) evidence.verifyPermissions(proof.permissions);

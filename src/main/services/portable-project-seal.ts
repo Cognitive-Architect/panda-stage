@@ -85,7 +85,7 @@ async function readExact(handle: Awaited<ReturnType<typeof open>>, bytes: Buffer
   }
 }
 
-async function readPortableFile(canonical: string, parts: string[], limit: number) {
+export async function readPortableFile(canonical: string, parts: string[], limit: number) {
   return withPortableFile(canonical, parts, limit, async (handle, size) => {
     const bytes = Buffer.alloc(size);
     await readExact(handle, bytes, 0);
@@ -228,7 +228,7 @@ const portableParts = (relativePath: string) => {
 
 /** Recipient verifies explicitly chosen immutable local bytes, never a source path
  * supplied by the package. The optional read-only progress summary is never execution authorization. */
-async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
+export async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   if (!path.isAbsolute(packagePath) || path.extname(packagePath).toLowerCase() !== '.json') throw denied();
   const absolute = path.resolve(packagePath);
   const parent = await canonicalDirectory(path.dirname(absolute));

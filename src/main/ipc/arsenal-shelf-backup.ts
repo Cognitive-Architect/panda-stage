@@ -32,6 +32,23 @@ export function sample(report: ArsenalTransferReport, card: ArsenalCard, index: 
   report.samples.push({ id: card.id, name, relativePath, frameIndex: card.frameIndex });
 }
 
+// Build the receiver's preview from the checksummed rows restore will use.
+export function readBundleShelf(bytes: Buffer) {
+  const lines = bytes.toString('utf8').trimEnd().split('\n');
+  const header = Header.parse(JSON.parse(lines.shift()!));
+  if (header.filters.length || lines.length > MAX_PORTABLE_KNOWLEDGE_RECORDS) throw new ShelfNotice('完整包不能包含私人筛选。');
+  const items: ShelfRecord[] = [], knowledge: PortableKnowledge[] = [];
+  for (const line of lines) {
+    const row = checkedRecord(JSON.parse(line));
+    if ('knowledge' in row) knowledge.push(PortableKnowledgeSchema.parse(row.knowledge));
+    else items.push(parseRecord(row, true));
+  }
+  if (header.count !== items.length || (header.knowledgeCount ?? 0) !== knowledge.length ||
+      JSON.stringify(header.dossierChains ?? []) !== JSON.stringify(dossierChainManifest(knowledge)))
+    throw new ShelfNotice('交接包记录与清单不符。');
+  return { items, knowledge };
+}
+
 function checkFile(file: string) {
   if (!path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.arsenal')
     throw new ShelfNotice('请选择 .arsenal 选集文件。');
@@ -49,6 +66,23 @@ function recordLine(item: ShelfRecord): string | undefined {
   if (!image) return undefined;
   const record = { card: item.card, digest: item.digest, cover: Buffer.from(image).toString('base64'), ...(item.history ? { history: item.history } : {}) };
   return appendCheck(record);
+}
+// The combined folder uses the same checksummed rows as a normal restore.
+export function bundleShelfBytes(records: ShelfRecords, knowledge: PortableKnowledge[]) {
+  const lines = [headerLine(records, knowledge)];
+  const budget = portableKnowledgeBudget();
+  for (const item of records.items) {
+    const line = recordLine(item);
+    if (!line) throw new ShelfNotice('所选卡片已变化，请重新核对。');
+    budget(line);
+    lines.push(line);
+  }
+  for (const row of knowledge) {
+    const line = knowledgeLine(row);
+    budget(line);
+    lines.push(line);
+  }
+  return Buffer.from(lines.join(''));
 }
 export function shelfSnapshotVersion(records: ShelfRecords, signal: AbortSignal, knowledge: readonly PortableKnowledge[] = []): string {
   signal.throwIfAborted();

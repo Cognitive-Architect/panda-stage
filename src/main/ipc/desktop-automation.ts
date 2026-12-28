@@ -6333,6 +6333,11 @@ export async function startDesktopAutomation(options: {
     if (!trustedSender(event) || !request.success) return failure('INVALID_REQUEST', '本机工程交接请求无效。');
     if (!await ready(event)) return failure('UNAVAILABLE', '本机工程交接暂不可用。');
     const data = request.data;
+    if (data.kind === 'arsenal-bundle') {
+      try { return { ok: true, data: await libraryShelf.bundle(data.action) }; }
+      catch (error) { return failure('COMMAND_FAILED', error instanceof ShelfNotice
+        ? error.message : '交接包、原件或目录无法核实，请检查摘要及缺件后重新预览。'); }
+    }
     if (data.kind === 'handoff' || data.kind === 'receive-status') {
       const service = options.seriesTemplates?.projects;
       // Both authorized workbench and Agent claims share the native reservation.

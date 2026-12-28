@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { DesktopProjectHandoffWorkbenchRequest, PortableProjectHandoffAction } from '../../shared/desktop-automation-api';
 import { PortableCreativeKnowledgeSchema, type PortableCreativeKnowledge } from '../../shared/project-api';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
+import { ArsenalBundlePanel } from './ArsenalBundlePanel';
 import { Button } from '../ui';
 import type { ArsenalNote } from '../../domain/models/arsenalNote';
 import { categories, repairOutcomes, noteAuthor } from '../features/assets/arsenalNoteLabels';
@@ -131,7 +132,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   const [restoreAsset, setRestoreAsset] = useState('');
   const [restoreFile, setRestoreFile] = useState('');
   const [restoreAuthorized, setRestoreAuthorized] = useState(false);
-  const [tab, setTab] = useState<'seal' | 'receive'>(recovery.sealCommand && !['completed', 'failed', 'cancelled'].includes(recovery.sealReceipt?.status ?? '') ? 'seal' : recovery.receivePending || recovery.claimPending || !source ? 'receive' : 'seal');
+  const [tab, setTab] = useState<'seal' | 'receive' | 'bundle'>(recovery.sealCommand && !['completed', 'failed', 'cancelled'].includes(recovery.sealReceipt?.status ?? '') ? 'seal' : recovery.receivePending || recovery.claimPending || !source ? 'receive' : 'seal');
 
   useEffect(() => {
     const previous = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -348,8 +349,11 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
       <h3 id="project-handoff-heading">本机工程封存与接收</h3>
       <p>仅处理明确获准的本机工程和文件。封存不传递账号、付费许可、活动任务或锁，也不自动执行原操作。</p>
       <div className="new-project-field-row"><Button variant={tab === 'seal' ? 'primary' : 'secondary'} disabled={busy || sealUnsettled} onClick={() => setTab('seal')}>封存工程</Button>
-        <Button variant={tab === 'receive' ? 'primary' : 'secondary'} disabled={busy || sealUnsettled} onClick={() => setTab('receive')}>接收 / 补件</Button></div>
-      {tab === 'seal' ? <>
+        <Button variant={tab === 'receive' ? 'primary' : 'secondary'} disabled={busy || sealUnsettled} onClick={() => setTab('receive')}>接收 / 补件</Button>
+        <Button variant={tab === 'bundle' ? 'primary' : 'secondary'} disabled={busy || sealUnsettled || receiveUnknown} onClick={() => setTab('bundle')}>完整交接</Button></div>
+      {tab === 'bundle' ? <fieldset disabled={busy}><ArsenalBundlePanel run={perform} seed={packageIdentity} receive={ref => {
+        clearPackageInspection(); setPackagePath(ref.packagePath); setDigest(ref.sha256); setTab('receive');
+      }} /></fieldset> : tab === 'seal' ? <>
         <p>{source ? <>{source.name} · 修订 {source.revision} · {source.dirty ? '未保存，请先保存' : '已保存'}</> : '请先打开并保存源工程。'}</p>
         <fieldset disabled={busy || sealUnsettled || !source || source.dirty}>
           {destination}

@@ -84,7 +84,15 @@ type DossierChainRecord = Extract<PortableKnowledge, { kind: 'dossiers' }>;
 const dossierChainKey = (record: DossierChainRecord) => JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null,
   record.sourceDigest, record.category, record.record.entry.field]);
 
-function dossierGroups(records: readonly PortableKnowledge[]) {
+export function completeDossierChain(group: readonly DossierChainRecord[]) {
+  return group.every((row,i) => row.record.priorId === group[i-1]?.record.id) &&
+    new Set(group.map(row => row.record.id)).size === group.length;
+}
+export function redactDossier(row: DossierChainRecord): DossierChainRecord {
+  return { ...row, record: { ...row.record, note: '交接时未附私人备注' } };
+}
+
+export function dossierGroups(records: readonly PortableKnowledge[]) {
   const groups = new Map<string, DossierChainRecord[]>();
   for (const row of records) {
     if (row.kind !== 'dossiers') continue;
@@ -187,8 +195,7 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
     if (unidentifiedDamage) for (const key of groups.keys()) blockedKeys.add(key);
   }
   // A broken predecessor chain is never a selectable or writable prefix.
-  for (const [key, group] of groups) if (group.some((row, i) => row.record.priorId !== (i ? group[i - 1]?.record.id : undefined)) ||
-    new Set(group.map(row => row.record.id)).size !== group.length) blockedKeys.add(key);
+  for (const [key, group] of groups) if (!completeDossierChain(group)) blockedKeys.add(key);
   const blocked = (row: PortableKnowledge) => row.kind === 'dossiers' && blockedKeys.has(dossierChainKey(row));
   const entries = [...groups.values()].filter(group => !blocked(group[0]!)).map(group => {
     const first = group[0]!;
@@ -338,7 +345,7 @@ export async function selectDossierHandoff(records: readonly PortableKnowledge[]
   // reference requires a separate recipient authorization after import.
   const budget = portableKnowledgeBudget();
   return outgoing.map(row => {
-    const redacted = { ...row, record: { ...row.record, note: '交接时未附私人备注' } };
+    const redacted = redactDossier(row);
     budget(JSON.stringify({ knowledge: redacted, check: 4_294_967_295 }));
     return redacted;
   });

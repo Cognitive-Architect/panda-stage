@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { runArsenalBundle } from './arsenal-bundle';
 import { permissionRecords, type KnowledgeGuard, type StoreProof } from '../services/arsenal-knowledge-witness';
 import { ActorTrialRecordSchema, ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
@@ -719,7 +720,19 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
       } : undefined, assertStore);
   };
-  return { ...access, openDatabase: (expectedOwner?: string, additionalRoots: string[] = []): StoreProof => { const db = database(expectedOwner); return { owner: storeOwner(db), permissions: permissionRecords(db, additionalRoots) }; }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
+  const bundle = (action: Parameters<typeof runArsenalBundle>[1]) => {
+    const db = database();
+    return runArsenalBundle(db, action, transfer, root => {
+      // A new receiving library has no cross-work grant. Keep any narrower
+      // local restriction or explicit project binding, never copy the sender's.
+      const prior = access.agentAccess(root);
+      if (prior.level > 3 && !prior.projectId) access.mutatePermissions(db, [root], () =>
+        db.prepare('INSERT OR IGNORE INTO agent_access(root,level,project) VALUES(?,3,NULL)').run(root));
+    }, () => {
+      if (database() !== db) throw new ShelfNotice('资料库已变化，请重新预览。');
+    });
+  };
+  return { ...access, bundle, openDatabase: (expectedOwner?: string, additionalRoots: string[] = []): StoreProof => { const db = database(expectedOwner); return { owner: storeOwner(db), permissions: permissionRecords(db, additionalRoots) }; }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>

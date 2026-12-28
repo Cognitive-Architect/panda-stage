@@ -38,7 +38,7 @@ function destinationVersion(requested: string, canonical: string) {
   } catch { throw destinationChanged(); }
 }
 
-function pinDestination(requested: string, canonical: string, expected?: string) {
+export function pinDestination(requested: string, canonical: string, expected?: string) {
   const version = destinationVersion(requested, canonical);
   if (expected && version !== expected) throw destinationChanged();
   return { version, check: () => {

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -22,6 +22,25 @@ async function fixture() {
   }
   return {profile,source,target,start,cleanup:()=>rm(root,{recursive:true,force:true})};
 }
+
+it.each(['absent','empty','damaged'])('preserves permissions for an unmoved legacy profile with a %s queue', async state=>{
+  const f=await fixture();
+  try {
+    const old=createArsenalShelf(f.profile);
+    try {await old.setAgentAccess(f.source,{level:1});} finally {old.close();}
+    if (state!=='absent') await writeFile(path.join(f.profile,'arsenal-inspection-queue-v1.json'),
+      state==='empty' ? '{"version":1,"batches":[]}' : '{');
+    const current=await f.start();
+    try {
+      expect(await current.shelf.run(f.source,{type:'access'},'director')).toMatchObject({agentAccess:{level:1}});
+      expect((await current.queue.command({type:'status'})).ok).toBe(false);
+      if(state==='absent') await current.storage.initializeKnowledgeQueue();
+      else if(state==='empty') await current.storage.recoverKnowledgeQueue();
+      else return;
+      expect((await current.queue.command({type:'status'})).ok).toBe(true);
+    } finally {current.close();}
+  } finally {await f.cleanup();}
+});
 
 it('S1 never grants preview or L5 if the permissions DB disappears just before the first relocation', async()=>{
   const f=await fixture();

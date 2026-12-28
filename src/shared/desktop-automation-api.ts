@@ -2322,6 +2322,7 @@ export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
 export type PortableProjectHandoffAction = z.infer<typeof PortableProjectHandoffActionSchema>;
 const DesktopSealCommandSchema = DesktopSaveAsCommandSchema.extend({ sealPackage: z.literal(true) });
 export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('arsenal-bundle'), action: BundleAction }),
   z.strictObject({ kind: z.literal('seal'), command: DesktopSealCommandSchema, authorize: z.literal('local-copy') }),
   z.strictObject({ kind: z.literal('seal-status'), command: DesktopSealCommandSchema }),
   z.strictObject({ kind: z.literal('receive-status'), command: PortableReceiveSchema, receiveId: z.uuid() }),
@@ -2543,3 +2544,4 @@ export type DesktopAutomationRendererResponse = z.infer<typeof DesktopAutomation
 export type DesktopAutomationResult = z.infer<typeof DesktopAutomationResultSchema>;
 export type DesktopAutomationStatus = z.infer<typeof DesktopAutomationStatusSchema>;
 export type DesktopAutomationEdit = z.infer<typeof EditSchema>;
+import { BundleAction } from './arsenal-bundle';
