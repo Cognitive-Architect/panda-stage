@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import { ACTION_PRESETS, type ActionPresetId, type Point } from '../../../domain';
+import { ACTION_PRESETS, type ActionPresetId, type Point, type Project, type Shot } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import type { CreativeToolId } from '../tools/creativeToolCatalog';
 import { shotStore } from '../../stores/shotStore';
@@ -8,6 +8,14 @@ const ACTION_PRESET_DRAG = 'application/x-pandastage-action-preset';
 export type ActionScope = { shotId: string; instanceId: number };
 export type StageHit = { point: Point; layerId?: string };
 export type RequestStagePick = (kind: 'point' | 'layer', apply: (hit: StageHit) => void) => void;
+
+export function actionExpressions(project: Project, shot: Shot, layerIds: readonly string[]) {
+  const layers = layerIds.flatMap((id) => shot.layers.filter((layer) => layer.id === id && !layer.locked));
+  const sources = layers.flatMap((layer) => layer.source.kind === 'character' ? [layer.source.characterId] : []);
+  const character = project.characters.find(({ id }) => id === sources[0]);
+  return !character || (character.mode === 'adaptive-parts' && !character.faceBinding)
+    ? [] : character.expressions ?? [];
+}
 
 export function currentActionScope(): ActionScope | undefined {
   const shotId = shotStore.getCurrentShotId();

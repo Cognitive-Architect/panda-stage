@@ -5,21 +5,13 @@ import { useState } from 'react';
 import { collectScopedLayerTargets, getActionPreset, resolveDefaultPriority, transformScopedActionPresetBatch, type ActionPresetId, type CreatePresetEventsParams, type Project, type Shot } from '../../../domain';
 import { actionPresetStore } from './actionPresetStore';
 import { PresetParameterForm } from './PresetParameterForm';
-import type { ActionScope, RequestStagePick } from './actionWorkbench';
+import { actionExpressions, type ActionScope, type RequestStagePick } from './actionWorkbench';
 
 export interface BuiltinActionDraft extends ActionScope {
   token: number;
   presetId: ActionPresetId;
   layerIds: readonly string[];
   startMs: number;
-}
-
-export function actionExpressions(project: Project, shot: Shot, layerIds: readonly string[]) {
-  const layers = layerIds.flatMap((id) => shot.layers.filter((layer) => layer.id === id && !layer.locked));
-  const sources = layers.flatMap((layer) => layer.source.kind === 'character' ? [layer.source.characterId] : []);
-  const character = project.characters.find(({ id }) => id === sources[0]);
-  return !character || (character.mode === 'adaptive-parts' && !character.faceBinding)
-    ? [] : character.expressions ?? [];
 }
 
 export function BuiltinActionWorkspace({ project, shot, draft, onPreview, onClose, onStatus, onPickStage }: {

@@ -146,7 +146,7 @@ import {
 import { ShotCameraFrame } from './ShotCameraFrame';
 import { commitCameraFrame } from '../../stores/shotCameraEdits';
 import { CanvasViewport } from './CanvasViewport';
-import canvasEmptyStateArt from './assets/canvas-empty-state.png';
+import canvasEmptyStateArt from './assets/canvas-empty-state.webp';
 import {
   isTransformerOverlayVisible,
   LayerTransformer,
