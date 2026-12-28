@@ -9,7 +9,7 @@ import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
-import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { libraryPictureCover, previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
@@ -219,10 +219,24 @@ it('reports unfinished transfers on refresh and retries only a busy preview once
     ] } });
     expect(generate.mock.calls.map(call => path.basename(call[0]))).toEqual(['已到.png', '已到.png', '新画.png']);
     generate.mockClear().mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
-    expect(await preview()).toMatchObject({ data: { results: [
-      { reason: 'SOURCE_MISSING' }, { reason: 'SOURCE_BUSY' }, { status: 'ready' },
+    const failed = await preview();
+    expect(failed).toMatchObject({ data: { results: [
+      { reason: 'SOURCE_MISSING', recovery: { name: 'library.search', params: { roots: [root],
+        refreshSubtree: '.', search: '改名中.png' } } },
+      { reason: 'SOURCE_BUSY', recovery: { name: 'library.preview', params: { candidates: [candidates[1]] } } },
+      { status: 'ready' },
     ] } });
     expect(generate).toHaveBeenCalledTimes(3);
+    if (!failed.ok || !Array.isArray(failed.data.results)) throw Error('Missing results');
+    const pending = failed.data.results[1].recovery;
+    const retry = DesktopLibraryCommandSchema.parse({ name: pending.name, ...pending.params });
+    if (retry.name !== 'library.preview') throw Error('Expected one retry');
+    expect(await previewDesktopLibrary(retry, { generate }, signal)).toMatchObject({ data: { results: [{ status: 'ready' }] } });
+    expect(generate).toHaveBeenCalledTimes(4);
+    await expect(libraryPictureCover({ root, relativePath: '改名中.png', expectedSource: 'v1' }, { generate }, signal))
+      .rejects.toThrow('原路径');
+    await expect(libraryPictureCover({ root, relativePath: '已到.png', expectedSource: 'old' }, { generate }, signal))
+      .rejects.toThrow('版本');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -426,6 +440,10 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     expect(entire.durationSeconds).toBeCloseTo(2, 1);
     expect(entire.frameCount).toBe(24);
     const held = { ...one, motion: true, referenceRange: { startMs: 520, endMs: 1000 } };
+    const probe = vi.spyOn(media, 'probeReferenceVideo').mockRejectedValueOnce(new Error('preview interrupted'));
+    expect(await preview([held])).toMatchObject([{ reason: 'VIDEO_PREVIEW_UNAVAILABLE',
+      recovery: { name: 'library.preview', params: { candidates: [{ ...held, motion: false }] } } }]);
+    probe.mockRestore();
     const [partial] = await preview([held]);
     expect(partial).toMatchObject({ frameCount: 5, motionDurationMs: 480, pngBase64: pictures[1]!.pngBase64 });
     const [precise] = await preview([{ ...held, motion: 'frames' }]);
@@ -442,7 +460,8 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected', playCount: 3,
       nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });
     await writeFile(file, 'changed');
-    expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED' }]);
+    expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED',
+      recovery: { name: 'library.search', params: { roots: [root], search: cut.relativePath } } }]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
 

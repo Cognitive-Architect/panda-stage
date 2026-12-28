@@ -17,7 +17,7 @@ import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { libraryPictureCover, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { libraryPictureCover, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -84,8 +84,9 @@ async function coverSource(root: string, operation: Extract<FlaLibraryOperation,
   const { relativePath, sourceVersion } = operation;
   if (!/\.(png|jpe?g|webp)$/iu.test(relativePath)) throw Error('请选择图片。');
   const current = await resolveLibrarySource({ root, relativePath, expectedSource: sourceVersion }, false, new HashService(), signal);
-  if (!current.reason && current.animatedImage) return null;
-  if (current.reason || current.kind !== 'image' || !current.mime) throw Error('图片已变化或无法读取。');
+  if (current.reason) throw Error(previewFailureMessage(current.reason));
+  if (current.animatedImage) return null;
+  if (current.kind !== 'image' || !current.mime) throw Error('图片已变化或无法读取。');
   if (current.before.size > BigInt(MAX_LIBRARY_COVER_BYTES)) return null;
   const { source } = current;
   const { width, height, mimeType } = await new MediaInspectionService().inspectForPreview(source, current.mime);
@@ -269,7 +270,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
             layerImages: /\.psd$/iu.test(relativePath) || undefined }] },
         getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
         const [preview] = z.array(z.looseObject({ status: z.string() })).parse(reply.results);
-        if (!preview || preview.status === 'unavailable') throw Error('素材已变化或暂时无法读取，请重新搜索。');
+        if (!preview || preview.status === 'unavailable') throw Error(previewFailureMessage(preview?.reason));
         // Only the preview bytes and measurements cross the picker boundary.
         return { kind: 'media-preview', ...LibraryMediaPreview.parse(preview) };
       }

@@ -663,13 +663,39 @@ export async function readLibrarySvg(ref: ArtworkFile, signal: AbortSignal) {
   return { svg, expectedSource };
 }
 
+export function previewFailureMessage(reason: unknown) {
+  switch (reason) {
+    case 'SOURCE_BUSY': return '文件正忙，请等同步或保存结束后重试。';
+    case 'SOURCE_MISSING': return '原路径已找不到素材，请确认同步或改名后重新搜索。';
+    case 'SOURCE_CHANGED': return '素材版本已变化，请重新搜索并核对画面。';
+    case 'IMAGE_SIZE_UNSUPPORTED': return '图片尺寸不支持预览，请选择较小的配图。';
+    case 'THUMBNAIL_PROCESSOR_UNAVAILABLE': return '缩略图工具不可用，请检查安装或改用同名配图。';
+    default: return '素材已变化或暂时无法读取，请重新搜索。';
+  }
+}
+
+function previewRecovery(reason: unknown, candidate: Preview['candidates'][number], mode: Preview['mode']) {
+  if (reason === 'SOURCE_BUSY') {
+    return { name: 'library.preview', params: { mode, candidates: [candidate] } };
+  }
+  if (reason === 'SOURCE_CHANGED' || reason === 'SOURCE_MISSING') {
+    // Return to discovery. Never carry the stale selection forward to an import.
+    return { name: 'library.search', params: { roots: [candidate.root],
+      refreshSubtree: path.posix.dirname(candidate.relativePath),
+      search: path.posix.basename(candidate.relativePath).slice(0, 260) } };
+  }
+  if (reason === 'VIDEO_PREVIEW_UNAVAILABLE' && candidate.motion && mode !== 'select') {
+    return { name: 'library.preview', params: { candidates: [{ ...candidate, motion: false }] } };
+  }
+}
+
 export async function libraryPictureCover(ref: { root: string; relativePath: string; expectedSource: string },
   generator: ThumbnailGenerator | undefined, signal: AbortSignal, video?: LibraryVideoReader) {
   const reply = await previewDesktopLibrary({ name: 'library.preview', candidates: [ref] },
     generator, signal, undefined, undefined, video);
   const results = reply.ok ? reply.data.results : undefined;
   const cover = Array.isArray(results) && results[0]?.status === 'ready' ? LibraryMediaPreview.parse(results[0]) : undefined;
-  if (!cover?.pngBase64) throw Error('图片已变化或无法读取。');
+  if (!cover?.pngBase64) throw Error(previewFailureMessage(Array.isArray(results) && results[0]?.reason));
   const { pngBase64, frameCount, durationMs, playCount, animatedImage } = cover;
   return { pngBase64, ...(frameCount && { frameCount, durationMs, playCount, animatedImage }) };
 }
@@ -963,7 +989,8 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
         return { ...denied, levels: previewLevels(denied) };
       }
-      return { ...row, levels: previewLevels(row) };
+      const recovery = 'reason' in row && previewRecovery(row.reason, command.candidates[i]!, command.mode);
+      return { ...row, ...(recovery && { recovery }), levels: previewLevels(row) };
     }) } };
   } finally {
     if (scratch) await rm(scratch, { force: true, recursive: true });
