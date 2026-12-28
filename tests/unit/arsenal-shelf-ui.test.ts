@@ -7,6 +7,7 @@ import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
+import { ArsenalActor } from '../../src/renderer/features/assets/ArsenalActor';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
 
@@ -329,5 +330,75 @@ it('compares recorded duplicate frames by selected purpose and opens an independ
     await act(async () => [...section.querySelectorAll('button')].find(b => b.textContent?.includes('copy.fla'))!.click());
     expect(onPick).toHaveBeenCalledWith(cards[1], expect.any(Function));
     expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('keeps exact-collision actor corrections separately selectable, shows the reason and recorded evidence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = [0, 1].map(() => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { relativePath: 'same.fla', libraryItemName: '同名/演员',
+      sourceVersion: 'v1', code: '11223344' }, frameIndex: 0, frameCount: 2, note: '', decision: 'keep',
+    approved: false, tags: [], favorite: false,
+  }));
+  const correction = { before: null, after: '另一个演员', source: 'director' as const, reason: '导演纠正错组',
+    at: '2026-01-01T00:00:00Z', candidate: cards[1]!.candidate, frameIndex: 0, sourceSha256: 'b'.repeat(64) };
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    const action = op.action;
+    if (action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
+    if (action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: action.ids.map((id: string) => ({ id, cards: 1, confirmed: 0, identityConflict: true as const,
+        sourceSha256: (id === cards[0]!.id ? 'a' : 'b').repeat(64),
+        ...(action.includeHistory && id === cards[1]!.id ? { actorHistory: [correction] } : {}) })) };
+    if (action.type === 'batch') for (const edit of action.edits) {
+      const index = cards.findIndex(card => card.id === edit.id);
+      cards[index] = { ...cards[index]!, ...edit.change };
+    }
+    return { kind: 'shelf' as const, items: [...cards], next: null };
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const click = async (name: string, i = 0) => act(async () => [...el.querySelectorAll<HTMLButtonElement>('button')]
+    .filter(b => b.getAttribute('aria-label') === name || b.textContent === name)[i]!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    await click('加入对比'); await click('加入对比', 1); await click('批量编辑');
+    const operation = el.querySelector<HTMLSelectElement>('[aria-label=批量操作]')!;
+    await act(async () => { operation.value = 'actor'; operation.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('2 个造型');
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('同元数据存在不同原件');
+    el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!.value = '另一个演员';
+    el.querySelector<HTMLInputElement>('[aria-label=演员修正理由]')!.value = '导演纠正错组';
+    await act(async () => operation.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'batch',
+      edits: cards.map(c => ({ id: c.id, expected: { actor: null }, change: { actor: '另一个演员' }, actorReason: '导演纠正错组' })) } });
+    await click('来源与使用记录', 1);
+    const panel = el.querySelector('[aria-label=素材来源]')!;
+    expect(panel.textContent).toContain('导演纠正错组');
+    expect(panel.textContent).toContain('历史精查摘要');
+    expect(panel.textContent).toContain('同一目录元数据下有不同原件记录');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('labels name-based actor profiles as historical until the explicit original is verified', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const anchor = { relativePath: 'same.fla', sourceVersion: 'metadata', code: '11223344', libraryItemName: '同名/演员' };
+  let verified = false;
+  const invoke: Invoke = vi.fn(async op => op.kind === 'profile' ? {
+    kind: 'profile' as const, label: '旧演员', recordedAssignment: true as const, total: 1,
+    ...(verified ? { assigned: true, selectedAssignmentVerified: true as const } : {}),
+    items: [{ ...anchor, variant: '同名/演员' }], next: null,
+  } : null);
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const render = async () => act(async () => root.render(createElement(ArsenalActor, {
+    anchor: { ...anchor }, invoke, busy: true, query: '', onPick: vi.fn(), onClose: vi.fn(),
+  })));
+  try {
+    await render();
+    expect(el.querySelector('.arsenal-caption')?.textContent).toContain('旧演员（历史归组，需核对现版本）');
+    verified = true; await render();
+    expect(el.querySelector('.arsenal-caption')?.textContent).toBe('旧演员');
+    expect(el.querySelector('.arsenal-caption')?.getAttribute('title')).toContain('所选原件已核对');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

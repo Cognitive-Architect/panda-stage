@@ -7,7 +7,7 @@ import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-li
 
 type Casting = Extract<DesktopLibraryCommand, { name: 'library.cast' }>;
 type Role = Casting['roles'][number];
-type Named = { row: SymbolRow; code: string; label: string; source: SymbolSource; assigned?: boolean };
+type Named = { row: SymbolRow; code: string; label: string; source: SymbolSource; recordedAssignment?: boolean };
 type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; beats: string[]; any: string[] };
 
 // Strip only recognized pose suffixes. An outfit, number, namespace or different
@@ -26,10 +26,10 @@ function actorProfile(peers: Named[], selected: Named, offset = 0): ArsenalProfi
   const group = [selected, ...peers.filter(peer => peer.code !== selected.code && peer.label === label)];
   const items = group.slice(offset, offset + 24).map(({ code, row, source: { relativePath, sourceVersion, archiveEntry } }) => ({
     relativePath, sourceVersion, archiveEntry, code, ...FlaLibrarySymbolSchema.parse(row),
-    variant: selected.assigned ? row.libraryItemName : row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
+    variant: selected.recordedAssignment ? row.libraryItemName : row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
     ...('dependencies' in row ? { parts: row.dependencies } : {}),
   }));
-  return { kind: 'profile', label, ...(selected.assigned ? { assigned: true } : {}), total: group.length, items,
+  return { kind: 'profile', label, ...(selected.recordedAssignment ? { recordedAssignment: true } : {}), total: group.length, items,
     next: offset + items.length < group.length ? offset + items.length : null };
 }
 
@@ -38,7 +38,7 @@ function roleMatcher(role: Role) {
     ...role.prefer ?? [], ...role.beats ?? []].map(term => [term, stageSymbolMatcher(term)]));
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   return (item: Named): Hit | undefined => {
-    const test = (term: string) => predicates.get(term)!(item.row) || (!!item.assigned &&
+    const test = (term: string) => predicates.get(term)!(item.row) || (!!item.recordedAssignment &&
       predicates.get(term)!({ ...item.row, libraryItemName: item.label }));
     if (role.exclude?.some(test)) return;
     const matched = role.must?.filter(test) ?? [], any = role.any?.filter(test) ?? [];
@@ -95,7 +95,7 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     };
   });
   return {
-    label: hits[0]!.label, status, basis: hits[0]!.assigned ? 'assigned' : 'source-and-name', continuity: 'unverified',
+    label: hits[0]!.label, status, basis: hits[0]!.recordedAssignment ? 'recorded-assignment-unverified' : 'source-and-name', continuity: 'unverified',
     ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
@@ -145,7 +145,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
       if (!match) { automatic.push({ source, row, label: groupName(row.libraryItemName), code }); continue; }
       const key = JSON.stringify([source.root, match.label]);
       const peers = assigned.get(key) ?? [];
-      peers.push({ source, row, label: match.label, code, assigned: true });
+      peers.push({ source, row, label: match.label, code, recordedAssignment: true });
       assigned.set(key, peers);
     }
     rank(automatic);

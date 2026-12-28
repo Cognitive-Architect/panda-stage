@@ -23,13 +23,13 @@ export function usageLabels(project: Project, targets: Set<string>) {
   return [...labels.values()];
 }
 
-export function ArsenalImpact({ cards, invoke, project }: { cards: ArsenalCard[]; invoke: Invoke; project?: Project }) {
+export function useArsenalImpact(cards: ArsenalCard[], invoke: Invoke) {
   const ids = cards.map(card => card.id).join(',');
   const [result, setResult] = useState<{ ids: string; rows?: Impact }>();
   useEffect(() => {
     let live = true;
     const read = async () => {
-      const list = ids.split(','), rows: Impact = [];
+      const list = ids ? ids.split(',') : [], rows: Impact = [];
       for (let i = 0; live && i < list.length; i += 48) {
         const response = await invoke({ kind: 'shelf', action: { type: 'actor-impact', ids: list.slice(i, i + 48) } });
         if (response?.kind !== 'shelf' || !response.impact || response.skipped?.length) return undefined;
@@ -40,7 +40,18 @@ export function ArsenalImpact({ cards, invoke, project }: { cards: ArsenalCard[]
     void read().catch(() => undefined).then(rows => { if (live) setResult({ ids, rows }); });
     return () => { live = false; };
   }, [ids, invoke]);
-  if (result?.ids !== ids) return <> · 核对关联帧…</>;
+  const rows = result?.ids === ids ? result.rows : undefined;
+  if (!rows) return { pending: result?.ids !== ids };
+  const names = new Map(cards.map(card => [card.id, card.candidate]));
+  if (rows.some(row => !names.has(row.id))) return { pending: false };
+  const unique = new Map(rows.map(row => {
+    const candidate = names.get(row.id)!;
+    return [JSON.stringify([candidate.relativePath, candidate.archiveEntry, candidate.sourceTimelineIndex ?? candidate.libraryItemName, row.sourceSha256 ?? candidate.sourceVersion]), row] as const;
+  }));
+  return { pending: false, rows: [...unique.values()] };
+}
+export function ArsenalImpact({ cards, result, project }: { cards: ArsenalCard[]; result: ReturnType<typeof useArsenalImpact>; project?: Project }) {
+  if (result.pending) return <> · 核对关联帧…</>;
   if (!result.rows) return <> · 关联帧待核对</>;
   const names = new Map(cards.map(({ id, candidate }) => [id, candidate.sourceTimelineIndex == null ? candidate.libraryItemName : undefined]));
   let total = 0, confirmed = 0, unknown = 0;
@@ -55,6 +66,7 @@ export function ArsenalImpact({ cards, invoke, project }: { cards: ArsenalCard[]
   const labels = project ? usageLabels(project, targets) : [];
   return <> · 共 {total} 张卡{confirmed > 0 && ' · ' + confirmed + ' 张已锁定或导演认可'}
     {unknown > 0 && ' · ' + unknown + ' 个造型待核对来源'}
+    {result.rows.some(row => row.identityConflict) && ' · 同元数据存在不同原件，分别归组'}
     {!!labels.length && <details><summary>当前工程引用 {labels.length} 处</summary>
       {labels.map((label, i) => <div key={i}>{label}</div>)}</details>}
   </>;

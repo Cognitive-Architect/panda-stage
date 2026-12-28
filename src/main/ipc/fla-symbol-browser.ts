@@ -302,7 +302,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         return { kind: 'media-preview', ...LibraryMediaPreview.parse(preview) };
       }
       if (operation.kind === 'profile') {
-        const links = pictures.shelf?.actors(await openLibraryRoot(directory));
+        const actorRoot = await openLibraryRoot(directory);
+        const links = pictures.shelf?.actors(actorRoot);
         const actor = links?.get(actorKey(operation, operation.libraryItemName));
         const files = links && actor ? new Set([...links.values()].filter(link => link.label === actor.label).map(link => link.file)) : undefined;
         const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: files ? undefined : operation.relativePath,
@@ -314,7 +315,22 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
             item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
         });
         if (matches?.length !== 1) throw Error('来源已变化或未找到对应造型，请重新搜索。');
-        return matches[0]!.profile;
+        const profile = matches[0]!.profile;
+        // Only this explicitly chosen source may be fingerprinted; peers in
+        // the historical group are still name/catalog suggestions.
+        if (profile.recordedAssignment && actor?.digest) {
+          const selected = await resolveLibrarySource({ root: directory, relativePath: operation.relativePath,
+            archiveEntry: operation.archiveEntry, expectedSource: operation.sourceVersion }, true, new HashService(), signal).catch(() => undefined);
+          signal.throwIfAborted();
+          const latest = pictures.shelf?.actors(actorRoot).get(actorKey(operation, operation.libraryItemName));
+          if (selected && !selected.reason && selected.selectedVersion &&
+              latest?.label === profile.label && latest.digest === actor.digest &&
+              splitSelectedSourceVersion(selected.selectedVersion).digest === actor.digest) {
+            profile.selectedAssignmentVerified = true;
+            if (profile.total === 1) profile.assigned = true;
+          }
+        }
+        return profile;
       }
       if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
       if (operation.kind === 'search') {

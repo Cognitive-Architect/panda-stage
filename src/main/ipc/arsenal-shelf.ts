@@ -9,7 +9,7 @@ import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
-import { actorKey, compareRecordedFrames, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actorTargetKey, actorHistory, appendActorHistory, compareRecordedFrames, keyFor, sameActorSource, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
@@ -77,7 +77,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       }
       db.exec(`CREATE TABLE IF NOT EXISTS choices (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
-          image BLOB NOT NULL, UNIQUE(root,identity)
+          image BLOB NOT NULL, actor_history TEXT, UNIQUE(root,identity)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS agent_visual_budget (root TEXT PRIMARY KEY, remaining INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS agent_access (root TEXT PRIMARY KEY, level INTEGER NOT NULL, project TEXT) STRICT;
@@ -109,9 +109,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
         ) STRICT;`);
+      if (!db.prepare('PRAGMA table_info(choices)').all().some(row => row.name === 'actor_history'))
+        db.exec('ALTER TABLE choices ADD COLUMN actor_history TEXT');
       // New frames inherit only this symbol's assigned actor, even on a
       // shelf with thousands of cards. Browsing still works without the index.
-      try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor'));`); }
+      try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor')); CREATE INDEX IF NOT EXISTS choices_actor_source ON choices(root, ${actorTargetExpression}, ${actorIdentity});`); }
       catch { /* Fall back to scanning existing records. */ }
       handle = db;
       return db;
@@ -155,13 +157,27 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   }
 
   function actors(root: string) {
-    const links = new Map<string, { label: string; file: string }>();
-    const rows = database().prepare(`SELECT card FROM choices WHERE root=? AND json_type(card,'$.actor')='text'`).all(root);
+    const links = new Map<string, { label: string; file: string; digest?: string }>();
+    // A name-only lookup cannot safely choose between distinct inspected
+    // digests or conflicting manual decisions under the same metadata key.
+    const rows = database().prepare(`SELECT MIN(card) AS card, ${actorIdentity} AS actorIdentity FROM choices WHERE root=? GROUP BY ${symbolExpression}
+      HAVING COUNT(DISTINCT ${actorIdentity})=1 AND COUNT(DISTINCT coalesce(json_extract(card,'$.actor'),''))=1
+      AND MAX(json_extract(card,'$.actor')) IS NOT NULL`).all(root);
     for (const row of rows) {
       const { candidate, actor } = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
-      if (actor) links.set(actorKey(candidate, candidate.libraryItemName), { label: actor, file: candidate.relativePath });
+      if (actor) links.set(actorKey(candidate, candidate.libraryItemName), { label: actor, file: candidate.relativePath,
+        digest: /^sha256:([0-9a-f]{64})$/u.exec(String(row.actorIdentity))?.[1] });
     }
     return links;
+  }
+
+  function historicalActorCounts(root: string) {
+    const rows = database().prepare(`SELECT json_extract(card,'$.actor') AS label FROM choices
+      WHERE root=? AND json_type(card,'$.actor')='text'
+      GROUP BY ${actorTargetExpression}, ${actorIdentity}, json_extract(card,'$.actor')`).all(root);
+    const names = new Map<string, number>();
+    for (const row of rows) names.set(String(row.label), (names.get(String(row.label)) ?? 0) + 1);
+    return names;
   }
 
   async function run(directory: string, action: ArsenalShelfAction, source: ArsenalCard['source'],
@@ -240,8 +256,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + (mapped ? expansionMatch : match) +
         ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
         .all(root, ...(mapped ? [JSON.stringify(expansions.map(x => x.replace(/[A-Z]/gu, c => c.toLowerCase())))] : terms.length ? [JSON.stringify(terms)] : []), offset);
-      const names = new Map<string, number>();
-      if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
+      const names = offset ? new Map<string, number>() : historicalActorCounts(root);
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
         ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), taxonomy, actors: Array.from(names, ([label, count]) => ({ label, count })) }), ...(mapped ? { expansions } : {}), next: rows.length > 48 ? offset + 48 : null };
     }
@@ -264,21 +279,42 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return { kind: 'shelf', items: [], next: null, variants: compareRecordedFrames(records, action.purpose), skipped };
     }
     if (action.type === 'actor-impact') {
-      const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
+      const lookup = db.prepare('SELECT card,identity,actor_history FROM choices WHERE root=? AND id=?');
       const counts = db.prepare(`SELECT count(*) AS cards, count(*) FILTER (WHERE json_extract(card,'$.decision')='locked'
         OR (json_extract(card,'$.approved')=1 AND json_extract(card,'$.approvedBy') IN ('director','both'))) AS confirmed
-        FROM choices WHERE ` + sameSymbol);
+        FROM choices WHERE ` + sameActorSource);
+      const kinds = db.prepare(`SELECT count(DISTINCT ${actorIdentity}) AS n FROM choices WHERE ` + sameSymbol);
+      const allowed = (relativePath: string) => {
+        const canonical = path.resolve(root, relativePath), lexical = path.resolve(directory, relativePath);
+        return isLibraryDescendant(root, canonical) && (source === 'director' ||
+          (mayPreview(canonical) && mayPreview(lexical) && access.canOperateLexical(canonical, 2) && access.canOperateLexical(lexical, 2)));
+      };
+      if (action.includeHistory && action.ids.length > 4) throw new ShelfNotice('每次最多核对四件演员修正记录。');
       const seen = new Set<string>(), skipped: string[] = [];
+      let remainingHistoryBytes = 256 * 1024;
       const impact = action.ids.flatMap(id => {
         const row = lookup.get(root, id);
         if (!row) { skipped.push(id); return []; }
         const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
-        const key = actorKey(card.candidate, card.candidate.libraryItemName);
-        if (seen.has(key)) return [];
-        seen.add(key);
-        const totals = counts.get(root, key)!;
+        if (!allowed(card.candidate.relativePath)) { skipped.push(id); return []; }
+        const key = actorKey(card.candidate, card.candidate.libraryItemName), identityKey = actorIdentityKey(card, String(row.identity));
+        const target = actorTargetKey(card.candidate), group = JSON.stringify([target, identityKey]);
+        if (seen.has(group)) return [];
+        seen.add(group);
+        const totals = counts.get(root, target, identityKey)!;
+        const history = action.includeHistory ? actorHistory(row.actor_history) : { entries: [], omitted: 0 };
+        const visible = [...history.entries].reverse().filter(entry => {
+          if (!allowed(entry.candidate.relativePath)) return false;
+          const bytes = Buffer.byteLength(JSON.stringify(entry));
+          if (bytes > remainingHistoryBytes) return false;
+          remainingHistoryBytes -= bytes;
+          return true;
+        }).reverse();
         return [{ id, cards: Number(totals.cards), confirmed: Number(totals.confirmed),
-          sourceSha256: savedDigest(card, String(row.identity)) }];
+          sourceSha256: savedDigest(card, String(row.identity)),
+          ...(Number(kinds.get(root, key)?.n) > 1 ? { identityConflict: true as const } : {}),
+          ...(visible.length ? { actorHistory: visible } : {}),
+          ...(history.omitted + history.entries.length - visible.length ? { actorHistoryOmitted: history.omitted + history.entries.length - visible.length } : {}) }];
       });
       return { kind: 'shelf', items: [], next: null, impact, skipped };
     }
@@ -328,12 +364,12 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return { kind: 'thumbnail', pngBase64: Buffer.from(row.image).toString('base64') };
     }
     if (action.type === 'edit' || action.type === 'batch') {
-      const read = db.prepare('SELECT card FROM choices WHERE root=? AND id=?');
+      const read = db.prepare('SELECT card,identity,actor_history FROM choices WHERE root=? AND id=?');
       const save = db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?');
       const items: ArsenalCard[] = [], skipped: string[] = [];
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const { id, expected, change } of action.type === 'edit' ? [action] : action.edits) {
+        for (const { id, expected, change, actorReason } of action.type === 'edit' ? [action] : action.edits) {
           if (change.preference !== undefined && source !== 'director') {
             if (action.type === 'edit') throw new ShelfNotice('长期偏好由导演在选集内设置。');
             skipped.push(id);
@@ -351,8 +387,15 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           checkWrite(path.join(root, current.candidate.relativePath));
           const card = ArsenalCardSchema.parse({ ...current, ...change, ...approvalChange(current, source, change.approved) });
           if (change.actor !== undefined) {
-            db.prepare(`UPDATE choices SET card=json_set(card,'$.actor',?) WHERE ` + sameSymbol)
-              .run(card.actor ?? null, root, actorKey(card.candidate, card.candidate.libraryItemName));
+            const key = actorTargetKey(card.candidate), identityKey = actorIdentityKey(current, String(row!.identity));
+            const peers = db.prepare('SELECT id,card,identity,actor_history FROM choices WHERE ' + sameActorSource).all(root, key, identityKey);
+            const update = db.prepare("UPDATE choices SET card=json_set(card,'$.actor',?),actor_history=? WHERE root=? AND id=?");
+            for (const peer of peers) {
+              const prior = ArsenalCardSchema.parse(JSON.parse(String(peer.card)));
+              if ((prior.actor ?? null) === (card.actor ?? null)) continue;
+              const history = appendActorHistory(peer.actor_history, prior, String(peer.identity), card.actor ?? null, source, actorReason);
+              update.run(card.actor ?? null, JSON.stringify(history), root, prior.id);
+            }
           }
           save.run(JSON.stringify(card), root, id);
           items.push(card);
@@ -372,7 +415,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const identity = keyFor(candidate, frameIndex, item.sourceDigest);
     const lookup = db.prepare('SELECT card FROM choices WHERE root=? AND identity=?');
     let row = lookup.get(root, identity);
-    if (!row && item.sourceDigest) {
+    if (!row && item.sourceDigest && !db.prepare(`SELECT 1 FROM choices WHERE ${sameSymbol}
+      AND ${actorIdentity} LIKE 'sha256:%' AND ${actorIdentity}!=? LIMIT 1`)
+      .get(root, actorKey(candidate, libraryItemName), 'sha256:' + item.sourceDigest)) {
       // Upgrade only the exact pre-digest frame on a fresh explicit keep.
       // Different versions, source files, symbols and frames stay separate.
       const upgraded = db.prepare('UPDATE OR IGNORE choices SET identity=? WHERE root=? AND identity=?')
@@ -380,16 +425,19 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       if (upgraded.changes) row = lookup.get(root, identity);
     }
     if (!row) {
-      const existing = db.prepare(`SELECT json_extract(card,'$.actor') AS actor FROM choices WHERE ` + sameSymbol +
-        ` AND json_type(card,'$.actor')='text' LIMIT 1`).get(root, actorKey(candidate, libraryItemName));
-      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, originalSize, actor: existing?.actor, decision: 'keep',
-        favorite: false, approved: false, note: '', tags: [],
-        candidate });
       const image = await thumbnail(item.pngBase64);
       if (source === 'agent' && !mayPreview(item.sourcePath)) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
       checkWrite(item.sourcePath);
-      db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?) ON CONFLICT(root,identity) DO NOTHING')
-        .run(card.id, root, identity, JSON.stringify(card), image);
+      // Look up the latest assignment only after the awaited thumbnail.
+      const siblings = db.prepare(`SELECT card,actor_history FROM choices WHERE ` + sameActorSource)
+        .all(root, actorTargetKey(candidate), item.sourceDigest ? 'sha256:' + item.sourceDigest : sourceVersion);
+      const labels = new Set(siblings.map(row => ArsenalCardSchema.parse(JSON.parse(String(row.card))).actor ?? null));
+      const existing = labels.size === 1 ? siblings[0] : undefined;
+      const actor = existing ? ArsenalCardSchema.parse(JSON.parse(String(existing.card))).actor : undefined;
+      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, originalSize, actor, decision: 'keep',
+        favorite: false, approved: false, note: '', tags: [], candidate });
+      db.prepare('INSERT INTO choices(id,root,identity,card,image,actor_history) VALUES(?,?,?,?,?,?) ON CONFLICT(root,identity) DO NOTHING')
+        .run(card.id, root, identity, JSON.stringify(card), image, typeof existing?.actor_history === 'string' ? existing.actor_history : null);
       row = lookup.get(root, identity);
     }
     const card = ArsenalCardSchema.parse(JSON.parse(String(row?.card)));

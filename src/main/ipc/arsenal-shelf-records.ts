@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter, type ArsenalVariantComparison } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, ArsenalActorCorrectionSchema, type ArsenalActorCorrection, type ArsenalCard, type ArsenalFilter, type ArsenalVariantComparison } from '../../shared/fla-library-api';
 import { openLibraryRoot } from './desktop-automation-library';
 
 // Only fixed user-facing diagnostics may cross the command boundary.
@@ -12,6 +12,39 @@ export const symbolExpression = `json_array(json_extract(card,'$.candidate.relat
   json_extract(card,'$.candidate.archiveEntry'),json_extract(card,'$.candidate.sourceVersion'),
   coalesce(json_extract(card,'$.candidate.sourceTimelineIndex'),json_extract(card,'$.candidate.libraryItemName')))`;
 export const sameSymbol = `root=? AND ${symbolExpression}=?`;
+// The catalog metadata can collide after a replacement with the same size
+// and timestamp. Group writes only within the stored byte identity (or the
+// separate metadata-only legacy subgroup).
+export const actorIdentity = "json_extract(identity,'$[1]')";
+export const actorTargetExpression = `json_array(json_extract(card,'$.candidate.relativePath'),
+  json_extract(card,'$.candidate.archiveEntry'),
+  coalesce(json_extract(card,'$.candidate.sourceTimelineIndex'),json_extract(card,'$.candidate.libraryItemName')))`;
+export const sameActorSource = `root=? AND ${actorTargetExpression}=? AND ${actorIdentity}=?`;
+export function actorTargetKey(candidate: ArsenalCard['candidate']) {
+  return JSON.stringify([candidate.relativePath, candidate.archiveEntry ?? null, candidate.sourceTimelineIndex ?? candidate.libraryItemName]);
+}
+export function actorIdentityKey(card: ArsenalCard, identity: string) {
+  const digest = savedDigest(card, identity);
+  return digest ? 'sha256:' + digest : card.candidate.sourceVersion;
+}
+export function actorHistory(value: unknown): { entries: ArsenalActorCorrection[]; omitted: number } {
+  if (typeof value !== 'string') return { entries: [], omitted: 0 };
+  const raw = JSON.parse(value);
+  if (!Array.isArray(raw.entries) || !Number.isSafeInteger(raw.omitted) || raw.omitted < 0 || raw.entries.length > 16)
+    throw new ShelfNotice('演员修正记录损坏，请保留原选集。');
+  return { entries: raw.entries.map((entry: unknown) => ArsenalActorCorrectionSchema.parse(entry)), omitted: raw.omitted };
+}
+export function appendActorHistory(value: unknown, card: ArsenalCard, identity: string, after: string | null,
+  source: ArsenalCard['source'], reason?: string) {
+  const previous = actorHistory(value);
+  const before = card.actor ?? null;
+  if (before === after) return previous;
+  const { relativePath, archiveEntry, libraryItemName, sourceVersion, sourceTimelineIndex } = card.candidate;
+  const entry = ArsenalActorCorrectionSchema.parse({ before, after, source, reason, at: new Date().toISOString(),
+    candidate: { relativePath, archiveEntry, libraryItemName, sourceVersion, sourceTimelineIndex },
+    frameIndex: card.frameIndex, sourceSha256: savedDigest(card, identity) });
+  return { entries: [...previous.entries, entry].slice(-16), omitted: previous.omitted + (previous.entries.length >= 16 ? 1 : 0) };
+}
 
 // Old cards used metadata alone. New cards keep the inspection digest inside
 // the private database key, never in a renderer-provided field or thumbnail.
