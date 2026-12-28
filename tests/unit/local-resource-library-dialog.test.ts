@@ -3,6 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { LocalResourceLibraryDialog } from '../../src/renderer/features/assets/LocalResourceLibraryDialog';
+import { dropTrial, hasTrialDrag, captureTrialPartSelection, type TrialDestination } from '../../src/renderer/features/assets/arsenalDrag';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
 import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../src/shared/resource-library-api';
@@ -96,6 +98,45 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => button('乙/背面').click());
     expect(document.querySelector('img[alt="乙/背面"]')).toBeTruthy();
     expect(document.querySelector<HTMLSelectElement>('select[aria-label="采用方式"]')?.value).toBe('sequence');
+    const dragStage = host.appendChild(document.createElement('aside'));
+    dragStage.id = 'project-canvas-stage';
+    const dragCanvas = dragStage.appendChild(document.createElement('canvas'));
+    dragCanvas.dataset.stageContent = 'true';
+    dragCanvas.toDataURL = () => 'data:image/png;base64,CCCC';
+    await act(async () => button('停靠到资源栏').click());
+    const dragCandidate = async (destination: TrialDestination) => {
+      const source = dock.querySelector<HTMLButtonElement>('.fla-symbol-list > button[aria-pressed]')!;
+      expect(source?.getAttribute('draggable'), source?.outerHTML ?? dock.textContent ?? '').toBe('true');
+      // Happy DOM does not reflect this enumerated HTML attribute into the native property.
+      source.draggable = true;
+      const transfer = new DataTransfer(), event = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.assign(event, { dataTransfer: transfer });
+      await act(async () => source.dispatchEvent(event));
+      expect(hasTrialDrag(transfer)).toBe(true);
+      await act(async () => expect(dropTrial(transfer, { projectId: snapshot.project.id,
+        projectInstanceId: editorProjectStore.getProjectInstanceId()!, projectRevision: snapshot.revision,
+        shotId: shotStore.getCurrentShotId()! }, destination)).toBe(true));
+    };
+    const actor = { kind: 'part' as const, point: { x: 400, y: 300 }, partId: 'hand', layerId: 'actor',
+      label: '角色 · 手', autoKey: false, timeMs: 0, selection: captureTrialPartSelection() };
+    await dragCandidate(actor);
+    const actorTrial = document.querySelector('[role="dialog"][aria-label="替换实例部件"]')!;
+    expect(actorTrial.textContent).toContain('角色 · 手');
+    expect(actorTrial.querySelector('[aria-label="试摆大小"]')).toBeNull();
+    expect(actorTrial.querySelector('img[alt="待换入的原生元件"]')).toBeTruthy();
+    expect(actorTrial.querySelector<HTMLSelectElement>('[aria-label="试摆采用方式"]')?.value).toBe('graphic');
+    await act(async () => actorTrial.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    const timeline = { kind: 'timeline' as const, timeMs: 500 };
+    await dragCandidate(timeline);
+    const timelineTrial = document.querySelector('[role="dialog"][aria-label="插入片段"]')!;
+    expect(timelineTrial.textContent).toContain('00:00.500');
+    expect([...timelineTrial.querySelector<HTMLSelectElement>('[aria-label="试摆采用方式"]')!.options].map(row => row.value)).toEqual(['graphic', 'sequence']);
+    await act(async () => timelineTrial.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    await act(async () => button('展开百宝阁').click());
+    await act(async () => button('收起百宝阁').click());
+    dragStage.remove();
     const notesButton = button('镜头场记');
     notesButton.focus();
     await act(async () => notesButton.click());

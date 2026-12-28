@@ -76,6 +76,7 @@ import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
 import {
   allocateUniqueAnimationName,
+  reconcileExplicitFlaShotEdit,
   checkSavedFlaImageAsset,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
@@ -333,7 +334,7 @@ export class FlaFrameSequenceCommitService {
     if (request.placement) {
       const { shotId, startTimeMs = 0 } = request.placement;
       const shot = current.project.shots.find(item => item.id === shotId);
-      if (!shot || startTimeMs > shot.durationMs) {
+      if (!shot || startTimeMs > shot.durationMs || request.placement.timelineInsert && startTimeMs >= shot.durationMs) {
         return this.failure('INVALID_REQUEST', transaction.projectRoot, 'Choose a valid shot and time for this animation.');
       }
       assertShotEditable(current.project, shotId);
@@ -549,7 +550,8 @@ export class FlaFrameSequenceCommitService {
       { kind: 'animation', animationId: animation.id, startTimeMs: request.placement.startTimeMs ?? 0 },
       fitImportedLayer(nextProject, animation.source.canvas, request.placement),
       () => { throw Error('Expected an animation, not a single image.'); });
-    if (placed) nextProject = placed.project;
+    if (placed) nextProject = request.placement?.timelineInsert
+      ? reconcileExplicitFlaShotEdit(current.project, placed.project) : placed.project;
     // An all-duplicate PNG animation still changes the formal Project by
     // adding a definition. Regular image imports only change it for new PNGs.
     const projectChanged = request.importAsAnimation || netNewImageAssetCount > 0;

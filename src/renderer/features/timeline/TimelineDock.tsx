@@ -15,6 +15,7 @@ import {
   useState,
   useSyncExternalStore,
   type RefObject,
+  type DragEvent,
 } from 'react';
 import {
   ChevronFirst,
@@ -45,6 +46,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { discretePropertyKeyId, frameIndexForTimeMs, frameTimeMs, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch, type Project } from '../../../domain';
+import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation, timelineTrialTime } from '../assets/arsenalDrag';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -54,6 +56,7 @@ import {
   collectNavigableKeyTimes,
   computePixelsPerMs,
   formatTimelineReadout,
+  formatTimecode,
   generateRulerTicks,
   MAX_TIMELINE_ZOOM,
   MIN_TIMELINE_ZOOM,
@@ -482,6 +485,29 @@ export function TimelineDock({
 
   const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
+  const [arsenalDropTime, setArsenalDropTime] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const clear = () => setArsenalDropTime(null);
+    clear();
+    const unsubscribe = subscribeTrialInvalidation(clear);
+    window.addEventListener('blur', clear);
+    window.addEventListener('dragend', clear);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('dragend', clear);
+    };
+  }, [projectInstance, snapshot, currentShotId, clipGesturesSuspended, ui.flaGraphicInternalContext]);
+  const arsenalContext = snapshot && shot && projectInstance !== null && !clipGesturesSuspended &&
+    !isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext)
+    ? { projectId: snapshot.project.id, projectInstanceId: projectInstance, projectRevision: snapshot.revision, shotId: shot.id } : null;
+  function arsenalTime(event: DragEvent<HTMLDivElement>) {
+    if (!arsenalContext || !snapshot || !shot || !hasCurrentTrialDrag(event.dataTransfer, arsenalContext)) return null;
+    if (event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer, .timeline-names-resizer, .timeline-loop-handle')) return null;
+    return timelineTrialTime({ clientX: event.clientX, trackLeft: event.currentTarget.getBoundingClientRect().left,
+      visibleTrackLeft: scrollRef.current?.getBoundingClientRect().left, labelWidth: laneLabelWidth, pixelsPerMs, durationMs, fps: snapshot.project.fps });
+  }
+
   const groupDrag = useTimelineGroupDrag({
     snapshot, shot, instanceId: projectInstance, pixelsPerMs,
     disabled: clipGesturesSuspended || isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext),
@@ -1525,7 +1551,28 @@ export function TimelineDock({
               }}
               data-duration={durationMs}
               data-testid="timeline-ruler-track"
+              onDragOverCapture={event => {
+                if (!hasTrialDrag(event.dataTransfer)) return;
+                event.preventDefault(); event.stopPropagation();
+                const time = arsenalTime(event);
+                setArsenalDropTime(time);
+                event.dataTransfer.dropEffect = time === null ? 'none' : 'copy';
+              }}
+              onDropCapture={event => {
+                if (!hasTrialDrag(event.dataTransfer)) return;
+                event.preventDefault(); event.stopPropagation();
+                const time = arsenalTime(event);
+                setArsenalDropTime(null);
+                if (time !== null) dropTrial(event.dataTransfer, arsenalContext, { kind: 'timeline', timeMs: time });
+              }}
+              onDragLeave={event => {
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setArsenalDropTime(null);
+              }}
             >
+              {arsenalDropTime !== null && <div className="timeline-arsenal-trial-marker" aria-live="polite"
+                style={{ left: laneLabelWidth + timeToPx(arsenalDropTime, pixelsPerMs) }}>
+                <span>插入片段 · {formatTimecode(arsenalDropTime)}（不写入）</span>
+              </div>}
               <div
                 aria-label="时间标尺"
                 className="timeline-ruler"

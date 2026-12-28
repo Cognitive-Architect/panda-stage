@@ -13,6 +13,7 @@
  * R2-G commit path including the STALE_SEQUENCE guard.
  */
 
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
@@ -268,6 +269,24 @@ describe('R2-G frame sequence commit: happy path', () => {
     expect(saved.shots[0]?.layers).toMatchObject([{ id: response.placement?.layerId, startTimeMs: 500,
       source: { kind: 'animation', animationId: saved.animations[0]!.id } }]);
     expect(saved.animations[0]!.frames).toHaveLength(2);
+  });
+
+  it('inserts an explicit timeline sequence at the captured frame without changing an inactive Take', async () => {
+    const h = await harness();
+    const seeded = new ShotService().create(h.current.project, { name: 'Arrival', durationMs: 3000 });
+    const shotId = seeded.shots[0]!.id;
+    const fork = editShotTake(seeded, shotId, { kind: 'fork', name: '另版' });
+    h.setCurrent(fork, 0);
+    const inactiveId = fork.shotTakes![0]!.takes.find(row => row.id !== fork.shotTakes![0]!.activeId)!.id;
+    const frames = [makeFrame(0,0,8,8), makeFrame(1,0,8,8)];
+    const service = h.createService({ sequenceStore: fakeSequenceStore(frames) });
+    const input = request(h, frames, { importAsAnimation: true });
+    expect((await service.commit({ ...input, placement: { shotId, startTimeMs: 3000, timelineInsert: true } })).ok).toBe(false);
+    expect(await assetEntries(h.projectRoot)).toHaveLength(0);
+    const placed = await service.commit({ ...input, placement: { shotId, startTimeMs: 500, timelineInsert: true } });
+    if (!placed.ok) throw Error(placed.error.message);
+    expect(placed.project.shots[0]!.layers).toMatchObject([{ startTimeMs: 500 }]);
+    expect(editShotTake(placed.project, shotId, { kind: 'switch', takeId: inactiveId }).shots[0]).toEqual(seeded.shots[0]);
   });
 
   it('imports 3 frames and one formal animation in one revision', async () => {

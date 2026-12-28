@@ -51,7 +51,7 @@ it('previews a live Arsenal canvas point, never imports on drag, clears stale or
     expect(preview).toHaveBeenLastCalledWith({ payload: null, point: { x: 90, y: 80 }, trial: true });
     drag('drop', second, 90, 80);
     expect(preview).toHaveBeenLastCalledWith(null);
-    expect(audition).toHaveBeenCalledExactlyOnceWith({ x: 90, y: 80 });
+    expect(audition).toHaveBeenCalledExactlyOnceWith({ kind: 'canvas', point: { x: 90, y: 80 } });
     expect(imported).not.toHaveBeenCalled();
     end();
     const third = new DataTransfer();

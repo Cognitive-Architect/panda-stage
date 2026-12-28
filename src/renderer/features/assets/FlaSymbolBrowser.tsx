@@ -14,7 +14,7 @@ import { ArsenalShelf } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
 import { AdoptMedia, ArsenalMedia, MotionPreview, type MediaItem, type MediaSearch } from './ArsenalMedia';
 import { ArsenalActor } from './ArsenalActor';
-import { beginTrialDrag, canOpenTrialSource, trialCandidateIdentity } from './arsenalDrag';
+import { beginTrialDrag, canOpenTrialSource, trialCandidateIdentity, isTrialPartSelectionCurrent, type TrialDestination } from './arsenalDrag';
 import { ArsenalStage, type ShotTrial } from './ArsenalStage';
 import { trialPlacement, type TrialBox } from './arsenalStaging';
 import { timelineUiStore } from '../timeline/timelineUiStore';
@@ -66,7 +66,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setActor(undefined);
     input.current?.closest('.fla-symbol-browser')?.querySelector<HTMLElement>('[aria-label="演员档案"]')?.focus();
   }
-  const [trial, setTrial] = useState<ShotTrial & { snapshot: EditorProjectSnapshot; time: number; candidate?: string }>();
+  const [trial, setTrial] = useState<ShotTrial & { snapshot: EditorProjectSnapshot; time: number; candidate?: string; destination?: TrialDestination; navigationGeneration: number }>();
   const [quick, setQuick] = useState<'view' | 'crop'>();
   const [reference, setReference] = useState<ReferenceFrame>();
   const referenceInput = useRef<HTMLInputElement>(null);
@@ -493,14 +493,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setError('');
     void invoke({ kind: 'cancel' }).catch(() => undefined);
   };
-  function openTrial(start?: TrialBox['position'], candidate?: string) {
+  function openTrial(start?: TrialBox['position'], candidate?: string, destination?: TrialDestination) {
     const shot = snapshot.project.shots.find(item => item.id === shotStore.getCurrentShotId());
     if (!shot) { setError('请先打开镜头。'); return; }
     try {
       const camera = document.getElementById('project-canvas-stage')?.dataset.cameraView;
       previousFocus.current = document.activeElement as HTMLElement | null;
-      setTrial({ shotId: shot.id, name: shot.name, png: stageReference(), snapshot, start, candidate,
-        time: timelineUiStore.getSnapshot().currentTimeMs, camera: camera ? JSON.parse(camera) : undefined });
+      setTrial({ shotId: shot.id, name: shot.name, png: destination?.kind === 'timeline' ? '' : stageReference(), snapshot, start, candidate, destination,
+        navigationGeneration: shotStore.getNavigationGeneration(), time: timelineUiStore.getSnapshot().currentTimeMs, camera: camera ? JSON.parse(camera) : undefined });
       setError('');
     } catch (e) { failed(e, generation.current); }
   }
@@ -511,28 +511,39 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
     else input.current?.focus();
   }
+  const trialModes = order.filter(key => preview?.modes.includes(key) &&
+    (trial?.destination?.kind === 'part' ? key === 'graphic' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
+  const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
   async function place(box?: TrialBox) {
     const target = trial?.shotId ?? shotId;
     if (trial?.candidate && (!selected || trialCandidateIdentity(selected) !== trial.candidate)) return;
-    if (!preview || !target || !onPlace || activity || invalidClip) return;
+    const selectedMode = trial ? trialMode : mode;
+    if (!preview || !target || !onPlace || activity || (trial ? !trialModes.length : invalidClip) ||
+        selectedMode === 'sequence' && clipIssue(clip, preview)) return;
     const id = restart('prepare');
     const before = editorProjectStore.getSnapshot();
     try {
       const verifyShot = () => {
-        if (trial && (trial.snapshot !== before || trial.shotId !== shotStore.getCurrentShotId() ||
+        if (trial && (trial.snapshot !== before || trial.shotId !== shotStore.getCurrentShotId() || trial.navigationGeneration !== shotStore.getNavigationGeneration() ||
           trial.time !== timelineUiStore.getSnapshot().currentTimeMs)) throw Error('镜头已变化，请退出后重新试摆。');
+        if (trial?.destination?.kind === 'part') {
+          const part = trial.destination, ui = timelineUiStore.getSnapshot();
+          if (!isTrialPartSelectionCurrent(part.selection) || ui.currentTimeMs !== (part.playheadMs ?? part.timeMs) ||
+            ui.characterMotionAutoKey !== part.autoKey) throw Error('角色换件目标已变化，请退出后重新试摆。');
+        }
       };
       if (!before || before !== snapshot) throw Error('工程已变化，请重新确认。');
       verifyShot();
-      const placement = box && trialPlacement(snapshot.project, box, trial?.camera);
-      const result = await invoke({ kind: 'prepare', mode, jobId: preview.jobId, previewId: preview.previewId,
-        ...(mode === 'sequence' && clip ? { clip } : {}) });
+      const placement = box && trial?.destination?.kind !== 'part' && trial?.destination?.kind !== 'timeline' ? trialPlacement(snapshot.project, box, trial?.camera) : undefined;
+      const result = await invoke({ kind: 'prepare', mode: selectedMode, jobId: preview.jobId, previewId: preview.previewId,
+        ...(selectedMode === 'sequence' && clip ? { clip } : {}) });
       if (generation.current !== id || result?.kind !== 'ready') return;
-      if (result.prepared.mode !== mode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
+      if (result.prepared.mode !== selectedMode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
       verifyShot();
       setBusy(true);
       setActivity('commit');
-      if (placement) await onPlace(result.prepared, target, before, placement);
+      if (trial?.destination) await onPlace(result.prepared, target, before, placement, trial.destination);
+      else if (placement) await onPlace(result.prepared, target, before, placement);
       else await onPlace(result.prepared, target, before);
       onClose();
     } catch (e) { failed(e, id); }
@@ -649,11 +660,11 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       const instance = editorProjectStore.getProjectInstanceId();
       if (!current || instance === null) { event.preventDefault(); return; }
       stopDrag.current = beginTrialDrag(event.dataTransfer, { projectId: snapshot.project.id,
-        projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, point => {
+        projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, destination => {
         if (!canOpenTrialSource(source, identity, sourceFrame) || snapshot !== editorProjectStore.getSnapshot() ||
           current !== shotStore.getCurrentShotId()) { setError('候选或镜头已变化，请重新拖入。'); return; }
         if (!preview || source.getAttribute('aria-pressed') !== 'true') source.click();
-        openTrial(point, identity);
+        openTrial(destination.kind === 'timeline' ? undefined : destination.point, identity, destination);
       });
     }}
     onDragEnd={() => stopDrag.current?.()}
@@ -1010,10 +1021,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     {error && <div role="alert">{error}</div>}
     {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked}
       label={selected?.displayName ?? selected?.libraryItemName ?? ''} invoke={invoke}
-      mode={mode} onMode={setMode} preview={!trial.candidate || (selected && trialCandidateIdentity(selected) === trial.candidate) ? preview : undefined} onSeek={seek} range={clip} onRange={setClip}
+      mode={trialMode} onMode={setMode} incompatible={!trialModes.length} destination={trial.destination} preview={!trial.candidate || (selected && trialCandidateIdentity(selected) === trial.candidate) ? preview : undefined} onSeek={seek} range={clip} onRange={setClip}
       locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
       onStep={delta => { setTrial(previous => previous && { ...previous, candidate: undefined }); move(delta); }} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
-      modeOptions={order.filter(key => preview?.modes.includes(key)).map(key =>
+      modeOptions={trialModes.map(key =>
         <option key={key} value={key}>{names[key]}</option>)} />}
     {quick && <ArsenalPreview fullscreen={docked} file={reference?.file}
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}

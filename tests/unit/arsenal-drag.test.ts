@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { expect, it, vi } from 'vitest';
-import { beginTrialDrag, canOpenTrialSource, dropTrial, hasTrialDrag } from '../../src/renderer/features/assets/arsenalDrag';
+import { beginTrialDrag, canOpenTrialSource, dropTrial, hasTrialDrag, timelineTrialTime, captureTrialPartSelection } from '../../src/renderer/features/assets/arsenalDrag';
 
 const target = { projectId: '15710000-0000-4000-8000-000000000002', projectInstanceId: 2, projectRevision: 3,
   shotId: '15710000-0000-4000-8000-000000000003' };
-const point = { x: 420, y: 510 };
+const point = { kind: 'canvas' as const, point: { x: 420, y: 510 } };
 
-it('accepts a live candidate exactly once and passes the canvas point to the audition', () => {
+it('accepts a live candidate exactly once and passes the canvas destination to the audition', () => {
   const transfer = new DataTransfer();
   const audition = vi.fn();
   const stop = beginTrialDrag(transfer, target, audition);
@@ -51,4 +51,27 @@ it('rejects a reused source row after its candidate, selected frame or availabil
   button.disabled = false;
   button.remove();
   expect(canOpenTrialSource(button, 'selected-version', '5')).toBe(false);
+});
+
+it('keeps actor and timeline destinations distinct and rejects a changed shot before opening either', () => {
+  const audition = vi.fn(), first = new DataTransfer();
+  beginTrialDrag(first, target, audition);
+  const part = { kind: 'part' as const, point: { x: 12, y: 34 }, layerId: 'actor', partId: 'hand',
+    label: '手', timeMs: 500, autoKey: true, selection: captureTrialPartSelection() };
+  expect(dropTrial(first, { ...target, shotId: 'different' }, part)).toBe(false);
+  expect(dropTrial(first, target, part)).toBe(true);
+  const second = new DataTransfer();
+  beginTrialDrag(second, target, audition);
+  const timeline = { kind: 'timeline' as const, timeMs: 1250 };
+  expect(dropTrial(second, target, timeline)).toBe(true);
+  expect(audition.mock.calls).toEqual([[part], [timeline]]);
+});
+
+it('snaps the timeline destination against the real scrolled track and refuses the labels or end boundary', () => {
+  const track = { trackLeft: -100, labelWidth: 200, pixelsPerMs: .5, durationMs: 1000, fps: 24 };
+  expect(timelineTrialTime({ ...track, clientX: 99 })).toBeNull();
+  expect(timelineTrialTime({ ...track, clientX: 150, visibleTrackLeft: 0 })).toBeNull();
+  expect(timelineTrialTime({ ...track, clientX: 350 })).toBe(500);
+  expect(timelineTrialTime({ ...track, clientX: 599 })).toBe(1000 - 42);
+  expect(timelineTrialTime({ ...track, clientX: 600 })).toBeNull();
 });

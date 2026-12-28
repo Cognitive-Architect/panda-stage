@@ -108,7 +108,7 @@ import {
   resolveCharacterArmAssemblyParts,
   resolveCharacterArmChains,
   resolvePinWarpAuthoringTimeMs,
-  resolveTimelineFrameTime,
+  resolveTimelineFrameTime, lastValidFrameTime,
   resolveCharacterActionRootPatch,
   buildCoverageMaskClips,
   type CharacterArmChainEntry,
@@ -172,6 +172,7 @@ import {
 import { subtitleStackNeedsRoom } from '../../../shared/preview/subtitle-layout';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import { evaluateSubtitleAtTime } from '../../../shared/preview/subtitle-engine';
+import { captureTrialPartSelection } from '../assets/arsenalDrag';
 import type { CanvasDropPreview } from './useCanvasDrop';
 import {
   configureKonvaScenePixelRatio,
@@ -2889,6 +2890,33 @@ export function CanvasStage({
             setInteractionStatus('请把动作拖到一个适用的舞台对象上。');
           }
         } : undefined}
+        resolveTrialDestination={point => {
+          if (!snapshot || !shot || playbackActive || assemblingArm || cameraTool || pickingParent) return null;
+          if (!displayCamera) {
+            const hit = konvaStageRef.current?.getIntersection(point) ?? null;
+            const layerNode = hit?.findAncestor('.selectable-canvas-layer', true);
+            const partId = characterInstancePartIdForHit(hit);
+            const layer = shot.layers.find(row => layerNode?.id() === `canvas-layer-${row.id}`);
+            if (partId && layer?.source.kind === 'character') {
+              if (layer.locked || activeCharacterInstanceScope && activeCharacterInstanceScope.layerId !== layer.id) return null;
+              const characterId = layer.source.characterId;
+              const character = snapshot.project.characters.find(row => row.id === characterId);
+              const actual = character?.mode === 'adaptive-parts' ? resolveEffectiveRig(character, layer) : undefined;
+              const part = actual?.parts.find(row => row.partId === partId);
+              if (!part || !actual || characterBoneProtectedPartIds(actual).has(partId)) return null;
+              const ui = timelineUiStore.getSnapshot();
+              if (ui.characterMotionAutoKey && ui.currentTimeMs >= shot.durationMs) return null;
+              return { kind: 'part', point, layerId: layer.id, partId,
+                label: layer.name + ' · ' + (part.displayName ?? ('部件 ' + (actual.parts.indexOf(part) + 1))),
+                timeMs: ui.characterMotionAutoKey
+                  ? Math.min(resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs), lastValidFrameTime(shot.durationMs - 1))
+                  : ui.currentTimeMs,
+                playheadMs: ui.currentTimeMs, autoKey: ui.characterMotionAutoKey,
+                selection: captureTrialPartSelection() };
+            }
+          }
+          return { kind: 'canvas', point };
+        }}
         dropDisabled={!snapshot || !shot}
         dropInteractionDisabled={(temporalInspection && !activeCharacterInstanceScope) ||
           playbackActive || assemblingArm || Boolean(displayCamera) || cameraTool || Boolean(pickingParent)}
@@ -4103,7 +4131,7 @@ export function CanvasStage({
                   top: dropPreview.point.y,
                 }}
               >
-                <strong>{dropPreview.trial ? '镜头试摆（不写入）' : '放置图层'}</strong>
+                <strong>{dropPreview.trial ? (dropPreview.trialLabel ?? '镜头试摆') + '（不写入）' : '放置图层'}</strong>
                 <span>
                   x {dropPreview.point.x.toFixed(1)} · y{' '}
                   {dropPreview.point.y.toFixed(1)}

@@ -20,6 +20,9 @@ import {
   type ImageAsset,
   type Project,
 } from '../../domain';
+import { assertShotEditable } from '../../domain/models/shotFinal';
+import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
+import { CharacterPartAttachmentEventService } from '../../domain/services/CharacterPartAttachmentEventService';
 import { fitLayerScale } from '../../domain/services/LayerPlacementService';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
@@ -41,6 +44,7 @@ import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
 import {
   allocateUniqueAnimationName,
+  reconcileExplicitFlaShotEdit,
   checkSavedFlaImageAsset,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
@@ -507,6 +511,10 @@ export class FlaGraphicInstanceCommitService {
         'Invalid FLA Graphic instance import request.',
       );
     }
+    if (request.partReplacement && (request.placement || request.insertNewInstance || !request.shotId) ||
+        request.insertNewInstance && !request.shotId) {
+      return this.failure('INVALID_REQUEST', request.projectRoot, 'The explicit Graphic target is invalid.', request);
+    }
     if (request.placement && !request.shotId) {
       return this.failure('INVALID_REQUEST', request.projectRoot, 'A staged Graphic needs a target Shot.', request);
     }
@@ -529,9 +537,11 @@ export class FlaGraphicInstanceCommitService {
             );
           }
           const shot = current.project.shots.find((candidate) => candidate.id === request.shotId);
-          if (request.shotId && (!shot || request.startTimeMs > shot.durationMs)) {
+          if (request.shotId && (!shot || request.startTimeMs > shot.durationMs ||
+            (request.insertNewInstance || request.partReplacement?.autoKey) && request.startTimeMs >= shot.durationMs)) {
             return this.failure('SHOT_NOT_FOUND', request.projectRoot, 'The selected Shot is unavailable.', request);
           }
+          if (request.shotId && (request.partReplacement || request.insertNewInstance)) assertShotEditable(current.project, request.shotId);
           const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch({
             sessionId: request.plan.sessionId,
             planId: request.plan.planId,
@@ -607,13 +617,14 @@ export class FlaGraphicInstanceCommitService {
       return this.failure('FRAME_RENDER_FAILED', transaction.projectRoot, 'A generated SVG frame failed content validation.', request);
     }
     const previousShot = current.project.shots.find((candidate) => candidate.id === request.shotId);
-    if (request.shotId && (!previousShot || request.startTimeMs > previousShot.durationMs)) {
+    if (request.shotId && (!previousShot || request.startTimeMs > previousShot.durationMs ||
+        (request.insertNewInstance || request.partReplacement?.autoKey) && request.startTimeMs >= previousShot.durationMs)) {
       return this.failure('SHOT_NOT_FOUND', transaction.projectRoot, 'The selected Shot is unavailable.', request);
     }
-    const matchingOccurrence = previousShot?.layers.find((layer) =>
+    const matchingOccurrence = !request.partReplacement && !request.insertNewInstance ? previousShot?.layers.find((layer) =>
       layer.source.kind === 'animation' &&
       layer.source.flaOccurrence?.occurrenceId === batch.unit.occurrenceId &&
-      layer.source.flaOccurrence.sourceAddress === batch.unit.sourceAddress);
+      layer.source.flaOccurrence.sourceAddress === batch.unit.sourceAddress) : undefined;
     const previousAnimationId = matchingOccurrence?.source.kind === 'animation'
       ? matchingOccurrence.source.animationId
       : undefined;
@@ -622,12 +633,17 @@ export class FlaGraphicInstanceCommitService {
       animation.source.sha256 === batch.source.rawSha256);
     const existingLayer = previousDefinition ? matchingOccurrence : undefined;
     const reusedMatch = existingDefinition(current.project, batch, request.shotId);
-    const reusableMatch = !previousDefinition || reusedMatch?.definition.id === previousDefinition.id ? reusedMatch : null;
+    const explicitTarget = !!request.partReplacement || !!request.insertNewInstance;
+    const sourceEvidenceUpgrade = (definition: FlaGraphicDefinition) => !definition.sourceLayerEvidence && batch.sourceLayerEvidence &&
+      definition.source.renderTargetId === batch.target.renderTargetId && definition.source.sourceLibraryItemName === batch.target.sourceLibraryItemName &&
+      definition.source.startFrameIndex === 0 && definition.source.endFrameIndex === batch.target.frameCount - 1;
+    // A targeted new occurrence/Part must never upgrade the shared old
+    // Definition in place (that can prune private authored overrides).
+    const reusableMatch = (!previousDefinition || reusedMatch?.definition.id === previousDefinition.id) &&
+      !(explicitTarget && reusedMatch && (reusedMatch.upgrade || sourceEvidenceUpgrade(reusedMatch.definition))) ? reusedMatch : null;
     const reused = reusableMatch?.definition ?? previousDefinition ?? null;
     const upgradeStructure = reusableMatch?.upgrade ?? false;
-    const upgradeSourceEvidence = !!(reused && reusableMatch && !reused.sourceLayerEvidence && batch.sourceLayerEvidence &&
-      reused.source.renderTargetId === batch.target.renderTargetId && reused.source.sourceLibraryItemName === batch.target.sourceLibraryItemName &&
-      reused.source.startFrameIndex === 0 && reused.source.endFrameIndex === batch.target.frameCount - 1);
+    const upgradeSourceEvidence = !!(reused && reusableMatch && sourceEvidenceUpgrade(reused));
     const instanceColor = batch.unit.instanceColor;
     const existingOccurrence = existingLayer?.source.kind === 'animation' ? existingLayer.source.flaOccurrence : undefined;
     const restoreColor = instanceColor && existingOccurrence && !existingOccurrence.instanceColor ? instanceColor : undefined;
@@ -643,7 +659,7 @@ export class FlaGraphicInstanceCommitService {
       const occupiedNames = collectFlaAssetFileNameIndex(current.project);
       const sourceStem = stripFlaExtension(path.basename(batch.source.basename), 'fla-graphic');
 
-      const resources = existingLayer && !upgradeStructure ? [] : [
+      const resources = (existingLayer || explicitTarget && reused) && !upgradeStructure ? [] : [
         ...(batch.bitmaps ?? []).map((item) => ({
           ...item, key: item.libraryItemName, bytes: item.pngBytes,
           extension: '.png' as const, mimeType: 'image/png', map: bitmapAssetMap, label: 'bitmap',
@@ -834,41 +850,24 @@ export class FlaGraphicInstanceCommitService {
       });
       const playback = instancePlayback(batch);
       const transform = placementTransform(batch, definition, existingLayer ? undefined : request.placement);
-      if (request.shotId && (!playback || !transform)) {
+      if (request.shotId && !request.partReplacement && (!playback || !transform)) {
         const residualPaths = await this.cleanupFiles(transaction.projectRoot, pendingFiles);
         return residualPaths.length
           ? this.failure('ROLLBACK_FAILED', transaction.projectRoot, 'The Graphic instance was rejected and staged files need recovery.', request)
           : this.failure('TRANSFORM_UNSUPPORTED', transaction.projectRoot, 'The Graphic instance transform or playback mode is outside the supported range.', request);
       }
-      if ((existingLayer || (!request.shotId && reused)) && !upgradeStructure && !upgradeSourceEvidence && !restoreColor) {
-        const residualPaths = await this.cleanupFiles(transaction.projectRoot, pendingFiles);
-        if (residualPaths.length) {
-          return this.failure('ROLLBACK_FAILED', transaction.projectRoot, 'The Graphic instance already exists, but staged files need recovery.', request);
-        }
-        // A reused Definition/occurrence still commits any unsaved editor work.
-        if (JSON.stringify(transaction.existingDocument.project) !== JSON.stringify(current.project)) {
-          await transaction.save(current.project, current.revision, () => {
-            const latest = this.assertCurrentSnapshot(request);
-            if (!latest || JSON.stringify(latest.project) !== JSON.stringify(current.project)) {
-              throw new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', transaction.projectRoot, 'The Project changed while the reused Graphic was being saved.');
-            }
-            this.assertCurrentPlan(request);
-          });
-        }
-        return this.success(
-          request,
-          current.project,
-          current.revision,
-          current.revision,
-          false,
-          existingLayer?.source.kind === 'animation' ? existingLayer.source.animationId : definition.id,
-          existingLayer?.id ?? null,
-          batch.groupEditPreview,
-          batch.authorPoseReferences,
-        );
-      }
       // Reimport can recover color on a legacy occurrence while preserving edits and placement.
-      const created = existingLayer || !request.shotId
+      const replacement = request.partReplacement;
+      const replacementInput = replacement && request.shotId ? {
+        shotId: request.shotId, layerId: replacement.layerId, partId: replacement.partId,
+        source: { kind: 'fla-graphic' as const, animationId: definition.id },
+      } : undefined;
+      const created = replacement && replacementInput ? {
+        project: replacement.autoKey
+          ? new CharacterPartAttachmentEventService({ createId: this.createId }).setSource(baseProject, { ...replacementInput, timeMs: request.startTimeMs })
+          : new CharacterPartInstanceService().replace(baseProject, replacementInput),
+        layer: previousShot?.layers.find(row => row.id === replacement.layerId) ?? null,
+      } : existingLayer || !request.shotId
         ? {
             project: restoreColor && existingLayer && request.shotId
               ? this.layerService.restoreFlaOccurrenceColor(baseProject, request.shotId, existingLayer.id, restoreColor)
@@ -890,10 +889,38 @@ export class FlaGraphicInstanceCommitService {
           ...(instanceColor ? { instanceColor } : {}),
         },
       });
-      const nextProject = ProjectSchema.parse({
+      if ((existingLayer || (!request.shotId && reused) || (replacement && reused && created.project === baseProject)) && !upgradeStructure && !upgradeSourceEvidence && !restoreColor) {
+        const residualPaths = await this.cleanupFiles(transaction.projectRoot, pendingFiles);
+        if (residualPaths.length) {
+          return this.failure('ROLLBACK_FAILED', transaction.projectRoot, 'The Graphic instance already exists, but staged files need recovery.', request);
+        }
+        // A reused Definition/occurrence still commits any unsaved editor work.
+        if (JSON.stringify(transaction.existingDocument.project) !== JSON.stringify(current.project)) {
+          await transaction.save(current.project, current.revision, () => {
+            const latest = this.assertCurrentSnapshot(request);
+            if (!latest || JSON.stringify(latest.project) !== JSON.stringify(current.project)) {
+              throw new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', transaction.projectRoot, 'The Project changed while the reused Graphic was being saved.');
+            }
+            this.assertCurrentPlan(request);
+          });
+        }
+        return this.success(
+          request,
+          current.project,
+          current.revision,
+          current.revision,
+          false,
+          existingLayer?.source.kind === 'animation' ? existingLayer.source.animationId : definition.id,
+          created.layer?.id ?? null,
+          batch.groupEditPreview,
+          batch.authorPoseReferences,
+        );
+      }
+      let nextProject = ProjectSchema.parse({
         ...created.project,
         updatedAt: this.now().toISOString(),
       });
+      if (explicitTarget) nextProject = reconcileExplicitFlaShotEdit(current.project, nextProject);
       const savedDocument = await transaction.save(nextProject, current.revision + 1, () => {
         const latest = this.assertCurrentSnapshot(request);
         if (!latest || JSON.stringify(latest.project) !== JSON.stringify(current.project)) {

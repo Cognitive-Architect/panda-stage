@@ -1,5 +1,5 @@
 import type { ActionPresetId } from '../../../domain';
-import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation } from '../assets/arsenalDrag';
+import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation, type TrialDestination } from '../assets/arsenalDrag';
 import { hasActionPresetDrag, readActionPresetDrag } from '../actions/actionWorkbench';
 import {
   useLayoutEffect, useRef, useState,
@@ -28,6 +28,7 @@ export interface CanvasDropPreview {
   payload: AssetDropPayload | null;
   point: Point;
   trial?: true;
+  trialLabel?: string;
 }
 
 export interface CanvasDropHandlers {
@@ -52,6 +53,7 @@ export interface CanvasDropOptions {
   onError: (message: string) => void;
   onCharacterDrop?: (characterId: string, point: Point) => void;
   onActionDrop?: (presetId: ActionPresetId, point: Point) => void;
+  resolveTrialDestination?: (point: Point) => Exclude<TrialDestination, { kind: 'timeline' }> | null;
 }
 
 export interface CanvasClientPointInput {
@@ -106,6 +108,7 @@ export function useCanvasDrop({
   onDropAsset,
   onActionDrop,
   onCharacterDrop,
+  resolveTrialDestination = point => ({ kind: 'canvas', point }),
   onError,
 }: CanvasDropOptions): CanvasDropHandlers {
   const [dragOver, setDragOver] = useState(false);
@@ -158,11 +161,13 @@ export function useCanvasDrop({
 
   function previewTrial(event: DragEvent<HTMLDivElement>) {
     const point = hasCurrentTrialDrag(event.dataTransfer, animationDropTarget) ? pointFor(event) : null;
+    const destination = point && resolveTrialDestination(point);
     event.preventDefault();
-    event.dataTransfer.dropEffect = point ? 'copy' : 'none';
-    trialMarker.current = !!point;
-    setDragOver(!!point);
-    onPreview(point ? { payload: null, point, trial: true } : null);
+    event.dataTransfer.dropEffect = destination ? 'copy' : 'none';
+    trialMarker.current = !!destination;
+    setDragOver(!!destination);
+    onPreview(destination ? { payload: null, point: destination.point, trial: true,
+      ...(destination.kind === 'part' && { trialLabel: '换件 · ' + destination.label }) } : null);
   }
 
   const characterDrag = (event: DragEvent<HTMLDivElement>) =>
@@ -215,7 +220,8 @@ export function useCanvasDrop({
         setDragOver(false);
         onPreview(null);
         const point = pointFor(event);
-        if (!point || !dropTrial(event.dataTransfer, animationDropTarget, point)) {
+        const destination = point && resolveTrialDestination(point);
+        if (!destination || !dropTrial(event.dataTransfer, animationDropTarget, destination)) {
           onError('请从百宝阁重新拖入当前画布。');
         }
         return;

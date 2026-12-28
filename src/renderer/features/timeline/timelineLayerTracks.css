@@ -397,3 +397,6 @@
   color: var(--ui-color-text-primary);
   background: var(--ui-color-surface-panel);
 }
+
+.timeline-arsenal-trial-marker { position: absolute; z-index: 12; top: 0; bottom: 0; border-left: 2px solid var(--ui-color-selected-border); pointer-events: none; }
+.timeline-arsenal-trial-marker span { display: block; margin-left: 4px; white-space: nowrap; background: var(--ui-color-surface-panel); color: var(--ui-color-text-primary); }
