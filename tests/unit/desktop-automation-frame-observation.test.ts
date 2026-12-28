@@ -272,7 +272,7 @@ describe('formal desktop frame observation', () => {
       media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: Uint8Array.from([1, 2, 3, 4]) }],
       frames: [{ frameIndex: 0, timeMs: 0, shotId: id, shotLocalTimeMs: 0 }],
     };
-    const cont = extractPngOffsetContinuation(prevReq, nextReq, secondJobId);
+    const cont = extractPngOffsetContinuation(prevReq, nextReq, secondJobId, Buffer.compare);
     expect(cont).toEqual({
       previousRequestId: jobId,
       requestId: secondJobId,
@@ -284,12 +284,12 @@ describe('formal desktop frame observation', () => {
     expect(extractPngOffsetContinuation(prevReq, {
       ...nextReq,
       media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: Uint8Array.from([1, 2, 3, 9]) }],
-    }, secondJobId)).toBeUndefined();
-    expect(extractPngOffsetContinuation(prevReq, { ...nextReq, project: changed }, secondJobId)).toBeUndefined();
+    }, secondJobId, Buffer.compare)).toBeUndefined();
+    expect(extractPngOffsetContinuation(prevReq, { ...nextReq, project: changed }, secondJobId, Buffer.compare)).toBeUndefined();
     expect(extractPngOffsetContinuation(prevReq, {
       ...nextReq,
       renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 320, height: 180, fps: 24 },
-    }, secondJobId)).toBeUndefined();
+    }, secondJobId, Buffer.compare)).toBeUndefined();
   });
 
   it('publishes same-version observations separately and never serves stale pixels after replacement', async () => {
@@ -349,13 +349,13 @@ describe('formal desktop frame observation', () => {
     }, false, false, () => !reservedByExport);
   });
 
-  it.each(['match', 'discard', 'reopen'] as const)('prepares only the changed sample for a matching live request: %s', async mode => {
+  it.each(['match', 'discard', 'reopen', 'multiple'] as const)('prepares the first changed sample for a matching live request: %s', async mode => {
     await fixture(async ({ observation, renderer, request, root, result, replaceSnapshot, readProject, reopenProject }) => {
       const offset = (value: number) => ProjectSchema.parse({ ...readProject(),
         shots: readProject().shots.map(shot => shot.id !== secondShotId ? shot : { ...shot,
           layers: shot.layers.map(layer => ({ ...layer, shotMotion: { tracks: [{
             property: 'transform.offsetX', target: { kind: 'layer', layerId: layer.id },
-            keys: [0, 500].map(timeMs => ({ timeMs, value: timeMs ? 50 : value, interpolationToNext: 'linear' })),
+            keys: [0, 500].map(timeMs => ({ timeMs, value: timeMs && mode !== 'multiple' ? 50 : value, interpolationToNext: 'linear' })),
           }] } })) }) });
       const batches: number[][] = [];
       renderer.encodeDirectPngBatch = async ({ jobId, frames }) => {
@@ -383,6 +383,10 @@ describe('formal desktop frame observation', () => {
       expect(observation.request(next, root).ok).toBe(true);
       const receipt = await result(secondJobId);
       expect(receipt).toMatchObject({ status: 'completed', revision: 10 });
+      if (mode === 'multiple') {
+        expect(batches).toEqual([[42, 1251], [42], [42, 1251]]);
+        return;
+      }
       expect(batches).toHaveLength(mode === 'discard' ? 3 : 2);
       const [a, b] = receipt.frames as { path: string }[];
       expect(await readFile(a!.path)).not.toEqual(await readFile(b!.path));

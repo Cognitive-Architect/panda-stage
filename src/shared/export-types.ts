@@ -789,6 +789,7 @@ export function extractPngOffsetContinuation(
   previous: ExportEncodePngBatchRequest | undefined,
   candidate: Omit<ExportEncodePngBatchRequest, 'requestId'>,
   requestId: string,
+  compareBytes: (a: Uint8Array, b: Uint8Array) => number,
 ): PngOffsetRequest | undefined {
   if (!previous || candidate.frames.length !== 1) return undefined;
   if (
@@ -803,7 +804,7 @@ export function extractPngOffsetContinuation(
   for (let i = 0; i < previous.media.length; i++) {
     const a = previous.media[i]!;
     const b = candidate.media[i]!;
-    if (a.assetId !== b.assetId || a.mimeType !== b.mimeType || !sameExactValue(a.bytes, b.bytes)) {
+    if (a.assetId !== b.assetId || a.mimeType !== b.mimeType || compareBytes(a.bytes, b.bytes) !== 0) {
       return undefined;
     }
   }

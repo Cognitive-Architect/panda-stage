@@ -1117,7 +1117,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   // share paths or publication rights with another job or a formal export.
   let recent: { owner: Job; key: string; dirty: boolean; project: WeakRef<Project>; direct: boolean; localShot: boolean; input?: FrozenExportInput;
     freeze: StageFreeze; png: ExportVisualCache; epoch: string; completedAt: number } | undefined;
-  let prepared: { owner: Job; project: WeakRef<Project>; revision: number; time: number; controller: AbortController;
+  let prepared: { owner: Job; snapshot: Snapshot; same: (time: number) => boolean; time: number; controller: AbortController;
     png: Promise<Uint8Array | undefined> } | undefined;
   function discardPreparedFrame() {
     const prior = prepared;
@@ -1749,9 +1749,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         snapshot.revision !== owner.revision + 1) return;
     const same = unchangedOffsetFrames(input.candidate.project, snapshot.project, owner.shotId);
     if (!same || !cached.freeze.media.canAttach()) return;
-    const changed = owner.frames.filter(frame => !same(frame.shotTimeMs));
-    if (changed.length !== 1) return;
-    const time = changed[0]!.shotTimeMs;
+    // Start the worker at the first miss. The actual request will check
+    // every other pose while it paints, including any additional misses.
+    const changed = owner.frames.find(frame => !same(frame.shotTimeMs));
+    if (!changed) return;
+    const time = changed.shotTimeMs;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(80)]);
     const png = (async () => {
@@ -1763,7 +1765,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return await exporter.tryObservationFrame!(input, snapshot.project, time, signal);
       } finally { finish?.(); release?.(); }
     })().catch(() => undefined);
-    prepared = { owner, project: new WeakRef(snapshot.project), revision: snapshot.revision, time, controller, png };
+    prepared = { owner, snapshot, same, time, controller, png };
+    signal.addEventListener('abort', () => {
+      if (prepared?.controller === controller) prepared = undefined;
+    }, { once: true });
     await png;
   }
 
@@ -1794,8 +1799,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!cached.input || !cached.localShot || !cached.direct || job.region || !exporter.tryObservationFrame ||
           !partial.size || partial.size !== times.length - 1) return false;
       paint = (async () => {
-        if (prepared?.owner === source && prepared.revision === snapshot.revision &&
-            prepared.project.deref() === snapshot.project && prepared.time === times[missing]) {
+        if (prepared?.owner === source && sameSnapshot(prepared.snapshot, snapshot) &&
+            prepared.snapshot.project === snapshot.project && prepared.time === times[missing]) {
           const prior = prepared;
           prepared = undefined;
           const started = performance.now();
@@ -2015,12 +2020,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // edit on a newer revision, can borrow this private capture.
         if (recent && recent.key === ordinaryKey && recent.input && job.revision > recent.owner.revision) {
           const prior = prepared;
-          // The proof evaluated every previous sample on these exact immutable
-          // projects. A different sample set still requires full evaluation.
-          unchanged = prior && prior.owner === recent.owner && prior.revision === snapshot.revision &&
-            prior.project.deref() === snapshot.project &&
-            times.every(time => prior.owner.frames?.some(frame => frame.shotTimeMs === time))
-            ? time => time !== prior.time
+          unchanged = prior && prior.owner === recent.owner && sameSnapshot(prior.snapshot, snapshot) &&
+            prior.snapshot.project === snapshot.project
+            ? time => time !== prior.time && prior.same(time)
             : unchangedOffsetFrames(recent.input.candidate.project, snapshot.project, job.shotId);
         }
         if (recent && !unchanged && (recent.key !== ordinaryKey || recent.owner.revision !== job.revision ||

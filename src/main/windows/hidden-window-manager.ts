@@ -1102,7 +1102,7 @@ export class HiddenWindowManager {
     this.lastStill = undefined;
     const continuation: PngOffsetRequest | undefined =
       observationRepair && previous && rawRequest.frames.length === 1
-        ? extractPngOffsetContinuation(previous, rawRequest, requestId)
+        ? extractPngOffsetContinuation(previous, rawRequest, requestId, Buffer.compare)
         : undefined;
     const request: ExportEncodePngBatchRequest = continuation
       ? { ...rawRequest, requestId }
