@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { collectCompositionAudioOccurrences, type CompositionAudioOccurrence } from '../../domain/composition-audio-occurrences';
 import { sampleCompositionSource } from '../../domain/composition-source-time';
 import type { CompositionDefinition } from '../../domain/models/composition';
@@ -7,7 +7,7 @@ import type { Layer } from '../../domain/models/layer';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
 import { setCompositionTiming, setCompositionVolume } from '../../domain/services/CompositionService';
-import { timelineUiStore } from '../features/timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
 
@@ -25,7 +25,7 @@ function describeAudioPath(project: Project, shot: Shot, path: CompositionAudioO
 export function CompositionTimingControls({ definition, layer, shotId, fps, disabled }: {
   definition: CompositionDefinition; layer: Layer; shotId: string; fps: number; disabled?: boolean;
 }) {
-  const time = useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot, timelineUiStore.getSnapshot).currentTimeMs;
+  const time = useTimelineCurrentTime();
   const [error, setError] = useState('');
   const timing = layer.compositionTiming;
   const snapshot = editorProjectStore.getEditingSnapshot();

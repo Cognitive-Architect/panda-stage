@@ -1147,7 +1147,7 @@ export function AssetLibrary({
   };
 
   const playheadAtStart = useSyncExternalStore(
-    timelineUiStore.subscribe,
+    timelineUiStore.subscribeTime,
     () => !compactImport || timelineUiStore.getSnapshot().currentTimeMs === 0,
     () => true,
   );

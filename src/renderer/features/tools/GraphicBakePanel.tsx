@@ -22,7 +22,7 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { isDynamicToolPreviewSubmission, type DynamicToolDraftProps } from './dynamicToolDraft';
 
 const previewService = new LayerService();
@@ -146,7 +146,7 @@ export function GraphicBakePanel({ mode, ...props }: DynamicToolDraftProps & { m
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const selection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const layerId = targetLayerId ?? selection;
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const project = snapshot?.project;
   const shot = project?.shots.find((entry) => entry.id === shotId);
   const source = shot?.layers.find((entry) => entry.id === layerId);

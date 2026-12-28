@@ -21,7 +21,7 @@ import {
 } from '../../stores/depthPreviewStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import './inspector-layer-details.css';
 
 const SLIDER_RESOLUTION = 1_000;
@@ -54,7 +54,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
   snapshot: EditorProjectSnapshot;
 }): React.JSX.Element {
   const docked = useContext(InspectorNumericFields);
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const depthPreview = useDepthPreview();
   const [error, setError] = useState('');
   const sessionRef = useRef<DepthPreviewHandle | null>(null);

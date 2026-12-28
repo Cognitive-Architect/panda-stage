@@ -10,7 +10,7 @@ import { shotStore } from '../../stores/shotStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number) => void };
 type Plan = ReturnType<typeof planCharacterReach>;
@@ -18,7 +18,7 @@ const tiers = { contact: '原手已达', forearm: '前臂微调', arm: '手臂�
 const supports = { 'foot-locks-preserved': '保留脚锁', 'seat-binding-preserved': '保留原座面绑定', 'seat-and-foot-locks-preserved': '保留座面绑定与脚锁', unknown: '支撑未确认' };
 
 export function CharacterReachControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const fps = snapshot.project.fps;
   const max = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs, fps), fps);
   const current = frameIndexForTimeMs(currentTimeMs, fps);

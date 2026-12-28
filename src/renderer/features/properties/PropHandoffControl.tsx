@@ -14,7 +14,7 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 export function activeHandoffEdit(layer: Layer, shotId: string, timeMs: number) {
   const matches = layer.contactPasses?.filter(pass => pass.kind === 'handoff' && pass.shotId === shotId &&
@@ -37,7 +37,7 @@ const targetKey = (selected: ActiveEdit) => selected.kind === 'linked' || select
   : selected.kind;
 
 export function PropHandoffControl(props: Props) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const active = activeAtTime(props.layer, props.shot.id, currentTimeMs);
   return <HandoffDraft key={targetKey(active)} {...props} active={active} currentTimeMs={currentTimeMs} />;
 }

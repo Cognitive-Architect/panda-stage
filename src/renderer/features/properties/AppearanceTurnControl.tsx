@@ -8,7 +8,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean;
   onPreview?: (project: Project, startMs: number) => void };
@@ -21,7 +21,7 @@ function Pick({ label, choices, value, choose }: { label: string; choices: Row[]
 }
 
 export function AppearanceTurnControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [values, setValues] = useState({ skin: '', foot: '', ground: '', prop: '', hand: '', target: '', prior: '', duration: 6, front: 0, side: 0 });
   const [prepared, setPrepared] = useState<{ snapshot: EditorProjectSnapshot; result: ReturnType<typeof planAppearanceTurn> }>();
   const [failure, setFailure] = useState('');

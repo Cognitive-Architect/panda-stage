@@ -25,7 +25,7 @@ import {
   type Shot,
 } from '../../../domain';
 import type { CurveMotionStageDraft } from '../canvas/CurveMotionStageOverlay';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -353,7 +353,7 @@ export function CurveMotionPanel({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
 
   const effectiveLayerId = targetLayerId ?? layerId;
   const targetState = useMemo(() => resolveCurveMotionTarget(snapshot, shotId, effectiveLayerId),

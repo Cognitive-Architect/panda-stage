@@ -3,7 +3,7 @@ import { LayerService, type Layer, type Shot } from '../../../domain';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import type { LayerProceduralController } from '../../../domain/models/layerProceduralMotion';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 
 type Kind = LayerProceduralController['kind'];
@@ -79,7 +79,7 @@ function ControllerFields({ saved, shot, disabled, onSave, onToggle, onRemove }:
 
 export function LayerProceduralMotionControl({ layer, shot }: { layer: Layer; shot: Shot }) {
   const [error, setError] = useState('');
-  const timeMs = useTimelineUi().currentTimeMs;
+  const timeMs = useTimelineCurrentTime();
   if (shot.backgroundLayerId === layer.id || layer.source.kind === 'control' || shot.durationMs < 2) return null;
   const rows = layer.proceduralMotion ?? [];
   const sourcePoint = { x: layer.x, y: layer.y };

@@ -7,7 +7,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number) => void };
 type Plan = Extract<ReturnType<typeof planDoorGrip>, { status: 'planned' }>;
@@ -23,7 +23,7 @@ function Pick({ label, value, rows, onSelect }: {
 }
 
 export function DoorGripControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const fps = snapshot.project.fps;
   const max = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs, fps), fps);
   const current = frameIndexForTimeMs(currentTimeMs, fps), start = Math.max(0, Math.min(current, max - 3));

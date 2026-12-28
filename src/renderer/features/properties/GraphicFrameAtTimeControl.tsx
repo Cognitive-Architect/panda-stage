@@ -9,7 +9,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Pin, PinOff } from 'lucide-react';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
 import { GraphicFrameChoices } from '../characters/GraphicFacePicker';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { formatTimecode } from '../timeline/timeGeometry';
 import { parseAnimationStartTime } from './AnimationPlaybackControls';
 
@@ -92,7 +92,7 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
   const frameEditorRef = useRef<HTMLElement>(null);
   const fixedVersion = getFixedVersion();
   const instance = editorProjectStore.getProjectInstanceId();
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [open, setOpen] = useState(fixed);
   const [error, setError] = useState('');
   const playbackRange = findGraphicPlaybackAtTime(shot.timelineEvents, layerId, definition.id, currentTimeMs);

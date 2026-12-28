@@ -26,7 +26,7 @@ import {
   type RadialBurstInput,
   type Shot,
 } from '../../../domain';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -300,7 +300,7 @@ export function RadialBurstPanel({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const draftTimeMs = initialTimeMs ?? currentTimeMs;
 
   const targetState = resolveRadialBurstTarget(targetLayerId);

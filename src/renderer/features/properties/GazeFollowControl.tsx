@@ -7,7 +7,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; autoCameraEnabled: boolean;
   onPreview?: (project: Project, startMs: number) => void;
@@ -15,7 +15,7 @@ type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspen
 
 /** A bounded draft, then ordinary Project history; no special runtime playback state. */
 export function GazeFollowControl({ snapshot, shot, layer, suspended, autoCameraEnabled, onPreview, onGroupPrepare }: Props) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [values, setValues] = useState({ target: '', head: '', eyes: [] as string[], headParts: [] as string[], duration: 24,
     lead: 2, eyeTravel: 4, headTravel: 8, unavailable: 'hold' as GazeFollowInput['unavailable'], coveredFrom: 0, coveredLength: 0 });
   const [prepared, setPrepared] = useState<{ snapshot: EditorProjectSnapshot; autoCameraEnabled: boolean; plan: ReturnType<typeof planGazeFollow> }>();

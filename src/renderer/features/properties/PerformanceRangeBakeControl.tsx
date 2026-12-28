@@ -6,7 +6,7 @@ import { bakeLayerMotionRange, editLayerMotionBake } from '../../../domain/servi
 import type { LayerProceduralController, ProceduralBakeKey } from '../../../domain/models/layerProceduralMotion';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 function BakeKeyEditor({ keypoint, disabled, save }: {
   keypoint: ProceduralBakeKey; disabled: boolean; save: (value: ProceduralBakeKey) => void;
@@ -48,7 +48,7 @@ function BakeRangeEditor({ controller, startMs, shot, layer }: {
 }
 
 export function PerformanceRangeBakeControl({ layer, shot }: { layer: Layer; shot: Shot }) {
-  const timelineMs = useTimelineUi().currentTimeMs;
+  const timelineMs = useTimelineCurrentTime();
   const [range, setRange] = useState({ startMs: Math.min(Math.round(timelineMs), shot.durationMs - 1), endMs: shot.durationMs });
   const [selected, setSelected] = useState<string[]>([]);
   const [name, setName] = useState(`${layer.name} · 可编辑片段`);

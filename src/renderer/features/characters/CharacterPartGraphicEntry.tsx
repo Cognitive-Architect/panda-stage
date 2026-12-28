@@ -12,7 +12,7 @@ export function CharacterPartGraphicEntry({ suspended = false }: { suspended?: b
   const parentScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const partId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterPartId);
   const { snapshot, target, scope } = useStructuredGraphicSelection();
-  const time = useSyncExternalStore(timelineUiStore.subscribe, () => timelineUiStore.getSnapshot().currentTimeMs);
+  const time = useSyncExternalStore(timelineUiStore.subscribeTime, () => timelineUiStore.getSnapshot().currentTimeMs);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   if (!parentScope || !partId || !snapshot || parentScope.projectInstanceId !== projectInstanceId ||
     parentScope.shotId !== shotStore.getCurrentShotId() || parentScope.layerId !== selectionStore.getSelectedLayerId()) return null;

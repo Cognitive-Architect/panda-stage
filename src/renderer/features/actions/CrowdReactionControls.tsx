@@ -6,13 +6,13 @@ import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { shotStore } from '../../stores/shotStore';
 
 export function CrowdReactionControls({ project, shot, onPreview }: {
   project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number, fullProject?: boolean) => void;
 }) {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const frame = frameIndexForTimeMs(currentTimeMs, project.fps);
   const instance = editorProjectStore.getProjectInstanceId();
   const actors = shot.layers.filter(row => row.source.kind === 'character');

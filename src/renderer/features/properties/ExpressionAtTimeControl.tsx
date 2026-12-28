@@ -15,7 +15,7 @@ import { listCharacterTalkingSources } from '../../../domain/selectors/character
 import { thumbnailStateFromResponse } from '../assets/AssetCard';
 import { GraphicFacePreview } from '../characters/GraphicFacePicker';
 import { formatTimecode } from '../timeline/timeGeometry';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { ExpressionToneControl } from './ExpressionToneControl';
 import { expressionAuthoringStore } from './expressionAuthoringStore';
 
@@ -33,7 +33,7 @@ export function ExpressionAtTimeControl({
   shot,
   layer,
 }: ExpressionAtTimeControlProps): React.JSX.Element | null {
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [error, setError] = useState('');
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;

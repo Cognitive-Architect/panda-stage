@@ -15,7 +15,7 @@ import {
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui/Button';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 
 interface CharacterVectorSkinControlProps {
   snapshot: EditorProjectSnapshot;
@@ -62,7 +62,7 @@ function CharacterVectorSkinForm(
   const placed = 'layer' in props ? props : undefined;
   const shotId = placed?.shot.id;
   const layerId = placed?.layer.id;
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const timeMs = placed ? resolveTimelineFrameTime(currentTimeMs, placed.shot.durationMs) : -1;
   const revision = snapshot.revision;
   const tree = resolveCharacterBoneTree(character);

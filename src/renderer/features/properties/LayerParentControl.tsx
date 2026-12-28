@@ -16,7 +16,7 @@ import {
 import { layerStore } from '../../stores/layerStore';
 import { Button, IconButton } from '../../ui/Button';
 import { InspectorNumericFields } from '../../ui/NumericField';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import './inspector-layer-details.css';
 
 const DETACH_OPTION_VALUE = '__detach__';
@@ -31,7 +31,7 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
   const [handoffTargetId, setHandoffTargetId] = useState('');
   const [handoffAttachmentKey, setHandoffAttachmentKey] = useState('');
   const [handoffDepthMode, setHandoffDepthMode] = useState<LayerParentKeyDepthMode>('preserve');
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const snappedTimeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const parentKeys = layer.parentKeys ?? [];
 

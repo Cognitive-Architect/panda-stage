@@ -1,6 +1,6 @@
 import { EnsembleRecipeControls } from './EnsembleRecipeControls';
 import { CreativeIntentEditor } from '../timeline/CreativeIntentEditor';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref, type UIEventHandler } from 'react';
 import { ArrowLeftToLine, ArrowRightToLine, Eye, EyeOff, Move, ScanFace, Vibrate, ZoomIn } from 'lucide-react';
 import {
@@ -55,7 +55,7 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
 }): React.JSX.Element {
   const workbench = useActionWorkbench();
   const [intentTarget, setIntentTarget] = useState<string | null>(null);
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const [catalogSelectionId, setCatalogSelectionId] = useState('');
   const [resourceKind, setResourceKind] = useState<'built-in'|'motion'|'segment'|'recipe'>('built-in');
   const [staggerMsInput, setStaggerMsInput] = useState<string | null>(null);

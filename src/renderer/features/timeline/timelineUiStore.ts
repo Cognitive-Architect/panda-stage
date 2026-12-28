@@ -211,6 +211,9 @@ export class TimelineUiStore {
   }
   private state: TimelineUiState = { ...INITIAL_STATE };
   private readonly listeners = new Set<Listener>();
+  private readonly timeListeners = new Set<Listener>();
+  private readonly settingsListeners = new Set<Listener>();
+  private settings: Omit<TimelineUiState, 'currentTimeMs'> = this.state;
   private readonly unsubscribeShot: () => void;
   private readonly unsubscribeEditingScope: () => void;
   private observedShotId: string | null = shotStore.getCurrentShotId();
@@ -241,8 +244,30 @@ export class TimelineUiStore {
     };
   };
 
+  readonly getCurrentTime = (): number => this.state.currentTimeMs;
+  readonly getSettings = () => this.settings;
+
+  readonly subscribeTime = (listener: Listener): (() => void) => {
+    this.timeListeners.add(listener);
+    return () => { this.timeListeners.delete(listener); };
+  };
+
+  readonly subscribeSettings = (listener: Listener): (() => void) => {
+    this.settingsListeners.add(listener);
+    return () => { this.settingsListeners.delete(listener); };
+  };
+
   private patch(next: Partial<TimelineUiState>): void {
-    this.state = { ...this.state, ...next };
+    const before = this.state;
+    this.state = { ...before, ...next };
+    const settingsChanged = (Object.keys(next) as (keyof TimelineUiState)[]).some(
+      key => key !== 'currentTimeMs' && !Object.is(next[key], before[key]),
+    );
+    if (settingsChanged) this.settings = this.state;
+    if (before.currentTimeMs !== this.state.currentTimeMs) {
+      for (const listener of this.timeListeners) listener();
+    }
+    if (settingsChanged) for (const listener of this.settingsListeners) listener();
     this.notify();
   }
 
@@ -659,6 +684,8 @@ export class TimelineUiStore {
     this.unsubscribeShot();
     this.unsubscribeEditingScope();
     this.listeners.clear();
+    this.timeListeners.clear();
+    this.settingsListeners.clear();
   }
 }
 
@@ -679,7 +706,15 @@ export function recallTimelineLayerGroup(durationMs: number) {
   return group;
 }
 
-/** React hook that subscribes to the Timeline UI store. */
+export function useTimelineCurrentTime(): number {
+  return useSyncExternalStore(timelineUiStore.subscribeTime, timelineUiStore.getCurrentTime, timelineUiStore.getCurrentTime);
+}
+
+export function useTimelineSettings(): Omit<TimelineUiState, 'currentTimeMs'> {
+  return useSyncExternalStore(timelineUiStore.subscribeSettings, timelineUiStore.getSettings, timelineUiStore.getSettings);
+}
+
+/** Mixed views need one consistent time + settings snapshot. */
 export function useTimelineUi(): TimelineUiState {
   return useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot, timelineUiStore.getSnapshot);
 }

@@ -6,7 +6,7 @@ import { setParticleEmitter } from '../../domain/services/ParticleEmitterService
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
-import { useTimelineUi } from '../features/timeline/timelineUiStore';
+import { useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
 import { Button } from '../ui';
 
 const numberFields = [
@@ -69,7 +69,7 @@ export function ParticleEmitterControls({ disabled = false }: { disabled?: boole
   const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getEditingSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const selectedId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId, selectionStore.getSelectedLayerId);
-  const { currentTimeMs } = useTimelineUi();
+  const currentTimeMs = useTimelineCurrentTime();
   const shot = snapshot?.project.shots.find(row => row.id === shotId);
   if (!snapshot || !shot) return null;
   const selected = shot.layers.find(row => row.id === selectedId && row.particleEmitter);
