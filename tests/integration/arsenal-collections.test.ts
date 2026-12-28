@@ -65,7 +65,14 @@ it('persists cross-root references and dynamic membership without duplicating ch
     expect((await run(b, { type: 'collection-read', id })).rows.map(row => row.card.id)).toEqual([first, second]);
     await shelf.setAgentPreview(path.join(a, 'part'), false);
     expect((await run(b, { type: 'collection-read', id })).rows.map(row => row.card.id)).toEqual([second]);
+    const directorRead = await shelf.run(b, { type: 'collection-read', id }, 'director');
+    expect(directorRead).toMatchObject({ rows: [{ card: { id: first } }, { card: { id: second } }] });
+    // A director can still explicitly maintain collections in that source.
+    expect(await shelf.run(a, { type: 'collection-add', id, membership: { mode: 'dynamic' } }, 'director'))
+      .toMatchObject({ selected: { id }, rows: [{ card: { id: first } }, { card: { id: second } }] });
+    await expect(run(a, { type: 'collection-add', id, membership: { mode: 'explicit', ids: [first] } })).rejects.toThrow();
     await shelf.setAgentPreview(path.join(a, 'part'), true);
+    expect((await run(b, { type: 'collection-read', id })).rows.map(row => row.card.id)).toEqual([first, second]);
     const alias = path.join(profile, 'alias');
     await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
     expect((await run(alias, { type: 'collections' })).collections).toEqual([]);

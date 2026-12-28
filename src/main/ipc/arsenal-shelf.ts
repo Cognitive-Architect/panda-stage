@@ -213,7 +213,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
     if (action.type === 'collections' || action.type === 'collection-create' || action.type === 'collection-add' || action.type === 'collection-read')
-      return runArsenalCollections(db, directory, action, file => mayPreview(file) && access.canOperateLexical(file, 2));
+      return runArsenalCollections(db, directory, action, file => source === 'director' || (mayPreview(file) && access.canOperateLexical(file, 2)));
     if (action.type === 'actor-work' || action.type === 'actor-work-bind' || action.type === 'actor-work-detach')
       return runActorWork(db, directory, action, file => source === 'director' ||
         (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select);
