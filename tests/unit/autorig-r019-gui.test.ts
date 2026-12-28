@@ -194,6 +194,72 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     expect(editorProjectStore.getSnapshot()!.project.characters[0]).toEqual(actor);
   });
 
+  it('shows the retained-motion hypothesis in the existing role editor and exposes the same read-only Agent plan', async () => {
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const base = buildSkinnedGuiProject();
+    const owner = base.characters[0] as AdaptivePartsCharacter;
+    const assetTemplate = base.assets[0];
+    if (assetTemplate?.kind !== 'image') throw Error('Expected image template');
+    const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    const assets: Project['assets'] = [];
+    const voices: Project['voiceProfiles'] = [];
+    const characters = [0,1,2].map(frame => {
+      const id = frame === 2 ? owner.id : randomUUID();
+      const voiceId = randomUUID();
+      voices.push({ ...base.voiceProfiles[0]!, id: voiceId, characterId: id });
+      const positions = [
+        { x: 26 + frame, y: 18, width: 11, height: 20 },
+        { x: 18 + frame, y: 22, width: 8, height: 5 },
+        { x: 36 + 7 * frame, y: 22, width: 8, height: 5 },
+        { x: 44 + 7 * frame, y: 22, width: 4, height: 4 },
+      ];
+      const parts = positions.map((bounds, index) => {
+        const assetId = randomUUID();
+        const digest = String(frame * 4 + index + 1).padStart(64, '0');
+        assets.push({ ...assetTemplate, id: assetId, relativePath: `assets/${assetId}.png`, sha256: digest, width: 64, height: 48 });
+        return {
+          partId: randomUUID(), assetId, displayName: ['躯干','前臂','前臂','左手'][index],
+          imageMapping: { sourceWidth: 64, sourceHeight: 48, crop: { x:0, y:0, width:64, height:48 }, exportScale:1 },
+          source: { kind:'source-instance', sourceId:`fla:${'a'.repeat(64)}:occ-${String(frame * 10 + index).padStart(24,'0')}`,
+            sourcePoseFrame:frame, effectiveFrame:frame, semanticReuseKey:String(index + 1).repeat(64),
+            semanticBounds:{ ...bounds, imageSha256:digest } },
+          restTransform:identity, sourceRestTransform:identity, visible:true, drawOrder:index,
+        };
+      });
+      return { ...owner, id, name: 'Source Pose ' + frame, defaultVoiceProfileId:voiceId, parts, bones:undefined, bindPose:undefined, bitmapSkins:undefined,
+        semanticSlotRoles:{ [parts[0]!.partId]:'torso', [parts[1]!.partId]:'lowerArm.L', [parts[2]!.partId]:'lowerArm.R' } };
+    });
+    const project = ProjectSchema.parse({ ...base, assets, characters, voiceProfiles:voices });
+    editorProjectStore.open('/tmp/r019-motion-role-test', project);
+    const snapshot = editorProjectStore.getSnapshot()!, shot = snapshot.project.shots[0]!, layer = shot.layers[0]!;
+    const actor = snapshot.project.characters[2] as AdaptivePartsCharacter;
+    const target = actor.parts[3]!;
+    container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);
+    act(() => root!.render(createElement(CharacterAutoRigControl, { snapshot, shot, layer })));
+    const select = container.querySelector<HTMLSelectElement>('[aria-label="选择待更正部件"]')!;
+    act(() => { select.value = target.partId; select.dispatchEvent(new Event('change', { bubbles:true })); });
+    const evidence = container.querySelector('[aria-label="原画运动用途线索"]')!;
+    expect(evidence.textContent).toContain('原画格 1、2、3');
+    expect(evidence.textContent).toContain('右手候选');
+    expect(evidence.textContent).toContain('仍需人工区分');
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const plan = await runDesktopAutoRigCommand({ name:'character.autorig.prepare', session,
+      operation:{ kind:'parts', characterId:actor.id } });
+    expect(plan).toMatchObject({ ok:true, data:{ plan:{ parts:expect.arrayContaining([expect.objectContaining({ partId:target.partId, slot:'hand.L',
+      motionEvidence:expect.objectContaining({ candidateSlot:'hand.R', sourceFrames:[0,1,2] }) })]) } } });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const role = container.querySelector<HTMLSelectElement>('[aria-label="更正拆件用途"]')!;
+    act(() => { role.value = 'hand.R'; role.dispatchEvent(new Event('change', { bubbles:true })); });
+    const corrected = editorProjectStore.getSnapshot()!.project.characters[2] as AdaptivePartsCharacter;
+    expect(corrected.semanticSlotRoles?.[target.partId]).toBe('hand.R');
+    expect(corrected.parts).toEqual(actor.parts);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.characters[2]).toEqual(actor);
+  });
+
   it('renders selectable bone/brush/topology tools (no arrow-nudge buttons) and commits a multi-point brush stroke in ONE Undo entry', () => {
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const project = buildSkinnedGuiProject();

@@ -1203,6 +1203,11 @@ export function CharacterAutoRigControl({
         </select></label>
         {roleSuggestion && <small>建议：{roleSuggestion.slot ? semanticSlotLabel(roleSuggestion.slot) : '待确认'}
           {roleSuggestion.candidates[0] ? ` · ${roleSuggestion.candidates[0].reason}` : ''}</small>}
+        {roleSuggestion?.motionEvidence && <small aria-label="原画运动用途线索">
+          {roleSuggestion.motionEvidence.sourceFrames && `原画格 ${roleSuggestion.motionEvidence.sourceFrames.map(frame => frame + 1).join('、')} · `}
+          {roleSuggestion.motionEvidence.candidateSlot && `${semanticSlotLabel(roleSuggestion.motionEvidence.candidateSlot)}候选 · `}
+          {roleSuggestion.motionEvidence.reason}
+        </small>}
         {rolePart.source.kind === 'source-instance' && rolePart.source.semanticBounds && <small>
           原画格 {rolePart.source.sourcePoseFrame + 1} · 可见原画位置 {rolePart.source.semanticBounds.x}, {rolePart.source.semanticBounds.y}
         </small>}
