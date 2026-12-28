@@ -115,7 +115,28 @@ it('resolves folders in raw scene frames and isolates malformed mask relationshi
     expect(result.displayList.layers.map(({ name }) => name)).toEqual(['Ordinary content', 'Clipped']);
     expect(result.displayList.layers[1]?.children[0]).toMatchObject({ clipPaths: [{ shapes: [expect.any(Object)] }] });
     expect(result.displayList.maskDiagnostics).toHaveLength(2);
+    expect(result.displayList.sourceLayerEvidence?.rows).toEqual(expect.arrayContaining([
+      { kind: 'mask-dependency-skipped', layerIndex: 4, layerName: 'Cyclic content', startFrame: 0, endFrameExclusive: 1 },
+      { kind: 'mask-dependency-skipped', layerIndex: 5, layerName: 'Missing mask', startFrame: 0, endFrameExclusive: 1 },
+    ]));
   }
+});
+
+it('does not mislabel a nested failed mask as a direct source layer at the same index', () => {
+  const nested = graphic('Nested', [
+    '<DOMLayer name="Target" layerType="masked" parentLayerIndex="99"><frames>' +
+    frame(0, bitmap('missing')) + '</frames></DOMLayer>',
+  ]);
+  const source = adaptFlaXflDisplaySource('<DOMDocument><timelines>' +
+    timeline('Scene', [layer('Target', frame(0, symbol('Nested'))), layer('Healthy', frame(0, bitmap('healthy')))]) +
+    '</timelines></DOMDocument>', [{name:'LIBRARY/Nested.xml', xml:nested}]);
+  if (!source.ok) throw Error(source.message);
+  const scene = source.source.sceneTimelines[0]!;
+  const result = resolveFlaDisplayList({ root:{kind:'scene',name:scene.name,frameContext:scene.frameContext}, symbols:source.source.symbols });
+  if (!result.ok) throw Error(result.message);
+  expect(result.displayList.maskDiagnostics?.join()).toContain('Target');
+  expect(result.displayList.sourceLayerEvidence?.rows ?? []).toEqual([]);
+  expect(result.displayList.layers.map(row => row.name)).toContain('Healthy');
 });
 
 it.each(['visible', 'isVisible'])('inherits Folder %s in both raw Scene and Graphic frames', (attribute) => {
@@ -201,6 +222,13 @@ describe('baked IK display sampling', () => {
       expect(sampled).toMatchObject({ ok: true, value: { layers: [
         { name: 'healthy' }, { name: 'armature', elements: [], skippedIkPoseReason: expect.stringContaining('骨架') },
       ] } });
+      if (!sampled.ok) throw Error(sampled.message);
+      const resolved = resolveFlaDisplayList({root: {kind:'scene', name:scene.name, frameContext:sampled.value}, symbols:adapted.source.symbols});
+      if (!resolved.ok) throw Error(resolved.message);
+      expect(resolved.displayList.sourceLayerEvidence).toEqual({rows:[{
+        kind:'ik-pose-skipped', layerIndex:0, layerName:'armature', startFrame:3, endFrameExclusive:4,
+      }], omitted:0});
+      expect(resolved.displayList.layers.map(row => row.name)).toEqual(['healthy']);
       expect(adapted.source.sceneTimelines[1]?.frameContext.layers[0]?.elements).toHaveLength(1);
     },
   );

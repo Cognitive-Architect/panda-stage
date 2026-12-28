@@ -1,4 +1,4 @@
-import type { FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
+import { FLA_SOURCE_LAYER_EVIDENCE_FRAME_LIMIT, type FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
 import type { FlaSupportedBlendMode } from '../../shared/fla-blend-mode';
@@ -82,6 +82,8 @@ export function isValidFlaDisplayListRgbTransform(transform: FlaDisplayListRgbTr
 
 export interface FlaDisplayListLayer {
   readonly name: string;
+  /** Authored DOMLayer index, before any painter-order or camera-depth sorting. */
+  readonly sourceLayerIndex?: number;
   readonly stageProjection?: FlaDisplayListMatrix;
   readonly incompatibleStageMask?: boolean;
   readonly visible: boolean;
@@ -360,6 +362,7 @@ interface ResolveContext {
   visitedNodeCount: number;
   resolvedNodeCount: number;
   readonly maskDiagnostics: Set<string>;
+  readonly sourceLayerEvidence: FlaGraphicSourceLayerEvidence;
   readonly projectionDiagnostics: Set<string>;
   maskFailureCount: number;
   readonly ikPoseDiagnostics: Set<string>;
@@ -592,6 +595,20 @@ function resolveLayers(
     return result;
   };
 
+  // A nested source timeline's index is not a root layer address. Never
+  // attribute nested skips to the enclosing layer just because names match.
+  const recordDirectSkip = (layer: FlaDisplayListLayer, kind: 'mask-dependency-skipped' | 'ik-pose-skipped') => {
+    if (nestingDepth !== 0 || frameContext !== context.input.root.frameContext ||
+        layer.sourceLayerIndex === undefined || !Number.isSafeInteger(layer.sourceLayerIndex) || layer.sourceLayerIndex < 0) return;
+    const evidence = context.sourceLayerEvidence;
+    if (evidence.rows.length >= FLA_SOURCE_LAYER_EVIDENCE_FRAME_LIMIT) {
+      evidence.omitted++;
+      return;
+    }
+    evidence.rows.push({ kind, layerIndex: layer.sourceLayerIndex,
+      layerName: (layer.name.trim() || `Layer ${layer.sourceLayerIndex + 1}`).slice(0, 500),
+      startFrame: frameContext.frameIndex, endFrameExclusive: frameContext.frameIndex + 1 });
+  };
   const layers: FlaResolvedDisplayLayer[] = [];
   for (let layerIndex = 0; layerIndex < frameContext.layers.length; layerIndex += 1) {
     const layer = frameContext.layers[layerIndex];
@@ -602,6 +619,7 @@ function resolveLayers(
     if (layer.maskLayerId) continue;
     if (!layer.visible) continue;
     if (layer.skippedIkPoseReason) {
+      recordDirectSkip(layer, 'ik-pose-skipped');
       context.ikPoseFailureCount += 1;
       if (context.ikPoseDiagnostics.size < 32) {
         context.ikPoseDiagnostics.add(`${layer.name}：${layer.skippedIkPoseReason}`.slice(0, 500));
@@ -623,6 +641,7 @@ function resolveLayers(
     }
     if (mask && !mask.ok) {
       if (mask.code === 'MAX_RESOLVED_NODES_EXCEEDED') return mask;
+      recordDirectSkip(layer, 'mask-dependency-skipped');
       context.maskFailureCount += 1;
       if (context.maskDiagnostics.size < 32) {
         context.maskDiagnostics.add(`${layer.name}: ${mask.message} (${mask.sourcePath})`.slice(0, 500));
@@ -1008,6 +1027,9 @@ export function resolveFlaDisplayList(
     visitedNodeCount: 0,
     resolvedNodeCount: 0,
     maskDiagnostics: new Set(),
+    // Keep the caller's immutable sampled context independent of resolver output.
+    sourceLayerEvidence: { rows: [...(input.root.frameContext.sourceLayerEvidence?.rows ?? [])],
+      omitted: input.root.frameContext.sourceLayerEvidence?.omitted ?? 0 },
     projectionDiagnostics: new Set(input.root.frameContext.projectionDiagnostics),
     maskFailureCount: 0,
     ikPoseDiagnostics: new Set(),
@@ -1031,7 +1053,7 @@ export function resolveFlaDisplayList(
       layers: layers.layers,
       resolvedNodeCount: context.resolvedNodeCount,
       ...(context.projectionDiagnostics.size ? { projectionDiagnostics: [...context.projectionDiagnostics] } : {}),
-      ...(input.root.frameContext.sourceLayerEvidence ? { sourceLayerEvidence: input.root.frameContext.sourceLayerEvidence } : {}),
+      ...(context.sourceLayerEvidence.rows.length || context.sourceLayerEvidence.omitted ? { sourceLayerEvidence: context.sourceLayerEvidence } : {}),
       ...(context.maskDiagnostics.size ? { maskDiagnostics: [...context.maskDiagnostics] } : {}),
       ...(context.ikPoseDiagnostics.size ? { ikPoseDiagnostics: [...context.ikPoseDiagnostics] } : {}),
     },

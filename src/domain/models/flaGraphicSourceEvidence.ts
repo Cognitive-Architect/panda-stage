@@ -9,9 +9,11 @@ const LayerRange = {
 };
 export const FlaGraphicSourceLayerRowSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('authored-hidden'), ...LayerRange, reason: z.enum(['layer-flag', 'ancestor-folder']) }),
+  z.strictObject({ kind: z.literal('mask-dependency-skipped'), ...LayerRange }),
+  z.strictObject({ kind: z.literal('ik-pose-skipped'), ...LayerRange }),
   z.strictObject({ kind: z.literal('shape-tween-held-start'), ...LayerRange,
     sourceSpanStart: Frame, sourceSpanEndExclusive: Frame, fallbackFrame: Frame }),
-]).refine(row => row.startFrame < row.endFrameExclusive && (row.kind === 'authored-hidden' ||
+]).refine(row => row.startFrame < row.endFrameExclusive && (row.kind !== 'shape-tween-held-start' ||
   (row.fallbackFrame === row.sourceSpanStart && row.sourceSpanStart < row.startFrame &&
     row.endFrameExclusive <= row.sourceSpanEndExclusive)), 'Expected the actual sampled source interval.');
 export type FlaGraphicSourceLayerRow = z.infer<typeof FlaGraphicSourceLayerRowSchema>;

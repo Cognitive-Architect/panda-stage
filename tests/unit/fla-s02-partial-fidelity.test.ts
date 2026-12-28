@@ -861,3 +861,79 @@ it('retains direct authored-hidden and local held-start Shape Tween evidence thr
     expect(recovered.structure).toEqual(saved.structure);
   } finally { ctx.cleanup(); }
 });
+
+
+it('records the exact first and last direct source frames skipped by a failing mask dependency without claiming pixel parity', async () => {
+  const rect = (color: string) => makeRectShapeXml(color, 0, 0, 30, 30);
+  const frame = (index: number, duration: number, content: string) =>
+    '<DOMFrame index="' + index + '" duration="' + duration + '"><elements>' + content + '</elements></DOMFrame>';
+  const symbol = '<DOMSymbolItem name="MaskEvidence" symbolType="graphic"><timeline><DOMTimeline name="MaskEvidence"><layers>' +
+    '<DOMLayer name="Mask" layerType="mask"><frames>' + frame(0, 1, rect('#000000')) +
+    frame(1, 2, '<DOMSymbolInstance libraryItemName="MissingWindow" symbolType="graphic"/>') +
+    frame(3, 1, rect('#000000')) +
+    frame(4, 2, '<DOMSymbolInstance libraryItemName="MissingWindow" symbolType="graphic"/>') +
+    frame(6, 1, rect('#000000')) + '</frames></DOMLayer>' +
+    '<DOMLayer name="Masked ink" layerType="masked" parentLayerIndex="0"><frames>' +
+    frame(0, 7, rect('#ffaa00')) + '</frames></DOMLayer>' +
+    '<DOMLayer name="Healthy"><frames>' + frame(0, 7, makeRectShapeXml('#00ff00', 60, 0, 30, 30)) +
+    '</frames></DOMLayer>' +
+    '<DOMLayer name="Masked ink" visible="false"><frames>' + frame(0, 7, rect('#ff00ff')) +
+    '</frames></DOMLayer>' +
+    '</layers></DOMTimeline></timeline></DOMSymbolItem>';
+  const doc = '<DOMDocument width="300" height="200" frameRate="24"><symbols><Include href="MaskEvidence.xml"/></symbols>' +
+    '<timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="Main"><frames><DOMFrame index="0"><elements>' +
+    '<DOMSymbolInstance libraryItemName="MaskEvidence" symbolType="graphic" loop="single frame" firstFrame="0"/>' +
+    '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>';
+  const ctx = await setupCommitPipeline(await buildFlaBytes(doc, [{ name: 'LIBRARY/MaskEvidence.xml', xml: symbol }]));
+  try {
+    const result = await ctx.commitUnit(0);
+    if (!result.ok) throw Error(result.error.message);
+    const definition = result.project.animations.find((row): row is FlaGraphicDefinition =>
+      'kind' in row && row.kind === 'fla-graphic' && row.id === result.animationId)!;
+    expect(definition.sourceLayerEvidence).toMatchObject({ rows: [
+      { kind: 'authored-hidden', layerIndex: 3, layerName: 'Masked ink', startFrame: 0, endFrameExclusive: 7 },
+      { kind: 'mask-dependency-skipped', layerIndex: 1, layerName: 'Masked ink', startFrame: 1, endFrameExclusive: 3 },
+      { kind: 'mask-dependency-skipped', layerIndex: 1, layerName: 'Masked ink', startFrame: 4, endFrameExclusive: 6 },
+    ], omitted: 0 });
+    const readFrame = async (ordinal: number) => {
+      const asset = result.project.assets.find(row => row.id === definition.frames[ordinal]!.assetId)!;
+      return fs.readFile(path.join(ctx.projectRoot, asset.relativePath), 'utf8');
+    };
+    for (const ordinal of [0, 1, 2, 3, 4, 5, 6]) {
+      const svg = await readFrame(ordinal);
+      expect(svg).toContain('#00ff00');
+      expect(svg).not.toContain('#ff00ff');
+      if (ordinal === 0 || ordinal === 3 || ordinal === 6) expect(svg).toContain('#ffaa00');
+      else expect(svg).not.toContain('#ffaa00');
+    }
+    const reopened = await ctx.projectService.open(ctx.projectRoot);
+    expect(reopened.project.animations.find(row => row.id === definition.id)).toMatchObject({
+      sourceLayerEvidence: definition.sourceLayerEvidence,
+    });
+    // An explicitly corrected original is a new source, never a silent write
+    // to the old import. Compare at the exact previously failing source time.
+    const correctedXml = symbol.replaceAll(
+      '<DOMSymbolInstance libraryItemName="MissingWindow" symbolType="graphic"/>', rect('#000000'));
+    const corrected = await setupCommitPipeline(await buildFlaBytes(doc,
+      [{name:'LIBRARY/MaskEvidence.xml', xml:correctedXml}]));
+    try {
+      const repair = await corrected.commitUnit(0);
+      if (!repair.ok) throw Error(repair.error.message);
+      const newDefinition = repair.project.animations.find((row): row is FlaGraphicDefinition =>
+        'kind' in row && row.kind === 'fla-graphic' && row.id === repair.animationId)!;
+      expect(newDefinition.source.sha256).not.toBe(definition.source.sha256);
+      expect(newDefinition.sourceLayerEvidence?.rows).toMatchObject([
+        {kind:'authored-hidden', layerIndex:3, startFrame:0, endFrameExclusive:7},
+      ]);
+      for (const oldFrame of [1, 4]) {
+        const newFrame = newDefinition.frames.find(row => row.sourceFrameIndex === oldFrame)!;
+        const asset = repair.project.assets.find(row => row.id === newFrame.assetId)!;
+        const correctedSvg = await fs.readFile(path.join(corrected.projectRoot, asset.relativePath), 'utf8');
+        expect(correctedSvg).toContain('#ffaa00');
+        expect(correctedSvg).toContain('#00ff00');
+        expect(correctedSvg).not.toContain('#ff00ff');
+        expect(await readFrame(oldFrame)).not.toContain('#ffaa00'); // original unchanged
+      }
+    } finally { corrected.cleanup(); }
+  } finally { ctx.cleanup(); }
+});
