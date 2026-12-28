@@ -40,8 +40,14 @@ it('passes the inspected frame between agent and director, preserves separate fe
     await db.run(root, keep, 'agent', selection);
     await expect(db.run(other, { type: 'edit', id, change: { decision: 'exclude' } }, 'director')).rejects.toThrow();
     expect(await db.run(other, list, 'director')).toMatchObject({ items: [] });
+    await db.setAgentPreview(root, false);
     db.close();
     db = createArsenalShelf(profile, thumbnail);
+    expect(await db.run(root, list, 'agent')).toMatchObject({ agentPreview: 'blocked' });
+    await expect(db.run(root, { type: 'cover', id }, 'agent')).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    expect(await db.run(root, { type: 'cover', id }, 'director')).toMatchObject({ kind: 'thumbnail' });
+    await db.setAgentPreview(root, true);
+    expect(await db.run(root, { type: 'cover', id }, 'agent')).toMatchObject({ kind: 'thumbnail' });
     expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ id, decision: 'locked', note: '第二场',
       favorite: true, approved: false }] });
     expect(await db.run(root, { type: 'cover', id }, 'director')).toEqual({ kind: 'thumbnail', pngBase64: 'AAAA' });

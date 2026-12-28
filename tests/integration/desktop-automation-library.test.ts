@@ -10,6 +10,7 @@ import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 
 const exec = promisify(execFile);
@@ -47,8 +48,9 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   ]);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const cli = path.resolve('scripts/panda-live.cjs');
+  const libraryShelf = createArsenalShelf(dir);
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
-    userData: dir, cliFile: cli, appVersion: '0.1.0',
+    userData: dir, cliFile: cli, appVersion: '0.1.0', libraryShelf,
     thumbnailGenerator: new FFmpegThumbnailGenerator(ffmpegPath),
   });
   try {
@@ -111,6 +113,40 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     expect(await readFile(delivered.imagePath)).toEqual(png);
     expect(await readFile(path.join(b, '走路 02.png'))).toEqual(image);
     expect(await readFile(file)).toEqual(source);
+    await libraryShelf.setAgentPreview(b, false);
+    expect(await run('library.search', { roots: [b], search: '走路', extensions: ['png'] })).toMatchObject({
+      data: { candidates: [{ relativePath: '走路 02.png' }] } });
+    const privateImage = { root: b, relativePath: '走路 02.png' };
+    // A policy change while decoding must also protect images already generated.
+    const generate = async (_input: string, output: string) => {
+      await writeFile(output, png);
+      await libraryShelf.setAgentPreview(b, false);
+    };
+    await libraryShelf.setAgentPreview(b, true);
+    const late = await previewDesktopLibrary({ name: 'library.preview', candidates: [privateImage] },
+      { generate }, new AbortController().signal, undefined, undefined, undefined, libraryShelf.mayPreview);
+    expect(late).toMatchObject({ ok: true, data: { results: [{ reason: 'AGENT_PREVIEW_DISABLED' }] } });
+    expect(JSON.stringify(late)).not.toContain('pngBase64');
+    await writeFile(path.join(a, '公开.png'), image);
+    const mixed = await run('library.preview', { candidates: [privateImage, { root: a, relativePath: '公开.png' },
+      { root: dir, relativePath: '素材 乙/走路 02.png' }] });
+    expect(mixed.data.results).toMatchObject([{ status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' },
+      { status: 'ready', pngBase64: expect.any(String) }, { reason: 'AGENT_PREVIEW_DISABLED' }]);
+    expect(mixed.data.results[0]).not.toHaveProperty('pngBase64');
+    const nested = path.join(b, '下级');
+    await mkdir(nested);
+    expect(await libraryShelf.run(nested, { type: 'list' }, 'director')).toMatchObject({ agentPreview: 'inherited' });
+    await expect(libraryShelf.setAgentPreview(nested, true)).rejects.toThrow('上级');
+    expect(libraryShelf.mayTransferCovers(dir)).toBe(false);
+    expect(libraryShelf.mayTransferCovers(a)).toBe(true);
+    const denied = { stdout: expect.stringContaining('AGENT_PREVIEW_DISABLED') };
+    await expect(run('library.visual', { roots: [a], references: [privateImage] })).rejects.toMatchObject(denied);
+    await expect(run('fla.inspect.start', { sourcePath: path.join(b, '走路 01.FLA') })).rejects.toMatchObject(denied);
+    expect(await run('library.shelf', { root: b, action: { type: 'list' } })).toMatchObject({ data: { agentPreview: 'blocked' } });
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root: b,
+      action: { type: 'agent-preview', allowed: true } }).success).toBe(false);
+    await libraryShelf.setAgentPreview(b, true);
+    expect(await run('library.preview', { candidates: [privateImage] })).toMatchObject({ data: { results: [{ status: 'ready' }] } });
     // A warm directory index must not hide a rename, including normalized search.
     await rename(file, path.join(a, '子目录', '新 café.FLA'));
     expect(await run('library.search', { roots: [a], search: '子目录/新 CAFE\u0301' })).toMatchObject({

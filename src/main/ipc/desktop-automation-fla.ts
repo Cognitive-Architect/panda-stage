@@ -319,6 +319,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     await rendered.done;
   }
   return {
+    sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
     start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection): DesktopAutomationResult {
       if ([...jobs.values()].some(job => !job.settled)) {
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };

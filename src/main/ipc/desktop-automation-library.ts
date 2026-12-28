@@ -441,7 +441,8 @@ export async function searchDesktopLibrary(
   }
 }
 
-export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean | 'relocate', hashes: HashService, signal: AbortSignal) {
+export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean | 'relocate', hashes: HashService, signal: AbortSignal,
+  mayPreview?: (source: string) => boolean) {
   const parts = candidate.relativePath.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
     return { reason: 'INVALID_RELATIVE_PATH' } as const;
@@ -455,6 +456,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
     }
   }
   source = await realpath(source);
+  if (mayPreview && !mayPreview(source)) return { reason: 'AGENT_PREVIEW_DISABLED' } as const;
   const before = await lstat(source, { bigint: true });
   if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
   const { kind: fileKind, mime, extension } = identifyLibrarySource(source);
@@ -504,8 +506,9 @@ async function matchesLibraryVersion(source: string, version: string, signal: Ab
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
   start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }) => DesktopAutomationResult,
+  mayPreview?: (source: string) => boolean,
 ): Promise<DesktopAutomationResult> {
-  const resolved = await resolveLibrarySource(command, true, new HashService(), signal);
+  const resolved = await resolveLibrarySource(command, true, new HashService(), signal, mayPreview);
   signal.throwIfAborted();
   if (resolved.reason || resolved.kind !== 'fla') {
     return { ok: false, code: 'INVALID_REQUEST', message: resolved.reason ?? 'Expected an FLA candidate.' };
@@ -516,6 +519,7 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   signal.throwIfAborted();
   const { sourceTimelineIndex } = command;
   const libraryItemName = command.libraryItemName ?? '第 ' + (sourceTimelineIndex! + 1) + ' 场';
+  if (mayPreview && !mayPreview(resolved.source)) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
   return start(resolved.source, resolved.selectedVersion, {
     code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
     ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex,
@@ -673,7 +677,8 @@ function previewLevels(row: {
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
-  video?: LibraryVideoReader): Promise<DesktopAutomationResult> {
+  video?: LibraryVideoReader, mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  const checkedSources: string[] = [];
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
   const results = [];
@@ -682,12 +687,13 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     for (const candidate of command.candidates) {
       signal.throwIfAborted();
       try {
-        const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal);
+        const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal, mayPreview);
         if (resolved.reason) {
           results.push({ ...candidate, status: 'unavailable', reason: resolved.reason });
           continue;
         }
         const { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage } = resolved;
+        checkedSources[results.length] = source;
         const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
@@ -911,7 +917,16 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });
       }
     }
-    return { ok: true, data: { results: results.map(row => ({ ...row, levels: previewLevels(row) })) } };
+    // Recheck the whole page when the last decoder finishes. A director can
+    // disable previews while another item in this request is still rendering.
+    return { ok: true, data: { results: results.map((row, i) => {
+      const source = checkedSources[i];
+      if (source && mayPreview && !mayPreview(source)) {
+        const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
+        return { ...denied, levels: previewLevels(denied) };
+      }
+      return { ...row, levels: previewLevels(row) };
+    }) } };
   } finally {
     if (scratch) await rm(scratch, { force: true, recursive: true });
   }

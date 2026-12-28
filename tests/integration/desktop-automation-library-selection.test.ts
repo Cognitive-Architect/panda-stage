@@ -312,7 +312,12 @@ it('carries the full library path from stage search through inspection to an ind
     expect(JSON.parse(invalidPreview.stdout)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
     expect(preview.actions.sequence).toBeUndefined();
     expect(await jobs.verifyLibrarySource(jobId)).toBe(true);
+    await shelf.setAgentPreview(dir, false);
+    await expect(run('library.inspect.status', { jobId })).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    await expect(run('fla.inspect.parts.status', { jobId, previewId: pieces.data.previewId })).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    await expect(run(next.name, next.params)).rejects.toThrow('AGENT_PREVIEW_DISABLED');
     const release = await run('library.inspect.cancel', { jobId });
+    await shelf.setAgentPreview(dir, true);
     expect(release.data.status).toBe('cancelled');
     expect((await run('library.inspect.status', { jobId })).data.status).toBe('cancelled');
     for (const [overrides, code] of [

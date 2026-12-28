@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
-import { ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
+import { Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
@@ -37,6 +37,9 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
   const ticket = useRef(0);
   const [offline, setOffline] = useState(false);
+  const [preview, setPreview] = useState<'allowed' | 'blocked' | 'inherited'>();
+  const previewLabel = preview === 'allowed' ? '关闭此目录的助手预览'
+    : preview === 'blocked' ? '允许助手预览此目录' : '上级目录已关闭助手预览';
   const [transfer, setTransfer] = useState(false);
   const motion = useArsenalMotion(invoke, busy || locked || offline || transfer);
   useEffect(() => motion.stop, [motion.stop, pair, query, items]);
@@ -49,6 +52,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim() } : {}) } });
       if (ticket.current !== id || response?.kind !== 'shelf') return;
       setOffline(!!response.offline);
+      if (!offset) setPreview(response.agentPreview);
       if (response.filters) setFilters(response.filters);
       if (response.actors) setActors(response.actors);
       setItems(old => offset ? [...old, ...response.items] : response.items);
@@ -96,6 +100,20 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       }
     } catch (e) { setError(e instanceof Error ? e.message : '未能保存本次修改。'); }
     finally { setBusy(false); }
+  }
+
+  async function togglePreview() {
+    const id = ++ticket.current;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await invoke({ kind: 'agent-preview', allowed: preview === 'blocked' });
+      if (ticket.current !== id) return;
+      if (response?.kind !== 'shelf' || !response.agentPreview) throw Error('助手预览设置未保存。');
+      setPreview(response.agentPreview);
+    } catch (e) {
+      if (ticket.current === id) setError(e instanceof Error ? e.message : '助手预览设置未保存。');
+    } finally { if (ticket.current === id) setBusy(false); }
   }
 
   async function saveFilter() {
@@ -161,6 +179,9 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       {!!query.trim() && <IconButton aria-label={saved ? '移除智能集合' : '保存智能集合'}
         title={saved ? '移除智能集合' : '保存智能集合'} variant="secondary" disabled={busy}
         icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}
+      {preview && <IconButton aria-label={previewLabel} title={previewLabel} variant="secondary"
+        disabled={busy || locked || offline || preview === 'inherited'}
+        icon={preview === 'allowed' ? <Eye size={16} /> : <EyeOff size={16} />} onClick={() => void togglePreview()} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
       {libraryToken && <IconButton aria-label="备份与迁移" title="备份与迁移" variant="secondary" disabled={busy || locked}

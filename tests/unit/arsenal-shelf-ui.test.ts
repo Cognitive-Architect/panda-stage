@@ -46,6 +46,7 @@ it('aligns visible feet despite transparent margins and preserves ratios in orig
 it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   let filters: ArsenalFilter[] = [];
+  let agentPreview: 'allowed' | 'blocked' = 'allowed';
   const cards: ArsenalCard[] = ['侠客', '女侠'].map((libraryItemName, index) => ({
     id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
     frameIndex: 0, frameCount: 1, originalSize: { width: 150, height: 250 }, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
@@ -54,6 +55,10 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   cards[1] = { ...cards[1]!, approved: true };
   expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
   const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'agent-preview') {
+      agentPreview = op.allowed ? 'allowed' : 'blocked';
+      return { kind: 'shelf' as const, items: [], next: null, agentPreview };
+    }
     if (op.kind !== 'shelf') return null;
     const action = op.action;
     if (action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
@@ -64,7 +69,7 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
       const row = cards.findIndex(card => card.id === edit.id);
       cards[row] = { ...cards[row]!, ...edit.change };
     }
-    return { kind: 'shelf' as const, items: [...cards], next: null, filters: [...filters] };
+    return { kind: 'shelf' as const, items: [...cards], next: null, agentPreview, filters: [...filters] };
   });
   function Host() {
     const [query, onQuery] = useState('侠');
@@ -81,6 +86,12 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('助手推荐');
     expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('认可人未知');
     expect(el.querySelector('[aria-label="认可候选"]')?.getAttribute('aria-pressed')).toBe('false');
+    await click('关闭此目录的助手预览');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-preview', allowed: false });
+    await click('刷新选集');
+    expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('侠客');
+    await click('允许助手预览此目录');
+    expect(agentPreview).toBe('allowed');
     await click('保存智能集合');
     expect(filters).toMatchObject([{ query: '侠', group: 'active' }]);
     await click('加入对比'); await click('加入对比', 1);

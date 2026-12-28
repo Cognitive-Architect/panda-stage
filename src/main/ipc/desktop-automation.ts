@@ -1847,7 +1847,15 @@ export async function startDesktopAutomation(options: {
         try { return await work(); }
         finally { rehearsalPhasesMs[phase] = performance.now() - started; }
       };
+      // Look up the actual inspected source, including jobs started before a
+      // director changed access. Cancellation remains available at all times.
+      const inspectSource = command.name === 'fla.inspect.start' ? command.sourcePath
+        : (command.name.startsWith('fla.inspect.') || command.name.startsWith('library.inspect.')) &&
+          !command.name.endsWith('.cancel') && 'jobId' in command && typeof command.jobId === 'string'
+          ? options.flaInspection?.sourceForJob(command.jobId) : undefined;
+      const previewDisabled = () => failure('UNAVAILABLE', 'AGENT_PREVIEW_DISABLED');
       const reply = (result: DesktopAutomationResult) => {
+        if (result.ok && inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) result = previewDisabled();
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (!stream) {
@@ -1871,6 +1879,10 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      if (inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) {
+        reply(previewDisabled());
+        return;
+      }
       if (command.name === 'rehearsal') {
         const action = command.action;
         if (action.kind === 'occurrence-sound-ack') {
@@ -1932,6 +1944,11 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.shelf') {
         const jobs = options.flaInspection;
         const { action } = command;
+        if ((action.type === 'relocate' || action.type === 'backup') && action.apply &&
+            !libraryShelf.mayTransferCovers(command.root)) {
+          reply(previewDisabled());
+          return;
+        }
         const transfer = action.type === 'relocate' || action.type === 'backup' || action.type === 'restore';
         const control = new AbortController();
         const stop = () => control.abort();
@@ -1982,9 +1999,9 @@ export async function startDesktopAutomation(options: {
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
           : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
-          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
-          : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo);
+          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf.mayPreview)
+          : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {

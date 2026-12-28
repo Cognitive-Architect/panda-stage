@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { ArsenalCardSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
@@ -74,6 +74,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
           image BLOB NOT NULL, UNIQUE(root,identity)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS agent_preview_blocks (root TEXT PRIMARY KEY) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -85,6 +86,40 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       handle = db;
       return db;
     } catch (e) { db.close(); throw e; }
+  }
+
+  // Local director settings stay outside portable cards and backups. Roots are
+  // canonical; a nested directory cannot grant access denied by its parent.
+  function previewBlocks() {
+    if (!handle && !lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false })) return [];
+    return database().prepare('SELECT root FROM agent_preview_blocks').all().map(row => String(row.root));
+  }
+  function previewAccess(file: string) {
+    const blocked = previewBlocks();
+    if (blocked.some(root => isLibraryDescendant(root, file))) return 'inherited' as const;
+    return blocked.some(root => !path.relative(root, file)) ? 'blocked' as const : 'allowed' as const;
+  }
+  function mayPreview(file: string) {
+    try { return previewAccess(file) === 'allowed'; }
+    catch { return false; }
+  }
+  async function setAgentPreview(directory: string, allowed: boolean) {
+    const root = await openLibraryRoot(directory);
+    if (previewAccess(root) === 'inherited') throw new ShelfNotice('请在上级素材目录调整助手预览。');
+    const db = database();
+    db.prepare(allowed ? 'DELETE FROM agent_preview_blocks WHERE root=?'
+      : 'INSERT OR IGNORE INTO agent_preview_blocks(root) VALUES(?)').run(root);
+    return previewAccess(root);
+  }
+  function mayPreviewPath(input: string, includeDescendants = false) {
+    try {
+      const blocks = previewBlocks();
+      if (!blocks.length) return true;
+      let file = path.resolve(input);
+      try { file = realpathSync.native(file); } catch { /* Check the stored path when offline. */ }
+      return !blocks.some(root => !path.relative(root, file) || isLibraryDescendant(root, file)
+        || (includeDescendants && isLibraryDescendant(file, root)));
+    } catch { return false; }
   }
 
   function actors(root: string) {
@@ -144,7 +179,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       const names = new Map<string, number>();
       if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
-        ...(offset ? {} : { filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
+        ...(offset ? {} : { agentPreview: previewAccess(root), filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
     }
     if (action.type === 'actor-impact') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
@@ -200,7 +235,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       return { kind: 'shelf', items: [updated], next: null };
     }
     if (action.type === 'cover') {
-      const row = db.prepare('SELECT image FROM choices WHERE root=? AND id=?').get(root, action.id);
+      const row = db.prepare('SELECT card,image FROM choices WHERE root=? AND id=?').get(root, action.id);
+      if (source === 'agent' && row) {
+        const { candidate } = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+        if (!mayPreview(path.join(root, candidate.relativePath))) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
+      }
       if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
       return { kind: 'thumbnail', pngBase64: Buffer.from(row.image).toString('base64') };
     }
@@ -277,5 +316,6 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
   }
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
     transferShelf(database(), root, action, signal);
-  return { run, actors, transfer, close() { handle?.close(); handle = undefined; } };
+  return { run, actors, transfer, mayPreview, setAgentPreview, mayPreviewPath,
+    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { handle?.close(); handle = undefined; } };
 }
