@@ -1,3 +1,4 @@
+import { refineLocalCues } from '../../src/main/services/local-forced-alignment';
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
@@ -7,6 +8,21 @@ import { LocalDialogueRecognition, parseLocalRecognition } from '../../src/main/
 import { localDialogueCues } from '../../src/shared/local-dialogue-timing';
 
 describe('local dialogue recognition boundaries', () => {
+  it('keeps forced alignment on the source clock and rejects partial, unknown or broken intervals', () => {
+    const cue = { text: '继续', startMs: 1200, endMs: 1850 };
+    const grid = ['name = "words"', 'xmin = 0', 'xmax = 1.0000', 'intervals: size = 4',
+      'intervals [1]:', 'xmin = 0.0000', 'xmax = 0.2300', 'text = ""',
+      'intervals [2]:', 'xmin = 0.2300', 'xmax = 0.4500', 'text = "继"',
+      'intervals [3]:', 'xmin = 0.4500', 'xmax = 0.8100', 'text = "续"',
+      'intervals [4]:', 'xmin = 0.8100', 'xmax = 1.0000', 'text = ""'].join('\r\n');
+    const read = (value: string) => refineLocalCues(value, [cue], 1000, 2000);
+    expect(read(grid)).toEqual([{ text: '继续', startMs: 1230, endMs: 1810 }]);
+    expect(read(grid.replace('续', '<unk>'))).toBeUndefined();
+    expect(read(grid.replace('0.8100', '0.9900'))).toBeUndefined();
+    expect(read(grid.split('intervals [4]')[0]!)).toBeUndefined();
+    expect(read(grid.replace('继', '续'))).toBeUndefined();
+    expect(refineLocalCues(grid, [cue], 1000, 1780)).toBeUndefined();
+  });
   it('ignores an already cancelled request before attempting to read the model', async () => {
     const service = new LocalDialogueRecognition('missing-engine', 'must-not-run');
     expect(await service.recognize('missing-project', { relativePath: 'assets/source.wav', sha256: 'a'.repeat(64) },

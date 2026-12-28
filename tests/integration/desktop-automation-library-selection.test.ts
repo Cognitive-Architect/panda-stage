@@ -289,7 +289,12 @@ it('carries the full library path from stage search through inspection to an ind
       jobId, candidateId: preview.snapshot.target.renderTargetId, frameIndex: 0, purpose: 'parts',
     } });
     expect(split.params.candidateId).not.toBe(preview.actions.graphic.params.candidateId);
+    await shelf.setAgentAccess(dir, { level: 2 });
+    await expect(run(split.name, split.params)).rejects.toThrow('L3');
+    expect((await run('library.inspect.status', { jobId })).data.status).toBe('completed');
+    await shelf.setAgentAccess(dir, { level: 3 });
     const pieces = await run(split.name, split.params);
+    await shelf.setAgentAccess(dir, { level: 5 });
     await vi.waitFor(async () => {
       const result = await run('fla.inspect.parts.status', { jobId, previewId: pieces.data.previewId });
       expect(result.data, result.data.error?.message).toMatchObject({ status: 'completed', target: {
@@ -312,7 +317,12 @@ it('carries the full library path from stage search through inspection to an ind
     expect(JSON.parse(invalidPreview.stdout)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
     expect(preview.actions.sequence).toBeUndefined();
     expect(await jobs.verifyLibrarySource(jobId)).toBe(true);
+    await shelf.setAgentPreview(dir, false);
+    await expect(run('library.inspect.status', { jobId })).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    await expect(run('fla.inspect.parts.status', { jobId, previewId: pieces.data.previewId })).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    await expect(run(next.name, next.params)).rejects.toThrow('AGENT_PREVIEW_DISABLED');
     const release = await run('library.inspect.cancel', { jobId });
+    await shelf.setAgentPreview(dir, true);
     expect(release.data.status).toBe('cancelled');
     expect((await run('library.inspect.status', { jobId })).data.status).toBe('cancelled');
     for (const [overrides, code] of [
@@ -327,14 +337,42 @@ it('carries the full library path from stage search through inspection to an ind
       });
     }
     await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
+    let inProgress: { html: string; remaining: string[] } | undefined;
+    const inspect = service.inspectSource.bind(service);
+    const checking = vi.spyOn(service, 'inspectSource').mockImplementationOnce(inspect).mockImplementationOnce(async (...args) => {
+      const entry = (await readdir(dir)).find(name => name.startsWith('panda-board-'))!;
+      const folder = path.join(dir, entry);
+      inProgress = { html: await readFile(path.join(folder, 'index.html'), 'utf8'),
+        remaining: JSON.parse(await readFile(path.join(folder, 'remaining.json'), 'utf8')).candidates
+          .map((item: { libraryItemName: string }) => item.libraryItemName) };
+      return inspect(...args);
+    });
     const board = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
       path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
-        keep: true, candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
+        keep: true, progress: true, candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
       })]).catch((error: { stdout: string; code: number }) => {
       expect(error.code).toBe(1);
       return error;
     });
+    checking.mockRestore();
     const boardResult = JSON.parse(board.stdout).data;
+    expect(inProgress?.html).toContain('src="01.png"');
+    expect(inProgress?.html).not.toContain('src="03.png"');
+    expect(inProgress?.remaining).toEqual(['<missing>', '甲/背面']);
+    expect(JSON.parse(await readFile(boardResult.remainingPath, 'utf8'))).toMatchObject({
+      keep: true, progress: true, candidates: [{ ...next.params, libraryItemName: '<missing>' }],
+    });
+    const retry = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', '--params-file', boardResult.remainingPath])
+      .catch((error: { stdout: string }) => error);
+    expect(JSON.parse(retry.stdout).data.items).toMatchObject([{ status: 'failed',
+      nextCommand: { params: { libraryItemName: '<missing>' } } }]);
+    const finished = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({ progress: true, candidates: [next.params] })]);
+    const complete = JSON.parse(finished.stdout).data;
+    expect(complete.allSucceeded).toBe(true);
+    expect(complete).not.toHaveProperty('remainingPath');
+    expect(await readdir(path.dirname(complete.boardPath))).not.toContain('remaining.json');
     expect(boardResult.allSucceeded).toBe(false);
     expect(boardResult.items).toMatchObject([
       { number: '01', status: 'completed', code: result.data.candidates[0].code, nextCommand: next },
@@ -404,6 +442,8 @@ it('carries the full library path from stage search through inspection to an ind
     const { relativePath, sourceVersion, libraryItemName } = found.items[0]!;
     const item = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName }));
     if (item.kind !== 'preview') throw Error('Expected preview.');
+    const relocationSearch = FlaLibraryOperationSchema.parse({ kind: 'search', search: '背面', preservePreview: true, includeLibrary: true });
+    expect(await browser.read(dir, relocationSearch)).toMatchObject({ kind: 'page' });
     const companion = found.items[0]!.companions![0]!;
     expect(companion).toEqual({ relativePath: 'batch-id.PNG', sourceVersion: expect.any(String) });
     expect(generate).not.toHaveBeenCalled();

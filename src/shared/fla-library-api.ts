@@ -48,15 +48,18 @@ export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
   actor: ActorName.nullable().optional(),
+  preference: z.enum(['prefer', 'avoid']).nullable().optional(),
   decision: z.enum(['keep', 'locked', 'exclude', 'none']), favorite: z.boolean(), approved: z.boolean(),
   tags: z.array(z.string().trim().min(1).max(80)).max(32), note: z.string().trim().max(1000),
 });
 const OriginalSize = z.strictObject({ width: z.int().positive(), height: z.int().positive() });
 export const ArsenalCardSchema = z.strictObject({
   id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
+  approvedBy: z.enum(['agent', 'director', 'both']).optional(),
+  legacyApproval: z.literal(true).optional(),
   frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
 });
-const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'locked', 'all']);
+const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'preferred', 'avoided', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
 export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
 export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;
@@ -75,10 +78,12 @@ export const ArsenalTransferReportSchema = z.strictObject({
 export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
 const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('access') }),
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
     offset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48) }),
   z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
   z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
@@ -86,7 +91,15 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('keep'), ...Selection }),
   z.strictObject({ type: z.literal('edit'), ...Patch.shape }),
 ]);
+export function shelfSymbolKey(source: Pick<ArsenalCard['candidate'], 'relativePath' | 'sourceVersion' | 'archiveEntry' | 'sourceTimelineIndex'>, name: string) {
+  return JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.sourceVersion, source.sourceTimelineIndex ?? name]);
+}
 export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
+
+// The picker and the people endorsing a choice can be different.
+export function shelfApproval(card: ArsenalCard, source: ArsenalCard['source']) {
+  return card.approved && (card.approvedBy === source || card.approvedBy === 'both');
+}
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
 export const ArsenalProfileSchema = z.strictObject({
@@ -125,10 +138,15 @@ export const LibraryMediaPreview = z.object({
   width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
   reason: z.string().optional(),
 });
+const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.uuid().optional(),
+  visualRemaining: z.int().nonnegative().nullable().optional() });
+export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
   LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
+  z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
@@ -142,7 +160,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(),
-    scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && op.includeLibrary)),
+    preservePreview: z.literal(true).optional(), scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && op.includeLibrary)),
   z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
@@ -182,6 +200,10 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
+    agentAccess: AgentAccess.extend({ inherited: z.boolean() }).optional(),
+    agentPreview: z.enum(['allowed', 'blocked', 'inherited']).optional(),
+    impact: z.array(z.strictObject({ id: z.uuid(), cards: z.int().positive(), confirmed: z.int().nonnegative(),
+      sourceSha256: z.hash('sha256').optional() })).max(48).optional(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
     filters: z.array(ArsenalFilterSchema).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
   z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   access,
+  link,
   mkdtemp,
   readFile,
   readdir,
@@ -95,6 +96,23 @@ afterEach(async () => {
 });
 
 describe('crash recovery lifecycle', () => {
+  it('distinguishes shared data from unknown disk release for individual discards', async () => {
+    const root = await newProjectRoot();
+    const { project } = await createProject(root);
+    const recovery = new RecoveryService();
+    for (const shared of [true, false]) {
+      const entry = await recovery.writeRecovery(root, project);
+      const other = path.join(root, 'kept.json');
+      if (shared) await link(entry.recoveryFilePath, other);
+      const receipt = await recovery.discardCandidateWithReceipt(root, entry.recoveryFilePath, project.id);
+      expect(receipt).toEqual({
+        removedArtifactBytes: entry.artifactBytes,
+        storageStatus: shared ? 'shared-at-removal' : 'unknown',
+      });
+      if (shared) expect((await readFile(other)).length).toBe(entry.artifactBytes);
+    }
+  });
+
   it('retains a selected historical recovery if its contents become unreadable or invalid before explicit cleanup', async () => {
     const root = await newProjectRoot();
     const { project } = await createProject(root);

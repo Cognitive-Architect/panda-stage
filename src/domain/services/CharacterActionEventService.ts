@@ -70,7 +70,7 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number; blend?: CharacterActionBlendEdit; amplitudeScale?: number; playbackRate?: number },
+  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string; weight?: number; blend?: CharacterActionBlendEdit; amplitudeScale?: number; directionSign?: 1 | -1; playbackRate?: number },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -108,7 +108,7 @@ export function upsertCharacterActionEvent(
     const name = character?.actions?.find(candidate => candidate.id === conflict.actionId)?.name ?? '动作段';
     throw new Error(`整图动作不能重叠：与“${name}”（${conflict.startMs}–${conflict.endMs}ms）冲突。`);
   }
-  if ((values.weight !== undefined || values.blend || values.amplitudeScale !== undefined || values.playbackRate !== undefined) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
+  if ((values.weight !== undefined || values.blend || values.amplitudeScale !== undefined || values.directionSign !== undefined || values.playbackRate !== undefined) && !('kind' in action)) throw new Error('整图动作不支持混合设置。');
   const blend = values.blend && CharacterActionBlendEditSchema.parse(values.blend);
   const sameAction = existing?.actionId === action.id;
   const fadeInMs = blend?.fadeInMs ?? existing?.fadeInMs;
@@ -132,6 +132,7 @@ export function upsertCharacterActionEvent(
       existing.startMs === values.startMs && existing.endMs === values.endMs &&
       (values.name === undefined || values.name === existing.name) &&
       (values.weight === undefined || values.weight === (existing.weight ?? 1)) &&
+      (values.directionSign === undefined || values.directionSign === (existing.directionSign ?? 1)) &&
       (values.amplitudeScale === undefined || values.amplitudeScale === (existing.amplitudeScale ?? 1)) &&
       (values.playbackRate === undefined || values.playbackRate === (existing.playbackRate ?? 1)) &&
       priority === existing.priority && blendMode === existing.blendMode &&
@@ -154,6 +155,7 @@ export function upsertCharacterActionEvent(
     fadeInMs: undefined, fadeOutMs: undefined, fadeInCurve: undefined, fadeOutCurve: undefined,
     weight: undefined, priority: undefined, blendMode: undefined, mask: undefined, referenceTimeMs: undefined,
     ...('kind' in action ? {
+      ...(values.directionSign !== undefined ? { directionSign: values.directionSign } : {}),
       ...(values.amplitudeScale !== undefined ? { amplitudeScale: values.amplitudeScale } : {}),
       ...(values.playbackRate !== undefined ? { playbackRate: values.playbackRate } : {}),
       ...(priority !== undefined ? { priority } : {}),

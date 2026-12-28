@@ -23,6 +23,7 @@ import { editorProjectStore as editor } from '../../src/renderer/stores/EditorPr
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { IDS } from './domain/testProject';
 import { buildBoneFixture, buildLegPairFixture, LEG_PAIR_BONE_IDS, withBones } from '../helpers/boneTreeFixtures';
 
 function fixture(otherBoneId?: string) {
@@ -359,6 +360,28 @@ it('maps exact Shot-clock source and independent node keys in one edit and rejec
 });
 
 // #2278
+it('keeps hidden source keys intact until the instance returns from a single image to its rig', () => {
+  const f = fixture();
+  const whole = ProjectSchema.parse({ ...f.project, shots: f.project.shots.map(shot => shot.id !== f.shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id !== f.layerId ? layer : {
+      ...layer, characterAppearance: { rigless: { assetId: IDS.assetChar,
+        framing: { width: 640, height: 640, scale: 1, offsetX: 0, offsetY: 0 } } },
+    }),
+  }) });
+  const edit = resolveCharacterActionInstanceEditForInput(whole, {
+    shotId: f.shotId, layerId: f.layerId, timeMs: 750,
+    actionEdit: { actionId: f.privateId, eventId: f.eventId, sourceTimeMs: 500, localTimeMs: 500 },
+  })!;
+  const entry = {
+    target: { kind: 'character-part' as const, layerId: f.layerId, partId: f.part },
+    property: 'transform.offsetX' as const, expectedKeys: f.original.tracks[0]!.keys, factor: 2,
+  };
+  const before = structuredClone(whole);
+  expect(() => refineCharacterActionInstanceSourceAmplitude(whole, edit, [entry])).toThrow(/整图/);
+  expect(whole).toEqual(before);
+  expect(refineCharacterActionInstanceSourceAmplitude(f.project, edit, [entry])).not.toBe(f.project);
+});
+
 it.each(['linear', 'ease-in-out'] as const)('private part and bone %s amplitude preserves endpoints, shared definition and one Undo', interpolationToNext => {
   const otherBoneId = randomUUID(), f = fixture(otherBoneId);
   const untouched = { boneId: otherBoneId, property: 'transform.rotationDeg' as const, keys: f.original.boneTracks[0]!.keys };

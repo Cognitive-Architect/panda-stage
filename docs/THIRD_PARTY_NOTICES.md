@@ -352,6 +352,20 @@ on local RGBA pixels. The fitted contours are mapped into Panda Stage's existing
 native Graphic model; the imported source image is not modified. Pinned
 `imagetracerjs@1.2.6`; [packaged Unlicense notice](../resources/licenses/IMAGETRACERJS-UNLICENSE.txt).
 
+## Optional local dialogue timing refinement (release staging only)
+
+The recognizer can use the [sherpa-onnx v2.0.3 Windows x64 shared MD release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3)
+and the [zh-aishell3-pinyin model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/fa-models).
+The [upstream project](https://github.com/lars76/forced-alignment-chinese) lists MIT for its source.
+Model redistribution rights and dependency notices still require release review.
+This change ships no third-party executable or weights.
+
+For isolated validation, place `sherpa-onnx-fa.exe`, `final.alimdl`, `lda.mat`,
+`lexicon.txt`, `meta.json`, `phones.txt` and `tree` directly in
+`resources/local-alignment` alongside the existing `resources/local-asr` directory.
+The application checks the seven file digests before local execution.
+Missing files or rejected timings preserve ordinary ASR review.
+
 ## Optional local dialogue recognition (release staging only)
 
 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and the publisher's

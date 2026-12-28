@@ -27,14 +27,18 @@ it('uses the native workbench for six chosen participants, shows an independent 
       const select = [...host.querySelectorAll('select')].find(row => row.getAttribute('aria-label') === actor.name + '的反应')!;
       await act(() => { select.value = actionId; select.dispatchEvent(new Event('change', { bubbles: true })); });
     }
+    const hero = [...host.querySelectorAll('select')].find(row => row.getAttribute('aria-label') === actors[5]!.name + '的反应')!;
+    await act(() => { hero.value = 'excluded'; hero.dispatchEvent(new Event('change', { bubbles: true })); });
     await act(() => button('试演群演错峰').click());
     expect(preview).toHaveBeenCalledOnce();
+    expect(preview.mock.calls[0]![0].shots[0].layers.find((row: { id: string }) => row.id === actors[5]!.id)).toEqual(actors[5]);
     expect(host.textContent).toContain(actors[2]!.name + '：不参与');
     expect(editorProjectStore.getSnapshot()).toBe(before);
     await act(() => timelineUiStore.seek(frameTimeMs(9), project.shots[0]!.durationMs));
     expect(button('采纳群演试演')).toBeUndefined();
     expect(host.textContent).toContain('播放帧已变化');
     expect(editorProjectStore.getSnapshot()).toBe(before);
+    await act(() => { hero.value = actionId; hero.dispatchEvent(new Event('change', { bubbles: true })); });
     await act(() => timelineUiStore.seek(frameTimeMs(8), project.shots[0]!.durationMs));
     expect(button('采纳群演试演')).toBeUndefined();
     await act(() => button('试演群演错峰').click());

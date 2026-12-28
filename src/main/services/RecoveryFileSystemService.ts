@@ -114,14 +114,21 @@ export class RecoveryFileSystemService {
   /** Logical bytes of this candidate and its exactly owned companion, not
    * physical free-space estimates (the checkpoint can be hard-linked). */
   async recoveryArtifactBytes(projectRoot: string, filePath: string): Promise<number | undefined> {
+    return (await this.recoveryArtifactInfo(projectRoot, filePath))?.bytes;
+  }
+
+  async recoveryArtifactInfo(projectRoot: string, filePath: string) {
     try {
       await this.assertUnredirectedRecoveryDirectory(projectRoot);
       const entry = await lstat(filePath);
       if (!entry.isFile()) return undefined;
       const companion = await this.ownedCheckpointForRemoval(filePath);
-      if (!companion) return entry.size;
+      if (!companion) return { bytes: entry.size, shared: entry.nlink > 1, companionName: undefined };
       const checkpoint = await lstat(companion);
-      return checkpoint.isFile() ? entry.size + checkpoint.size : undefined;
+      return checkpoint.isFile() ? {
+        bytes: entry.size + checkpoint.size, companionName: path.basename(companion),
+        shared: entry.nlink > 1 || checkpoint.nlink > 1,
+      } : undefined;
     } catch { return undefined; }
   }
 

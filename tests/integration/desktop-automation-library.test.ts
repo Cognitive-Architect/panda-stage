@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,8 +9,11 @@ import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
-import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { libraryPictureCover, previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
+import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 
 const exec = promisify(execFile);
@@ -47,14 +51,25 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   ]);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const cli = path.resolve('scripts/panda-live.cjs');
+  const libraryShelf = createArsenalShelf(dir);
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(dir);
+  const libraryVisualSearch = createLibraryVisualSearch(dir, libraryDirectoryIndex,
+    async (_file, side) => Buffer.alloc(side * side * 4, 255));
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
-    userData: dir, cliFile: cli, appVersion: '0.1.0',
+    userData: dir, cliFile: cli, appVersion: '0.1.0', libraryShelf, libraryDirectoryIndex, libraryVisualSearch,
     thumbnailGenerator: new FFmpegThumbnailGenerator(ffmpegPath),
   });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = async (command: string, params: Record<string, unknown>) =>
       JSON.parse((await exec(process.execPath, [cli, '--session-file', path.join(dir, descriptor), command, JSON.stringify(params)])).stdout);
+    const capabilities = await run('capabilities', { prefix: 'library.' });
+    expect(capabilities).toMatchObject({ ok: true, data: { library: {
+      scope: 'explicit-roots-per-request', visual: { model: 'chinese-clip-vit-b-16',
+        image: 'unavailable', text: 'unavailable', defaultFileLimit: 1000,
+        softDeadlineMs: 8000, fallback: { text: 'filename', image: 'color-layout' } },
+    } } });
+    expect(JSON.stringify(capabilities.data.library)).not.toContain(dir);
     expect(await run('help', { command: 'library.search' })).toMatchObject({
       ok: true, data: { requiresProject: false, requiresEditor: false, availability: { status: 'conditional' } },
     });
@@ -86,10 +101,13 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
       { root: b, relativePath: '走路 02.png' },
     ] });
     expect(previews).toMatchObject({ ok: true, data: { results: [
-      { status: 'unavailable', reason: 'INVALID_RELATIVE_PATH' },
+      { status: 'unavailable', reason: 'INVALID_RELATIVE_PATH', levels: { discover: 'unverified', use: 'unverified' } },
       { status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' },
-      { status: 'unavailable', reason: 'FLA_INSPECTION_REQUIRED' },
-      { status: 'ready', mimeType: 'image/png', pngBase64: expect.any(String) },
+      { status: 'unavailable', reason: 'FLA_INSPECTION_REQUIRED',
+        levels: { discover: 'supported', preview: 'unverified', understand: 'unverified' } },
+      { status: 'ready', mimeType: 'image/png', pngBase64: expect.any(String),
+        levels: { discover: 'supported', preview: 'supported', understand: 'unverified',
+          use: 'supported', edit: 'unverified', recompose: 'unverified' } },
     ] } });
     const png = Buffer.from(previews.data.results[3].pngBase64, 'base64');
     expect(png.subarray(1, 4).toString('ascii')).toBe('PNG');
@@ -101,6 +119,60 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     expect(await readFile(delivered.imagePath)).toEqual(png);
     expect(await readFile(path.join(b, '走路 02.png'))).toEqual(image);
     expect(await readFile(file)).toEqual(source);
+    const request = await desktopAutomationSocket(path.join(dir, descriptor));
+    await libraryShelf.setAgentPreview(b, false);
+    expect(await request('library.search', { roots: [b], search: '走路', extensions: ['png'] })).toMatchObject({
+      data: { candidates: [{ relativePath: '走路 02.png' }] } });
+    const privateImage = { root: b, relativePath: '走路 02.png' };
+    // A policy change while decoding must also protect images already generated.
+    const generate = async (_input: string, output: string) => {
+      await writeFile(output, png);
+      await libraryShelf.setAgentPreview(b, false);
+    };
+    await libraryShelf.setAgentPreview(b, true);
+    const late = await previewDesktopLibrary({ name: 'library.preview', candidates: [privateImage] },
+      { generate }, new AbortController().signal, undefined, undefined, undefined, libraryShelf.mayPreview);
+    expect(late).toMatchObject({ ok: true, data: { results: [{ reason: 'AGENT_PREVIEW_DISABLED' }] } });
+    expect(JSON.stringify(late)).not.toContain('pngBase64');
+    await writeFile(path.join(a, '公开.png'), image);
+    const mixed = await request('library.preview', { candidates: [privateImage, { root: a, relativePath: '公开.png' },
+      { root: dir, relativePath: '素材 乙/走路 02.png' }] });
+    expect(mixed.data.results).toMatchObject([{ status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' },
+      { status: 'ready', pngBase64: expect.any(String) }, { reason: 'AGENT_PREVIEW_DISABLED' }]);
+    expect(mixed.data.results[0]).not.toHaveProperty('pngBase64');
+    const nested = path.join(b, '下级');
+    await mkdir(nested);
+    expect(await libraryShelf.run(nested, { type: 'list' }, 'director')).toMatchObject({ agentPreview: 'inherited' });
+    await expect(libraryShelf.setAgentPreview(nested, true)).rejects.toThrow('上级');
+    expect(libraryShelf.mayTransferCovers(dir)).toBe(false);
+    expect(libraryShelf.mayTransferCovers(a)).toBe(true);
+    const denied = { stdout: expect.stringContaining('AGENT_PREVIEW_DISABLED') };
+    await expect(request('library.visual', { roots: [a], references: [privateImage] })).rejects.toMatchObject(denied);
+    await expect(request('fla.inspect.start', { sourcePath: path.join(b, '走路 01.FLA') })).rejects.toMatchObject(denied);
+    expect(await request('library.shelf', { root: b, action: { type: 'list' } })).toMatchObject({ data: { agentPreview: 'blocked' } });
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root: b,
+      action: { type: 'agent-preview', allowed: true } }).success).toBe(false);
+    await libraryShelf.setAgentPreview(b, true);
+    expect(await request('library.preview', { candidates: [privateImage] })).toMatchObject({ data: { results: [{ status: 'ready' }] } });
+    // A directory allowance spans calls and the permission is visible before another scan.
+    await libraryShelf.setAgentAccess(b, { level: 5, visualRemaining: 1 });
+    const visual = { roots: [b], references: [{ root: a, relativePath: '公开.png' }], method: 'color-layout' };
+    const parallel = await Promise.all([request('library.visual', visual), request('library.visual', visual)]);
+    expect(parallel.map(page => page.data.scan.filesScanned).sort()).toEqual([0, 1]);
+    expect(await request('library.visual', visual)).toMatchObject({
+      data: { scan: { filesScanned: 0, budgetSkipped: 1 }, budget: { stopReason: 'scope-limit' } },
+    });
+    expect(await request('library.shelf', { root: b, action: { type: 'access' } })).toMatchObject({
+      data: { items: [], agentAccess: { visualRemaining: 0 } },
+    });
+    expect((await request('library.search', { roots: [b], extensions: ['png'] })).data.candidates).toHaveLength(1);
+    const other = await request('library.visual', { ...visual, roots: [b, a] });
+    // The CLI delivered an additional PNG under a above. Both remain visible.
+    expect(other.data.scan).toMatchObject({ filesScanned: 2, budgetSkipped: 1 });
+    expect(other.data.candidates.map((row: { relativePath: string }) => row.relativePath).sort())
+      .toEqual(['公开.png', path.relative(a, delivered.imagePath).split(path.sep).join('/')].sort());
+    await libraryShelf.setAgentAccess(b, { level: 5, visualRemaining: null });
+    expect((await request('library.visual', visual)).data.scan.filesScanned).toBe(1);
     // A warm directory index must not hide a rename, including normalized search.
     await rename(file, path.join(a, '子目录', '新 café.FLA'));
     expect(await run('library.search', { roots: [a], search: '子目录/新 CAFE\u0301' })).toMatchObject({
@@ -111,6 +183,136 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     });
   } finally {
     close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('overlaps two still previews, preserves order and rechecks grants when the whole page is ready', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-overlap-'));
+  const root = await realpath(dir);
+  const bytes = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const names = ['慢.png', '快.png', '第三.png', '第四.png'];
+  const candidates = names.map(relativePath => ({ root, relativePath }));
+  let active = 0;
+  let peak = 0;
+  let revoke = false;
+  const generate = async (source: string, output: string) => {
+    peak = Math.max(peak, ++active);
+    const name = path.basename(source);
+    if (name === names[0]) await new Promise(resolve => setTimeout(resolve, 60));
+    if (name === names[3]) revoke = true;
+    await writeFile(output, Buffer.from(name));
+    active--;
+  };
+  try {
+    await Promise.all(names.map(name => writeFile(path.join(root, name), bytes)));
+    const page = await previewDesktopLibrary({ name: 'library.preview', candidates }, { generate },
+      new AbortController().signal, undefined, undefined, undefined, source => !revoke || path.basename(source) !== names[1]);
+    expect(peak).toBe(2);
+    expect(page).toMatchObject({ data: { results: names.map((relativePath, i) => i === 1
+      ? { relativePath, reason: 'AGENT_PREVIEW_DISABLED' }
+      : { relativePath, pngBase64: Buffer.from(relativePath).toString('base64') }) } });
+    expect(JSON.stringify(page)).not.toContain(Buffer.from(names[1]!).toString('base64'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('reports unfinished transfers on refresh and retries only a busy preview once', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-arrivals-'));
+  const root = await realpath(dir);
+  const signal = new AbortController().signal;
+  const image = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const query = { name: 'library.search' as const, roots: [root], refreshSubtree: '.' };
+  const partial = '新画.png.baiduyun.downloading';
+  try {
+    await writeFile(path.join(root, partial), image);
+    await writeFile(path.join(root, '无关.txt.part'), 'text');
+    await writeFile(path.join(root, '已到.png'), image);
+    expect(await searchDesktopLibrary(query, signal)).toMatchObject({ data: {
+      candidates: [{ relativePath: '已到.png' }], diagnostics: [
+        { relativePath: partial, code: 'DOWNLOAD_PENDING' },
+      ],
+    } });
+    expect(await searchDesktopLibrary({ ...query, search: '已到' }, signal))
+      .toMatchObject({ data: { diagnostics: [] } });
+    await rename(path.join(root, partial), path.join(root, '新画.png'));
+    expect(await searchDesktopLibrary(query, signal)).toMatchObject({ data: {
+      candidates: [{ relativePath: '已到.png' }, { relativePath: '新画.png' }], diagnostics: [],
+    } });
+    const busy = Object.assign(new Error('busy'), { code: 'EBUSY' });
+    const generate = vi.fn(async (_source: string, output: string) => writeFile(output, image))
+      .mockRejectedValueOnce(busy);
+    const candidates = ['改名中.png', '已到.png', '新画.png'].map(relativePath => ({ root, relativePath }));
+    const preview = () => previewDesktopLibrary({ name: 'library.preview', candidates }, { generate }, signal);
+    expect(await preview()).toMatchObject({ data: { results: [
+      { reason: 'SOURCE_MISSING' }, { status: 'ready' }, { status: 'ready' },
+    ] } });
+    expect(generate.mock.calls.map(call => path.basename(call[0])).sort()).toEqual(['已到.png', '已到.png', '新画.png']);
+    generate.mockClear().mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const failed = await preview();
+    expect(failed).toMatchObject({ data: { results: [
+      { reason: 'SOURCE_MISSING', recovery: { name: 'library.search', params: { roots: [root],
+        refreshSubtree: '.', search: '改名中.png' } } },
+      { reason: 'SOURCE_BUSY', recovery: { name: 'library.preview', params: { candidates: [candidates[1]] } } },
+      { status: 'ready' },
+    ] } });
+    expect(generate).toHaveBeenCalledTimes(3);
+    if (!failed.ok || !Array.isArray(failed.data.results)) throw Error('Missing results');
+    const pending = failed.data.results[1].recovery;
+    const retry = DesktopLibraryCommandSchema.parse({ name: pending.name, ...pending.params });
+    if (retry.name !== 'library.preview') throw Error('Expected one retry');
+    expect(await previewDesktopLibrary(retry, { generate }, signal)).toMatchObject({ data: { results: [{ status: 'ready' }] } });
+    expect(generate).toHaveBeenCalledTimes(4);
+    await expect(libraryPictureCover({ root, relativePath: '改名中.png', expectedSource: 'v1' }, { generate }, signal))
+      .rejects.toThrow('原路径');
+    await expect(libraryPictureCover({ root, relativePath: '已到.png', expectedSource: 'old' }, { generate }, signal))
+      .rejects.toThrow('版本');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('refreshes a synced subtree through stale parent hints without walking sibling folders', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-refresh-'));
+  const root = path.join(await realpath(dir), 'library');
+  const child = path.join(root, '分镜', '第一集');
+  const other = path.join(root, '别处');
+  const seed = createDesktopLibraryDirectoryIndex(dir);
+  const live = createDesktopLibraryDirectoryIndex(dir);
+  const signal = new AbortController().signal;
+  const query = { name: 'library.search' as const, roots: [root] };
+  try {
+    await mkdir(child, { recursive: true });
+    await mkdir(other);
+    await writeFile(path.join(child, '到货.png'), 'available');
+    await writeFile(path.join(other, '无关.png'), 'elsewhere');
+    await searchDesktopLibrary(query, signal, seed);
+    await seed.flush();
+    seed.close();
+    // Simulate a sync provider preserving directory timestamps while the app was closed.
+    const file = path.join(dir, 'desktop-library-index-v1.json');
+    const stale = JSON.parse(await readFile(file, 'utf8'));
+    for (const listing of stale.listings) listing.rows = [];
+    await writeFile(file, JSON.stringify(stale));
+    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [] } });
+    const read = vi.spyOn(live, 'read');
+    const request = { ...query, refreshSubtree: '分镜/第一集' };
+    expect(DesktopLibraryCommandSchema.safeParse(request).success).toBe(true);
+    const hit = { relativePath: '分镜/第一集/到货.png', root };
+    expect(await searchDesktopLibrary(request, signal, live)).toMatchObject({ data: { candidates: [hit] } });
+    expect(read.mock.calls.map(call => call[1])).toEqual([root, path.dirname(child), child]);
+    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [hit] } });
+    expect(await searchDesktopLibrary({ ...request, refreshSubtree: '.' }, signal, live))
+      .toMatchObject({ data: { candidates: expect.arrayContaining([expect.objectContaining(hit), expect.objectContaining({ relativePath: '别处/无关.png', root })]) } });
+    for (const refreshSubtree of ['', '..', 'a/../b', '/abs', 'C:/dir', 'a//b', 'a\\b']) {
+      expect(DesktopLibraryCommandSchema.safeParse({ ...query, refreshSubtree }).success).toBe(false);
+    }
+    for (const extra of [{ file: 'a.fla', scope: 'fla-stage' as const }, { roots: [root, other] }]) {
+      expect(await searchDesktopLibrary({ ...request, ...extra }, signal, live)).toMatchObject({ code: 'INVALID_REQUEST' });
+    }
+  } finally {
+    live.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -269,6 +471,10 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     expect(entire.durationSeconds).toBeCloseTo(2, 1);
     expect(entire.frameCount).toBe(24);
     const held = { ...one, motion: true, referenceRange: { startMs: 520, endMs: 1000 } };
+    const probe = vi.spyOn(media, 'probeReferenceVideo').mockRejectedValueOnce(new Error('preview interrupted'));
+    expect(await preview([held])).toMatchObject([{ reason: 'VIDEO_PREVIEW_UNAVAILABLE',
+      recovery: { name: 'library.preview', params: { candidates: [{ ...held, motion: false }] } } }]);
+    probe.mockRestore();
     const [partial] = await preview([held]);
     expect(partial).toMatchObject({ frameCount: 5, motionDurationMs: 480, pngBase64: pictures[1]!.pngBase64 });
     const [precise] = await preview([{ ...held, motion: 'frames' }]);
@@ -285,7 +491,8 @@ it('finds motion references, previews only the chosen interval, and keeps that r
     expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected', playCount: 3,
       nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });
     await writeFile(file, 'changed');
-    expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED' }]);
+    expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED',
+      recovery: { name: 'library.search', params: { roots: [root], search: cut.relativePath } } }]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
 
@@ -311,7 +518,7 @@ it('auditions a window of a large local sound without substituting preview audio
     if (!clips.ok) throw Error(clips.message);
     const results = clips.data.results as { audioBase64: string }[];
     expect(results).toMatchObject([
-      { status: 'ready', durationMs: 23000, previewRange: { startMs: 0, endMs: 20000 }, mimeType: 'audio/wav' },
+      { status: 'ready', levels: { preview: 'supported', use: 'supported' }, durationMs: 23000, previewRange: { startMs: 0, endMs: 20000 }, mimeType: 'audio/wav' },
       { status: 'ready', durationMs: 23000, previewRange: { startMs: 22000, endMs: 23000 }, mimeType: 'audio/wav' },
     ]);
     expect(Buffer.from(results[0]!.audioBase64, 'base64').length).toBeLessThanOrEqual(1024 * 1024);

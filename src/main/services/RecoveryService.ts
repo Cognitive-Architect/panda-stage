@@ -482,6 +482,14 @@ export class RecoveryService {
     rawRecoveryFilePath: string,
     expectedProjectId: string,
   ): Promise<number | undefined> {
+    return (await this.discardCandidateWithReceipt(rawProjectRoot, rawRecoveryFilePath, expectedProjectId)).removedArtifactBytes;
+  }
+
+  async discardCandidateWithReceipt(
+    rawProjectRoot: string,
+    rawRecoveryFilePath: string,
+    expectedProjectId: string,
+  ) {
     const projectRoot = path.resolve(rawProjectRoot);
     const recoveryFilePath = this.assertRecoveryPath(
       projectRoot,
@@ -515,13 +523,18 @@ export class RecoveryService {
           throw new Error('This snapshot contains a named or finalized version not proved retained in the formal project. Keep the recovery or save the important version before cleanup.');
         }
       }
-      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
+      const info = existing ? await this.fileSystem.recoveryArtifactInfo(projectRoot, recoveryFilePath) : undefined;
       const companionName = await this.fileSystem.removeRecoveryCandidate(recoveryFilePath);
       const remaining = await this.fileSystem.listRecoveryFiles(projectRoot);
-      if (remaining.includes(fileName) || (companionName && remaining.includes(companionName))) {
+      if (remaining.includes(fileName) || (companionName && remaining.includes(companionName)) ||
+          (info?.companionName && remaining.includes(info.companionName))) {
         throw new Error(`Recovery artifact remains: ${fileName}`);
       }
-      return artifactBytes;
+      // Even the last directory entry does not prove physical space was freed.
+      return {
+        removedArtifactBytes: info?.bytes,
+        storageStatus: info?.shared ? 'shared-at-removal' as const : 'unknown' as const,
+      };
     } catch (error) {
       throw this.mapError(
         'RECOVERY_CLEANUP_FAILED',

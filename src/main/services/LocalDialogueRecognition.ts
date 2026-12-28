@@ -1,3 +1,4 @@
+import { localForcedAlignment } from './local-forced-alignment';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFile, lstat, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
@@ -150,16 +151,21 @@ export class LocalDialogueRecognition {
           await copyFile(path.join(runtime.dir, name), path.join(temp, name));
         }
       }
-      const result = await run(path.join(runtime.dir, executable), [
+      const output = await run(path.join(runtime.dir, executable), [
         '--zipformer-ctc-model=' + assetPath(model), '--tokens=' + assetPath(tokens),
         '--num-threads=2', '--provider=cpu', inRuntime ? (ascii(clip) ? clip : relative) : path.basename(clip),
       ], { ...bounded, timeout: remaining(), cwd, env: { SystemRoot: process.env.SystemRoot,
         PATH: path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32') } });
       signal.throwIfAborted();
-      const recognized = parseLocalRecognition(result.stdout, range.endMs - range.startMs);
-      return { status: 'recognized' as const, engine: 'sherpa-onnx' as const, version: runtime.version,
+      const recognized = parseLocalRecognition(output.stdout, range.endMs - range.startMs);
+      const result = { status: 'recognized' as const, engine: 'sherpa-onnx' as const, version: runtime.version,
         modelRelease: runtime.modelRelease, modelSha256: runtime.modelSha256,
         pauses, text: recognized.text, tokenStarts: recognized.tokenStarts.map(row => ({ ...row, startMs: range.startMs + row.startMs })) };
+      const aligned = await localForcedAlignment(runtime.dir, temp, this.ffmpegPath, result,
+        range.startMs, range.endMs, signal, remaining).catch(() => undefined);
+      // A slow optional alignment must not discard an already valid transcript.
+      cancelled?.throwIfAborted();
+      return aligned && !timeout.aborted ? { ...result, aligned } : result;
     } catch {
       if (cancelled?.aborted) return { status: 'cancelled' as const };
       return { status: 'failed' as const };

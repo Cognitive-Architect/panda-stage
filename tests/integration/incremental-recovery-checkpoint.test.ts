@@ -124,7 +124,8 @@ describe('incremental session recovery', () => {
     });
     await expect(copiedRecovery.discardCandidate(copy, copiedPath, formal.id)).rejects.toThrow('companion cleanup interrupted');
     expect(await new RecoveryService().detectLatest(copy, formal)).toBeNull();
-    await copiedRecovery.discardCandidate(copy, copiedPath, formal.id);
+    await expect(copiedRecovery.discardCandidateWithReceipt(copy, copiedPath, formal.id))
+      .resolves.toEqual({ storageStatus: 'unknown', removedArtifactBytes: undefined });
     await expect(stat(copiedCompanion)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(unpublished, 'utf8')).toBe('another process owns this staging artifact');
 

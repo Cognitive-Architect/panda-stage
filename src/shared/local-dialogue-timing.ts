@@ -14,6 +14,8 @@ export const LocalDialogueResponseSchema = z.union([
   z.strictObject({
     status: z.literal('recognized'), engine: z.literal('sherpa-onnx'), version: z.string().min(1).max(64),
     modelRelease: z.literal('sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03'), modelSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    aligned: z.array(z.strictObject({ text: z.string().min(2).max(300),
+      startMs: z.int().nonnegative(), endMs: z.int().positive() })).min(1).max(8).optional(),
     text: z.string().max(4000), pauses: DialogueSilenceIntervalsSchema,
     tokenStarts: z.array(z.strictObject({ token: z.string().max(128), startMs: z.int().nonnegative() })).max(2000),
   }),
