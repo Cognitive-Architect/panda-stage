@@ -203,7 +203,7 @@ it('keeps saved choices and covers usable during an offline restart without inve
   const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
   try {
     const picked = await shelf.run(root, keep, 'director', () => ({ sourcePath: path.join(root, '雪.fla'),
-      archiveEntry: undefined, sourceVersion: 'old', code: '1234ABCD', libraryItemName: '松林', originalSize: { width: 1, height: 1 },
+      archiveEntry: undefined, sourceVersion: 'old', sourceDigest: 'b'.repeat(64), code: '1234ABCD', libraryItemName: '松林', originalSize: { width: 1, height: 1 },
       frameIndex: 0, frameCount: 1, pngBase64: image }));
     if (picked.kind !== 'shelf') throw Error('Expected a saved card');
     const id = picked.items[0]!.id;
@@ -215,6 +215,9 @@ it('keeps saved choices and covers usable during an offline restart without inve
       offline: true, items: [{ id }], filters: [{ query: '松林' }],
     });
     await expect(shelf.run(root, { type: 'cover', id }, 'director')).resolves.toMatchObject({ pngBase64: image });
+    expect(await shelf.run(root, { type: 'actor-impact', ids: [id] }, 'director')).toMatchObject({
+      impact: [{ id, sourceSha256: 'b'.repeat(64) }],
+    });
     await shelf.run(root, { type: 'edit', id, change: { favorite: true, note: '离线留给下场' } }, 'director');
     await expect(shelf.run(root, { type: 'reconnect', id }, 'agent')).rejects.toThrow(/离线/u);
     await expect(shelf.run(root, keep, 'agent')).rejects.toThrow(/离线/u);

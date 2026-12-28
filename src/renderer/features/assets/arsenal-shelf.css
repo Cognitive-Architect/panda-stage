@@ -18,6 +18,14 @@
   padding-bottom: var(--ui-space-2);
   background: var(--ui-color-surface-overlay);
 }
+.arsenal-source {
+  margin-bottom: var(--ui-space-3);
+  overflow-wrap: anywhere;
+  font: var(--ui-font-secondary);
+  max-height: 14em;
+  overflow: auto;
+}
+.arsenal-source > button:first-child { float: right; }
 .arsenal-shelf-list {
   display: grid;
   align-items: start;

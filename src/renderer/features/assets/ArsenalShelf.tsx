@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
-import { Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
+import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
 import { panComparison, useComparison } from './ArsenalCompare';
 import { useArsenalMotion } from './useArsenalMotion';
+import { ArsenalSource } from './ArsenalSource';
 import { ArsenalAccess, type Scope } from './ArsenalAccess';
 import { ArsenalShelfTransfer } from './ArsenalShelfTransfer';
 import './arsenal-shelf.css';
@@ -37,6 +38,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const [batch, setBatch] = useState(false);
   const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
   const ticket = useRef(0);
+  const [sourceId, setSourceId] = useState<string>();
   const [offline, setOffline] = useState(false);
   const [scope, setScope] = useState<Scope>();
   const [preview, setPreview] = useState<'allowed' | 'blocked' | 'inherited'>();
@@ -68,6 +70,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   }
   useEffect(() => {
     setItems([]);
+    setSourceId(undefined);
     setBatch(false);
     setNext(null);
     setPair(false);
@@ -165,6 +168,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
 
   const selection = items.filter(c => compared.includes(c.id));
   const matches = pair ? selection : items;
+  const source = matches.find(card => card.id === sourceId);
   if (transfer && libraryToken) return <div className="arsenal-shelf">
     <ArsenalShelfTransfer libraryToken={libraryToken} offline={offline} onOpen={onOpen}
       onRestore={() => { setPair(false); setCompared([]); void read(); }} onClose={() => setTransfer(false)} />
@@ -211,12 +215,14 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         {pair ? '返回选集' : '对比 ' + compared.length}
       </Button>}
     </div>
+    {source && <ArsenalSource key={source.id} card={source} invoke={invoke} project={project} onClose={() => setSourceId(undefined)} />}
     {batch && !!selection.length && <ArsenalBatch project={project} invoke={invoke} cards={selection} actors={actors} disabled={busy || locked}
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
     <div className="arsenal-shelf-list" data-compare={pair}>
       {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable && !offline && !detached(card)} card={card} invoke={invoke}
         comparison={pair ? comparison : undefined} peer={pair ? matches[index % 2 ? index - 1 : index + 1] : undefined}
+        showSource={() => setSourceId(previous => previous === card.id ? undefined : card.id)}
         motion={motion} hover={() => {
           if (!offline && !detached(card)) motion.start(pair ? matches.slice(index - index % 2, index - index % 2 + 2)
             .filter(row => !detached(row)) : [card]);
@@ -233,10 +239,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   </div>;
 }
 
-function ShelfItem({ card, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer }: {
+function ShelfItem({ card, showSource, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer }: {
   comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard;
   draggable?: boolean; motion: ReturnType<typeof useArsenalMotion>; hover(): void;
-  card: ArsenalCard; invoke: Invoke; selected: boolean; press(): void;
+  card: ArsenalCard; showSource(): void; invoke: Invoke; selected: boolean; press(): void;
   relink?(): void; checked: boolean; compare(): void; edit(patch: Edit['change']): void; locked: boolean;
 }) {
   const [cover, setCover] = useState<string>();
@@ -284,6 +290,11 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
       <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
     </button>
     <div className="arsenal-card-tools">
+      <IconButton aria-label="来源与使用记录" title="来源与使用记录" icon={<History size={15} />}
+        variant="secondary" disabled={locked} onClick={event => {
+          showSource();
+          event.currentTarget.closest('.arsenal-shelf')?.scrollTo?.({ top: 0 });
+        }} />
       {relink && <IconButton aria-label="重连原件" title="重连原件" variant="secondary" icon={<Link2 size={15} />}
         onClick={relink} disabled={locked} />}
       {([

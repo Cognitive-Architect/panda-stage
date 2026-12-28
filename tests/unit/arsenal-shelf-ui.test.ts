@@ -10,7 +10,7 @@ import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
 
-it('traces only the original symbol to current still and animated layers without touching the project', () => {
+it('traces only the original symbol to current still and animated layers without touching the project', async () => {
   const project = buildProjectWithAnimation();
   const image = project.assets.find(asset => asset.id === IDS.assetBg)!;
   if (image.kind !== 'image') throw Error('expected a background');
@@ -26,7 +26,31 @@ it('traces only the original symbol to current still and animated layers without
   expect(usageLabels(project, new Set(['c'.repeat(64) + ':夜市/灯', digest + ':灯']))).toEqual([]);
   const labels = usageLabels(project, new Set([digest + ':夜市/灯']));
   expect(labels).toEqual([expect.stringContaining('背景'), expect.stringContaining('道具')]);
-  expect(JSON.stringify(project)).toBe(before);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const card: ArsenalCard = { id: crypto.randomUUID(), source: 'director', candidate: {
+    libraryItemName: '夜市/灯', code: 'AAA00001', relativePath: '街道/灯笼.zip', archiveEntry: '小样/a.fla', sourceVersion: 'v1',
+  }, frameIndex: 0, frameCount: 3, decision: 'keep', favorite: false, approved: false, note: '', tags: [] };
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') throw Error('Unexpected source read');
+    if (op.action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: [{ id: card.id, cards: 1, confirmed: 0, sourceSha256: digest }] };
+    return { kind: 'shelf' as const, offline: true as const, items: [card], next: null };
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, {
+      project, invoke, query: '', onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0,
+    })));
+    await act(async () => el.querySelector<HTMLButtonElement>('[aria-label=来源与使用记录]')!.click());
+    const history = el.querySelector('[aria-label=素材来源]')!;
+    expect(history.textContent).toContain('街道/灯笼.zip');
+    expect(history.textContent).toContain('小样/a.fla');
+    expect(history.textContent).toContain('当前工程引用 2 处');
+    expect(history.textContent).toContain('道具');
+    expect(history.querySelector('[aria-label=查找原件]')).toBeNull();
+    expect(JSON.stringify(project)).toBe(before);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
 it('aligns visible feet despite transparent margins and preserves ratios in original-size mode', () => {
