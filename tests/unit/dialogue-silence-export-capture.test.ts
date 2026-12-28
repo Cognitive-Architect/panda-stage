@@ -712,8 +712,10 @@ async function beginPendingExport(
   const taskSurface = () => container.querySelector('[data-testid="export-task-surface"]');
   const taskStatus = () => taskSurface()?.getAttribute('data-task-status');
   await act(async () => { root.render(createElement(EditorShell)); });
+  await act(async () => vi.dynamicImportSettled());
   await click(container.querySelector<HTMLButtonElement>('[data-testid="return-to-editor"]'));
   await click(container.querySelector<HTMLButtonElement>('[data-testid="quick-action-export"]'));
+  await act(async () => vi.dynamicImportSettled());
   expect(selectOutput).not.toHaveBeenCalled();
   await act(async () => { confirmExportWorkbench(container); });
   expect(selectOutput).toHaveBeenCalledTimes(1);
@@ -811,6 +813,7 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
     await act(async () => {
       mountedRoot!.render(createElement(EditorShell));
     });
+    await act(async () => vi.dynamicImportSettled());
 
     // Switch from Project Center to Editor without waiting for silence analysis to finish.
     const continueBtn = mountedContainer.querySelector('[data-testid="return-to-editor"]') as HTMLButtonElement;
@@ -834,6 +837,7 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
       exportBtn.click();
       await flushMicrotasks();
     });
+    await act(async () => vi.dynamicImportSettled());
     await act(async () => {
       confirmExportWorkbench(mountedContainer!);
       await flushMicrotasks();
@@ -1146,6 +1150,7 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
       overwriteApproved: false,
     });
     await capture.clickAction('按当前内容重新导出');
+    await act(async () => vi.dynamicImportSettled());
     await act(async () => { confirmExportWorkbench(capture.container); });
     expect(capture.taskStatus()).toBe('preparing');
     expect(capture.analyze).toHaveBeenCalledWith({
@@ -1241,12 +1246,14 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
     await act(async () => {
       mountedRoot!.render(createElement(EditorShell));
     });
+    await act(async () => vi.dynamicImportSettled());
     await act(async () => {
       (mountedContainer!.querySelector('[data-testid="return-to-editor"]') as HTMLButtonElement).click();
     });
     await act(async () => {
       (mountedContainer!.querySelector('[data-testid="quick-action-export"]') as HTMLButtonElement).click();
     });
+    await act(async () => vi.dynamicImportSettled());
     await act(async () => {
       confirmExportWorkbench(mountedContainer!);
       await vi.waitFor(() => {
@@ -1309,6 +1316,7 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
     await act(async () => {
       mountedRoot!.render(createElement(EditorShell));
     });
+    await act(async () => vi.dynamicImportSettled());
     await act(async () => {
       (mountedContainer!.querySelector('[data-testid="return-to-editor"]') as HTMLButtonElement).click();
     });

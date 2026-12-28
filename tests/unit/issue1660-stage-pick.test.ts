@@ -63,8 +63,10 @@ it('cancels only the unfinished stage pick on hide and permits a new Inspector p
   const centerX = () => host.querySelector<HTMLInputElement>('[data-testid="radial-burst-center-x"]')!.value;
   try {
     await act(async () => root.render(createElement(EditorShell)));
+    await act(async () => vi.dynamicImportSettled());
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="return-to-editor"]')!.click());
     await click('打开径向爆炸');
+    await act(async () => vi.dynamicImportSettled());
     await click('拾取中心');
     expect(pick.accept).toBeDefined();
     await act(async () => pick.accept!({ point: { x: 875, y: 410 } }));

@@ -682,7 +682,7 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     expect(talkingSection.querySelectorAll<HTMLSelectElement>('select')[1]!.value).toBe('');
   });
 
-  it('drives headed composite nod preview in the central canvas only for headed composite characters and stops cleanly', () => {
+  it('drives headed composite nod preview in the central canvas only for headed composite characters and stops cleanly', async () => {
     const project = buildRichProject();
     editorProjectStore.open('F:/tmp/p6-nod', project);
     shotStore.select(IDS.shot);
@@ -690,6 +690,7 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
 
     // Headless composite: NO head-nod controls
     openCharacter(IDS.headlessChar);
+    await act(async () => vi.dynamicImportSettled());
     const headlessNav = [...portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')];
     act(() => headlessNav[2]!.click());
     expect(portal.querySelector('[data-testid="character-talking-head-settings"]')).toBeNull();
@@ -697,6 +698,7 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     // Back to list and open headed composite
     act(() => portal.querySelector<HTMLButtonElement>('[data-testid="character-detail-back"]')!.click());
     openCharacter(IDS.headedChar);
+    await act(async () => vi.dynamicImportSettled());
     const headedNav = [...portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')];
     act(() => headedNav[2]!.click());
 
