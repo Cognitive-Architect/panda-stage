@@ -142,14 +142,16 @@ it('checks a saved pair at two story times and flashback, without carrying later
     const a = characters.create(base, { name: '甲', expressions: [{ name: '默认', assetId }] });
     let project = characters.create(a, { name: '乙', expressions: [{ name: '默认', assetId }] });
     const [actor, peer] = project.characters;
-    if (actor?.mode !== 'single-image' || peer?.mode !== 'single-image') throw Error('Expected single-image actors');
+    if (actor?.mode !== 'single-image' || peer?.mode !== 'single-image' || !actor.defaultExpressionId || !peer.defaultExpressionId)
+      throw Error('Expected single-image actors with default expressions');
+    const actorExpressionId = actor.defaultExpressionId, peerExpressionId = peer.defaultExpressionId;
     function addShot(name: string, ax: number, bx: number) {
       project = shots.create(project, { name, durationMs: 1000 });
       const shotId = project.shots.at(-1)!.id;
       const first = layers.createFromAsset(project, shotId, { version: 2, type: 'character-expression',
-        characterId: actor!.id, expressionId: actor!.defaultExpressionId, assetId, position: { x: ax, y: 180 } });
+        characterId: actor!.id, expressionId: actorExpressionId, assetId, position: { x: ax, y: 180 } });
       const second = layers.createFromAsset(first.project, shotId, { version: 2, type: 'character-expression',
-        characterId: peer!.id, expressionId: peer!.defaultExpressionId, assetId, position: { x: bx, y: 180 } });
+        characterId: peer!.id, expressionId: peerExpressionId, assetId, position: { x: bx, y: 180 } });
       project = second.project;
       return shotId;
     }
