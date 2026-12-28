@@ -352,12 +352,16 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       }
     }
     case 'production-needs': {
-      const { needs, parseIssues, unresolvedTemplates } = inspectProductionSceneNeeds(project, target.script, target.scene,
-        target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined);
-      const casting = target.includeCastingCandidates ? createProductionCastingSearch(project) : null;
-      return ok({ parseIssues, unresolvedTemplates,
-        ...projectPage(needs, target, need => need.name ?? '', need => casting
-          ? { ...need, casting: casting(need) } : need) });
+      try {
+        const { needs, parseIssues, unresolvedTemplates, shootOrder } = inspectProductionSceneNeeds(project, target.script, target.scene,
+          target.includeDialogueAudio || target.audioByOrdinal ? target.audioByOrdinal ?? {} : undefined, target.shootOrder);
+        const casting = target.includeCastingCandidates ? createProductionCastingSearch(project) : null;
+        return ok({ parseIssues, unresolvedTemplates, ...(shootOrder && { shootOrder }),
+          ...projectPage(needs, target, need => need.name ?? '', need => casting
+            ? { ...need, casting: casting(need) } : need) });
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Production needs could not be inspected.' };
+      }
     }
     case 'production-context': {
       const { shots, characters, assets, assetReferences, layers, dialogues, events, shotPages } = target.sections ?? { shots: {} };

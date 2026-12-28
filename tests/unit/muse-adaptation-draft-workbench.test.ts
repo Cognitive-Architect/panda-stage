@@ -59,6 +59,12 @@ it('from the actual Genesis workbench binds selected evidence into its native pl
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     act(() => button('检查背景、演员、道具和录音').click());
     expect(host.textContent).toContain('不存在的道具');
+    const order = host.querySelector<HTMLInputElement>('[aria-label="开拍顺序"]')!;
+    enter(order, '2'); act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('所有未跳过');
+    enter(order, '1'); act(() => button('检查背景、演员、道具和录音').click());
+    expect(host.textContent).toContain('按开拍顺序 1 查看工程匹配与缺口；不自动导入');
+    expect(host.textContent).toContain('prop · 不存在的道具 · missing · 镜头 1');
     expect(commit).not.toHaveBeenCalled();
     enter(field, script.replace('你好。', '再见。')); await settle();
     expect(host.textContent).toContain('剧本已改，旧绑定不能继续确认');

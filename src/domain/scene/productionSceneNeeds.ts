@@ -10,8 +10,22 @@ type Match = ReturnType<typeof resolveBackgroundMatch> | ReturnType<typeof resol
 type Kind = 'background' | 'cast' | 'prop';
 
 export function inspectProductionSceneNeeds(project: Project, script: string, scene: ScenePlanOverrides = {},
-  audioByOrdinal?: Readonly<Record<string, ScriptDialogueAudioOverride>>) {
+  audioByOrdinal?: Readonly<Record<string, ScriptDialogueAudioOverride>>, shootOrder?: readonly number[]) {
   const parsed = parseScriptSceneInput(script);
+  const included = parsed.blocks.filter(block => scene[block.index]?.included !== false).map(block => block.index);
+  const includedSet = new Set(included);
+  if (shootOrder && (shootOrder.length !== included.length || new Set(shootOrder).size !== shootOrder.length ||
+      shootOrder.some(index => !includedSet.has(index)))) {
+    throw Error('开拍顺序必须恰好包含所有未跳过的镜头编号，且不能重复。');
+  }
+  const ranks = new Map(shootOrder?.map((index, rank) => [index, rank] as const));
+  // Plan the same native needs once; reorder only the presentation and exact
+  // occurrence links, never the source script, selected material or IDs.
+  const ordered = <T extends { occurrences: { blockIndex: number }[] }>(rows: T[]) => shootOrder
+    ? rows.map(row => ({ ...row, occurrences: [...row.occurrences].sort((a, b) => ranks.get(a.blockIndex)! - ranks.get(b.blockIndex)!) }))
+      .sort((a, b) => ranks.get(a.occurrences[0]!.blockIndex)! - ranks.get(b.occurrences[0]!.blockIndex)!)
+    : rows;
+  const orderEvidence = shootOrder ? { shootOrder: [...shootOrder] } : {};
   const projected = new Map(project.characters.map(item => [item.id, item]));
   const needs = new Map<string, {
     id: string;
@@ -63,7 +77,8 @@ export function inspectProductionSceneNeeds(project: Project, script: string, sc
       collect('prop', resolvePropMatch(project, index, object.name, choice?.props?.[index]), block.index, index);
     }
   }
-  if (!audioByOrdinal) return { needs: [...needs.values()], parseIssues: parsed.issues, unresolvedTemplates };
+  if (shootOrder) unresolvedTemplates.sort((a, b) => ranks.get(a.blockIndex)! - ranks.get(b.blockIndex)!);
+  if (!audioByOrdinal) return { needs: ordered([...needs.values()]), parseIssues: parsed.issues, unresolvedTemplates, ...orderEvidence };
   const dialogueAudio = parseScriptPerformanceScenes(parsed, project.characters).dialogues
     .filter(line => scene[line.blockIndex]?.included !== false && !unresolvedTemplates.some(item => item.blockIndex === line.blockIndex)
       && (!line.parseIssue || line.parseIssue.code === 'DIALOGUE_UNKNOWN_SPEAKER' || line.parseIssue.code === 'DIALOGUE_AMBIGUOUS_SPEAKER'));
@@ -89,5 +104,5 @@ export function inspectProductionSceneNeeds(project: Project, script: string, sc
       ...(status === 'missing' ? { externalSearch: { id, search: key } } : {}),
     };
   });
-  return { needs: [...needs.values(), ...audio], parseIssues: parsed.issues, unresolvedTemplates };
+  return { needs: ordered([...needs.values(), ...audio]), parseIssues: parsed.issues, unresolvedTemplates, ...orderEvidence };
 }

@@ -365,6 +365,36 @@ it('unifies declared needs across shots while preserving project matches and ext
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
 });
 
+it('orders deduplicated episode preparation by explicit shoot order without merging a distinct selected appearance', () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/example/ordered-needs.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot();
+  const request = { kind: 'production-needs', script: { version: 1, shots: [
+    { name: '第一镜', cast: [{ name: '熊猫' }], props: ['旧木箱'] },
+    { name: '第二镜', cast: [{ name: '熊猫' }], props: ['旧木箱'] },
+    { name: '第三镜', cast: [{ name: '熊猫' }], props: ['缺失的杯'] },
+    { name: '不拍', cast: [{ name: '熊猫' }] },
+  ] }, scene: { 3: { cast: { 0: { characterId: IDS.character, expressionId: IDS.expressionAngry } } }, 4: { included: false } } };
+  const result = query({ ...request, shootOrder: [3, 2, 1] });
+  expect(result).toMatchObject({ ok: true, data: { shootOrder: [3, 2, 1], total: 4, items: [
+    { kind: 'cast', selected: { characterId: IDS.character, expressionId: IDS.expressionAngry }, occurrences: [{ blockIndex: 3 }] },
+    { kind: 'prop', name: '缺失的杯', status: 'missing', occurrences: [{ blockIndex: 3 }] },
+    { kind: 'cast', selected: { characterId: IDS.character, expressionId: IDS.expressionNormal }, occurrences: [{ blockIndex: 2 }, { blockIndex: 1 }] },
+    { kind: 'prop', name: '旧木箱', status: 'missing', occurrences: [{ blockIndex: 2 }, { blockIndex: 1 }] },
+  ] } });
+  expect(query({ ...request, script: { version: 1, shots: [
+    { name: '第一镜', template: '尚无模板甲' }, { name: '第二镜', cast: [{ name: '熊猫' }] },
+    { name: '第三镜', template: '尚无模板乙' }, { name: '不拍', cast: [{ name: '熊猫' }] },
+  ] }, scene: { 4: { included: false } }, shootOrder: [3, 2, 1] })).toMatchObject({ ok: true, data: {
+    unresolvedTemplates: [{ blockIndex: 3, templateName: '尚无模板乙' }, { blockIndex: 1, templateName: '尚无模板甲' }],
+    items: [{ kind: 'cast', occurrences: [{ blockIndex: 2 }] }],
+  } });
+  expect(query({ ...request, shootOrder: [3, 2] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(query({ ...request, shootOrder: [3, 2, 4] })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(() => parseQuery({ ...request, shootOrder: [3, 3, 1] })).toThrow();
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
+
 it('separates authored production gaps from schema errors and never inspects frames or edits the project', () => {
   const shotId = fixtureId(27);
   const dialogueId = fixtureId(28);
