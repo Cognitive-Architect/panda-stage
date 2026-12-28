@@ -331,7 +331,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return undefined;
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
-    start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string): DesktopAutomationResult {
+    start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string, reuse?: { jobId: string; resumeId: string; previewId: string }): DesktopAutomationResult {
       const prior = resumeId && [...jobs.values()].find(job => job.resume?.id === resumeId);
       if (prior) {
         if (!symbol || prior.sourcePath !== sourcePath || prior.expectedSourceVersion !== expectedSourceVersion ||
@@ -381,6 +381,43 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       }
       if ([...jobs.values()].some(job => !job.settled)) {
         return { ok: false, code: 'UNAVAILABLE', message: 'Another desktop FLA inspection is running.' };
+      }
+      // Only a completed, exclusively board-owned preview may transfer its
+      // existing parser session to a new board request. Source resolution and
+      // digest/permission checks have already run for this new request.
+      const reusable = reuse && resumeId && symbol && live(reuse.jobId);
+      if (reusable && reuse && resumeId && symbol) {
+        const { job: previous, result } = reusable;
+        const old = previous.symbol;
+        const selected = previous.shown?.get(reuse.previewId);
+        const prepared = findPreview(previous, reuse.previewId);
+        const confirmed = snapshots?.getConfirmedPreview(reuse.previewId);
+        if (old && !old.error && prepared?.response?.ok && !prepared.cancelled && previous.settled && previous.resume?.id === reuse.resumeId &&
+            previous.sourcePath === sourcePath && previous.expectedSourceVersion === expectedSourceVersion &&
+            old.previewId === reuse.previewId && previous.resume.selection.frameIndex === old.frameIndex &&
+            isDeepStrictEqual({ ...previous.resume.selection, frameIndex: undefined }, { ...symbol, frameIndex: undefined }) &&
+            selected && matchesSelection(selected.snapshot.target, symbol) &&
+            confirmed?.sessionId === result.sessionId && !hasOtherSymbolWork(previous, old)) {
+          const frameIndex = symbol.frameIndex ?? 0;
+          if (frameIndex >= selected.snapshot.target.frameCount) {
+            return { ok: false, code: 'INVALID_REQUEST', message: 'The frame is outside the selected source target.' };
+          }
+          const nextSelection = { ...symbol, sceneId: old.sceneId, previewId: old.previewId };
+          const reusedPreview = selected.snapshot.target.selectedFrameIndex === frameIndex;
+          if (!reusedPreview) {
+            const rendered = renderSnapshot(previous, result.sessionId, { ...selected.snapshot.target, selectedFrameIndex: frameIndex });
+            if (!rendered) return { ok: false, code: 'UNAVAILABLE', message: 'Too many FLA previews are currently running.' };
+            previous.previews?.delete(reuse.previewId);
+            previous.shown?.delete(reuse.previewId);
+            nextSelection.previewId = rendered.preview.id;
+            previous.settled = false;
+            void rendered.done.finally(() => { previous.settled = true; });
+          }
+          previous.symbol = nextSelection;
+          previous.resume = { id: resumeId, selection: { ...symbol } };
+          return ok({ jobId: previous.id, status: reusedPreview ? 'completed' : 'running',
+            startedAt: previous.startedAt, reusedInspection: true, reusedPreview });
+        }
       }
       prune();
       const job: Job = { id: randomUUID(), startedAt: Date.now(), sourcePath, expectedSourceVersion,

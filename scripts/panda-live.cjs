@@ -7,6 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const LIBRARY_BOARD_CHECKPOINT_LIMIT = 256 * 1024;
+const LIBRARY_BOARD_BUSY_WAIT_MS = 15_000;
+const isInspectionBusy = result => !result.ok && result.code === 'UNAVAILABLE' &&
+  result.message === 'Another desktop FLA inspection is running.';
 const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
 // Keep three seconds past Main's deadline for the final receipt, including
@@ -982,7 +985,7 @@ async function buildLibraryBoard(descriptor, input, folder, checkpointFile) {
   const items = candidates.map((params, index) => ({
     number: String(index + 1).padStart(2, '0'), status: 'pending', nextCommand: { name: 'library.inspect', params },
   }));
-  const resumable = progress ? (resume ?? candidates.map(() => ({ id: randomUUID() }))) : [];
+  const resumable = resume ?? candidates.map(() => ({ id: randomUUID() }));
   async function checkpoint() {
     // Persist unfinished identities before publishing a board that marks a
     // candidate complete. The local todo never contains credentials.
@@ -1004,68 +1007,120 @@ async function buildLibraryBoard(descriptor, input, folder, checkpointFile) {
     else await fs.unlink(remainingPath);
     return board;
   }
-  let latest;
+  let latest, retained, prefetched;
+  const sameSource = (a, b) => ['root', 'relativePath', 'archiveEntry'].every(key => a[key] === b[key]);
+  async function pinSource(params) {
+    const { root, relativePath, expectedSource, archiveEntry } = params;
+    const selected = await command(descriptor, 'library.preview', { mode: 'select',
+      candidates: [{ root, relativePath, expectedSource, ...(archiveEntry ? { archiveEntry } : {}) }] });
+    const receipt = selected.data?.results?.[0];
+    return selected.ok && receipt?.status === 'selected' && receipt.nextCommand?.name === 'fla.inspect.start' &&
+      typeof receipt.nextCommand.params.expectedSourceVersion === 'string'
+      ? { sourceVersion: receipt.nextCommand.params.expectedSourceVersion }
+      : { reason: selected.message ?? receipt?.reason ?? 'Unable to pin the source version.' };
+  }
+  const sameTimeline = (a, b) => ['root', 'relativePath', 'archiveEntry', 'libraryItemName', 'sourceTimelineIndex']
+    .every(key => a[key] === b[key]);
+  async function releaseSelected(selection) {
+    if (selection) await command(descriptor, 'library.inspect.cancel', { jobId: selection.jobId,
+      board: { resumeId: selection.resumeId, sourceVersion: selection.sourceVersion,
+        ...(selection.previewId ? { previewId: selection.previewId } : {}) } }).catch(() => undefined);
+  }
   if (progress) await checkpoint();
-  for (const item of items) {
-    const { number, nextCommand: { params } } = item;
-    let jobId, observedPreviewId;
-    const pending = resumable[Number(number) - 1];
-    try {
-      if (pending && !pending.sourceVersion) {
-        // Pin selected content before dispatch: losing the start receipt must
-        // not silently accept newly selected bytes after a full Main restart.
-        const { root, relativePath, expectedSource, archiveEntry } = params;
-        const selected = await command(descriptor, 'library.preview', { mode: 'select',
-          candidates: [{ root, relativePath, expectedSource, ...(archiveEntry ? { archiveEntry } : {}) }] });
-        const receipt = selected.data?.results?.[0];
-        if (!selected.ok || receipt?.status !== 'selected' || receipt.nextCommand?.name !== 'fla.inspect.start' ||
-            typeof receipt.nextCommand.params.expectedSourceVersion !== 'string') {
-          item.reason = selected.message ?? receipt?.reason ?? 'Unable to pin the source version.';
+  try {
+    for (const item of items) {
+      const { number, nextCommand: { params } } = item;
+      if (retained && !sameTimeline(retained.params, params)) {
+        await releaseSelected(retained);
+        retained = undefined;
+      }
+      let jobId, observedPreviewId;
+      const pending = resumable[Number(number) - 1];
+      try {
+        if (!pending.sourceVersion) {
+          // Pin selected content before dispatch: losing the start receipt must
+          // not silently accept newly selected bytes after a full Main restart.
+          const prior = retained && retained.params.expectedSource === params.expectedSource
+            ? { sourceVersion: retained.sourceVersion } : undefined;
+          const prepared = prior ?? (prefetched?.id === pending.id ? await prefetched.result : undefined);
+          prefetched = undefined;
+          const receipt = prepared?.sourceVersion ? prepared : await pinSource(params);
+          if (!receipt.sourceVersion) { item.reason = receipt.reason; continue; }
+          pending.sourceVersion = receipt.sourceVersion;
+          if (progress) await checkpoint();
+        }
+        const reuse = retained && (!pending.sourceVersion || pending.sourceVersion === retained.sourceVersion)
+          ? { jobId: retained.jobId, resumeId: retained.resumeId, previewId: retained.previewId } : undefined;
+        const request = { ...params, resume: { id: pending.id, sourceVersion: pending.sourceVersion, ...(reuse ? { reuse } : {}) } };
+        const busyDeadline = performance.now() + LIBRARY_BOARD_BUSY_WAIT_MS;
+        let started = await command(descriptor, 'library.inspect', request);
+        // Busy is an explicit native refusal before dispatch, not an unknown
+        // receipt. Retry only that exact response, keeping the same pinned ID
+        // and bytes. Main rechecks the grant and file for every submission.
+        while (isInspectionBusy(started) && performance.now() < busyDeadline) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(500, Math.max(0, busyDeadline - performance.now()))));
+          if (performance.now() >= busyDeadline) break;
+          started = await command(descriptor, 'library.inspect', request);
+        }
+        if (!started.ok) {
+          item.reason = isInspectionBusy(started) ? 'Another desktop FLA inspection is running. Board wait expired; this item was not inspected.' : started.message;
           continue;
         }
-        pending.sourceVersion = receipt.nextCommand.params.expectedSourceVersion;
-        await checkpoint();
+        jobId = started.data.jobId;
+        pending.sourceVersion = started.data.resumeSourceVersion;
+        if (retained && retained.jobId !== jobId) await releaseSelected(retained);
+        retained = undefined;
+        // Only independent source fingerprinting overlaps the current native
+        // preview. Never dispatch two FLA starts or change shelf mutation order.
+        // The next start still normalizes, rechecks permission and compares bytes.
+        const next = items[Number(number)];
+        const nextPending = resumable[Number(number)];
+        if (progress && next && nextPending && !nextPending.sourceVersion &&
+            !sameSource(params, next.nextCommand.params)) {
+          prefetched = { id: nextPending.id, result: pinSource(next.nextCommand.params).catch(() => undefined) };
+        }
+        let result = await command(descriptor, 'library.inspect.status', { jobId });
+        while (result.ok && result.data.status === 'running') {
+          await new Promise(resolve => setTimeout(resolve, 150));
+          result = await command(descriptor, 'library.inspect.status', { jobId });
+        }
+        if (result.ok && typeof result.data.previewId === 'string') observedPreviewId = result.data.previewId;
+        if (!result.ok || result.data.status !== 'completed') {
+          item.reason = result.message ?? result.data?.error?.message ?? 'Preview unavailable.';
+          continue;
+        }
+        const { snapshot, code, pngBase64 } = result.data;
+        const { sourceLibraryItemName, frameCount, selectedFrameIndex } = snapshot.target;
+        if (sourceLibraryItemName !== params.libraryItemName || selectedFrameIndex !== (params.frameIndex ?? 0)) {
+          item.reason = 'The preview does not match the requested symbol and frame.';
+          continue;
+        }
+        const imagePath = path.join(directory, number + '.png');
+        await fs.writeFile(imagePath, Buffer.from(pngBase64, 'base64'), { flag: 'wx', mode: 0o600 });
+        Object.assign(item, { status: 'completed', imagePath, code, frameCount, selectedFrameIndex,
+          width: snapshot.preview.width, height: snapshot.preview.height,
+          imageSha256: snapshot.preview.sha256,
+          ...(started.data.reusedInspection ? { reusedInspection: true, reusedPreview: started.data.reusedPreview === true } : {}) });
+        if (keep) {
+          const saved = await command(descriptor, 'library.shelf', { root: params.root,
+            action: { type: 'keep', jobId, previewId: result.data.previewId } }).catch(() => null);
+          if (saved?.ok) item.shelfId = saved.data.items[0].id;
+          else item.shelfError = saved?.message ?? 'Candidate could not be saved to the shelf.';
+        }
+      } catch (error) { item.reason = error.message; }
+      finally {
+        if (item.status === 'pending') item.status = 'failed';
+        if (jobId && pending.sourceVersion) {
+          const selection = { jobId, resumeId: pending.id, sourceVersion: pending.sourceVersion,
+            previewId: observedPreviewId, params };
+          if (item.status === 'completed' && observedPreviewId) retained = selection;
+          else await releaseSelected(selection);
+        }
+        if (progress) latest = await checkpoint();
       }
-      const started = await command(descriptor, 'library.inspect', pending ? { ...params, resume: pending } : params);
-      if (!started.ok) { item.reason = started.message; continue; }
-      jobId = started.data.jobId;
-      let result;
-      do {
-        await new Promise(resolve => setTimeout(resolve, 150));
-        result = await command(descriptor, 'library.inspect.status', { jobId });
-      } while (result.ok && result.data.status === 'running');
-      if (result.ok && typeof result.data.previewId === 'string') observedPreviewId = result.data.previewId;
-      if (!result.ok || result.data.status !== 'completed') {
-        item.reason = result.message ?? result.data?.error?.message ?? 'Preview unavailable.';
-        continue;
-      }
-      const { snapshot, code, pngBase64 } = result.data;
-      const { sourceLibraryItemName, frameCount, selectedFrameIndex } = snapshot.target;
-      if (sourceLibraryItemName !== params.libraryItemName || selectedFrameIndex !== (params.frameIndex ?? 0)) {
-        item.reason = 'The preview does not match the requested symbol and frame.';
-        continue;
-      }
-      const imagePath = path.join(directory, number + '.png');
-      await fs.writeFile(imagePath, Buffer.from(pngBase64, 'base64'), { flag: 'wx', mode: 0o600 });
-      Object.assign(item, { status: 'completed', imagePath, code, frameCount, selectedFrameIndex,
-        width: snapshot.preview.width, height: snapshot.preview.height,
-        imageSha256: snapshot.preview.sha256 });
-      if (keep) {
-        const saved = await command(descriptor, 'library.shelf', { root: params.root,
-          action: { type: 'keep', jobId, previewId: result.data.previewId } }).catch(() => null);
-        if (saved?.ok) item.shelfId = saved.data.items[0].id;
-        else item.shelfError = saved?.message ?? 'Candidate could not be saved to the shelf.';
-      }
-    } catch (error) { item.reason = error.message; }
-    finally {
-      if (item.status === 'pending') item.status = 'failed';
-      if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId,
-        ...(pending?.sourceVersion ? { board: { resumeId: pending.id, sourceVersion: pending.sourceVersion,
-          ...(observedPreviewId ? { previewId: observedPreviewId } : {}) } } : {}) }).catch(() => undefined);
-      if (progress) latest = await checkpoint();
     }
-  }
-  return latest ?? writeLibraryBoard(directory, items, columns);
+    return latest ?? writeLibraryBoard(directory, items, columns);
+  } finally { await releaseSelected(retained); }
 }
 
 // Publish only complete files inside this run's new private board directory.

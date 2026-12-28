@@ -576,7 +576,7 @@ async function matchesLibraryVersion(source: string, version: string, signal: Ab
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
-  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }, resumeId?: string) => DesktopAutomationResult,
+  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }, resumeId?: string, reuse?: NonNullable<Inspect['resume']>['reuse']) => DesktopAutomationResult,
   mayPreview?: (source: string) => boolean,
 ): Promise<DesktopAutomationResult> {
   const resolved = await resolveLibrarySource(command, true, new HashService(), signal, mayPreview);
@@ -599,7 +599,7 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
     ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
   };
   if (!command.resume) return start(resolved.source, resolved.selectedVersion, target);
-  const result = start(resolved.source, resolved.selectedVersion, target, command.resume.id);
+  const result = start(resolved.source, resolved.selectedVersion, target, command.resume.id, command.resume.reuse);
   return result.ok ? { ...result, data: { ...result.data, resumeSourceVersion: resolved.selectedVersion } } : result;
 }
 
