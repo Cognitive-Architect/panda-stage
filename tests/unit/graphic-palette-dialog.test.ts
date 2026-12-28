@@ -5,8 +5,8 @@ import { expect, it, vi } from 'vitest';
 import { GraphicPaletteButton } from '../../src/renderer/features/properties/GraphicPaletteDialog';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { buildSourceGraphicMultiFrameFixture } from '../helpers/nativeGraphicExposureFixtures';
-import { placeGraphicLayer } from '../helpers/nativeGraphicProject';
-import { resolveInstanceDrawings } from '../../src/domain';
+import { buildSourceGraphicFixture, placeGraphicLayer } from '../helpers/nativeGraphicProject';
+import { LayerService, resolveInstanceDrawings } from '../../src/domain';
 
 vi.mock('../../src/renderer/features/properties/FlaGraphicInspectorPreview', () => ({
   FlaGraphicInspectorPreview: () => null,
@@ -99,5 +99,58 @@ it('compares a local draft, cancels without a trace and applies a chosen color o
     editor.clear();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  }
+});
+
+it('loads a complete saved chain, adjusts only its second step, and commits the independent look in one undo', async () => {
+  const fixture = buildSourceGraphicFixture();
+  const { project, shotId, definitionId } = fixture;
+  const definition = project.animations.find(row => row.id === definitionId)!;
+  if (!('kind' in definition) || definition.kind !== 'fla-graphic') throw Error('Expected graphic');
+  const a = placeGraphicLayer(project, shotId, definition.id);
+  const b = placeGraphicLayer(a.project, shotId, definition.id);
+  const service = new LayerService(), read = async () => undefined;
+  const target = { shotId, animationId: definition.id, layerId: a.layerId };
+  const one = await service.planGraphicPalette(b.project, { ...target, recipeName: '第一步', colors: [{ from: '#CC5533', to: '#81182B' }] }, read);
+  const two = await service.planGraphicPalette(one.project, { ...target, recipeName: '第二步', colors: [{ from: '#81182B', to: '#225588' }] }, read);
+  editor.open('D:/recipe-chain', two.project);
+  const snapshot = editor.getSnapshot()!;
+  const original = snapshot.project.shots[0]!.layers.find(row => row.id === a.layerId)!;
+  const layer = snapshot.project.shots[0]!.layers.find(row => row.id === b.layerId)!;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readCanvasImage: vi.fn().mockResolvedValue({ ok: false }) } });
+  vi.useFakeTimers();
+  const select = (label: string) => document.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!;
+  const button = (label: string) => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+  try {
+    await act(async () => { root.render(createElement(GraphicPaletteButton, { snapshot,
+      target: { animation: definition, layer, shotId, layerId: b.layerId }, disabled: false })); });
+    await act(async () => button('元件配色').click());
+    await act(async () => { select('套用整套加工').value = '0'; select('套用整套加工').dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(button('应用配色').disabled).toBe(false);
+    await act(async () => { select('加工步骤').value = '1'; select('加工步骤').dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => {
+      const input = document.querySelector<HTMLInputElement>('[aria-label="步骤新色 1"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '#113355');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(editor.getSnapshot()).toBe(snapshot);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    expect(button('应用配色').disabled).toBe(false);
+    await act(async () => button('应用配色').click());
+    const next = editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === b.layerId)!;
+    expect(next.flaGraphicPaletteSteps).toMatchObject([{ recipeName: '第一步', colors: [{ to: '#81182B' }] },
+      { recipeName: '第二步', colors: [{ to: '#113355' }] }]);
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === a.layerId)).toEqual(original);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === b.layerId)).toEqual(layer);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); editor.clear(); vi.useRealTimers(); vi.unstubAllGlobals();
   }
 });

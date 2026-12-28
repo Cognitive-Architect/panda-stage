@@ -1,4 +1,4 @@
-import { GraphicPaletteRecipeSchema } from '../domain/graphic-palette';
+import { GraphicPaletteChainSchema, GraphicPaletteRecipeSchema } from '../domain/graphic-palette';
 import { EditorialCutContinuitySubjectKeySchema } from '../domain/models/editorialCutContinuity';
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
@@ -390,7 +390,10 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
-const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(), ...GraphicPaletteRecipeSchema.shape };
+const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(), ...GraphicPaletteRecipeSchema.shape,
+  colors: GraphicPaletteRecipeSchema.shape.colors.optional(), recipeSteps: GraphicPaletteChainSchema.optional() };
+const paletteSelectionExclusive = (step: { recipeSteps?: unknown; colors?: unknown[]; layerNames?: unknown; visibility?: unknown[]; recipeName?: unknown }) =>
+  !step.recipeSteps || (!step.colors?.length && !step.layerNames && !step.visibility?.length && !step.recipeName);
 const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
   textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
   cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),
@@ -1233,9 +1236,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     characterId: z.uuid(), skinId: z.uuid(), stroke: VectorSkinBrushStrokeSchema }),
   z.strictObject({ name: z.literal('character.vector-skin.weight'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), skinId: z.uuid(), edit: VectorSkinAnchorEditSchema }),
-  z.strictObject({ name: z.literal('graphic.palette.plan'), ...GraphicPaletteSelection, colors: GraphicPaletteRecipeSchema.shape.colors.optional() }),
+  z.strictObject({ name: z.literal('graphic.palette.plan'), ...GraphicPaletteSelection }).refine(paletteSelectionExclusive),
   z.strictObject({ name: z.literal('graphic.palette.apply'), ...GraphicPaletteSelection })
-    .refine(step => step.colors.length > 0 || Boolean(step.visibility?.length)),
+    .refine(step => paletteSelectionExclusive(step) && (Boolean(step.recipeSteps) || !!step.colors?.length || Boolean(step.visibility?.length))),
   z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),

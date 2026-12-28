@@ -43,6 +43,7 @@ import {
   type StaticArrayOrientationMode,
 } from '../geometry';
 import { planInstanceColors, type GraphicPaletteInput, type PaletteDrawingCache, type ReadDrawing } from './GraphicPaletteService';
+import { GraphicPaletteChainSchema, GraphicPaletteRecipeSchema, type GraphicPaletteRecipe } from '../graphic-palette';
 import { evaluateAnimationEase } from '../evaluate-animation-core';
 import {
   FLA_GRAPHIC_IDENTITY_ALIAS_ID_PATTERN,
@@ -1665,10 +1666,66 @@ export class LayerService {
     }
   }
 
-  async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
+  async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache): Promise<{
+    project: Project;
+    changedOrdinals: number[];
+    value: Awaited<ReturnType<typeof planInstanceColors>>['report'] & {
+      recipes: GraphicPaletteRecipe[];
+      chain?: { status: 'ready' | 'blocked' | 'already-recorded'; reason?: string; steps: {
+        index: number; status: 'ready' | 'blocked' | 'not-run'; missingLayers: string[]; missingColors: string[];
+        skippedShapes: number; changedFrames: number;
+      }[] };
+    };
+  }> {
+    if (!input.recipeSteps) return this.planGraphicPaletteStep(project, input, read, cache);
+    if (input.colors?.length || input.layerNames || input.visibility?.length || input.recipeName)
+      throw Error('整套配方与单步配色不能同时套用。');
+    const chain = GraphicPaletteChainSchema.parse(input.recipeSteps);
+    const { layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
+    if (definition.id !== input.animationId) throw Error('元件已更换，请重新取色。');
+    const recipes = layer.flaGraphicPaletteSteps ?? [];
+    const sameStep = (a: GraphicPaletteRecipe, b: GraphicPaletteRecipe) =>
+      JSON.stringify(GraphicPaletteRecipeSchema.parse(a)) === JSON.stringify(GraphicPaletteRecipeSchema.parse(b));
+    const initial = { layerNames: [...new Set(definition.structure!.frames.flatMap(frame => frame.layers.map(row => row.name)))],
+      hiddenLayers: [...(layer.flaGraphicHiddenLayers ?? [])], missingLayers: [] as string[], colors: [] as Awaited<ReturnType<typeof planInstanceColors>>['report']['colors'],
+      changedRegions: 0, changedFrames: 0, skippedShapes: 0, recipes };
+    type ChainRow = { index: number; status: 'ready' | 'blocked' | 'not-run'; missingLayers: string[]; missingColors: string[];
+      skippedShapes: number; changedFrames: number };
+    const steps: ChainRow[] = chain.map((_, index) => ({ index, status: 'not-run', missingLayers: [], missingColors: [], skippedShapes: 0, changedFrames: 0 }));
+    if (recipes.length === chain.length && recipes.every((step, index) => sameStep(step, chain[index]!)))
+      return { project, changedOrdinals: [], value: { ...initial, chain: { status: 'already-recorded', steps,
+        reason: '目标已有同一配方记录；不重复加工，也不宣称当前画面未经后来手修。' } } };
+    if (recipes.length || layer.flaGraphicInstanceShapeOverrides || layer.flaGraphicHiddenLayers?.length)
+      return { project, changedOrdinals: [], value: { ...initial, chain: { status: 'blocked', steps,
+        reason: '目标已有配色、显隐或局部画稿修正；请选择独立兼容的原样实例，保留已完成作品。' } } };
+    let draft = project, changedRegions = 0;
+    const changed = new Set<number>();
+    let last = initial;
+    for (const [index, step] of chain.entries()) {
+      const plan = await this.planGraphicPaletteStep(draft, { shotId: input.shotId, layerId: input.layerId,
+        animationId: input.animationId, ...step }, read, cache);
+      const { value } = plan;
+      const matched = new Set(plan.matchedPairIndexes);
+      const missingColors = step.colors.filter((_, index) => !matched.has(index)).map(pair => pair.from);
+      const complete = value.changedFrames > 0 && !value.missingLayers.length && !missingColors.length &&
+        !value.skippedShapes && value.recipes.length === index + 1 && sameStep(value.recipes[index]!, step);
+      steps[index] = { index, status: complete ? 'ready' : 'blocked', missingLayers: value.missingLayers, missingColors,
+        skippedShapes: value.skippedShapes, changedFrames: value.changedFrames };
+      if (!complete) return { project, changedOrdinals: [], value: { ...initial, chain: { status: 'blocked', steps,
+        reason: '存在未匹配、已满足或复杂受保护步骤；未写入任何步骤，请逐项重配。' } } };
+      draft = plan.project;
+      changedRegions += value.changedRegions;
+      plan.changedOrdinals.forEach(ordinal => changed.add(ordinal));
+      last = value;
+    }
+    return { project: draft, changedOrdinals: [...changed], value: { ...last,
+      changedFrames: changed.size, changedRegions, chain: { status: 'ready', steps } } };
+  }
+
+  private async planGraphicPaletteStep(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
     const { shot, layerIndex, layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
     if (input.animationId !== definition.id) throw Error('元件已更换，请重新取色。');
-    const { changes, report, visibility } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
+    const { changes, report, visibility, changedOrdinals, matchedPairIndexes } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
       try {
         return this.resolveOrSeedShapeNodeOverride({ existingOverride: undefined,
           sourceShapeRef: node.sourceRef, fallbackViewBox: node.fallbackViewBox, svgText });
@@ -1678,7 +1735,7 @@ export class LayerService {
       }
     }, cache);
     const recipes = layer.flaGraphicPaletteSteps ?? [];
-    if (!report.changedFrames) return { project, value: { ...report, recipes } };
+    if (!report.changedFrames) return { project, changedOrdinals, matchedPairIndexes, value: { ...report, recipes } };
     const steps = [...recipes, {
       ...(input.recipeName?.trim() ? { recipeName: input.recipeName.trim() } : {}),
       ...(input.layerNames?.length && report.changedRegions ? { layerNames: [...input.layerNames] } : {}),
@@ -1695,7 +1752,7 @@ export class LayerService {
     if (report.hiddenLayers.length) updated.flaGraphicHiddenLayers = report.hiddenLayers;
     else delete updated.flaGraphicHiddenLayers;
     layers[layerIndex] = updated;
-    return { project: this.replaceShot(project, { ...shot, layers }), value: { ...report, recipes: steps } };
+    return { project: this.replaceShot(project, { ...shot, layers }), changedOrdinals, matchedPairIndexes, value: { ...report, recipes: steps } };
   }
 
   private commitShapeOverrides(
