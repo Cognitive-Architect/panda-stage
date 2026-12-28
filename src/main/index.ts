@@ -900,7 +900,10 @@ async function initialize(): Promise<void> {
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, libraryMedia);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
-  const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
+  const thumbnailGenerator = new NativeImageThumbnailGenerator(
+    new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
+    nativeImage,
+  );
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
@@ -1009,10 +1012,7 @@ async function initialize(): Promise<void> {
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   });
   const thumbnailCache = new CacheService();
-  const thumbnailService = new ThumbnailService(
-    thumbnailCache,
-    new NativeImageThumbnailGenerator(thumbnailGenerator, nativeImage),
-  );
+  const thumbnailService = new ThumbnailService(thumbnailCache, thumbnailGenerator);
   const assetMetadataService = new AssetMetadataService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
