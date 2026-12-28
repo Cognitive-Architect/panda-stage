@@ -13,7 +13,7 @@ import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation
 import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 
 it('keeps a versioned source comparison and detaches only that association after reopen', async () => {
-  const folder = await mkdtemp(path.join(tmpdir(), 'panda-material-links-'));
+  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-material-links-')));
   const root = path.join(folder, 'originals');
   await mkdir(root);
   const bytes = { '武士.fla': '<DOMDocument><DOMLayer visible="false"/></DOMDocument>', '武士.png': 'wrong image',

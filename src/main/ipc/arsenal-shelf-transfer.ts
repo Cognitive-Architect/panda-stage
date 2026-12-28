@@ -25,11 +25,13 @@ const fold = (file: string) => process.platform === 'win32' ? file.toLowerCase()
 
 // The fingerprint contains no path or raw filesystem identifiers. Directory
 // mtime changes during normal use; canonical path + stable object identity
-// deliberately do not bind those unrelated mutations.
+// deliberately do not bind those unrelated mutations. Use the native
+// resolver, like the async root selection: the JS resolver can retain
+// Windows 8.3 aliases even when the directory itself has not changed.
 function destinationVersion(requested: string, canonical: string) {
   try {
     const stat = lstatSync(canonical, { bigint: true });
-    if (!stat.isDirectory() || stat.isSymbolicLink() || fold(realpathSync(requested)) !== fold(canonical))
+    if (!stat.isDirectory() || stat.isSymbolicLink() || fold(realpathSync.native(requested)) !== fold(canonical))
       throw destinationChanged();
     return createHash('sha256').update(JSON.stringify([fold(canonical), stat.dev.toString(), stat.ino.toString(),
       stat.birthtimeNs.toString()])).digest('hex');
@@ -47,7 +49,7 @@ function pinDestination(requested: string, canonical: string, expected?: string)
 // Opening a copied shelf must still refer to the directory just copied.
 export function checkShelfDestination(requested: string, expected: string) {
   try {
-    if (destinationVersion(requested, realpathSync(requested)) !== expected) throw destinationChanged();
+    if (destinationVersion(requested, realpathSync.native(requested)) !== expected) throw destinationChanged();
   } catch { throw destinationChanged(); }
 }
 

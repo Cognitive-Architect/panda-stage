@@ -26,6 +26,17 @@ vi.mock('node:fs/promises', async importOriginal => {
   } };
 });
 
+// Windows' 8.3 path aliases can remain lexical in fs.realpathSync while
+// fs/promises.realpath and fs.realpathSync.native resolve the same directory.
+// Model that one path-spelling discrepancy; filesystem identities are real.
+const shortPath = vi.hoisted(() => ({ alias: '' }));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const wrapped = Object.assign((file: string) => shortPath.alias === file ? file : actual.realpathSync(file),
+    { native: actual.realpathSync.native });
+  return { ...actual, realpathSync: wrapped };
+});
+
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 async function fixture() {
   const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-transfer-')));
@@ -782,4 +793,34 @@ it('revalidates the exact source correction history before supplementing an exis
     expect(await shelf.run(destination, { type: 'actor-impact', ids: [aDest.id], includeHistory: true }, 'director'))
       .toMatchObject({ impact: [{ actorHistory: expect.arrayContaining([expect.objectContaining({ reason: '重新确认原名' })]) }] });
   } finally { await close(); }
+});
+
+it('matches the native directory pin across a lexical Windows-style alias without accepting a replacement', async () => {
+  const { root, destination, profile, shelf, keep, list, close } = await fixture();
+  const alias = path.join(profile, 'SHORT~1'), replacement = path.join(profile, '另一新库');
+  try {
+    await mkdir(replacement);
+    await symlink(destination, alias, 'junction');
+    shortPath.alias = alias;
+    await keep('A.fla', 'same A');
+    for (const directory of [destination, replacement]) await writeFile(path.join(directory, 'A.fla'), 'same A');
+    const action = { type: 'relocate', destination: alias } as const;
+    const preview = await shelf.transfer(root, action, undefined, 'agent');
+    expect(preview).toMatchObject({ matched: 1, destinationVersion: expect.any(String) });
+    const apply = { ...action, apply: true, expectedDestinationVersion: preview.destinationVersion, expectedSourceVersion: preview.sourceVersion };
+    expect(await shelf.transfer(root, apply, undefined, 'agent')).toMatchObject({ added: 1 });
+    const { checkShelfDestination } = await import('../../src/main/ipc/arsenal-shelf-transfer');
+    checkShelfDestination(alias, preview.destinationVersion!);
+    // The next real CLI step backs up to the same aliased parent. It must use
+    // the same native identity check before creating the exclusive output.
+    expect(await shelf.transfer(root, { type: 'backup', file: path.join(alias, 'selected.arsenal'), apply: true }, undefined, 'agent'))
+      .toMatchObject({ added: 1 });
+    expect(await readdir(destination)).toContain('selected.arsenal');
+    await rm(alias, { force: true });
+    await symlink(replacement, alias, 'junction');
+    expect(() => checkShelfDestination(alias, preview.destinationVersion!)).toThrow(/重新预览/u);
+    await expect(shelf.transfer(root, apply, undefined, 'agent')).rejects.toThrow(/重新预览/u);
+    expect((await list(replacement)).items).toHaveLength(0);
+    expect((await list(destination)).items).toHaveLength(1);
+  } finally { shortPath.alias = ''; await close(); }
 });

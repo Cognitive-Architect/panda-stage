@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { expect, it } from 'vitest';
@@ -17,7 +17,7 @@ const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwM
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 it('inspects carried creative records and separate shelf/grant boundaries in an isolated local continuation', async () => {
-  const folder = await mkdtemp(path.join(os.tmpdir(), 'arsenal-continuation-'));
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), 'arsenal-continuation-')));
   const sender = path.join(folder, 'sender'), recipient = path.join(folder, 'recipient');
   const sourceProfile = path.join(sender, 'profile'), targetProfile = path.join(recipient, 'profile');
   const sourceLibrary = path.join(sender, 'library'), targetLibrary = path.join(recipient, 'library');

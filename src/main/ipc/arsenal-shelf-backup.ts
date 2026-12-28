@@ -74,7 +74,7 @@ export async function backupShelf(records: ShelfRecords, knowledge: readonly Por
   const outputPath = parent ? path.join(parent, path.basename(action.file)) : action.file;
   const check = () => {
     signal.throwIfAborted(); authorize?.(action.file); authorize?.(outputPath);
-    if (parent && realpathSync(path.dirname(action.file)) !== parent)
+    if (parent && realpathSync.native(path.dirname(action.file)) !== parent)
       throw new ShelfNotice('保存位置已变化，停止备份；已完成记录可保留。');
   };
   check();
