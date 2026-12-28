@@ -3,6 +3,7 @@ import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { captureShotInputs, changedShotInputs } from './ShotFinalService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
+import type { ReviewReworkPlan } from './ReviewReworkService';
 
 function locationProblem(shot: Shot, note: Pick<ArsenalNote, 'timeMs' | 'layerId'>) {
   if (note.timeMs >= shot.durationMs) return 'outside-shot';
@@ -18,7 +19,8 @@ export function readArsenalNotes(project: Project, shot: Shot) {
     const changed = changedShotInputs(version, live);
     const status = locationProblem(shot, note) ?? (changed.length ? 'review' : 'current');
     return { kind: 'note', ...note, status, changed, ...(repairHistory ? { repairHistory: repairHistory.map(row => ({ ...row,
-      currentInputs: changedShotInputs(row.after, live).length === 0 })) } : {}) } as const;
+      currentInputs: changedShotInputs(row.after, live).length === 0 &&
+        (!row.nativeRework || row.nativeRework.fps === project.fps) })) } : {}) } as const;
   });
 }
 
@@ -54,6 +56,17 @@ export function editArsenalNote(project: Project, shotId: string, raw: ArsenalNo
     const attempt = { source, problem: found.text, solution: edit.solution, outcome: edit.outcome, noteVersionAtAttempt, before, after };
     if (history.length >= 16) throw new Error('此场记的修复尝试已达记录上限，请另建场记。');
     note = { ...found, repairHistory: [...history, { id: crypto.randomUUID(), ...attempt }] };
+  } else if (edit.kind === 'judge-repair') {
+    const attempt = found?.repairHistory?.find(row => row.id === edit.attemptId);
+    if (!found || found.category !== 'repair' || !attempt?.nativeRework || locationProblem(shot, found))
+      throw new Error('找不到已采纳的原生修复。');
+    if (edit.outcome === 'director-confirmed' && source !== 'director') throw new Error('导演本人确认修复结果。');
+    if (changedShotInputs(attempt.after, captureShotInputs(project, shot)).length || attempt.nativeRework.fps !== project.fps)
+      throw new Error('修后版本已变化，不能将当前判断记为历史结果。');
+    if (attempt.judgment?.source === 'director' && source !== 'director') throw new Error('保留导演已记录的判断。');
+    const judgment = { source, outcome: edit.outcome, ...(edit.comment && { comment: edit.comment }) };
+    if (attempt.judgment && stableReceiptJson(attempt.judgment) === stableReceiptJson(judgment)) return { project, value: id };
+    note = { ...found, repairHistory: found.repairHistory!.map(row => row === attempt ? { ...row, judgment } : row) };
   } else if (edit.kind === 'revise') {
     if (!found) throw new Error('这条场记已不存在。');
     if (edit.text === found.text && edit.category === found.category) return { project, value: id };
@@ -68,6 +81,44 @@ export function editArsenalNote(project: Project, shotId: string, raw: ArsenalNo
     note = { id, text, category, timeMs, ...(layerId && { layerId }), source: found?.source ?? source, version, ...(found?.repairHistory ? { repairHistory: found.repairHistory } : {}) };
   }
   return { project: { ...project, arsenalNotes: found ? notes.map(row => row.id === id ? note : row) : [...notes, note] }, value: id };
+}
+
+/** Only an explicitly linked source-shot cue rework is recorded. Occurrence
+ * Takes and standalone sound operations have different clocks, so do not
+ * infer source-shot repair identity from them. */
+export function linkedReworkNotes(project: Project, plan: ReviewReworkPlan) {
+  const shot = project.shots.find(item => item.id === plan.shotId);
+  const mark = shot?.reviewMarks?.find(item => item.id === plan.markId);
+  if (!shot || !mark || !plan.layerId || mark.target?.layerId !== plan.layerId || mark.occurrence ||
+      plan.status !== 'ready' || plan.occurrence || plan.takeId || plan.suggestedCommand?.name !== 'effects.retime' ||
+      !plan.cueId || plan.fromMs === undefined || plan.toMs === undefined ||
+      plan.fromMs >= shot.durationMs || plan.toMs >= shot.durationMs || plan.fromMs === plan.toMs || !plan.deltaFrames) return [];
+  return (project.arsenalNotes ?? []).filter(note => note.category === 'repair' &&
+    note.version.shotId === shot.id && note.layerId === plan.layerId && note.timeMs === mark.timeMs &&
+    !locationProblem(shot, note) && (note.repairHistory?.length ?? 0) < 16);
+}
+
+export function recordLinkedRework(project: Project, plan: ReviewReworkPlan, noteId: string, source: ArsenalNote['source']) {
+  const found = linkedReworkNotes(project, plan).find(note => note.id === noteId);
+  if (!found || plan.project.id !== project.id || stableReceiptJson(plan.project.arsenalNotes ?? []) !== stableReceiptJson(project.arsenalNotes ?? []))
+    throw new Error('请选中此镜头同一批注图层、时点的修复场记；本次返工未采纳。');
+  const beforeShot = project.shots.find(shot => shot.id === plan.shotId)!;
+  const afterShot = plan.project.shots.find(shot => shot.id === plan.shotId);
+  if (!afterShot || locationProblem(afterShot, found) || plan.toMs! >= afterShot.durationMs)
+    throw new Error('修后定位失效；本次返工未采纳。');
+  const before = captureShotInputs(project, beforeShot), after = captureShotInputs(plan.project, afterShot);
+  if (!changedShotInputs(before, after).length) throw new Error('没有可记录的原生返工变化。');
+  const attempt: NonNullable<ArsenalNote['repairHistory']>[number] = {
+    id: crypto.randomUUID(), source, problem: found.text,
+    solution: '按批注改时 ' + plan.fromMs + ' → ' + plan.toMs + ' ms（' + plan.deltaFrames + ' 帧）',
+    outcome: 'unverified', noteVersionAtAttempt: found.version, before, after,
+    nativeRework: { kind: 'source-cue-retime', markId: plan.markId, cueId: plan.cueId!, layerId: plan.layerId!,
+      fromMs: plan.fromMs!, toMs: plan.toMs!, deltaFrames: plan.deltaFrames, fps: plan.fps,
+      ...(plan.suggestedCommand?.name === 'effects.retime' && plan.suggestedCommand.audioPolicy && { audioPolicy: plan.suggestedCommand.audioPolicy }),
+      pictureEvidence: 'locator-only' },
+  };
+  return { project: { ...plan.project, arsenalNotes: project.arsenalNotes!.map(note => note === found
+    ? { ...found, repairHistory: [...found.repairHistory ?? [], attempt] } : note) }, attempt };
 }
 
 /** Preserve the exact old authored evidence. A same-ID current note, even if

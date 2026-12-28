@@ -19,6 +19,7 @@ import type { Point, Project, Shot, ViewportTransform } from '../../../domain';
 import type { EffectRetimeAudioPolicy } from '../../../domain/models/effectCue';
 import type { ReviewMark } from '../../../domain/models/reviewMark';
 import { editReviewMarks, intentionalOcclusionStatus } from '../../../domain/services/ReviewMarkService';
+import { linkedReworkNotes, recordLinkedRework } from '../../../domain/services/ArsenalNotes';
 import { planReviewNeighborTween, reviewNeighborFrames, reviewNeighborParts, type ReviewTweenSide } from '../../../domain/services/ReviewNeighborTweenService';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { reviewNeighborImage } from './reviewNeighborImage';
@@ -133,6 +134,7 @@ export function ReviewInk({
     markId: string;
     revision: number;
     plan: ReviewReworkPlan;
+    repairNoteId?: string;
     audioPolicy?: EffectRetimeAudioPolicy;
     standaloneAudioMove?: { clipId: string; startMs: number };
   } | null>(null);
@@ -335,6 +337,7 @@ export function ReviewInk({
   const activeRework = reworkPlan && current && reworkPlan.markId === current.id && reworkPlan.revision === snapshot.revision
     ? reworkPlan
     : null;
+  const repairNotes = activeRework ? linkedReworkNotes(snapshot.project, activeRework.plan) : [];
   const applyRework = () => {
     if (!activeRework || !isLiveContext() || activeRework.plan.status !== 'ready') return;
     const targetMark = marks.find(row => row.id === activeRework.markId);
@@ -351,7 +354,8 @@ export function ReviewInk({
         if (fresh.status !== 'ready') {
           throw new Error(fresh.conflicts[0]?.message ?? '返工方案已失效，未写入工程。');
         }
-        return fresh.project;
+        return activeRework.repairNoteId
+          ? recordLinkedRework(project, fresh, activeRework.repairNoteId, 'director').project : fresh.project;
       }, '按批注采纳局部改时');
       setReworkPlan(null);
       setProblem('');
@@ -530,6 +534,14 @@ export function ReviewInk({
               {activeRework.plan.preserved.map(item => item.label).slice(0, 6).join('、')}
             </p>
           )}
+          {repairNotes.length > 0 && <label>
+            自动留修复依据 <select aria-label="关联修复场记" value={activeRework.repairNoteId ?? ''}
+              onChange={event => setReworkPlan({ ...activeRework, repairNoteId: event.target.value || undefined })}>
+              <option value="">不关联</option>
+              {repairNotes.map(note => <option key={note.id} value={note.id}>{note.text}</option>)}
+            </select>
+            <small>仅在采纳时随本次撤销保存修前修后输入版本与定位，未自动留画面。</small>
+          </label>}
           {activeRework.plan.conflicts.map((conflict, i) => (
             <p key={i} className="canvas-review-rework-conflict" role="alert">
               {conflict.actionLabel}：{conflict.message}

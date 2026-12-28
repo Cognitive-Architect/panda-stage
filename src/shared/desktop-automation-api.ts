@@ -397,7 +397,7 @@ const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationI
   colors: GraphicPaletteRecipeSchema.shape.colors.optional(), recipeSteps: GraphicPaletteChainSchema.optional() };
 const paletteSelectionExclusive = (step: { recipeSteps?: unknown; colors?: unknown[]; layerNames?: unknown; visibility?: unknown[]; recipeName?: unknown }) =>
   !step.recipeSteps || (!step.colors?.length && !step.layerNames && !step.visibility?.length && !step.recipeName);
-const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
+const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(), repairNoteId: z.uuid().optional(),
   textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
   cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),
   standaloneAudioMove: z.strictObject({ clipId: z.uuid(), startMs: TimeMsSchema }).optional(),

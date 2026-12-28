@@ -172,7 +172,16 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
                   {entry.repairHistory.map(row => <div key={row.id}>
                     <strong>{repairOutcomes[row.outcome]} · {row.source === 'director' ? '导演' : 'Agent'}</strong>
                     <p>原问题：{row.problem}</p><p>修法：{row.solution}</p>
-                    <p>{row.currentInputs ? '修后输入版本与当前一致' : '历史修后输入版本；当前已变化'}；记录为人工结果，不代表实际画面已复测。</p>
+                    <p>{row.currentInputs ? '修后输入版本与当前一致' : '历史修后输入版本；当前已变化'}；{row.nativeRework ? '已采纳原生改时，未自动留图或验证改善。' : '记录为人工结果，不代表实际画面已复测。'}</p>
+                    {row.nativeRework && <>
+                      <p>原生接点改时 · 修前 {row.nativeRework.fromMs} ms → 修后 {row.nativeRework.toMs} ms（定位依据）</p>
+                      {row.currentInputs && <Button variant="secondary" onClick={() => jump({ ...entry, timeMs: row.nativeRework!.toMs, layerId: row.nativeRework!.layerId })}>回看修后时点</Button>}
+                      <p>{row.judgment ? '后续判断：' + repairOutcomes[row.judgment.outcome] + ' · ' + (row.judgment.source === 'director' ? '导演' : 'Agent') + (row.judgment.comment ? ' · ' + row.judgment.comment : '') : '尚未记录后续判断'}</p>
+                      {entry.category === 'repair' && row.currentInputs && entry.status !== 'missing-layer' && entry.status !== 'outside-shot' && <>
+                        <Button variant="secondary" onClick={() => edit({ kind: 'judge-repair', id: entry.id, attemptId: row.id, outcome: 'not-improved' })}>标记未改善</Button>
+                        <Button variant="secondary" onClick={() => edit({ kind: 'judge-repair', id: entry.id, attemptId: row.id, outcome: 'director-confirmed' })}>导演确认改善</Button>
+                      </>}
+                    </>}
                   </div>)}
                 </details>}
                 {repairDraft?.entry.id === entry.id && <div className="arsenal-note-editor">
