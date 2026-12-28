@@ -31,7 +31,7 @@ function intersection(a: Float32Array, b: Float32Array) {
   return overlap / pixels;
 }
 
-export function aspectSimilarity(aspect: LibraryAspect, base: number, a: Float32Array, b: Float32Array) {
+export function aspectSimilarity(aspect: LibraryAspect, base: number, a: Float32Array, b: Float32Array): number {
   if (aspect === 'composition') {
     let difference = 0;
     for (let i = 0; i < a.length; i++) difference += (a[i]! - b[i]!) ** 2;

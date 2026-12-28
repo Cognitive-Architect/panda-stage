@@ -242,7 +242,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(sample.defaultPrevented).toBe(true);
     expect(button('搜全图')).toBeTruthy();
     const aspect = document.querySelector<HTMLSelectElement>('[aria-label="找图关注点"]')!;
-    expect(Array.from(aspect.options).map(o => o.textContent)).toEqual(['外观', '画风', '姿势', '服装', '颜色', '构图']);
+    expect(Array.from(aspect.options).map(o => o.textContent)).toEqual(['外观', '身份线索（推测）', '气质线索（推测）', '画风', '姿势', '服装', '颜色', '构图']);
     await act(async () => {
       aspect.value = 'pose';
       aspect.dispatchEvent(new Event('change', { bubbles: true }));
