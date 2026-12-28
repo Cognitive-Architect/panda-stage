@@ -49,7 +49,8 @@ interface EditorTransportState {
 type EditorState = { closePreview?: () => void; readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
 function canCoalescePresentation(name: DesktopAutomationRendererRequest['command']['name']): boolean {
-  return name === 'dialogue.update' || name === 'layer.keyframe';
+  return name === 'dialogue.update' || name === 'dialogue.anchor' || name === 'dialogue.timing' ||
+    name === 'layer.keyframe' || name === 'shot.rename' || name === 'audio.edit' || name === 'camera.edit';
 }
 
 /** Commands share the live editor and wait for locally started gestures to finish. */

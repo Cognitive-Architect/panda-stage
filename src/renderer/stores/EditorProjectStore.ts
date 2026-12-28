@@ -102,6 +102,8 @@ export class EditorProjectStore {
   private readonly views = new Set<Listener>();
   private coalesceViews = false;
   private presentationTimer?: number;
+  private presentationFrame?: number;
+  private wroteThisFrame = false;
   private readonly changeListeners = new Set<ChangeListener>();
   private publishedSnapshot: EditorProjectSnapshot | null = null;
   private publishedInstanceId: number | null = null;
@@ -222,12 +224,25 @@ export class EditorProjectStore {
     for (const listener of this.listeners) listener();
     if (!this.coalesceViews || typeof window === 'undefined' || window.document.hidden) {
       this.present();
-    } else if (this.views.size && this.presentationTimer === undefined) {
-      // A frame can fire before even the next IPC turn. Bound the delay from
-      // the first write so a continuous stream cannot postpone views forever.
+    } else if (this.views.size) {
+      this.wroteThisFrame = true;
+      if (this.presentationTimer !== undefined) return;
+      // IPC replies may span multiple frames. Present on the first quiet frame,
+      // with a non-sliding deadline for continuous writes or a throttled rAF.
       this.presentationTimer = window.setTimeout(this.flushPresentation, 80);
+      this.presentationFrame = window.requestAnimationFrame?.(this.afterFrame);
     }
   }
+
+  private readonly afterFrame = (): void => {
+    this.presentationFrame = undefined;
+    if (!this.wroteThisFrame) {
+      this.flushPresentation();
+      return;
+    }
+    this.wroteThisFrame = false;
+    this.presentationFrame = window.requestAnimationFrame(this.afterFrame);
+  };
 
   readonly flushPresentation = (): boolean => {
     if (this.presentationTimer === undefined) return false;
@@ -236,6 +251,10 @@ export class EditorProjectStore {
   };
 
   private present(): void {
+    if (this.presentationFrame !== undefined) {
+      window.cancelAnimationFrame(this.presentationFrame);
+      this.presentationFrame = undefined;
+    }
     if (this.presentationTimer !== undefined) {
       window.clearTimeout(this.presentationTimer);
       this.presentationTimer = undefined;

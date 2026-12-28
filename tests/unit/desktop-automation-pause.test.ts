@@ -126,15 +126,20 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
     expect(displayed).toEqual([2, 3]);
     write(3);
-    vi.advanceTimersByTime(60);
-    write(4);
-    vi.advanceTimersByTime(25);
-    expect(displayed).toEqual([2, 3, 5]);
-    write(5);
+    vi.advanceTimersToNextFrame();
+    expect(displayed).toEqual([2, 3]);
+    vi.advanceTimersToNextFrame();
+    expect(displayed).toEqual([2, 3, 4]);
+    for (let i = 4; i < 12; i++) {
+      write(i);
+      vi.advanceTimersByTime(10);
+    }
+    expect(displayed).toEqual([2, 3, 4, 12]);
+    write(12);
     editorProjectStore.undo();
-    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('Line 4');
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('Line 11');
     vi.advanceTimersByTime(100);
-    expect(displayed).toEqual([2, 3, 5, 7]);
+    expect(displayed).toEqual([2, 3, 4, 12, 14]);
   } finally {
     off();
     offView();
