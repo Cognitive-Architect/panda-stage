@@ -1466,6 +1466,14 @@ export function createDesktopAutomationSeries(options: {
       resource.id, resource.sourcePin, approvalContent(approved.approval), version]);
   }
 
+  function handoffPerformanceToken(inSeries: Series, target: Episode, episode: Episode, resource: Resource,
+    approved: SearchableApproval, version: string, ref?: SeriesPerformanceHandoffRef) {
+    const token = savedPerformanceToken(inSeries, target, episode, resource, approved, version);
+    // A bound motion-only packet never mints an ordinary whole-shot borrowing
+    // or source-observation token, even with the same underlying local approval.
+    return ref?.recipientRef ? fingerprint(['recipient-motion-only', token, ref]) : token;
+  }
+
   async function pinnedPerformanceEpisode(episode: Episode) {
     const root = await realpath(episode.projectRoot).catch(() => undefined);
     const before = root && await projectFileVersion(root).catch(() => undefined);
@@ -1671,15 +1679,24 @@ export function createDesktopAutomationSeries(options: {
         (row.range.usage !== 'counterexample' || row.approval.allowCounterexampleBorrow && !!command.currentCharacterId && !!command.counterexampleIntent) &&
         row.range.shotId===range.shotId && row.range.layerId===range.layerId && row.range.eventId===range.eventId &&
         row.range.startMs===range.startMs && row.range.endMs===range.endMs &&
-        savedPerformanceToken(current!,target,source,record,row,checked.presentation.saved!.version)===selected.token);
+        handoffPerformanceToken(current!,target,source,record,row,checked.presentation.saved!.version,command.handoffReference)===selected.token);
       if (command.handoffReference) {
         const ref = command.handoffReference;
         const dependencies = new Set<string>();
-        if (!current || !record || !approved || approved.approval.scope.kind !== 'series' ||
-            JSON.stringify(handoffRefFor(current, checked.project, source, record, target.episodeId, dependencies)) !== JSON.stringify(ref)) return undefined;
+        if (!current || !record || !approved || !handoffScope(approved.approval.scope, target.episodeId, !!ref.recipientRef) ||
+            JSON.stringify(handoffRefFor(current, checked.project, source, record, target.episodeId, dependencies, !!ref.recipientRef)) !== JSON.stringify(ref)) return undefined;
         const assets = new Map(checked.project.assets.map(asset => [asset.id, asset]));
-        for (const id of dependencies) if ((await inspectHandoffMedia(checked.root, assets.get(id))).health !== 'ready') return undefined;
-        const receivers = handoffTargetCharacters(current, editor.project, target.episodeId, ref.identityRef);
+        // The existing series write tail must stay unchanged throughout all
+        // asynchronous media checks, including the importer's final authorize.
+        const final = await latestPerformanceSeries(inSeries.id, async () => {
+          for (const id of dependencies) if ((await inspectHandoffMedia(checked.root, assets.get(id))).health !== 'ready') return false;
+          return checked.presentation.saved!.version === await projectFileVersion(checked.root).catch(() => undefined);
+        });
+        const finalRecord = final?.resources.find(row => row.id === record.id && row.episodeId === source.episodeId);
+        if (!final || !finalRecord || !historicalScopeUnchanged(final, target, source, checked.presentation.resource) ||
+            fingerprint(finalRecord) !== fingerprint(record) || fingerprint(final.bindings) !== fingerprint(current.bindings) ||
+            JSON.stringify(handoffRefFor(final, checked.project, source, finalRecord, target.episodeId, undefined, !!ref.recipientRef)) !== JSON.stringify(ref)) return undefined;
+        const receivers = handoffTargetCharacters(final, editor.project, target.episodeId, ref.identityRef);
         if (receivers.size !== 1 || !command.currentCharacterId || !receivers.has(command.currentCharacterId)) return undefined;
       }
       return approved ? checked : undefined;
@@ -1687,7 +1704,8 @@ export function createDesktopAutomationSeries(options: {
     const checked=await check();
     if(!checked)return {ok:false as const,code:'REVISION_CONFLICT' as const,message:'回忆出场、原版或许可已变，请重新查找。'};
     try{
-      const projection=buildHistoricalFlashbackSource(checked.project,range,source.label,randomUUID);
+      const recipientOnly = !!command.handoffReference?.recipientRef;
+      const projection=buildHistoricalFlashbackSource(checked.project,range,recipientOnly ? '获准动作' : source.label,randomUUID);
       const actor=projection.project.characters[0];
       const action=actor?.actions?.[0];
       const receiver=editor.project.characters.find(row=>row.id===command.currentCharacterId);
@@ -1706,17 +1724,39 @@ export function createDesktopAutomationSeries(options: {
         if(action.tracks.some(row=>!partMap[row.partId]) || action.boneTracks?.some(row=>!boneMap[row.boneId]))
           return reject('现时角色有动作部件未匹配，请先在正式角色动作映射中校准。');
         selection=ProjectResourceImportSelectionSchema.parse({kind:'character-action',id:action.id,
-          actionTarget:{characterId:receiver.id,partMap,boneMap}});
+          ...(recipientOnly && { motionOnly: true }), actionTarget:{characterId:receiver.id,partMap,boneMap}});
+        if (recipientOnly) {
+          const closure = collectProjectResourceClosure(projection.project, [selection]);
+          if (closure.issues.length || closure.assets.length || closure.animations.length || closure.characters.length ||
+              closure.voiceProfiles.length || closure.subtitleStyles.length)
+            return reject('该动作仍依赖原件，不能作为仅动作交接。');
+        }
       }
+      // Mapping above uses real authored semantic names. Only after that,
+      // replace presentation labels in the private projection, because the
+      // native import owner also publishes its project/action names in receipts.
+      const sourceProjection: Project = recipientOnly ? { ...projection.project, name: '获准动作交接',
+        characters: projection.project.characters.map(character => character.mode !== 'adaptive-parts' ? character : {
+          ...character, name: '来源角色', actions: character.actions?.map(action => ({ ...action, name: '获准动作' })),
+          parts: character.parts.map((part, index) => ({ ...part, displayName: '部件 ' + (index + 1) })),
+          bones: character.bones?.map((bone, index) => ({ ...bone, name: '骨骼 ' + (index + 1) })),
+        }),
+        shots: projection.project.shots.map(shot => ({ ...shot, name: '获准片段',
+          layers: shot.layers.map(layer => ({ ...layer, name: '来源图层' })),
+          timelineMarkers: shot.timelineMarkers?.map((marker, index) => ({ ...marker, name: '来源位置 ' + (index + 1) })) })),
+      } : projection.project;
       const result=await options.selectFlashback({projectRoot:editorScopeRoot,project:editor.project,baseRevision:editor.revision,
         openInstanceId:editor.openInstanceId},checked.root,!!command.currentCharacterId,true,undefined,{
-          original:checked.project,projection:projection.project,selection,occurrence:range,authorize:async()=>!!await check()});
+          original:checked.project,projection:sourceProjection,selection,occurrence:range,authorize:async()=>!!await check()});
       if(!result.ok || result.status!=='selected')return reject('回忆来源暂不可用。');
+      if (recipientOnly) return ok({ sourceToken: result.sourceToken, selection, shotId: projection.shotId,
+        sourceRange: projection.sourceRange, durationMs: projection.durationMs, note: '仅借获准动作，不转交原件或私人说明。',
+        items: result.items.map(({ id, kind, supported }) => ({ id, kind, supported })) });
       return ok({sourceToken:result.sourceToken,selection,shotId:projection.shotId,sourceEpisode:source.label,
         sourceSkinName:projection.sourceSkinName,sourceRange:projection.sourceRange,durationMs:projection.durationMs,
         note:selected.performanceUsage === 'counterexample' ? '仅为明确新用途“' + command.counterexampleIntent + '”借反例区间，原否决状态不变。' : command.currentCharacterId?'仅借获准的动作片段，当前造型和已有镜头不变；可将新动作用于新镜。':
           '从已认可片段独立复制旧造型和动作。原集机位、其他演员及声音不导入；在新镜录音、调整停顿。',items:result.items});
-    }catch(error){return reject(error instanceof Error?error.message:'回忆来源暂不可用。');}
+    }catch(error){return reject(command.handoffReference?.recipientRef ? '仅动作交接来源暂不可用。' : error instanceof Error?error.message:'回忆来源暂不可用。');}
   }
 
   async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
@@ -1784,11 +1824,21 @@ export function createDesktopAutomationSeries(options: {
     return ok({ png });
   }
 
+  function handoffScope(scope: Approval['scope'], targetId: string | undefined, recipientBound: boolean) {
+    return recipientBound ? scope.kind === 'work' && scope.episodeId === targetId : scope.kind === 'series';
+  }
+
+  function handoffRecipientRef(series: Series, target: Episode) {
+    return fingerprint([series.id, target.episodeId, target.projectId]);
+  }
+
   function handoffRefFor(series: Series, source: Project, owner: Episode, row: Resource, targetEpisodeId?: string,
-      dependencies?: Set<string>): SeriesPerformanceHandoffRef | undefined {
+      dependencies?: Set<string>, recipientBound = false): SeriesPerformanceHandoffRef | undefined {
+      const target = recipientBound ? series.episodes.find(episode => episode.episodeId === targetEpisodeId) : undefined;
+      if (recipientBound && (!target || target.episodeId === owner.episodeId)) return;
       if (row.kind !== 'character-action' || !row.sourcePin || resourceEvidence(source, row).status !== 'verified' ||
           row.recommendationExclusions?.some(scope => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetEpisodeId)) return;
-      const permission = approvalsOf(row).find(approval => approval.scope.kind === 'series' && approval.performance?.usage === 'example' &&
+      const permission = approvalsOf(row).find(approval => handoffScope(approval.scope, targetEpisodeId, recipientBound) && approval.performance?.usage === 'example' &&
         approval.performance.styleChoice?.motive !== 'constraint' && approval.performanceHash &&
         performanceEvidence(source, row, approval.performance, dependencies) === approval.performanceHash);
       if (!permission?.performance || !permission.performanceHash) return;
@@ -1800,7 +1850,8 @@ export function createDesktopAutomationSeries(options: {
       // Deliberately rebuild the packet; paths, free-text notes and asset bytes never enter it.
       return { projectId: source.id, actionId: row.resourceId, shotId, layerId, eventId, startMs, endMs,
         definitionHash: row.sourcePin.definitionHash, performanceHash: permission.performanceHash,
-        identityRef: fingerprint(bindings[0]!.identityId), recordRef: fingerprint(row.id) };
+        identityRef: fingerprint(bindings[0]!.identityId), recordRef: fingerprint(row.id),
+        ...(target && { recipientRef: handoffRecipientRef(series, target) }) };
   }
 
   function handoffTargetCharacters(series: Series, project: Project, episodeId: string, identityRef: string) {
@@ -1820,9 +1871,12 @@ export function createDesktopAutomationSeries(options: {
     if (active.status !== 'verified') return reject('无法核对当前分集的已保存版本。');
     const seriesRef = fingerprint(series.id);
     if (command.action === 'prepare-performance-handoff') {
+      const recipient = command.recipientEpisodeId === undefined ? undefined
+        : series.episodes.find(row => row.episodeId === command.recipientEpisodeId && row.episodeId !== episode.episodeId);
+      if (command.recipientEpisodeId !== undefined && !recipient) return reject('请选择另一部已关联且明确获准的作品。');
       const rows = command.resourceRecordIds.map(id => {
         const row = series.resources.find(resource => resource.id === id && resource.episodeId === episode.episodeId);
-        const prepared = row && handoffRefFor(series, active.project, episode, row);
+        const prepared = row && handoffRefFor(series, active.project, episode, row, recipient?.episodeId, undefined, !!recipient);
         return { resourceRecordId: id, reference: prepared };
       });
       const references = new Map(rows.flatMap(({ reference }) => reference ? [[JSON.stringify(reference), reference] as const] : []));
@@ -1835,6 +1889,10 @@ export function createDesktopAutomationSeries(options: {
     const proofs: { index: number; source: Episode; record: Resource; root: string; version: string; ref: SeriesPerformanceHandoffRef; characterId: string }[] = [];
     const checkedMedia = new Map<string, Awaited<ReturnType<typeof inspectHandoffMedia>>>();
     for (const ref of command.packet.performances) {
+      if (ref.recipientRef && ref.recipientRef !== handoffRecipientRef(series, episode)) {
+        rows.push({ reference: ref, status: 'stale-or-not-approved', reasonCode: 'not-approved' });
+        continue;
+      }
       const owners = series.episodes.filter(row => row.projectId === ref.projectId);
       const source = owners[0];
       if (!source || owners.length !== 1) { rows.push({ reference: ref, status: source ? 'ambiguous-source' : 'missing-source' }); continue; }
@@ -1846,10 +1904,10 @@ export function createDesktopAutomationSeries(options: {
       const registered = series.resources.filter(row => row.episodeId === source.episodeId && row.resourceId === ref.actionId &&
         fingerprint(row.id) === ref.recordRef);
       const records = registered.filter(row =>
-        JSON.stringify(handoffRefFor(series, sourceProject.project, source, row, episode.episodeId, dependencies)) === JSON.stringify(ref));
+        JSON.stringify(handoffRefFor(series, sourceProject.project, source, row, episode.episodeId, dependencies, !!ref.recipientRef)) === JSON.stringify(ref));
       if (records.length !== 1) {
         const permitted = registered.some(row => searchableApprovals(row, episode.episodeId).some(entry =>
-          entry.approval.scope.kind === 'series' && entry.range.styleChoice?.motive !== 'constraint'));
+          handoffScope(entry.approval.scope, episode.episodeId, !!ref.recipientRef) && entry.range.styleChoice?.motive !== 'constraint'));
         rows.push({ reference: ref, status: records.length ? 'ambiguous-source' : 'stale-or-not-approved',
           reasonCode: !registered.length ? 'unregistered' : permitted ? 'version-or-identity-mismatch' : 'not-approved' }); continue;
       }
@@ -1876,16 +1934,16 @@ export function createDesktopAutomationSeries(options: {
         continue;
       }
       const record = records[0]!, characterId = [...targetCharacters][0]!;
-      const approved = searchableApprovals(record, episode.episodeId).find(row => row.approval.scope.kind === 'series' &&
+      const approved = searchableApprovals(record, episode.episodeId).find(row => handoffScope(row.approval.scope, episode.episodeId, !!ref.recipientRef) &&
         row.approval.performance?.styleChoice?.motive !== 'constraint' && row.hash === ref.performanceHash && samePerformance(row.range, ref));
       const editable = active.project.characters.some(row => row.id === characterId && row.mode === 'adaptive-parts');
       proofs.push({ index: rows.length, source, record, root: sourceProject.root, version: sourceProject.version, ref, characterId });
       rows.push({ reference: ref, status: 'mapping-ready', resourceRecordId: record.id, characterId,
         editableAction: editable && !!approved && source.episodeId !== episode.episodeId,
-        ...(approved && { reason: approved.approval.note, reasonAuthor: approved.range.reasonAuthor, conditions: approved.range.conditions,
-          borrowOccurrence: { sourceEpisodeId: source.episodeId, resourceRecordId: record.id, shotId: ref.shotId, layerId: ref.layerId,
+        ...(approved && !ref.recipientRef && { reason: approved.approval.note, reasonAuthor: approved.range.reasonAuthor, conditions: approved.range.conditions }),
+        ...(approved && { borrowOccurrence: { sourceEpisodeId: source.episodeId, resourceRecordId: record.id, shotId: ref.shotId, layerId: ref.layerId,
             eventId: ref.eventId, startMs: ref.startMs, endMs: ref.endMs,
-            token: savedPerformanceToken(series, episode, source, record, approved, sourceProject.version) } }) });
+            token: handoffPerformanceToken(series, episode, source, record, approved, sourceProject.version, ref) } }) });
     }
     // A reason or import locator must not outlive a concurrent withdrawal or
     // rebinding while the other media dependencies are being checked.

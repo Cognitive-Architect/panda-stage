@@ -15,7 +15,9 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     placement: { offsetX: 0, offsetY: 0, scale: 1 } };
   const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: 'same-event', startMs: 0, endMs: 500 };
   const legacy = { kind: 'character-action', id: 'same-event:0:500', episodeId: 'e1', resourceId: 'action-a', selection,
-    approvalHistory: [{ director: 'Director', note: '保留 A 的场记', scope: { kind: 'series' }, outcome: 'source-replaced' }] };
+    approvalHistory: [{ director: 'Director', note: '保留 A 的场记', scope: { kind: 'series' }, outcome: 'source-replaced' }],
+    scopedApprovals: [{ director: 'Director', note: '私有旧批注', scope: { kind: 'work', episodeId: 'e2' },
+      performance: { ...selection, usage: 'example', conditions: '保密', reasonAuthor: 'Director' } }] };
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') {
       return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
@@ -27,6 +29,7 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
         scope: { kind: 'series' }, sourceEvidence: 'verified',
         text: command.resourceRecordId === legacy.id ? '同一次结果的正式说明' : '前一次结果的正式说明' }] : [],
     } };
+    if (command.action === 'prepare-performance-handoff') return { ok: true, data: { packet: { version: 1, recipientRef: 'a'.repeat(64) } } };
     if (command.action === 'review-performance') return { ok: true, data: {
       definitionHash: 'd'.repeat(64), performanceHash: 'e'.repeat(64), sceneContextHash: 'f'.repeat(64),
     } };
@@ -60,6 +63,13 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(host.textContent).toContain('保留 A 的场记');
     expect(host.textContent).toContain('同一次结果的正式说明');
     expect(host.textContent).not.toContain('前一次结果的正式说明');
+    const handoffScope = [...host.querySelectorAll('label')].find(label => label.firstChild?.textContent === '交接范围')!.querySelector('select')!;
+    expect([...handoffScope.options].map(option => option.value)).toEqual(['', 'e2']);
+    await act(async () => { handoffScope.value = 'e2'; handoffScope.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '整理选中片段的交接清单')!.click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'prepare-performance-handoff', episodeId: 'e1', recipientEpisodeId: 'e2', resourceRecordIds: [legacy.id],
+    }));
     await render('action-b', 2);
     expect(host.textContent).not.toContain('保留 A 的场记');
     await act(async () => {

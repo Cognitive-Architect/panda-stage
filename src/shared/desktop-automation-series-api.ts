@@ -187,6 +187,7 @@ export interface SeriesStyleSuggestion {
 const handoffRef = z.strictObject({
   projectId: z.uuid(), actionId: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid(),
   startMs: clock, endMs: clock, definitionHash, performanceHash: reviewHash, identityRef: reviewHash, recordRef: reviewHash.optional(),
+  recipientRef: reviewHash.optional(),
 }).refine(({ startMs, endMs }) => startMs < endMs);
 export const SeriesPerformanceHandoffPacketSchema = z.strictObject({
   version: z.literal(1), seriesRef: reviewHash, performances: z.array(handoffRef).min(1).max(8),
@@ -194,6 +195,7 @@ export const SeriesPerformanceHandoffPacketSchema = z.strictObject({
 export type SeriesPerformanceHandoffRef = z.infer<typeof handoffRef>;
 const prepareHandoff = z.strictObject({ ...base, action: z.literal('prepare-performance-handoff'), episodeId: id,
   resourceRecordIds: z.array(id).min(1).max(8).refine(ids => new Set(ids).size === ids.length), shareMetadata: z.literal(true),
+  recipientEpisodeId: id.optional(),
 });
 const previewHandoff = z.strictObject({ ...base, action: z.literal('preview-performance-handoff'), episodeId: id, packet: SeriesPerformanceHandoffPacketSchema });
 const approvalHistory = approval.extend({

@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { HashService } from '../../src/main/services/HashService';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopPartSource } from '../../src/renderer/shell/desktopAutomationPartSource';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
@@ -4558,8 +4559,10 @@ it('imports only a verified handoff item through two isolated continuity stores,
   phase('initialize');
   const projects = new ProjectService(), actor = original.sourceProject.characters[0]!, receiver = receiving.sourceProject.characters[0]!;
   if (actor.mode !== 'adaptive-parts' || receiver.mode !== 'adaptive-parts') throw Error('fixture actors');
+  original.sourceProject.name = '保密工程标题';
+  actor.name = '保密演员标题';
   const actionId = randomUUID(), part = actor.parts[0]!;
-  actor.actions = [{ id: actionId, name: '独立试步', kind: 'layered', tracks: [{ partId: part.partId, property: 'transform.rotationDeg',
+  actor.actions = [{ id: actionId, name: '保密动作标题', kind: 'layered', tracks: [{ partId: part.partId, property: 'transform.rotationDeg',
     keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 50, interpolationToNext: 'linear' },
       { timeMs: 1000, value: 100, interpolationToNext: 'linear' }] }] }];
   const staged = (fixture: typeof original) => {
@@ -4618,21 +4621,103 @@ it('imports only a verified handoff item through two isolated continuity stores,
   expect(preview).toMatchObject({ rows: [{ status: 'mapping-ready', editableAction: true, reason: '脚跟先着地', reasonAuthor: '作者' },
     { status: 'stale-or-not-approved', reasonCode: 'version-or-identity-mismatch' }] });
   phase('independent-store-verification');
-  const row = (preview.rows as { borrowOccurrence: Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence']; characterId: string }[])[0]!;
+  // A different record of the same Actor/range is approved for this exact
+  // receiving work only. A series-wide packet cannot substitute that permission.
+  const workRecord = async (service: typeof sender, grant: boolean) => {
+    await call(service, { action: 'save-resource', resource: { id: 'private-stride', episodeId: 'old', resourceId: actionId,
+      kind: 'character-action', status: 'unused-candidate', recordedBy: '私人批注', suitability: '保密剧情', selection: range } });
+    if (grant) {
+      const reviewed = await call(service, { action: 'review-performance', resourceRecordId: 'private-stride' });
+      await call(service, { action: 'approve-resource', resourceRecordId: 'private-stride', expectedDefinitionHash: reviewed.definitionHash as string,
+        expectedPerformanceHash: reviewed.performanceHash as string, approval: { director: '私人姓名', scope: { kind: 'work', episodeId: 'new' },
+          note: '隐藏剧情秘密', performance: { ...range, usage: 'example', conditions: '私人意见', reasonAuthor: '私人作者' } } });
+    }
+  };
+  await workRecord(sender, true); await workRecord(receiverSeries, false);
+  expect(await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['private-stride'], shareMetadata: true }))
+    .toMatchObject({ packet: null, blocked: ['private-stride'] });
+  const workManifest = await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old',
+    recipientEpisodeId: 'new', resourceRecordIds: ['private-stride'], shareMetadata: true });
+  const workPacket = SeriesPerformanceHandoffPacketSchema.parse(workManifest.packet);
+  expect(workPacket.performances[0]!.recipientRef).toMatch(/^[0-9a-f]{64}$/);
+  const workCheck = { action: 'preview-performance-handoff' as const, episodeId: 'new', packet: workPacket };
+  expect(await call(receiverSeries, workCheck)).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
+  await workRecord(receiverSeries, true);
+  const workPreview = await call(receiverSeries, workCheck);
+  expect(workPreview).toMatchObject({ rows: [{ status: 'mapping-ready', editableAction: true }] });
+  for (const secret of ['私人批注', '保密剧情', '私人姓名', '隐藏剧情秘密', '私人意见', '私人作者', original.sourceRoot])
+    expect(JSON.stringify([workPacket, workPreview])).not.toContain(secret);
+  expect(await call(receiverSeries, { ...workCheck, episodeId: 'old' })).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
+  const downgraded = { ...workPacket, performances: workPacket.performances.map(({ recipientRef, ...rest }) => { void recipientRef; return rest; }) };
+  expect(await call(receiverSeries, { ...workCheck, packet: downgraded })).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
+  const row = (workPreview.rows as { borrowOccurrence: Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence']; characterId: string }[])[0]!;
   const before = await readFile(path.join(targetRoot, 'project.json'));
   const prepare = { action: 'prepare-flashback' as const, episodeId: 'new', occurrence: row.borrowOccurrence, currentCharacterId: row.characterId,
-    handoffReference: packet.performances[0] };
-  const ready = await call(receiverSeries, prepare);
+    handoffReference: workPacket.performances[0] };
+  // The handoff token cannot be replayed through the generic whole-shot borrower
+  // or stripped of its exact receiver/selected-action binding.
+  expect(await receiverSeries({ name: 'series.continuity', seriesId: 'handoff', action: prepare.action, episodeId: 'new',
+    occurrence: row.borrowOccurrence })).toMatchObject({ ok: false });
+  expect(await receiverSeries({ name: 'series.continuity', seriesId: 'handoff', action: prepare.action, episodeId: 'new',
+    occurrence: row.borrowOccurrence, currentCharacterId: row.characterId })).toMatchObject({ ok: false });
+  const pending = await call(receiverSeries, prepare);
+  await call(receiverSeries, { action: 'withdraw-approval', resourceRecordId: 'private-stride',
+    approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+  expect(await receiverSeries({ name: 'series.continuity', seriesId: 'handoff', ...prepare })).toMatchObject({ ok: false });
+  const pendingSelection = ProjectResourceImportSelectionSchema.parse(pending.selection);
+  await expect(importer.importResources({ projectRoot: targetRoot, project: live.project, baseRevision: live.revision,
+    openInstanceId: live.openInstanceId, sourceToken: pending.sourceToken as string,
+    resources: [pendingSelection], reuseIdenticalAssets: false })).rejects.toThrow();
+  await workRecord(receiverSeries, true);
+  const restored = await call(receiverSeries, workCheck);
+  const restoredRow = (restored.rows as typeof row[])[0]!;
+  const late = await call(receiverSeries, { ...prepare, occurrence: restoredRow.borrowOccurrence });
+  const lateSelection = ProjectResourceImportSelectionSchema.parse(late.selection);
+  const hashFile = HashService.prototype.hashFile;
+  let mediaReads = 0;
+  const watched = await realpath(path.join(original.sourceRoot, 'assets', 'body.png'));
+  const spy = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, signal, version) {
+    const digest = await hashFile.call(this, file, signal, version);
+    if (file === watched && ++mediaReads === 2) {
+      // The initial import check completed; withdraw during the final
+      // native authorize media await, rather than before the operation.
+      await call(receiverSeries, { action: 'withdraw-approval', resourceRecordId: 'private-stride',
+        approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+    }
+    return digest;
+  });
+  try {
+    await expect(importer.importResources({ projectRoot: targetRoot, project: live.project, baseRevision: live.revision,
+      openInstanceId: live.openInstanceId, sourceToken: late.sourceToken as string, resources: [lateSelection], reuseIdenticalAssets: false }))
+      .rejects.toThrow('不再获准');
+    expect(mediaReads).toBe(2);
+    expect(await readFile(path.join(targetRoot, 'project.json'))).toEqual(before);
+  } finally { spy.mockRestore(); }
+  await workRecord(receiverSeries, true);
+  const reapproved = await call(receiverSeries, workCheck);
+  const ready = await call(receiverSeries, { ...prepare, occurrence: (reapproved.rows as typeof row[])[0]!.borrowOccurrence });
+  expect(JSON.stringify(ready)).not.toContain('保密动作标题');
+  expect(ready).not.toHaveProperty('sourceSkinName');
+  expect(ready).not.toHaveProperty('sourceEpisode');
   expect(await readFile(path.join(targetRoot, 'project.json'))).toEqual(before);
   const selected = ProjectResourceImportSelectionSchema.parse(ready.selection);
   expect(selected.actionTarget?.characterId).toBe(receiver.id);
+  expect(selected.motionOnly).toBe(true);
   const scope = () => ({ projectRoot: targetRoot, project: live.project, baseRevision: live.revision, openInstanceId: live.openInstanceId });
+  const nativePreview = importer.previewImport({ ...scope(), sourceToken: ready.sourceToken as string, resources: [selected], reuseIdenticalAssets: false });
+  for (const secret of ['保密工程标题', '保密动作标题', '保密演员标题', original.sourceRoot])
+    expect(JSON.stringify(nativePreview)).not.toContain(secret);
   const result = await importer.importResources({ ...scope(), sourceToken: ready.sourceToken as string, resources: [selected], reuseIdenticalAssets: false });
+  expect(result.sourceProjectName).toBe('获准动作交接');
+  for (const secret of ['保密工程标题', '保密动作标题', '保密演员标题', original.sourceRoot])
+    expect(JSON.stringify(result)).not.toContain(secret);
   expect(result.importedActions).toMatchObject([{ characterId: receiver.id }]);
   expect(result.project.shots).toEqual(live.project.shots);
   live = { ...live, project: result.project, revision: result.savedRevision };
   phase('approved-import');
   const imported = result.importedActions![0]!.actionId;
+  expect(result.project.assets).toEqual(destination.project.assets);
+  expect(result.project.characters.find(row => row.id === receiver.id)?.actions?.find(row => row.id === imported)?.name).toBe('借入动作');
   const reopened = (await projects.openReadOnly(targetRoot)).project;
   const placed = upsertCharacterActionEvent(reopened, targetShotId, destination.layer.id, { actionId: imported, startMs: 0, endMs: 500 });
   const placedEvent = placed.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!;
@@ -4648,5 +4733,16 @@ it('imports only a verified handoff item through two isolated continuity stores,
   live = { ...live, project: final, revision: live.revision + 1 };
   const recheck = await call(receiverApp(), check);
   expect(recheck).toMatchObject({ rows: [{ status: 'mapping-ready', reason: '脚跟先着地' }] });
+  const legacyRow = (recheck.rows as typeof row[])[0]!;
+  const legacyReady = await call(receiverSeries, { ...prepare, occurrence: legacyRow.borrowOccurrence,
+    currentCharacterId: legacyRow.characterId, handoffReference: packet.performances[0] });
+  expect(legacyReady).toMatchObject({ sourceEpisode: 'old', sourceSkinName: '原始造型' });
+  const legacySelection = ProjectResourceImportSelectionSchema.parse(legacyReady.selection);
+  expect(legacySelection.motionOnly).toBeUndefined();
+  const legacyImport = await importer.importResources({ ...scope(), sourceToken: legacyReady.sourceToken as string,
+    resources: [legacySelection], reuseIdenticalAssets: false });
+  expect(legacyImport.importedActions).toMatchObject([{ characterId: receiver.id }]);
+  expect(legacyImport.project.shots).toEqual(final.shots);
+  expect(await readFile(path.join(original.sourceRoot, 'project.json'))).toEqual(sourceBytes);
   phase('reopen-edit-and-source-integrity');
 });

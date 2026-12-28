@@ -42,10 +42,12 @@ type HandoffOccurrence = Extract<DesktopSeriesCommand, { action: 'prepare-flashb
 type HandoffRow = { reference: SeriesPerformanceHandoffRef; status: string; reasonCode?: string; reason?: string; reasonAuthor?: string; conditions?: string;
   characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string; reasonCode?: string }[] };
 
-function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled }: {
-  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; disabled: boolean;
+function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, recipientIds, disabled }: {
+  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; recipientIds: string[]; disabled: boolean;
 }) {
   const [output, setOutput] = useState('');
+  const [recipientId, setRecipientId] = useState('');
+  const recipientValid = !recipientId || recipientIds.includes(recipientId);
   const [incoming, setIncoming] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -101,19 +103,25 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
         const mediaLabels: Record<string, string> = { missing: '缺失', damaged: '损坏或版本不符', unavailable: '未核对' };
         setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (row.mediaIssues?.map(item =>
           (item.reasonCode === 'missing-historical-digest' ? '缺历史素材摘要，需核对并重新认可当前版本' : mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
-      } else if (selectedId) {
+      } else if (selectedId && recipientValid) {
         const result = await send(editor, { ...base, action: 'prepare-performance-handoff',
-          resourceRecordIds: [selectedId], shareMetadata: true });
+          resourceRecordIds: [selectedId], shareMetadata: true, ...(recipientId && { recipientEpisodeId: recipientId }) });
         setOutput(result.packet ? JSON.stringify(result.packet) : '');
-        if (!result.packet) setNotice('此片段尚未拥有可核验的系列认可和角色身份。');
+        if (!result.packet) setNotice('此片段尚未拥有所选范围的可核验认可和角色身份。');
       }
     } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
   return <details><summary>跨设备表演交接清单</summary>
     <p>只传可核对的版本和身份，不包含素材、路径、理由文字或凭据。预览不会导入或改项目。</p>
-    <Button variant="secondary" disabled={disabled || busy || !selectedId} onClick={() => void request(false)}>整理选中片段的交接清单</Button>
-    {output && <label>可复制的交接清单<textarea readOnly value={output}/></label>}
+    <label>交接范围<select value={recipientId} disabled={disabled || busy} onChange={event => { setRecipientId(event.target.value); setOutput(''); }}>
+      <option value="">系列已认可范围</option>
+      {!recipientValid && <option value={recipientId} disabled>原作品认可已失效，请重新选择</option>}
+      {recipientIds.map(id => <option key={id} value={id}>仅作品 {id} 的已认可动作</option>)}
+    </select></label>
+    {recipientId && <p>只向该作品交接动作引用；不提供理由、作者意见、剧情说明或原件。</p>}
+    <Button variant="secondary" disabled={disabled || busy || !selectedId || !recipientValid} onClick={() => void request(false)}>整理选中片段的交接清单</Button>
+    {output && recipientValid && <label>可复制的交接清单<textarea readOnly value={output}/></label>}
     <label>粘贴交接清单<textarea maxLength={12000} value={incoming} disabled={busy} onChange={e => { epoch.current++; setIncoming(e.target.value); setRows([]); setPrepared(undefined); }}/></label>
     <Button variant="secondary" disabled={disabled || busy || !incoming.trim()} onClick={() => void request(true)}>检查接收方的身份与缺件</Button>
     {rows.map((row, i) => <div key={i}><p>第 {i + 1} 项 {row.status === 'mapping-ready' ? '本地许可已核对' :
@@ -492,7 +500,10 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       <SeriesVoicePanel key={JSON.stringify(['voice', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <PerformanceHandoff key={JSON.stringify([link.seriesId, link.episodeId, openInstanceId, current?.id, revision])}
-        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} selectedId={current?.id} disabled={busy || snapshot.dirty} />
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} selectedId={current?.id}
+        recipientIds={[...new Set((current?.scopedApprovals ?? []).flatMap(approval =>
+          approval.scope.kind === 'work' && approval.scope.episodeId !== link.episodeId && approval.performance?.usage === 'example'
+            ? [approval.scope.episodeId] : []))]} disabled={busy || snapshot.dirty} />
       <label>本集查找的风格（选填）<input maxLength={256} value={receivingStyle}
         onChange={e => setReceivingStyle(e.target.value)} /></label>
       <h3>当前镜头 · {shot?.name}</h3>
