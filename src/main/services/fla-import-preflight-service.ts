@@ -6,6 +6,7 @@ import { queryWindowsFileAvailability } from './windows-volume';
 import { readZipFla } from './fla-library-zip';
 import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion } from './selected-source-version';
 import { promisify } from 'node:util';
+import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { inflateRaw, inflateRawSync } from 'node:zlib';
 
 const inflateRawAsync = promisify(inflateRaw);
@@ -194,7 +195,7 @@ export async function readFlaArchiveEntryTextAsync(
   if (!isWithin(bytes, entry.dataOffset, entry.compressedSize)) {
     fail('MALFORMED_ARCHIVE', `ZIP entry data exceeds the source boundary: ${entry.name}`);
   }
-  const compressed = bytes.slice(entry.dataOffset, entry.dataOffset + entry.compressedSize);
+  const compressed = bytes.subarray(entry.dataOffset, entry.dataOffset + entry.compressedSize);
   let data: Uint8Array;
   if (entry.compressionMethod === 0) {
     data = compressed;
@@ -274,7 +275,11 @@ function decodeXmlCharacterReferences(value: string): string {
   });
 }
 
-function enforceXmlDepth(text: string, entryName: string, folderReferences = false): void {
+function* validateXml(text: string, entryName: string, folderReferences = false): Generator<void, boolean> {
+  if (!text.trim()) {
+    if (entryName === 'DOMDocument.xml') fail('MALFORMED_XFL', 'DOMDocument.xml is empty');
+    return false;
+  }
   let depth = 0;
   let rootCount = 0;
   const stack: string[] = [];
@@ -282,7 +287,9 @@ function enforceXmlDepth(text: string, entryName: string, folderReferences = fal
   const namespaces = new Map<string, string>();
   const tokenPattern = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE\b|<!ENTITY\b|<\?[\s\S]*?\?>|<\/?([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s+(?:"[^"]*"|'[^']*'|[^"'<>])*)?\s*\/?>/giu;
 
+  let count = 0;
   for (const match of text.matchAll(tokenPattern)) {
+    if (++count % 2048 === 0) yield;
     const token = match[0];
     if (token.startsWith('<!--') || token.startsWith('<![CDATA[')) continue;
     if (/^<!DOCTYPE\b/iu.test(token) || /^<!ENTITY\b/iu.test(token)) {
@@ -359,27 +366,42 @@ function enforceXmlDepth(text: string, entryName: string, folderReferences = fal
   if (depth !== 0 || stack.length !== 0 || rootCount !== 1) {
     fail('MALFORMED_XFL', `XML document is not balanced: ${entryName}`);
   }
+  return /<script(?:\s|>)/iu.test(text) || /actionscript|doabc/iu.test(text);
 }
-function inspectXml(bytes: Uint8Array, entry: FlaArchiveEntry): boolean {
-  if (!entry.isXml) return false;
+
+function checkXmlSize(entry: FlaArchiveEntry): void {
   if (entry.uncompressedSize > FLA_IMPORT_LIMITS.maxXmlBytes) {
     fail('XML_LIMIT_EXCEEDED', `XML entry exceeds the limit: ${entry.name}`);
   }
+}
 
+function inspectXml(bytes: Uint8Array, entry: FlaArchiveEntry): boolean {
+  if (!entry.isXml) return false;
+  checkXmlSize(entry);
   const xmlBytes = readEntryData(bytes, entry);
   if (xmlBytes.byteLength > FLA_IMPORT_LIMITS.maxXmlBytes) {
     fail('XML_LIMIT_EXCEEDED', `Expanded XML entry exceeds the limit: ${entry.name}`);
   }
   const text = new TextDecoder('utf-8', { fatal: false }).decode(xmlBytes);
-  if (!text.trim()) {
-    if (entry.name === 'DOMDocument.xml') {
-      fail('MALFORMED_XFL', 'DOMDocument.xml is empty');
-    }
-    return false;
-  }
-  enforceXmlDepth(text, entry.name);
+  const check = validateXml(text, entry.name);
+  let step = check.next();
+  while (!step.done) step = check.next();
+  return step.value;
+}
 
-  return /<script(?:\s|>)/iu.test(text) || /actionscript|doabc/iu.test(text);
+function checkCancellation(signal?: AbortSignal): void {
+  if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
+}
+
+async function inspectXmlAsync(text: string, name: string, signal?: AbortSignal, folderReferences = false) {
+  const check = validateXml(text, name, folderReferences);
+  let step = check.next();
+  while (!step.done) {
+    await yieldToMain();
+    checkCancellation(signal);
+    step = check.next();
+  }
+  return step.value;
 }
 
 function parseZip(bytes: Uint8Array, inspectXmlEntries = true): {
@@ -522,17 +544,21 @@ function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-export function preflightFlaBytes(
-  bytes: Uint8Array,
-  sourceBasename: string,
-  sourcePath = '',
-): FlaPreflightResult {
+function checkSourceSize(bytes: Uint8Array): void {
   if (bytes.byteLength > FLA_IMPORT_LIMITS.maxSourceBytes) {
     fail('ARCHIVE_LIMIT_EXCEEDED', 'The FLA source exceeds the byte limit');
   }
   if (bytes.byteLength === 0) {
     fail('UNSUPPORTED_FLA_CONTAINER', 'The FLA source is empty');
   }
+}
+
+export function preflightFlaBytes(
+  bytes: Uint8Array,
+  sourceBasename: string,
+  sourcePath = '',
+): FlaPreflightResult {
+  checkSourceSize(bytes);
   const parsed = parseZip(bytes);
   return {
     sourcePath,
@@ -545,12 +571,45 @@ export function preflightFlaBytes(
   };
 }
 
+/** A file read or recovered copy is owned by Main. A hover without a path borrows its input. */
+export async function preflightFlaBytesAsync(
+  source: FlaSourceBytes | { bytes: Uint8Array; basename: string; sourcePath?: string },
+  signal?: AbortSignal,
+): Promise<FlaPreflightResult> {
+  checkCancellation(signal);
+  checkSourceSize(source.bytes);
+  const bytes = source.sourcePath === undefined ? Uint8Array.from(source.bytes) : source.bytes;
+  const { entries } = parseZip(bytes, false);
+  let containsActionScript = false;
+  let xmlCount = 0;
+  for (const entry of entries) {
+    if (!entry.isXml) continue;
+    checkXmlSize(entry);
+    // Stored entries don't yield to libuv. Bound both long runs and large single documents.
+    if (++xmlCount % 32 === 0) await yieldToMain();
+    checkCancellation(signal);
+    const text = await readFlaArchiveEntryTextAsync(bytes, entry);
+    checkCancellation(signal);
+    containsActionScript = await inspectXmlAsync(text, entry.name, signal) || containsActionScript;
+  }
+  checkCancellation(signal);
+  return {
+    sourcePath: source.sourcePath ?? '',
+    basename: basename(source.basename),
+    byteLength: bytes.byteLength,
+    sha256: 'sha256' in source ? source.sha256 : sha256(bytes),
+    bytes,
+    entries,
+    containsActionScript,
+  };
+}
+
 export async function preflightFlaSource(
   sourcePath: string,
   signal?: AbortSignal,
 ): Promise<FlaPreflightResult> {
   const source = await readFlaSourceBytes(sourcePath, signal);
-  return preflightFlaBytes(source.bytes, source.basename, source.sourcePath);
+  return preflightFlaBytesAsync(source, signal);
 }
 
 type XflFolderEntry = {
@@ -739,7 +798,7 @@ async function readXflFolder(sourcePath: string, stub: boolean, signal?: AbortSi
       const bytes = await readXflEntry(entry, root, signal);
       if (/\.xml$/iu.test(entry.name)) {
         const text = bytes.toString('utf8');
-        if (text.trim()) enforceXmlDepth(text, entry.name, true);
+        if (text.trim()) await inspectXmlAsync(text, entry.name, signal, true);
       }
       zip.file(entry.name, bytes, { createFolders: false, date: new Date(1980, 0, 1) });
     }

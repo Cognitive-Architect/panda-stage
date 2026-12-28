@@ -13,6 +13,7 @@ import {
 import {
   FlaPreflightError,
   preflightFlaBytes,
+  preflightFlaBytesAsync,
   preflightFlaSource,
 } from '../../src/main/services/fla-import-preflight-service';
 
@@ -83,6 +84,14 @@ function expectPreflightCode(action: () => unknown, code: FlaPreflightError['cod
 }
 
 describe('FLA source preflight', () => {
+  it('lets Main cancel while checking a large stored XML document', async () => {
+    const bytes = makeZip([{ name: 'DOMDocument.xml', data: '<doc>' + '<layer/>'.repeat(30_000) + '</doc>' }]);
+    const controller = new AbortController();
+    setImmediate(() => controller.abort());
+    await expect(preflightFlaBytesAsync({ bytes, basename: 'large.fla' }, controller.signal))
+      .rejects.toMatchObject({ code: 'USER_CANCELLED' });
+  });
+
   it('accepts a synthetic file-backed archive and preserves its source identity', async () => {
     const sourceBytes = makeZip([
       { name: 'DOMDocument.xml', data: '<DOMDocument/>' },

@@ -5,7 +5,7 @@ import {
   AnimationImportIRSchema,
   FlaStructureIRSchema,
 } from '../../src/shared/fla-import-api';
-import { adaptFlaDocument } from '../../src/renderer/fla-import/fla-viewer-adapter';
+import { adaptFlaDocument, createFlaParserSession } from '../../src/renderer/fla-import/fla-viewer-adapter';
 import { FLAParser } from '../../src/renderer/fla-import/parser-core/fla-parser';
 
 async function archive() {
@@ -43,6 +43,24 @@ function spyOnMediaLoading() {
 afterEach(() => vi.restoreAllMocks());
 
 describe('FLA structure-first parsing and adaptation', () => {
+  it('opens an archive once per sandbox while preserving independent structure results', async () => {
+    const bytes = new Uint8Array(await archive());
+    const source = { basename: 'media.fla', byteLength: bytes.length, sha256: 'a'.repeat(64),
+      bytes, containsActionScript: false };
+    const parse = createFlaParserSession();
+    const progress = vi.fn();
+    const structure = () => ({ sessionId: crypto.randomUUID(), mode: 'structure' as const, source });
+    const first = await parse(structure(), progress, () => false);
+    const second = await parse(structure(), progress, () => false);
+    expect(first.sessionId).not.toEqual(second.sessionId);
+    if (!('ir' in first && 'ir' in second)) throw new Error('Expected structure results');
+    expect(first.ir.timelines).toEqual(second.ir.timelines);
+    expect(first.ir.timelines).not.toBe(second.ir.timelines);
+    expect(progress.mock.calls.flat().filter(message => message === 'Extracting archive...')).toHaveLength(1);
+    await createFlaParserSession()(structure(), progress, () => false);
+    expect(progress.mock.calls.flat().filter(message => message === 'Extracting archive...')).toHaveLength(2);
+  });
+
   it('preserves media metadata and structure while skipping bitmap loading in structureOnly mode', async () => {
     const media = spyOnMediaLoading();
     const file = new File([await archive()], 'media.fla');
