@@ -1514,6 +1514,7 @@ it('borrows only the three actual saved camera spans of the exact approved scene
     return 'local' as const;
   };
   const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(localProbe);
+  const timings: Record<string, number[]> = {};
   let close: (() => void) | undefined;
   try {
     const projects = new ProjectService();
@@ -1588,9 +1589,20 @@ it('borrows only the three actual saved camera spans of the exact approved scene
       getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as never, seriesContinuity: series,
       readLiveProjectSnapshot: () => live() });
     const send = await desktopAutomationSocket(path.join(folder, (await readdir(folder)).find(name => name.startsWith('desktop-automation-'))!));
-    const state = await send('query', { target: { kind: 'project' } });
-    const borrow = (action: object, expectedRevision = state.data.revision) =>
-      send('editorial.camera-borrow', { session: state.data.session, expectedRevision, action });
+    const timed = async (phase: string, request: () => ReturnType<typeof send>) => {
+      const start = performance.now();
+      const samples = timings[phase] ??= [];
+      try { return await request(); }
+      catch (error) {
+        if (error instanceof Error && error.message.includes('timed out')) {
+          error.message += ' (camera ' + phase + ' #' + (samples.length + 1) + ', ' + Math.round(performance.now() - start) + ' ms)';
+        }
+        throw error;
+      } finally { samples.push(Math.round(performance.now() - start)); }
+    };
+    const state = await timed('query', () => send('query', { target: { kind: 'project' } }));
+    const borrow = <T extends { kind: string }>(action: T, expectedRevision = state.data.revision) =>
+      timed(action.kind, () => send('editorial.camera-borrow', { session: state.data.session, expectedRevision, action }));
     const catalog = await borrow({ kind: 'source', approvedHistory });
     expect(availability.mock.calls.map(([file]) => file)).toEqual([sourceFile, sourceFile]);
     expect(catalog.data).toMatchObject({ approvedHistory: { selection: approvedHistory, reason: '反应时切近景', conditions: '仅手动三段' },
@@ -1685,5 +1697,8 @@ it('borrows only the three actual saved camera spans of the exact approved scene
     await data({ action: 'withdraw-approval', resourceRecordId: 'camera-scene' });
     await expect(borrow({ kind: 'apply', ...freshRequest, expectedPlanDigest: finalPlan.data.planDigest }, latest.revision)).rejects.toThrow('权限已变更');
     expect(live().project).toEqual(persisted);
-  } finally { availability.mockRestore(); close?.(); editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
+  } finally {
+    console.log('Camera borrow request durations (ms)', JSON.stringify(timings));
+    availability.mockRestore(); close?.(); editorProjectStore.clear(); await rm(folder, { recursive: true, force: true });
+  }
 }, 20_000);
