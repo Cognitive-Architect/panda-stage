@@ -125,6 +125,11 @@ describe('project IPC handlers', () => {
     expect(service.saveTracked).not.toHaveBeenCalled();
     await expect(handler(event(), proof)).resolves.toEqual({ ok: true, value: document });
     expect(service.saveTracked).toHaveBeenCalledWith(proof);
+    const compact = { ...proof, receiptOnly: true };
+    const response = await handler(event(), compact);
+    expect(response).toMatchObject({ ok: true, receipt: { projectRoot }, proof: compact });
+    expect(response).not.toHaveProperty('receipt.project');
+    expect(response).not.toHaveProperty('value');
     expect(service.save).not.toHaveBeenCalled();
     await expect(handler(event(), { projectRoot, project, revision: 4 })).resolves.toEqual({ ok: true, value: document });
     expect(service.save).toHaveBeenCalledWith(projectRoot, project, 4);

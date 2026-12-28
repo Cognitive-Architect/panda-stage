@@ -768,7 +768,7 @@ export class EditorProjectStore {
   ): SaveAcknowledgement {
     if (this.activeProjectOperation?.committed) return 'stale';
     const current = this.requireSnapshot();
-    const project = ProjectSchema.parse(rawProject);
+    const project = rawProject === current.project ? current.project : ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, project);
     if (!Number.isInteger(savedRevision) || savedRevision < 0) {
       throw new Error(

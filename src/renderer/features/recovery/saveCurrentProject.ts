@@ -1,6 +1,7 @@
 import type {
   ProjectOperationResponse,
   ProjectSaveRequest,
+  ProjectSaveInvokeResponse,
   ProjectTrackedSaveRequest,
 } from '../../../shared/project-api';
 import type { AutosaveAcknowledgedBaseline } from './buildAutosaveShotUpdate';
@@ -11,8 +12,8 @@ import {
 } from '../../stores/EditorProjectStore';
 
 export interface ProjectSaveApi {
-  save(request: ProjectSaveRequest): Promise<ProjectOperationResponse>;
-  saveTracked?(request: ProjectTrackedSaveRequest): Promise<ProjectOperationResponse>;
+  save(request: ProjectSaveRequest): Promise<ProjectSaveInvokeResponse>;
+  saveTracked?(request: ProjectTrackedSaveRequest): Promise<ProjectSaveInvokeResponse>;
 }
 
 export type EditorProjectSaveResult =
@@ -65,7 +66,8 @@ export async function saveCurrentProject(
   if (!snapshot) throw new Error('No project is open.');
   if (!snapshot.dirty) throw new Error('The current project is clean.');
   const savedRevision = snapshot.revision;
-  const response = acknowledged?.snapshot === snapshot && acknowledged.instanceId === store.getProjectInstanceId() &&
+  const instanceId = store.getProjectInstanceId();
+  const response = acknowledged?.snapshot === snapshot && acknowledged.instanceId === instanceId &&
     api.saveTracked
     // Do not replay the full save after an attempted tracked write: a lost
     // acknowledgement doesn't prove that the atomic rename did not occur.
@@ -75,6 +77,7 @@ export async function saveCurrentProject(
         openInstanceId: acknowledged.instanceId,
         revision: savedRevision,
         updateToken: acknowledged.token,
+        receiptOnly: true,
       })
     : await api.save({
         projectRoot: snapshot.projectRoot,
@@ -87,12 +90,20 @@ export async function saveCurrentProject(
       savedRevision,
     };
   }
+  if ('receipt' in response) {
+    const { proof } = response;
+    if (acknowledged?.snapshot !== snapshot || proof.projectRoot !== snapshot.projectRoot ||
+        proof.openInstanceId !== instanceId || proof.revision !== savedRevision ||
+        proof.projectId !== snapshot.project.id || proof.updateToken !== acknowledged.token) {
+      throw new Error('保存回执与请求的工程版本不符。');
+    }
+  }
+  const value = 'receipt' in response ? { ...response.receipt, project: snapshot.project } : response.value;
   return {
-    ...response,
+    ok: true,
+    value,
     savedRevision,
-    acknowledgement: store.markSaved(
-      response.value.project,
-      savedRevision,
-    ),
+    acknowledgement: store.getProjectInstanceId() === instanceId
+      ? store.markSaved(value.project, savedRevision) : 'stale',
   };
 }

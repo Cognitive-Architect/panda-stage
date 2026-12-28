@@ -93,6 +93,15 @@ export class ProjectFileSystemService {
     }
   }
 
+  /** Only enable snapshot reuse if this is still the file we atomically installed. */
+  async projectFileVersion(projectRoot: string, expectedInode?: bigint): Promise<string | undefined> {
+    try {
+      const file = await stat(this.projectFilePath(projectRoot), { bigint: true });
+      if (!file.isFile() || !file.ino || (expectedInode !== undefined && file.ino !== expectedInode)) return;
+      return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join('/');
+    } catch { return undefined; } // Fall through to the normal read and its error handling.
+  }
+
   async readProjectFile(projectRoot: string): Promise<string> {
     await this.assertProjectRoot(projectRoot);
     try {
@@ -142,6 +151,7 @@ export class ProjectFileSystemService {
     projectRoot: string,
     serializedProject: string,
     commitGuard?: () => void,
+    onInstalledVersion?: (version: string) => void,
   ): Promise<void> {
     await this.assertProjectRoot(projectRoot);
     const targetPath = this.projectFilePath(projectRoot);
@@ -159,6 +169,7 @@ export class ProjectFileSystemService {
       temporaryFileExists = true;
       await handle.writeFile(serializedProject, 'utf8');
       await handle.sync();
+      const written = onInstalledVersion ? await handle.stat({ bigint: true }).catch(() => undefined) : undefined;
       await handle.close();
       handle = null;
       await this.faults.afterTemporarySync?.(context);
@@ -170,6 +181,10 @@ export class ProjectFileSystemService {
       }
       await rename(temporaryPath, targetPath);
       temporaryFileExists = false;
+      if (written && onInstalledVersion) {
+        const version = await this.projectFileVersion(projectRoot, written.ino);
+        if (version) onInstalledVersion(version);
+      }
     } finally {
       await handle?.close().catch(() => undefined);
       if (temporaryFileExists) {

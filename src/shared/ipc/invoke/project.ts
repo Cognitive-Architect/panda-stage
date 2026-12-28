@@ -15,6 +15,7 @@ import {
   ProjectOperationResponseSchema,
   ProjectSaveCopyRequestSchema,
   ProjectSaveInvokeRequestSchema,
+  ProjectSaveInvokeResponseSchema,
   ProjectSaveTemplateRequestSchema,
   ProjectSwitchGuardRequestSchema,
   ProjectSwitchGuardResponseSchema,
@@ -61,7 +62,7 @@ export const projectInvoke = {
   save: {
     channel: IPC_CHANNELS.PROJECT_SAVE,
     request: ProjectSaveInvokeRequestSchema,
-    response: ProjectOperationResponseSchema,
+    response: ProjectSaveInvokeResponseSchema,
   },
   saveTemplate: {
     channel: IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
