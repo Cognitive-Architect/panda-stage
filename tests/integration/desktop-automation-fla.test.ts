@@ -381,6 +381,8 @@ it('discovers the real FLA render target, polls its preview and commits only the
     samplePartPixels.fill(0);
     const verified = await run('library.preview', { candidates: [{ ...card, flaJobId: jobId }] });
     expect(verified).toMatchObject({ ok: true, data: { results: [{
+      levels: { discover: 'supported', preview: 'unverified', understand: 'supported',
+        use: 'supported', edit: 'supported', recompose: 'supported' },
       status: 'ready', flaSummary: { selectedContentVerified: false,
         partTarget: { renderTargetId: scene.target.renderTargetId, selectedFrameIndex: 0 } },
       capability: { flaContents: 'supported', image: 'unsupported', audio: 'unverified',

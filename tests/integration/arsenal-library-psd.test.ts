@@ -52,6 +52,9 @@ it('shows only usable PSD cuts in original groups and paint order, and pins the 
       ],
       omitted: [{ name: '画稿' }],
     } });
+    expect(result).toMatchObject({ levels: { preview: 'supported', understand: 'supported', edit: 'supported',
+      recompose: 'supported' } });
+    expect(partial).toMatchObject({ levels: { preview: 'unverified', edit: 'unverified' } });
     expect(result!.psd.layers[0]).not.toHaveProperty('pngBase64');
     const sample = decodePngBufferToRgba(Buffer.from(result!.pngBase64, 'base64'));
     expect(sample.data[3]).toBe(0);

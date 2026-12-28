@@ -57,7 +57,7 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     if (op.kind !== 'shelf') return null;
     const action = op.action;
     if (action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
-      impact: action.ids.map(id => ({ id, cards: 25, confirmed: 1 })) };
+      impact: action.ids.map((id: string) => ({ id, cards: 25, confirmed: 1 })) };
     if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
     if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
     if (action.type === 'edit' || action.type === 'batch') for (const edit of action.type === 'edit' ? [action] : action.edits) {

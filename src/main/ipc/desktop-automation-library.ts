@@ -646,6 +646,30 @@ export async function libraryPictureCover(ref: { root: string; relativePath: str
   return { pngBase64, ...(frameCount && { frameCount, durationMs, playCount, animatedImage }) };
 }
 
+// Use only evidence produced by this request. A selected path or a filename
+// extension alone never proves that we decoded a frame or can split a rig.
+function previewLevels(row: {
+  status: string; sourceVersion?: string; pngBase64?: string; audioBase64?: string; flaSummary?: object;
+  psd?: { layers: unknown[] }; sequence?: object; animatedImage?: string;
+  capability?: { directImport?: string; editableParts?: string; renderedFrameSequence?: string; mediaSignature?: string };
+}) {
+  const capability = row.capability;
+  const sequence = row.sequence && 'frames' in row.sequence && Array.isArray(row.sequence.frames) && row.sequence.frames.length > 0;
+  const layers = !!row.psd?.layers.length;
+  const parts = layers || (!!row.flaSummary && capability?.editableParts === 'supported');
+  const usable = sequence || layers || (!!row.animatedImage && !!row.pngBase64) ||
+    capability?.directImport === 'supported' || capability?.renderedFrameSequence === 'supported';
+  const level = (verified: unknown) => verified ? 'supported' : 'unverified';
+  return {
+    discover: level(row.sourceVersion),
+    preview: level(row.pngBase64 || row.audioBase64),
+    understand: level(row.flaSummary || layers || sequence),
+    use: usable ? 'supported' : capability?.directImport === 'unsupported' ? 'unsupported' : 'unverified',
+    edit: parts ? 'supported' : capability?.editableParts === 'unsupported' ? 'unsupported' : 'unverified',
+    recompose: level(sequence || parts),
+  };
+}
+
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
@@ -865,11 +889,11 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           continue;
         }
         if (!width || !height || width * height > MAX_IMAGE_PIXELS) {
-          results.push({ ...candidate, status: 'unavailable', reason: 'IMAGE_SIZE_UNSUPPORTED' });
+          results.push({ ...candidate, sourceVersion, status: 'unavailable', reason: 'IMAGE_SIZE_UNSUPPORTED' });
           continue;
         }
         if (!generator) {
-          results.push({ ...candidate, status: 'unavailable', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' });
+          results.push({ ...candidate, sourceVersion, status: 'unavailable', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' });
           continue;
         }
         scratch ??= await mkdtemp(path.join(tmpdir(), 'panda-library-preview-'));
@@ -887,7 +911,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         results.push({ ...candidate, status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' });
       }
     }
-    return { ok: true, data: { results } };
+    return { ok: true, data: { results: results.map(row => ({ ...row, levels: previewLevels(row) })) } };
   } finally {
     if (scratch) await rm(scratch, { force: true, recursive: true });
   }

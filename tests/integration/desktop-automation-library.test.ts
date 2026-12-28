@@ -86,10 +86,13 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
       { root: b, relativePath: '走路 02.png' },
     ] });
     expect(previews).toMatchObject({ ok: true, data: { results: [
-      { status: 'unavailable', reason: 'INVALID_RELATIVE_PATH' },
+      { status: 'unavailable', reason: 'INVALID_RELATIVE_PATH', levels: { discover: 'unverified', use: 'unverified' } },
       { status: 'unavailable', reason: 'SOURCE_OR_PREVIEW_UNAVAILABLE' },
-      { status: 'unavailable', reason: 'FLA_INSPECTION_REQUIRED' },
-      { status: 'ready', mimeType: 'image/png', pngBase64: expect.any(String) },
+      { status: 'unavailable', reason: 'FLA_INSPECTION_REQUIRED',
+        levels: { discover: 'supported', preview: 'unverified', understand: 'unverified' } },
+      { status: 'ready', mimeType: 'image/png', pngBase64: expect.any(String),
+        levels: { discover: 'supported', preview: 'supported', understand: 'unverified',
+          use: 'supported', edit: 'unverified', recompose: 'unverified' } },
     ] } });
     const png = Buffer.from(previews.data.results[3].pngBase64, 'base64');
     expect(png.subarray(1, 4).toString('ascii')).toBe('PNG');
@@ -311,7 +314,7 @@ it('auditions a window of a large local sound without substituting preview audio
     if (!clips.ok) throw Error(clips.message);
     const results = clips.data.results as { audioBase64: string }[];
     expect(results).toMatchObject([
-      { status: 'ready', durationMs: 23000, previewRange: { startMs: 0, endMs: 20000 }, mimeType: 'audio/wav' },
+      { status: 'ready', levels: { preview: 'supported', use: 'supported' }, durationMs: 23000, previewRange: { startMs: 0, endMs: 20000 }, mimeType: 'audio/wav' },
       { status: 'ready', durationMs: 23000, previewRange: { startMs: 22000, endMs: 23000 }, mimeType: 'audio/wav' },
     ]);
     expect(Buffer.from(results[0]!.audioBase64, 'base64').length).toBeLessThanOrEqual(1024 * 1024);
