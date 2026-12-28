@@ -205,6 +205,10 @@ export const ArsenalTransferReportSchema = z.strictObject({
     conflicts: z.int().nonnegative(), damaged: z.int().nonnegative(),
     conflictingPairs: z.int().nonnegative().optional(),
   }).optional(),
+  knowledgeDossiers: z.strictObject({ total: z.int().nonnegative(), samples: z.array(z.strictObject({
+    id: z.hash('sha256'), relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
+    sourceDigest: z.hash('sha256'), category: z.string(), field: z.string(), records: z.int().positive(),
+  })).max(48) }).optional(),
   knowledgeSources: z.strictObject({ total: z.int().nonnegative(), samples: z.array(z.strictObject({ relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry })).max(48) }).optional(),
   issues: z.array(z.union([TransferCardIssue, TransferLinkIssue])).max(48),
   samples: z.array(z.strictObject({ id: z.uuid(), relativePath: FileIdentity.relativePath,

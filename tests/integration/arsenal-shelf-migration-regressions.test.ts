@@ -248,3 +248,57 @@ it('B06 previews and transfers just portable knowledge through the native picker
       .rejects.toThrow('仅辅助知识');
   } finally { await b.close(); await a.close(); }
 });
+
+it('B05 selects a complete dossier correction chain from independent backups and preserves other local knowledge', async () => {
+  const a = await fixture(), b = await fixture();
+  try {
+    const name = '素材.png', bytes = 'original artwork';
+    for (const root of [a.root, b.destination]) await writeFile(path.join(root, name), bytes);
+    const anchor = await identity(a.root, name), dest = await identity(b.destination, name);
+    const record = { type: 'material-dossier-record', entry: { field: 'usage', value: '原用途' }, basis: 'observed', note: '原观察' } as const;
+    await a.shelf.run(a.root, { ...record, anchor, category: 'prop' }, 'director');
+    const first = await a.shelf.run(a.root, { type: 'material-dossier', anchor, category: 'prop' }, 'director');
+    if (first.kind !== 'material-dossier') throw Error('missing dossier');
+    await a.shelf.run(a.root, { ...record, anchor, category: 'prop', priorId: first.fields.find(row => row.field === 'usage')!.current!.id,
+      entry: { field: 'usage', value: '第二用途' } }, 'director');
+    await a.shelf.run(a.root, { ...record, anchor, category: 'scene' }, 'director');
+    const file1 = path.join(a.profile, 'first.arsenal'), file2 = path.join(a.profile, 'second.arsenal');
+    await a.shelf.transfer(a.root, { type: 'backup', file: file1, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    await a.shelf.run(a.root, { ...record, anchor, category: 'action' }, 'director');
+    await a.shelf.transfer(a.root, { type: 'backup', file: file2, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    const restore = { type: 'restore', file: file1, includeKnowledge: true, knowledgeOnly: true } as const;
+    const inventory = await b.shelf.transfer(b.destination, restore);
+    expect(inventory.knowledgeDossiers?.total).toBe(2);
+    const prop = inventory.knowledgeDossiers!.samples.find(row => row.category === 'prop')!;
+    expect(prop.records).toBe(2);
+    const selected = { ...restore, knowledgeDossierIds: [prop.id] };
+    const preview = await b.shelf.transfer(b.destination, selected);
+    expect(preview.knowledgeDossiers).toMatchObject({ total: 1, samples: [prop] });
+    expect(preview.knowledge).toMatchObject({ dossiers: 2, added: 0 });
+    await expect(b.shelf.transfer(b.destination, { ...selected, apply: true })).rejects.toThrow('定向知识恢复');
+    await b.shelf.transfer(b.destination, { ...selected, apply: true,
+      expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+    const local = await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director');
+    if (local.kind !== 'material-dossier') throw Error('missing dossier');
+    const usage = local.fields.find(row => row.field === 'usage')!;
+    expect(usage.current?.entry.value).toBe('第二用途');
+    expect(usage.current?.priorId).toBe(usage.history[0]?.id);
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'scene' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ field: 'usage', history: [] })]) });
+    await b.shelf.run(b.destination, { ...record, anchor: dest, category: 'prop', priorId: usage.current!.id,
+      entry: { field: 'usage', value: '本地修正' } }, 'director');
+    const second = await b.shelf.transfer(b.destination, { ...restore, file: file2 });
+    const action = second.knowledgeDossiers!.samples.find(row => row.category === 'action')!;
+    const next = { ...restore, file: file2, knowledgeDossierIds: [action.id] };
+    const nextPreview = await b.shelf.transfer(b.destination, next);
+    expect(await b.shelf.transfer(b.destination, { ...next, apply: true,
+      expectedSourceVersion: nextPreview.sourceVersion, expectedDestinationVersion: nextPreview.destinationVersion }))
+      .toMatchObject({ knowledge: { added: 1, dossiers: 1 } });
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ current: expect.objectContaining({ entry: { field: 'usage', value: '本地修正' } }) })]) });
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'scene' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ field: 'usage', history: [] })]) });
+    await expect(b.shelf.transfer(b.destination, { ...next, knowledgeDossierIds: ['0'.repeat(64)] }))
+      .rejects.toThrow('所选知识已变化');
+  } finally { await b.close(); await a.close(); }
+});

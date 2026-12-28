@@ -78,6 +78,10 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   signal = new AbortController().signal, authorize?: ShelfTransferAuthorization) {
   if (action.knowledgeOnly && (!action.includeKnowledge || action.ids))
     throw new ShelfNotice('仅辅助知识不能与所选卡片混合。');
+  if (action.type === 'restore' && action.knowledgeDossierIds &&
+      (!action.knowledgeOnly || !action.includeKnowledge || action.ids ||
+        (action.apply && (!action.expectedSourceVersion || !action.expectedDestinationVersion))))
+    throw new ShelfNotice('定向知识恢复须先预览仅辅助知识，并同时核对备份与目标版本。');
   // An explicit fresh transfer may revalidate from scratch. A confirmation
   // of an earlier preview must carry both pins; a legacy source-only request
   // cannot silently adopt a different directory under the selected pathname.

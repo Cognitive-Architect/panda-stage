@@ -66,6 +66,36 @@ export function knowledgeSourceInventory(records: readonly PortableKnowledge[]):
   return { total: sources.size, samples: [...sources.values()].slice(0, 48) };
 }
 
+type DossierChainRecord = Extract<PortableKnowledge, { kind: 'dossiers' }>;
+const dossierChainKey = (record: DossierChainRecord) => JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null,
+  record.sourceDigest, record.category, record.record.entry.field]);
+
+// Selection tokens cover complete correction chains, not individual history
+// records. Neither preview inventory nor the token exposes correction notes.
+export function dossierChainSelection(records: readonly PortableKnowledge[], selected: readonly string[] | undefined,
+  offset: number, report: ArsenalTransferReport) {
+  const groups = new Map<string, DossierChainRecord[]>();
+  for (const row of records) {
+    if (row.kind !== 'dossiers') continue;
+    const key = dossierChainKey(row);
+    const group = groups.get(key);
+    if (group) group.push(row); else groups.set(key, [row]);
+  }
+  const entries = [...groups.values()].map(group => {
+    const first = group[0]!;
+    const id = createHash('sha256').update(JSON.stringify(group)).digest('hex');
+    const { relativePath, archiveEntry } = first.source;
+    return { group, summary: { id, relativePath, ...(archiveEntry && { archiveEntry }),
+      sourceDigest: first.sourceDigest, category: first.category, field: first.record.entry.field, records: group.length } };
+  });
+  const selection = selected ? new Set(selected) : undefined;
+  const target = selection ? entries.filter(entry => selection.has(entry.summary.id)) : entries;
+  if (selection && (target.length !== selection.size || report.knowledge?.damaged))
+    throw new ShelfNotice('所选知识已变化或备份知识不完整，请重新预览。');
+  report.knowledgeDossiers = { total: target.length, samples: target.slice(offset, offset + 48).map(entry => entry.summary) };
+  return selection ? target.flatMap(entry => entry.group) : records;
+}
+
 export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableKnowledge[] {
   const budget = portableKnowledgeBudget(), records: PortableKnowledge[] = [];
   const add = (row: unknown) => {
@@ -210,8 +240,7 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
       continue;
     }
     if (record.kind === 'dossiers') {
-      const key = JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null,
-        record.sourceDigest, record.category, record.record.entry.field]);
+      const key = dossierChainKey(record);
       const group = dossierGroups.get(key);
       if (group) group.push(record); else dossierGroups.set(key, [record]);
       continue;

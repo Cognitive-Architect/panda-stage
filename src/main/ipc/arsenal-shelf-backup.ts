@@ -12,7 +12,7 @@ import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { createTransferActorPlan, ShelfNotice, type ShelfRecord, type ShelfRecords, type TransferActorPlan } from './arsenal-shelf-records';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import type { ShelfTransferAuthorization } from './arsenal-shelf-transfer';
-import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
+import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, dossierChainSelection, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
 
 const Header = z.strictObject({
   format: z.enum(['panda-arsenal-shelf-v1', 'panda-arsenal-shelf-v2']), count: z.int().nonnegative(),
@@ -276,6 +276,7 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     if (action.includeKnowledge && !selected && knowledgeCount > MAX_PORTABLE_KNOWLEDGE_RECORDS)
       throw new ShelfNotice('辅助知识超过本次安全处理容量，请缩小范围后重新预览。');
     const knowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
+    let verifiedDigest: string | undefined;
     async function* rows() {
       let read = 0, knowledgeRead = 0, index = 0;
       for await (const value of reader) {
@@ -315,13 +316,22 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
       }
       report.damaged += Math.max(0, count - read);
       if (report.knowledge && !selected) report.knowledge.damaged += Math.max(0, knowledgeCount - knowledgeRead);
+      if (action.knowledgeOnly) {
+        // No card writes are possible in this mode. Finish authenticating the
+        // package before handing any selected correction chain to the writer.
+        await assertStable();
+        verifiedDigest = digest.digest('hex');
+        if (verifiedDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览。');
+        const chosen = dossierChainSelection(knowledge, action.knowledgeDossierIds, action.sampleOffset ?? 0, report);
+        if (action.knowledgeDossierIds) knowledge.splice(0, knowledge.length, ...chosen);
+      }
     }
     check();
     await copy(rows(), selected || action.knowledgeOnly ? [] : header.data.filters, check, knowledge, actors);
     check();
     if (!selected && !action.knowledgeOnly) report.total += report.damaged;
     await assertStable();
-    const actualDigest = digest.digest('hex');
+    const actualDigest = verifiedDigest ?? digest.digest('hex');
     if (actualDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览；已处理的完整记录可保留。');
     report.sourceVersion = withSelectedSourceDigest(metadata, actualDigest);
     if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
