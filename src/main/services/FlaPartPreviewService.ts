@@ -930,6 +930,25 @@ function hasAnyClipPathsInNodes(nodes: readonly FlaResolvedDisplayNode[]): boole
   return false;
 }
 
+// The full compositor applies a frame filter around its layer's drawable
+// leaves and resolved vector clips. A masked layer is independently composable
+// only when its artwork and simple masks are closed over that layer: no
+// backdrop blending, nested mask intersections, unsupported leaves or shared
+// external effects. Keep the ordinary global mask/IK structure gate below.
+function canIsolateMaskedFilteredLayer(nodes: readonly FlaResolvedDisplayNode[]): boolean {
+  const closedClips = (clips: readonly FlaResolvedClipPath[] | undefined) =>
+    !clips?.some(clip => !clip.shapes.length || clip.shapes.some(shape => shape.clipPaths?.length));
+  return nodes.every(node => {
+    if (node.kind === 'group') {
+      return !node.opaque && !node.blendMode && !node.scale9Grid &&
+        !node.instanceFilters?.some(filter => filter.enabled) &&
+        closedClips(node.instanceFilterClips) && closedClips(node.inheritedClipPaths) &&
+        canIsolateMaskedFilteredLayer(node.children);
+    }
+    return node.kind === 'shape' && closedClips(node.clipPaths);
+  });
+}
+
 function buildGroupEditArtwork(
   displayList: FlaResolvedDisplayList,
   shapeBlocks: ReadonlyMap<string, string>,
@@ -2324,6 +2343,7 @@ export class FlaPartPreviewService {
           reason: string,
           frameShapeBlocks: ReadonlyMap<string, string>,
           frameStaticTextBlocks: ReadonlyMap<string, FlaStaticTextDescriptor>,
+          strictMaskedLayer = false,
         ): Promise<IsolatedSubtreeCaptureResult | null> => {
           if (!execution.shouldContinue()) return null;
           const renderedSubtree = buildSvgForResolvedDisplayList({
@@ -2335,7 +2355,10 @@ export class FlaPartPreviewService {
             staticTextBlocks: frameStaticTextBlocks,
             resolveBitmapMedia: mediaLookup,
           });
-          if (!renderedSubtree.ok) return null;
+          if (!renderedSubtree.ok || (strictMaskedLayer && (
+            renderedSubtree.maskWarning || renderedSubtree.ikPoseWarning || renderedSubtree.projectionWarning ||
+            renderedSubtree.composition.skippedBitmapFillCount
+          ))) return null;
           let finalSvg = renderedSubtree.svg;
           let finalWidth = renderedSubtree.width;
           let finalHeight = renderedSubtree.height;
@@ -2511,7 +2534,11 @@ export class FlaPartPreviewService {
             if (resolvedLayer.frameFilter) {
               hasFilteredLayer = true;
               if (resolvedLayer.children.length === 0) continue;
-              if (hasAnyClipPathsInNodes(resolvedLayer.children)) {
+              const maskedLayer = hasAnyClipPathsInNodes(resolvedLayer.children);
+              if (maskedLayer && (capturedFrame.displayList.maskDiagnostics?.length ||
+                  capturedFrame.displayList.ikPoseDiagnostics?.length ||
+                  capturedFrame.displayList.projectionDiagnostics?.length ||
+                  !canIsolateMaskedFilteredLayer(resolvedLayer.children))) {
                 partialIsolationFailed = true;
                 break;
               }
@@ -2526,9 +2553,12 @@ export class FlaPartPreviewService {
                 layerDisplayList,
                 'filter',
                 'isolated-subtree\u0000layer-filter',
-                'Layer filter uses isolated subtree fallback',
+                maskedLayer
+                  ? '此层滤镜与矢量遮罩合成保留为逐帧局部画面，层内对象和效果不能单独编辑；其他层保留原结构。'
+                  : 'Layer filter uses isolated subtree fallback',
                 capturedFrame.shapeBlocks,
                 capturedFrame.staticTextBlocks,
+                maskedLayer,
               );
               if (!result) {
                 partialIsolationFailed = true;

@@ -851,6 +851,7 @@ describe('FLA Shape SVG hit geometry (S1) and whole-block transform closed loop 
     expect(ringRow.querySelector('[title*="整块变换"]')).not.toBeNull();
     expect(cropRow.querySelector('[aria-label="当前对象只读"]')).not.toBeNull();
     expect(container!.querySelectorAll('[aria-label="当前对象只读"]')).toHaveLength(2);
+    expect(container!.querySelector('[aria-label="滤镜"] [aria-label="当前对象只读"]')?.getAttribute('title')).toContain('Blur filter remains read-only');
 
     const toolbarShape = renderToStaticMarkup(
       createElement(CanvasToolbar, {
