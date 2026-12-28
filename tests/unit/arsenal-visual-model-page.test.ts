@@ -36,11 +36,11 @@ it('keeps earlier pictures and their model identity when a continuation uses cha
     await act(async () => button('展开百宝阁')!.click());
     await act(async () => button('浏览图片')!.click());
     expect(button('first.png')).toBeTruthy();
-    expect(host.querySelector('.arsenal-method')?.getAttribute('title')).toContain(oldVersion);
+    expect(host.querySelector('[aria-label="图片结果"] .arsenal-method')?.getAttribute('title')).toContain(oldVersion);
     await act(async () => button('继续查找')!.click());
     expect(button('first.png')).toBeTruthy();
     expect(button('next.png')).toBeUndefined();
-    expect(host.querySelector('.arsenal-method')?.getAttribute('title')).toContain(oldVersion);
+    expect(host.querySelector('[aria-label="图片结果"] .arsenal-method')?.getAttribute('title')).toContain(oldVersion);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('模型版本已变化');
     expect(button('继续查找')).toBeUndefined();
   } finally {
