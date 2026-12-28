@@ -775,7 +775,18 @@ export async function readFlaSourceBytes(
   signal?: AbortSignal,
   expectedSourceVersion?: string,
 ): Promise<FlaSourceBytes> {
-  if (await queryWindowsFileAvailability(sourcePath, signal) !== 'local') {
+  // The native Windows attribute probe can reject with AbortError. Keep
+  // cancellation in the existing FLA preflight error contract on every OS.
+  const checkCancellation = () => {
+    if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
+  };
+  checkCancellation();
+  const availability = await queryWindowsFileAvailability(sourcePath, signal).catch(error => {
+    checkCancellation();
+    throw error;
+  });
+  checkCancellation();
+  if (availability !== 'local') {
     fail('SOURCE_CHANGED', 'The selected FLA source is not confirmed local. Retrieve that original before inspection.');
   }
   if (expectedSourceVersion) {
