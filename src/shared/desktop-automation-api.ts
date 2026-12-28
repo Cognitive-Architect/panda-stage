@@ -399,7 +399,9 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
-const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(), ...GraphicPaletteRecipeSchema.shape,
+const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
+  recipeName: GraphicPaletteRecipeSchema.shape.recipeName, layerNames: GraphicPaletteRecipeSchema.shape.layerNames,
+  visibility: GraphicPaletteRecipeSchema.shape.visibility,
   colors: GraphicPaletteRecipeSchema.shape.colors.optional(), recipeSteps: GraphicPaletteChainSchema.optional() };
 const paletteSelectionExclusive = (step: { recipeSteps?: unknown; colors?: unknown[]; layerNames?: unknown; visibility?: unknown[]; recipeName?: unknown }) =>
   !step.recipeSteps || (!step.colors?.length && !step.layerNames && !step.visibility?.length && !step.recipeName);

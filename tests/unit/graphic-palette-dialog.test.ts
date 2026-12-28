@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { GraphicPaletteButton } from '../../src/renderer/features/properties/GraphicPaletteDialog';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { buildSourceGraphicMultiFrameFixture } from '../helpers/nativeGraphicExposureFixtures';
-import { buildSourceGraphicFixture, placeGraphicLayer } from '../helpers/nativeGraphicProject';
+import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_RECT_PATH } from '../helpers/nativeGraphicProject';
 import { LayerService, resolveInstanceDrawings } from '../../src/domain';
 
 vi.mock('../../src/renderer/features/properties/FlaGraphicInspectorPreview', () => ({
@@ -146,6 +146,56 @@ it('loads a complete saved chain, adjusts only its second step, and commits the 
     const next = editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === b.layerId)!;
     expect(next.flaGraphicPaletteSteps).toMatchObject([{ recipeName: '第一步', colors: [{ to: '#81182B' }] },
       { recipeName: '第二步', colors: [{ to: '#113355' }] }]);
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === a.layerId)).toEqual(original);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === b.layerId)).toEqual(layer);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); editor.clear(); vi.useRealTimers(); vi.unstubAllGlobals();
+  }
+});
+
+
+it('previews an editable saved extraction offset and adopts the target only in one undo', async () => {
+  const { project, shotId, definitionId } = buildSourceGraphicFixture();
+  const definition = project.animations.find(row => row.id === definitionId)!;
+  if (!('kind' in definition) || definition.kind !== 'fla-graphic') throw Error('Expected graphic');
+  const a = placeGraphicLayer(project, shotId, definitionId), b = placeGraphicLayer(a.project, shotId, definitionId);
+  const extracted = new LayerService().extractFlaGraphicShapeRegion(b.project, {
+    shotId, layerId: a.layerId, frameOrdinal: 0, nodePath: SOURCE_RECT_PATH, regionRef: 'reg-rect', mode: 'instance', displayName: '独立袖口',
+  });
+  editor.open('D:/recipe-extraction', extracted.project);
+  const snapshot = editor.getSnapshot()!;
+  const original = snapshot.project.shots[0]!.layers.find(row => row.id === a.layerId)!;
+  const layer = snapshot.project.shots[0]!.layers.find(row => row.id === b.layerId)!;
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readCanvasImage: vi.fn().mockResolvedValue({ ok: false }) } });
+  vi.useFakeTimers();
+  const find = (label: string) => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+  try {
+    await act(async () => root.render(createElement(GraphicPaletteButton, { snapshot,
+      target: { animation: definition, layer, shotId, layerId: b.layerId }, disabled: false })));
+    await act(async () => find('元件配色').click());
+    await act(async () => {
+      const recipes = document.querySelector<HTMLSelectElement>('[aria-label="套用整套加工"]')!;
+      recipes.value = '0'; recipes.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    await act(async () => {
+      const field = document.querySelector<HTMLInputElement>('[aria-label="拆件横向位移"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '25');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(find('应用配色').disabled).toBe(false);
+    expect(editor.getSnapshot()).toBe(snapshot);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    await act(async () => find('应用配色').click());
+    const next = editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === b.layerId)!;
+    expect(next.flaGraphicPaletteSteps?.[0]?.extraction?.offsetX).toBe(25);
+    expect(next.flaGraphicInstanceTransformOverrides?.['0']?.[JSON.stringify(extracted.extractedNodePath)]).toMatchObject({ tx: 145 });
     expect(editor.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === a.layerId)).toEqual(original);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     expect(editor.undo()).toBe(true);
