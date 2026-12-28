@@ -407,6 +407,13 @@ export function isFlaGraphicDefinition(
   return 'kind' in definition && definition.kind === 'fla-graphic';
 }
 
+/** Frame-state switches may also address a registered local still-image sequence.
+ * Movie captures and unrelated imported playback retain their existing semantics. */
+export function supportsAnimationFrameSwitch(definition: ProjectAnimationDefinition): boolean {
+  return isFlaGraphicDefinition(definition) ||
+    (definition.source.targetKind === 'image-sequence' && definition.frames.length > 1);
+}
+
 /** True when a Definition was authored in-app and has no external FLA source. */
 export function isNativeFlaGraphicDefinition(
   definition: ProjectAnimationDefinition,

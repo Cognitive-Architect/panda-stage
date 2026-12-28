@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { clearGraphicFrameAtTime, findGraphicFrameKey, getGraphicPlaybackSyncContext, isFlaGraphicDefinition, setGraphicFrameAtTime,
-  syncGraphicPlaybackForward, type AnimationPlayback, type FlaGraphicDefinition, type Layer, type Project, type Shot } from '../../../domain';
+  syncGraphicPlaybackForward, supportsAnimationFrameSwitch, type AnimationPlayback, type FlaGraphicDefinition, type ProjectAnimationDefinition, type Layer, type Project, type Shot } from '../../../domain';
 import { findGraphicPlaybackAtTime } from '../../../domain/evaluate-shot-at-time';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -8,6 +8,7 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Pin, PinOff } from 'lucide-react';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
+import { AnimationPreview } from '../assets/AnimationLibraryPanel';
 import { GraphicFrameChoices } from '../characters/GraphicFacePicker';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { formatTimecode } from '../timeline/timeGeometry';
@@ -32,7 +33,7 @@ export function GraphicFrameTargetProvider({ children }: { children: ReactNode }
   const definition = pin && snapshot?.project.animations.find((entry) => entry.id === pin.target.animationId);
   const fixed = pin?.projectInstanceId === projectInstanceId && pin.shotId === shotId &&
     fixedLayer && !fixedLayer.locked && fixedLayer.source.kind === 'animation' &&
-    fixedLayer.source.animationId === pin.target.animationId && definition && isFlaGraphicDefinition(definition)
+    fixedLayer.source.animationId === pin.target.animationId && definition && supportsAnimationFrameSwitch(definition)
     ? pin.target : undefined;
   if (pin && !fixed) setPin(undefined);
   return <GraphicTargetContext.Provider value={{ fixed,
@@ -62,7 +63,7 @@ export function GraphicFrameAtTimeControl({ project, shot, selection, suspended 
   const definition = source?.kind === 'animation'
     ? project.animations.find((entry) => entry.id === source.animationId)
     : undefined;
-  if (!layer || !definition || !isFlaGraphicDefinition(definition)) return null;
+  if (!layer || !definition || !supportsAnimationFrameSwitch(definition)) return null;
 
   return <GraphicFrameEditor key={JSON.stringify([layer.id, definition.id])}
     project={project} definition={definition} shot={shot} layer={layer} fixed={Boolean(fixed)} suspended={suspended}
@@ -79,7 +80,7 @@ export function GraphicFrameAtTimeControl({ project, shot, selection, suspended 
 
 function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended, getFixedVersion, onToggleFixed }: {
   project: Project;
-  definition: FlaGraphicDefinition;
+  definition: ProjectAnimationDefinition;
   shot: Shot;
   layer: Layer;
   fixed: boolean;
@@ -97,6 +98,10 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
   const [error, setError] = useState('');
   const playbackRange = findGraphicPlaybackAtTime(shot.timelineEvents, layerId, definition.id, currentTimeMs);
   const key = playbackRange ? undefined : findGraphicFrameKey(shot, layerId, definition.id, currentTimeMs);
+  const heldState = definition.source.targetKind === 'image-sequence'
+    ? shot.timelineEvents.filter(event => event.type === 'graphic-frame' && event.layerId === layerId &&
+      event.animationId === definition.id && event.startMs <= currentTimeMs).sort((a, b) => b.startMs - a.startMs)[0]
+    : undefined;
 
   const edit = (
     description: string,
@@ -136,10 +141,27 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
         icon={<DecorativeIcon icon={fixed ? PinOff : Pin} size={15} />} /> : null}
     </div>
     {open ? <>
-      <GraphicFrameChoices definition={definition} selectedIndex={key ? key.sourceFrameIndex - definition.source.startFrameIndex : -1}
+      {isFlaGraphicDefinition(definition) ? <GraphicFrameChoices definition={definition} selectedIndex={key ? key.sourceFrameIndex - definition.source.startFrameIndex : -1}
         onSelect={(_, index) => edit('设置元件显示帧', (project, time) => setGraphicFrameAtTime(project, shot.id, layerId,
           definition.id, definition.source.startFrameIndex + index, time))}
-        disabled={disabled} requireReady includeInternalFrames sourceAddresses testId="graphic-instance" />
+        disabled={disabled} requireReady includeInternalFrames sourceAddresses testId="graphic-instance" /> : <ImageSequenceFrameChoices
+        key={JSON.stringify([instance, shot.id, layerId, currentTimeMs, fixedVersion, heldState?.id, heldState?.type === 'graphic-frame' ? heldState.sourceFrameIndex : null, definition.source.sha256, definition.frames.map(frame => [frame.assetId, frame.sha256])])}
+        project={project} definition={definition} selectedIndex={heldState?.type === 'graphic-frame' ? heldState.sourceFrameIndex - definition.source.startFrameIndex : 0}
+        disabled={disabled} onApply={(index) => {
+          const frame = definition.frames[index];
+          if (!frame) return;
+          edit('设置元件显示帧', (latest, time) => {
+            const current = latest.animations.find(row => row.id === definition.id);
+            const candidate = current?.frames[index];
+            if (!current || current.source.targetKind !== 'image-sequence' ||
+                current.source.sha256 !== definition.source.sha256 || candidate?.assetId !== frame.assetId ||
+                candidate.sha256 !== frame.sha256 || candidate.sourceFrameIndex !== frame.sourceFrameIndex ||
+                !latest.assets.some(asset => asset.id === frame.assetId && asset.kind === 'image' && asset.sha256 === frame.sha256)) {
+              throw new Error('状态画稿已变更，请重新选择。');
+            }
+            return setGraphicFrameAtTime(latest, shot.id, layerId, definition.id, frame.sourceFrameIndex, time);
+          }, currentTimeMs);
+        }} />}
       <div className="graphic-face-pagination">
         <time>{formatTimecode(currentTimeMs)}</time>
         {key ? <Button variant="secondary" disabled={disabled} onClick={() =>
@@ -147,13 +169,39 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
             clearGraphicFrameAtTime(project, shot.id, layerId, definition.id, time, key.id))
         }>清除这次切换</Button> : null}
       </div>
-      {!locked && resolveFlaGraphicPreviewTimeline(definition, true).totalFrames > 1
+      {!locked && isFlaGraphicDefinition(definition) && resolveFlaGraphicPreviewTimeline(definition, true).totalFrames > 1
         ? <GraphicPlaybackSync project={project} definition={definition} shot={shot} layer={layer}
             timeMs={currentTimeMs} projectInstanceId={instance} fixedVersion={fixedVersion} onCommit={edit} />
         : null}
     </> : null}
     {error ? <p role="alert">{error}</p> : null}
   </section>;
+}
+
+function ImageSequenceFrameChoices({ project, definition, selectedIndex, disabled, onApply }: {
+  project: Project;
+  definition: ProjectAnimationDefinition;
+  selectedIndex: number;
+  disabled: boolean;
+  onApply: (index: number) => void;
+}): React.JSX.Element {
+  const [index, setIndex] = useState(selectedIndex);
+  const [ready, setReady] = useState(false);
+  const root = editorProjectStore.getSnapshot()?.projectRoot;
+  const frameNames = isFlaGraphicDefinition(definition) ? undefined : definition.source.frameNames;
+  return <div className="graphic-face-picker" data-testid="image-sequence-frame-choices">
+    <label className="animation-playback-field">状态画稿
+      <select disabled={disabled} value={index} onChange={event => { setReady(false); setIndex(Number(event.target.value)); }}>
+        {definition.frames.map((frame, ordinal) => <option key={frame.ordinal} value={ordinal}>
+          {frameNames?.[ordinal] ?? `第 ${frame.sourceFrameIndex + 1} 帧`}
+        </option>)}
+      </select>
+    </label>
+    {root ? <AnimationPreview key={index} animation={definition} project={project} projectRoot={root}
+      titleId="state-frame-preview" stillFrame={index} active={!disabled} onFrameRead={setReady} /> : null}
+    <p>选择已导入的同画布、同握点画稿；切换保留实例挂点和位置。</p>
+    <Button disabled={disabled || !ready || !definition.frames[index]} onClick={() => onApply(index)}>应用状态帧</Button>
+  </div>;
 }
 
 interface GraphicPlaybackSyncDraft {
