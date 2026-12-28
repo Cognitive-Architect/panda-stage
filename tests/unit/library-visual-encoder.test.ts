@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rm, rename, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, realpath, rm, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -194,7 +194,7 @@ it('reuses visual features only for the active model version and keeps basic sea
 
 it.each(['reference', 'frame', 'candidate', 'text-only'] as const)(
   'falls back as one query on failed %s inference without charging twice', async kind => {
-    const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-failure-'));
+    const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-')));
     const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
     const root = path.join(profile, 'library');
     const index = createDesktopLibraryDirectoryIndex(profile);
@@ -253,7 +253,7 @@ it('discloses failed model loading separately from untouched and inference evide
 
 it.each(['reference-changed', 'candidate-revoked', 'cancelled'] as const)(
   'fallback honors %s across the failed model attempt', async kind => {
-    const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-failure-pin-'));
+    const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-pin-')));
     const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
     const root = path.join(profile, 'library');
     const index = createDesktopLibraryDirectoryIndex(profile);
@@ -298,7 +298,7 @@ it.each(['reference-changed', 'candidate-revoked', 'cancelled'] as const)(
   });
 
 it.each(['deadline', 'file-limit'] as const)('replays admitted A, denied B and failing C past the %s before paging to D', async stop => {
-  const profile = await mkdtemp(path.join(tmpdir(), 'panda-model-failure-window-'));
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-model-failure-window-')));
   const models = path.join(profile, 'models', 'chinese-clip-vit-b-16');
   const root = path.join(profile, 'library');
   const index = createDesktopLibraryDirectoryIndex(profile);

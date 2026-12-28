@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -148,7 +148,7 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
 });
 
 it('stops cross-root visual work when the exact reference is revoked during decode', async () => {
-  const profile = await mkdtemp(path.join(tmpdir(), 'panda-visual-access-'));
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-visual-access-')));
   const a = path.join(profile, 'a'), b = path.join(profile, 'b');
   await mkdir(a); await mkdir(b);
   const source = 'tests/fixtures/fla-object-motion/animate-5.png';
@@ -177,7 +177,7 @@ it('stops cross-root visual work when the exact reference is revoked during deco
 });
 
 it('redacts a revoked candidate at final publication without discarding other roots', async () => {
-  const profile = await mkdtemp(path.join(tmpdir(), 'panda-visual-publish-'));
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-visual-publish-')));
   const a = path.join(profile, 'a'), b = path.join(profile, 'b');
   await mkdir(a); await mkdir(b);
   const source = 'tests/fixtures/fla-object-motion/animate-5.png';
