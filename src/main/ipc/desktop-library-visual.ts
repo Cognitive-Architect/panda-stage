@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import path from 'node:path';
+import type { ArsenalShelf } from './arsenal-shelf';
 import type { NativeImage } from 'electron';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
@@ -129,7 +130,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
-    frameAspect?: Reference['aspect'], mayPreview?: (file: string) => boolean): Promise<DesktopAutomationResult> {
+    frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'>): Promise<DesktopAutomationResult> {
+    const mayPreview = access?.mayPreview;
     const started = performance.now(), deadline = started + settings.softDeadlineMs;
     const fileLimit = command.fileLimit ?? settings.defaultFileLimit;
     signal.throwIfAborted();
@@ -185,7 +187,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     }
 
     const fileOffset = command.fileOffset ?? 0;
-    const scan = { fileOffset, restrictedDirectories: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
+    const scan = { fileOffset, restrictedDirectories: 0, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
       nextFileOffset: null as number | null };
     const best: RankedImage[] = [], limit = command.limit ?? 12;
     const query = fold(command.search?.trim() ?? '');
@@ -209,9 +211,13 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       for await (const relativePath of images(root, '')) {
         signal.throwIfAborted();
         if (skipped++ < fileOffset) continue;
-        if (scan.filesScanned >= fileLimit || (scan.filesScanned > 0 && performance.now() > deadline)) {
-          scan.nextFileOffset = fileOffset + scan.filesScanned;
+        if (scan.filesScanned >= fileLimit || (scan.filesScanned + scan.budgetSkipped > 0 && performance.now() > deadline)) {
+          scan.nextFileOffset = fileOffset + scan.filesScanned + scan.budgetSkipped;
           break sources;
+        }
+        if (access && !access.takeVisual(path.join(root, relativePath))) {
+          scan.budgetSkipped++;
+          continue;
         }
         scan.filesScanned++;
         try {
@@ -242,7 +248,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     await index.flush();
     signal.throwIfAborted();
     const budget = { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
-      stopReason: scan.nextFileOffset === null ? 'complete' : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+      stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
+        : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
     return { ok: true, data: { candidates, scan, budget, evidence, method: encoder.method, framing, limitations,
       elapsedMs: Math.round(performance.now() - started) } };
   }

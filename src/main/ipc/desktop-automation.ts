@@ -346,6 +346,8 @@ function commandExamples(name: string, schema: z.ZodType) {
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
   ] : name === 'library.shelf' ? [
+    { parameters: { root: 'C:/素材库', action: { type: 'access' } },
+      note: 'Check the directory preview policy, operation ceiling, target project and remaining visual allowance without listing cards.' },
     { parameters: { root: 'C:/素材库', action: { type: 'list', group: 'active' } },
       note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Use {type:"reconnect",id,relativePath} after a rename. Reinspect the saved source version and frame before use.' },
     { parameters: { root: 'C:/旧库', action: { type: 'relocate', destination: 'D:/新库' } },
@@ -2026,7 +2028,7 @@ export async function startDesktopAutomation(options: {
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
           : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
-          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf.mayPreview)
+          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
           : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview);
         void result.then(value => {

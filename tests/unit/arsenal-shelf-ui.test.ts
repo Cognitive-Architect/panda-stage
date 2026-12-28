@@ -95,8 +95,9 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     const limit = el.querySelector<HTMLSelectElement>('[aria-label=助手操作上限]')!;
     await act(async () => { limit.value = '1'; limit.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(el.querySelector('[aria-label=入镜工程]')).toBeNull();
+    el.querySelector<HTMLInputElement>('[aria-label=视觉查找剩余件数]')!.value = '12';
     await act(async () => limit.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
-    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1 } });
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1, visualRemaining: 12 } });
     expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('仅查找');
     await click('关闭此目录的助手预览');
     expect(invoke).toHaveBeenCalledWith({ kind: 'agent-preview', allowed: false });

@@ -78,6 +78,7 @@ export const ArsenalTransferReportSchema = z.strictObject({
 export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
 const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('access') }),
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
     offset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
@@ -137,7 +138,8 @@ export const LibraryMediaPreview = z.object({
   width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
   reason: z.string().optional(),
 });
-const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.uuid().optional() });
+const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.uuid().optional(),
+  visualRemaining: z.int().nonnegative().nullable().optional() });
 export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),

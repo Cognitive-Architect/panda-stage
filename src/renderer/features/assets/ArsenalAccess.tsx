@@ -11,16 +11,20 @@ export function ArsenalAccess({ scope, projectId, disabled, onSave }: {
 }) {
   const [open, setOpen] = useState(false);
   const [level, setLevel] = useState(scope.level);
-  const limited = scope.level < 5 || !!scope.projectId;
+  const limited = scope.level < 5 || !!scope.projectId || scope.visualRemaining != null;
   const summary = (scope.inherited ? '沿用上级目录 · ' : '') + limits[scope.level - 1]
-    + (scope.projectId ? scope.projectId === projectId ? ' · 仅当前工程' : ' · 仅指定工程' : '');
+    + (scope.projectId ? scope.projectId === projectId ? ' · 仅当前工程' : ' · 仅指定工程' : '')
+    + (scope.visualRemaining == null ? '' : ' · 视觉查找剩余 ' + scope.visualRemaining + ' 件');
   if (!open) return <IconButton aria-label="助手权限" title={'助手权限 · ' + summary}
     disabled={disabled || scope.inherited} variant="secondary" icon={limited ? <ShieldCheck size={16} /> : <Shield size={16} />}
     onClick={() => { setLevel(scope.level); setOpen(true); }} />;
   return <form className="arsenal-batch" onSubmit={event => {
     event.preventDefault();
-    const project = new FormData(event.currentTarget).get('project');
-    void onSave({ level, ...(level >= 4 && project ? { projectId: String(project) } : {}) })
+    const form = new FormData(event.currentTarget);
+    const project = form.get('project');
+    const remaining = form.get('remaining');
+    const visualRemaining = remaining ? Number(remaining) : null;
+    void onSave({ level, ...(visualRemaining !== (scope.visualRemaining ?? null) ? { visualRemaining } : {}), ...(level >= 4 && project ? { projectId: String(project) } : {}) })
       .then(ok => { if (ok) setOpen(false); });
   }}>
     <select aria-label="助手操作上限" value={level} disabled={disabled} onChange={e => setLevel(Number(e.target.value))}>
@@ -31,6 +35,8 @@ export function ArsenalAccess({ scope, projectId, disabled, onSave }: {
       {scope.projectId && scope.projectId !== projectId && <option value={scope.projectId}>保留原指定工程</option>}
       {projectId && <option value={projectId}>仅当前工程</option>}
     </select>}
+    <input type="number" name="remaining" aria-label="视觉查找剩余件数" title="视觉查找剩余件数，留空不限"
+      placeholder="视觉查找余量（件）" min={0} step={1} defaultValue={scope.visualRemaining ?? ''} disabled={disabled} />
     <Button type="submit" disabled={disabled}>保存权限</Button>
     <IconButton aria-label="收起助手权限" variant="secondary" icon={<X size={16} />} onClick={() => setOpen(false)} />
   </form>;

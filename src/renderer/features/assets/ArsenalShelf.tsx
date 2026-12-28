@@ -190,7 +190,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       {preview && <IconButton aria-label={previewLabel} title={previewLabel} variant="secondary"
         disabled={busy || locked || offline || preview === 'inherited'}
         icon={preview === 'allowed' ? <Eye size={16} /> : <EyeOff size={16} />} onClick={() => void updateAccess({ kind: 'agent-preview', allowed: preview === 'blocked' })} />}
-      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited].join('/')}
+      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited, scope.visualRemaining].join('/')}
         scope={scope} projectId={project?.id} disabled={busy || locked || offline}
         onSave={value => updateAccess({ kind: 'agent-access', scope: value })} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}

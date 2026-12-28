@@ -40,14 +40,21 @@ it('passes the inspected frame between agent and director, preserves separate fe
     await db.run(root, keep, 'agent', selection);
     await expect(db.run(other, { type: 'edit', id, change: { decision: 'exclude' } }, 'director')).rejects.toThrow();
     expect(await db.run(other, list, 'director')).toMatchObject({ items: [] });
-    await db.setAgentAccess(root, { level: 1 });
+    await db.setAgentAccess(root, { level: 1, visualRemaining: 2 });
+    expect(db.takeVisual(current.sourcePath)).toBe(true);
+    expect(db.takeVisual(current.sourcePath)).toBe(true);
+    expect(db.takeVisual(current.sourcePath)).toBe(false);
     await expect(db.run(root, { type: 'edit', id, change: { note: '改写' } }, 'agent')).rejects.toThrow('L2');
     await db.setAgentPreview(root, false);
     db.close();
     db = createArsenalShelf(profile, thumbnail);
-    expect(await db.run(root, list, 'agent')).toMatchObject({ agentPreview: 'blocked', agentAccess: { level: 1 } });
+    expect(await db.run(root, list, 'agent')).toMatchObject({ agentPreview: 'blocked', agentAccess: { level: 1, visualRemaining: 0 } });
+    const policy = await db.run(root, { type: 'access' }, 'agent');
+    expect(policy).toEqual({ kind: 'shelf', items: [], next: null, agentPreview: 'blocked',
+      agentAccess: { level: 1, inherited: false, visualRemaining: 0 } });
     const projectId = randomUUID();
     await db.setAgentAccess(root, { level: 2 });
+    expect(db.agentAccess(path.dirname(current.sourcePath)).visualRemaining).toBe(0);
     await db.run(root, { type: 'edit', id, change: { tags: ['背面'] } }, 'agent');
     await expect(db.run(root, { type: 'batch', edits: [{ id, change: { note: '批量' } }] }, 'agent')).rejects.toThrow('L5');
     await db.setAgentAccess(root, { level: 4, projectId });

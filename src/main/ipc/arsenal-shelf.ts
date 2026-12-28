@@ -75,6 +75,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
           image BLOB NOT NULL, UNIQUE(root,identity)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS agent_visual_budget (root TEXT PRIMARY KEY, remaining INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS agent_access (root TEXT PRIMARY KEY, level INTEGER NOT NULL, project TEXT) STRICT;
         CREATE TABLE IF NOT EXISTS agent_preview_blocks (root TEXT PRIMARY KEY) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
@@ -158,6 +159,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         offline = true;
       }
     }
+    if (action.type === 'access') return { kind: 'shelf', items: [], next: null,
+      agentPreview: previewAccess(root), agentAccess: access.agentAccess(root) };
     const required = action.type === 'batch' || (action.type === 'edit' && action.change.actor !== undefined) ? 5 : 2;
     const checkWrite = (file: string) => {
       if (source === 'agent' && !access.canOperate(file, required)) throw new ShelfNotice('AGENT_ACCESS_REQUIRED_L' + required);

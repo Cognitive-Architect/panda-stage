@@ -9,6 +9,31 @@ import { ShelfNotice } from './arsenal-shelf-records';
 // This narrows existing permissions. It never grants an import or skips a
 // session, revision, source-version or user-confirmation check.
 export function createAgentAccess(database: () => DatabaseSync, hasStore: () => boolean) {
+  // All sockets share this service. Only explicitly capped searches write.
+  // Debit matching scopes together before decoding, including on cancellation.
+  let balances: Map<string, number> | undefined;
+  function budgets() {
+    if (!balances) balances = new Map(hasStore()
+      ? database().prepare('SELECT root,remaining FROM agent_visual_budget').all()
+        .map(row => [String(row.root), Number(row.remaining)] as const) : []);
+    return balances;
+  }
+
+  function takeVisual(file: string) {
+    const applicable: string[] = [];
+    for (const [root, left] of budgets()) {
+      if (!isLibraryDescendant(root, file)) continue;
+      if (left <= 0) return false;
+      applicable.push(root);
+    }
+    if (applicable.length) {
+      database().prepare('UPDATE agent_visual_budget SET remaining=remaining-1 WHERE root IN (SELECT value FROM json_each(?))')
+        .run(JSON.stringify(applicable));
+      for (const root of applicable) budgets().set(root, budgets().get(root)! - 1);
+    }
+    return true;
+  }
+
   function rules() {
     if (!hasStore()) return [];
     return database().prepare('SELECT root,level,project FROM agent_access').all().map(row => ({
@@ -27,7 +52,15 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       if (rule.projectId && projectId && rule.projectId !== projectId) level = Math.min(level, 3);
       projectId ??= rule.projectId;
     }
-    return { level, inherited, ...(level >= 4 && projectId ? { projectId } : {}) };
+    let visualRemaining: number | undefined;
+    for (const [owner, left] of budgets()) {
+      if (path.relative(owner, root)) {
+        if (!isLibraryDescendant(owner, root)) continue;
+        inherited = true;
+      }
+      visualRemaining = Math.min(visualRemaining ?? left, left);
+    }
+    return { level, inherited, ...(visualRemaining === undefined ? {} : { visualRemaining }), ...(level >= 4 && projectId ? { projectId } : {}) };
   }
 
   async function set(directory: string, scope: ArsenalAgentAccess) {
@@ -37,6 +70,13 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
     if (scope.level === 5 && !scope.projectId) db.prepare('DELETE FROM agent_access WHERE root=?').run(root);
     else db.prepare('INSERT OR REPLACE INTO agent_access(root,level,project) VALUES(?,?,?)')
       .run(root, scope.level, scope.level >= 4 ? scope.projectId ?? null : null);
+    if (scope.visualRemaining === null) {
+      db.prepare('DELETE FROM agent_visual_budget WHERE root=?').run(root);
+      budgets().delete(root);
+    } else if (scope.visualRemaining !== undefined) {
+      db.prepare('INSERT OR REPLACE INTO agent_visual_budget(root,remaining) VALUES(?,?)').run(root, scope.visualRemaining);
+      budgets().set(root, scope.visualRemaining);
+    }
     return read(root);
   }
 
@@ -54,5 +94,5 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       });
     } catch { return false; }
   }
-  return { setAgentAccess: set, agentAccess: read, canOperate };
+  return { takeVisual, setAgentAccess: set, agentAccess: read, canOperate };
 }
