@@ -181,6 +181,20 @@ describe('AssetPreviewAudioService', () => {
     await expect(failed.analyzeDialogueSilence(request(input))).resolves.toBeNull();
   });
 
+  it('keeps trailing silence when a WAV has no catalog duration', async () => {
+    const input = await createAudioProject({ bytes: createWav(1_000, [[700, 1_000]]) });
+    const project = {
+      ...input.project,
+      assets: input.project.assets.map(asset => asset.id === AUDIO_ID ? { ...asset, durationMs: undefined } : asset),
+    };
+    const service = new AssetPreviewAudioService({
+      getCurrentProjectSnapshot: () => ({ project }),
+      audioTiming: new FFmpegAdapter({ ffmpegPath: path.join(input.projectRoot, 'missing.exe') }),
+    });
+    await expect(service.analyzeDialogueSilence(request(input))).resolves.toEqual([[700, 1_000]]);
+    expect(await readFile(input.sourcePath)).toEqual(input.bytes);
+  });
+
   it('keeps a short impact between pauses for onset positioning while dialogue still bridges the gap', async () => {
     const input = await createAudioProject({ durationMs: 900, bytes: createWav(900) });
     const analyzeAudioTiming = vi.fn().mockResolvedValue({
