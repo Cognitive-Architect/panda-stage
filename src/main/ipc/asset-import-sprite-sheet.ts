@@ -1,5 +1,5 @@
 import { hash } from 'node:crypto';
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AssetImportCandidate } from '../../shared/asset-import-api';
@@ -53,7 +53,8 @@ export async function withSpriteSheet<T>(root: string, request: ImageSequenceImp
   const candidates: AssetImportCandidate[] = [];
   const imageHashes = new Set<string>();
   const cache = new Map<number, AssetImportCandidate>();
-  const output = await mkdtemp(path.join(tmpdir(), 'panda-sprite-frames-'));
+  // Windows TEMP may be a short path. Match the importer’s canonical source path.
+  const output = await mkdtemp(path.join(await realpath(tmpdir()), 'panda-sprite-frames-'));
   try {
     for (const [i, frame] of frames.entries()) {
       let candidate = cache.get(frame.number);
