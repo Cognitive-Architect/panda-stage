@@ -14,10 +14,10 @@ export function readArsenalNotes(project: Project, shot: Shot) {
   const notes = project.arsenalNotes?.filter(note => note.version.shotId === shot.id);
   if (!notes?.length) return [];
   const live = captureShotInputs(project, shot);
-  return notes.map(({ version, ...note }) => {
+  return notes.map(({ version, repairHistory, ...note }) => {
     const changed = changedShotInputs(version, live);
     const status = locationProblem(shot, note) ?? (changed.length ? 'review' : 'current');
-    return { kind: 'note', ...note, status, changed, ...(note.repairHistory ? { repairHistory: note.repairHistory.map(row => ({ ...row,
+    return { kind: 'note', ...note, status, changed, ...(repairHistory ? { repairHistory: repairHistory.map(row => ({ ...row,
       currentInputs: changedShotInputs(row.after, live).length === 0 })) } : {}) } as const;
   });
 }
