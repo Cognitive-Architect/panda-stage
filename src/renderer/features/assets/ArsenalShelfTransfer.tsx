@@ -22,6 +22,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const [issue, setIssue] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [cache, setCache] = useState<Extract<ResourceLibraryNativeResponse, { status: 'arsenal-cache' }>>();
   const report = current?.report;
   const total = report ? report.total - report.damaged : 0;
 
@@ -44,6 +45,17 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       setError(e instanceof Error ? e.message : '请重新选择文件。');
     } finally { setBusy(false); }
   }
+  async function cacheOperation(action: 'status' | 'choose' | 'configure' | 'clear' | 'cancel-clear', budgetMiB?: number) {
+    setBusy(true);
+    setError('');
+    try {
+      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'arsenal-cache', action, budgetMiB, libraryToken });
+      if (reply.status === 'error') throw Error(reply.message);
+      if (reply.status === 'arsenal-cache') setCache(reply);
+    } catch (e) { setError(e instanceof Error ? e.message : '无法保存缓存设置。'); }
+    finally { setBusy(false); }
+  }
+
   const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing > 0);
   return <div className="arsenal-transfer" onKeyDown={event => {
     if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
@@ -56,6 +68,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       <Button variant="secondary" disabled={busy} onClick={() => void request('backup')}><Save size={16} />备份选集</Button>
       {!offline && <Button variant="secondary" disabled={busy} onClick={() => void request('restore')}><ArchiveRestore size={16} />恢复选集</Button>}
       <Button variant="secondary" disabled={busy} onClick={() => void request('relocate')}><FolderSync size={16} />整库搬家</Button>
+      <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('status')}>素材缓存</Button>
     </div> : report && <>
       <div className="arsenal-transfer-stats" role="status">
         <strong>{done ? '已' + labels[current.mode] + ' ' + report.added + ' 项' : report.total + ' 项'}</strong>
@@ -105,6 +118,28 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         </>}
       </div>
     </>}
+    {!current && cache && <div>
+      <strong>可重建缓存</strong>
+      <div title={cache.cacheDirectory}>{cache.cacheDirectory}</div>
+      <div>知识与选集：{cache.knowledgeDirectory}</div>
+      <label>SQLite 新增写入预算 <select value={cache.budgetMiB} disabled={busy}
+        onChange={e => void cacheOperation('configure', Number(e.target.value))}>
+        {[...new Set([16, 32, 64, 128, 192, cache.budgetMiB])].sort((a, b) => a - b)
+          .map(size => <option key={size} value={size}>{size} MiB</option>)}
+      </select></label>
+      <div>现有 SQLite 索引：{cache.existingBytes === null ? '待核对' : size(cache.existingBytes)}</div>
+      {cache.overBudget && <span role="status">已有索引超过单项预算；调低上限不释放旧空间，可在清理后重建。</span>}
+      <div className="arsenal-transfer-tools">
+        <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('choose')}>选择新位置</Button>
+        <Button variant="secondary" disabled={busy || cache.clearPending} onClick={() => void cacheOperation('clear')}>清除当前缓存</Button>
+      </div>
+      {cache.clearPending && <div className="arsenal-transfer-tools">
+        <span>待清理：{cache.clearDirectory}</span>
+        <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('cancel-clear')}>取消待清理</Button>
+      </div>}
+      {cache.restartRequired && <div role="status">重启后生效（换位置不删除旧缓存）。当前：{cache.activeDirectory} ({cache.activeBudgetMiB} MiB)</div>}
+      {cache.unavailable && <div role="alert">缓存位置或清理暂不可用；选集与原件不受影响。</div>}
+    </div>}
     {busy && <span role="status">处理中…</span>}
     {error && <span role="alert">{error}</span>}
   </div>;

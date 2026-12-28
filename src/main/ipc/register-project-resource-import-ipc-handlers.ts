@@ -27,6 +27,11 @@ export interface ProjectResourceImportIpcHandlerDependencies {
   flaSymbols?: FlaSymbolBrowser;
   importAssets?: ReturnType<typeof createDesktopAutomationAssetImporter>;
   shelfTools?: ShelfTools;
+  arsenalCache?: {
+    storage: Awaited<ReturnType<typeof import('../services/arsenal-storage').createArsenalStorage>>;
+    chooseDirectory(window: BrowserWindow): Promise<string | null>;
+    confirmClear(window: BrowserWindow): Promise<boolean>;
+  };
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
     window: BrowserWindow,
@@ -104,6 +109,23 @@ export function registerProjectResourceImportIpcHandlers(
         }
         if (chosen?.senderId !== event.sender.id || chosen.token !== request.libraryToken)
           throw new Error('资源库窗口已变化，请重新选取目录。');
+        if (request.kind === 'arsenal-cache') {
+          const cache = dependencies.arsenalCache;
+          if (!cache) throw Error('缓存设置服务暂不可用。');
+          const current = chosen;
+          const { action } = request;
+          let directory: string | undefined;
+          if (action === 'choose') {
+            const target = await cache.chooseDirectory(window);
+            if (!target || current !== chosen) return contract.response.parse({ status: 'cancelled' });
+            directory = target;
+          }
+          if (action === 'clear' && (!await cache.confirmClear(window) || current !== chosen))
+            return contract.response.parse({ status: 'cancelled' });
+          const status = action === 'status' ? cache.storage.status()
+            : await cache.storage.change({ directory, cacheMiB: request.budgetMiB, clear: action === 'clear', cancelClear: action === 'cancel-clear' });
+          return contract.response.parse({ status: 'arsenal-cache', ...status });
+        }
         if (request.kind === 'sequence-import') {
           if (!dependencies.importAssets) throw Error('素材导入服务未就绪。');
           const { scope, imageSequence } = request;

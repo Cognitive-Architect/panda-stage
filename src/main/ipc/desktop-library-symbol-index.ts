@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { LibrarySymbol } from '../services/fla-library-symbols';
+import { arsenalCacheFileIdentity, privateArsenalCacheFile, type ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 import { foldSymbolName, type StageSymbol } from '../services/fla-stage-symbols';
 
 const INDEX_NAME = 'desktop-library-symbols-v1.sqlite';
@@ -42,8 +42,9 @@ function pack(json: string, size: number) {
 
 // A fresh file stat and containment check must precede every lookup. A hit
 // supplies names only. Inspection and placement always reopen the chosen source.
-export function createLibrarySymbolIndex(userData?: string) {
+export function createLibrarySymbolIndex(userData?: string, cacheMiB = 128, guard?: ArsenalCacheFileGuard) {
   let database: DatabaseSync | undefined;
+  let openedIdentity: string | undefined;
   let unavailable = false;
   let readLegacy: StatementSync | undefined;
   let readCodes: StatementSync | undefined;
@@ -68,22 +69,32 @@ export function createLibrarySymbolIndex(userData?: string) {
     while (hot.size > 16_384 || storedChars > 32 * 1024 * 1024) forget(hot.keys().next().value!);
   }
 
+  const file = userData ? path.join(userData, INDEX_NAME) : ':memory:';
+  const safe = () => {
+    try { return !userData || (privateArsenalCacheFile(file, guard) && (!database || openedIdentity === arsenalCacheFileIdentity(file))); }
+    catch { return false; }
+  };
+  function current(db: DatabaseSync | undefined) {
+    if (!safe()) { close(); return false; }
+    return !!db && db === database;
+  }
   function openIndex() {
+    if (!safe()) { close(); return; }
     if (database || unavailable) return database;
     try {
       const sqlite = process.getBuiltinModule('node:sqlite');
       if (!sqlite) throw Error('No embedded SQLite.');
-      const file = userData ? path.join(userData, INDEX_NAME) : ':memory:';
-      const info = userData && lstatSync(file, { throwIfNoEntry: false });
-      if (info && !info.isFile()) throw Error('Invalid cache path.');
+      const previous = userData ? arsenalCacheFileIdentity(file) : undefined;
       database = new sqlite.DatabaseSync(file);
+      openedIdentity = userData ? arsenalCacheFileIdentity(file) : undefined;
+      if ((userData && (!openedIdentity || (previous && previous !== openedIdentity))) || !safe()) { close(); return; }
       // This database can always be regenerated. A short journal in memory
       // avoids a disk sync for each of thousands of independent package reads.
       database.exec(`
         PRAGMA trusted_schema=OFF;
         PRAGMA journal_mode=MEMORY;
         PRAGMA synchronous=OFF;
-        PRAGMA max_page_count=${userData ? 32768 : 4096};
+        PRAGMA max_page_count=${userData ? Math.floor(cacheMiB * 1024 * 1024 / Number(database.prepare("PRAGMA page_size").get()?.page_size ?? 4096)) : 4096};
         CREATE TABLE IF NOT EXISTS symbols (
           id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE, version TEXT NOT NULL, payload TEXT NOT NULL
         ) STRICT;
@@ -125,6 +136,7 @@ export function createLibrarySymbolIndex(userData?: string) {
       // One-time snapshot of pre-upgrade metadata, so existing boards can
       // be looked up after a change to the filesystem's change-time field.
       legacyVersion(): string | undefined {
+        if (!current(db)) return;
         try {
           const current = hints();
           if (current?.previous !== undefined) return current.previous ?? undefined;
@@ -137,6 +149,7 @@ export function createLibrarySymbolIndex(userData?: string) {
       // Hints only. A code hit must still match an individual row in the
       // selected file. Preserve the pre-upgrade code family if present.
       codes(previous?: string) {
+        if (!current(db)) return;
         try {
           const prefix = (previous ?? '') + '\n';
           const current = hints();
@@ -146,6 +159,7 @@ export function createLibrarySymbolIndex(userData?: string) {
         } catch { /* Try the regular symbol list. */ }
       },
       saveCodes(value: string, previous?: string) {
+        if (!current(db)) return;
         try {
           const codes = (previous ?? '') + '\n' + value;
           if (value.length <= MAX_BYTES_PER_FILE && storeCodes?.run(codes, key, version).changes)
@@ -153,7 +167,7 @@ export function createLibrarySymbolIndex(userData?: string) {
         } catch { /* A full cache must not hide live matches. */ }
       },
       read(maybeIn?: (names: string) => boolean): Rows | undefined {
-        if (!db) return;
+        if (!current(db)) return;
         try {
           const current = hints();
           const names = maybeIn && (current?.names ?? readNames?.get(key, version)?.names);
@@ -169,7 +183,7 @@ export function createLibrarySymbolIndex(userData?: string) {
         } catch { return; }
       },
       write(rows: Rows) {
-        if (!db) return;
+        if (!db || !current(db)) return;
         try {
           const payload = JSON.stringify(rows);
           const size = Buffer.byteLength(payload);

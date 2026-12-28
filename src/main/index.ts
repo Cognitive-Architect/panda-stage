@@ -29,6 +29,7 @@ import { createDesktopExportJobs } from './ipc/desktop-automation-export';
 import { createDesktopAutomationSeries } from './ipc/desktop-automation-series';
 import { createArsenalMotion } from './ipc/arsenal-motion';
 import { createArsenalShelf } from './ipc/arsenal-shelf';
+import { createArsenalStorage } from './services/arsenal-storage';
 import { createLibraryVisualSearch } from './ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './ipc/desktop-automation-library-index';
 import { startDesktopAutomation } from './ipc/desktop-automation';
@@ -896,15 +897,31 @@ async function initialize(): Promise<void> {
   };
   const importAssets = createDesktopAutomationAssetImporter(assetImportService,
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null, libraryMedia);
-  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(app.getPath('userData'));
+  const arsenalStorage = await createArsenalStorage(app.getPath('userData'));
+  const cacheMiB = arsenalStorage.active.cacheMiB;
+  const visualCacheMiB = Math.floor(cacheMiB / 3);
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(arsenalStorage.active.directory, cacheMiB - visualCacheMiB, arsenalStorage.allowFile);
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
-  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia);
+  const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia,
+    arsenalStorage.active.directory, visualCacheMiB, arsenalStorage.allowFile);
   const resourceImportHandlers =
     registerProjectResourceImportIpcHandlers({
       importAssets,
+      arsenalCache: {
+        storage: arsenalStorage,
+        chooseDirectory: async window => {
+          const result = await dialog.showOpenDialog(window, { title: '选择缓存存放目录', properties: ['openDirectory'] });
+          return result.canceled ? null : result.filePaths[0] ?? null;
+        },
+        confirmClear: async window => (await dialog.showMessageBox(window, {
+          type: 'question', title: '清除当前素材缓存', message: '下次启动时清除当前查找和识图缓存？',
+          detail: '选集、手工修改、原件与工程不受影响。再次查找时重新生成缓存。',
+          buttons: ['取消', '清除缓存'], defaultId: 0, cancelId: 0,
+        })).response === 1,
+      },
       shelfTools: {
         transfer: libraryShelf.transfer,
         chooseFile: async (window, mode, directory) => {

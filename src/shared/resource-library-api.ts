@@ -126,6 +126,8 @@ const MediaScope = ProjectResourceImportChooseRequestSchema.pick({ projectRoot: 
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
+  z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear']),
+    budgetMiB: z.int().min(16).max(192).optional() }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
     plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
@@ -160,6 +162,8 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('media-import'), result: AssetImportResponseSchema }),
   z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
   z.strictObject({ status: z.literal('shelf-transfer'), plan: z.uuid(), label: z.string(), report: ArsenalTransferReportSchema }),
+  z.strictObject({ status: z.literal('arsenal-cache'), cacheDirectory: z.string(), activeDirectory: z.string(), knowledgeDirectory: z.string(),
+    budgetMiB: z.int(), activeBudgetMiB: z.int(), existingBytes: z.int().nonnegative().nullable(), overBudget: z.boolean(), unavailable: z.boolean(), restartRequired: z.boolean(), clearPending: z.boolean(), clearDirectory: z.string().optional() }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)

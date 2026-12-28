@@ -12,6 +12,7 @@ import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import { matchesSelectedSource } from '../services/selected-source-version';
 import { createLibraryEncoder, rankVisualMatch, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
+import type { ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 import { createVisualCache } from '../services/library-visual-cache';
 import { libraryPictureCover, type LibraryVideoReader, isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
@@ -75,12 +76,12 @@ function frameBitmap(rgba: Uint8Array, side: number) {
 }
 
 export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
-  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader) {
+  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader, cacheDirectory = userData, cacheMiB?: number, guard?: ArsenalCacheFileGuard) {
   const settings = { model: 'chinese-clip-vit-b-16', defaultFileLimit: 1000, softDeadlineMs: 8000,
     fallback: { text: 'filename', image: 'color-layout' } };
   const model = createLibraryEncoder(path.join(userData, 'models', settings.model));
   const basic = createLibraryEncoder();
-  const cache = createVisualCache(userData);
+  const cache = createVisualCache(cacheDirectory, cacheMiB, guard);
   const inspect = new MediaInspectionService();
   const hashes = new HashService();
 

@@ -8,6 +8,7 @@ import { writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { createLibrarySymbolIndex } from './desktop-library-symbol-index';
 import { listZipFlas } from '../services/fla-library-zip';
 import { selectedSourceVersion } from '../services/selected-source-version';
+import { privateArsenalCacheFile, type ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 
 const MAX_SHARED_LISTINGS = 16;
 const MAX_WATCHED_DIRECTORIES = 32;
@@ -66,8 +67,8 @@ function isFresh(listing: Pick<Listing, 'indexedAtMs'>, now = Date.now()) {
 }
 
 /** A disposable search hint, never an authorization or import receipt. */
-export function createDesktopLibraryDirectoryIndex(userData?: string) {
-  const symbols = createLibrarySymbolIndex(userData);
+export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCacheMiB?: number, guard?: ArsenalCacheFileGuard) {
+  const symbols = createLibrarySymbolIndex(userData, symbolCacheMiB, guard);
   type Members = Awaited<ReturnType<typeof listZipFlas>>;
   const archives = new Map<string, { version: string; listing: Members; weight: number; indexedAtMs: number }>();
   let archiveSize = 0;
@@ -159,7 +160,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   };
 
   async function load() {
-    if (!targetPath) return;
+    if (!targetPath || !privateArsenalCacheFile(targetPath, guard)) return;
     try {
       const info = await lstat(targetPath);
       if (!info.isFile() || info.size > MAX_INDEX_BYTES) return;
@@ -256,9 +257,9 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
   }
 
   async function flush(): Promise<void> {
-    if (!targetPath || !changed) return;
+    if (!targetPath || !changed || !privateArsenalCacheFile(targetPath, guard)) return;
     while (writing) await writing;
-    if (!changed) return;
+    if (!changed || !privateArsenalCacheFile(targetPath, guard)) return;
     changed = false;
     const filePath = targetPath;
     const entries: Listing[] = [];
@@ -276,6 +277,8 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
       temporaryPath: path.join(path.dirname(filePath), '.library-index-' + randomUUID() + '.tmp'),
       maxBytes: MAX_INDEX_BYTES,
       label: 'Desktop library index',
+      beforeWrite: () => { if (!privateArsenalCacheFile(filePath, guard)) throw Error('Cache location changed.'); },
+      afterSync: () => { if (!privateArsenalCacheFile(filePath, guard)) throw Error('Cache location changed.'); },
     }).catch(() => undefined);
     try { await writing; }
     finally { writing = undefined; }
