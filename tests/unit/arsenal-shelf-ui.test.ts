@@ -279,3 +279,45 @@ it('uses distinct native classification lookup modes and displays the registered
     expect(el.textContent).toContain('没有登记此词的直接关系');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('compares recorded duplicate frames by selected purpose and opens an independent exact original', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = ['one.fla', 'copy.fla'].map((relativePath, i) => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { relativePath, libraryItemName: '同名/演员',
+      sourceVersion: 'v' + i, code: '1122334' + i }, frameIndex: 1, frameCount: 4, note: '',
+    decision: 'none', approved: false, tags: [], favorite: false, originalSize: { width: 100 + i, height: 100 },
+  }));
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
+    if (op.action.type === 'variant-groups') {
+      const purpose = op.action.purpose;
+      return { kind: 'shelf' as const, items: [], next: null, variants: { purpose, groups: [{
+        basis: 'same-recorded-frame' as const, members: cards, sourceSha256: 'a'.repeat(64),
+        reason: purpose === 'cover' ? 'recorded-size' as const : 'editable-parts-unverified' as const,
+        preferredIds: purpose === 'cover' ? [cards[1]!.id] : [],
+      }] } };
+    }
+    return { kind: 'shelf' as const, items: cards, next: null };
+  });
+  const onPick = vi.fn();
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick, isSelected: () => false, locked: false, revision: 0 })));
+    for (const button of el.querySelectorAll<HTMLButtonElement>('[aria-label="加入对比"]')) await act(async () => button.click());
+    await act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === '核对重复版本')!.click());
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'variant-groups', ids: cards.map(c => c.id), purpose: 'cover' } });
+    const section = el.querySelector('[aria-label="重复版本核对"]')!;
+    expect(section.textContent).toContain('不代表实际清晰度');
+    expect(section.textContent).toContain('尺寸候选');
+    const purpose = section.querySelector<HTMLSelectElement>('select')!;
+    purpose.value = 'edit';
+    await act(async () => purpose.dispatchEvent(new Event('change', { bubbles: true })));
+    expect(section.textContent).toContain('未核对可编辑分件');
+    expect(section.textContent).not.toContain('尺寸候选');
+    await act(async () => [...section.querySelectorAll('button')].find(b => b.textContent?.includes('copy.fla'))!.click());
+    expect(onPick).toHaveBeenCalledWith(cards[1], expect.any(Function));
+    expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});

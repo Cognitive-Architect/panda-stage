@@ -10,6 +10,7 @@ import { trialCandidateIdentity } from './arsenalDrag';
 import { useArsenalMotion } from './useArsenalMotion';
 import { ArsenalSource } from './ArsenalSource';
 import { ArsenalAccess, type Scope } from './ArsenalAccess';
+import { ArsenalVariants } from './ArsenalVariants';
 import { ArsenalShelfTransfer } from './ArsenalShelfTransfer';
 import './arsenal-shelf.css';
 
@@ -30,6 +31,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const [next, setNext] = useState<number | null>(null);
   const [compared, setCompared] = useState<string[]>([]);
   const [pair, setPair] = useState(false);
+  const [variantOpen, setVariantOpen] = useState(false);
   const comparison = useComparison();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -82,6 +84,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     setBatch(false);
     setNext(null);
     setPair(false);
+    setVariantOpen(false);
     setCompared([]);
     void read();
     return () => { ticket.current++; };
@@ -237,6 +240,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       {!!compared.length && <IconButton aria-label="批量编辑" title="批量编辑" aria-pressed={batch}
         variant={batch ? 'primary' : 'secondary'} disabled={busy || locked}
         icon={<ListChecks size={16} />} onClick={() => setBatch(!batch)} />}
+      {selection.length >= 2 && selection.length <= 48 && <Button variant={variantOpen ? 'primary' : 'secondary'}
+        disabled={busy || locked} aria-pressed={variantOpen} onClick={() => setVariantOpen(!variantOpen)}>核对重复版本</Button>}
       {!!compared.length && <Button variant={pair ? 'primary' : 'secondary'}
         onClick={() => setPair(!pair)} disabled={compared.length < 2 && !pair}>
         {pair ? '返回选集' : '对比 ' + compared.length}
@@ -268,6 +273,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     {source && <ArsenalSource key={JSON.stringify([source.id, source.candidate.relativePath, source.candidate.sourceVersion])}
       card={source} invoke={invoke} project={project} locked={busy || locked} onClose={() => setSourceId(undefined)}
       onRelink={offline ? undefined : target => onPick(source, () => reconnect(source, target))} />}
+    {variantOpen && selection.length >= 2 && selection.length <= 48 && <ArsenalVariants cards={selection} invoke={invoke} locked={busy || locked}
+      onClose={() => setVariantOpen(false)} onPick={card => onPick(card, offline || detached(card) ? undefined : () => reconnect(card))} />}
     {batch && !!selection.length && <ArsenalBatch project={project} invoke={invoke} cards={selection} actors={actors} disabled={busy || locked}
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}

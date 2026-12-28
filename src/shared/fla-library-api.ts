@@ -99,6 +99,18 @@ export const ArsenalTaxonomyMappingSchema = z.strictObject({ id: z.uuid(),
 });
 export type ArsenalTaxonomyMapping = z.infer<typeof ArsenalTaxonomyMappingSchema>;
 const TaxonomyLookup = z.enum(['literal', 'synonym', 'related']);
+const VariantPurpose = z.enum(['cover', 'edit']);
+const VariantMember = ArsenalCardSchema.pick({ id: true, candidate: true, frameIndex: true, frameCount: true, originalSize: true });
+export const ArsenalVariantComparisonSchema = z.strictObject({ purpose: VariantPurpose,
+  groups: z.array(z.strictObject({
+    basis: z.enum(['same-recorded-frame', 'recorded-frame', 'unverified']),
+    sourceSha256: z.hash('sha256').optional(),
+    members: z.array(VariantMember).min(1).max(48),
+    reason: z.enum(['recorded-size', 'size-unverified', 'editable-parts-unverified', 'source-identity-unverified']),
+    preferredIds: z.array(z.uuid()).max(48),
+  })).max(48),
+});
+export type ArsenalVariantComparison = z.infer<typeof ArsenalVariantComparisonSchema>;
 const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
 // A companion is a suggested file relation, not proof of matching content.
 export const ArsenalMaterialIdentity = z.strictObject({ ...FileIdentity,
@@ -175,6 +187,7 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
   z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48) }),
+  z.strictObject({ type: z.literal('variant-groups'), ids: z.array(z.uuid()).min(1).max(48), purpose: VariantPurpose }),
   z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
   z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
@@ -309,6 +322,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
     agentAccess: AgentAccess.extend({ inherited: z.boolean() }).optional(),
     agentPreview: z.enum(['allowed', 'blocked', 'inherited']).optional(),
+    variants: ArsenalVariantComparisonSchema.optional(),
     impact: z.array(z.strictObject({ id: z.uuid(), cards: z.int().positive(), confirmed: z.int().nonnegative(),
       sourceSha256: z.hash('sha256').optional() })).max(48).optional(),
     actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter, type ArsenalVariantComparison } from '../../shared/fla-library-api';
 import { openLibraryRoot } from './desktop-automation-library';
 
 // Only fixed user-facing diagnostics may cross the command boundary.
@@ -45,5 +45,32 @@ export async function savedShelf(db: DatabaseSync, directory: string, ids?: stri
       const bytes = image.get(root, r.id!, r.card!, r.identity!)?.image;
       return bytes instanceof Uint8Array ? bytes : undefined;
     } };
+  }) };
+}
+
+
+/** Compare only the record of an exact inspected source, target and frame.
+ * Every card retains its separate path, metadata version and author feedback.
+ * No image decoding, semantic identity or current-file equality is inferred. */
+export function compareRecordedFrames(records: readonly { card: ArsenalCard; digest?: string }[],
+  purpose: ArsenalVariantComparison['purpose']): ArsenalVariantComparison {
+  const groups = new Map<string, { digest?: string; members: ArsenalVariantComparison['groups'][number]['members'] }>();
+  for (const { card, digest } of records) {
+    const { candidate, frameIndex, frameCount, originalSize, id } = card;
+    const target = candidate.sourceTimelineIndex === undefined ? ['symbol', candidate.libraryItemName] : ['scene', candidate.sourceTimelineIndex];
+    const key = digest ? JSON.stringify([digest, candidate.archiveEntry ?? null, target, frameIndex]) : JSON.stringify(['unverified', id]);
+    const group = groups.get(key) ?? { digest, members: [] };
+    group.members.push({ id, candidate, frameIndex, frameCount, originalSize });
+    groups.set(key, group);
+  }
+  return { purpose, groups: [...groups.values()].map(({ digest, members }) => {
+    const base = { members, ...(digest ? { sourceSha256: digest } : {}),
+      basis: !digest ? 'unverified' as const : members.length > 1 ? 'same-recorded-frame' as const : 'recorded-frame' as const };
+    if (!digest) return { ...base, reason: 'source-identity-unverified', preferredIds: [] };
+    if (purpose === 'edit') return { ...base, reason: 'editable-parts-unverified', preferredIds: [] };
+    if (members.some(member => !member.originalSize)) return { ...base, reason: 'size-unverified', preferredIds: [] };
+    const area = (member: typeof members[number]) => BigInt(member.originalSize!.width) * BigInt(member.originalSize!.height);
+    const largest = members.reduce((max, member) => area(member) > max ? area(member) : max, 0n);
+    return { ...base, reason: 'recorded-size', preferredIds: members.filter(member => area(member) === largest).map(member => member.id) };
   }) };
 }

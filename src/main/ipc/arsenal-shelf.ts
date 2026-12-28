@@ -9,7 +9,7 @@ import { HashService } from '../services/HashService';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
-import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { actorKey, compareRecordedFrames, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
@@ -199,7 +199,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const checkWrite = (file: string) => {
       if (source === 'agent' && !access.canOperate(file, required)) throw new ShelfNotice('AGENT_ACCESS_REQUIRED_L' + required);
     };
-    if (!['list', 'actor-impact', 'cover'].includes(action.type)) checkWrite(root);
+    if (!['list', 'actor-impact', 'variant-groups', 'cover'].includes(action.type)) checkWrite(root);
     const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
       .all(root).map(row => ({ id: String(row.id), group: row.category as ArsenalFilter['group'], query: String(row.query) }));
     if (action.type === 'taxonomy-add' || action.type === 'taxonomy-remove') {
@@ -238,6 +238,24 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
         ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), taxonomy, actors: Array.from(names, ([label, count]) => ({ label, count })) }), ...(mapped ? { expansions } : {}), next: rows.length > 48 ? offset + 48 : null };
+    }
+    if (action.type === 'variant-groups') {
+      const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
+      const skipped: string[] = [];
+      const records = [...new Set(action.ids)].flatMap(id => {
+        const row = lookup.get(root, id);
+        if (!row) { skipped.push(id); return []; }
+        const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+        const canonical = path.resolve(root, card.candidate.relativePath), lexical = path.resolve(directory, card.candidate.relativePath);
+        // This is a stored catalog read, not permission to reveal an inspected
+        // digest for a source with preview access disabled.
+        if (!isLibraryDescendant(root, canonical) || (source === 'agent' &&
+            (!mayPreview(canonical) || !mayPreview(lexical) || !access.canOperateLexical(canonical, 2) || !access.canOperateLexical(lexical, 2)))) {
+          skipped.push(id); return [];
+        }
+        return [{ card, digest: savedDigest(card, String(row.identity)) }];
+      });
+      return { kind: 'shelf', items: [], next: null, variants: compareRecordedFrames(records, action.purpose), skipped };
     }
     if (action.type === 'actor-impact') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');

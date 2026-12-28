@@ -344,3 +344,48 @@ it('keeps explicit same-word and near-word classification lookups separate and r
     expect(await list('机甲')).toMatchObject({ labels: ['机甲'] });
   } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('groups only recorded equal-source bytes and exact target frames without merging independent saved originals', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-exact-variants-')));
+  const root = path.join(dir, 'source');
+  const shelf = createArsenalShelf(dir, async () => Buffer.from([1, 2, 3]));
+  try {
+    await mkdir(path.join(root, 'private'), { recursive: true });
+    const names = ['one.fla', 'copy.fla', 'same-name-other.fla', 'other-frame.fla', 'legacy.fla', 'private/hidden.fla'];
+    const ids: string[] = [];
+    const exactBytes = Buffer.from('fixture exact drawing');
+    for (let index = 0; index < names.length; index++) {
+      const relativePath = names[index]!;
+      const bytes = index === 2 ? Buffer.from('fixture changed drawing') : exactBytes;
+      const sourcePath = path.join(root, relativePath);
+      await writeFile(sourcePath, bytes);
+      const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath, sourceVersion: 'v' + index, code: 'ABCDEF0' + index, libraryItemName: '同名/演员', archiveEntry: undefined,
+        sourceDigest: index === 4 ? undefined : createHash('sha256').update(bytes).digest('hex'), frameIndex: index === 3 ? 1 : 0,
+        frameCount: 10, originalSize: { width: index === 1 ? 200 : 100, height: index === 1 ? 300 : 150 }, pngBase64: 'AAAA',
+      }));
+      if (kept.kind !== 'shelf') throw Error('Expected shelf');
+      ids.push(kept.items[0]!.id);
+    }
+    const command = DesktopLibraryCommandSchema.parse({ name: 'library.shelf', root,
+      action: { type: 'variant-groups', ids, purpose: 'cover' } });
+    if (command.name !== 'library.shelf' || command.action.type !== 'variant-groups') throw Error('Expected grouping');
+    const results = await shelf.run(root, command.action, 'director');
+    expect(results).toMatchObject({ kind: 'shelf', variants: { purpose: 'cover', groups: [
+      { basis: 'same-recorded-frame', members: [{ id: ids[0] }, { id: ids[1] }, { id: ids[5] }],
+        reason: 'recorded-size', preferredIds: [ids[1]] },
+      { basis: 'recorded-frame', members: [{ id: ids[2] }] },
+      { basis: 'recorded-frame', members: [{ id: ids[3] }] },
+      { basis: 'unverified', members: [{ id: ids[4] }], reason: 'source-identity-unverified' },
+    ] } });
+    const editing = await shelf.run(root, { ...command.action, purpose: 'edit' }, 'director');
+    expect(editing).toMatchObject({ variants: { purpose: 'edit', groups: expect.arrayContaining([expect.objectContaining({ reason: 'editable-parts-unverified', preferredIds: [] })]) } });
+    await shelf.setAgentPreview(path.join(root, 'private'), false);
+    const denied = await shelf.run(root, command.action, 'agent');
+    expect(denied).toMatchObject({ variants: { groups: expect.arrayContaining([expect.objectContaining({ basis: 'same-recorded-frame', members: [expect.objectContaining({ id: ids[0] }), expect.objectContaining({ id: ids[1] })] })]) }, skipped: [ids[5]] });
+    expect(JSON.stringify(denied)).not.toContain('hidden.fla');
+    const kept = await shelf.run(root, { type: 'list', group: 'all' }, 'director');
+    expect(kept).toMatchObject({ items: expect.arrayContaining(ids.map(id => expect.objectContaining({ id }))) });
+    expect(await readdir(root)).toEqual(expect.arrayContaining(names.filter(n => !n.includes('/'))));
+  } finally { shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
