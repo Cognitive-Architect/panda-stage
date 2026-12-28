@@ -7,7 +7,7 @@ import { selectionStore } from '../../stores/selectionStore';
 import { Button, IconButton } from '../../ui';
 import type { MediaItem } from './ArsenalMedia';
 import { leaf } from './FlaPictureGrid';
-import { runningLayeredPsdOperation, pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
+import { cancelLayeredPsdImport, runningLayeredPsdOperation, pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
 import './arsenal-psd.css';
 
 type Preview = Extract<FlaLibraryResult, { kind: 'media-preview' }>;
@@ -114,12 +114,12 @@ export function ArsenalPsd({ item, width, height, psd: { layers, omitted }, libr
       <input aria-label="分层名称" value={name} maxLength={48} disabled={locked}
         onChange={e => { setName(e.target.value); setPlaced(''); setError(''); }} />
       {runningPsd ? <Button variant="secondary" onClick={() => {
-        void window.pandaStage.autorig.cancelJob({ jobId: runningPsd }).catch(() => setError('取消请求未送达，请重试。'));
+        void cancelLayeredPsdImport(window.pandaStage.autorig.cancelJob, runningPsd, setPlaced);
       }}>取消导入</Button> : <Button disabled={locked || (!pending && (!active.length || !name.trim()))}
         onClick={() => void adopt()}>{pending ? '核对上次导入' : '分层入镜'}</Button>}
       {!pending && <Button variant="secondary" disabled={locked || !active.length} onClick={() => void adopt(true)}>
         {assembly ? '追加到原分层组' : '追加到所选组'}</Button>}
-      {placed && <span role="status">{placed}</span>}
+      {placed && !error && <span role="status">{placed}</span>}
       {error && <span role="alert">{error}</span>}
     </div>
   </section>;

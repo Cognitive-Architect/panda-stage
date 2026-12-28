@@ -16,6 +16,23 @@ export function runningLayeredPsdOperation(instance: number | null): string | un
   return pending?.submitting ? pendingLayeredPsdOperation(instance) : undefined;
 }
 
+export async function cancelLayeredPsdImport(
+  cancel: ContractInvoke<typeof autorigInvoke.cancelJob>, jobId: string, notify: (message: string) => void,
+): Promise<void> {
+  const operation = pending;
+  const active = () => pending === operation && runningLayeredPsdOperation(editorProjectStore.getProjectInstanceId()) === jobId;
+  if (!operation || !active()) return;
+  try {
+    const reply = await cancel({ jobId });
+    if (!reply.cancelled && active()) {
+      operation.submitting = false;
+      notify('正在保存，无法取消。');
+    }
+  } catch {
+    if (active()) notify('取消请求未送达，请重试。');
+  }
+}
+
 const unknown = (operationId: string) => ({ ok: false as const, uncertain: true as const,
   message: `无法确认 PSD 是否保存。请查询原操作 ${operationId}，不要重复导入。` });
 

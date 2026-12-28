@@ -1,4 +1,4 @@
-import { runningLayeredPsdOperation, pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
+import { cancelLayeredPsdImport, runningLayeredPsdOperation, pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
 import { shotStore } from '../../stores/shotStore';
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { createPortal } from 'react-dom';
@@ -429,7 +429,7 @@ export function AssetImportPanel({
         {psdBridge && <div className="asset-import-actions">
           <button className="asset-import-fla-button" type="button" disabled={!snapshot || (busy && !runningPsd)}
             onClick={() => runningPsd
-              ? void psdBridge.cancelJob({ jobId: runningPsd }).catch(() => setPsdMessage('取消请求未送达，请重试。'))
+              ? void cancelLayeredPsdImport(psdBridge.cancelJob, runningPsd, setPsdMessage)
               : void importPsd()}><DecorativeIcon icon={FileArchive} size={18} />
             <span>{runningPsd ? '取消 PSD 导入' : pendingPsd ? '查询 PSD 导入结果' : '导入分层 PSD 角色'}</span></button>
           {psdMessage && <p role="status">{psdMessage}</p>}
