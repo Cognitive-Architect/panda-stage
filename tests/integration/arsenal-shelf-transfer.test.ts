@@ -477,3 +477,34 @@ it('refuses the original native relocation and restore preview after the chosen 
     expect((await list(destination)).items).toMatchObject([{ id: copied!.id, note: '本机决定' }]);
   } finally { await close(); }
 });
+
+it('checks backup locality before either director or agent previews a restore without opening unknown files', async () => {
+  const { root, destination, profile, shelf, keep, list, close } = await fixture();
+  const backup = path.join(profile, 'original.arsenal');
+  const seen: unknown[] = [];
+  try {
+    await keep('A.fla', 'local source');
+    await shelf.transfer(root, { type: 'backup', file: backup, apply: true });
+    // Both the selected name and its resolved backup must be local. A
+    // metadata-only query is the existing native cloud-availability seam.
+    openGate.afterOpen = async file => { seen.push(file); };
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockResolvedValue('unknown');
+    try {
+      for (const source of ['director', 'agent'] as const) {
+        for (const availability of ['unknown', 'cloud-only'] as const) {
+          probe.mockClear().mockResolvedValue(availability);
+          await expect(shelf.transfer(destination, { type: 'restore', file: backup }, undefined, source))
+            .rejects.toThrow('尚未确认本地可用');
+          expect(probe.mock.calls.map(([file]) => file)).toEqual([backup]);
+          expect(seen).toHaveLength(0);
+        }
+      }
+      probe.mockClear().mockResolvedValue('local');
+      await expect(shelf.transfer(destination, { type: 'restore', file: backup }, undefined, 'director'))
+        .resolves.toMatchObject({ total: 1, detached: 1, added: 0 });
+      expect(probe.mock.calls.map(([file]) => file)).toEqual([backup, backup]);
+      expect(seen).toEqual([backup]);
+      expect((await list()).items).toHaveLength(0);
+    } finally { probe.mockRestore(); }
+  } finally { openGate.afterOpen = undefined; await close(); }
+});

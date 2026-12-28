@@ -157,13 +157,15 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
   authorize?: ShelfTransferAuthorization) {
   checkFile(action.file);
   authorize?.(action.file, true);
-  if (authorize && await queryWindowsFileAvailability(action.file, signal) !== 'local')
+  // Reading a backup may hydrate a cloud placeholder even in read-only
+  // preview. This guard is independent of write permissions and actor.
+  if (await queryWindowsFileAvailability(action.file, signal) !== 'local')
     throw new ShelfNotice('备份文件尚未确认本地可用，请先手动取回。');
   authorize?.(action.file, true);
   const canonical = await realpath(action.file);
   const check = () => { signal.throwIfAborted(); authorize?.(action.file, true); authorize?.(canonical, true); };
   check();
-  if (authorize && await queryWindowsFileAvailability(canonical, signal) !== 'local')
+  if (await queryWindowsFileAvailability(canonical, signal) !== 'local')
     throw new ShelfNotice('备份文件尚未确认本地可用，请先手动取回。');
   check();
   const input = await open(canonical, 'r');
