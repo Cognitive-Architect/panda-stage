@@ -720,7 +720,7 @@ export async function startDesktopAutomation(options: {
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
-  const inspectionQueue = options.flaInspection?.hasSnapshotPreview && options.flaInspection.attachInspectionQueue
+  const inspectionQueue = options.flaInspection?.hasSnapshotPreview && typeof options.flaInspection.attachInspectionQueue === 'function'
     ? createDesktopLibraryInspectionQueue(options.userData, options.flaInspection, libraryShelf) : undefined;
   const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked, inspectionQueue.reviewHandoff);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
