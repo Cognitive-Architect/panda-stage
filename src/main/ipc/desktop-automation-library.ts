@@ -731,19 +731,16 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   const checkedSources: string[] = [];
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
-  const results = [];
-  let scratch: string | undefined;
-  try {
-    let retried = -1;
-    for (let index = 0; index < command.candidates.length; index++) {
+  let scratch: Promise<string> | undefined;
+  async function render(index: number) {
+    for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
       const candidate: Preview['candidates'][number] = command.candidates[index]!;
       let resolvedSource = false;
       try {
         const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal, mayPreview);
         if (resolved.reason) {
-          results.push({ ...candidate, status: 'unavailable', reason: resolved.reason });
-          continue;
+          return { ...candidate, status: 'unavailable', reason: resolved.reason };
         }
         const { source, sourceVersion, selectedVersion, kind, mime, before, animatedImage } = resolved;
         resolvedSource = true;
@@ -770,10 +767,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             return selectedSourceVersion(stat);
           }, signal);
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length ? {
+          return { ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length ? {
             nextCommand: { name: 'asset.import', params: { paths: [root], imageSequence: { frames: sequence.frames, fps: 12, ...(sheet && { sheet }) } } },
-          } : {}) });
-          continue;
+          } : {}) };
         }
         if (kind === 'fla') {
           await assertSameSource();
@@ -799,28 +795,25 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             motionAndAssembly: 'unverified',
             directImport: inspected?.editableParts === 'supported' ? 'supported' : 'unverified',
           };
-          results.push({
+          return {
             ...candidate, sourceVersion,
             status: command.mode === 'select' ? 'selected' : inspectedSummary ? 'ready' : 'unavailable',
             ...(inspectedSummary ? { flaSummary: inspectedSummary } : { reason: 'FLA_INSPECTION_REQUIRED' }),
             capability, nextCommand,
-          });
-          continue;
+          };
         }
         if (kind === 'psd') {
           if (command.mode === 'select') {
             await assertSameSource();
-            results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand });
-            continue;
+            return { ...candidate, sourceVersion, status: 'selected', nextCommand };
           }
           const { previewPsd } = await import('../services/autorig/PsdLibraryPreview');
           const preview = await previewPsd(source, sourceVersion, candidate.layerImages === true, signal)
             .catch(() => { signal.throwIfAborted(); return undefined; });
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion,
+          return { ...candidate, sourceVersion,
             ...(preview ? { ...preview, status: 'ready', nextCommand } : { status: 'metadata-only', reason: 'PSD_PREVIEW_UNAVAILABLE' }),
-            capability: { editableParts: preview ? 'supported' : 'unverified', independentRig: 'unverified' } });
-          continue;
+            capability: { editableParts: preview ? 'supported' : 'unverified', independentRig: 'unverified' } };
         }
         if (!mime) throw new Error('Missing media kind.');
         const extract = (action: { videoFrames: { mode?: 'still' } } | { videoAudio: object }) => ({
@@ -838,13 +831,11 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           const actions = { videoFramesCommand: extract({ videoFrames: {} }), videoStillCommand: extract({ videoFrames: { mode: 'still' } }) };
           const result = { ...candidate, sourceVersion, animatedImage, ...actions, nextCommand: actions.videoFramesCommand };
           if (!video?.readAnimatedImage) {
-            results.push({ ...candidate, sourceVersion, status: 'metadata-only', reason: 'IMAGE_DECODER_UNAVAILABLE' });
-            continue;
+            return { ...candidate, sourceVersion, status: 'metadata-only', reason: 'IMAGE_DECODER_UNAVAILABLE' };
           }
           if (command.mode === 'select') {
             await assertSameSource();
-            results.push({ ...result, status: 'selected' });
-            continue;
+            return { ...result, status: 'selected' };
           }
           const frames: { pngBase64: string; durationMs: number }[] = [];
           const info = await video.readAnimatedImage({ file: source, version: sourceVersion, format: animatedImage,
@@ -853,11 +844,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           }, signal);
           await assertSameSource();
           if (!frames.length) throw Error('动图选段中没有画面。');
-          results.push({ ...result, ...info, status: 'ready', mimeType: 'image/png', sourceMimeType: mime, hasAudio: false,
+          return { ...result, ...info, status: 'ready', mimeType: 'image/png', sourceMimeType: mime, hasAudio: false,
             durationMs: Math.ceil(info.durationMs), pngBase64: frames[0]!.pngBase64,
             ...(candidate.motion && frames.length > 1 ? { motionFrames: frames,
-              motionDurationMs: Math.ceil(frames.reduce((total, frame) => total + frame.durationMs, 0)) } : {}) });
-          continue;
+              motionDurationMs: Math.ceil(frames.reduce((total, frame) => total + frame.durationMs, 0)) } : {}) };
         }
         const { width, height, mimeType } = command.mode === 'select'
           ? await inspection.inspect(source, mime)
@@ -866,12 +856,11 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           const clip = kind === 'video' && video?.extractFlaVideoAudioTrack && mime !== 'image/gif'
             ? await video.probeReferenceVideo(source, candidate.referenceRange, signal).catch(() => undefined) : undefined;
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoActions(clip?.hasAudio),
+          return { ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoActions(clip?.hasAudio),
             ...(mime === 'image/svg+xml' && { editableSvg: {
               root: candidate.root, relativePath: candidate.relativePath, expectedSource: selectedVersion,
             } }),
-            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } });
-          continue;
+            capability: { mediaSignature: 'verified', projectCompatibility: 'unverified' } };
         }
         if (kind === 'video') {
           // Grid covers need no video probe, scratch frames or additional thumbnail process.
@@ -883,13 +872,12 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion).catch(() => undefined)
             : undefined);
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
+          return { ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
             ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio) } : { status: 'metadata-only',
               reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),
             capability: { mediaSignature: 'verified', projectCompatibility: 'unverified',
               video: frame ? 'supported' : 'unverified', audio: frame ? frame.hasAudio ? 'supported' : 'unsupported' : 'unverified',
-              directImport: frame ? 'supported' : 'unverified', independentRig: 'unsupported' } });
-          continue;
+              directImport: frame ? 'supported' : 'unverified', independentRig: 'unsupported' } };
         }
         if (kind === 'audio') {
           let durationMs: number | undefined;
@@ -922,8 +910,8 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             const endMs = Math.min(startMs + 20_000, window?.endMs ?? Infinity, durationMs ?? Infinity);
             if (endMs > startMs) {
               try {
-                scratch ??= await mkdtemp(path.join(tmpdir(), 'panda-library-preview-'));
-                const file = path.join(scratch, results.length + '.wav');
+                const dir = await (scratch ??= mkdtemp(path.join(tmpdir(), 'panda-library-preview-')));
+                const file = path.join(dir, index + '.wav');
                 await audioProbe.writeAudioAudition(source, file, startMs, endMs - startMs, signal);
                 const info = await lstat(file);
                 if (info.isFile() && info.size <= MAX_AUDIO_PREVIEW_BYTES) {
@@ -939,47 +927,62 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             }
           }
           await assertSameSource();
-          results.push({ ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only',
+          return { ...candidate, sourceVersion, status: audioBase64 ? 'ready' : 'metadata-only',
             mimeType: previewRange ? 'audio/wav' : mime, ...(previewRange ? { previewRange, sourceMimeType: mime } : {}),
             durationMs, audioBase64, ...(audioBase64 ? {} : {
               reason: window || audioProbe?.writeAudioAudition ? 'AUDIO_PREVIEW_UNAVAILABLE' : 'AUDIO_PREVIEW_SIZE_LIMIT' }),
             capability: { image: 'unsupported', audio: 'supported', flaContents: 'unsupported',
               independentRig: 'unsupported', motionAndAssembly: 'unsupported', directImport: 'supported',
-              mediaSignature: 'verified', projectCompatibility: 'unverified' }, nextCommand });
-          continue;
+              mediaSignature: 'verified', projectCompatibility: 'unverified' }, nextCommand };
         }
         if (!width || !height || width * height > MAX_IMAGE_PIXELS) {
-          results.push({ ...candidate, sourceVersion, status: 'unavailable', reason: 'IMAGE_SIZE_UNSUPPORTED' });
-          continue;
+          return { ...candidate, sourceVersion, status: 'unavailable', reason: 'IMAGE_SIZE_UNSUPPORTED' };
         }
         if (!generator) {
-          results.push({ ...candidate, sourceVersion, status: 'unavailable', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' });
-          continue;
+          return { ...candidate, sourceVersion, status: 'unavailable', reason: 'THUMBNAIL_PROCESSOR_UNAVAILABLE' };
         }
-        scratch ??= await mkdtemp(path.join(tmpdir(), 'panda-library-preview-'));
-        const output = path.join(scratch, `${results.length}.png`);
+        const dir = await (scratch ??= mkdtemp(path.join(tmpdir(), 'panda-library-preview-')));
+        const output = path.join(dir, `${index}.png`);
         await generator.generate(source, output, width, height, signal);
         const png = await readFile(output);
         await assertSameSource();
-        results.push({ ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
+        return { ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
           pngBase64: png.toString('base64'), capability: { image: 'supported', audio: 'unsupported',
             flaContents: 'unsupported', independentRig: 'unsupported', motionAndAssembly: 'unverified',
             directImport: mimeType === mime ? 'supported' : 'unsupported' },
-          ...(mimeType === mime ? { nextCommand } : {}) });
+          ...(mimeType === mime ? { nextCommand } : {}) };
       } catch (error) {
         signal.throwIfAborted();
         const code = (error as NodeJS.ErrnoException | null)?.code;
         const busy = code === 'EBUSY' || code === 'EAGAIN';
-        if (busy && retried !== index) {
-          retried = index;
-          index--;
+        if (busy && attempt === 0) {
           await delay(150, undefined, { signal });
           continue; // Resolve the same candidate again, including policy and version checks.
         }
         const reason = busy ? 'SOURCE_BUSY' : !resolvedSource && code === 'ENOENT'
           ? 'SOURCE_MISSING' : 'SOURCE_OR_PREVIEW_UNAVAILABLE';
-        results.push({ ...candidate, status: 'unavailable', reason });
+        return { ...candidate, status: 'unavailable', reason };
       }
+    }
+  }
+
+  // Keep expensive selections, layered files and media sequences serial.
+  const still = (item?: Preview['candidates'][number]) => item && command.mode !== 'select' &&
+    !item.motion && !item.sequence && !item.layerImages && /\.(?:png|jpe?g|webp)$/iu.test(item.relativePath);
+  const results = [];
+  try {
+    for (let i = 0; i < command.candidates.length; i++) {
+      if (!still(command.candidates[i]) || !still(command.candidates[i + 1])) {
+        results.push(await render(i));
+        continue;
+      }
+      // Both writers must settle before removing their shared scratch directory, even on cancellation.
+      const pair = await Promise.allSettled([render(i), render(i + 1)]);
+      for (const result of pair) {
+        if (result.status === 'rejected') throw result.reason;
+        results.push(result.value);
+      }
+      i++;
     }
     // Recheck the whole page when the last decoder finishes. A director can
     // disable previews while another item in this request is still rendering.
@@ -993,6 +996,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       return { ...row, ...(recovery && { recovery }), levels: previewLevels(row) };
     }) } };
   } finally {
-    if (scratch) await rm(scratch, { force: true, recursive: true });
+    const directory = await scratch?.catch(() => undefined);
+    if (directory) await rm(directory, { force: true, recursive: true });
   }
 }

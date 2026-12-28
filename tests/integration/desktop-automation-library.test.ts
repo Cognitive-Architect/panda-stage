@@ -187,6 +187,37 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   }
 });
 
+it('overlaps two still previews, preserves order and rechecks grants when the whole page is ready', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-overlap-'));
+  const root = await realpath(dir);
+  const bytes = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const names = ['慢.png', '快.png', '第三.png', '第四.png'];
+  const candidates = names.map(relativePath => ({ root, relativePath }));
+  let active = 0;
+  let peak = 0;
+  let revoke = false;
+  const generate = async (source: string, output: string) => {
+    peak = Math.max(peak, ++active);
+    const name = path.basename(source);
+    if (name === names[0]) await new Promise(resolve => setTimeout(resolve, 60));
+    if (name === names[3]) revoke = true;
+    await writeFile(output, Buffer.from(name));
+    active--;
+  };
+  try {
+    await Promise.all(names.map(name => writeFile(path.join(root, name), bytes)));
+    const page = await previewDesktopLibrary({ name: 'library.preview', candidates }, { generate },
+      new AbortController().signal, undefined, undefined, undefined, source => !revoke || path.basename(source) !== names[1]);
+    expect(peak).toBe(2);
+    expect(page).toMatchObject({ data: { results: names.map((relativePath, i) => i === 1
+      ? { relativePath, reason: 'AGENT_PREVIEW_DISABLED' }
+      : { relativePath, pngBase64: Buffer.from(relativePath).toString('base64') }) } });
+    expect(JSON.stringify(page)).not.toContain(Buffer.from(names[1]!).toString('base64'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('reports unfinished transfers on refresh and retries only a busy preview once', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-arrivals-'));
   const root = await realpath(dir);
@@ -217,7 +248,7 @@ it('reports unfinished transfers on refresh and retries only a busy preview once
     expect(await preview()).toMatchObject({ data: { results: [
       { reason: 'SOURCE_MISSING' }, { status: 'ready' }, { status: 'ready' },
     ] } });
-    expect(generate.mock.calls.map(call => path.basename(call[0]))).toEqual(['已到.png', '已到.png', '新画.png']);
+    expect(generate.mock.calls.map(call => path.basename(call[0])).sort()).toEqual(['已到.png', '已到.png', '新画.png']);
     generate.mockClear().mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
     const failed = await preview();
     expect(failed).toMatchObject({ data: { results: [
