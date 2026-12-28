@@ -1951,6 +1951,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         sourceTimeMs: TimeMsSchema, conflictPolicy: z.enum(['preserve', 'replace']).optional() }),
       z.strictObject({ kind: z.literal('key.easing'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), sourceTimeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
       z.strictObject({ kind: z.literal('keys.refine-amplitude'), entries: PrivateCharacterSourceAmplitudeSchema, preview: z.boolean().optional() }),
+      z.strictObject({ kind: z.literal('keys.borrow-root-translation'), sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
+        translationScale: z.number().positive().max(4), preview: z.boolean().optional() }),
       z.strictObject({ kind: z.literal('keys.group-move-shot'), targets: z.array(z.strictObject({
         partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
       }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64),

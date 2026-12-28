@@ -3,7 +3,7 @@ import { PrivateCharacterSourceAmplitudeSchema, type PrivateCharacterSourceAmpli
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { readShotTake } from './RehearsalChanges';
 import { assertShotEditable } from '../models/shotFinal';
-import { resolveCharacterEndEffectorBoneCoverage } from '../character-end-effector-lock';
+import { characterEndEffectorLockActiveAt, resolveCharacterEndEffectorBoneCoverage } from '../character-end-effector-lock';
 import {
   applyTargetKeyMoves,
   compositeKeyTimesForTarget,
@@ -17,9 +17,10 @@ import {
   type TargetRetimePolicy,
   type AnimationMotionValues,
 } from '../animation-track-ops';
-import { characterBoneProtectedPartIds, characterBoneTargetRef, clampCharacterBonePoseRotation } from '../character-bone-pose';
+import { characterBoneProtectedPartIds, characterBoneTargetRef, clampCharacterBonePoseRotation, resolveCharacterBoneTree } from '../character-bone-pose';
 import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -55,7 +56,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import type { CharacterActionEvent } from '../models/timeline-event';
 import type { Layer } from '../models/layer';
-import { TIMELINE_FPS, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
+import { TIMELINE_FPS, frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 
 /** Upper bound shared with the existing layered-action authoring entry. */
 const MAX_ACTION_NAME_LENGTH = 64;
@@ -1341,6 +1342,132 @@ function currentUnsharedSourceGroup(project: Project, edit: ResolvedCharacterAct
   if (context.shot.sharedSceneLink || context.shot.projectedCompositionId) throw new Error('共享场景或合成投影须从原编辑入口成组修改。');
   if (JSON.stringify(context.event) !== JSON.stringify(edit.event)) throw new Error('动作段时钟已变化，请重新选择。');
   return context;
+}
+
+/** Borrow only the authored native top-level root/hip translation trajectory.
+ * This is not mass/physical center-of-gravity estimation. The target's existing bilateral stage foot locks must actually solve every native frame. Only
+ * the selected private action's previously unowned translation channels change.
+ */
+export function planCharacterActionRootBorrow(project: Project, edit: ResolvedCharacterActionInstanceEdit,
+  input: { sourceCharacterId: string; sourceActionId: string; translationScale: number }) {
+  const context = currentUnsharedSourceGroup(project, edit);
+  const { shot, layer, character, event, action, mapping } = context;
+  const duration = event.endMs - event.startMs;
+  const frames = frameIndexForTimeMs(event.endMs) - frameIndexForTimeMs(event.startMs);
+  if (project.fps !== TIMELINE_FPS || !isValidFrameTime(event.startMs) || !isValidFrameTime(event.endMs) ||
+    frames < 2 || frames > 120 || mapping.sourceStartMs !== 0 || mapping.sourceEndMs !== duration ||
+    characterActionSourceExtentMs(action) !== duration || mapping.playbackRate !== 1 || mapping.reverse || mapping.loop ||
+    mapping.sourceEndBehavior === 'release' || event.directionSign === -1 || (event.weight ?? 1) !== 1 ||
+    (event.amplitudeScale ?? 1) !== 1 || event.mask || event.blendMode === 'additive' ||
+    event.fadeInMs || event.fadeOutMs || (project.editorialSequences ?? []).some(sequence =>
+      sequence.occurrences.some(row => row.shotId === shot.id)) ||
+    shot.timelineEvents.some(row => row.type === 'character-action' && row.layerId === layer.id &&
+      row.id !== event.id && row.startMs < event.endMs && row.endMs > event.startMs)) {
+    throw Error('请选择独立、全长、原速且无混合的普通动作源段（2–120 帧）。');
+  }
+  if (!Number.isFinite(input.translationScale) || input.translationScale <= 0 || input.translationScale > 4)
+    throw Error('根位移比例必须在 0 到 4 之间。');
+  if ((project.shotTemplates ?? []).some(template => [...template.snapshot.timelineEvents,
+    ...(template.snapshot.retainedBeyondDuration?.timelineEvents ?? [])].some(row => row.type === 'character-action' && row.actionId === action.id)))
+    throw Error('该动作仍被已保存模板引用，请保持原版。');
+  const relatedContact = project.shots.some(candidate => candidate.layers.some(other => other.contactPasses?.some(pass =>
+    pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id) ||
+    pass.handoffTiming?.first.actorId === layer.id || pass.handoffTiming?.second.actorId === layer.id ||
+    pass.catchTiming?.receiverId === layer.id || pass.catchTiming?.flight.releaseFromActorId === layer.id ||
+    pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => pair.left === layer.id || pair.right === layer.id))));
+  if (relatedContact || activeRiglessAppearance(character, layer) || layer.characterAppearance || layer.parentLayerId ||
+    layer.parentSpaceOffset || layer.parentAttachment || layer.parentKeys?.length || layer.animationTimeLink ||
+    layer.contactPasses?.length || layer.doorGrip || layer.comicGazeOwnership || layer.creativeActionBindings?.length ||
+    layer.controllerTracks?.length || layer.controllerValues || layer.proceduralMotion?.some(row => row.enabled) ||
+    layer.particleEmitter || layer.pinWarp || layer.maskTargets || layer.cameraSpace === 'screen' || layer.depthKeys?.length ||
+    !layer.shotMotion?.adaptiveBasis ||
+    shot.layers.some(other => other.id !== layer.id && (other.parentLayerId === layer.id ||
+      other.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+      other.animationTimeLink?.sourceLayerId === layer.id || other.maskTargets?.includes(layer.id) ||
+      other.particleEmitter?.anchor?.layerId === layer.id || other.comicGazeOwnership?.input.targetLayerId === layer.id))) {
+    throw Error('当前角色存在附着、支撑座面、关联控制或其他复杂依赖；请保留原动作，先独立校准。');
+  }
+  const donor = project.characters.find(row => row.id === input.sourceCharacterId);
+  const donorAction = donor?.actions?.find(row => row.id === input.sourceActionId);
+  if (donor?.mode !== 'adaptive-parts' || donor.id === character.id || !donorAction || !('kind' in donorAction) ||
+    ('instanceScope' in donorAction && donorAction.instanceScope) || characterActionSourceExtentMs(donorAction) !== duration)
+    throw Error('请选择另一位演员同长的普通分件动作定义。');
+  const root = (actor: AdaptivePartsCharacter) => {
+    const roots = actor.bones?.filter(bone => bone.parentBoneId === null) ?? [];
+    if (roots.length !== 1 || !roots[0] || !['root','hips'].includes(roots[0].semanticSlot ?? '') ||
+      !resolveCharacterBoneTree(actor).ok) throw Error('需要明确标定且唯一的顶层根骨或骨盆，不能按名称猜测。');
+    return roots[0];
+  };
+  const sourceRoot = root(donor), targetRoot = root(character);
+  if (sourceRoot.semanticSlot !== targetRoot.semanticSlot) throw Error('两位演员的顶层根骨语义不同，不能直接借位移。');
+  if (targetRoot.partId && characterBoneProtectedPartIds(character).has(targetRoot.partId))
+    throw Error('目标根骨属于受保护的面部部件。');
+  const isTranslation = (track: NonNullable<LayeredCharacterAction['boneTracks']>[number], boneId: string) =>
+    track.boneId === boneId && (track.property === 'transform.offsetX' || track.property === 'transform.offsetY');
+  if (action.boneTracks?.some(track => isTranslation(track, targetRoot.id)) ||
+    layer.shotMotion?.tracks.some(track => track.target.kind === 'character-bone' && track.target.boneId === targetRoot.id &&
+      (track.property === 'transform.offsetX' || track.property === 'transform.offsetY')))
+    throw Error('目标已有手排根位移，保留原轨；请另选未占用的动作副本。');
+  const donorTracks = donorAction.boneTracks?.filter(track => isTranslation(track, sourceRoot.id)) ?? [];
+  if (!donorTracks.length || donorTracks.some(track => track.offsetBasis !== undefined ||
+    track.keys[0]?.timeMs !== 0 || track.keys.at(-1)?.timeMs !== duration || track.keys.length < 3 ||
+    track.keys.some(key => !isValidFrameTime(key.timeMs)) ||
+    Math.abs(track.keys[0]!.value - track.keys.at(-1)!.value) > 1e-8) ||
+    !donorTracks.some(track => track.keys.some(key => key.value !== track.keys[0]!.value)))
+    throw Error('源根骨没有可证明的完整往返位移轨，或带不同位移基准；不推测重心。');
+  // Top-level offsets are authored in Character units. The operator
+  // explicitly chooses the conversion ratio, rather than guessing from image size.
+  const inserted = donorTracks.map(track => ({
+    ...track, boneId: targetRoot.id,
+    keys: track.keys.map(key => ({ ...key, value: (key.value - track.keys[0]!.value) * input.translationScale })),
+  }));
+  const feet = ['foot.L','foot.R'].map(slot => {
+    const bones = character.bones?.filter(bone => bone.semanticSlot === slot) ?? [];
+    if (bones.length !== 1) throw Error('需要明确标定的左右脚骨。');
+    return bones[0]!.id;
+  });
+  const locks = (layer.endEffectorLocks ?? []).filter(lock =>
+    (lock.activeRange?.startMs ?? 0) < event.endMs && (lock.activeRange?.endMs ?? shot.durationMs) > event.startMs);
+  if (locks.length !== 2 || feet.some(foot => !locks.some(lock => lock.boneId === foot && lock.space === 'stage' &&
+    (lock.weight ?? 1) === 1 && lock.footRotationDeg === undefined && (lock.activeRange?.startMs ?? 0) <= event.startMs &&
+    (lock.activeRange?.endMs ?? shot.durationMs) >= event.endMs)))
+    throw Error('只有双脚已明确全权锁定舞台支点且无独立脚方向锁的区段才可核对根位移；座面、步态或未知支撑保持原样。');
+  const candidateAction = LayeredCharacterActionSchema.parse({ ...action, boneTracks: [...(action.boneTracks ?? []), ...inserted] });
+  const candidate = replaceCharacterActions(project, character,
+    (character.actions ?? []).map(row => row.id === action.id ? candidateAction : row));
+  const updatedShot = candidate.shots.find(row => row.id === shot.id)!;
+  const samples = Array.from({ length: frames }, (_, index) => {
+    const timeMs = frameTimeMs(frameIndexForTimeMs(event.startMs) + index);
+    const check = (value: Project, at: typeof shot) => {
+      const evaluated = evaluateShotAtTime(at, timeMs, value).layers.find(row => row.id === layer.id);
+      const pose = evaluated?.characterBonePose?.find(row => row.boneId === targetRoot.id);
+      if (!evaluated?.visible || evaluated.parentSpaceUnavailable || evaluated.effectiveCameraSpace === 'screen' ||
+        !pose || evaluated.layeredCharacterAction?.action.id !== action.id ||
+        locks.some(lock => !characterEndEffectorLockActiveAt(lock,timeMs) ||
+          !evaluated.characterBonePose?.some(row => row.boneId === lock.boneId) ||
+          evaluated.endEffectorResiduals?.some(row => row.lockId === lock.id)))
+        throw Error('此候选在 ' + timeMs + 'ms 的现有双脚支撑未能核实；保留原动作。');
+      return { x: pose.values.offsetX, y: pose.values.offsetY };
+    };
+    const before = check(project, shot), after = check(candidate, updatedShot);
+    const sourceSample = resolveCharacterActionSourceSample(event, action, timeMs);
+    if (!sourceSample || sourceSample.released || sourceSample.holding) throw Error('原动作源时钟无法完整核对。');
+    const sourceOffset = { x: 0, y: 0 };
+    for (const [axis, property] of [['x','transform.offsetX'],['y','transform.offsetY']] as const) {
+      const channel = donorTracks.find(track => track.property === property);
+      if (channel) sourceOffset[axis] = evaluateAnimationTrackAtTime(channel, sourceSample.continuousSourceTimeMs) - channel.keys[0]!.value;
+      const expected = sourceOffset[axis] * input.translationScale;
+      if ((channel && Math.abs(before[axis]) > 1e-6) || Math.abs(after[axis] - before[axis] - expected) > 1e-5)
+        throw Error('目标根基准或实际位移评估不一致；不覆盖其他手调。');
+    }
+    return { timeMs, sourceOffset, before, after };
+  });
+  if (!samples.some(row => Math.hypot(row.after.x - row.before.x, row.after.y - row.before.y) > 1e-6))
+    throw Error('正式逐帧求值未观察到目标根位移；保留原动作。');
+  return { project: candidate, receipt: { basis: 'authored-root-translation' as const,
+    physicalCenterOfGravity: 'unverified' as const, sourceCharacterId: donor.id, sourceActionId: donorAction.id,
+    sourceBoneId: sourceRoot.id, targetBoneId: targetRoot.id, translationScale: input.translationScale,
+    support: 'existing-bilateral-stage-locks-checked-at-native-frames' as const, samples } };
 }
 
 /** Source-clock amplitude edit on one actual, exclusive instance action copy.
