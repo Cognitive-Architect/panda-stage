@@ -1,18 +1,8 @@
 import { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
-import { queryWindowsFileAvailability } from '../../src/main/services/windows-volume';
-
-// The first ATTR call can compile and start the Windows helper on a fresh
-// runner. Start it on our real preview fixture before timing library queries.
-beforeAll(async () => {
-  if (process.platform !== 'win32') return;
-  const start = performance.now();
-  const state = await queryWindowsFileAvailability(path.resolve('tests/fixtures/assets/熊猫 图片.png'));
-  console.log('Library fixture availability', state, Math.round(performance.now() - start), 'ms');
-});
 
 const directories: string[] = [];
 const signal = () => new AbortController().signal;
