@@ -1034,12 +1034,13 @@ it('uses an exact registered other sequence frame as an independent gap patch wi
     {startMs:250,durationMs:400,targetX:540,targetY:340}));
   editor.updateProject(moving,'登记原画格与前景');await sync();
   const before=capture().project;
+  const frameFill={kind:'registered-frame' as const,layerId:sequence.layer.id,animationId,animationSha256,
+    sourceFrameIndex:1,sourceSha256:chosen.asset.sha256};
   const edit:GenesisVisualEdit={kind:'gap-patch',shotId,layerId:targetLayer.layer.id,sourceSha256:target.asset.sha256,
-    crop:{x:1,y:2,width:2,height:2},fill:{kind:'registered-frame',layerId:sequence.layer.id,animationId,animationSha256,
-      sourceFrameIndex:1,sourceSha256:chosen.asset.sha256}};
+    crop:{x:1,y:2,width:2,height:2},fill:frameFill};
   const {listRegisteredGapFrameDonors}=await import('../../src/domain/services/LocalGapPatchService');
   expect(listRegisteredGapFrameDonors(before,shotId,targetLayer.layer.id).map(row=>row.sourceFrameIndex)).toEqual([0,1]);
-  expect(await visual.plan({...capture(),edit:{...edit,fill:{...edit.fill,sourceFrameIndex:0}}})).toMatchObject({ok:false});
+  expect(await visual.plan({...capture(),edit:{...edit,fill:{...frameFill,sourceFrameIndex:0}}})).toMatchObject({ok:false});
   const preview=await plan(edit);
   const candidate=preview.project.assets.find(row=>row.kind==='image'&&row.derivedSource?.gapPatch?.basis==='registered-frame');
   expect(candidate).toBeDefined();
