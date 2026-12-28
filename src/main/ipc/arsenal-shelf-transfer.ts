@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { lstatSync, realpathSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
@@ -19,23 +19,35 @@ type Reason = 'missing' | 'changed' | 'conflicts' | 'unverified';
 // Match the formal directory identity used for retained native operations.
 // A spelling alone is not a pin: an allowed directory can be replaced by a
 // different, also allowed junction between two selected-file reads.
-function pinDestination(requested: string, canonical: string) {
-  const fail = () => new ShelfNotice('目标目录已变化，迁移停止；先前已完成的独立记录保留。');
-  const fold = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
-  const identity = (file: string) => {
-    const stat = lstatSync(file, { bigint: true });
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw fail();
-    return [stat.dev, stat.ino, stat.birthtimeNs].map(String).join(':');
-  };
-  let original: string;
-  try { original = identity(canonical); } catch { throw fail(); }
-  const check = () => {
-    try {
-      if (fold(realpathSync(requested)) !== fold(canonical) || identity(canonical) !== original) throw fail();
-    } catch { throw fail(); }
-  };
-  check();
-  return check;
+const destinationChanged = () => new ShelfNotice('目标目录已变化，迁移停止；先前已完成的独立记录保留，请重新预览。');
+const fold = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
+
+// The fingerprint contains no path or raw filesystem identifiers. Directory
+// mtime changes during normal use; canonical path + stable object identity
+// deliberately do not bind those unrelated mutations.
+function destinationVersion(requested: string, canonical: string) {
+  try {
+    const stat = lstatSync(canonical, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink() || fold(realpathSync(requested)) !== fold(canonical))
+      throw destinationChanged();
+    return createHash('sha256').update(JSON.stringify([fold(canonical), stat.dev.toString(), stat.ino.toString(),
+      stat.birthtimeNs.toString()])).digest('hex');
+  } catch { throw destinationChanged(); }
+}
+
+function pinDestination(requested: string, canonical: string, expected?: string) {
+  const version = destinationVersion(requested, canonical);
+  if (expected && version !== expected) throw destinationChanged();
+  return { version, check: () => {
+    if (destinationVersion(requested, canonical) !== version) throw destinationChanged();
+  } };
+}
+
+// Opening a copied shelf must still refer to the directory just copied.
+export function checkShelfDestination(requested: string, expected: string) {
+  try {
+    if (destinationVersion(requested, realpathSync(requested)) !== expected) throw destinationChanged();
+  } catch { throw destinationChanged(); }
 }
 
 
@@ -77,10 +89,20 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
     checkDestination?.();
   };
   check();
-  if (action.type === 'restore') {
-    const dest = canonical = await openLibraryRoot(directory);
-    checkDestination = pinDestination(directory, dest);
+  // Resolve and pin before awaiting any source records. The native preview
+  // passes this same fingerprint on confirmation; never adopt a replacement
+  // directory simply because it now occupies the same selected pathname.
+  if (action.type !== 'backup') {
+    const requested = action.type === 'restore' ? directory : action.destination;
+    const dest = destCanonical = await openLibraryRoot(requested);
+    if (action.type === 'restore') canonical = dest;
+    const pin = pinDestination(requested, dest, action.apply ? action.expectedDestinationVersion : undefined);
+    report.destinationVersion = pin.version;
+    checkDestination = pin.check;
     check();
+  }
+  if (action.type === 'restore') {
+    const dest = destCanonical;
     return restoreShelf(action, report, signal, (items, filters, checkSource) => copyShelf(db, dest, items, filters, action, signal, report, () => { check(); checkSource(); }, authorize),
       authorize && ((file, covers) => { check(); authorize(file, covers); }));
   }
@@ -92,10 +114,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
     throw new ShelfNotice('选集已变化，请重新预览。');
   check();
-  const dest = destCanonical = await openLibraryRoot(action.destination);
-  checkDestination = pinDestination(action.destination, dest);
-  check();
-  await copyShelf(db, dest, records.items, records.filters, action, signal, report, check, authorize);
+  await copyShelf(db, destCanonical, records.items, records.filters, action, signal, report, check, authorize);
   return report;
 }
 

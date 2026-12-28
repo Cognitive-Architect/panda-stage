@@ -143,7 +143,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
     const chooseDirectory = vi.fn().mockResolvedValueOnce('/first').mockResolvedValueOnce('/second').mockResolvedValueOnce('/third');
     const chooseFile = vi.fn().mockResolvedValue('/private/picks.arsenal');
     const transfer = vi.fn().mockResolvedValue({ total: 1, matched: 1, added: 0, existing: 0, missing: 0, changed: 0,
-      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0, sourceVersion: 'sha256:' + 'a'.repeat(64) });
+      conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 1024, samples: [], detached: 0, damaged: 0, sourceVersion: 'sha256:' + 'a'.repeat(64), destinationVersion: 'b'.repeat(64) });
     const dispose = registerProjectResourceImportIpcHandlers({
       getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
       projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
@@ -189,7 +189,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       transfer.mockRejectedValueOnce(Error('interrupted'));
       await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'error' });
       expect(transfer.mock.calls[5]![1]).toMatchObject({ type: 'relocate', destination: '/third', apply: true,
-        expectedSourceVersion: 'sha256:' + 'a'.repeat(64) });
+        expectedSourceVersion: 'sha256:' + 'a'.repeat(64), expectedDestinationVersion: 'b'.repeat(64) });
       await expect(handle(event, moveApply)).resolves.toMatchObject({ status: 'error' });
       expect(transfer).toHaveBeenCalledTimes(6);
       await expect(handle(event, { ...move, plan: moved.plan })).resolves.toMatchObject({ status: 'shelf-transfer' });

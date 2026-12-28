@@ -429,3 +429,51 @@ it('stops on a destination directory replacement between selected hashes and pre
     expect((await list(root)).items).toHaveLength(3);
   } finally { hash.mockRestore(); await close(); }
 });
+
+it('refuses the original native relocation and restore preview after the chosen directory is replaced', async () => {
+  const { root, destination, profile, shelf, keep, list, close } = await fixture();
+  const alternate = path.join(profile, '另一库'), moved = destination + '-original';
+  try {
+    await mkdir(alternate);
+    await keep('A.fla', 'same bytes');
+    for (const directory of [destination, alternate]) await writeFile(path.join(directory, 'A.fla'), 'same bytes');
+    const backup = path.join(profile, 'snapshot.arsenal');
+    await shelf.transfer(root, { type: 'backup', file: backup, apply: true });
+    const { createShelfPicker } = await import('../../src/main/ipc/arsenal-shelf-picker');
+    const picker = createShelfPicker({ transfer: shelf.transfer, chooseFile: async () => backup });
+    const libraryToken = randomUUID();
+    const preview = { kind: 'shelf-transfer', libraryToken, mode: 'relocate' } as const;
+    const choose = () => Promise.resolve(destination);
+    const window = {} as Parameters<typeof picker.start>[0];
+    const selected = await picker.start(window, root, choose, preview);
+    expect(selected.status).toBe('shelf-transfer');
+    if (selected.status !== 'shelf-transfer') throw Error('missing preview');
+    await rename(destination, moved);
+    await symlink(alternate, destination, 'junction');
+    const apply = { ...preview, plan: selected.plan, apply: true };
+    await expect(picker.start(window, root, choose, apply)).resolves.toMatchObject({ status: 'error', message: expect.stringContaining('重新预览') });
+    expect((await list(alternate)).items).toHaveLength(0);
+    await rm(destination, { force: true });
+    await rename(moved, destination);
+    const refreshed = await picker.start(window, root, choose, { ...preview, plan: selected.plan });
+    expect(refreshed.status).toBe('shelf-transfer');
+    await expect(picker.start(window, root, choose, apply)).resolves.toMatchObject({ status: 'shelf-transfer', report: { added: 1 } });
+    const [copied] = (await list(destination)).items;
+    await shelf.run(destination, { type: 'edit', id: copied!.id, change: { note: '本机决定' } }, 'director');
+    const restore = { kind: 'shelf-transfer', libraryToken, mode: 'restore' } as const;
+    const incoming = await picker.start(window, destination, choose, restore);
+    if (incoming.status !== 'shelf-transfer') throw Error('missing restore preview');
+    await rename(destination, moved);
+    await symlink(alternate, destination, 'junction');
+    await expect(picker.start(window, destination, choose, { ...restore, plan: incoming.plan, apply: true }))
+      .resolves.toMatchObject({ status: 'error', message: expect.stringContaining('重新预览') });
+    expect((await list(alternate)).items).toHaveLength(0);
+    await rm(destination, { force: true });
+    await rename(moved, destination);
+    const again = await picker.start(window, destination, choose, { ...restore, plan: incoming.plan });
+    expect(again.status).toBe('shelf-transfer');
+    await expect(picker.start(window, destination, choose, { ...restore, plan: incoming.plan, apply: true }))
+      .resolves.toMatchObject({ status: 'shelf-transfer', report: { added: 0, existing: 1 } });
+    expect((await list(destination)).items).toMatchObject([{ id: copied!.id, note: '本机决定' }]);
+  } finally { await close(); }
+});
