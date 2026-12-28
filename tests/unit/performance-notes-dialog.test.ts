@@ -435,3 +435,36 @@ it('uses the same guarded suggestion decision command for a held conjecture and 
     expect(history.textContent).not.toContain('原始理由 one');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('proposes finalized-shot retention only after explicit closeout check and keeps the decision separate from performance approval', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const seed = graphicFaceProject();
+  const project = { ...seed, shotFinals: [{ shotId: IDS.shot, shot: 'a'.repeat(64), assets: 'b'.repeat(64), cast: 'c'.repeat(64), dialogue: 'd'.repeat(64), scene: 'e'.repeat(64) }] };
+  let kept = false;
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
+    if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0 } };
+    if (command.action === 'decide-closeout') { kept = true; return { ok: true, data: { status: 'retained' } }; }
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, { snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 }, shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn() })));
+    const section = [...host.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent === '收工建议（当前已定稿镜头）')!;
+    expect(section).toBeDefined();
+    expect(calls.mock.calls.some(([args]) => args.command.action === 'suggest-closeout')).toBe(false);
+    await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '检查收工建议')!.click());
+    expect(section.textContent).toContain('本次定稿');
+    expect(calls.mock.calls.some(([args]) => args.command.action === 'decide-closeout')).toBe(false);
+    const input = section.querySelector('input')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '导演'); input.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '留存此镜头候选')!.click());
+    expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', episodeId: 'e1', shotId: IDS.shot, token: 'f'.repeat(64), decision: 'keep', recordedBy: '导演' }));
+    expect(section.textContent).toContain('待选素材记录');
+    expect(section.textContent).not.toContain('本次定稿');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

@@ -5,6 +5,7 @@ import { matchesManagedBytes } from './desktop-automation-series-assembly';
 import { habitScopeRank, resolveHabitPrecedence } from '../../domain/services/SeriesHabitPrecedence';
 import { suggestCharacterMotionMapping, suggestCharacterBoneMotionMapping } from '../../domain/services/CharacterMotionMappingService';
 import { ProjectResourceImportSelectionSchema } from '../../shared/project-resource-import-api';
+import { shotApproval } from '../../domain/services/ShotFinalService';
 import { buildHistoricalFlashbackSource } from '../../domain/services/HistoricalFlashbackService';
 import type { ProjectResourceImportService } from '../services/ProjectResourceImportService';
 import type { MuseHistorySelection } from '../../shared/muse-search-api';
@@ -61,6 +62,7 @@ const SeriesStoreSchema = z.strictObject({
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
     assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
     styleDecisions: z.array(SeriesStyleDecisionSchema).max(128).optional(),
+    closeoutDismissals: z.array(z.strictObject({ token: z.hash('sha256'), episodeId: z.string(), shotId: z.uuid(), recordedBy: z.string().min(1).max(256) })).max(512).optional(),
     methodEvidenceLinks: z.array(SeriesMethodEvidenceLinkSchema).max(128).optional(),
     styleRejections: z.array(z.strictObject({
       key: z.string().regex(/^[0-9a-f]{64}$/u), witnesses: z.array(z.string().regex(/^[0-9a-f]{64}$/u)),
@@ -692,10 +694,12 @@ export function createDesktopAutomationSeries(options: {
       }
       const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision';
       const methodEvidence = command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence';
-      const forTarget = styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
-      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision || methodEvidence) &&
+      const closeout = command.action === 'suggest-closeout' || command.action === 'decide-closeout';
+      const forTarget = closeout || styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
+      const currentScope = ((closeout || command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision || methodEvidence) &&
         command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
+      if (closeout && editor?.dirty) return reject('先保存本集，再核对收工建议。');
       if ((styleDecision || methodEvidence && command.action !== 'inspect-method-evidence') && editor?.dirty) return reject('请先保存当前工程，再决定风格建议。');
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
       if (isVoiceOperation(command)) {
@@ -1175,6 +1179,67 @@ export function createDesktopAutomationSeries(options: {
         next: ['resource.source', 'resource.preview', 'resource.apply'],
       });
     }
+    if (command.action === 'suggest-closeout' || command.action === 'decide-closeout') {
+      const currentSeries = series;
+      const episode = currentSeries.episodes.find(row => row.episodeId === command.episodeId);
+      const saved = episode && await pinnedPerformanceEpisode(episode);
+      if (!episode || saved?.status !== 'verified') return reject('请先核对本集已保存的工程。');
+      const rows = saved.project.shots.flatMap(shot => {
+        const final = saved.project.shotFinals?.find(row => row.shotId === shot.id);
+        if (!final || shotApproval(saved.project, shot.id)?.status !== 'approved') return [];
+        const definitionHash = fingerprint(shot);
+        const token = fingerprint([currentSeries.id, episode.episodeId, episode.projectId, final, definitionHash]);
+        const existing = currentSeries.resources.filter(row => row.episodeId === episode.episodeId && row.kind === 'whole-shot' && row.resourceId === shot.id);
+        const exact = existing.find(row => row.closeoutToken === token && row.sourcePin?.definitionHash === definitionHash && row.sourcePin.projectId === episode.projectId);
+        const dismissed = currentSeries.closeoutDismissals?.some(row => row.token === token && row.episodeId === episode.episodeId && row.shotId === shot.id);
+        const status = exact ? 'retained' : dismissed ? 'dismissed' : existing.length ? 'existing-other-version' : 'suggested';
+        return [{ shotId: shot.id, name: shot.name, token, definitionHash, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested',
+          ...(exact ? { resourceRecordId: exact.id } : {}) }];
+      });
+      const editorMatchesSaved = () => {
+        if (!workbench) return true;
+        const live = matchedEditor(workbench);
+        if (!live || live.dirty) return false;
+        // A clean editor revision can lag a native/external save. Recompute
+        // exactly the same finalized Shot and dependency token on both sides.
+        const localTokens = live.project.shots.flatMap(shot => {
+          const final = live.project.shotFinals?.find(row => row.shotId === shot.id);
+          return final && shotApproval(live.project, shot.id)?.status === 'approved'
+            ? [fingerprint([currentSeries.id, episode.episodeId, episode.projectId, final, fingerprint(shot)])] : [];
+        }).sort();
+        return JSON.stringify(localTokens) === JSON.stringify(rows.map(row => row.token).sort());
+      };
+      const stillCurrent = async () => await realpath(episode.projectRoot).catch(() => undefined) === saved.root &&
+        await projectFileVersion(saved.root).catch(() => undefined) === saved.version && editorMatchesSaved();
+      if (command.action === 'suggest-closeout') {
+        if (!await stillCurrent()) return reject('已保存的镜头版本或当前工程发生变化。');
+        // Existing and rejected entries are separately counted, not silently
+        // promoted to approval. This is authored-input evidence, not film QA.
+        const candidates = rows.filter(row => row.status === 'suggested');
+        return ok({ scope: 'saved-finalized-shot-inputs', suggestions: candidates.slice(0, 8), omitted: Math.max(0, candidates.length - 8),
+          retained: rows.filter(row => row.status === 'retained').length, dismissed: rows.filter(row => row.status === 'dismissed').length,
+          otherVersion: rows.filter(row => row.status === 'existing-other-version').length });
+      }
+      const row = rows.find(row => row.shotId === command.shotId && row.token === command.token);
+      if (!row || !await stillCurrent()) return reject('收工建议来源已变化，请重新检查。');
+      if (row.status !== 'suggested') return ok({ status: row.status, affectsSavedProjects: false, resourceRecordId: row.resourceRecordId });
+      if (command.decision === 'dismiss') {
+        const dismissals = currentSeries.closeoutDismissals ??= [];
+        if (dismissals.length >= 512) return reject('本系列收工建议记录已达到上限。');
+        dismissals.push({ token: row.token, episodeId: episode.episodeId, shotId: row.shotId, recordedBy: command.recordedBy });
+      } else {
+        const id = `closeout-${row.token.slice(0, 48)}`;
+        if (currentSeries.resources.some(resource => resource.id === id)) return reject('已有同名资源记录，请重新核对。');
+        currentSeries.resources.push(SeriesResourceSchema.parse({ id, episodeId: episode.episodeId, resourceId: row.shotId,
+          kind: 'whole-shot', status: 'unused-candidate', recordedBy: command.recordedBy, closeoutToken: row.token,
+          suitability: '已定稿镜头的目录留存候选；未确认成片观感或对外授权。',
+          sourcePin: { projectId: episode.projectId, projectUpdatedAt: saved.project.updatedAt, definitionHash: row.definitionHash,
+            location: { shotId: row.shotId, timeMs: 0 } } }));
+      }
+      await save(store, workbench, async () => { if (!await stillCurrent()) throw Error('收工建议来源已变化，请重新检查。'); });
+      return ok({ status: command.decision === 'keep' ? 'retained' : 'dismissed', affectsSavedProjects: false,
+        ...(command.decision === 'keep' ? { resourceRecordId: `closeout-${row.token.slice(0, 48)}` } : {}) });
+    }
     if (command.action === 'save-resource') {
       const resource = command.resource;
       const episode = series.episodes.find(item => item.episodeId === resource.episodeId);
@@ -1197,8 +1262,8 @@ export function createDesktopAutomationSeries(options: {
       // Existing clients keep their explicit status declaration. Caller-supplied
       // evidence/approval fields are never used to promote a record.
       const { sourcePin: _givenPin, actualUses: _givenUses, approval: _givenApproval,
-        approvalHistory: _givenHistory, recommendationExclusions: _givenExclusions, scopedApprovals: _givenScopedApprovals, ...declaration } = resource;
-      void _givenPin; void _givenUses; void _givenApproval; void _givenHistory; void _givenExclusions; void _givenScopedApprovals;
+        approvalHistory: _givenHistory, recommendationExclusions: _givenExclusions, scopedApprovals: _givenScopedApprovals, closeoutToken: _givenCloseout, ...declaration } = resource;
+      void _givenPin; void _givenUses; void _givenApproval; void _givenHistory; void _givenExclusions; void _givenScopedApprovals; void _givenCloseout;
       const definitionHash = fingerprint(formal);
       const selection = resource.selection ?? prior?.selection;
       const replacedSource = !!prior && (prior.sourcePin?.definitionHash !== definitionHash ||
@@ -1219,6 +1284,7 @@ export function createDesktopAutomationSeries(options: {
         scopedApprovals: replacedSource ? undefined : prior?.scopedApprovals,
         approvalHistory: replacedSource ? archiveApprovals(prior, approvalsOf(prior), 'source-replaced') : prior?.approvalHistory,
         recommendationExclusions: prior?.recommendationExclusions,
+        closeoutToken: replacedSource ? undefined : prior?.closeoutToken,
         selection, sourcePin });
       await save(store, workbench);
       return ok({ resourceRecordId: resource.id, sourcePin });

@@ -38,6 +38,44 @@ async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof W
   return result.data;
 }
 
+function CloseoutSuggestions({ editor, seriesId, episodeId, disabled }: { editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; disabled: boolean }) {
+  const [result, setResult] = useState<{ suggestions: { shotId: string; name: string; token: string }[]; retained: number; dismissed: number; otherVersion: number; omitted: number }>();
+  const [recordedBy, setRecordedBy] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const epoch = useRef(0);
+  useEffect(() => () => { epoch.current++; }, []);
+  async function refresh(decision?: { shotId: string; token: string; decision: 'keep' | 'dismiss' }) {
+    if (disabled || busy || decision && !recordedBy.trim()) return;
+    const id = ++epoch.current;
+    setBusy(true); setNotice('');
+    try {
+      const base = { name: 'series.continuity' as const, seriesId, episodeId };
+      if (decision) {
+        const reply = await send(editor, { ...base, action: 'decide-closeout', ...decision, recordedBy: recordedBy.trim() });
+        if (id !== epoch.current) return;
+        setNotice(reply.status === 'retained' ? '已保留为待选素材记录，不改镜头，也不自动认可或授予转用许可。'
+          : reply.status === 'dismissed' ? '已记录未保留决定，不改成片。' : '已有其他版本，请回场记核对；此次没有覆盖旧记录。');
+      }
+      const rows = await send(editor, { ...base, action: 'suggest-closeout' });
+      if (id === epoch.current) setResult(rows as typeof result);
+    } catch (error) { if (id === epoch.current) setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { if (id === epoch.current) setBusy(false); }
+  }
+  return <details><summary>收工建议（当前已定稿镜头）</summary>
+    <p>基于已保存的定稿输入记录，不代表影片观感或转用许可。检查不会自动入库。</p>
+    <Button variant="secondary" disabled={disabled || busy} onClick={() => void refresh()}>检查收工建议</Button>
+    {result && <><p>已留存 {result.retained} · 已拒绝 {result.dismissed} · 既有版本待核对 {result.otherVersion}{result.omitted ? ' · 另有待检查 ' + result.omitted : ''}</p>
+      <label>确认人<input maxLength={256} value={recordedBy} onChange={event => setRecordedBy(event.target.value)} /></label>
+      {result.suggestions.map(row => <div key={row.shotId}><strong>{row.name}</strong>
+        <Button disabled={disabled || busy || !recordedBy.trim()} onClick={() => void refresh({ shotId: row.shotId, token: row.token, decision: 'keep' })}>留存此镜头候选</Button>
+        <Button variant="secondary" disabled={disabled || busy || !recordedBy.trim()} onClick={() => void refresh({ shotId: row.shotId, token: row.token, decision: 'dismiss' })}>不留存</Button>
+      </div>)}
+    </>}
+    {notice && <p role="status">{notice}</p>}
+  </details>;
+}
+
 type HandoffOccurrence = Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence'];
 type HandoffRow = { reference: SeriesPerformanceHandoffRef; status: string; reasonCode?: string; reason?: string; reasonAuthor?: string; conditions?: string;
   characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string; reasonCode?: string }[] };
@@ -499,6 +537,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <SeriesVoicePanel key={JSON.stringify(['voice', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
+      {!!snapshot.project.shotFinals?.length && <CloseoutSuggestions key={JSON.stringify(['closeout', seriesId, episodeId, projectId, openInstanceId, revision])}
+        editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} disabled={busy || snapshot.dirty} />}
       <PerformanceHandoff key={JSON.stringify([link.seriesId, link.episodeId, openInstanceId, current?.id, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} selectedId={current?.id}
         recipientIds={[...new Set((current?.scopedApprovals ?? []).flatMap(approval =>
