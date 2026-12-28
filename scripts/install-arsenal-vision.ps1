@@ -88,10 +88,22 @@ function Confirm-StagedPackage([string]$Path, $Witness) {
   }
 }
 
+# Windows PowerShell's Get-FileHash cmdlet can be unavailable in restricted
+# module environments. Hash the exact open stream with the framework primitive.
+function Get-StreamSha256([IO.Stream]$Stream) {
+  $sha256 = [Security.Cryptography.SHA256]::Create()
+  try {
+    return [BitConverter]::ToString($sha256.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
+  } finally { $sha256.Dispose() }
+}
+
 function Test-Weight([string]$Path, $Entry) {
   if (!(Test-Path -LiteralPath $Path)) { return $false }
-  $item = Assert-RegularFile $Path
-  return $item.Length -eq $Entry.bytes -and (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash -eq $Entry.sha256
+  $null = Assert-RegularFile $Path
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  try {
+    return $stream.Length -eq $Entry.bytes -and (Get-StreamSha256 $stream) -ceq $Entry.sha256
+  } finally { $stream.Dispose() }
 }
 
 $package = [ordered]@{ format = $format; revision = $revision; files = $files }
@@ -182,7 +194,7 @@ try {
       $stream = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
       $streams += $stream
       if ($stream.Length -ne $package.files[$name].bytes -or
-          (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash -ne $package.files[$name].sha256 -or
+          (Get-StreamSha256 $stream) -cne $package.files[$name].sha256 -or
           (Get-FileWitness $target) -cne $before) { throw "Incorrect model file for $name" }
       $stageWitness[$name] = $before
     }

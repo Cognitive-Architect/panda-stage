@@ -42,7 +42,7 @@ it.skipIf(process.platform !== 'win32')('stages a local version, preserves previ
     await expect(launch(...b.args)).rejects.toThrow();
     // Corrupt the last file after the package's declared checksum was made.
     // The verified earlier files must never become a partially active mix.
-    await writeFile(path.join(b.directory, 'text.onnx'), 'bad replacement');
+    await writeFile(path.join(b.directory, 'text.onnx'), 'local-x:text.onnx');
     await expect(launch(...b.args, '-Replace')).rejects.toThrow();
     expect(JSON.parse(await readFile(path.join(destination, manifestName), 'utf8'))).toMatchObject({ revision: 'local-a' });
     expect(await readFile(path.join(destination, 'visual.onnx'), 'utf8')).toBe('local-a:visual.onnx');
@@ -112,32 +112,29 @@ it.skipIf(process.platform !== 'win32')('holds verified earlier staged contents 
       files[name] = { bytes: value.length, sha256: createHash('sha256').update(value).digest('hex') };
     }
     await writeFile(manifest, JSON.stringify({ format: 'panda-stage-chinese-clip-onnx-v1', revision: 'local-pin', files }));
-    // The real cmdlet hashes the file, then simulate an independent writer
-    // attempting to replace an earlier staged member during the last hash.
-    // This test-only caller injects the race without adding a production hook.
-    await writeFile(driver, String.raw`param([string]$Installer, [string]$Destination, [string]$Source, [string]$Manifest)
-$ErrorActionPreference = 'Stop'
-function Get-FileHash {
-  param([string]$Algorithm, [string]$LiteralPath, [IO.Stream]$InputStream)
-  if ($InputStream) {
-    $file = $InputStream.Name
-    $result = Microsoft.PowerShell.Utility\Get-FileHash -Algorithm $Algorithm -InputStream $InputStream
-  } else {
-    $file = $LiteralPath
-    $result = Microsoft.PowerShell.Utility\Get-FileHash -Algorithm $Algorithm -LiteralPath $LiteralPath
-  }
-  if (($file -like '*.stage-*\text.onnx')) {
-    try { [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetDirectoryName($file)) 'vocab.txt'), 'tampered:vocab.txt') }
-    catch { Write-Output 'Writer was blocked.' | Out-Null }
-  }
-  return $result
-}
-& $Installer -Destination $Destination -FromDirectory $Source -PackageManifest $Manifest
-`);
-    await exec('powershell.exe', [
+    // Instrument only a temporary copy at the real stream-hash seam. The
+    // production helper still computes every digest; the injected independent
+    // write attempts to overwrite an earlier member while the handles are held.
+    const installerSource = (await readFile(installer, 'utf8')).replace(/\r\n/g, '\n');
+    const seam = '$sha256.ComputeHash($Stream)';
+    expect(installerSource.split(seam)).toHaveLength(2);
+    const before = '  try {\n    return [BitConverter]::ToString(' + seam + ')';
+    expect(installerSource.split(before)).toHaveLength(2);
+    const injected = String.raw`  try {
+    if ($Stream.Name -like '*.stage-*\text.onnx') {
+      try {
+        [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetDirectoryName($Stream.Name)) 'vocab.txt'), 'tampered:vocab.txt')
+      } catch {
+        [Console]::WriteLine('Earlier staged writer blocked.')
+      }
+    }
+    return [BitConverter]::ToString($sha256.ComputeHash($Stream))`;
+    await writeFile(driver, installerSource.replace(before, injected));
+    const result = await exec('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver,
-      '-Installer', installer, '-Destination', destination, '-Source', source, '-Manifest', manifest,
+      '-Destination', destination, '-FromDirectory', source, '-PackageManifest', manifest,
     ], { timeout: 20000 });
+    expect(result.stdout).toContain('Earlier staged writer blocked.');
     expect(await readFile(path.join(destination, 'vocab.txt'), 'utf8')).toBe('verified:vocab.txt');
     expect(await readFile(path.join(destination, 'text.onnx'), 'utf8')).toBe('verified:text.onnx');
   } finally { await rm(root, { recursive: true, force: true }); }
