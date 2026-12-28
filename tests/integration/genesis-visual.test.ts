@@ -1080,7 +1080,8 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   const sleeve = slots.find(row=>row.part.displayName==='右上臂');
   expect(hand).toBeDefined(); expect(sleeve).toBeDefined();
   let authored = body.project;
-  const rows = [];
+  type SkinTrialPart = Extract<GenesisVisualEdit, { kind: 'skin-recolor' }>['parts'][number];
+  const rows: (SkinTrialPart & { operation: Extract<SkinTrialPart['operation'], { kind: 'replace' }> })[] = [];
   for (const [index,slot] of [hand!,sleeve!].entries()) {
     const { width,height } = slot.asset, id = randomUUID(), relativePath = 'assets/'+id+'.png';
     const pixels = new Uint8ClampedArray(width*height*4);
