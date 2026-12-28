@@ -84,6 +84,7 @@ export const ActorTrialRecordSchema = z.strictObject({ id: z.uuid(), source: Act
   sourceDigest: z.hash('sha256'), jobId: z.uuid(), previewId: z.uuid(), sequenceId: z.uuid(),
   range: FlaFrameIntervalSchema, recordedAt: z.int().nonnegative(),
   outcome: z.enum(['rendered','render-failed','preview-failed']),
+  importedFrom: z.uuid().optional(), // A portable historical claim, never a new native trial proof.
   fps: z.number().positive().optional(),
   feedback: z.array(z.strictObject({ note: z.string().trim().min(1).max(400), enteredBy: z.enum(['director','agent']),
     recordedAt: z.int().nonnegative() })).max(8),
@@ -150,6 +151,12 @@ export const ArsenalTransferReportSchema = z.strictObject({
   detached: z.int().nonnegative(), damaged: z.int().nonnegative(), filters: z.int().nonnegative(), bytes: z.int().nonnegative(),
   sourceVersion: z.string().max(256).optional(),
   destinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+  knowledge: z.strictObject({
+    actorHistory: z.int().nonnegative(), taxonomy: z.int().nonnegative(), links: z.int().nonnegative(),
+    trials: z.int().nonnegative(), suggestions: z.int().nonnegative(),
+    added: z.int().nonnegative(), existing: z.int().nonnegative(), pending: z.int().nonnegative(),
+    conflicts: z.int().nonnegative(), damaged: z.int().nonnegative(),
+  }).optional(),
   issues: z.array(z.strictObject({
     id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
     archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
@@ -251,7 +258,7 @@ const DossierRecord = z.strictObject({ id: z.uuid(), entry: DossierEntry, basis:
 const ComparisonTarget = z.strictObject({ libraryItemName: CandidateIdentity.libraryItemName.optional(),
   sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
 }).refine(t => oneTimeline(t) && t.frameIndex < t.frameCount);
-const MaterialComparison = z.strictObject({ target: ComparisonTarget, companionTimeMs: z.number().nonnegative().optional(),
+export const MaterialComparison = z.strictObject({ target: ComparisonTarget, companionTimeMs: z.number().nonnegative().optional(),
   text: z.string().trim().min(1).max(400) });
 export const ArsenalMaterialActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('material-links'), anchor: ArsenalMaterialIdentity, offset: z.int().nonnegative().optional(),

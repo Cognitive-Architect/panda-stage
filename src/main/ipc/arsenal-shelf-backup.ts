@@ -7,20 +7,24 @@ import path from 'node:path';
 import { crc32 } from 'node:zlib';
 import { z } from 'zod';
 import type { ArsenalTransfer } from '../../shared/desktop-automation-api';
-import { ArsenalCardSchema, ArsenalFilterSchema, type ArsenalTransferReport, type ArsenalCard } from '../../shared/fla-library-api';
+import { ArsenalActorCorrectionSchema, ArsenalCardSchema, ArsenalFilterSchema, type ArsenalTransferReport, type ArsenalCard } from '../../shared/fla-library-api';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { ShelfNotice, type ShelfRecord, type ShelfRecords } from './arsenal-shelf-records';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import type { ShelfTransferAuthorization } from './arsenal-shelf-transfer';
+import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
 
 const Header = z.strictObject({
-  format: z.literal('panda-arsenal-shelf-v1'), count: z.int().nonnegative(),
-  filters: z.array(ArsenalFilterSchema.omit({ id: true })),
+  format: z.enum(['panda-arsenal-shelf-v1', 'panda-arsenal-shelf-v2']), count: z.int().nonnegative(),
+  filters: z.array(ArsenalFilterSchema.omit({ id: true })), knowledgeCount: z.int().nonnegative().optional(),
 });
-
+const HistorySchema = z.strictObject({ entries: z.array(ArsenalActorCorrectionSchema).max(16), omitted: z.int().nonnegative() });
 const RecordSchema = z.strictObject({
   card: ArsenalCardSchema, digest: z.string().regex(/^[0-9a-f]{64}$/u).optional(), cover: z.string().min(1),
+  history: z.unknown().optional(),
 });
+const appendCheck = (record: object) => JSON.stringify({ ...record, check: crc32(JSON.stringify(record)) }) + '\n';
+
 
 export function sample(report: ArsenalTransferReport, card: ArsenalCard, index: number, offset = 0) {
   if (index < offset || report.samples.length >= 48) return;
@@ -36,28 +40,31 @@ function checkFile(file: string) {
 // One serializer defines the exact content of a selected shelf for both
 // the portable file and relocation preview. Covers are read through the
 // saved-card identity guard, not from the original FLA or cache.
-const headerLine = (records: ShelfRecords) =>
-  JSON.stringify({ format: 'panda-arsenal-shelf-v1', count: records.items.length, filters: records.filters }) + '\n';
+const headerLine = (records: ShelfRecords, knowledge: readonly PortableKnowledge[]) =>
+  JSON.stringify({ format: knowledge.length || records.items.some(item => item.history) ? 'panda-arsenal-shelf-v2' : 'panda-arsenal-shelf-v1', count: records.items.length, filters: records.filters,
+    ...(knowledge.length ? { knowledgeCount: knowledge.length } : {}) }) + '\n';
+const knowledgeLine = (record: PortableKnowledge) => appendCheck({ knowledge: record });
 function recordLine(item: ShelfRecord): string | undefined {
   const image = item.cover();
   if (!image) return undefined;
-  const record = { card: item.card, digest: item.digest, cover: Buffer.from(image).toString('base64') };
-  return JSON.stringify({ ...record, check: crc32(JSON.stringify(record)) }) + '\n';
+  const record = { card: item.card, digest: item.digest, cover: Buffer.from(image).toString('base64'), ...(item.history ? { history: item.history } : {}) };
+  return appendCheck(record);
 }
-export function shelfSnapshotVersion(records: ShelfRecords, signal: AbortSignal): string {
+export function shelfSnapshotVersion(records: ShelfRecords, signal: AbortSignal, knowledge: readonly PortableKnowledge[] = []): string {
   signal.throwIfAborted();
-  const digest = createHash('sha256').update(headerLine(records));
+  const digest = createHash('sha256').update(headerLine(records, knowledge));
   for (const item of records.items) {
     signal.throwIfAborted();
     const line = recordLine(item);
     if (line) digest.update(line);
   }
+  for (const record of knowledge) { signal.throwIfAborted(); digest.update(knowledgeLine(record)); }
   return 'sha256:' + digest.digest('hex');
 }
 
 // A line holds one independent choice and its small PNG. A partial write
 // leaves every preceding complete record readable. No database or source paths.
-export async function backupShelf(records: ShelfRecords, action: Extract<ArsenalTransfer, { type: 'backup' }>,
+export async function backupShelf(records: ShelfRecords, knowledge: readonly PortableKnowledge[], action: Extract<ArsenalTransfer, { type: 'backup' }>,
   report: ArsenalTransferReport, signal: AbortSignal, authorize?: ShelfTransferAuthorization): Promise<ArsenalTransferReport> {
   checkFile(action.file);
   authorize?.(action.file);
@@ -74,7 +81,7 @@ export async function backupShelf(records: ShelfRecords, action: Extract<Arsenal
   if (action.apply && action.expectedSourceVersion) {
     // Compute the exact selected package before opening the destination. The
     // copy uses the same snapshotted card identities and checked covers.
-    if (shelfSnapshotVersion(records, signal) !== action.expectedSourceVersion) throw new ShelfNotice('选集已变化，请重新预览。');
+    if (shelfSnapshotVersion(records, signal, knowledge) !== action.expectedSourceVersion) throw new ShelfNotice('选集已变化，请重新预览。');
   }
   const digest = createHash('sha256');
   check();
@@ -93,15 +100,27 @@ export async function backupShelf(records: ShelfRecords, action: Extract<Arsenal
     check();
     report.total = records.items.length;
     report.filters = records.filters.length;
-    await write(headerLine(records));
+    await write(headerLine(records, knowledge));
     for (const item of records.items) {
       check();
       const line = recordLine(item);
       if (!line) { report.damaged++; continue; }
       await write(line);
+      if (item.history && report.knowledge) {
+        report.knowledge.actorHistory++;
+        if (output) report.knowledge.added++;
+      }
       sample(report, item.card, report.matched, action.sampleOffset);
       report.matched++;
       if (output) report.added++;
+    }
+    for (const record of knowledge) {
+      check();
+      await write(knowledgeLine(record));
+      if (report.knowledge) {
+        report.knowledge[record.kind]++;
+        if (output) report.knowledge.added++;
+      }
     }
     check();
     report.sourceVersion = 'sha256:' + digest.digest('hex');
@@ -139,21 +158,33 @@ async function* lines(file: FileHandle, signal: AbortSignal, digest: Hash, check
   if (pending || oversized) yield oversized ? '' : pending;
 }
 
-function parseRecord(line: string): ShelfRecord {
-  const { check, ...raw } = JSON.parse(line);
+function checkedRecord(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Damaged record.');
+  const { check, ...raw } = value as Record<string, unknown>;
   if (crc32(JSON.stringify(raw)) !== check) throw Error('Damaged record.');
-  const { card, digest, cover } = RecordSchema.parse(raw);
+  return raw;
+}
+function parseRecord(raw: object, includeHistory: boolean, report?: NonNullable<ArsenalTransferReport['knowledge']>): ShelfRecord {
+  const { card, digest, cover, history } = RecordSchema.parse(raw);
   const { relativePath, archiveEntry } = card.candidate;
   if (card.frameIndex >= card.frameCount || [relativePath, archiveEntry].some(p => p !== undefined &&
     p.split('/').some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))))
     throw Error('Invalid reference.');
   const bytes = Buffer.from(cover, 'base64');
   decodeRgbaPng(bytes, 384 * 384);
+  if (includeHistory && history !== undefined) {
+    const parsed = HistorySchema.safeParse(history);
+    if (parsed.success && parsed.data.entries.every(({ candidate }) => portableRelative(candidate.relativePath) &&
+        (!candidate.archiveEntry || portableRelative(candidate.archiveEntry))))
+      return { card, digest, history: parsed.data, cover: () => bytes };
+    if (report) report.damaged++;
+  }
+  // A malformed or unchecked auxiliary history is not a damaged cover.
   return { card, digest, cover: () => bytes };
 }
 
 export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'restore' }>, report: ArsenalTransferReport,
-  signal: AbortSignal, copy: (items: AsyncIterable<ShelfRecord>, filters: ShelfRecords['filters'], checkSource: () => void) => Promise<void>,
+  signal: AbortSignal, copy: (items: AsyncIterable<ShelfRecord>, filters: ShelfRecords['filters'], checkSource: () => void, knowledge: PortableKnowledge[]) => Promise<void>,
   authorize?: ShelfTransferAuthorization) {
   checkFile(action.file);
   authorize?.(action.file, true);
@@ -198,13 +229,17 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
       // descriptor to parse. A different file cannot substitute its contents.
       const hash = createHash('sha256');
       let index = 0;
+      const budget = portableKnowledgeBudget();
       for await (const line of lines(input, signal, hash, check)) {
         if (index === 0) linePins!.set(index, lineDigest(line));
         else {
+          let portable = false;
           try {
-            const id = JSON.parse(line)?.card?.id;
-            if (typeof id === 'string' && (!selected || selected.has(id))) linePins!.set(index, lineDigest(line));
+            const value = JSON.parse(line), id = value?.card?.id;
+            portable = !!value?.knowledge && !!action.includeKnowledge && !selected;
+            if (typeof id === 'string' && (!selected || selected.has(id)) || portable) linePins!.set(index, lineDigest(line));
           } catch { /* Damaged records are skipped by the real restore, as before. */ }
+          if (portable) budget(line);
         }
         index++;
       }
@@ -221,18 +256,41 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     try { data = line && JSON.parse(line); } catch { throw new ShelfNotice('备份文件头已损坏。'); }
     const header = Header.safeParse(data);
     if (!header.success) throw new ShelfNotice('无法读取选集备份。');
-    const count = header.data.count;
+    const hasKnowledge = header.data.format === 'panda-arsenal-shelf-v2';
+    const count = header.data.count, knowledgeCount = hasKnowledge ? header.data.knowledgeCount ?? 0 : 0;
+    if (action.includeKnowledge && !selected && knowledgeCount > MAX_PORTABLE_KNOWLEDGE_RECORDS)
+      throw new ShelfNotice('辅助知识超过本次安全处理容量，请缩小范围后重新预览。');
+    const knowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
     async function* rows() {
-      let read = 0;
+      let read = 0, knowledgeRead = 0, index = 0;
       for await (const value of reader) {
         check();
+        index++;
+        let decoded: unknown;
+        try { decoded = JSON.parse(value); }
+        catch { read++; report.damaged++; continue; }
+        if (decoded && typeof decoded === 'object' && 'knowledge' in decoded) {
+          knowledgeRead++;
+          if (!action.includeKnowledge || selected || !report.knowledge) continue;
+          budget(value);
+          let raw: object;
+          try { raw = checkedRecord(decoded); } catch { report.knowledge.damaged++; continue; }
+          const parsed = z.strictObject({ knowledge: PortableKnowledgeSchema }).safeParse(raw);
+          if (!parsed.success || knowledgeRead > knowledgeCount) { report.knowledge.damaged++; continue; }
+          if (linePins) {
+            if (linePins.get(index) !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
+            await assertStable();
+          }
+          knowledge.push(parsed.data.knowledge);
+          continue;
+        }
         read++;
         let record: ShelfRecord;
-        try { record = parseRecord(value); }
+        try { record = parseRecord(checkedRecord(decoded), !!action.includeKnowledge && hasKnowledge, report.knowledge); }
         catch { report.damaged++; continue; }
         if (!selected || selected.has(record.card.id)) {
           if (linePins) {
-            if (linePins.get(read) !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
+            if (linePins.get(index) !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
             await assertStable();
           }
           check();
@@ -240,9 +298,10 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
         }
       }
       report.damaged += Math.max(0, count - read);
+      if (report.knowledge && !selected) report.knowledge.damaged += Math.max(0, knowledgeCount - knowledgeRead);
     }
     check();
-    await copy(rows(), selected ? [] : header.data.filters, check);
+    await copy(rows(), selected ? [] : header.data.filters, check, knowledge);
     check();
     if (!selected) report.total += report.damaged;
     await assertStable();

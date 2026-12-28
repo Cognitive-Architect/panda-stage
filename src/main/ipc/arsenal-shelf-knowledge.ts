@@ -1,0 +1,180 @@
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalTaxonomyMappingSchema, MaterialComparison, type ArsenalMaterialFile, type ArsenalTransferReport } from '../../shared/fla-library-api';
+import { HashService } from '../services/HashService';
+import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
+import { outerZipVersion } from '../services/fla-library-zip';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
+import { identifyLibrarySource } from './desktop-automation-library-index';
+import { resolveLibraryContainedMetadata, resolveLibrarySource } from './desktop-automation-library';
+import { decodeMaterialIdentity, isArsenalMaterialPair, materialIdentityKey } from './arsenal-material-links';
+import { changeTaxonomy, taxonomyMappings } from './arsenal-taxonomy';
+import { ShelfNotice } from './arsenal-shelf-records';
+
+// Portable knowledge never carries projects, paths outside the selected root,
+// permissions, cross-library membership or a claim of a new native proof.
+export function portableRelative(value: string) {
+  return value.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:\0]/u.test(part));
+}
+const Material = ArsenalMaterialIdentity.refine(row => portableRelative(row.relativePath) &&
+  (!row.archiveEntry || portableRelative(row.archiveEntry)));
+const Pair = { source: Material, sourceDigest: z.hash('sha256'), target: Material, targetDigest: z.hash('sha256') };
+export const PortableKnowledgeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('taxonomy'), mapping: ArsenalTaxonomyMappingSchema.omit({ id: true }) }),
+  z.strictObject({ kind: z.literal('links'), ...Pair, detached: z.boolean(), notes: z.array(MaterialComparison) }),
+  z.strictObject({ kind: z.literal('suggestions'), ...Pair, reason: z.string().trim().min(1).max(400), rejected: z.boolean() }),
+  z.strictObject({ kind: z.literal('trials'), record: ActorTrialRecordSchema.refine(row =>
+    portableRelative(row.source.relativePath) && (!row.source.archiveEntry || portableRelative(row.source.archiveEntry))) }),
+]);
+export type PortableKnowledge = z.infer<typeof PortableKnowledgeSchema>;
+export const MAX_PORTABLE_KNOWLEDGE_RECORDS = 4_096;
+const MAX_PORTABLE_KNOWLEDGE_BYTES = 32 * 1024 * 1024;
+const MAX_KNOWLEDGE_RECORD_BYTES = 4 * 1024 * 1024 - 128;
+export function portableKnowledgeBudget() {
+  let records = 0, bytes = 0;
+  return (line: string) => {
+    const size = Buffer.byteLength(line);
+    if (++records > MAX_PORTABLE_KNOWLEDGE_RECORDS || size > MAX_KNOWLEDGE_RECORD_BYTES || (bytes += size) > MAX_PORTABLE_KNOWLEDGE_BYTES)
+      throw new ShelfNotice('辅助知识超过本次安全处理容量，请缩小范围后重新预览；已处理的独立卡片保留。');
+  };
+}
+export function knowledgeReport() {
+  return { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, added: 0,
+    existing: 0, pending: 0, conflicts: 0, damaged: 0 };
+}
+
+export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableKnowledge[] {
+  const budget = portableKnowledgeBudget(), records: PortableKnowledge[] = [];
+  const add = (row: unknown) => {
+    const record = PortableKnowledgeSchema.parse(row);
+    budget(JSON.stringify({ knowledge: record, check: 4_294_967_295 }));
+    records.push(record);
+  };
+  for (const { category, term, relation } of taxonomyMappings(db, root)) add({ kind: 'taxonomy', mapping: { category, term, relation } });
+  for (const row of db.prepare("SELECT source,source_digest,companion,companion_digest,detached,notes FROM material_links WHERE root=? AND source_digest<>'' AND companion_digest<>'' ORDER BY rowid").iterate(root))
+    add({ kind: 'links', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+      target: decodeMaterialIdentity(row.companion), targetDigest: row.companion_digest, detached: row.detached === 1, notes: JSON.parse(String(row.notes)) });
+  for (const row of db.prepare("SELECT source,source_digest,target,target_digest,evidence,rejected FROM material_related WHERE root=? AND origin='suggestion' ORDER BY rowid").iterate(root))
+    add({ kind: 'suggestions', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+      target: decodeMaterialIdentity(row.target), targetDigest: row.target_digest, rejected: row.rejected === 1,
+      reason: JSON.parse(String(row.evidence)).reason });
+  for (const row of db.prepare('SELECT record FROM actor_trials WHERE root=? ORDER BY rowid').iterate(root))
+    add({ kind: 'trials', record: JSON.parse(String(row.record)) });
+  return records;
+}
+
+// Stable destination-scoped UUID for an imported historical trial. The
+// source ID remains in the receipt only, and retries cannot overwrite local
+// feedback, even in a second root within the original profile.
+function trialId(dest: string, sourceId: string) {
+  const bytes = createHash('sha256').update(JSON.stringify(['arsenal-portable-trial', dest, sourceId])).digest('hex');
+  return [bytes.slice(0, 8), bytes.slice(8, 12), '5' + bytes.slice(13, 16), '8' + bytes.slice(17, 20), bytes.slice(20, 32)].join('-');
+}
+
+export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,
+  report: NonNullable<ArsenalTransferReport['knowledge']>, signal: AbortSignal, check: () => void, allowed?: (file: string) => void) {
+  const hashes = new HashService();
+  async function pin(item: ArsenalMaterialFile, expected: string) {
+    check();
+    const requested = path.join(dest, item.relativePath);
+    allowed?.(requested);
+    const mayRead = (file: string) => { check(); allowed?.(file); return true; };
+    try {
+      if (item.sourceVersion.startsWith('xfl:')) return;
+      if (item.archiveEntry) {
+        const file = await resolveLibrarySource({ root: dest, relativePath: item.relativePath, archiveEntry: item.archiveEntry }, 'relocate', hashes, signal, mayRead);
+        if (file.reason || splitSelectedSourceVersion(file.selectedVersion).digest !== expected) return;
+        return { item: { ...item, sourceVersion: file.sourceVersion }, file: file.source,
+          pin: outerZipVersion(file.sourceVersion) };
+      }
+      const file = await resolveLibraryContainedMetadata({ root: dest, relativePath: item.relativePath }, mayRead);
+      if (file.reason || /\.zip$/iu.test(item.relativePath) || path.basename(item.relativePath).toLowerCase() === 'domdocument.xml') return;
+      if (await queryWindowsFileAvailability(file.source, signal) !== 'local') return;
+      mayRead(file.source);
+      const version = selectedSourceVersion(file.before);
+      if ((await hashes.hashFile(file.source, signal, version)).hex !== expected) return;
+      return { item: { ...item, sourceVersion: version }, file: file.source, pin: version };
+    } catch (error) {
+      if (error instanceof ShelfNotice) throw error;
+      signal.throwIfAborted();
+      return;
+    }
+  }
+  const fold = (s: string) => s.trim().replace(/[A-Z]/gu, c => c.toLowerCase());
+  let taxonomy = taxonomyMappings(db, dest);
+  for (const record of records) {
+    check();
+    report[record.kind]++;
+    if (record.kind === 'taxonomy') {
+      const { category, term, relation } = record.mapping;
+      const existing = taxonomy.find(row => [row.category, row.term].some(x => fold(x) === fold(category)) &&
+        [row.category, row.term].some(x => fold(x) === fold(term)));
+      if (existing) { report[existing.relation === relation ? 'existing' : 'conflicts']++; continue; }
+      if (fold(category) === fold(term) || taxonomy.length >= 128) { report.conflicts++; continue; }
+      if (apply) { taxonomy = changeTaxonomy(db, dest, { type: 'taxonomy-add', mapping: record.mapping }); report.added++; }
+      else taxonomy.push({ id: randomUUID(), ...record.mapping }); // count conflicts within a preview too
+      continue;
+    }
+    if (record.kind === 'trials') {
+      const historical = record.record, importedFrom = historical.importedFrom ?? historical.id;
+      allowed?.(path.join(dest, historical.source.relativePath));
+      const id = trialId(dest, importedFrom);
+      if (db.prepare('SELECT 1 FROM actor_trials WHERE root=? AND (id=? OR id=?)').get(dest, id, historical.id)) { report.existing++; continue; }
+      if (apply) {
+        const source = historical.source;
+        const transferred = ActorTrialRecordSchema.parse({ ...historical, id, importedFrom });
+        db.prepare('INSERT OR IGNORE INTO actor_trials(id,root,source_key,record) VALUES(?,?,?,?)')
+          .run(id, dest, JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.libraryItemName]), JSON.stringify(transferred));
+        report.added++;
+      }
+      continue;
+    }
+    // Only a content-confirmed pair is rebound. The package retains an
+    // unresolved relation for an explicit retry when its original files arrive.
+    if (record.kind === 'links' ? !isArsenalMaterialPair(record.source.relativePath, record.target.relativePath) || !!record.target.archiveEntry :
+      record.source.relativePath === record.target.relativePath || !identifyLibrarySource(record.source.relativePath).kind ||
+        !identifyLibrarySource(record.target.relativePath).kind) {
+      report.conflicts++; continue;
+    }
+    const a = await pin(record.source, record.sourceDigest);
+    const b = await pin(record.target, record.targetDigest);
+    check();
+    if (!a || !b || ![a, b].every(pin => matchesSelectedSourceSync(pin.file, pin.pin))) { report.pending++; continue; }
+    allowed?.(a.file); allowed?.(b.file);
+    const source = materialIdentityKey(a.item), target = materialIdentityKey(b.item);
+    if (record.kind === 'links') {
+      // Even an identical pair can have a new metadata version after a move.
+      // Preserve any prior destination decision; do not silently resurrect
+      // earlier imported notes as the new active record.
+      const args = [dest, source, target, record.sourceDigest, record.targetDigest] as const;
+      if (db.prepare('SELECT 1 FROM material_links WHERE root=? AND source=? AND companion=? AND source_digest=? AND companion_digest=?').get(...args)) { report.existing++; continue; }
+      if (db.prepare("SELECT 1 FROM material_links WHERE root=? AND source_digest=? AND companion_digest=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(companion,'$[0]')=? AND json_extract(companion,'$[2]') IS ?")
+        .get(dest, record.sourceDigest, record.targetDigest, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
+        report.conflicts++; continue;
+      }
+      if (apply) {
+        db.prepare('INSERT OR IGNORE INTO material_links(root,source,companion,source_digest,companion_digest,detached,notes) VALUES(?,?,?,?,?,?,?)')
+          .run(...args, record.detached ? 1 : 0, JSON.stringify(record.notes));
+        report.added++;
+      }
+    } else {
+      const evidence = JSON.stringify({ reason: record.reason });
+      const args = [dest, source, record.sourceDigest, target, record.targetDigest, 'suggestion', evidence] as const;
+      if (db.prepare('SELECT 1 FROM material_related WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin=? AND evidence=?').get(...args)) { report.existing++; continue; }
+      if (db.prepare("SELECT 1 FROM material_related WHERE root=? AND source_digest=? AND target_digest=? AND origin='suggestion' AND json_extract(evidence,'$.reason')=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(target,'$[0]')=? AND json_extract(target,'$[2]') IS ?")
+        .get(dest, record.sourceDigest, record.targetDigest, record.reason, a.item.relativePath, a.item.archiveEntry ?? null, b.item.relativePath, b.item.archiveEntry ?? null)) {
+        // A metadata-only change must not resurrect a previously rejected
+        // suggestion. Preserve the older local decision and request review.
+        report.conflicts++; continue;
+      }
+      if (Number(db.prepare('SELECT count(*) AS n FROM material_related WHERE root=? AND source=? AND source_digest=?').get(dest, source, record.sourceDigest)?.n) >= 48) { report.conflicts++; continue; }
+      if (apply) {
+        db.prepare('INSERT OR IGNORE INTO material_related(id,root,source,source_digest,target,target_digest,origin,evidence,rejected) VALUES(?,?,?,?,?,?,?,?,?)')
+          .run(randomUUID(), ...args, record.rejected ? 1 : 0);
+        report.added++;
+      }
+    }
+  }
+}

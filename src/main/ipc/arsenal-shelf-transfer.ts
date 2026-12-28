@@ -3,13 +3,14 @@ import path from 'node:path';
 import { lstatSync, realpathSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArsenalTransfer } from '../../shared/desktop-automation-api';
-import type { ArsenalCard, ArsenalTransferReport } from '../../shared/fla-library-api';
+import { ArsenalCardSchema, type ArsenalCard, type ArsenalTransferReport } from '../../shared/fla-library-api';
 import { backupShelf, restoreShelf, sample, shelfSnapshotVersion } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
-import { actorIdentityKey, actorTargetKey, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
+import { actorHistory, actorIdentityKey, actorTargetKey, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
 import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, type PortableKnowledge } from './arsenal-shelf-knowledge';
 import { identifyLibrarySource } from './desktop-automation-library-index';
 
 export type ShelfTransferAuthorization = (file: string, covers?: boolean, subtree?: boolean) => void;
@@ -81,6 +82,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
     throw new ShelfNotice('迁移或恢复须同时核对来源和目标版本，请重新预览。');
   const report: ArsenalTransferReport = { total: 0, matched: 0, added: 0, existing: 0, missing: 0, changed: 0,
     conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 0, samples: [], detached: 0, damaged: 0 };
+  if (action.includeKnowledge) report.knowledge = knowledgeReport();
   const sourceCovers = action.type !== 'restore';
   let canonical = directory, destCanonical = action.type === 'relocate' ? action.destination : directory;
   let checkDestination: (() => void) | undefined;
@@ -109,23 +111,25 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   }
   if (action.type === 'restore') {
     const dest = destCanonical;
-    return restoreShelf(action, report, signal, (items, filters, checkSource) => copyShelf(db, dest, items, filters, action, signal, report, () => { check(); checkSource(); }, authorize),
+    return restoreShelf(action, report, signal, (items, filters, checkSource, knowledge) => copyShelf(db, dest, items, filters, knowledge, action, signal, report, () => { check(); checkSource(); }, authorize),
       authorize && ((file, covers) => { check(); authorize(file, covers); }));
   }
-  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }));
+  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }), action.includeKnowledge);
+  const knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
+  if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
-  if (action.type === 'backup') return backupShelf(records, action, report, signal,
+  if (action.type === 'backup') return backupShelf(records, knowledge, action, report, signal,
     authorize && ((file, covers) => { check(); authorize(file, covers); }));
-  report.sourceVersion = shelfSnapshotVersion(records, signal);
+  report.sourceVersion = shelfSnapshotVersion(records, signal, knowledge);
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
     throw new ShelfNotice('选集已变化，请重新预览。');
   check();
-  await copyShelf(db, destCanonical, records.items, records.filters, action, signal, report, check, authorize);
+  await copyShelf(db, destCanonical, records.items, records.filters, knowledge, action, signal, report, check, authorize);
   return report;
 }
 
 async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
-  filters: ShelfRecords['filters'], action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
+  filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
   check: () => void, authorize?: ShelfTransferAuthorization) {
   const offset = action.issueOffset ?? 0;
   let problems = 0;
@@ -144,12 +148,14 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     typeof file !== 'string' && !file.sourceVersion.startsWith('xfl:') && matchesSelectedSourceSync(path.resolve(dest, relativePath),
       file.sourceVersion.startsWith('zip:') ? outerZipVersion(file.sourceVersion) : file.sourceVersion, file.source);
   const authorizeTarget = authorize && ((file: string) => { check(); authorize(file); });
-  const existing = db.prepare('SELECT 1 FROM choices WHERE root=? AND identity=?');
+  const existing = db.prepare('SELECT id,card,actor_history FROM choices WHERE root=? AND identity=?');
+  const fillHistory = db.prepare('UPDATE choices SET actor_history=? WHERE root=? AND id=? AND actor_history IS ? AND card=?');
   const otherActor = db.prepare("SELECT 1 FROM choices WHERE " + sameActorSource + " AND json_extract(card,'$.actor') IS NOT ? LIMIT 1");
-  const insert = db.prepare('INSERT OR IGNORE INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
+  const insert = db.prepare('INSERT OR IGNORE INTO choices(id,root,identity,card,image,actor_history) VALUES(?,?,?,?,?,?)');
   for await (const item of items) {
     check();
-    const { card, digest } = item;
+    const { card, digest, history } = item;
+    if (history && report.knowledge) report.knowledge.actorHistory++;
     sample(report, card, report.total++, action.sampleOffset);
     const { relativePath, archiveEntry, libraryItemName, sourceTimelineIndex } = card.candidate;
     const key = JSON.stringify([relativePath, archiveEntry]);
@@ -172,7 +178,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
       // A backup may be the only copy of the artwork notes. Keep these
       // browsable without treating its metadata or cover as a live source.
       issue(card, typeof file === 'string' ? file : 'changed');
-      if (action.type !== 'restore') continue;
+      if (action.type !== 'restore') { if (history && report.knowledge) report.knowledge.pending++; continue; }
       candidate = { relativePath, archiveEntry, libraryItemName, sourceTimelineIndex,
         sourceVersion: 'shelf:' + card.candidate.code, code: card.candidate.code };
     } else {
@@ -181,21 +187,42 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     }
     const identity = keyFor(candidate, card.frameIndex, digest);
     check();
-    if (existing.get(dest, identity)) { report.existing++; continue; }
+    const present = existing.get(dest, identity);
+    if (present) {
+      report.existing++;
+      if (history && report.knowledge) {
+        const local = ArsenalCardSchema.parse(JSON.parse(String(present.card)));
+        const localHistory = actorHistory(present.actor_history);
+        if ((local.actor ?? null) !== (card.actor ?? null)) report.knowledge.conflicts++;
+        else if (JSON.stringify(localHistory) === JSON.stringify(history)) report.knowledge.existing++;
+        else if (localHistory.entries.length || localHistory.omitted) report.knowledge.conflicts++;
+        else if (action.apply) {
+          // A previous cards-only restore may be supplemented. The matched
+          // card's identity and current manual label are unchanged, and a
+          // local correction history is never overwritten.
+          if (fillHistory.run(JSON.stringify(history), dest, present.id!, present.actor_history ?? null, present.card!).changes)
+            report.knowledge.added++;
+          else report.knowledge.conflicts++;
+        }
+      }
+      continue;
+    }
     if (existing.get(dest, keyFor(candidate, card.frameIndex)) ||
         otherActor.get(dest, actorTargetKey(candidate), actorIdentityKey({ ...card, candidate }, identity), card.actor ?? null)) {
       issue(card, 'conflicts');
+      if (history && report.knowledge) report.knowledge.conflicts++;
       continue;
     }
     if (action.apply) {
       check();
       const image = item.cover();
-      if (!image) { issue(card, 'conflicts'); continue; }
+      if (!image) { issue(card, 'conflicts'); if (history && report.knowledge) report.knowledge.conflicts++; continue; }
       check();
-      if (!detached && !current(file, relativePath)) { issue(card, 'unverified'); continue; }
+      if (!detached && !current(file, relativePath)) { issue(card, 'unverified'); if (history && report.knowledge) report.knowledge.pending++; continue; }
       const moved = { ...card, id: randomUUID(), candidate };
-      if (!insert.run(moved.id, dest, identity, JSON.stringify(moved), image).changes) { issue(card, 'conflicts'); continue; }
+      if (!insert.run(moved.id, dest, identity, JSON.stringify(moved), image, history && report.knowledge ? JSON.stringify(history) : null).changes) { issue(card, 'conflicts'); if (history && report.knowledge) report.knowledge.conflicts++; continue; }
       report.added++;
+      if (history && report.knowledge) report.knowledge.added++;
     }
     if (detached) report.detached++;
     else report.matched++;
@@ -209,5 +236,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     if (action.apply) addFilter.run(randomUUID(), dest, filter.group, filter.query);
     report.filters++;
   }
+  check();
+  if (report.knowledge) await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, signal, check, authorizeTarget);
   check();
 }

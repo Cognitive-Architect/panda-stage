@@ -168,6 +168,7 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       expect(transfer.mock.calls[0]![1].apply).toBeFalsy();
       const confirmed = { ...request, plan: response.plan, apply: true };
       await expect(handle(event, { ...confirmed, mode: 'restore' })).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...confirmed, includeKnowledge: true })).resolves.toMatchObject({ status: 'error' });
       const selectedId = 'f1000000-0000-4000-8000-000000000002';
       await expect(handle(event, { ...confirmed, ids: [selectedId] })).resolves.toMatchObject({ status: 'error' });
       expect(transfer).toHaveBeenCalledTimes(1);

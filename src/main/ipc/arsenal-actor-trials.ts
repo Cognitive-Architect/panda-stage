@@ -69,7 +69,7 @@ export async function runActorTrials(db: DatabaseSync, directory: string, action
   const digest = pin && !pin.reason && pin.kind === 'fla' &&
     matchesSelectedSourceSync(requested, selectedSourceVersion(pin.before), pin.source)
     ? splitSelectedSourceVersion(pin.selectedVersion).digest : undefined;
-  const isCurrent = (row: ActorTrialRecord) => !!digest && row.source.sourceVersion === source.sourceVersion && row.sourceDigest === digest;
+  const isCurrent = (row: ActorTrialRecord) => !row.importedFrom && !!digest && row.source.sourceVersion === source.sourceVersion && row.sourceDigest === digest;
   if (action.type === 'actor-trial-feedback') {
     const row = db.prepare('SELECT record FROM actor_trials WHERE root=? AND source_key=? AND id=?').get(root, key(source), action.id);
     const record = row && ActorTrialRecordSchema.parse(JSON.parse(String(row.record)));

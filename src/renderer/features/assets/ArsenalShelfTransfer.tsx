@@ -5,7 +5,7 @@ import { Button, IconButton } from '../../ui';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
 type Mode = Request['mode'];
-type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode; ids: string[] };
+type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode; ids: string[]; includeKnowledge: boolean };
 const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
 const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
 const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
@@ -20,6 +20,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const [done, setDone] = useState(false);
   const [needsPreview, setNeedsPreview] = useState(false);
   const [chosen, setChosen] = useState<string[]>([]);
+  const [includeKnowledge, setIncludeKnowledge] = useState(false);
   const [offset, setOffset] = useState(0);
   const [issue, setIssue] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -27,20 +28,20 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const [cache, setCache] = useState<Extract<ResourceLibraryNativeResponse, { status: 'arsenal-cache' }>>();
   const report = current?.report;
   const total = report ? Math.max(0, report.total - (current?.mode === 'restore' && current.ids.length ? 0 : report.damaged)) : 0;
-  const previewReady = !!current && !needsPreview && sameSelection(current.ids, chosen);
+  const previewReady = !!current && !needsPreview && sameSelection(current.ids, chosen) && current.includeKnowledge === includeKnowledge;
 
   async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? []) {
     setBusy(true);
     setError('');
     try {
       const reply = await window.pandaStage.projectResourceImport.library!({
-        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset,
+        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, ...(includeKnowledge ? { includeKnowledge } : {}),
         ...(ids.length ? { ids } : {}),
       });
       if (reply.status === 'error') throw Error(reply.message);
       if (reply.status !== 'shelf-transfer') { if (current) setNeedsPreview(true); return; }
       setNeedsPreview(false);
-      setCurrent({ ...reply, mode, ids: [...ids] });
+      setCurrent({ ...reply, mode, ids: [...ids], includeKnowledge });
       setOffset(sampleOffset);
       setIssue(issueOffset);
       setDone(apply);
@@ -61,7 +62,10 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
     finally { setBusy(false); }
   }
 
-  const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing > 0);
+  const knowledge = report?.knowledge;
+  const knowledgeCount = knowledge ? knowledge.actorHistory + knowledge.taxonomy + knowledge.links + knowledge.trials + knowledge.suggestions : 0;
+  const actionableKnowledge = knowledgeCount - (knowledge?.pending ?? 0) - (knowledge?.conflicts ?? 0);
+  const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing + (knowledge?.added ?? 0) + (knowledge?.existing ?? 0) > 0);
   return <div className="arsenal-transfer" onKeyDown={event => {
     if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
   }}>
@@ -69,6 +73,10 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       <IconButton icon={<ArrowLeft size={16} />} aria-label="返回选集" title="返回选集" variant="secondary" disabled={busy} onClick={onClose} />
       <strong>{current ? current.label : '备份与迁移'}</strong>
     </div>
+    {!done && <label title="只附带选中卡片的修正记录；全部选集另含词表、已核对的配套关系与历史试演。">
+      <input type="checkbox" aria-label="附带辅助知识" checked={includeKnowledge} disabled={busy} onChange={event => setIncludeKnowledge(event.target.checked)} />
+      附带辅助知识
+    </label>}
     {!current ? <div className="arsenal-transfer-tools">
       <Button variant="secondary" disabled={busy} onClick={() => void request('backup')}><Save size={16} />备份选集</Button>
       {!offline && <Button variant="secondary" disabled={busy} onClick={() => void request('restore')}><ArchiveRestore size={16} />恢复选集</Button>}
@@ -85,6 +93,14 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         {current.mode === 'relocate' && !done && <span>可迁 {report.matched}</span>}
         {current.mode !== 'relocate' && !done && <span>不含原件</span>}
       </div>
+      {!knowledge && <span>仅选集、小图与筛选；未附辅助知识。</span>}
+      {knowledge && <details open>
+        <summary>辅助知识 · {knowledgeCount} 条</summary>
+        <div>演员修正 {knowledge.actorHistory} · 词表 {knowledge.taxonomy} · 关联 {knowledge.links + knowledge.suggestions} · 历史试演 {knowledge.trials}</div>
+        <div>已处理 {knowledge.added} · 保留本机 {knowledge.existing} · 待原件 {knowledge.pending} · 冲突 {knowledge.conflicts} · 损坏 {knowledge.damaged}</div>
+        {current.ids.length > 0 && <span>所选范围仅附演员修正。</span>}
+        <span>不含原件、缓存、助手授权、作品绑定、已入镜凭证、作者声明摘录或能力档案。</span>
+      </details>}
       {!!report.issues.length && <details open={done}>
         <summary>未连原件 · {report.changed + report.missing + report.conflicts + report.unverified}</summary>
         {report.issues.map(row => <div className="arsenal-transfer-issue" key={row.id}
@@ -116,7 +132,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
           {!previewReady ? <Button disabled={busy} onClick={() => void request(current.mode, false, 0, 0, chosen)}>
             {needsPreview && sameSelection(current.ids, chosen) ? '重新预览' : chosen.length ? '预览所选 ' + chosen.length + ' 项' : '预览全部'}
           </Button> : <Button disabled={busy || !(report.matched + report.filters + report.detached +
-            (current.mode === 'relocate' ? report.existing : 0))} onClick={() => void request(current.mode, true, 0, 0, chosen)}>
+            (current.mode === 'relocate' ? report.existing : 0) + actionableKnowledge)} onClick={() => void request(current.mode, true, 0, 0, chosen)}>
             {labels[current.mode] + (chosen.length ? ' ' + chosen.length + ' 项' : '全部')}
           </Button>}
           {!!current.ids.length && <Button variant="secondary" disabled={busy} onClick={() => {

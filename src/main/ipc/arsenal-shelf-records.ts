@@ -67,27 +67,28 @@ export function savedDigest(card: ArsenalCard, identity: string) {
   return digest && keyFor(card.candidate, card.frameIndex, digest) === identity ? digest : undefined;
 }
 
-export type ShelfRecord = { card: ArsenalCard; digest?: string; cover(): Uint8Array | undefined };
-export type ShelfRecords = { items: ShelfRecord[]; filters: Pick<ArsenalFilter, 'group' | 'query'>[] };
+export type ShelfRecord = { card: ArsenalCard; digest?: string; history?: ReturnType<typeof actorHistory>; cover(): Uint8Array | undefined };
+export type ShelfRecords = { root: string; items: ShelfRecord[]; filters: Pick<ArsenalFilter, 'group' | 'query'>[] };
 
 // Snapshot user decisions only. Read a cover just before inserting or exporting
 // that row, checking it hasn't changed while another file was being checked.
-export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[], authorize?: (root: string) => void): Promise<ShelfRecords> {
+export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[], authorize?: (root: string) => void, includeKnowledge = false): Promise<ShelfRecords> {
   if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
   authorize?.(directory);
   const root = await openLibraryRoot(directory).catch(() => path.resolve(directory));
   authorize?.(root);
-  const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?');
-  const rows = db.prepare('SELECT id,card,identity FROM choices WHERE root=?' +
+  const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?' + (includeKnowledge ? ' AND actor_history IS ?' : ''));
+  const rows = db.prepare('SELECT id,card,identity' + (includeKnowledge ? ',actor_history' : '') + ' FROM choices WHERE root=?' +
     (ids ? ' AND id IN (SELECT value FROM json_each(?))' : '') + ' ORDER BY rowid').all(root, ...(ids ? [JSON.stringify(ids)] : []));
   const filters = ids ? [] : db.prepare('SELECT category,query FROM saved_filters WHERE root=? ORDER BY rowid').all(root)
     .map(r => ({ group: r.category as ArsenalFilter['group'], query: String(r.query) }));
-  if (!rows.length && !filters.length) throw new ShelfNotice('原目录没有可迁移的选集。');
-  return { filters, items: rows.map(r => {
+  if (!rows.length && !filters.length && !includeKnowledge) throw new ShelfNotice('原目录没有可迁移的选集。');
+  return { root, filters, items: rows.map(r => {
     const card = ArsenalCardSchema.parse(JSON.parse(String(r.card)));
-    return { card, digest: savedDigest(card, String(r.identity)), cover() {
+    const history = includeKnowledge ? actorHistory(r.actor_history) : undefined;
+    return { card, digest: savedDigest(card, String(r.identity)), ...(history && (history.entries.length || history.omitted) ? { history } : {}), cover() {
       authorize?.(root);
-      const bytes = image.get(root, r.id!, r.card!, r.identity!)?.image;
+      const bytes = image.get(root, r.id!, r.card!, r.identity!, ...(includeKnowledge ? [r.actor_history ?? null] : []))?.image;
       return bytes instanceof Uint8Array ? bytes : undefined;
     } };
   }) };

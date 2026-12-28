@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { crc32 } from 'node:zlib';
+import { mkdir, mkdtemp, lstat, readdir, readFile, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { libraryTargetCode } from '../../src/main/ipc/desktop-automation-library';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 import { HashService } from '../../src/main/services/HashService';
 import { expandedXflVersion, readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
 import * as windowsVolume from '../../src/main/services/windows-volume';
@@ -564,5 +566,173 @@ it('uses the exact source digest and symbol for actor conflicts even after file 
     await writeFile(file, 'different actor');
     expect(await shelf.transfer(root, { ...transfer, ids: [other] })).toMatchObject({ added: 1, conflicts: 0 });
     expect((await list()).items).toMatchObject([{ actor: '另一个演员', frameIndex: 1 }, { actor: '甲', frameIndex: 0 }]);
+  } finally { await close(); }
+});
+
+it('optionally migrates scoped actor corrections, taxonomy, comparisons and historical trials without overwriting local edits', async () => {
+  const source = await fixture(), next = await fixture();
+  const { root, profile, shelf } = source;
+  const name = '演员.fla', image = '演员.png', bytes = 'real actor bytes', illustration = 'real reference bytes';
+  const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+  const identity = async (directory: string, relativePath: string) => ({
+    relativePath, sourceVersion: selectedSourceVersion(await lstat(path.join(directory, relativePath), { bigint: true })),
+  });
+  try {
+    const id = await source.keep(name, bytes);
+    await shelf.run(root, { type: 'edit', id, change: { actor: '导演演员' }, actorReason: '人工核对' }, 'director');
+    await shelf.run(root, { type: 'taxonomy-add', mapping: { category: '演员', term: '角色', relation: 'synonym' } }, 'director');
+    await writeFile(path.join(root, image), illustration);
+    const actor = await identity(root, name), companion = await identity(root, image);
+    const note = { type: 'material-note', source: actor, companion, jobId: randomUUID(), previewId: randomUUID(),
+      companionDigest: sha(illustration), text: '实际配图差异' } as const;
+    await shelf.run(root, note, 'director', () => ({ sourcePath: path.join(root, name), sourceVersion: actor.sourceVersion,
+      sourceDigest: sha(bytes), archiveEntry: undefined, libraryItemName: '过客/问路', frameIndex: 0, frameCount: 3, code: '11112222', originalSize: { width: 1, height: 1 }, pngBase64: png }));
+    await shelf.run(root, { type: 'material-detach', source: actor, companion }, 'director');
+    await shelf.run(root, { type: 'material-related-add', anchor: actor, target: companion, origin: { kind: 'suggestion', reason: '试试配图' } }, 'director');
+    const anchor = { ...actor, libraryItemName: '过客/问路' };
+    expect(await shelf.recordActorTrial(root, {
+      sourcePath: path.join(root, name), sourceVersion: actor.sourceVersion, sourceDigest: sha(bytes), libraryItemName: anchor.libraryItemName,
+    }, { jobId: randomUUID(), previewId: randomUUID(), sequenceId: randomUUID(), range: { startFrameIndex: 0, endFrameIndex: 1 },
+      outcome: 'rendered', fps: 24 }, new AbortController().signal)).toBe(true);
+    const sourceTrials = await shelf.run(root, { type: 'actor-trials', anchor }, 'director');
+    if (sourceTrials.kind !== 'actor-trials') throw Error('missing trial');
+    await shelf.run(root, { type: 'actor-trial-feedback', anchor, id: sourceTrials.items[0]!.id, note: '导演试听历史' }, 'director');
+    const file = path.join(profile, 'knowledge.arsenal');
+    const backup = { type: 'backup', file } as const;
+    const ordinary = await shelf.transfer(root, backup);
+    expect(ordinary.knowledge).toBeUndefined();
+    const selected = await shelf.transfer(root, { ...backup, includeKnowledge: true, ids: [id] });
+    expect(selected.knowledge).toMatchObject({ actorHistory: 1, taxonomy: 0, links: 0, trials: 0, suggestions: 0 });
+    const preview = await shelf.transfer(root, { ...backup, includeKnowledge: true });
+    expect(preview.knowledge).toMatchObject({ actorHistory: 1, taxonomy: 1, links: 1, trials: 1, suggestions: 1, added: 0 });
+    expect(preview.bytes).toBeGreaterThan(ordinary.bytes);
+    await shelf.setAgentPreview(root, false);
+    await expect(shelf.transfer(root, { ...backup, includeKnowledge: true }, undefined, 'agent')).rejects.toThrow(/权限/u);
+    await shelf.setAgentPreview(root, true);
+    await shelf.transfer(root, { ...backup, includeKnowledge: true, apply: true, expectedSourceVersion: preview.sourceVersion });
+    const content = await readFile(file, 'utf8');
+    expect(content).not.toContain(root);
+    expect(content).not.toContain(bytes);
+    expect(Buffer.byteLength(content)).toBe(preview.bytes);
+    const restore = { type: 'restore', file, includeKnowledge: true } as const;
+    // An earlier ordinary restore can be supplemented with missing history
+    // without changing the destination's own note or actor correction.
+    const plain = path.join(next.profile, 'plain'), corrected = path.join(next.profile, 'corrected');
+    for (const directory of [plain, corrected]) {
+      await mkdir(directory);
+      await next.shelf.transfer(directory, { type: 'restore', file, apply: true });
+    }
+    const [plainCard] = (await next.list(plain)).items;
+    const [correctedCard] = (await next.list(corrected)).items;
+    await next.shelf.run(plain, { type: 'edit', id: plainCard!.id, change: { note: '本机先整理' } }, 'director');
+    await next.shelf.run(corrected, { type: 'edit', id: correctedCard!.id, change: { actor: '新的演员' } }, 'director');
+    expect(await next.shelf.transfer(plain, { ...restore, apply: true })).toMatchObject({ existing: 1, knowledge: { added: 3, conflicts: 0 } });
+    expect(await next.shelf.run(plain, { type: 'actor-impact', ids: [plainCard!.id], includeHistory: true }, 'director'))
+      .toMatchObject({ impact: [{ actorHistory: expect.arrayContaining([expect.objectContaining({ reason: '人工核对' })]) }] });
+    expect((await next.list(plain)).items).toMatchObject([{ id: plainCard!.id, actor: '导演演员', note: '本机先整理' }]);
+    expect(await next.shelf.transfer(corrected, { ...restore, apply: true })).toMatchObject({ existing: 1, knowledge: { added: 2, conflicts: 1 } });
+    expect(await next.shelf.run(corrected, { type: 'actor-impact', ids: [correctedCard!.id], includeHistory: true }, 'director'))
+      .toMatchObject({ impact: [{ actorHistory: [{ before: '导演演员', after: '新的演员' }] }] });
+    const before = await next.shelf.transfer(next.destination, restore);
+    expect(before.knowledge).toMatchObject({ actorHistory: 1, taxonomy: 1, trials: 1, pending: 2, added: 0 });
+    expect((await next.list()).items).toHaveLength(0);
+    const apply = { ...restore, apply: true, expectedSourceVersion: before.sourceVersion, expectedDestinationVersion: before.destinationVersion };
+    expect(await next.shelf.transfer(next.destination, apply)).toMatchObject({ added: 1, detached: 1,
+      knowledge: { added: 3, pending: 2 } });
+    const [newCard] = (await next.list()).items;
+    expect(newCard!.id).not.toBe(id);
+    expect(await next.shelf.run(next.destination, { type: 'actor-impact', ids: [newCard!.id], includeHistory: true }, 'director'))
+      .toMatchObject({ impact: [{ actorHistory: expect.arrayContaining([expect.objectContaining({ reason: '人工核对' })]) }] });
+    expect(await next.list()).toMatchObject({ taxonomy: [{ category: '演员', term: '角色', relation: 'synonym' }] });
+    expect(await next.shelf.run(next.destination, { type: 'actor-trials', anchor }, 'director')).toMatchObject({
+      items: [{ version: 'needs-recheck', importedFrom: sourceTrials.items[0]!.id, feedback: [{ note: '导演试听历史' }] }],
+    });
+    await next.shelf.run(next.destination, { type: 'edit', id: newCard!.id, change: { note: '本机修订' } }, 'director');
+    await writeFile(path.join(next.destination, name), bytes);
+    await writeFile(path.join(next.destination, image), illustration);
+    const newActor = await identity(next.destination, name), newCompanion = await identity(next.destination, image);
+    // Explicit retry resolves the pending pair against actual destination bytes.
+    expect(await next.shelf.transfer(next.destination, apply)).toMatchObject({ existing: 1, added: 0, knowledge: { added: 2, existing: 3, pending: 0 } });
+    expect(await next.shelf.run(next.destination, { type: 'material-links', anchor: newActor }, 'director'))
+      .toMatchObject({ materials: [expect.objectContaining({ detached: true, relativePath: image, comparisons: [{ text: '实际配图差异', target: { libraryItemName: '过客/问路', frameIndex: 0, frameCount: 3 } }] })] });
+    expect(await next.shelf.run(next.destination, { type: 'material-related', anchor: newActor }, 'director'))
+      .toMatchObject({ items: [expect.objectContaining({ origin: 'suggestion', reason: '试试配图', status: 'available' })] });
+    await next.shelf.run(next.destination, { type: 'material-attach', source: newActor, companion: newCompanion }, 'director');
+    await expect(next.shelf.transfer(next.destination, apply)).resolves.toMatchObject({ added: 0, knowledge: { added: 0, existing: 5 } });
+    expect(await next.shelf.run(next.destination, { type: 'material-links', anchor: newActor }, 'director'))
+      .toMatchObject({ materials: [expect.objectContaining({ detached: false, relativePath: image })] });
+    expect((await next.list()).items).toMatchObject([{ id: newCard!.id, note: '本机修订' }]);
+    const relations = await next.shelf.run(next.destination, { type: 'material-related', anchor: newActor }, 'director');
+    if (relations.kind !== 'material-related') throw Error('missing suggestion');
+    await next.shelf.run(next.destination, { type: 'material-related-reject', anchor: newActor, id: relations.items[0]!.id, rejected: true }, 'director');
+    // A metadata-only refresh cannot recreate an active suggestion from the
+    // old package after the director explicitly rejected that same pair.
+    await utimes(path.join(next.destination, image), new Date(0), new Date(0));
+    expect(await next.shelf.transfer(next.destination, apply)).toMatchObject({ added: 0, knowledge: { added: 0, conflicts: 2 } });
+    expect(await next.shelf.run(next.destination, { type: 'material-related', anchor: newActor }, 'director'))
+      .toMatchObject({ items: [{ id: relations.items[0]!.id, status: 'rejected' }] });
+    // Imported trial cannot masquerade as a native current outcome even if
+    // the package is restored into its originating directory/version.
+    expect(await next.shelf.run(next.destination, { type: 'actor-trials', anchor: { ...newActor, libraryItemName: anchor.libraryItemName } }, 'director'))
+      .toMatchObject({ items: [{ version: 'needs-recheck' }] });
+    await next.shelf.transfer(root, { ...restore, apply: true });
+    expect(await next.shelf.run(root, { type: 'actor-trials', anchor }, 'director')).toMatchObject({ items: [{ version: 'needs-recheck' }] });
+    await shelf.transfer(root, { ...restore, apply: true });
+    expect(await shelf.run(root, { type: 'actor-trials', anchor }, 'director'))
+      .toMatchObject({ items: [{ id: sourceTrials.items[0]!.id, version: 'current' }] });
+  } finally { await next.close(); await source.close(); }
+});
+
+it('bounds standalone auxiliary knowledge and preserves valid cards when optional records are malformed', async () => {
+  const { root, destination, profile, shelf, keep, close, list } = await fixture();
+  try {
+    const cardId = await keep('A.fla', 'source A');
+    const file = path.join(profile, 'bounded.arsenal');
+    await shelf.transfer(root, { type: 'backup', file, includeKnowledge: true, apply: true });
+    const [oldHeader, oldCard] = (await readFile(file, 'utf8')).trimEnd().split('\n');
+    const line = (raw: object) => JSON.stringify({ ...raw, check: crc32(JSON.stringify(raw)) }) + '\n';
+    const header = JSON.parse(oldHeader!);
+    const { check: _ignored, ...card } = JSON.parse(oldCard!);
+    void _ignored;
+    const invalidHistory = { ...card, history: { entries: [{ invalid: true }], omitted: 0 } };
+    // A bad optional history and a demonstrably bad knowledge row are distinct
+    // from the usable card and valid cover. Ordinary restore ignores them.
+    const damagedKnowledge = JSON.stringify({ knowledge: { kind: 'taxonomy', mapping: { category: '甲', term: '乙', relation: 'related' } }, check: 0 }) + '\n';
+    await writeFile(file, JSON.stringify({ ...header, knowledgeCount: 1 }) + '\n' + line(invalidHistory) + damagedKnowledge);
+    expect(await shelf.transfer(destination, { type: 'restore', file, includeKnowledge: true }))
+      .toMatchObject({ total: 1, damaged: 0, detached: 1, knowledge: { damaged: 2 } });
+    const ordinary = await shelf.transfer(destination, { type: 'restore', file, apply: true });
+    expect(ordinary).toMatchObject({ total: 1, added: 1, damaged: 0 });
+    expect((await list()).items).toHaveLength(1);
+    expect((await list()).items[0]!.id).not.toBe(cardId);
+    const empty = path.join(profile, 'empty'); await mkdir(empty);
+    const knowledge = line({ knowledge: { kind: 'taxonomy', mapping: { category: '甲', term: '乙', relation: 'related' } } });
+    await writeFile(file, JSON.stringify({ format: 'panda-arsenal-shelf-v2', count: 0, filters: [], knowledgeCount: 4_097 }) + '\n');
+    await expect(shelf.transfer(empty, { type: 'restore', file, includeKnowledge: true, apply: true })).rejects.toThrow(/容量/u);
+    // A forged header count within range cannot bypass the actual line budget.
+    await writeFile(file, JSON.stringify({ format: 'panda-arsenal-shelf-v2', count: 0, filters: [], knowledgeCount: 4_096 }) + '\n' + knowledge.repeat(4_097));
+    await expect(shelf.transfer(empty, { type: 'restore', file, includeKnowledge: true, apply: true })).rejects.toThrow(/容量/u);
+    expect(await list(empty)).toMatchObject({ items: [], taxonomy: [] });
+
+    // The export-side SQLite owner also bounds the result before opening an
+    // output file. Seed a large existing trial history directly to model a
+    // large prior library without running thousands of native rehearsals.
+    const db = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+    const insert = db.prepare('INSERT INTO actor_trials(id,root,source_key,record) VALUES(?,?,?,?)');
+    db.exec('BEGIN');
+    try {
+      for (let i = 0; i < 4_097; i++) {
+        const id = randomUUID();
+        const record = { id, source: { relativePath: 'A.fla', libraryItemName: '过客/问路', sourceVersion: 'old' },
+          sourceDigest: 'a'.repeat(64), jobId: randomUUID(), previewId: randomUUID(), sequenceId: randomUUID(),
+          range: { startFrameIndex: 0, endFrameIndex: 1 }, recordedAt: i, outcome: 'rendered', feedback: [] };
+        insert.run(id, root, JSON.stringify(['A.fla', null, '过客/问路']), JSON.stringify(record));
+      }
+      db.exec('COMMIT');
+    } finally { db.close(); }
+    const enlarged = path.join(profile, 'too-many.arsenal');
+    await expect(shelf.transfer(root, { type: 'backup', file: enlarged, includeKnowledge: true, apply: true })).rejects.toThrow(/容量/u);
+    expect(await readdir(profile)).not.toContain('too-many.arsenal');
+    expect(await shelf.transfer(root, { type: 'backup', file: enlarged })).toMatchObject({ total: 1, matched: 1 });
   } finally { await close(); }
 });

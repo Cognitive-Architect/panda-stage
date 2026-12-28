@@ -228,7 +228,9 @@ it('restores selected cards only after a native preview and keeps unavailable fr
   const api = vi.fn(async req => {
     if (req.apply && !interrupted) { interrupted = true; return { status: 'error', message: '预览已变化' }; }
     if (req.apply) restored = true;
-    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, ...(req.ids?.length ? { total: 1, filters: 0, samples: report.samples.filter(item => req.ids.includes(item.id)) } : {}), added: restored ? 1 : 0 } };
+    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, ...(req.ids?.length ? { total: 1, filters: 0, samples: report.samples.filter(item => req.ids.includes(item.id)) } : {}), added: restored ? 1 : 0,
+      ...(req.includeKnowledge ? { knowledge: { actorHistory: 1, taxonomy: 0, links: 0, suggestions: 0, trials: 0, added: restored ? 1 : 0,
+        pending: 0, existing: 0, conflicts: 0, damaged: 0 } } : {}) } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
   const invoke: Invoke = vi.fn(async op => {
@@ -256,18 +258,22 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(restored).toBe(false);
     expect(el.textContent).toContain('港口.arsenal');
     expect(el.textContent).toContain('仅封面');
-    await act(async () => el.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复全部')).toBeUndefined();
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input[type=checkbox]')!.click());
     expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复 1 项')).toBeUndefined();
     await press('预览所选 1 项');
-    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id] }));
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id], includeKnowledge: true }));
     expect(restored).toBe(false);
+    expect(el.textContent).toContain('辅助知识 · 1 条');
+    expect(el.textContent).toContain('所选范围仅附演员修正');
     await press('恢复 1 项');
     expect(restored).toBe(false);
     expect(el.textContent).toContain('预览已变化');
     await press('重新预览');
-    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id] }));
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id], includeKnowledge: true }));
     await press('恢复 1 项');
-    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id] }));
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id], includeKnowledge: true }));
     await press('返回选集');
     const button = el.querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
     expect(button.getAttribute('draggable')).toBe('false');

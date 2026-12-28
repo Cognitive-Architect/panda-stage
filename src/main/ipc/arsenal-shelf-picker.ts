@@ -12,7 +12,7 @@ type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>
 type Plan = { mode: Request['mode']; libraryToken: string; id: string; location: string; copied: boolean;
   preview?: { idsKey: string; sourceVersion?: string; destinationVersion?: string }; destinationVersion?: string };
 
-const selectionKey = (ids?: string[]) => JSON.stringify(ids ? [...new Set(ids)].sort() : null);
+const selectionKey = (ids?: string[], knowledge = false) => JSON.stringify([ids ? [...new Set(ids)].sort() : null, knowledge]);
 
 // The renderer gets a label and a one-use plan, never the selected path.
 export function createShelfPicker(tools: ShelfTools) {
@@ -32,7 +32,7 @@ export function createShelfPicker(tools: ShelfTools) {
 
   async function start(window: BrowserWindow, directory: string, pick: () => Promise<string | null>,
     request: Request): Promise<ResourceLibraryNativeResponse> {
-    const { libraryToken, mode, ids, issueOffset, sampleOffset, apply } = request;
+    const { libraryToken, mode, ids, issueOffset, sampleOffset, apply, includeKnowledge } = request;
     if (pending) throw new ShelfNotice('正在处理选集，请稍候。');
     const controller = new AbortController();
     pending = controller;
@@ -47,14 +47,14 @@ export function createShelfPicker(tools: ShelfTools) {
         throw new ShelfNotice('请重新预览选集。');
       }
       const selected = current;
-      const idsKey = selectionKey(ids);
+      const idsKey = selectionKey(ids, includeKnowledge);
       const preview = selected.preview;
       if (apply && (!preview || preview.idsKey !== idsKey || !preview.sourceVersion || (mode !== 'backup' && !preview.destinationVersion)))
         throw new ShelfNotice('请先预览本次所选范围。');
       // A failed re-preview or interrupted valid apply cannot reuse authority
       // from the earlier preview. The user can preview the same native path.
       selected.preview = undefined;
-      const params = { ids, issueOffset, sampleOffset, apply, ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
+      const params = { ids, issueOffset, sampleOffset, apply, includeKnowledge, ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
       const report = await tools.transfer(directory, mode === 'relocate'
         ? { type: mode, destination: selected.location, ...params }
         : { type: mode, file: selected.location, ...params }, controller.signal);

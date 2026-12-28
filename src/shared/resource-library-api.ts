@@ -131,7 +131,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear']),
     budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional() }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
-    plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
+    plan: z.uuid().optional(), apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
   LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope, scope: MediaScope,
     videoFrames: VideoFramesImport.optional(), videoAudio: VideoAudioImport.optional() }),

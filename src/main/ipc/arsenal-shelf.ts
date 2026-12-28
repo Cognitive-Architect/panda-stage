@@ -551,7 +551,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   }
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal,
     source: 'agent' | 'director' = 'director') =>
-    transferShelf(database(), root, action, signal, source === 'agent' && action.apply
+    transferShelf(database(), root, action, signal, source === 'agent' && (action.apply || action.includeKnowledge)
       ? (file, covers, subtree) => {
         // Check the lexical and separately resolved canonical names supplied
         // by the transfer owner; never resolve a cloud leaf just for permission.

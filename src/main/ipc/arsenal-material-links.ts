@@ -32,6 +32,8 @@ function decodeMaterialIdentity(value: unknown) {
   return ArsenalMaterialIdentity.parse({ relativePath, sourceVersion, ...(archiveEntry ? { archiveEntry } : {}) });
 }
 
+export { identity as materialIdentityKey, decodeMaterialIdentity, paired as isArsenalMaterialPair };
+
 type Saved = { detached: boolean; comparisons: Comparison[] };
 function readStored(db: DatabaseSync, root: string, source: ArsenalMaterialFile, companion: ArsenalMaterialFile,
   sourceDigest: string, companionDigest: string): Saved {
