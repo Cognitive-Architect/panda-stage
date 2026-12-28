@@ -284,7 +284,7 @@ it('moves durable knowledge separately from disposable caches and refuses stale 
     await writeFile(original, bytes);
     const kept = await shelf.run(source, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
       sourcePath: original, libraryItemName: '角色', sourceVersion: 'old', code: 'ABCDEF12',
-      sourceDigest: createHash('sha256').update(bytes).digest('hex'), frameIndex: 0, frameCount: 1, pngBase64: png, originalSize: { width: 1, height: 1 },
+      sourceDigest: createHash('sha256').update(bytes).digest('hex'), frameIndex: 0, frameCount: 1, pngBase64: png, originalSize: { width: 1, height: 1 }, archiveEntry: undefined,
     }));
     if (kept.kind !== 'shelf') throw Error('Missing shelf');
     const id = kept.items[0]!.id;

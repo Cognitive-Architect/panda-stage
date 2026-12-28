@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { HashService } from '../../src/main/services/HashService';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopPartSource } from '../../src/renderer/shell/desktopAutomationPartSource';
@@ -4906,54 +4906,71 @@ it('relocates one source library’s actual published result while keeping exact
   const other = await realpath(await makeTempDir('arsenal-other-catalog-'));
   const profile = await realpath(await makeTempDir('arsenal-result-profile-'));
   const destination = await realpath(await makeTempDir('arsenal-result-target-'));
-  const service = new ProjectService();
-  const publication = { libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId };
-  let storage = await createArsenalStorage(profile);
-  let library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
-  const published = await library.publishCharacter(publication);
-  const independent = await library.publishCharacter({ ...publication, libraryDirectory: other });
-  const previous = await library.resolveVersion(catalog, published.entry.id, published.version.id);
-  const original = await readFile(path.join(previous.projectRoot, 'project.json'));
-  await storage.changeDurable('results', catalog, destination);
-  expect(storage.resultDirectory(catalog)).toBe(catalog);
-  storage = await createArsenalStorage(profile);
-  library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
-  const moved = storage.resultDirectory(catalog);
-  expect(path.dirname(moved)).toBe(destination);
-  expect(storage.resultDirectory(other)).toBe(other);
-  expect(await library.list(other)).toEqual([independent.entry]);
-  expect(await library.list(catalog)).toEqual([published.entry]);
-  const resolved = await library.resolveVersion(catalog, published.entry.id, published.version.id);
-  expect(resolved.projectRoot).toContain(moved);
-  expect(await readFile(path.join(resolved.projectRoot, 'project.json'))).toEqual(original);
-  const movedProject = (await service.openReadOnly(resolved.projectRoot)).project;
-  expect(movedProject.id).toBe(published.version.id);
   const windowsVolume = await import('../../src/main/services/windows-volume');
-  const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
-  const indexFile = path.join(moved, '.panda-resources', 'project.json');
-  const open = vi.spyOn(service, 'openReadOnly');
+  // These freshly-created local fixture roots contain only files written by
+  // this test. The Windows helper's separate native lifecycle tests cover
+  // provider observations; this case checks the real migration, published
+  // package bytes and exact application decisions across repeat probes.
+  const fixtureLocal = async (file: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    expect([catalog, destination].some(root => {
+      const relative = path.relative(root, file);
+      return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+    })).toBe(true);
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    return info && !info.isSymbolicLink() && (info.isFile() || info.isDirectory()) ? 'local' as const : 'unknown' as const;
+  };
+  const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(fixtureLocal);
   try {
-    locality.mockImplementation(async file => file === indexFile ? 'cloud-only' : 'local');
-    await expect(library.list(catalog)).rejects.toThrow('不可用');
+    const service = new ProjectService();
+    const publication = { libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId };
+    let storage = await createArsenalStorage(profile);
+    let library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
+    const published = await library.publishCharacter(publication);
+    const independent = await library.publishCharacter({ ...publication, libraryDirectory: other });
+    const previous = await library.resolveVersion(catalog, published.entry.id, published.version.id);
+    const original = await readFile(path.join(previous.projectRoot, 'project.json'));
+    await storage.changeDurable('results', catalog, destination);
+    expect(storage.resultDirectory(catalog)).toBe(catalog);
+    storage = await createArsenalStorage(profile);
+    library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
+    const moved = storage.resultDirectory(catalog);
+    expect(path.dirname(moved)).toBe(destination);
+    expect(locality).toHaveBeenCalledWith(path.join(catalog, '.panda-resources', 'project.json'));
+    expect(locality).toHaveBeenCalledWith(path.join(moved, '.panda-arsenal-data.json'));
+    expect(storage.resultDirectory(other)).toBe(other);
     expect(await library.list(other)).toEqual([independent.entry]);
-    locality.mockImplementation(async file => file === path.join(resolved.projectRoot, 'project.json') ? 'unknown' : 'local');
-    await expect(library.resolveVersion(catalog, published.entry.id, published.version.id)).rejects.toThrow('不可用');
-    expect(open).not.toHaveBeenCalled();
-    const asset = path.resolve(resolved.projectRoot, movedProject.assets[0]!.relativePath);
-    locality.mockImplementation(async file => file === asset ? 'cloud-only' : 'local');
-    await expect(library.resolveVersion(catalog, published.entry.id, published.version.id)).rejects.toThrow('不可用');
-    expect(locality).toHaveBeenCalledWith(asset);
-  } finally { locality.mockRestore(); open.mockRestore(); }
-  expect(await library.knownProjectRoots(published.entry.id)).toEqual([await realpath(sourceRoot)]);
-  await library.editEntry(catalog, published.entry.id, { name: '新位置成果', favorite: true });
-  const updated = await library.publishCharacter({ ...publication, entryId: published.entry.id });
-  expect(updated.entry.versions).toHaveLength(2);
-  expect(await new LocalResourceLibraryService(service).list(catalog)).toEqual([published.entry]);
-  await storage.change({ clear: true });
-  storage = await createArsenalStorage(profile);
-  library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
-  expect(await library.list(catalog)).toEqual([updated.entry]);
-  await rename(moved, moved + '-offline');
-  expect(storage.status(catalog)).toMatchObject({ resultDirectory: moved, resultUnavailable: true });
-  await expect(library.list(catalog)).rejects.toThrow('不可用');
+    expect(await library.list(catalog)).toEqual([published.entry]);
+    const resolved = await library.resolveVersion(catalog, published.entry.id, published.version.id);
+    expect(resolved.projectRoot).toContain(moved);
+    expect(await readFile(path.join(resolved.projectRoot, 'project.json'))).toEqual(original);
+    const movedProject = (await service.openReadOnly(resolved.projectRoot)).project;
+    expect(movedProject.id).toBe(published.version.id);
+    const indexFile = path.join(moved, '.panda-resources', 'project.json');
+    const open = vi.spyOn(service, 'openReadOnly');
+    try {
+      locality.mockImplementation(async file => file === indexFile ? 'cloud-only' : fixtureLocal(file));
+      await expect(library.list(catalog)).rejects.toThrow('不可用');
+      expect(await library.list(other)).toEqual([independent.entry]);
+      locality.mockImplementation(async file => file === path.join(resolved.projectRoot, 'project.json') ? 'unknown' : fixtureLocal(file));
+      await expect(library.resolveVersion(catalog, published.entry.id, published.version.id)).rejects.toThrow('不可用');
+      expect(open).not.toHaveBeenCalled();
+      const asset = path.resolve(resolved.projectRoot, movedProject.assets[0]!.relativePath);
+      locality.mockImplementation(async file => file === asset ? 'cloud-only' : fixtureLocal(file));
+      await expect(library.resolveVersion(catalog, published.entry.id, published.version.id)).rejects.toThrow('不可用');
+      expect(locality).toHaveBeenCalledWith(asset);
+    } finally { locality.mockImplementation(fixtureLocal); open.mockRestore(); }
+    expect(await library.knownProjectRoots(published.entry.id)).toEqual([await realpath(sourceRoot)]);
+    await library.editEntry(catalog, published.entry.id, { name: '新位置成果', favorite: true });
+    const updated = await library.publishCharacter({ ...publication, entryId: published.entry.id });
+    expect(updated.entry.versions).toHaveLength(2);
+    expect(await new LocalResourceLibraryService(service).list(catalog)).toEqual([published.entry]);
+    await storage.change({ clear: true });
+    storage = await createArsenalStorage(profile);
+    library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
+    expect(await library.list(catalog)).toEqual([updated.entry]);
+    await rename(moved, moved + '-offline');
+    expect(storage.status(catalog)).toMatchObject({ resultDirectory: moved, resultUnavailable: true });
+    await expect(library.list(catalog)).rejects.toThrow('不可用');
+  } finally { locality.mockRestore(); }
 });
