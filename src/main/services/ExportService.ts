@@ -977,6 +977,7 @@ export class ExportService {
           solidClear,
           media: ExportService.formalImageMedia(input.media),
           frames: [...schedule.frames()],
+          observationPngs: input.observationBatch?.pngs,
           encodeDirectPngBatch: this.renderer.encodeDirectPngBatch.bind(this.renderer),
           writeFrame: writePng,
           cleanupFrame: cleanupPng,
@@ -994,6 +995,7 @@ export class ExportService {
       let visualReuse: Awaited<ReturnType<typeof this.renderPngExportFrames>>['visualReuse'];
       let render: Awaited<ReturnType<typeof this.renderPngExportFrames>>['render'] | undefined;
       if (directPngResult?.status === 'completed') {
+        input.observationBatch?.onDirectComplete();
         record.completedFrames = record.totalFrames;
       } else {
         record.completedFrames = 0;

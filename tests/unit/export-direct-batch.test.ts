@@ -285,6 +285,33 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
     expect(written.size).toBe(0);
   });
 
+  it('renders only missing observation indices and publishes the original file order', async () => {
+    const frames = [0, 1, 2].map(frameIndex => ({
+      frameIndex, timeMs: frameIndex * 42, shotId: '11111111-1111-4111-8111-111111111111',
+      shotIndex: 0, shotStartMs: 0, shotLocalTimeMs: frameIndex * 42, fileName: String(frameIndex),
+    }));
+    const written = new Map<string, number>();
+    const sent: number[] = [];
+    const result = await runDirectPngSequenceBatch({
+      jobId: '00000000-0000-4000-8000-000000000020',
+      project: { shots: [] } as unknown as Project, cameraMode: 'static',
+      renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+      solidClear: true, media: [], frames,
+      observationPngs: new Map([[0, new Uint8Array([10])], [2, new Uint8Array([30])]]),
+      encodeDirectPngBatch: async req => {
+        sent.push(...req.frames.map(frame => frame.frameIndex));
+        return { requestId: '00000000-0000-4000-8000-000000000021', jobId: req.jobId, ok: true,
+          workerCount: 1, paintedFrames: 1, paintMs: 1, encodeMs: 1, frameIndices: [1], frameUniqueMap: [0],
+          uniquePngs: new Uint8Array(16).fill(20), uniquePngSizes: [16] };
+      },
+      writeFrame: async (name, bytes) => { written.set(name, bytes[0]!); },
+      signal: new AbortController().signal,
+    });
+    expect(sent).toEqual([1]);
+    expect(result).toMatchObject({ status: 'completed', paintedFrames: 1, totalFrames: 3 });
+    expect([...written.entries()]).toEqual([['0', 10], ['1', 20], ['2', 30]]);
+  });
+
   it('runs deduplicated parallel PNG sequence batch and reuses bytes across identical frames', async () => {
     const written = new Map<string, Uint8Array>();
     const pngA = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4, 5]);

@@ -1,4 +1,3 @@
-/// <reference lib="webworker" />
 import type { CameraView, Project, Shot } from '../domain';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
@@ -34,7 +33,12 @@ import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStage
 import { buildDirectFrameSignature } from '../renderer/stage/direct-painter/frameSignature';
 import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
 
-const workerScope = self as unknown as DedicatedWorkerGlobalScope;
+// Keep the worker message contract local. Importing it in a DOM test must
+// not change the types of Window event listeners in the entire application.
+const workerScope = self as unknown as {
+  onmessage: (event: MessageEvent<DirectBatchWorkerInMessage>) => void;
+  postMessage(message: DirectBatchWorkerOutMessage, transfer?: Transferable[]): void;
+};
 
 type AvcVideoEncoderConfig = VideoEncoderConfig & {
   avc?: { format: 'avc' | 'annexb' };
@@ -58,6 +62,7 @@ export interface DirectBatchWorkerInitMessage {
   readonly renderSettings: ExportRenderSettings;
   readonly dialogueSilence?: ExportEncodeVideoBatchRequest['dialogueSilence'];
   readonly solidClear?: boolean;
+  readonly retainIds?: readonly string[];
   readonly media: ReadonlyArray<{
     readonly assetId: string;
     readonly mimeType: string;
@@ -732,12 +737,14 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
       shotCache.clear();
       painter.clearCaches();
       const urls: Record<string, string> = {};
+      const retained = new Set(msg.retainIds);
+      for (const id of retained) urls[id] = 'direct://' + id;
       for (const m of msg.media) {
         urls[m.assetId] = `direct://${m.assetId}`;
       }
       currentAssetUrls = urls;
       currentViewport = computeDirectViewport(msg.project.width, msg.project.height, msg.renderSettings);
-      await painter.loadMediaEntries(msg.media);
+      await painter.loadMediaEntries(msg.media, retained);
       workerScope.postMessage({
         type: 'ready',
         jobId: msg.jobId,

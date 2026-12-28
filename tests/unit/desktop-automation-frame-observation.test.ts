@@ -49,6 +49,7 @@ async function fixture(run: (setup: {
   result(targetJobId?: string): Promise<Record<string, unknown>>;
   moveControl(x: number): void;
   reopenProject(): void;
+  replaceSnapshot(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
   waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound: boolean | number = false, readVisualEpoch?: () => string | undefined) {
@@ -141,7 +142,8 @@ async function fixture(run: (setup: {
     return current;
   };
   try {
-    await run({ request, root, observation, renders, nativeStarts, soundtrackMixes, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; }, readProject: () => project });
+    await run({ request, root, observation, renders, nativeStarts, soundtrackMixes, renderer, loads, releaseJob, result, moveControl, reopenProject: () => { instanceId++; },
+      replaceSnapshot: () => { project = structuredClone(project); }, readProject: () => project });
   } finally {
     // Never compete with a renderer that still owns the fixture directory,
     // including when an assertion fails before polling the terminal receipt.
@@ -194,6 +196,49 @@ describe('formal desktop frame observation', () => {
       expect(nativeStarts).toHaveBeenCalledTimes(mode === 'epoch' || mode === 'different-frame' || mode === 'unknown-epoch' ? 2 : 1);
       if (mode === 'share') expect(b.frames).toEqual(a.frames);
       if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
+    }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('publishes same-version observations separately and never serves stale pixels after replacement', async () => {
+    const base = buildProject();
+    const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const asset = { ...base.assets.find(row => row.id === IDS.assetBg)!, relativePath: 'assets/image.png',
+      sha256: createHash('sha256').update(png).digest('hex'), width: 2, height: 2 };
+    const original = base.shots[0]!;
+    const project = ProjectSchema.parse({ ...base, assets: [asset], characters: [], voiceProfiles: [], shots: [{
+      ...original, id: secondShotId, layers: [original.layers.find(layer => layer.source.kind === 'asset')!],
+      timelineEvents: [], dialogues: [], audioClips: [],
+    }] });
+    let epoch = 'renderer-1';
+    await fixture(async ({ observation, request, root, result, nativeStarts, replaceSnapshot }) => {
+      await mkdir(path.join(root, 'assets'));
+      const source = path.join(root, asset.relativePath);
+      await writeFile(source, png);
+      const sample = async () => {
+        const cmd = { ...request, layerIds: undefined, jobId: randomUUID() };
+        expect(observation.request(cmd, root).ok).toBe(true);
+        return await result(cmd.jobId) as { status: string; frames: { path: string; state: unknown }[] };
+      };
+      const first = await sample(), second = await sample();
+      expect(first.status).toBe('completed');
+      expect(second.status).toBe('completed');
+      expect(second.frames[0]!.path).not.toEqual(first.frames[0]!.path);
+      expect(second.frames[0]!.state).toEqual(first.frames[0]!.state);
+      expect(await readFile(second.frames[0]!.path)).toEqual(await readFile(first.frames[0]!.path));
+      expect(nativeStarts).toHaveBeenCalledTimes(1);
+      const more = { ...request, jobId: randomUUID(), layerIds: undefined,
+        samples: { kind: 'times' as const, timesMs: [42, 875] } };
+      expect(observation.request(more, root).ok).toBe(true);
+      expect(await result(more.jobId)).toMatchObject({ status: 'completed' });
+      expect(observation.observationTiming(more.jobId)).toMatchObject({ frozenInput: 'reused' });
+      epoch = 'renderer-2';
+      expect((await sample()).status).toBe('completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(3);
+      replaceSnapshot();
+      expect((await sample()).status).toBe('completed');
+      expect(nativeStarts).toHaveBeenCalledTimes(4);
+      await writeFile(source, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(77) }));
+      expect((await sample()).status).toBe('failed');
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
