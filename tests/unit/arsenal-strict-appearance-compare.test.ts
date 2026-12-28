@@ -22,7 +22,7 @@ vi.mock('../../src/renderer/shell/productPreviewImages', () => ({
   }),
 }));
 
-it.each(['timeline-hidden','camera-outside'] as const)('requires both exact formal frames before native adoption (%s), rejects stale draw receipts and errors', async firstFrame => {
+it.each(['timeline-hidden','camera-outside','mask-only'] as const)('requires both exact formal frames before native adoption (%s), rejects stale draw receipts and errors', async firstFrame => {
   const base = buildBoneFixture(2);
   let project = ProjectSchema.parse({ ...base.project, assets: base.project.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })) });
   const owner = project.characters.find(row => row.id === base.characterId)!;
@@ -45,6 +45,8 @@ it.each(['timeline-hidden','camera-outside'] as const)('requires both exact form
     shot.layers.find(row => row.id === placed.layer.id)!.visible = false;
     shot.timelineEvents.push({id:crypto.randomUUID(), type:'visibility', layerId:placed.layer.id,
       startMs:1000,endMs:1000,visible:true,switchClock:'frame'});
+  } else if (firstFrame === 'mask-only') {
+    shot.layers.find(row => row.id === placed.layer.id)!.maskTargets = [IDS.layerChar];
   } else {
     // The actor remains visible in the formal Timeline but is far outside the
     // actual camera's viewport until the next authored camera key.
@@ -88,6 +90,10 @@ it.each(['timeline-hidden','camera-outside'] as const)('requires both exact form
         expect(Math.abs(side.camera!.centerX-actor.x)).toBeGreaterThan(before.width*3);
       }
     }
+    if (firstFrame === 'mask-only') {
+      expect([left, right].map(side => side.evaluatedShot.layers.find(row => row.id === placed.layer.id)?.coverageMask?.role))
+        .toEqual(['mask-layer', 'mask-layer']);
+    }
     expect(confirm.disabled).toBe(true);
     act(() => left.onReady?.(stage));
     expect(confirm.disabled).toBe(true);
@@ -116,6 +122,14 @@ it.each(['timeline-hidden','camera-outside'] as const)('requires both exact form
     act(() => { left.onReady?.(stage); right.onReady?.(stage); });
     expect(confirm.disabled).toBe(true);
     act(() => { newLeft.onReady?.(stage); newRight.onReady?.(stage); });
+    if (firstFrame === 'mask-only') {
+      expect(confirm.disabled).toBe(true);
+      expect(dialog.textContent).toContain('目标演员可见帧');
+      act(() => confirm.click());
+      expect(apply).not.toHaveBeenCalled();
+      expect(store.history.getSnapshot().undoCount).toBe(0);
+      return;
+    }
     expect(confirm.disabled).toBe(false);
     act(() => newRight.onError?.(new Error('decode failed')));
     expect(confirm.disabled).toBe(true);

@@ -11,6 +11,7 @@ import { isBundledGenesisFace } from '../../../domain/services/genesis-face-art'
 import { evaluateFormalExportFrame } from '../../../export-renderer/evaluateExportShotAtTime';
 import { resolveLayerCameraTransform } from '../../../domain/shot-camera';
 import { resolveLayerVisualParts, visualHeadGroupRenderTransform, visualPartRenderTransform } from '../../../domain/selectors/visualParts';
+import { isDrawableStageLayer } from '../../../domain/selectors/coverageMaskGeometry';
 import { resolveVisualWorldMatrix } from '../../../domain/layout/layerAlignDistribute';
 import { konvaTransformToMatrix } from '../../../domain/services/StagePickService';
 import { affineRectViewportRelation, multiplyAffineMatrices } from '../../../shared/affine-matrix';
@@ -49,7 +50,7 @@ type FormalAppearanceSample = ReturnType<typeof formalAppearanceSample>;
 function targetEntersViewport(project: Project, shot: Shot | undefined, sample: FormalAppearanceSample | undefined, id: string) {
   if (!shot || !sample) return false;
   const layer = sample.evaluated.layers.find(row => row.id === id);
-  if (!layer?.visible || layer.opacity <= 0 || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return false;
+  if (!layer?.visible || !isDrawableStageLayer(layer) || layer.opacity <= 0 || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return false;
   try {
     const projection = resolveLayerCameraTransform(layer, sample.camera, project.width, project.height);
     if (!projection) return false;
