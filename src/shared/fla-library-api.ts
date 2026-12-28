@@ -300,6 +300,7 @@ export const ArsenalMaterialActionSchema = z.discriminatedUnion('type', [
     relatedUseId: z.uuid().optional() }).refine(row => arsenalDossierFields[row.category].includes(row.entry.field) &&
       (!row.relatedUseId || row.basis === 'trial-reported')),
   z.strictObject({ type: z.literal('material-related'), anchor: ArsenalMaterialIdentity }),
+  z.strictObject({ type: z.literal('material-related-discover'), anchor: ArsenalMaterialIdentity }),
   z.strictObject({ type: z.literal('material-related-target'), anchor: ArsenalMaterialIdentity, relativePath: FileIdentity.relativePath }),
   z.strictObject({ type: z.literal('material-related-add'), anchor: ArsenalMaterialIdentity, target: ArsenalMaterialIdentity, origin: RelatedOrigin }),
   z.strictObject({ type: z.literal('material-related-reject'), anchor: ArsenalMaterialIdentity, id: z.uuid(), rejected: z.boolean() }),

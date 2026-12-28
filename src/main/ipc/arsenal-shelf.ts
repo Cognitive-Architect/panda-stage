@@ -285,7 +285,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
         action.type === 'material-detach' || action.type === 'material-attach' ||
         action.type === 'material-author' || action.type === 'material-author-record' ||
-        action.type === 'material-related' || action.type === 'material-related-target' ||
+        action.type === 'material-related' || action.type === 'material-related-discover' || action.type === 'material-related-target' ||
         action.type === 'material-related-add' || action.type === 'material-related-reject' ||
         action.type === 'material-dossier' || action.type === 'material-dossier-record') {
       return runMaterialLinks(db, await openLibraryRoot(directory), ArsenalMaterialActionSchema.parse(action),

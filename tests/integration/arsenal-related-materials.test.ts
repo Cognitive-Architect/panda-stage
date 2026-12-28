@@ -26,7 +26,7 @@ it('keeps author evidence, rejected suggestions, and actual saved-shot direct me
   const audio = path.join(root, '街声.wav');
   const ffmpegPath = process.env.PANDA_TEST_FFMPEG ?? (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
   await promisify(execFile)(ffmpegPath, ['-loglevel','error','-f','lavfi','-i','anoisesrc=color=pink:duration=1:seed=3','-c:a','pcm_s16le',audio]);
-  const original = '清单：桌椅.png 内景.png\n<script>erase()</script>';
+  const original = '清单：桌椅.png 内景.png 街声.wav\n<script>erase()</script>';
   await writeFile(path.join(root, '酒楼.txt'), original);
   const identity = async (relativePath: string) => ({ relativePath,
     sourceVersion: selectedSourceVersion(await lstat(path.join(root, relativePath), { bigint: true })) });
@@ -61,7 +61,7 @@ it('keeps author evidence, rejected suggestions, and actual saved-shot direct me
     if (report.kind !== 'material-author') throw Error('Expected author report');
     const author = report.documents[0]!;
     const origin = { kind: 'author', document: { relativePath: author.relativePath, sourceVersion: author.sourceVersion },
-      documentDigest: author.sha256, quote: '清单：桌椅.png 内景.png' } as const;
+      documentDigest: author.sha256, quote: '清单：桌椅.png 内景.png 街声.wav' } as const;
     await expect(shelf.run(root, { type: 'material-related-add', anchor, target: other, origin }, 'agent')).rejects.toThrow(/明确/u);
     await shelf.run(root, { type: 'material-related-add', anchor, target: chair, origin }, 'director');
     await shelf.run(root, { type: 'material-related-add', anchor, target: interior, origin }, 'director');
@@ -107,6 +107,17 @@ it('keeps author evidence, rejected suggestions, and actual saved-shot direct me
       expect.objectContaining({ target: other, origin: 'suggestion', reason: '外观类似，待试' }),
       expect.objectContaining({ target: sound, origin: 'used', use: expect.objectContaining({ projectId: saved.id, shotId, sourceAssetId: imageAsset!.id, targetAssetId: audioAsset!.id }) }),
     ]));
+    await shelf.run(root, { type: 'material-related-add', anchor, target: sound, origin }, 'director');
+    await shelf.run(root, { type: 'material-related-add', anchor, target: sound, origin: { kind: 'suggestion', reason: '试试街声' } }, 'director');
+    const soundRows = async () => (await read()).items.filter(row => row.target.relativePath === sound.relativePath);
+    const soundAuthor = (await soundRows()).find(row => row.origin === 'author')!;
+    const soundSuggestion = (await soundRows()).find(row => row.origin === 'suggestion')!;
+    await shelf.run(root, { type: 'material-related-reject', anchor, id: soundAuthor.id, rejected: true }, 'director');
+    expect((await soundRows()).map(({ origin, status }) => [origin, status])).toEqual([['used','available'], ['author','rejected'], ['suggestion','rejected']]);
+    await shelf.run(root, { type: 'material-related-add', anchor, target: sound, origin: { kind: 'suggestion', reason: '仍然待试' } }, 'agent');
+    expect((await soundRows()).filter(row => row.origin !== 'used').every(row => row.status === 'rejected')).toBe(true);
+    await shelf.run(root, { type: 'material-related-reject', anchor, id: soundSuggestion.id, rejected: false }, 'director');
+    expect((await soundRows()).every(row => row.status === 'available')).toBe(true);
     const usedReceipt = reportAfter.items.find(row => row.origin === 'used')!;
     const dossier = { type: 'material-dossier-record', anchor, category: 'scene',
       entry: { field: 'usage', value: '街景共用原画与街声' }, basis: 'trial-reported',
@@ -140,4 +151,102 @@ it('keeps author evidence, rejected suggestions, and actual saved-shot direct me
     expect(await readFile(path.join(root, anchor.relativePath))).toEqual(await readFile(image));
     expect((await projectService.openReadOnly(doc.projectRoot)).project).toEqual(saved);
   } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
+}, 15000);
+
+it('discovers exact source-adjacent author companions from an anchor alone, without reading cloud/denied paths or repeating rejection', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-related-discovery-')));
+  const root = path.join(profile, 'library');
+  await mkdir(path.join(root, 'private'), { recursive: true });
+  await mkdir(path.join(root, '另一组'));
+  const image = 'tests/fixtures/fla-object-motion/animate-5.png';
+  for (const name of ['酒楼.png','桌椅.png','内景.png','另一组/内景.png','private/秘密.png','占位.png'])
+    await copyFile(image, path.join(root, name));
+  await writeFile(path.join(root, '街声.wav'), 'fixture audio bytes');
+  const original = '清单：桌椅.png 内景.png 街声.wav private/秘密.png 占位.png\n说明：另一组/内景.png\n<script>https://example.invalid/else.png</script>';
+  await writeFile(path.join(root, '酒楼.txt'), original);
+  const anchor = { relativePath: '酒楼.png', sourceVersion: selectedSourceVersion(
+    await lstat(path.join(root, '酒楼.png'), { bigint: true })) };
+  const action = { type: 'material-related-discover', anchor } as const;
+  let shelf = createArsenalShelf(profile);
+  const actualAvailability = windowsVolume.queryWindowsFileAvailability;
+  const availability = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async (file, signal) =>
+    file === path.join(root, '占位.png') ? 'cloud-only' : actualAvailability(file, signal));
+  const hashSpy = vi.spyOn(HashService.prototype, 'hashFile');
+  try {
+    await shelf.setAgentPreview(path.join(root, 'private'), false);
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action }).success).toBe(true);
+    const result = await shelf.run(root, action, 'agent');
+    if (result.kind !== 'material-related') throw Error('expected discovered candidates');
+    expect(result.incomplete).toBe(true);
+    expect(result.items.map(row => row.target.relativePath).sort()).toEqual(['内景.png','桌椅.png','街声.wav'].sort());
+    expect(result.items.every(row => row.origin === 'author' && row.status === 'available' && !!row.author?.quote)).toBe(true);
+    // Original quote includes restricted and cloud file names; a published
+    // author candidate must use only its own exact approved filename excerpt.
+    expect(JSON.stringify(result)).not.toContain('秘密.png');
+    expect(JSON.stringify(result)).not.toContain('占位.png');
+    expect(hashSpy.mock.calls.some(([file]) => file.includes('private') || file.endsWith('占位.png') || file.includes('另一组'))).toBe(false);
+    const chair = result.items.find(row => row.target.relativePath === '桌椅.png')!;
+    await shelf.run(root, { type: 'material-related-reject', anchor, id: chair.id, rejected: true }, 'director');
+    shelf.close(); shelf = createArsenalShelf(profile);
+    const next = await shelf.run(root, action, 'agent');
+    if (next.kind !== 'material-related') throw Error('expected repeat report');
+    expect(next.items).toHaveLength(3);
+    expect(next.items.find(row => row.id === chair.id)?.status).toBe('rejected');
+    // The old doc and its extracted relations are not republished after edit.
+    await writeFile(path.join(root, '酒楼.txt'), '清单：街声.wav');
+    const changed = await shelf.run(root, action, 'agent');
+    if (changed.kind !== 'material-related') throw Error('expected changed report');
+    expect(changed.items.map(row => row.target.relativePath)).toEqual(['街声.wav']);
+    expect(JSON.stringify(changed)).not.toContain('桌椅.png');
+  } finally {
+    availability.mockRestore(); hashSpy.mockRestore(); shelf.close(); await rm(profile, { recursive: true, force: true });
+  }
+}, 15000);
+
+it('drops all author-derived pair evidence if the author text changes during later candidate proof', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-related-discovery-late-')));
+  const root = path.join(profile, 'library'); await mkdir(root);
+  const sourceFile = path.join(root, '酒楼.png'), docFile = path.join(root, '酒楼.txt');
+  const first = path.join(root, '桌椅.png'), later = path.join(root, '街声.wav');
+  for (const file of [sourceFile, first, later]) await writeFile(file, path.basename(file));
+  await writeFile(docFile, '配套：桌椅.png 街声.wav');
+  const anchor = { relativePath: '酒楼.png', sourceVersion: selectedSourceVersion(await lstat(sourceFile, { bigint: true })) };
+  const shelf = createArsenalShelf(profile);
+  const hash = HashService.prototype.hashFile;
+  let changed = false;
+  const spy = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, file, signal, expected) {
+    const result = await hash.call(this, file, signal, expected);
+    if (!changed && file === later) { changed = true; await writeFile(docFile, '清单：这次不提供素材'); }
+    return result;
+  });
+  try {
+    const result = await shelf.run(root, { type: 'material-related-discover', anchor }, 'agent');
+    expect(changed).toBe(true);
+    expect(result).toEqual({ kind: 'material-related', items: [], incomplete: true });
+    expect(JSON.stringify(await shelf.run(root, { type: 'material-related', anchor }, 'agent'))).not.toContain('桌椅.png');
+  } finally { spy.mockRestore(); shelf.close(); await rm(profile, { recursive: true, force: true }); }
+}, 15000);
+
+
+it('does not convert mixed prose, negation or conditional lists into author recommendations', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-related-discovery-prose-')));
+  const root = path.join(profile, 'library'); await mkdir(root);
+  for (const name of ['酒楼.png','不用桌椅.png','另一个桌椅.png','有条件内景.png','不要配套.png','确定可用 图片.png'])
+    await writeFile(path.join(root, name), name);
+  const source = path.join(root, '酒楼.png');
+  await writeFile(path.join(root, '酒楼.txt'), [
+    '配套：不要使用 不用桌椅.png',
+    '清单：另一个桌椅.png，如果有条件 有条件内景.png',
+    '配套：不要配套.png（不要用）',
+    '配套：“确定可用 图片.png”',
+  ].join('\n'));
+  const anchor = { relativePath: '酒楼.png', sourceVersion: selectedSourceVersion(await lstat(source, { bigint: true })) };
+  const shelf = createArsenalShelf(profile);
+  const hashSpy = vi.spyOn(HashService.prototype, 'hashFile');
+  try {
+    const report = await shelf.run(root, { type: 'material-related-discover', anchor }, 'agent');
+    expect(report).toMatchObject({ kind: 'material-related', incomplete: true,
+      items: [{ target: { relativePath: '确定可用 图片.png' }, origin: 'author', author: { quote: '确定可用 图片.png' } }] });
+    expect(hashSpy.mock.calls.some(([file]) => ['不用桌椅.png','另一个桌椅.png','有条件内景.png','不要配套.png'].includes(path.basename(file)))).toBe(false);
+  } finally { hashSpy.mockRestore(); shelf.close(); await rm(profile, { recursive: true, force: true }); }
 }, 15000);
