@@ -19,7 +19,7 @@ import {
   type RecoveryCandidate,
   type RecoveryEditingContext,
   type RecoveryErrorCode,
-  type RecoveryProtectedCopyRequest,
+  type RecoveryProtectedCopyRequest, type RecoveryHistoricalNotesRequest,
 } from '../../shared/recovery-api';
 import {
   RecoveryFileSystemService, recoveryCheckpointDigest, recoveryCheckpointPath,
@@ -376,7 +376,7 @@ export class RecoveryService {
       const latest = latestFresh ?? latestStale;
       if (!latest) return null;
       const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, latest.recoveryFilePath);
-      return { ...latest, ...(artifactBytes === undefined ? {} : { artifactBytes }),
+      return { ...latest, ...(latest.project.arsenalNotes?.length ? { snapshotSha256: recoveryCheckpointDigest(JSON.stringify(latest.project)) } : {}), ...(artifactBytes === undefined ? {} : { artifactBytes }),
         ...(protectedVersions.some(row => row.recoveryFilePath === latest.recoveryFilePath) ? { protectedVersion: true } : {}),
         ...(protectedVersions.length ? { protectedVersions: protectedVersions.sort((a, b) => b.savedAtMs - a.savedAtMs || a.recoveryFilePath.localeCompare(b.recoveryFilePath)) } : {}) };
     } catch (error) {
@@ -389,17 +389,29 @@ export class RecoveryService {
     }
   }
 
-  async readProtectedCopy(request: RecoveryProtectedCopyRequest, formal: Project): Promise<Project> {
+  private async readExactHistoricalProject(request: RecoveryHistoricalNotesRequest, formal: Project): Promise<Project> {
     const root = path.resolve(request.projectRoot);
     const file = this.assertRecoveryPath(root, request.recoveryFilePath);
     const { candidate } = await this.readCandidate(root, file, request.projectId);
     if (formal.id !== request.projectId || candidate.project.id !== request.projectId ||
         candidate.savedAtMs !== request.savedAtMs ||
-        recoveryCheckpointDigest(JSON.stringify(candidate.project)) !== request.snapshotSha256 ||
-        !hasUnsettledImportantVersion(candidate.project, formal)) {
-      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, 'Historical recovery identity or protection changed; detect again.');
+        recoveryCheckpointDigest(JSON.stringify(candidate.project)) !== request.snapshotSha256) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, 'Historical recovery identity changed; detect again.');
     }
     return candidate.project;
+  }
+
+  async readHistoricalNotes(request: RecoveryHistoricalNotesRequest, formal: Project) {
+    const project = await this.readExactHistoricalProject(request, formal);
+    return project.arsenalNotes ?? [];
+  }
+
+  async readProtectedCopy(request: RecoveryProtectedCopyRequest, formal: Project): Promise<Project> {
+    const project = await this.readExactHistoricalProject(request, formal);
+    if (!hasUnsettledImportantVersion(project, formal)) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', request.projectRoot, 'Historical recovery protection changed; detect again.');
+    }
+    return project;
   }
 
   async restore(

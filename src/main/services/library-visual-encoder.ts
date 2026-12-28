@@ -1,14 +1,26 @@
+import { hash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { LibraryAspect } from '../../shared/fla-library-api';
 import { aspectSimilarity } from './library-visual-aspects';
 import type { InferenceSession } from 'onnxruntime-node';
+import { selectedSourceVersion } from './selected-source-version';
+
+export class VisualInferenceError extends Error {
+  constructor(readonly kind: 'image' | 'text', cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'Chinese-CLIP inference failed.', { cause });
+    this.name = 'VisualInferenceError';
+  }
+}
 
 export type VisualMethod = 'chinese-clip-vit-b-16' | 'color-layout';
 export type VisualTerm = { feature: Float32Array; weight: number; avoid?: boolean; aspect?: LibraryAspect; layout?: Float32Array };
 export interface VisualEncoder {
   method: VisualMethod;
   side: number;
+  // File identity, not a claim that the installed bytes have been authenticated.
+  modelVersion?: string;
+  textModelVersion?: string;
   image: (bitmap: Uint8Array) => Promise<Float32Array>;
   text?: (phrase: string) => Promise<Float32Array>;
 }
@@ -61,20 +73,22 @@ export function imageChannels(bitmap: Uint8Array, clip: boolean) {
   return result;
 }
 
-export function rankVisualMatch(method: VisualMethod, vector: Float32Array, terms: readonly VisualTerm[], layout?: Float32Array) {
+export function rankVisualMatch(method: VisualMethod, vector: Float32Array, terms: readonly VisualTerm[], layout?: Float32Array,
+  targets?: ReadonlyArray<{ feature: Float32Array; layout?: Float32Array } | undefined>) {
   let score = 0, weight = 0;
-  const similarities = terms.map(term => {
+  const similarities = terms.map((term, index) => {
+    const targetVector = targets?.[index]?.feature ?? vector;
     const feature = term.feature;
-    if (vector.length !== feature.length || !vector.length) throw Error('Incompatible visual features.');
+    if (targetVector.length !== feature.length || !targetVector.length) throw Error('Incompatible visual features.');
     let sum = 0;
     if (method === 'color-layout') {
-      for (let i = 0; i < vector.length; i++) sum += (feature[i]! - vector[i]!) ** 2;
-      sum = 1 - Math.sqrt(sum / vector.length);
+      for (let i = 0; i < targetVector.length; i++) sum += (feature[i]! - targetVector[i]!) ** 2;
+      sum = 1 - Math.sqrt(sum / targetVector.length);
     } else {
-      for (let i = 0; i < vector.length; i++) sum += feature[i]! * vector[i]!;
+      for (let i = 0; i < targetVector.length; i++) sum += feature[i]! * targetVector[i]!;
     }
     const source = term.layout ?? (method === 'color-layout' ? feature : undefined);
-    const target = layout ?? (method === 'color-layout' ? vector : undefined);
+    const target = (targets?.[index] ? targets[index]!.layout : layout) ?? (method === 'color-layout' ? targetVector : undefined);
     if (term.aspect && term.aspect !== 'appearance' && source && target) {
       sum = aspectSimilarity(term.aspect, sum, source, target);
     }
@@ -100,65 +114,161 @@ function embedding(result: InferenceSession.ReturnType) {
 
 // The application never fetches models. Installation is a separate, explicit local choice.
 // The directory is provided by Main, never by an IPC request or by an asset manifest.
+const modelRevision = '18ab3f78a52163f81ecdb700f2d26eb3a01b3b7b';
+const sizes = { 'visual.onnx': 344958414, 'vocab.txt': 109540, 'text.onnx': 408498740 };
+type ModelFile = { path?: string; bytes: number; version?: string };
+type InferenceKind = 'image' | 'text';
+type InferenceEvidence = { version: string; result: 'passed' | 'failed' };
+
 export function createLibraryEncoder(directory?: string) {
   let image: InferenceSession | undefined, text: InferenceSession | undefined;
+  let imageVersion: string | undefined, textVersion: string | undefined;
   let vocab: Map<string, number> | undefined;
   let timer: NodeJS.Timeout | undefined;
   let loading: Promise<VisualEncoder> | undefined;
-  async function close() {
-    clearTimeout(timer);
-    const sessions = [image, text];
-    image = text = vocab = undefined;
+  const running = new Set<Promise<InferenceSession.ReturnType>>();
+  const inference: Partial<Record<InferenceKind, InferenceEvidence>> = {};
+  const loads: Partial<Record<InferenceKind, InferenceEvidence>> = {};
+
+  async function release(sessions: readonly (InferenceSession | undefined)[]) {
+    await Promise.allSettled(running);
     await Promise.allSettled(sessions.map(session => session?.release()));
   }
+  async function unload() {
+    clearTimeout(timer);
+    const sessions = [image, text];
+    image = text = vocab = imageVersion = textVersion = undefined;
+    await release(sessions);
+  }
+  async function close() {
+    while (loading) await loading;
+    await unload();
+  }
 
-  const sizes = { 'visual.onnx': 344958414, 'vocab.txt': 109540, 'text.onnx': 408498740 };
-  async function modelFile(name: keyof typeof sizes) {
-    if (!directory) throw Error('No model directory.');
+  // Metadata is observed on demand (no model download, tensor allocation or
+  // whole-weight hashing for capability discovery). The explicit installer
+  // separately verifies the SHA256 of the supported package.
+  async function modelFile(name: keyof typeof sizes): Promise<ModelFile> {
+    if (!directory) return { bytes: 0 };
     const file = path.join(directory, name);
-    const info = await lstat(file);
-    if (!info.isFile() || info.size !== sizes[name]) throw Error('Incomplete optional model.');
-    return file;
+    try {
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile()) return { bytes: 0 };
+      return { path: file, bytes: Number(info.size),
+        ...(info.size === BigInt(sizes[name]) ? {
+          version: hash('sha256', JSON.stringify([modelRevision, name, selectedSourceVersion(info)])),
+        } : {}) };
+    } catch { return { bytes: 0 }; }
+  }
+
+  async function installed() {
+    const [visual, language, words] = await Promise.all([modelFile('visual.onnx'), modelFile('text.onnx'), modelFile('vocab.txt')]);
+    const textVersion = visual.version && language.version && words.version
+      ? hash('sha256', JSON.stringify([visual.version, language.version, words.version])) : undefined;
+    return { visual, language, words, textVersion };
   }
 
   // Discovery must not load the model, allocate tensors or extend the idle timer.
   async function status() {
-    const present = (name: keyof typeof sizes) => modelFile(name).then(() => true, () => false);
-    const [visual, language, words] = await Promise.all([present('visual.onnx'), present('text.onnx'), present('vocab.txt')]);
+    const { visual, language, words, textVersion: installedText } = await installed();
+    const imageLoaded = !!image && imageVersion === visual.version;
+    const textLoaded = imageLoaded && !!text && textVersion === installedText;
+    const evidence = (kind: InferenceKind, version: string | undefined) =>
+      version && inference[kind]?.version === version ? inference[kind]!.result : 'not-tested';
     return {
-      image: image ? 'loaded' : visual ? 'files-present' : 'unavailable',
-      text: text && image ? 'loaded' : (image || visual) && language && words ? 'files-present' : 'unavailable',
+      image: imageLoaded ? 'loaded' : visual.version ? 'files-present' : 'unavailable',
+      text: textLoaded ? 'loaded' : installedText ? 'files-present' : 'unavailable',
+      supportedRevision: modelRevision, versionKind: 'file-metadata', device: 'cpu', runtimeMemoryBytes: null,
+      diskBytes: visual.bytes + language.bytes + words.bytes,
+      files: Object.entries({ 'visual.onnx': visual, 'text.onnx': language, 'vocab.txt': words }).map(([name, entry]) => ({
+        name, bytes: entry.bytes, expectedBytes: sizes[name as keyof typeof sizes],
+        state: entry.version ? 'complete-size' : entry.path ? 'incomplete' : 'unavailable',
+      })),
+      imageVersion: visual.version, textVersion: installedText,
+      inference: { image: evidence('image', visual.version), text: evidence('text', installedText) },
+      load: {
+        image: visual.version && loads.image?.version === visual.version ? loads.image!.result : 'not-tested',
+        text: installedText && loads.text?.version === installedText ? loads.text!.result : 'not-tested',
+      },
     };
+  }
+
+  async function infer(kind: InferenceKind, session: InferenceSession, version: string, feeds: InferenceSession.FeedsType) {
+    const current = () => (kind === 'image' ? image : text) === session;
+    if (!current()) throw new VisualInferenceError(kind, Error('Model changed; search again.'));
+    const work = Promise.resolve().then(() => session.run(feeds));
+    running.add(work);
+    try {
+      const result = embedding(await work);
+      if (!current()) throw Error('Model changed; search again.');
+      inference[kind] = { version, result: 'passed' };
+      return result;
+    } catch (error) {
+      if (current()) inference[kind] = { version, result: 'failed' };
+      throw new VisualInferenceError(kind, error);
+    } finally { running.delete(work); }
   }
 
   async function load(withText: boolean): Promise<VisualEncoder> {
     if (!directory) return basic;
+    const files = await installed();
+    if (image && imageVersion !== files.visual.version) await unload();
+    else if (text && textVersion !== files.textVersion) {
+      const old = text;
+      text = vocab = textVersion = undefined;
+      await release([old]);
+    }
+    if (!files.visual.version) return basic;
     try {
-      const file = image ? undefined : await modelFile('visual.onnx');
       const ort = await import('onnxruntime-node');
       const options = { executionProviders: ['cpu'], intraOpNumThreads: 3 };
-      if (!image) image = await ort.InferenceSession.create(file!, options);
-      if (withText && !text) {
-        const words = await readFile(await modelFile('vocab.txt'), 'utf8');
-        vocab = new Map(words.split(/\r?\n/u).map((word, i) => [word, i]));
-        text = await ort.InferenceSession.create(await modelFile('text.onnx'), options);
+      if (!image) {
+        const session = await ort.InferenceSession.create(files.visual.path!, options);
+        if ((await modelFile('visual.onnx')).version !== files.visual.version) {
+          await release([session]);
+          return basic;
+        }
+        image = session;
+        imageVersion = files.visual.version;
+        loads.image = { version: imageVersion, result: 'passed' };
+      }
+      if (withText && !text && files.textVersion) {
+        try {
+          const words = await readFile(files.words.path!, 'utf8');
+          const dictionary = new Map(words.split(/\r?\n/u).map((word, i) => [word, i]));
+          const session = await ort.InferenceSession.create(files.language.path!, options);
+          if ((await installed()).textVersion !== files.textVersion) await release([session]);
+          else {
+            vocab = dictionary;
+            text = session;
+            textVersion = files.textVersion;
+            loads.text = { version: textVersion, result: 'passed' };
+          }
+        } catch { loads.text = { version: files.textVersion, result: 'failed' }; }
       }
       const visual = image, language = text, words = vocab;
+      const visualVersion = imageVersion!, languageVersion = textVersion;
       const tensor = (data: BigInt64Array) => new ort.Tensor('int64', data, [1, 52]);
       return {
-        method: 'chinese-clip-vit-b-16', side: 224,
+        method: 'chinese-clip-vit-b-16', side: 224, modelVersion: visualVersion, textModelVersion: languageVersion,
         image: async bitmap => {
-          const pixel_values = new ort.Tensor('float32', imageChannels(bitmap, true), [1, 3, 224, 224]);
-          return embedding(await visual.run({ pixel_values }));
+          try {
+            const pixel_values = new ort.Tensor('float32', imageChannels(bitmap, true), [1, 3, 224, 224]);
+            return await infer('image', visual, visualVersion, { pixel_values });
+          } catch (error) {
+            if (error instanceof VisualInferenceError) throw error;
+            inference.image = { version: visualVersion, result: 'failed' };
+            throw new VisualInferenceError('image', error);
+          }
         },
-        text: !language || !words ? undefined : async phrase => {
+        text: !language || !words || !languageVersion ? undefined : async phrase => {
           const { ids, mask } = encodeClipWords(phrase, words);
-          return embedding(await language.run({ input_ids: tensor(ids), attention_mask: tensor(mask),
-            token_type_ids: tensor(new BigInt64Array(52)) }));
+          return infer('text', language, languageVersion, { input_ids: tensor(ids), attention_mask: tensor(mask),
+            token_type_ids: tensor(new BigInt64Array(52)) });
         },
       };
     } catch {
-      if (withText && image) return load(false);
+      loads.image = { version: files.visual.version, result: 'failed' };
       return basic;
     }
   }

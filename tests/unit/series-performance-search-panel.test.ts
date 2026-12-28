@@ -47,6 +47,8 @@ it('keeps search text while invalidating displayed and unfinished observations o
     await submit();
     expect(container.textContent).toContain('音轨 脚步');
     expect(container.textContent).toContain('理由 · 适用条件：室内');
+    const cameraReference = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="已认可摄影场景引用"]');
+    expect(JSON.parse(cameraReference!.value)).toEqual({ seriesId: 'series', ...found.data.rows[0]!.source.context.occurrence });
     invoke.mockResolvedValueOnce({ ...found, data: { ...found.data, rows: found.data.rows.map(row => ({
       ...row, purpose: '', reason: '同一事实', conditions: ' 同一事实 ',
     })) } });
@@ -59,6 +61,7 @@ it('keeps search text while invalidating displayed and unfinished observations o
 
     await mount(1);
     expect(container.textContent).not.toContain('音轨 脚步');
+    expect(container.querySelector('textarea[aria-label="已认可摄影场景引用"]')).toBeNull();
     expect(field.value).toBe('练习');
     await act(async () => still.resolve({ ok: true, data: { png: 'data:image/png;base64,fixture' } }));
     expect(container.querySelector('img')).toBeNull();

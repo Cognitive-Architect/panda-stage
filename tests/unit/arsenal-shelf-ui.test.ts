@@ -7,6 +7,8 @@ import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
+import { ArsenalShelfTransfer } from '../../src/renderer/features/assets/ArsenalShelfTransfer';
+import { ArsenalActor } from '../../src/renderer/features/assets/ArsenalActor';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
 
@@ -19,9 +21,12 @@ it('traces only the original symbol to current still and animated layers without
     targetName: '灯', selectedFrameIndex: 0, renderTargetId: 'light', previewSha256: 'a'.repeat(64) };
   const animation = project.animations[0]!;
   animation.source.targetKind = 'graphic-symbol';
-  animation.source.targetName = '夜市/灯';
+  animation.source.targetName = '灯';
   const layer = project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)!;
   layer.source = { kind: 'animation', animationId: animation.id } as typeof layer.source;
+  // An actual referenced legacy animation display label is not exact provenance.
+  expect(usageLabels(project, new Set([animation.source.sha256 + ':灯']))).toEqual([]);
+  animation.source.sourceLibraryItemName = '夜市/灯';
   const before = JSON.stringify(project);
   expect(usageLabels(project, new Set(['c'.repeat(64) + ':夜市/灯', digest + ':灯']))).toEqual([]);
   const labels = usageLabels(project, new Set([digest + ':夜市/灯']));
@@ -67,6 +72,28 @@ it('aligns visible feet despite transparent margins and preserves ratios in orig
   expect(x.top + x.height * .75).toBeCloseTo(y.top + y.height);
 });
 
+it('aligns explicit ground points at one baseline without cropping lower artwork or changing original proportions', () => {
+  const actor = { width: 1000, height: 2000, area: { x: .2, y: .2, width: .6, height: .7 }, ground: .65 };
+  const prop = { width: 1800, height: 500, area: { x: .1, y: .1, width: .8, height: .8 }, ground: .8 };
+  const a = comparisonBox(actor, prop, true), b = comparisonBox(prop, actor, true);
+  expect(a.top + a.height * actor.ground).toBeCloseTo(b.top + b.height * prop.ground, 10);
+  expect(a.height / b.height).toBeCloseTo(actor.height / prop.height, 10);
+  for (const [box, value] of [[a, actor], [b, prop]] as const) {
+    expect(box.top + box.height * value.area.y).toBeGreaterThanOrEqual(2 - 1e-8);
+    expect(box.top + box.height * (value.area.y + value.area.height)).toBeLessThanOrEqual(98 + 1e-8);
+    expect(box.width * 1.5 / box.height).toBeCloseTo(value.width / value.height, 10);
+  }
+  const uniformA = comparisonBox(actor, prop, false), uniformB = comparisonBox(prop, actor, false);
+  expect(uniformA.top + uniformA.height * actor.ground).toBeCloseTo(uniformB.top + uniformB.height * prop.ground, 10);
+  expect(uniformA.height * actor.area.height).toBeCloseTo(uniformB.height * prop.area.height, 10);
+  const defaultA = comparisonBox({ ...actor, ground: undefined }, { ...prop, ground: undefined }, true);
+  const scale = Math.min(144 / Math.max(actor.width * actor.area.width, prop.width * prop.area.width),
+    96 / Math.max(actor.height * actor.area.height, prop.height * prop.area.height));
+  expect(defaultA).toEqual({ width: actor.width * scale / 1.5, height: actor.height * scale,
+    left: 50 - actor.width * scale / 1.5 * (actor.area.x + actor.area.width / 2),
+    top: 98 - actor.height * scale * (actor.area.y + actor.area.height) });
+});
+
 it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   let filters: ArsenalFilter[] = [];
@@ -79,7 +106,9 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   cards[0] = { ...cards[0]!, source: 'director', approved: true, approvedBy: 'agent' };
   cards[1] = { ...cards[1]!, approved: true };
   expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
-  const invoke: Invoke = vi.fn(async op => {
+  const actorReceipt = crypto.randomUUID();
+  let priorActors: (string | null)[] = [];
+  const invoke: Invoke = vi.fn<Invoke>(async op => {
     if (op.kind === 'agent-access') {
       agentAccess = { ...op.scope, inherited: false };
       return { kind: 'shelf' as const, items: [], next: null, agentAccess };
@@ -94,11 +123,19 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
       impact: action.ids.map((id: string) => ({ id, cards: 25, confirmed: 1 })) };
     if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
     if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
-    if (action.type === 'edit' || action.type === 'batch') for (const edit of action.type === 'edit' ? [action] : action.edits) {
+    const edits = action.type === 'edit' ? [action] : action.type === 'batch' ? action.edits : [];
+    const actorsChanged = edits.some(edit => edit.change.actor !== undefined);
+    if (actorsChanged) priorActors = cards.map(card => card.actor ?? null);
+    for (const edit of edits) {
       const row = cards.findIndex(card => card.id === edit.id);
       cards[row] = { ...cards[row]!, ...edit.change };
     }
-    return { kind: 'shelf' as const, items: [...cards], next: null, agentAccess, agentPreview, filters: [...filters] };
+    if (action.type === 'actor-undo') {
+      expect(action.receipt).toBe(actorReceipt);
+      for (const [index, actor] of priorActors.entries()) cards[index] = { ...cards[index]!, actor };
+    }
+    return { kind: 'shelf' as const, items: [...cards], next: null, agentAccess, agentPreview, filters: [...filters],
+      ...(actorsChanged ? { actorUndo: actorReceipt } : {}) };
   });
   function Host() {
     const [query, onQuery] = useState('侠');
@@ -188,10 +225,17 @@ it('restores selected cards only after a native preview and keeps unavailable fr
       { id, name: '守夜人', relativePath: '岸边.fla', frameIndex: 1 },
       { id: spare, name: '海鸟', relativePath: '海鸟.fla', frameIndex: 0 },
     ], detached: 1, damaged: 0 };
-  let restored = false;
+  let restored = false, interrupted = false;
   const api = vi.fn(async req => {
+    if (req.apply && !interrupted) { interrupted = true; return { status: 'error', message: '预览已变化' }; }
     if (req.apply) restored = true;
-    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, added: restored ? 1 : 0 } };
+    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, ...(req.ids?.length ? { total: 1, filters: 0, samples: report.samples.filter(item => req.ids.includes(item.id)) } : {}), added: restored ? 1 : 0,
+      ...(req.includeKnowledge && !req.ids?.length ? {
+        issues: [{ reason: 'conflicts', conflict: 'link-state', relativePath: '岸边.fla', companionPath: '岸边.png', records: 2 }],
+        knowledge: { actorHistory: 1, taxonomy: 0, links: 2, suggestions: 0, trials: 0, added: 0, pending: 0,
+          existing: 0, conflicts: 2, conflictingPairs: 1, damaged: 0 },
+      } : req.includeKnowledge ? { knowledge: { actorHistory: 1, taxonomy: 0, links: 0, suggestions: 0, trials: 0, added: restored ? 1 : 0,
+        pending: 0, existing: 0, conflicts: 0, damaged: 0 } } : {}) } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
   const invoke: Invoke = vi.fn(async op => {
@@ -219,9 +263,29 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(restored).toBe(false);
     expect(el.textContent).toContain('港口.arsenal');
     expect(el.textContent).toContain('仅封面');
-    await act(async () => el.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复全部')).toBeUndefined();
+    await press('预览全部');
+    const conflict = el.querySelector('.arsenal-transfer-issue');
+    expect(conflict?.closest('details')?.open).toBe(true);
+    expect(conflict?.textContent).toContain('岸边.fla ↔ 岸边.png');
+    expect(conflict?.textContent).toContain('关联与解除');
+    expect(conflict?.textContent).toContain('不导入');
+    expect(el.textContent).toContain('已有或重复');
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input[type=checkbox]')!.click());
+    expect([...el.querySelectorAll('button')].find(button => button.textContent === '恢复 1 项')).toBeUndefined();
+    await press('预览所选 1 项');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id], includeKnowledge: true }));
+    expect(restored).toBe(false);
+    expect(el.textContent).toContain('辅助知识 · 1 条');
+    expect(el.textContent).toContain('所选范围仅附演员修正');
     await press('恢复 1 项');
-    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id] }));
+    expect(restored).toBe(false);
+    expect(el.textContent).toContain('预览已变化');
+    await press('重新预览');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: false, ids: [id], includeKnowledge: true }));
+    await press('恢复 1 项');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id], includeKnowledge: true }));
     await press('返回选集');
     const button = el.querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
     expect(button.getAttribute('draggable')).toBe('false');
@@ -241,5 +305,394 @@ it('restores selected cards only after a native preview and keeps unavailable fr
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: {
       type: 'reconnect', id, relativePath: '外滩/岸边.fla', sourceVersion: 'v1',
     } });
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('uses distinct native classification lookup modes and displays the registered relationship source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const mapping = { id: crypto.randomUUID(), category: '机甲', term: '机器人', relation: 'related' as const };
+  let added = false;
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'taxonomy-add') added = true;
+    if (op.action.type === 'taxonomy-remove') added = false;
+    return { kind: 'shelf' as const, items: [], next: null, taxonomy: added ? [mapping] : [],
+      ...(op.action.type === 'list' && op.action.lookup === 'related' ? { expansions: added ? ['机器人'] : [] } : {}) };
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '机甲', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '分类词表')!.click());
+    const form = el.querySelector('[aria-label="分类词表编辑"] form')!;
+    form.querySelector<HTMLInputElement>('[name=category]')!.value = '机甲';
+    form.querySelector<HTMLInputElement>('[name=term]')!.value = '机器人';
+    form.querySelector<HTMLSelectElement>('[name=relation]')!.value = 'related';
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'taxonomy-add', mapping: { category: '机甲', term: '机器人', relation: 'related' } } });
+    const select = el.querySelector<HTMLSelectElement>('[aria-label="分类词检索方式"]')!;
+    select.value = 'related';
+    await act(async () => select.dispatchEvent(new Event('change', { bubbles: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '机甲', lookup: 'related' } });
+    expect(el.textContent).toContain('匹配已标记分类：机器人');
+    await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '移除关系')!.click());
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'taxonomy-remove', id: mapping.id } });
+    expect(el.textContent).toContain('没有登记此词的直接关系');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('compares recorded duplicate frames by selected purpose and opens an independent exact original', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = ['one.fla', 'copy.fla'].map((relativePath, i) => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { relativePath, libraryItemName: '同名/演员',
+      sourceVersion: 'v' + i, code: '1122334' + i }, frameIndex: 1, frameCount: 4, note: '',
+    decision: 'none', approved: false, tags: [], favorite: false, originalSize: { width: 100 + i, height: 100 },
+  }));
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
+    if (op.action.type === 'variant-groups') {
+      const purpose = op.action.purpose;
+      return { kind: 'shelf' as const, items: [], next: null, variants: { purpose, groups: [{
+        basis: 'same-recorded-frame' as const, members: cards, sourceSha256: 'a'.repeat(64),
+        reason: purpose === 'cover' ? 'recorded-size' as const : 'editable-parts-unverified' as const,
+        preferredIds: purpose === 'cover' ? [cards[1]!.id] : [],
+      }] } };
+    }
+    return { kind: 'shelf' as const, items: cards, next: null };
+  });
+  const onPick = vi.fn();
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick, isSelected: () => false, locked: false, revision: 0 })));
+    for (const button of el.querySelectorAll<HTMLButtonElement>('[aria-label="加入对比"]')) await act(async () => button.click());
+    await act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === '核对重复版本')!.click());
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'variant-groups', ids: cards.map(c => c.id), purpose: 'cover' } });
+    const section = el.querySelector('[aria-label="重复版本核对"]')!;
+    expect(section.textContent).toContain('不代表实际清晰度');
+    expect(section.textContent).toContain('尺寸候选');
+    const purpose = section.querySelector<HTMLSelectElement>('select')!;
+    purpose.value = 'edit';
+    await act(async () => purpose.dispatchEvent(new Event('change', { bubbles: true })));
+    expect(section.textContent).toContain('未核对可编辑分件');
+    expect(section.textContent).not.toContain('尺寸候选');
+    await act(async () => [...section.querySelectorAll('button')].find(b => b.textContent?.includes('copy.fla'))!.click());
+    expect(onPick).toHaveBeenCalledWith(cards[1], expect.any(Function));
+    expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('keeps exact-collision actor corrections separately selectable, shows the reason and recorded evidence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = [0, 1].map(() => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { relativePath: 'same.fla', libraryItemName: '同名/演员',
+      sourceVersion: 'v1', code: '11223344' }, frameIndex: 0, frameCount: 2, note: '', decision: 'keep',
+    approved: false, tags: [], favorite: false,
+  }));
+  const correction = { before: null, after: '另一个演员', source: 'director' as const, reason: '导演纠正错组',
+    at: '2026-01-01T00:00:00Z', candidate: cards[1]!.candidate, frameIndex: 0, sourceSha256: 'b'.repeat(64) };
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    const action = op.action;
+    if (action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
+    if (action.type === 'actor-impact') return { kind: 'shelf' as const, items: [], next: null,
+      impact: action.ids.map((id: string) => ({ id, cards: 1, confirmed: 0, identityConflict: true as const,
+        sourceSha256: (id === cards[0]!.id ? 'a' : 'b').repeat(64),
+        ...(action.includeHistory && id === cards[1]!.id ? { actorHistory: [correction] } : {}) })) };
+    if (action.type === 'batch') for (const edit of action.edits) {
+      const index = cards.findIndex(card => card.id === edit.id);
+      cards[index] = { ...cards[index]!, ...edit.change };
+    }
+    return { kind: 'shelf' as const, items: [...cards], next: null };
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const click = async (name: string, i = 0) => act(async () => [...el.querySelectorAll<HTMLButtonElement>('button')]
+    .filter(b => b.getAttribute('aria-label') === name || b.textContent === name)[i]!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    await click('加入对比'); await click('加入对比', 1); await click('批量编辑');
+    const operation = el.querySelector<HTMLSelectElement>('[aria-label=批量操作]')!;
+    await act(async () => { operation.value = 'actor'; operation.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('2 个造型');
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('同元数据存在不同原件');
+    el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!.value = '另一个演员';
+    el.querySelector<HTMLInputElement>('[aria-label=演员修正理由]')!.value = '导演纠正错组';
+    await act(async () => operation.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'batch',
+      edits: cards.map(c => ({ id: c.id, expected: { actor: null }, change: { actor: '另一个演员' }, actorReason: '导演纠正错组' })) } });
+    await click('来源与使用记录', 1);
+    const panel = el.querySelector('[aria-label=素材来源]')!;
+    expect(panel.textContent).toContain('导演纠正错组');
+    expect(panel.textContent).toContain('历史精查摘要');
+    expect(panel.textContent).toContain('同一目录元数据下有不同原件记录');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('labels name-based actor profiles as historical until the explicit original is verified', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const anchor = { relativePath: 'same.fla', sourceVersion: 'metadata', code: '11223344', libraryItemName: '同名/演员' };
+  let verified = false;
+  const invoke: Invoke = vi.fn(async op => op.kind === 'profile' ? {
+    kind: 'profile' as const, label: '旧演员', recordedAssignment: true as const, total: 1,
+    ...(verified ? { assigned: true, selectedAssignmentVerified: true as const } : {}),
+    items: [{ ...anchor, variant: '同名/演员' }], next: null,
+  } : null);
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const render = async () => act(async () => root.render(createElement(ArsenalActor, {
+    anchor: { ...anchor }, invoke, busy: true, query: '', onPick: vi.fn(), onClose: vi.fn(),
+  })));
+  try {
+    await render();
+    expect(el.querySelector('.arsenal-caption')?.textContent).toContain('旧演员（历史归组，需核对现版本）');
+    verified = true; await render();
+    expect(el.querySelector('.arsenal-caption')?.textContent).toBe('旧演员');
+    expect(el.querySelector('.arsenal-caption')?.getAttribute('title')).toContain('所选原件已核对');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('opens the exact assistant handoff in the existing comparison, jumps to pinned gaps and restores the prior search', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const batchId = crypto.randomUUID(), digest = 'a'.repeat(64);
+  const rows: ArsenalCard[] = ['甲', '乙', '旧查找'].map((libraryItemName, i) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + i, relativePath: 'a.fla', sourceVersion: 'v1' },
+    frameIndex: i, frameCount: 4, decision: 'keep', approved: false, favorite: false, note: '', tags: [],
+  }));
+  const gap = { ...rows[0]!.candidate, libraryItemName: '缺段' };
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'inspection-handoff') return { kind: 'inspection-handoff' as const, batchId: op.batchId,
+      ...(op.coverId && { cover: { cardId: op.coverId, pngBase64: 'AQID' } }), rows: [
+      ...rows.slice(0, 2).map(card => ({ id: crypto.randomUUID(), status: 'retained' as const, card, sourceDigest: digest })),
+      { id: crypto.randomUUID(), status: 'failed' as const, reason: 'inspection-failed' as const, candidate: gap, frameIndex: 2, sourceDigest: digest },
+      { id: crypto.randomUUID(), status: 'unavailable' as const, reason: 'restricted-or-outside' as const },
+    ] };
+    if (op.kind === 'shelf' && op.action.type === 'list') return { kind: 'shelf' as const, items: [rows[2]!], next: null };
+    return null;
+  });
+  const onPick = vi.fn(), onGap = vi.fn();
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { invoke, query: '原筛选', onPick, onGap,
+      isSelected: () => false, locked: false, revision: 0 })));
+    const field = el.querySelector<HTMLInputElement>('input[aria-label="助手精查批次 ID"]')!;
+    await act(async () => { field.value = batchId; field.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId });
+    const view = el.querySelector('[aria-label="助手候选对比"]')!;
+    expect(view.querySelector('[data-compare="true"] article')).not.toBeNull();
+    expect(view.querySelectorAll('[data-compare="true"] article')).toHaveLength(2);
+    expect(view.textContent).toContain('缺段');
+    expect(view.textContent).not.toContain('旧查找');
+    const button = (label: string) => [...view.querySelectorAll('button')].find(node => node.textContent === label)!;
+    await act(async () => button('核对该候选帧').click());
+    expect(onGap).toHaveBeenCalledWith(gap, 2, digest);
+    await act(async () => view.querySelector<HTMLButtonElement>('[aria-label="选集 甲 第 1 帧"]')!.click());
+    expect(onPick).toHaveBeenCalledWith(rows[0], expect.any(Function), digest);
+    expect(await onPick.mock.calls[0]![1]()).toEqual(rows[0]!.candidate);
+    expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId, coverId: rows[0]!.id });
+    await act(async () => button('返回原选集').click());
+    expect(el.querySelector('[aria-label="助手候选对比"]')).toBeNull();
+    expect(el.textContent).toContain('旧查找');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '原筛选' } });
+    expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([op]) => op.kind === 'shelf' && ['edit', 'batch', 'keep'].includes(op.action.type))).toBe(false);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('uses temporary explicit still ground points in the actual handoff comparison and clears changed or animated cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const rgba = new Uint8ClampedArray(4 * 4 * 4).fill(255);
+  const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    drawImage: vi.fn(), getImageData: () => ({ data: rgba }),
+  } as unknown as CanvasRenderingContext2D);
+  const batchId = crypto.randomUUID(), digest = 'a'.repeat(64);
+  let cards: ArsenalCard[] = ['甲', '乙'].map((libraryItemName, i) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + i, relativePath: 'a.fla', sourceVersion: 'v1' },
+    frameIndex: i, frameCount: 4, originalSize: { width: i ? 100 : 200, height: i ? 100 : 200 },
+    decision: 'keep', approved: false, favorite: false, note: '', tags: [],
+  }));
+  const invoke: Invoke = vi.fn(async operation => {
+    if (operation.kind === 'inspection-handoff') return { kind: 'inspection-handoff' as const, batchId,
+      ...(operation.coverId && { cover: { cardId: operation.coverId, pngBase64: 'AQID' } }),
+      rows: cards.map(card => ({ id: card.id, status: 'retained' as const, card, sourceDigest: digest })) };
+    if (operation.kind === 'motion') {
+      const size = operation.position > 0 && operation.libraryItemName === '甲' ? 200 : 100;
+      return { kind: 'motion' as const, frameIndex: operation.position > 0 ? 1 : 0, frameCount: 4, originalSize: { width: size, height: size }, pngBase64: 'AQID' };
+    }
+    if (operation.kind === 'shelf' && operation.action.type === 'list') return { kind: 'shelf' as const, items: cards, next: null };
+    return null;
+  });
+  const onPick = vi.fn();
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const textButton = (label: string) => [...el.querySelectorAll('button')].find(button => button.textContent === label)!;
+  const compare = () => el.querySelector('[aria-label="助手候选对比"]')!;
+  const lines = () => [...el.querySelectorAll<HTMLElement>('.arsenal-shelf-ground-line')];
+  const resets = () => [...el.querySelectorAll('button')].filter(button => button.textContent === '重置该卡地面');
+  async function open() {
+    const field = el.querySelector<HTMLInputElement>('input[aria-label="助手精查批次 ID"]')!;
+    field.value = batchId;
+    await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+  }
+  async function measure() {
+    await act(async () => {
+      for (const image of compare().querySelectorAll('img')) {
+        Object.defineProperties(image, { naturalWidth: { value: 4, configurable: true }, naturalHeight: { value: 4, configurable: true } });
+        image.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 100, width: 100, height: 100, toJSON: () => ({}) });
+        image.dispatchEvent(new Event('load', { bubbles: true }));
+      }
+    });
+  }
+  const pick = async (index: number, y: number) => act(async () => {
+    compare().querySelectorAll<HTMLButtonElement>('.arsenal-shelf-item')[index]!.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: y, detail: 1 }));
+  });
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { invoke, query: '原筛选', onPick,
+      isSelected: () => false, locked: false, revision: 0 })));
+    await open(); await measure();
+    await act(async () => textButton('标记静帧地面').click());
+    await pick(0, 110); // outside the actual contained image
+    expect(resets()).toHaveLength(0);
+    await pick(0, 65); await pick(1, 80);
+    expect(onPick).not.toHaveBeenCalled();
+    expect(resets()).toHaveLength(2);
+    expect(lines()).toHaveLength(2);
+    expect(parseFloat(lines()[0]!.style.top)).toBeCloseTo(parseFloat(lines()[1]!.style.top), 9);
+    await act(async () => resets()[0]!.click());
+    expect(resets()).toHaveLength(1);
+    expect(lines()).toHaveLength(2);
+    const slider = compare().querySelector<HTMLInputElement>('[aria-label="地面位置 甲"]')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(slider, '45');
+      slider.dispatchEvent(new Event('input', { bubbles: true })); slider.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(resets()).toHaveLength(2);
+    await act(async () => resets()[0]!.click());
+    cards = [cards[0]!, { ...cards[1]!, candidate: { ...cards[1]!.candidate, sourceVersion: 'v2' }, frameIndex: 2 }];
+    await act(async () => textButton('重新核对批次').click());
+    await measure();
+    expect(resets()).toHaveLength(0);
+    expect(lines()).toHaveLength(0);
+    await pick(0, 60);
+    expect(resets()).toHaveLength(1);
+    await act(async () => textButton('标记静帧地面').click());
+    // Starting the existing synchronized hover clears manual marks, rather
+    // than applying a still observation to moving samples.
+    await act(async () => compare().querySelector<HTMLButtonElement>('[aria-label="原图比例"]')!.click());
+    const staticImage = compare().querySelector('img')!;
+    const firstCard = compare().querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
+    await act(async () => {
+      firstCard.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 365));
+    });
+    expect(firstCard.textContent).toContain('试播');
+    const movingImage = compare().querySelector('img')!;
+    expect(movingImage.src).toBe(staticImage.src);
+    // Same native PNG in both modes: force a distinct load, otherwise the
+    // moving measurement persists when the static data URL never changes.
+    expect(movingImage).not.toBe(staticImage);
+    await measure();
+    const sameSizePeer = compare().querySelectorAll('img')[1]!;
+    const firstMotionHeight = parseFloat(movingImage.style.height);
+    expect(firstMotionHeight).toBeCloseTo(parseFloat(sameSizePeer.style.height), 9);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    expect(firstCard.textContent).toContain('试播 · 第 2 帧');
+    const largerMovingImage = compare().querySelector('img')!;
+    expect(largerMovingImage.src).toBe(movingImage.src);
+    expect(largerMovingImage).not.toBe(movingImage);
+    expect(compare().querySelectorAll('img')[1]).toBe(sameSizePeer);
+    await measure();
+    expect(parseFloat(largerMovingImage.style.height) / parseFloat(compare().querySelectorAll('img')[1]!.style.height)).toBeCloseTo(2, 9);
+    await act(async () => firstCard.dispatchEvent(new PointerEvent('pointerout', { bubbles: true })));
+    expect(firstCard.textContent).not.toContain('试播');
+    const restoredImage = compare().querySelector('img')!;
+    expect(restoredImage.src).toBe(largerMovingImage.src);
+    expect(restoredImage).not.toBe(largerMovingImage);
+    await measure();
+    expect(resets()).toHaveLength(0);
+    expect(lines()).toHaveLength(0);
+    await act(async () => textButton('标记静帧地面').click());
+    await pick(0, 50);
+    expect(resets()).toHaveLength(1);
+    await act(async () => textButton('返回原选集').click());
+    await open(); await measure();
+    expect(resets()).toHaveLength(0);
+    expect(lines()).toHaveLength(0);
+    expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([operation]) => operation.kind === 'shelf' &&
+      ['edit','batch','keep','reconnect'].includes(operation.action.type))).toBe(false);
+  } finally { await act(async () => root.unmount()); el.remove(); context.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it('undoes a mixed actor group through the Main receipt rather than the representative card label', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = ['甲', '乙'].map((actor, frameIndex) => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { libraryItemName: '同一件', sourceVersion: 'v1',
+      relativePath: 'same.fla', code: 'AAAA0001' }, actor, frameIndex, frameCount: 2,
+    decision: 'keep', favorite: false, approved: false, note: '', tags: [],
+  }));
+  const receipt = crypto.randomUUID();
+  const invoke: Invoke = vi.fn<Invoke>(async operation => {
+    if (operation.kind === 'shelf') {
+      const action = operation.action;
+      if (action.type === 'actor-impact') return { kind: 'shelf', items: [], next: null,
+        impact: [{ id: action.ids[0]!, cards: 2, confirmed: 0 }] };
+      if (action.type === 'batch') {
+        // The native grouping owner changes both frames, though the input
+        // references only the representative. Undo must use the Main receipt.
+        expect(action.edits).toHaveLength(1);
+        for (const card of cards) card.actor = action.edits[0]!.change.actor;
+        return { kind: 'shelf', items: [cards.find(c => c.id === action.edits[0]!.id)!], next: null, actorUndo: receipt };
+      }
+      if (action.type === 'actor-undo') {
+        expect(action.receipt).toBe(receipt);
+        cards[0]!.actor = '甲'; cards[1]!.actor = '乙';
+      }
+    }
+    return { kind: 'shelf', items: cards.map(c => ({ ...c })), next: null };
+  });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const click = async (name: string, index = 0) => act(async () =>
+    el.querySelectorAll<HTMLButtonElement>('[aria-label="' + name + '"]')[index]!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    await click('加入对比'); await click('加入对比', 1); await click('批量编辑');
+    const operation = el.querySelector<HTMLSelectElement>('[aria-label=批量操作]')!;
+    await act(async () => { operation.value = 'actor'; operation.dispatchEvent(new Event('change', { bubbles: true })); });
+    el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!.value = '丙';
+    await act(async () => operation.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards.map(c => c.actor)).toEqual(['丙', '丙']);
+    await click('撤销选集修改');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'actor-undo', receipt } });
+    expect(cards.map(c => c.actor)).toEqual(['甲', '乙']);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('displays both ambiguous actor frames before confirming a mixed transfer', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const ids = [crypto.randomUUID(), crypto.randomUUID()];
+  const api = vi.fn(async () => ({ status: 'shelf-transfer', label: '新库', plan: crypto.randomUUID(), report: {
+    total: 2, matched: 0, added: 0, existing: 0, conflicts: 2, missing: 0, changed: 0,
+    unverified: 0, filters: 0, detached: 0, damaged: 0, bytes: 0, next: null,
+    issues: ids.map((id, frameIndex) => ({ id, frameIndex, relativePath: '演员.fla', name: '过客/问路',
+      reason: 'conflicts', conflict: 'incoming-actor' })),
+    samples: ids.map((id, frameIndex) => ({ id, frameIndex, relativePath: '演员.fla', name: '过客/问路' })),
+  } }));
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, {
+      libraryToken: crypto.randomUUID(), offline: false, onClose: vi.fn(), onRestore: vi.fn(),
+    })));
+    const move = [...el.querySelectorAll('button')].find(button => button.textContent === '整库搬家')!;
+    await act(async () => move.click());
+    const rows = [...el.querySelectorAll('.arsenal-transfer-issue')];
+    expect(rows[0]?.closest('details')?.open).toBe(true);
+    expect(rows.map(row => row.textContent)).toEqual([
+      '同批演员冲突过客/问路 · 第 1 帧 · 演员.fla',
+      '同批演员冲突过客/问路 · 第 2 帧 · 演员.fla',
+    ]);
+    expect([...el.querySelectorAll('button')].find(button => button.textContent === '迁移全部')?.disabled).toBe(true);
+    expect(el.querySelector('summary')?.textContent).toBe('待处理 · 2');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

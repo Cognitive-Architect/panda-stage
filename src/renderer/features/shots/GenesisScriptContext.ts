@@ -6,7 +6,7 @@ import type { ProjectResourceImportChooseRequest, ProjectResourceImportChooseRes
 import { createContext } from 'react';
 import type { Project } from '../../../domain';
 import type {
-  GenesisScriptCommitRequest, GenesisScriptCommitResponse, GenesisScriptPlanRequest, GenesisScriptPlanResponse,
+  GenesisScriptCommitRequest, GenesisScriptCommitResponse, GenesisScriptCompareRequest, GenesisScriptCompareResponse, GenesisScriptPlanRequest, GenesisScriptPlanResponse,
 } from '../../../shared/genesis-script-api';
 
 export interface EditorialPreviewGeometry {
@@ -29,6 +29,7 @@ export interface GenesisScriptActions {
   /** Existing workbench preview lifecycle, not a second playback state. */
   previewOpen?: boolean;
   plan(request: GenesisScriptPlanRequest): Promise<GenesisScriptPlanResponse>;
+  compare?(request: GenesisScriptCompareRequest): Promise<GenesisScriptCompareResponse>;
   commit(request: GenesisScriptCommitRequest, label: string,
     present: (shotId: string, project: Project) => boolean,
     settled?: (response: GenesisScriptCommitResponse) => void): Promise<GenesisScriptCommitResponse>;

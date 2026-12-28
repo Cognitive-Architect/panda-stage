@@ -1,3 +1,4 @@
+import { genesisMaterialSelection } from './genesisMaterialSelection';
 import { stableReceiptJson as snapshot } from './stable-receipt-json';
 import { museSourceDialogueScope } from './museAdaptation';
 import type { MuseAdaptationReportQuery } from '../models/museAdaptation';
@@ -258,11 +259,21 @@ function scriptDurationIntent(plan: ScriptPerformancePlan, block: ScriptPerforma
 }
 
 function shotBaseline(plan: ScriptPerformancePlan, block: ScriptPerformanceBlockSummary, shot: Shot,
-  creationReceipt?: string, revisionKey?: string): GenesisScriptShotBaseline {
+  creationReceipt?: string, revisionKey?: string, materializedImages?: ReadonlyMap<string, string>): GenesisScriptShotBaseline {
   return {
     shotId: shot.id, scriptName: plan.overrides.scene?.[block.scene.blockIndex]?.shotName ?? block.scene.draft.shotName,
     name: shot.name, durationMs: shot.durationMs,
     scriptDurationMs: scriptDurationIntent(plan, block), stagingIntent: snapshot(stagingIntent(block)), snapshot: snapshot(shot),
+    creationMaterialSelection: [
+      { kind: 'background' as const, index: 0, match: block.scene.background, layerId: block.scene.backgroundLayerId },
+      ...block.scene.cast.map(row => ({ kind: 'cast' as const, ...row })),
+      ...block.scene.props.map(row => ({ kind: 'prop' as const, ...row })),
+    ].flatMap(({ kind, index, match, layerId }) => {
+      if (!match.queryName) return [];
+      const { evidence } = genesisMaterialSelection(plan, block.scene, plan.candidateProject ?? plan.baseProject,
+        { kind, index, match }, shot.layers.find(layer => layer.id === layerId), materializedImages);
+      return [{ kind, index, requested: match.queryName, ...evidence }];
+    }),
     background: backgroundBaseline(shot),
     layerIds: shot.layers.map(layer => layer.id),
     dialogues: shot.dialogues.map(dialogue => {
@@ -283,12 +294,12 @@ function shotBaseline(plan: ScriptPerformancePlan, block: ScriptPerformanceBlock
 
 /** Only a successful creation candidate can establish script ownership. */
 export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId: string = crypto.randomUUID(),
-  revisionKey?: string): Project | null {
+  revisionKey?: string, materializedImages?: ReadonlyMap<string, string>): Project | null {
   const project = plan.candidateProject;
   if (!project) return null;
   const captured = plan.blocks.flatMap(block => {
     const shot = block.scene.createdShotId ? shotAt(project, block.scene.createdShotId) : undefined;
-    return shot ? [shotBaseline(plan, block, shot, undefined, revisionKey)] : [];
+    return shot ? [shotBaseline(plan, block, shot, undefined, revisionKey, materializedImages)] : [];
   });
   if (!captured.length) return project;
   const direction = plan.direction;

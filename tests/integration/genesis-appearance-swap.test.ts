@@ -293,6 +293,8 @@ it('uses the same plan in the CLI and verifies actual project bytes before commi
     const plan = await execute({ ...input, name: 'character.appearance.plan' });
     expect(plan).toMatchObject({ ok: true, data: { changed: false, revision: before.revision, affectedLayers: 2 } });
     const firstApply = { ...input, name: 'character.appearance.apply', expectedRevision: before.revision };
+    expect(await execute({ ...firstApply, requireCompletePerformance: true })).toMatchObject({ ok: false, message: expect.stringContaining('单个骨骼出场') });
+    expect(live.getSnapshot()).toBe(before);
     expect(await execute(firstApply)).toMatchObject({ ok: false, message: expect.stringContaining('旧替身表情和口型') });
     const { legacyFaces } = planCharacterAppearance(project, input as Parameters<typeof planCharacterAppearance>[1]);
     expect(legacyFaces).toHaveLength(2);
@@ -896,6 +898,13 @@ it('borrows a different project rig through the formal source transaction and re
   expect(plan.performance?.restoredTracks).toBeGreaterThan(0);
   expect(plan.performance?.conflicts.length).toBeGreaterThan(0);
   expect((await target.service.openReadOnly(target.root)).project).toEqual(project);
+  const beforeFiles = await readdir(path.join(target.root, 'assets'));
+  const strict = { ...request, input: { ...input, requireCompletePerformance: true } };
+  expect(transfer.planExternalAppearance(strict)).toMatchObject({ ok: true,
+    completePerformanceProblems: expect.arrayContaining([expect.any(String)]) });
+  expect(await transfer.applyExternalAppearance({ ...strict, operationId: randomUUID() })).toMatchObject({ ok: false });
+  expect((await target.service.openReadOnly(target.root)).project).toEqual(project);
+  expect(await readdir(path.join(target.root, 'assets'))).toEqual(beforeFiles);
   const result = await transfer.applyExternalAppearance({ ...request, operationId: randomUUID() });
   if (!result.ok) throw new Error(result.message);
   const saved = (await target.service.openReadOnly(target.root)).project;
@@ -918,6 +927,90 @@ it('borrows a different project rig through the formal source transaction and re
     await cp(target.root, path.join(exportBase, 'before'), { recursive: true });
   }
 });
+
+it('strictly adopts one complete cross-project performance and undoes the entire native transaction', async () => {
+  const target = await scene(), donor = await scene();
+  const sourceRig = { ...donor.rig, parts: donor.rig.parts.map(part => part.partId === donor.torso.partId
+    ? { ...part, assetId: donor.newTorso.id, imageMapping: { ...part.imageMapping!, exportScale: 2 } } : part) };
+  const source = ProjectSchema.parse({ ...donor.project, characters: donor.project.characters.map(row => row.id === sourceRig.id ? sourceRig : row) });
+  await donor.service.save(donor.root, source);
+  // Explicitly registered distinct target expression and mouth art, rather
+  // than the stock placeholder faces which cannot honestly migrate intact.
+  const actor = { ...target.rig, expressions: target.rig.expressions!.map(row =>
+    ({ ...row, assetId: row.id === target.rig.defaultExpressionId ? target.newHead.id : target.realSmile.id })),
+    mouthOpenAssetId: target.newWhole.id,
+    mouthPoseSet: { ...target.rig.mouthPoseSet!, poses: target.rig.mouthPoseSet!.poses.map(pose =>
+      ({ ...pose, source: { kind: 'image' as const, assetId: target.newWhole.id } })) } };
+  const shotId = target.project.shots[0]!.id;
+  const smile = actor.expressions.find(row => row.id !== actor.defaultExpressionId)!;
+  const initial = ProjectSchema.parse({ ...target.project,
+    assets: target.project.assets.filter(asset => asset.id !== target.newTorso.id),
+    characters: target.project.characters.map(row => row.id === actor.id ? actor : row),
+    shots: target.project.shots.map(row => row.id !== shotId ? row : { ...row,
+      camera: { mode: 'manual', keys: [
+        { timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+        { timeMs: 1000, centerX: 880, centerY: 520, zoom: 1.2, rotationDeg: 0, interpolationToNext: 'linear' },
+      ] },
+    }),
+  });
+  const before = setManualMouthPose(upsertExpressionEventAtTime(initial, shotId, target.r1, smile.id, 250),
+    shotId, target.r1, randomUUID(), { poseId: actor.mouthPoseSet.poses.find(row => row.name === '张嘴')!.id, startMs: 500, endMs: 1000 });
+  await target.service.save(target.root, before);
+  const editor = new EditorProjectStore();
+  editor.open(target.root, before);
+  const controller = new (await import('../../src/renderer/features/characters/createGenesisActor')).GenesisActorCreationController(editor);
+  const capture = () => {
+    const { project, revision } = editor.getSnapshot()!;
+    return { projectRoot: target.root, project, baseRevision: revision, openInstanceId: editor.getProjectInstanceId()! };
+  };
+  const snapshot = () => { const { project, baseRevision, openInstanceId } = capture(); return { project, revision: baseRevision, openInstanceId }; };
+  const importer = new (await import('../../src/main/services/AssetImportService')).AssetImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot });
+  const transfer = new ProjectResourceImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot,
+    appearanceTransactions: { importer, getSavedProject: () => capture().project, settleRecoveredSave: () => true } });
+  const chosen = await transfer.selectSourceProject({ ...capture(), forAppearance: true }, donor.root);
+  if (!chosen.ok || chosen.status !== 'selected') throw new Error('Expected actual donor source');
+  const request = { ...capture(), sourceToken: chosen.sourceToken, input: { characterId: actor.id, rigDonorId: sourceRig.id,
+    choices: [], requireCompletePerformance: true, scope: { kind: 'instance' as const, shotId, layerId: target.r1 } } };
+  expect(transfer.planExternalAppearance(request)).toMatchObject({ ok: true, completePerformanceProblems: [], performance: {
+    pausedTracks: expect.any(Number), restoredTracks: expect.any(Number), pausedActions: 1, restoredActions: 1,
+  } });
+  expect(editor.history.getSnapshot().undoCount).toBe(0);
+  expect((await target.service.openReadOnly(target.root)).project).toEqual(before);
+  const result = await controller.startAppearance({ ...request, operationId: randomUUID() }, async () => {},
+    next => transfer.applyExternalAppearance(next));
+  if (!result.ok) throw new Error(result.message);
+  const saved = (await target.service.openReadOnly(target.root)).project;
+  const original = before.shots[0]!, changed = saved.shots[0]!;
+  expect(changed.camera).toEqual(original.camera);
+  expect(changed.dialogues).toEqual(original.dialogues);
+  expect(changed.dialogues[0]).toMatchObject({ startMs: 500, endMs: 1000 });
+  expect(saved.shots[1]).toEqual(before.shots[1]);
+  const faceAt = (p: Project, time: number) => {
+    const shot = p.shots[0]!;
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, time))
+      .find(row => row.ownerLayerId === target.r1)?.activeFace;
+  };
+  expect(faceAt(saved, 300)).toMatchObject({ source: 'expression', assetId: target.realSmile.id });
+  expect(faceAt(saved, 750)).toMatchObject({ source: 'mouth', assetId: target.newWhole.id });
+  // The new donor's fallback head is allowed to differ; the actual
+  // expression and mouth slots/active art must remain exactly authored.
+  for (const time of [300, 750]) {
+    const old = faceAt(before, time)!;
+    expect(faceAt(saved, time)).toMatchObject({ source: old.source, assetId: old.assetId,
+      currentExpressionId: old.currentExpressionId, configuredMouthAssetId: old.configuredMouthAssetId });
+  }
+  expect(changed.layers.find(row => row.id === target.r1)?.parkedRigPerformance).toBeUndefined();
+  const imported = saved.assets.find(row => row.sha256 === donor.newTorso.sha256)!;
+  expect(imported).toBeDefined();
+  expect(resolveShotVisualParts(saved, changed, evaluateExportShotAtTime(saved, changed, 250))
+    .find(row => row.ownerLayerId === target.r1)?.parts.some(part => part.assetId === imported.id)).toBe(true);
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()?.project).toEqual(before);
+  expect(editor.redo()).toBe(true);
+  expect(editor.getSnapshot()?.project).toEqual(saved);
+  expect((await donor.service.openReadOnly(donor.root)).project).toEqual(source);
+}, 20_000);
 
 it('selects a real in-project donor as a shared appearance and restores the canonical rig without editing the donor', async () => {
   const { project, rig, r1, r2 } = await scene();
@@ -958,6 +1051,29 @@ async function sceneWithDistinctDonor() {
     ...created.project, characters: created.project.characters.map(character => character.id === donor.id ? donor : character),
   }) };
 }
+
+it('strict whole-performance adoption refuses an already supplemented rig with authored Part order', async () => {
+  const { root, service, project, rig, donor, extraId, r1 } = await sceneWithDistinctDonor();
+  const shotId = project.shots[0]!.id;
+  const input = { characterId: rig.id, rigDonorId: donor.id, choices: [],
+    scope: { kind: 'instance' as const, shotId, layerId: r1 } };
+  const supplemented = planCharacterAppearance(project, { ...input, rigSupplement: { partIds: [extraId] } }).project;
+  const order = { type: 'character-part-order' as const, id: randomUUID(), layerId: r1, partId: extraId,
+    startMs: 250, endMs: 250, drawOrder: 0 };
+  const before = ProjectSchema.parse({ ...supplemented, shots: supplemented.shots.map(shot => shot.id !== shotId ? shot
+    : { ...shot, timelineEvents: [...shot.timelineEvents, order] }) });
+  await service.save(root, before);
+  const files = await readdir(path.join(root, 'assets'));
+  const bytes = await readFile(path.join(root, 'project.json'));
+  const ordinary = planCharacterAppearance(before, input);
+  assertCharacterAppearanceConfirmed(ordinary);
+  expect(ordinary.project).not.toBe(before);
+  expect(() => planCharacterAppearance(before, { ...input, requireCompletePerformance: true })).toThrow('补装');
+  expect(before.shots[0]!.timelineEvents).toContainEqual(order);
+  expect((await service.openReadOnly(root)).project).toEqual(before);
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(bytes);
+  expect(await readdir(path.join(root, 'assets'))).toEqual(files);
+});
 
 it('R01-A replaces the active shared borrowed Part through the desktop command, which does not pollute the original rig', async () => {
   const { root, service, project, rig, donor, extraId, r1, newTorso } = await sceneWithDistinctDonor();

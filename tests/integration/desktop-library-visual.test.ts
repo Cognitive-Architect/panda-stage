@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -145,4 +145,60 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     expect(await engine.search({ name: 'library.visual', roots: [root], text: 'blue' }, signal)).toMatchObject({
       data: { method: 'filename', candidates: [{ relativePath: 'blue.png' }] } });
   } finally { await engine.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('stops cross-root visual work when the exact reference is revoked during decode', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-visual-access-')));
+  const a = path.join(profile, 'a'), b = path.join(profile, 'b');
+  await mkdir(a); await mkdir(b);
+  const source = 'tests/fixtures/fla-object-motion/animate-5.png';
+  await copyFile(source, path.join(a, 'reference.png'));
+  await copyFile(source, path.join(b, 'actor.png'));
+  const { createArsenalShelf } = await import('../../src/main/ipc/arsenal-shelf');
+  const shelf = createArsenalShelf(profile), index = createDesktopLibraryDirectoryIndex(profile);
+  const decode = vi.fn(async (file: string, side: number) => {
+    if (file === path.join(a, 'reference.png')) await shelf.setAgentPreview(a, false);
+    return Buffer.alloc(side * side * 4, 255);
+  });
+  const engine = createLibraryVisualSearch(profile, index, decode);
+  const signal = new AbortController().signal;
+  const command = { name: 'library.visual' as const, method: 'color-layout' as const, roots: [a, b], references: [{ root: a, relativePath: 'reference.png' }] };
+  try {
+    expect(await engine.search(command, signal, undefined, undefined, shelf)).toMatchObject({ ok: false });
+    expect(decode.mock.calls.map(call => call[0])).toEqual([path.join(a, 'reference.png')]);
+    const pixels = new Uint8Array(224 * 224 * 4).fill(255);
+    expect(await engine.search({ ...command, references: undefined }, signal, pixels, undefined, shelf)).toMatchObject({
+      ok: true, data: { candidates: [{ root: b, relativePath: 'actor.png' }] } });
+    await shelf.setAgentPreview(a, true);
+    decode.mockClear();
+    await engine.search(command, signal, undefined, undefined, shelf);
+    expect(decode.mock.calls.some(call => call[0] === path.join(a, 'reference.png'))).toBe(true);
+  } finally { await engine.close(); index.close(); shelf.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('redacts a revoked candidate at final publication without discarding other roots', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-visual-publish-')));
+  const a = path.join(profile, 'a'), b = path.join(profile, 'b');
+  await mkdir(a); await mkdir(b);
+  const source = 'tests/fixtures/fla-object-motion/animate-5.png';
+  await copyFile(source, path.join(a, 'first.png'));
+  await copyFile(source, path.join(b, 'second.png'));
+  const { createArsenalShelf } = await import('../../src/main/ipc/arsenal-shelf');
+  const shelf = createArsenalShelf(profile), index = createDesktopLibraryDirectoryIndex(profile);
+  const engine = createLibraryVisualSearch(profile, index, async (_file, side) => Buffer.alloc(side * side * 4, 255));
+  const signal = new AbortController().signal, pixels = new Uint8Array(224 * 224 * 4).fill(255);
+  const realFlush = index.flush;
+  const flush = vi.spyOn(index, 'flush').mockImplementation(async () => {
+    await shelf.setAgentPreview(a, false);
+    await realFlush();
+  });
+  try {
+    const result = await engine.search({ name: 'library.visual', method: 'color-layout', roots: [a, b] }, signal, pixels, undefined, shelf);
+    expect(result).toMatchObject({ ok: true, data: { candidates: [{ root: b, relativePath: 'second.png' }] } });
+    expect(await readFile(path.join(a, 'first.png'))).toEqual(await readFile(source));
+    await shelf.setAgentPreview(a, true);
+    expect(await engine.search({ name: 'library.visual', method: 'color-layout', roots: [b],
+      references: [{ root: a, relativePath: 'first.png' }] }, signal, undefined, undefined, shelf)).toMatchObject({
+      ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' });
+  } finally { flush.mockRestore(); await engine.close(); index.close(); shelf.close(); await rm(profile, { recursive: true, force: true }); }
 });

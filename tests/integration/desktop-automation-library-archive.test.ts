@@ -27,6 +27,11 @@ it('keeps the ZIP and inner paths separate, pins the exact member, and never ext
     source.file('乙/角色.fla', actors[1]!);
     source.file('坏/角色.fla', 'partial download');
     source.file('other.exe', 'not media');
+    const nested = new JSZip();
+    nested.file('隐藏/角色.fla', actors[0]!);
+    source.file('额外/嵌套.zip', await nested.generateAsync({ type: 'nodebuffer' }));
+    source.file('额外/未支持.7z', 'unverified archive bytes');
+
     source.file('../outside.fla', actors[0]!);
     await writeFile(file, await source.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
     const search = async (params: object) => {
@@ -40,7 +45,9 @@ it('keeps the ZIP and inner paths separate, pins the exact member, and never ext
       candidates: [{ relativePath: '来稿.zip', archiveEntry: '甲/角色.fla' }] });
     await writeFile(path.join(root, 'unrelated.fla'), actors[0]!);
     const hits = await search({ scope: 'fla-library', extensions: ['zip'], search: '背面' });
-    expect(hits).toMatchObject({ scan: { filesScanned: 3 }, diagnosticCount: 2, candidates: [
+    expect(hits).toMatchObject({ scan: { filesScanned: 3 }, diagnosticCount: 3,
+      diagnostics: expect.arrayContaining([{ root: await realpath(root), relativePath: '来稿.zip', code: 'ZIP_NESTED_UNSUPPORTED', count: 2 }]),
+      candidates: [
       { relativePath: '来稿.zip', archiveEntry: '甲/角色.fla', symbol: { displayName: '甲' } },
       { relativePath: '来稿.zip', archiveEntry: '乙/角色.fla', symbol: { displayName: '乙' } },
     ] });

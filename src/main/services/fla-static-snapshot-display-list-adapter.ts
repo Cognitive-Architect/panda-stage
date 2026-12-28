@@ -1,3 +1,4 @@
+import { FLA_SOURCE_LAYER_EVIDENCE_FRAME_LIMIT, type FlaGraphicSourceLayerRow, type FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 /**
  * P0-C03 narrow Main-side adapter from the existing bounded XFL archive
@@ -3225,6 +3226,18 @@ function buildGraphicFrameContext(
     ...(options?.onRigMatrixComputed ? { onMatrixComputed: options.onRigMatrixComputed } : {}),
   };
   const projectionDiagnostics: string[] = [];
+  const sourceLayerEvidence: FlaGraphicSourceLayerEvidence = { rows: [], omitted: 0 };
+  const recordLayerEvidence = (layerIndex: number, evidence: Pick<FlaGraphicSourceLayerRow, 'kind'> &
+    ({ kind: 'authored-hidden'; reason: 'layer-flag' | 'ancestor-folder' } |
+      { kind: 'shape-tween-held-start'; sourceSpanStart: number; sourceSpanEndExclusive: number; fallbackFrame: number })) => {
+    if (sourceLayerEvidence.rows.length >= FLA_SOURCE_LAYER_EVIDENCE_FRAME_LIMIT) {
+      sourceLayerEvidence.omitted++;
+      return;
+    }
+    const name = layers[layerIndex]?.attributes.name?.trim() || `Layer ${layerIndex + 1}`;
+    sourceLayerEvidence.rows.push({ ...evidence, layerIndex, layerName: name.slice(0, 500),
+      startFrame: frameIndex, endFrameExclusive: frameIndex + 1 });
+  };
   const sampleLayer = (
     selection: FlaTimelineFrameSelection<FlaXflElementBlock>,
     layerReasons: string[],
@@ -3267,6 +3280,8 @@ function buildGraphicFrameContext(
       // When the morph pair is outside the supported subset, keep the authored
       // start drawing on this layer, record a local diagnostic with affected group
       // and source frame range, and continue evaluating the other layers.
+      if (!sampled.ok) recordLayerEvidence(selection.layerIndex, { kind: 'shape-tween-held-start',
+        sourceSpanStart: start.index, sourceSpanEndExclusive: start.endExclusive, fallbackFrame: start.index });
       if (!sampled.ok && projectionDiagnostics.length < 32) {
         const layerLabel = layers[selection.layerIndex]?.attributes.name?.trim() || `layer-${selection.layerIndex + 1}`;
         projectionDiagnostics.push(
@@ -3584,6 +3599,12 @@ function buildGraphicFrameContext(
     const { parentMaskIndex } = hierarchy;
     const isMask = layer.attributes.layerType?.toLowerCase() === 'mask' && !hierarchy.hiddenByFolder;
     const stageView = stageViews?.value[selection.layerIndex];
+    const type = layer.attributes.layerType?.toLowerCase();
+    if (!isMask && type !== 'mask' && type !== 'guide' && type !== 'camera' && type !== 'folder' &&
+        (hierarchy.hiddenByFolder || sourceLayerIsHidden(layer.attributes))) {
+      recordLayerEvidence(selection.layerIndex, { kind: 'authored-hidden',
+        reason: hierarchy.hiddenByFolder ? 'ancestor-folder' : 'layer-flag' });
+    }
     if (stageView?.matrix === null && !isMask) {
       if (stageView.warning && projectionDiagnostics.length < 32) {
         projectionDiagnostics.push(`${layer.attributes.name ?? selection.layerIndex + 1}：${stageView.warning}`.slice(0, 500));
@@ -3628,6 +3649,7 @@ function buildGraphicFrameContext(
     value: {
       frameIndex,
       ...(projectionDiagnostics.length ? { projectionDiagnostics } : {}),
+      ...(sourceLayerEvidence.rows.length || sourceLayerEvidence.omitted ? { sourceLayerEvidence } : {}),
       layers: stageViews
         ? [...resolvedLayers].reverse().sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0))
         : normalizeXflTimelineLayersForPainterOrder(resolvedLayers),

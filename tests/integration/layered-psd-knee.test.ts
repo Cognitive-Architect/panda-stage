@@ -1,5 +1,8 @@
 import { planKneeAudition, planKneePlaceholder } from '../../src/domain/services/KneeAuditionService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
+import { decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
+import { previewPsd } from '../../src/main/services/autorig/PsdLibraryPreview';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { createHash, randomUUID } from 'node:crypto';
 import { selectedSourceVersion, withSelectedSourceDigest } from '../../src/main/services/selected-source-version';
@@ -258,4 +261,106 @@ it('rejects flat or oversized files and reports unhandled masked layers without 
   const out = readLayeredPsd(layered);
   expect(out.cuts.map(row => row.name)).toEqual(['Head']);
   expect(out.skipped).toEqual([{ name: '复杂膝部', reason: expect.stringContaining('蒙版') }]);
+});
+
+it('recomposes two overlapping PSD batches into the explicit pristine instance in either import order', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-psd-batches-'));
+  try {
+    const service = new ProjectService();
+    const sourcePath = path.join(dir, '袖口.psd');
+    const bytes = writePsdBuffer({ width: 80, height: 80, imageData: pixels(80,80,5), children: [
+      { name: '袖口组', children: [section('袖', 18, 20, 24, 24, 200)] },
+      { name: '手组', children: [section('手', 28, 26, 24, 24, 70)] },
+      { ...section('遮罩稿', 0, 0, 12, 12, 130), mask: { top: 0, left: 0, imageData: pixels(12,12,120), defaultColor: 0 } },
+    ] });
+    await writeFile(sourcePath, bytes);
+    const sourceVersion = withSelectedSourceDigest(selectedSourceVersion(await lstat(sourcePath, { bigint: true })), createHash('sha256').update(bytes).digest('hex'));
+    const full = await previewPsd(sourcePath, sourceVersion, false, new AbortController().signal);
+    const reference = decodePngBufferToRgba(Buffer.from(full.pngBase64, 'base64'));
+    for (const order of [[[1,0],[0,0]], [[0,0],[1,0]]]) {
+      const projectRoot = path.join(dir, randomUUID() + '.pandastage');
+      const initial = await service.create(projectRoot, { name: '拆件顺序' });
+      const scene = new ShotService().create(initial.project, { name: '镜头', durationMs: 3000 });
+      const saved = await service.save(projectRoot, scene, 1);
+      let snapshot = { project: saved.project, revision: 1, openInstanceId: 7 };
+      let lateTamper: string | undefined;
+      const importer = new AssetImportService({ projectService: service, getCurrentProjectSnapshot: () => snapshot,
+        faults: { beforeProjectBuild: async () => { if (lateTamper) await writeFile(lateTamper, 'late wrong pixels'); } } });
+      const shotId = scene.shots[0]!.id;
+      const add = async (layerPaths: number[][], appendLayerId?: string) => {
+        const result = await importLayeredPsd({ sourcePath, expectedSourceVersion: sourceVersion, layerPaths, appendLayerId,
+          projectRoot, project: snapshot.project, shotId, baseRevision: snapshot.revision, openInstanceId: 7,
+          operationId: randomUUID(), name: randomUUID() }, importer, () => false, () => snapshot);
+        snapshot = { ...snapshot, project: result.project, revision: result.savedRevision };
+        return result;
+      };
+      const first = await add([order[0]!]);
+      const oldActor = snapshot.project.characters.find(row => row.id === first.characterId);
+      if (oldActor?.mode !== 'adaptive-parts') throw Error('expected assembly');
+      const prior = oldActor.parts[0]!;
+      const firstLayer = snapshot.project.shots[0]!.layers[0]!;
+      const selectedAsset = snapshot.project.assets.find(row => row.id === prior.assetId)!;
+      const selectedFile = path.join(projectRoot, selectedAsset.relativePath);
+      const originalImage = await readFile(selectedFile);
+      await writeFile(selectedFile, 'wrong pixels');
+      await expect(add([order[1]!], first.layerId)).rejects.toThrow('画稿缺失或变化');
+      await writeFile(selectedFile, originalImage);
+      const firstProject = snapshot.project;
+      lateTamper = selectedFile;
+      try {
+        await expect(add([order[1]!], first.layerId)).rejects.toThrow('画稿缺失或变化');
+        expect((await service.openReadOnly(projectRoot)).project).toEqual(firstProject);
+      } finally { lateTamper = undefined; await writeFile(selectedFile, originalImage); }
+      const otherOccurrence = new ShotService().duplicate(firstProject, shotId);
+      snapshot = { ...snapshot, project: otherOccurrence };
+      await expect(add([order[1]!], first.layerId)).rejects.toThrow('复用');
+      snapshot = { ...snapshot, project: firstProject };
+      const edited = structuredClone(firstProject);
+      const editedActor = edited.characters.find(row => row.id === first.characterId)!;
+      if (editedActor.mode !== 'adaptive-parts') throw Error('expected assembly');
+      editedActor.parts[0]!.restTransform.tx += 2;
+      snapshot = { ...snapshot, project: edited };
+      await expect(add([order[1]!], first.layerId)).rejects.toThrow('修改');
+      snapshot = { ...snapshot, project: firstProject };
+      const result = await add([order[1]!], first.layerId);
+      const disk = (await service.openReadOnly(projectRoot)).project;
+      expect(result).toMatchObject({ characterId: first.characterId, layerId: first.layerId });
+      expect(disk.characters).toHaveLength(1);
+      expect(disk.shots[0]!.layers).toHaveLength(1);
+      const actor = disk.characters[0]!;
+      if (actor.mode !== 'adaptive-parts') throw Error('expected adaptive parts');
+      expect(actor.parts.map(p => [p.displayName, p.drawOrder, p.restTransform.tx, p.restTransform.ty])).toEqual([['手',0,28,26],['袖',1,18,20]]);
+      expect(actor.parts.find(p => p.partId === prior.partId)).toMatchObject({ assetId: prior.assetId, restTransform: prior.restTransform });
+      expect(disk.shots[0]!.layers[0]).toMatchObject({ id: firstLayer.id, x: disk.width/2, y: disk.height/2 });
+      expect(result.omitted[0]).toMatchObject({ name: '遮罩稿', reason: expect.stringContaining('[2]') });
+      const sample = (p: typeof disk) => {
+        const shot = p.shots[0]!;
+        const layer = evaluateShotAtTime(shot, 0, p).layers.find(row => row.id === first.layerId)!;
+        return { layer, parts: resolveLayerVisualParts(p, shot, layer, 0).parts };
+      };
+      const oldVisual = sample(firstProject), newVisual = sample(disk);
+      const oldPart = oldVisual.parts.find(row => row.partId === first.layerId + ":" + prior.partId)!;
+      const newPart = newVisual.parts.find(row => row.partId === first.layerId + ":" + prior.partId)!;
+      expect(newVisual.layer.x + newPart.imageTransform!.tx).toBe(oldVisual.layer.x + oldPart.imageTransform!.tx);
+      expect(newVisual.layer.y + newPart.imageTransform!.ty).toBe(oldVisual.layer.y + oldPart.imageTransform!.ty);
+      const reconstructed = new Uint8Array(reference.width * reference.height * 4);
+      for (const part of newVisual.parts) {
+        if (!part.assetId || !part.imageTransform) continue;
+        const asset = disk.assets.find(row => row.id === part.assetId)!;
+        const rgba = decodePngBufferToRgba(await readFile(path.join(projectRoot, asset.relativePath)));
+        // Native evaluated painter order and transforms, real imported PNGs.
+        const left = part.imageTransform.tx + 35, top = part.imageTransform.ty + 35;
+        for (let y = 0; y < rgba.height; y++) for (let x = 0; x < rgba.width; x++) {
+          const offset = (y * rgba.width + x) * 4;
+          if (rgba.data[offset + 3] === 255) reconstructed.set(rgba.data.subarray(offset, offset + 4),
+            ((y + top) * reference.width + x + left) * 4);
+        }
+      }
+      expect(reconstructed).toEqual(Uint8Array.from(reference.data));
+      expect(reconstructed[(35 * reference.width + 33) * 4]).toBe(200); // sleeve overlaps the hand
+      await expect(add([order[1]!], first.layerId)).rejects.toThrow('已');
+      expect((await service.openReadOnly(projectRoot)).project).toEqual(disk);
+    }
+    expect(await readFile(sourcePath)).toEqual(bytes);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

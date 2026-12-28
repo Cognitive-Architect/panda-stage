@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Image, Info, Layers, Play } from 'lucide-react';
-import type { ArsenalProfile, FlaLibraryCandidate, FlaLibraryResult } from '../../../shared/fla-library-api';
+import type { ArsenalActorWorkScope, ArsenalProfile, FlaLibraryCandidate, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
+import { trialCandidateIdentity } from './arsenalDrag';
+import { ArsenalActorWork } from './ArsenalActorWork';
+import { ArsenalActorTrials } from './ArsenalActorTrials';
 import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-actor.css';
 
 type Cover = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
-export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, onPick, onClose, draggable }: {
+export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, onPick, onClose, draggable, workScope }: {
+  workScope?: ArsenalActorWorkScope;
   draggable?: boolean; anchor: FlaLibraryCandidate; selected?: FlaLibraryCandidate; preview?: Preview; busy: boolean;
   invoke: Invoke; query: string; onPick(item: FlaLibraryCandidate): void; onClose(): void;
 }) {
@@ -16,6 +20,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
   const [deep, setDeep] = useState(!!anchor.location && anchor.location !== 'stage');
   const [actor, setActor] = useState<ArsenalProfile>();
   const [offset, setOffset] = useState(0);
+  const [purpose, setPurpose] = useState<'same' | 'variant'>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [details, setDetails] = useState(false);
@@ -33,7 +38,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
     const { code, relativePath, sourceVersion, archiveEntry, libraryItemName } = anchor;
     setLoading(true);
     setError('');
-    void invoke({ kind: 'profile', code, relativePath, sourceVersion, libraryItemName, archiveEntry, offset, includeLibrary: deep })
+    void invoke({ kind: 'profile', code, relativePath, sourceVersion, libraryItemName, archiveEntry, offset, includeLibrary: deep, ...(purpose && { purpose }) })
       .then(result => {
         if (!alive || result?.kind !== 'profile') return;
         setActor(old => !offset || !old ? result : { ...result, items: [...old.items, ...result.items] });
@@ -41,7 +46,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         if (alive) setError(reason instanceof Error ? reason.message : '未能读取档案。');
       }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [anchor, deep, invoke, offset]);
+  }, [anchor, deep, invoke, offset, purpose]);
 
   useEffect(() => {
     if (!actor || !root.current) return;
@@ -81,8 +86,13 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
     <div className="arsenal-shelf-bar">
       <IconButton aria-label="返回候选" title="返回候选" variant="secondary"
         icon={<ArrowLeft size={16} />} onClick={onClose} />
-      <strong className="arsenal-caption" title={actor?.assigned ? '手动归组 · ' + actor.label : actor?.label}>
-        {actor?.assigned ? actor.label : actor?.label.split('/').pop() || anchor.libraryItemName}</strong>
+      <strong className="arsenal-caption" title={actor?.recordedAssignment ? (actor.assigned ? '手动归组 · 所选原件已核对 · ' : actor.selectedAssignmentVerified ? '所选原件已核对；其余历史归组需核对现版本 · ' : '历史归组需核对现版本 · ') + actor.label : actor?.label}>
+        {actor?.recordedAssignment ? actor.label + (actor.assigned ? '' : '（历史归组，需核对现版本）') : actor?.label.split('/').pop() || anchor.libraryItemName}</strong>
+      <select aria-label="造型排序目的" disabled={busy || loading} value={purpose ?? 'same'} onChange={event => {
+        setPurpose(event.currentTarget.value as 'same' | 'variant'); setOffset(0); setActor(undefined); setHover(undefined);
+      }}>
+        <option value="same">原造型优先</option><option value="variant">不同原名造型优先</option>
+      </select>
       <IconButton aria-label="悬停试播造型" aria-pressed={motion.enabled} title="悬停试播"
         icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'}
         onClick={() => { setHover(undefined); motion.toggle(); }} />
@@ -93,6 +103,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         variant="secondary" onClick={() => setDetails(!details)} />
     </div>
 
+    {actor?.rankingBasis && <small>{actor.rankingBasis === 'exact-selected-first' ? '已选原件优先' : '同组不同作者原名优先，身份和动作仍需核对'}</small>}
     {details && <div className="arsenal-actor-details">
       <strong>{selected?.libraryItemName ?? anchor.libraryItemName}</strong>
       <div>{[anchor.relativePath, anchor.archiveEntry].filter(Boolean).join(' › ')}</div>
@@ -103,6 +114,13 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
       {!!active?.parents?.length && <details><summary>所属元件 · {active.parents.length}</summary>
         {active.parents.map(parent => <div key={parent}>{parent}</div>)}
       </details>}
+      <ArsenalActorTrials key={JSON.stringify([(selected ?? anchor).relativePath, (selected ?? anchor).sourceVersion,
+        (selected ?? anchor).archiveEntry, (selected ?? anchor).libraryItemName])} candidate={selected ?? anchor} invoke={invoke} busy={busy} />
+      {workScope ? <ArsenalActorWork key={JSON.stringify([workScope, (selected ?? anchor).relativePath, (selected ?? anchor).sourceVersion,
+        (selected ?? anchor).archiveEntry, (selected ?? anchor).libraryItemName])} candidate={selected ?? anchor}
+        scope={workScope} preview={preview?.code === (selected ?? anchor).code ? preview : undefined} invoke={invoke} busy={busy} />
+        : <p>保存当前作品后可建立独立角色映射。</p>}
+
     </div>}
     {loading && <span role="status">读取造型中</span>}
     {error && <span role="alert">{error}</span>}
@@ -115,7 +133,8 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         const frames = current?.target.frameCount ?? cover?.frameCount;
         const image = sample?.pngBase64 ?? current?.pngBase64 ?? cover?.pngBase64;
         const caption = variant || '原造型';
-        return <button type="button" draggable={draggable && !busy} className="arsenal-shelf-item" key={code} data-profile-code={code}
+        return <button type="button" draggable={draggable && !busy} className="arsenal-shelf-item" key={code} data-profile-code={code} data-trial-candidate={trialCandidateIdentity(item)}
+          data-trial-frame={current?.target.selectedFrameIndex}
           aria-label={'切换造型 ' + caption} aria-pressed={selected?.code === code} title={item.libraryItemName}
           onPointerEnter={() => {
             if (!motion.enabled || busy || !frames || frames <= 1) return;

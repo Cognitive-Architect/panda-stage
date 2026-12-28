@@ -15,8 +15,12 @@ it('shares one sheet during playback and adopts the selected crop order and grid
   const cells = frames.map((_, i) => ({ x: i % 2 * 90, y: Math.floor(i / 2) * 80, width: 90, height: 80 }));
   const invoke = vi.fn(async (op: FlaLibraryOperation) => {
     if (op.kind !== 'media-preview' || !op.sequence?.sheet) throw Error('The source picture must not reload per frame');
-    return { kind: 'media-preview' as const, sequence: { prefix: '芽芽', count: 4, first: 1, last: 4, missing: 0,
-      duplicates: 0, issues: [], frames, next: null, sheet: { layout: op.sequence.sheet, width: 180, height: 160, cells } } };
+    const chosen = op.sequence.atlasAction === 'blink' ? [3, 1, 3] : [0, 1, 2, 3];
+    return { kind: 'media-preview' as const, sequence: { prefix: '芽芽', count: chosen.length, first: 1, last: 4, missing: 0,
+      duplicates: 0, issues: [], frames: chosen.map(i => frames[i]!), next: null,
+      atlas: { actions: [{ name: 'blink', count: 3, missing: 0 }, { name: 'bad', count: 2, missing: 1 }],
+        ...(op.sequence.atlasAction && { selected: op.sequence.atlasAction }) },
+      sheet: { layout: op.sequence.sheet, width: 180, height: 160, cells: chosen.map(i => cells[i]!) } } };
   });
   const library = vi.fn(async () => ({ status: 'media-import', result: { ok: true, status: 'cancelled' } }));
   vi.stubGlobal('pandaStage', { projectResourceImport: { library } });
@@ -57,6 +61,22 @@ it('shares one sheet during playback and adopts the selected crop order and grid
       placement: { shotId: IDS.shot, startTimeMs: 0 },
     } }));
     expect(invoke.mock.calls).toHaveLength(reads);
+    const choice = host.querySelector<HTMLSelectElement>('select[aria-label="图集动作"]')!;
+    expect(choice.querySelector('option[value="bad"]')?.hasAttribute('disabled')).toBe(true);
+    await act(async () => { choice.value = 'blink'; choice.dispatchEvent(new Event('change', { bubbles: true })); });
+    await set('序列帧率', '8');
+    await click('动画入镜');
+    expect(library).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'sequence-import', imageSequence: {
+      sheet: expect.objectContaining({ rows: 2, columns: 2 }), frames: [frames[3], frames[1], frames[3]], fps: 8,
+      placement: { shotId: IDS.shot, startTimeMs: 0 },
+    } }));
+    await click('剪辑序列');
+    await click('移除此帧');
+    await click('重复此帧');
+    await click('动画入镜');
+    expect(library).toHaveBeenLastCalledWith(expect.objectContaining({ imageSequence: expect.objectContaining({
+      frames: [frames[1], frames[1], frames[3]],
+    }) }));
   } finally {
     await act(async () => root.unmount());
     host.remove();

@@ -1,9 +1,10 @@
 import path from 'node:path';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -17,7 +18,7 @@ import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { libraryPictureCover, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { libraryPictureCover, prepareLibraryHistoryCheck, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -33,6 +34,7 @@ const Page = z.object({
     scene: z.object({ name: z.string(), sourceTimelineIndex: z.int().nonnegative() }).optional(),
   })),
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
+  diagnostics: z.array(z.object({ relativePath: z.string().optional(), code: z.string(), sourceVersion: z.string().optional() })).optional(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
 const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.object({
@@ -47,32 +49,61 @@ type PictureServices = {
 const Related = z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) }));
 const Pictures = z.object({
   candidates: z.array(z.object({
-    root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
-    related: Related.optional(),
+    root: z.string(), relativePath: z.string(), sourceVersion: z.string(), availability: z.enum(['cloud-only', 'unknown']).optional(), score: z.number().optional(),
+    related: Related.optional(), comparisons: z.array(LibraryVisualComparisonSchema).max(10).optional(),
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
+  modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
+  limitations: z.array(LibraryVisualLimitationSchema).optional(),
+  partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
   scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
     unavailableDirectories: z.int() }).optional(),
 });
 async function findPictures(visual: PictureServices['visual'], directory: string,
-  operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
+  operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal, shelf?: ArsenalShelf): Promise<FlaLibraryResult> {
   if (!visual) throw Error('图片检索服务未就绪。');
-  const { text, reference, fileOffset, pixels, aspect } = operation;
-  const result = text || reference || pixels
-    ? await visual.search({ name: 'library.visual', roots: [directory], text, fileOffset, limit: 48,
-      references: reference ? [{ root: directory, relativePath: reference.relativePath,
-        expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
+  const { text, reference, fileOffset, pixels, aspect, pathFilter, contrast, references, historyGuard } = operation;
+  if (historyGuard && !shelf) throw Error('历史来源授权无法核对。');
+  const access = historyGuard && shelf ? { mayPreview: shelf.mayPreview, takeVisual: () => true } : undefined;
+  const pins = references ?? (reference ? [reference] : []);
+  if (access) {
+    const checked = (await prepareLibraryHistoryCheck(directory, pins.map(({ relativePath, sourceVersion }) => ({ relativePath, sourceVersion })), signal, access.mayPreview))();
+    if (checked.some(row => row.status !== 'current')) throw Error('历史参考已失效或撤权，请更换后重查。');
+  }
+  const result = text || reference || pixels || references
+    ? await visual.search({ name: 'library.visual', roots: [directory], text, search: pathFilter, fileOffset, limit: 48,
+      references: references ? references.map(({ sourceVersion, ...condition }) => ({
+        root: directory, expectedSource: sourceVersion, ...condition, candidateRegion: condition.region,
+      })) : reference ? contrast ? contrast.map(condition => ({ root: directory, relativePath: reference.relativePath,
+        expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
+        expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect, access)
     : await visual.browse(directory, fileOffset, signal);
-  const { candidates, method, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const key = ({ relativePath, sourceVersion }: { relativePath: string; sourceVersion: string }) => JSON.stringify([relativePath, sourceVersion]);
   const items = [];
   for (const { root, ...candidate } of candidates) {
     signal.throwIfAborted();
-    // Directory listings are indexed by the canonical root returned by search.
+    // Don't enumerate related paths of a presently restricted source. For
+    // allowed sources, finish every awaited decoration before final re-pins.
+    if (access && (!access.mayPreview(path.join(root, candidate.relativePath)) ||
+      !access.mayPreview(path.join(directory, candidate.relativePath)))) continue;
     const related = candidate.related ?? await visual.related({ root, relativePath: candidate.relativePath });
     items.push({ ...candidate, related: related.map(x => x.nextCommand.params.file) });
   }
-  return { kind: 'pictures', method: method ?? 'browse', items, scanned: scan?.filesScanned ?? items.length,
+  const sources = [...new Map([...pins, ...items, ...(partSuggestions?.flatMap(part => part.candidate ? [part.candidate] : []) ?? [])]
+    .map(({ relativePath, sourceVersion }) => [key({ relativePath, sourceVersion }), { relativePath, sourceVersion }])).values()];
+  const finalCheck = access ? await prepareLibraryHistoryCheck(directory, sources, signal, access.mayPreview) : undefined;
+  // This is the publisher's last await. Perform the synchronous final
+  // metadata/parent-path and grant sweep directly before returning the page.
+  const current = finalCheck ? new Set(finalCheck().filter(row => row.status === 'current').map(key)) : undefined;
+  if (current && pins.some(pin => !current.has(key(pin)))) throw Error('历史参考已失效或撤权，请更换后重查。');
+  const visibleParts = current ? partSuggestions?.map(part => part.candidate && !current.has(key(part.candidate))
+    ? { ...part, candidate: null } : part) : partSuggestions;
+  const visibleItems = current ? items.filter(item => current.has(key(item))) : items;
+  return { kind: 'pictures', method: method ?? 'browse',
+    ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
+    ...(visibleParts ? { partSuggestions: visibleParts } : {}), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
 }
@@ -122,6 +153,8 @@ const nativePlan = z.object({ nextCommand: z.object({
 function data(result: DesktopAutomationResult) {
   if (!result.ok) {
     if (result.message === 'SOURCE_CHANGED') throw Error('来源已更新，请重新搜索。');
+    if (result.message === 'LOW_DISK_VISUAL_PAUSED') throw Error('可用空间不足，识图暂缓；仍可按名称查找。');
+    if (result.message === 'VISUAL_WORKLOAD_PAUSED') throw Error('识图已暂停，可在素材缓存中恢复或按名称查找。');
     if (result.code === 'UNAVAILABLE') throw Error('正在处理另一项素材，请稍后重试。');
     throw Error('当前素材已失效，请重新选择。');
   }
@@ -160,7 +193,7 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
-  let active: { id: string; directory: string; relativePath: string; jobs: Jobs; sequenceId?: string } | undefined;
+  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string; jobs: Jobs; sequenceId?: string } | undefined;
   let controller: AbortController | undefined;
   let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
   function close() {
@@ -198,7 +231,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
     if (operation.kind === 'motion') {
       if (controller || !pictures.motion) return null;
-      return pictures.motion.sample(directory, operation);
+      if (operation.expectedDigest && !pictures.shelf) return null;
+      return pictures.motion.sample(directory, operation, operation.expectedDigest && pictures.shelf
+        ? source => pictures.shelf!.mayPreview(source) && pictures.shelf!.canOperateLexical(source, 2) : undefined);
     }
     if (operation.kind === 'agent-access') {
       if (!pictures.shelf) throw Error('选集服务暂不可用。');
@@ -219,6 +254,37 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const jobs = active?.jobs;
       return pictures.shelf.run(directory, action, 'director', jobs?.shelfSelection.bind(jobs));
     }
+    if (operation.kind === 'retrieve-source') {
+      const request = new AbortController();
+      thumbnails.add(request);
+      try {
+        const { relativePath, sourceVersion } = operation;
+        const reply = data(await previewDesktopLibrary({ name: 'library.preview', mode: 'retrieve',
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion }] }, undefined, request.signal));
+        const [result] = z.array(z.object({ status: z.string(), reason: z.string().optional(), sourceVersion: z.string().optional() })).parse(reply.results);
+        if (result?.status !== 'retrieved' || !result.sourceVersion) throw Error(previewFailureMessage(result?.reason));
+        return { kind: 'source-retrieved', relativePath, sourceVersion: result.sourceVersion };
+      } catch (error) {
+        if (request.signal.aborted) return null;
+        throw error;
+      } finally { thumbnails.delete(request); }
+    }
+    if (operation.kind === 'inspection-handoff') {
+      const jobs = getJobs();
+      if (!jobs) throw Error('助手精查批次不可用。');
+      const request = new AbortController();
+      thumbnails.add(request);
+      try { return await jobs.reviewInspectionHandoff(directory, operation.batchId, request.signal, operation.coverId); }
+      finally { thumbnails.delete(request); }
+    }
+    if (operation.kind === 'history-check') {
+      if (!pictures.shelf) throw Error('历史来源授权无法核对。');
+      const request = new AbortController();
+      thumbnails.add(request);
+      try {
+        return { kind: 'history-check', sources: (await prepareLibraryHistoryCheck(directory, operation.sources, request.signal, pictures.shelf.mayPreview))() };
+      } finally { thumbnails.delete(request); }
+    }
     if (operation.kind === 'thumbnail' || operation.kind === 'editable-svg') {
       const request = new AbortController();
       thumbnails.add(request);
@@ -229,13 +295,14 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           return { kind: 'editable-svg', svg, sourceVersion: expectedSource };
         }
         if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(relativePath)) throw Error('请选择图片。');
-        if (operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
+        if (operation.historyGuard && !pictures.shelf) throw Error('历史来源授权无法核对。');
+        if (!operation.historyGuard && operation.preferBitmap && !operation.large && /\.(png|jpe?g|webp)$/iu.test(relativePath)) {
           const cover = await coverSource(directory, operation, request.signal);
           if (cover) return cover;
         }
         const generator = operation.large ? getGenerator?.() : pictures.thumbnail;
         return { kind: 'thumbnail', ...await libraryPictureCover({ root: directory, relativePath,
-          expectedSource: sourceVersion }, generator, request.signal, pictures.media) };
+          expectedSource: sourceVersion }, generator, request.signal, pictures.media, operation.historyGuard ? pictures.shelf?.mayPreview : undefined) };
       } catch (error) {
         if (request.signal.aborted) return null;
         throw error;
@@ -251,6 +318,16 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
+    let trialEvidence: { selected: NonNullable<ReturnType<Jobs['shelfSelection']>>;
+      jobId: string; previewId: string; sequenceId: string; range: { startFrameIndex: number; endFrameIndex: number };
+      failure: 'render-failed' | 'preview-failed' } | undefined;
+    async function retainTrial(outcome: 'rendered' | 'render-failed' | 'preview-failed', fps?: number) {
+      if (!trialEvidence || !pictures.shelf || signal.aborted) return false;
+      const { selected, jobId, previewId, sequenceId, range } = trialEvidence;
+      try {
+        return await pictures.shelf.recordActorTrial(directory, selected, { jobId, previewId, sequenceId, range, outcome, fps }, signal);
+      } catch { return false; }
+    }
     try {
       if (operation.kind === 'media') {
         const { search, offset, filter } = operation;
@@ -264,9 +341,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
       }
       if (operation.kind === 'media-preview') {
-        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence } = operation;
+        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence, verifyVideo, verifyAudio } = operation;
         const reply = data(await previewDesktopLibrary({ name: 'library.preview',
-          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence,
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence, ...(verifyVideo && { verifyVideo }), ...(verifyAudio && { verifyAudio }),
             layerImages: /\.psd$/iu.test(relativePath) || undefined }] },
         getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
         const [preview] = z.array(z.looseObject({ status: z.string() })).parse(reply.results);
@@ -275,28 +352,50 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         return { kind: 'media-preview', ...LibraryMediaPreview.parse(preview) };
       }
       if (operation.kind === 'profile') {
-        const links = pictures.shelf?.actors(await openLibraryRoot(directory));
+        const actorRoot = await openLibraryRoot(directory);
+        const links = pictures.shelf?.actors(actorRoot);
         const actor = links?.get(actorKey(operation, operation.libraryItemName));
         const files = links && actor ? new Set([...links.values()].filter(link => link.label === actor.label).map(link => link.file)) : undefined;
         const result = await castDesktopLibrary({ name: 'library.cast', roots: [directory], file: files ? undefined : operation.relativePath,
           scope: operation.includeLibrary ? 'fla-library' : 'fla-stage', detail: 'full',
-          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset }] }, signal, index, pictures.shelf, files);
+          roles: [{ id: 'selected', lock: operation.code, profileOffset: operation.offset, purpose: operation.purpose }] }, signal, index, pictures.shelf, files);
         const matches = ActorGroups.parse(data(result)).roles[0]?.groups.filter(({ choices }) => {
-          const item = choices[0]?.nextCommand.params;
-          return choices[0]?.libraryItemName === operation.libraryItemName && item?.expectedSource === operation.sourceVersion &&
-            item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
+          return choices.some(choice => {
+            const item = choice.nextCommand.params;
+            return choice.libraryItemName === operation.libraryItemName && item.expectedSource === operation.sourceVersion &&
+              item.archiveEntry === operation.archiveEntry && item.relativePath === operation.relativePath;
+          });
         });
         if (matches?.length !== 1) throw Error('来源已变化或未找到对应造型，请重新搜索。');
-        return matches[0]!.profile;
+        const profile = matches[0]!.profile;
+        // Only this explicitly chosen source may be fingerprinted; peers in
+        // the historical group are still name/catalog suggestions.
+        if (profile.recordedAssignment && actor?.digest) {
+          const selected = await resolveLibrarySource({ root: directory, relativePath: operation.relativePath,
+            archiveEntry: operation.archiveEntry, expectedSource: operation.sourceVersion }, true, new HashService(), signal).catch(() => undefined);
+          signal.throwIfAborted();
+          const latest = pictures.shelf?.actors(actorRoot).get(actorKey(operation, operation.libraryItemName));
+          if (selected && !selected.reason && selected.selectedVersion &&
+              latest?.label === profile.label && latest.digest === actor.digest &&
+              splitSelectedSourceVersion(selected.selectedVersion).digest === actor.digest) {
+            profile.selectedAssignmentVerified = true;
+            if (profile.total === 1) profile.assigned = true;
+          }
+        }
+        return profile;
       }
-      if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal);
+      if (operation.kind === 'visual') return await findPictures(pictures.visual, directory, operation, signal, pictures.shelf);
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
           scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
-          search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
+          search: operation.search, file: operation.file, pathFilter: operation.pathFilter, exactName: operation.exactName, limit: 24, ...operation.cursor }, signal, index)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
+        const pendingSources = page.diagnostics?.flatMap(row => ['CLOUD_SOURCE_PENDING', 'SOURCE_AVAILABILITY_UNKNOWN'].includes(row.code) && row.relativePath && row.sourceVersion
+          ? [{ relativePath: row.relativePath, sourceVersion: row.sourceVersion,
+            availability: row.code === 'CLOUD_SOURCE_PENDING' ? 'cloud-only' as const : 'unknown' as const }] : []);
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
+          ...(pendingSources?.length && { pendingSources }),
           items: page.candidates.map(({ symbol, scene, ...file }) => {
             if (symbol) return { ...file, ...symbol };
             if (!scene) throw Error('找不到场景。');
@@ -313,26 +412,70 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       }
       const jobs = getJobs();
       if (!jobs?.hasSnapshotPreview) throw Error('元件预览服务未就绪。');
+      const grant = (file: string) => !!pictures.shelf && pictures.shelf.mayPreview(file) && pictures.shelf.canOperateLexical(file, 2);
+      async function pinHandoff(session: NonNullable<typeof active>) {
+        const lexical = path.resolve(session.directory, session.relativePath);
+        const source = jobs!.sourceForJob(session.id);
+        if (!session.expectedDigest || !source || !grant(lexical) || !grant(source)) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        const ref = { root: session.directory, relativePath: session.relativePath, expectedSource: session.sourceVersion, archiveEntry: session.archiveEntry };
+        const pin = await resolveLibrarySource(ref, true, new HashService(), signal, grant);
+        if (pin.reason || pin.kind !== 'fla' || pin.source !== source || splitSelectedSourceVersion(pin.selectedVersion).digest !== session.expectedDigest)
+          throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        return () => {
+          signal.throwIfAborted();
+          if (active !== session || jobs!.sourceForJob(session.id) !== source || !grant(lexical) || !grant(source) ||
+              !matchesSelectedSourceSync(lexical, pin.sourceVersion, source)) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        };
+      }
       if (operation.kind === 'inspect') {
+        if (operation.expectedDigest && !pictures.shelf) throw Error('助手来源权限不可核对。');
         const { relativePath, sourceVersion, libraryItemName, archiveEntry } = operation;
         const started = data(await inspectDesktopLibrary({ name: 'library.inspect', root: directory, relativePath,
           archiveEntry, expectedSource: sourceVersion, libraryItemName, sourceTimelineIndex: operation.sourceTimelineIndex,
-          frameIndex: operation.frameIndex }, signal, jobs.start));
+          frameIndex: operation.frameIndex }, signal, (...args) => {
+            if (operation.expectedDigest && splitSelectedSourceVersion(args[1]).digest !== operation.expectedDigest)
+              return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
+            return jobs.start(...args);
+          }, operation.expectedDigest && pictures.shelf
+            ? source => [path.resolve(directory, relativePath), source].every(file =>
+              pictures.shelf!.mayPreview(file) && pictures.shelf!.canOperateLexical(file, 2)) : undefined));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
-        active = { id, directory, relativePath, jobs };
+        active = { id, directory, relativePath, sourceVersion, archiveEntry, expectedDigest: operation.expectedDigest, jobs };
       } else if (operation.kind === 'frame') {
+        if (active?.expectedDigest) (await pinHandoff(active))();
         data(jobs.changeSymbolFrame(operation.jobId, operation.previewId, operation.frameIndex));
       }
       const id = active!.id;
       const selection = Selection.parse(await ready(() => jobs.symbolStatus(id), signal));
       const { actions, snapshot, previewId } = selection;
+      const guarded = active?.expectedDigest ? active : undefined;
+      if (guarded) {
+        if (snapshot.source.sha256 !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        (await pinHandoff(guarded))();
+      }
       if (operation.kind === 'companion') {
+        // Companion media was not an exact submitted handoff candidate.
+        // The director can explicitly open it through the ordinary source route.
+        if (guarded) throw Error('助手批次不核对配图，请从普通来源明确选择。');
         if (operation.previewId !== previewId || !active || !isPairedPreview(active.relativePath, operation.relativePath)) {
           throw Error('配图与当前来源不匹配。');
         }
-        return { kind: 'companion', ...await libraryPictureCover({ root: directory, relativePath: operation.relativePath,
-          expectedSource: operation.sourceVersion }, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media) };
+        if (pictures.shelf && await pictures.shelf.materialDetached(directory,
+          { relativePath: active.relativePath, sourceVersion: active.sourceVersion, archiveEntry: active.archiveEntry },
+          { relativePath: operation.relativePath, sourceVersion: operation.sourceVersion })) {
+          throw Error('该配图已解除关联，可从资源库独立查看。');
+        }
+        const ref = { root: directory, relativePath: operation.relativePath, expectedSource: operation.sourceVersion };
+        const pin = async () => {
+          const result = await resolveLibrarySource(ref, true, new HashService(), signal);
+          if (result.reason) throw Error(previewFailureMessage(result.reason));
+          return splitSelectedSourceVersion(result.selectedVersion).digest!;
+        };
+        const companionDigest = await pin();
+        const cover = await libraryPictureCover(ref, getGenerator?.() ?? pictures.thumbnail, signal, pictures.media);
+        if (await pin() !== companionDigest) throw Error('素材版本已变化，请重新预览。');
+        return { kind: 'companion', ...cover, companionDigest };
       }
       if (operation.kind !== 'prepare' && operation.kind !== 'rehearse') {
         const modes: Extract<FlaLibraryResult, { kind: 'preview' }>['modes'] = ['snapshot'];
@@ -362,8 +505,14 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
         const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range)).sequenceId);
         session.sequenceId = sequenceId;
-        if (operation.kind === 'rehearse') rehearsal = { previewId, sequenceId, signal };
+        if (operation.kind === 'rehearse') {
+          rehearsal = { previewId, sequenceId, signal };
+          const selected = guarded ? undefined : jobs.shelfSelection(id, previewId);
+          if (selected && selected.sourceTimelineIndex === undefined) trialEvidence = { selected, jobId: id, previewId, sequenceId,
+            range: { startFrameIndex: range.startFrameIndex, endFrameIndex: range.endFrameIndex }, failure: 'render-failed' };
+        }
         await ready(() => jobs.sequenceStatus(id, sequenceId), signal);
+        if (trialEvidence) trialEvidence.failure = 'preview-failed';
         const manifest = jobs.sequenceManifest(id, sequenceId);
         if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
         prepared = { mode, manifest };
@@ -376,7 +525,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           ? '场景里有多个相同实例，请改用逐帧动画或静帧。' : '场景首帧没有匹配的可编辑实例，请换一种方式。');
         prepared = { mode, plan: native.data.nextCommand.params.plan };
       } else throw Error('该元件不支持所选方式。');
-      if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
+      if (guarded) (await pinHandoff(guarded))();
+      else if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
       signal.throwIfAborted();
       if (operation.kind === 'rehearse' && prepared.mode === 'sequence') {
         const sequenceId = prepared.manifest.sequence.requestId;
@@ -384,10 +534,25 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (!source || !pictures.shrink) throw Error('此动作的试播画面暂不可用。');
         const clip = await makeRehearsal(sequenceId, source, pictures.shrink, signal);
         signal.throwIfAborted();
-        return clip;
+        if (guarded) {
+          // A handoff is a read-only, grant-bound trial. Ordinary director
+          // rehearsals retain their existing actor-trial history owner.
+          (await pinHandoff(guarded))();
+          return clip;
+        }
+        const receipt = await retainTrial('rendered', clip.fps);
+        signal.throwIfAborted();
+        return pictures.shelf && trialEvidence ? { ...clip, receipt: receipt ? 'recorded' : 'unavailable' } : clip;
       }
       return { kind: 'ready', prepared };
     } catch (error) {
+      if (signal.aborted) return null;
+      if (trialEvidence) {
+        const status = active?.jobs.sequenceStatus(trialEvidence.jobId, trialEvidence.sequenceId);
+        if (trialEvidence.failure === 'preview-failed' || status?.ok && status.data.status === 'failed') {
+          await retainTrial(trialEvidence.failure);
+        }
+      }
       if (signal.aborted) return null;
       throw error;
     } finally {

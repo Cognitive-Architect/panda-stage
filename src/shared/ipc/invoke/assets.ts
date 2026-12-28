@@ -2,7 +2,7 @@ import { AssetFolderRelinkRequestSchema, AssetFolderRelinkResponseSchema, AssetF
 import { GenesisVisualPlanRequestSchema, GenesisVisualPlanResponseSchema, GenesisVisualCommitRequestSchema, GenesisVisualCommitResponseSchema } from '../../genesis-visual-api';
 import { z } from 'zod';
 import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
-import { GenesisScriptCommitRequestSchema, GenesisScriptCommitResponseSchema, GenesisScriptPlanRequestSchema, GenesisScriptPlanResponseSchema } from '../../genesis-script-api';
+import { GenesisScriptCommitRequestSchema, GenesisScriptCommitResponseSchema, GenesisScriptCompareRequestSchema, GenesisScriptCompareResponseSchema, GenesisScriptPlanRequestSchema, GenesisScriptPlanResponseSchema } from '../../genesis-script-api';
 import { IPC_CHANNELS } from '../channels';
 import {
   AssetImportDroppedRequestSchema,
@@ -68,6 +68,7 @@ export const assetsInvoke = {
     request: GenesisScriptPlanRequestSchema,
     response: GenesisScriptPlanResponseSchema,
   },
+  compareGenesisScript: { channel: IPC_CHANNELS.GENESIS_COMPARE_SCRIPT, request: GenesisScriptCompareRequestSchema, response: GenesisScriptCompareResponseSchema },
   commitGenesisScript: {
     channel: IPC_CHANNELS.GENESIS_COMMIT_SCRIPT,
     request: GenesisScriptCommitRequestSchema,

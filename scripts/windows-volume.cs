@@ -8,6 +8,32 @@ using Microsoft.Win32.SafeHandles;
 
 // Shared by the packaged probe, persistent native helper (--serve), and PowerShell fallback.
 public static class PandaVolume {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct FindData {
+    public uint attributes;
+    public System.Runtime.InteropServices.ComTypes.FILETIME created, accessed, written;
+    public uint sizeHigh, sizeLow, reserved0, reserved1;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string filename;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string alternateFilename;
+  }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern IntPtr FindFirstFile(string file, out FindData data);
+  [DllImport("kernel32.dll")]
+  private static extern bool FindClose(IntPtr handle);
+
+  // Directory enumeration metadata exposes recall-on-open as well as
+  // offline/recall-on-data-access. It does not open the file for content.
+  private static string ReadAttributes(string file) {
+    if (String.IsNullOrEmpty(file) || Path.GetFileName(file).IndexOfAny(new[] { '*', '?' }) >= 0)
+      throw new InvalidOperationException("Expected one file");
+    FindData data;
+    IntPtr handle = FindFirstFile(file, out data);
+    if (handle == new IntPtr(-1)) throw new InvalidOperationException("File attributes unavailable");
+    try {
+      return data.attributes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    } finally { FindClose(handle); }
+  }
+
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
   private static extern bool GetVolumePathName(string folder, StringBuilder root, uint size);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
@@ -122,6 +148,9 @@ public static class PandaVolume {
         if (line.StartsWith("VOL ", StringComparison.Ordinal)) {
           string folder = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(4)));
           Console.Out.WriteLine("OK " + ToB64(Read(folder)));
+        } else if (line.StartsWith("ATTR ", StringComparison.Ordinal)) {
+          string file = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(5)));
+          Console.Out.WriteLine("OK " + ToB64(ReadAttributes(file)));
         } else if (line == "FONTS") {
           Console.Out.WriteLine("OK " + ToB64(ReadFonts()));
         } else if (line == "PING") {

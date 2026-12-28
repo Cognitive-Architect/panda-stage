@@ -26,9 +26,13 @@ export async function executeGenesisVisualCommand(
       if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return fail('工程已变更。');
       if (plan.externalReview) return { ok: true, data: { changed: false, revision: snapshot.revision, externalReview: plan.externalReview } };
       const proposed = plan.project.shots.find(shot => shot.id === plan.shotId)?.layers.find(layer => layer.id === plan.layerId);
+      const proposedAssetId = proposed?.source.kind === 'asset' ? proposed.source.assetId : undefined;
+      const proposedAsset = plan.project.assets.find(asset => asset.id === proposedAssetId);
       return { ok: true, data: { changed: false, token: plan.token, shotId: plan.shotId, layerId: plan.layerId,
         note: plan.note, ...(plan.skinId ? { skinId: plan.skinId } : {}), revision: snapshot.revision, dirty: snapshot.dirty,
-        ...(proposed?.localProp ? { prop: proposed.localProp, position: { x: proposed.x, y: proposed.y } } : {}) } };
+        ...(proposed?.localProp ? { prop: proposed.localProp, position: { x: proposed.x, y: proposed.y } } : {}),
+        ...(command.edit.kind === 'gap-patch' && proposedAsset?.kind === 'image' && proposedAsset.derivedSource?.gapPatch
+          ? { gapPatch: proposedAsset.derivedSource.gapPatch } : {}) } };
     }
     if (command.expectedRevision !== snapshot.revision || !canCommit()) return fail('工程已变更，请重新预演。');
     const result = await actions.commitVisual({ ...scope, token: command.planToken });

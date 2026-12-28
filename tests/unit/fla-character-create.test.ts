@@ -3,8 +3,9 @@ import { copyFile, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { setCharacterSemanticSlotRoles, planPartAutoRig, applyAutoRigPlan } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { FlaCharacterCreateService, type FlaCharacterCreateProjectSnapshot } from '../../src/main/services/FlaCharacterCreateService';
+import { FlaCharacterCreateService, flaPartSemanticReuseKey, type FlaCharacterCreateProjectSnapshot } from '../../src/main/services/FlaCharacterCreateService';
 import type { FlaPartPlan } from '../../src/shared/fla-part-preview-api';
 import { flaPreparedPartBatchMetadata, type FlaPreparedPartBatch } from '../../src/main/services/FlaPartPreviewService';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
@@ -328,6 +329,65 @@ describe('F1-03 FLA Part Character commit', () => {
     if (actor?.mode !== 'adaptive-parts') throw new Error('Expected editable parts');
     expect(actor.parts.map(part => part.displayName)).toEqual(['脚 1', '脚 2', '头']);
     expect(actor.parts[0]?.assetId).toBe(actor.parts[1]?.assetId);
+  });
+
+  it('keeps explicit hand-role corrections across a new pose in the exact same authored source span, not same-name other sources', async () => {
+    const h = await harness();
+    function authored(frame: number, digest = 'a'.repeat(64), span = 0): FlaPartPlan {
+      const original = plan(2);
+      return {
+        ...original, source: { ...original.source, rawSha256: digest },
+        target: { ...original.target, selectedFrameIndex: frame },
+        poseIdentity: String(frame).repeat(64),
+        units: original.units.map((unit, index) => ({ ...unit, occurrenceId: `occ-${String(frame * 10 + index).padStart(24,'0')}`,
+          sourceKind: 'graphic-symbol-occurrence', sourceSymbolId: index === 0 ? '左手' : '右手', traceability: 'source-address-and-parent-chain',
+          layer: { ...unit.layer, name: index === 0 ? '左手' : '右手' },
+          occurrencePath: [{ contextPath: 'scene:0', layerIndex: index, elementIndex: 0, sourceSymbolId: index === 0 ? '左手' : '右手',
+            sourceAddress: `scene:0/layer-${index}-frame-${frame}/0`, parentFrameIndex: frame, parentFrameSpanStart: span,
+            parentSpanTweenType: 'motion', playbackMode: null, firstFrame: null, lastFrame: null }],
+        })),
+      } as FlaPartPlan;
+    }
+    const first = authored(2), later = authored(3), unrelated = authored(4, 'd'.repeat(64));
+    expect(flaPartSemanticReuseKey(first, first.units[0]!)).toBe(flaPartSemanticReuseKey(later, later.units[0]!));
+    expect(flaPartSemanticReuseKey(first, first.units[0]!)).not.toBe(flaPartSemanticReuseKey(unrelated, unrelated.units[0]!));
+    expect(flaPartSemanticReuseKey(first, first.units[0]!)).not.toBe(flaPartSemanticReuseKey(authored(4, 'a'.repeat(64), 4), authored(4, 'a'.repeat(64), 4).units[0]!));
+    const commit = async (source: FlaPartPlan, name: string, operationId: string) => {
+      const service = h.createService({ plan: source, batch: preparedBatch(source, [png(7),png(8)]) });
+      const request = FlaCharacterCreateRequestSchema.parse(h.request({ name, operationId }));
+      return fullResult(await service.commit({ ...request, confirmation: { ...request.confirmation, poseIdentity: source.poseIdentity,
+        target: { ...request.confirmation.target, selectedFrameIndex: source.target.selectedFrameIndex } } }));
+    };
+    const original = await commit(first, 'Pose A', OPERATION_ID);
+    const owner = original.project.characters.find(row => row.id === original.characterId);
+    if (owner?.mode !== 'adaptive-parts') throw Error('Expected editable parts');
+    const left = owner.parts[0]!;
+    expect(left.source).toMatchObject({ semanticReuseKey: expect.any(String), semanticBounds: { x:0,y:0,width:2,height:2 } });
+    const proposed = planPartAutoRig(original.project, owner.id);
+    expect(proposed.parts[0]?.slot).toBe('hand.L');
+    const rigged = applyAutoRigPlan(original.project, owner.id, proposed.bones).project;
+    const correctedRig = setCharacterSemanticSlotRoles(rigged, owner.id, { [left.partId]: 'hand.R', [owner.parts[1]!.partId]: 'hand.L' });
+    expect(planPartAutoRig(correctedRig, owner.id).parts[0]?.slot).toBe('hand.L');
+    expect(planPartAutoRig(correctedRig, owner.id, { mode: 'rebind' }).parts[0]?.slot).toBe('hand.R');
+    const corrected = setCharacterSemanticSlotRoles(original.project, owner.id, { [left.partId]: 'hand.R', [owner.parts[1]!.partId]: 'hand.L' });
+    expect(corrected.characters[0]).toMatchObject({ parts: owner.parts });
+    await h.projectService.save(h.projectRoot, corrected, h.current.revision + 1);
+    await h.projectService.open(h.projectRoot);
+    const again = await commit(later, 'Pose B', SECOND_OPERATION_ID);
+    const retained = again.project.characters.find(row => row.id === again.characterId);
+    if (retained?.mode !== 'adaptive-parts') throw Error('Expected editable parts');
+    expect(retained.parts[0]!.source.sourceId).not.toBe(left.source.sourceId);
+    expect(retained.parts[0]!.displayName).toBe('左手');
+    expect(retained.semanticSlotRoles).toEqual({ [retained.parts[0]!.partId]: 'hand.R', [retained.parts[1]!.partId]: 'hand.L' });
+    expect(planPartAutoRig(again.project, retained.id).parts[0]?.slot).toBe('hand.R');
+    const divergent = setCharacterSemanticSlotRoles(again.project, retained.id, { [retained.parts[0]!.partId]: 'hand.L' });
+    await h.projectService.save(h.projectRoot, divergent, h.current.revision + 1);
+    const ambiguous = await commit(authored(4), 'Conflicting pose', id('90830000',1));
+    const conflicted = ambiguous.project.characters.find(row => row.id === ambiguous.characterId);
+    if (conflicted?.mode !== 'adaptive-parts') throw Error('Expected editable parts');
+    expect(conflicted.semanticSlotRoles).toEqual({ [conflicted.parts[1]!.partId]: 'hand.L' });
+    const next = await commit(unrelated, 'Other structure', id('90830000',2));
+    expect(next.project.characters.find(row => row.id === next.characterId)).not.toHaveProperty('semanticSlotRoles');
   });
 
   it('persists the Main-held batch once, deduplicates bytes, and returns the same outcome on retry', async () => {

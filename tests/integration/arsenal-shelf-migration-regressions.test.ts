@@ -1,0 +1,130 @@
+// #2480 regression cases. Place this file in tests/integration/.
+// pnpm exec vitest run --config vitest.integration.config.ts tests/integration/arsenal-2480-regressions.test.ts
+// All files and databases belong to disposable test profiles.
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
+
+// Reuse the PR's tests/integration/arsenal-shelf-transfer.test.ts fixture.
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+async function fixture() {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-transfer-')));
+  const root = path.join(profile, '旧库'), destination = path.join(profile, '新库');
+  await mkdir(root);
+  await mkdir(destination);
+  const shelf = createArsenalShelf(profile, async s => Buffer.from(s, 'base64'));
+  async function keep(name: string, bytes: string, frameIndex = 0, archiveEntry?: string) {
+    const sourcePath = path.join(root, name);
+    const sourceDigest = createHash('sha256').update(bytes).digest('hex');
+    if (!archiveEntry) await writeFile(sourcePath, bytes);
+    const preview = { sourcePath, libraryItemName: '过客/问路', frameIndex, frameCount: 3, archiveEntry,
+      sourceVersion: 'old', code: '11112222', sourceDigest, pngBase64: png, originalSize: { width: 8, height: 16 } };
+    const r = await shelf.run(root, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'agent', () => preview);
+    if (r.kind !== 'shelf') throw Error();
+    const id = r.items[0]!.id;
+    await shelf.run(root, { type: 'edit', id, change: { decision: 'locked', actor: '问路人', note: '第' + frameIndex + '帧' } }, 'director');
+    return id;
+  }
+  const list = async (directory = destination) => {
+    const result = await shelf.run(directory, { type: 'list' }, 'agent');
+    if (result.kind !== 'shelf') throw Error();
+    return result;
+  };
+  return { root, destination, shelf, keep, list, profile,
+    async close() { shelf.close(); await rm(profile, { recursive: true, force: true }); } };
+}
+
+type Shelf = ReturnType<typeof createArsenalShelf>;
+async function identity(root: string, relativePath: string) {
+  return { relativePath, sourceVersion: selectedSourceVersion(await lstat(path.join(root, relativePath), { bigint: true })) };
+}
+async function transferKnowledge(sender: Shelf, root: string, receiver: Shelf, dest: string, file: string) {
+  const backup = { type: 'backup', file, includeKnowledge: true } as const;
+  const source = await sender.transfer(root, backup);
+  await sender.transfer(root, { ...backup, apply: true, expectedSourceVersion: source.sourceVersion });
+  const restore = { type: 'restore', file, includeKnowledge: true } as const;
+  const preview = await receiver.transfer(dest, restore);
+  const applied = await receiver.transfer(dest, { ...restore, apply: true,
+    expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+  return { preview, applied };
+}
+
+it('S3 reflects conflicts within one mixed legacy group before applying the preview', async () => {
+  const { profile, root, destination, shelf, keep, list, close } = await fixture();
+  try {
+    const first = await keep('演员.fla', 'asset', 0), second = await keep('演员.fla', 'asset', 1);
+    // Reproduce the legacy state already covered by arsenal-shelf.test.ts.
+    const legacy = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(profile, 'arsenal-choices-v1.sqlite'));
+    try {
+      const update = legacy.prepare("UPDATE choices SET card=json_set(card,'$.actor',?) WHERE id=?");
+      update.run('甲', first);
+      update.run('乙', second);
+    } finally { legacy.close(); }
+    await writeFile(path.join(destination, '演员.fla'), 'asset');
+    const action = { type: 'relocate', destination, includeKnowledge: true } as const;
+    const preview = await shelf.transfer(root, action);
+    expect((await list()).items).toHaveLength(0);
+    const applied = await shelf.transfer(root, { ...action, apply: true,
+      expectedSourceVersion: preview.sourceVersion, expectedDestinationVersion: preview.destinationVersion });
+    expect((await list(root)).items).toHaveLength(2);
+    expect({ conflicts: preview.conflicts, matched: preview.matched })
+      .toEqual({ conflicts: applied.conflicts, matched: applied.matched });
+  } finally { await close(); }
+});
+
+it('V5 keeps a detached companion detached or flags conflicting historical decisions before import', async () => {
+  const a = await fixture(), b = await fixture();
+  try {
+    const name = '演员.fla', image = '演员.png', bytes = 'real actor bytes', illustration = 'real reference bytes';
+    const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+    await a.keep(name, bytes);
+    await writeFile(path.join(a.root, image), illustration);
+    const source = await identity(a.root, name), companion = await identity(a.root, image);
+    await a.shelf.run(a.root, { type: 'material-note', source, companion, jobId: randomUUID(),
+      previewId: randomUUID(), companionDigest: sha(illustration), text: '旧备注' }, 'director', () => ({
+      sourcePath: path.join(a.root, name), sourceVersion: source.sourceVersion, sourceDigest: sha(bytes),
+      libraryItemName: '过客/问路', archiveEntry: undefined, frameIndex: 0, frameCount: 3, code: '11112222',
+      originalSize: { width: 1, height: 1 }, pngBase64: png }));
+    await utimes(path.join(a.root, image), new Date(0), new Date(0));
+    const changed = await identity(a.root, image);
+    expect(changed.sourceVersion).not.toBe(companion.sourceVersion);
+    await a.shelf.run(a.root, { type: 'material-detach', source, companion: changed }, 'director');
+    expect(await a.shelf.run(a.root, { type: 'material-links', anchor: source }, 'director'))
+      .toMatchObject({ materials: [{ detached: true }] });
+    await writeFile(path.join(b.destination, name), bytes);
+    await writeFile(path.join(b.destination, image), illustration);
+    const { preview, applied } = await transferKnowledge(a.shelf, a.root, b.shelf, b.destination, path.join(a.profile, 'pair.arsenal'));
+    const result = await b.shelf.run(b.destination, { type: 'material-links', anchor: await identity(b.destination, name) }, 'director');
+    if (preview.knowledge?.conflicts) expect(applied.knowledge?.conflicts).toBeGreaterThan(0);
+    else expect(result).toMatchObject({ materials: [{ detached: true }] });
+  } finally { await b.close(); await a.close(); }
+});
+
+it('V5 keeps one native trial when its exported copy returns to the originating library', async () => {
+  const a = await fixture(), b = await fixture();
+  try {
+    const name = '演员.fla', bytes = 'real actor bytes';
+    await a.keep(name, bytes);
+    await writeFile(path.join(b.destination, name), bytes);
+    const anchor = { ...await identity(a.root, name), libraryItemName: '过客/问路' };
+    expect(await a.shelf.recordActorTrial(a.root, {
+      sourcePath: path.join(a.root, name), sourceVersion: anchor.sourceVersion,
+      sourceDigest: createHash('sha256').update(bytes).digest('hex'), libraryItemName: anchor.libraryItemName,
+    }, { jobId: randomUUID(), previewId: randomUUID(), sequenceId: randomUUID(),
+      range: { startFrameIndex: 0, endFrameIndex: 1 }, outcome: 'rendered', fps: 24 }, new AbortController().signal)).toBe(true);
+    const original = await a.shelf.run(a.root, { type: 'actor-trials', anchor }, 'director');
+    if (original.kind !== 'actor-trials') throw Error('missing original');
+    const id = original.items[0]!.id;
+    await transferKnowledge(a.shelf, a.root, b.shelf, b.destination, path.join(a.profile, 'to-b.arsenal'));
+    await a.shelf.run(a.root, { type: 'actor-trial-feedback', anchor, id, note: '本机新意见' }, 'director');
+    await transferKnowledge(b.shelf, b.destination, a.shelf, a.root, path.join(b.profile, 'back-to-a.arsenal'));
+    const restored = await a.shelf.run(a.root, { type: 'actor-trials', anchor }, 'director');
+    if (restored.kind !== 'actor-trials') throw Error('missing restored trials');
+    expect(restored.items).toHaveLength(1);
+    expect(restored.items[0]).toMatchObject({ id, version: 'current', feedback: [{ note: '本机新意见' }] });
+  } finally { await b.close(); await a.close(); }
+});

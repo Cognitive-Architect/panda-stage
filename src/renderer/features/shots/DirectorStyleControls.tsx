@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Project } from '../../../domain';
-import { DirectorPreferencePatchSchema, DirectorStyleSchema, type DirectorPreferenceFamily, type DirectorPreferencePatch, type ScriptDirection } from '../../../domain/models/directorStyle';
-import { saveDirectorPreferences } from '../../../domain/scene/director-preferences';
+import { DirectorPreferenceBackupSchema, DirectorPreferencePatchSchema, DirectorPreferenceScopeSchema, DirectorStyleSchema, type DirectorPreferenceEdit, type DirectorPreferenceFamily, type DirectorPreferencePatch, type DirectorPreferenceScope, type ScriptDirection } from '../../../domain/models/directorStyle';
+import { backupDirectorPreference, directorPreferenceState, editDirectorPreference } from '../../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../../domain/scene/director-style-pass';
 import type { ScriptPerformancePlan } from '../../../domain/scene/scriptPerformancePlanner';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -22,6 +22,10 @@ export function DirectorStyleControls({ project, direction, raw = false, change,
   const [custom, setCustom] = useState('');
   const [preferenceScope, setPreferenceScope] = useState<'personal' | 'series' | 'episode'>('episode');
   const [preferenceFamily, setPreferenceFamily] = useState<DirectorPreferenceFamily>('camera');
+  const [narrowDestination, setNarrowDestination] = useState<DirectorPreferenceScope>('episode');
+  const [backupDraft, setBackupDraft] = useState<{ context: string; text: string }>();
+  const [receiptShotId, setReceiptShotId] = useState('');
+
   type PreferenceDraft = { context: string; firstValue: string; secondValue: string;
     cameraMode: 'style' | 'keep-native'; composition: 'wide' | 'speaker' | 'reaction' | 'offset' };
   const [preferenceDraft, setPreferenceDraft] = useState<PreferenceDraft>();
@@ -37,10 +41,17 @@ export function DirectorStyleControls({ project, direction, raw = false, change,
   const instanceId = editorProjectStore.getProjectInstanceId();
   const values = project.directorPreferences?.[preferenceScope];
   const savedFamily = values?.[preferenceFamily];
+  const savedState = directorPreferenceState(project.directorPreferences, preferenceScope, preferenceFamily);
+  const backupContext = JSON.stringify([project.id, snapshot?.projectRoot, instanceId, preferenceScope, preferenceFamily]);
+  const backupText = backupDraft?.context === backupContext ? backupDraft.text : '';
+  const narrowerScopes = DirectorPreferenceScopeSchema.options.slice(DirectorPreferenceScopeSchema.options.indexOf(preferenceScope) + 1);
+  const targetScope = narrowerScopes.includes(narrowDestination) ? narrowDestination : narrowerScopes[0];
+  const priorShot = project.shots.find(shot => shot.id === receiptShotId && shot.direction?.preferenceReceipt);
+
   const base = selected ?? styles.find(style => style.id === 'restrained')!;
   // Reset a local draft when the actual preference, base style, scope or
   // open project instance changes; unrelated edits keep intentional input.
-  const preferenceContext = JSON.stringify([project.id, snapshot?.projectRoot, instanceId, preferenceScope, preferenceFamily, savedFamily,
+  const preferenceContext = JSON.stringify([project.id, snapshot?.projectRoot, instanceId, preferenceScope, preferenceFamily, savedFamily, savedState,
     base]);
   const dirtyPreference = preferenceDraft?.context === preferenceContext;
   const preferenceInput: PreferenceDraft = preferenceDraft?.context === preferenceContext ? preferenceDraft : {
@@ -65,23 +76,31 @@ export function DirectorStyleControls({ project, direction, raw = false, change,
     preferenceFamily === 'camera' ? { camera: { mode: cameraMode, ...(cameraMode === 'style' && { cameraZoom: Number(firstValue), composition }) } } :
     preferenceFamily === 'editing' ? { editing: { tailMs: Number(firstValue) } } :
     { soundFx: { mode: 'keep-native' } });
-  const setStoredFamily = (remove: boolean) => {
+  const manageStored = (action: DirectorPreferenceEdit) => {
     try {
       if (!snapshot || snapshot.project !== project || editorProjectStore.getSnapshot() !== snapshot ||
           editorProjectStore.getProjectInstanceId() !== instanceId) throw Error('当前工程或偏好已变化，请核对新值后再保存。');
-      // Clicking save on an unchanged sparse value must not materialize
-      // inherited defaults or increase edit history.
-      if (!remove && !dirtyPreference && savedFamily !== undefined) { setError(''); return; }
-      const nextValues = remove ? { [preferenceFamily]: undefined } : familyPatch();
-      editorProjectStore.editProject(current => {
-        if (JSON.stringify(current.directorPreferences?.[preferenceScope]?.[preferenceFamily]) !== JSON.stringify(savedFamily))
-          throw Error('当前偏好已变化，请重新核对。');
-        return saveDirectorPreferences(current, preferenceScope,
-          { ...current.directorPreferences?.[preferenceScope], ...nextValues });
-      }, { label: '明确认可范围偏好', guard: { snapshot, projectInstanceId: instanceId, onStale: () => Error('当前工程或偏好已变化，请核对新值后再保存。') } });
+      editorProjectStore.editProject(current => editDirectorPreference(current, action),
+        { label: '管理范围偏好', guard: { snapshot, projectInstanceId: instanceId,
+          onStale: () => Error('当前工程或偏好已变化，请核对新值后再保存。') } });
       setPreferenceDraft(undefined);
       setError('');
     } catch (cause) { setError(cause instanceof Error ? cause.message : '保存偏好失败。'); }
+  };
+  const preferenceTarget = { scope: preferenceScope, family: preferenceFamily };
+  const correct = () => {
+    try {
+      // An unchanged sparse record must not materialize inherited defaults.
+      if (!dirtyPreference && savedFamily !== undefined)
+        return manageStored({ kind: 'correct', ...preferenceTarget, values: { [preferenceFamily]: savedFamily } });
+      manageStored({ kind: 'correct', ...preferenceTarget, values: familyPatch() });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : '偏好解析失败。'); }
+  };
+  const restoreBackup = () => {
+    try {
+      const backup = DirectorPreferenceBackupSchema.parse(JSON.parse(backupText));
+      manageStored({ kind: 'restore', ...preferenceTarget, backup });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : '备份格式无效。'); }
   };
   const currentTrial = () => ({ ...direction, styleId: direction?.styleId ?? 'restrained',
     preferences: { baseStyle: direction?.preferences?.baseStyle ?? (direction ? 'selected' as const : 'inherit' as const), ...direction?.preferences } });
@@ -165,7 +184,7 @@ export function DirectorStyleControls({ project, direction, raw = false, change,
         { setPreferenceFamily(event.target.value as DirectorPreferenceFamily); setPreferenceDraft(undefined); }}>
         {Object.entries(familyLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
-      <p>{project.directorPreferences?.[preferenceScope]?.[preferenceFamily] ? '本范围已有明确认可' : '本范围未指定，继续继承'}</p>
+      <p>{!savedFamily ? '本范围未指定，继续继承' : savedState === 'stopped' ? '已停止推荐，保留原认可' : savedState === 'withdrawn' ? '已撤回认可，保留原记录' : '本范围已有明确认可'}</p>
       {preferenceFamily === 'camera' && <>
         <label>运镜<select value={cameraMode} disabled={disabled} onChange={event => setCameraMode(event.target.value as typeof cameraMode)}>
           <option value="keep-native">保留原机位，不生成运镜</option><option value="style">按规则运镜</option></select></label>
@@ -179,8 +198,44 @@ export function DirectorStyleControls({ project, direction, raw = false, change,
       </label>}
       {preferenceFamily === 'rhythm' && <label>反应延迟（ms）<input type="number" min={0} max={900} value={secondValue} disabled={disabled} onChange={event => setSecondValue(event.target.value)}/></label>}
       {preferenceFamily === 'soundFx' && <p>保留原有正式声音特效；不会生成新音效。</p>}
-      <Button type="button" disabled={disabled} onClick={() => setStoredFamily(false)}>明确认可并保存此项</Button>
-      <Button type="button" disabled={disabled} variant="secondary" onClick={() => setStoredFamily(true)}>取消此项认可</Button>
+      <Button type="button" disabled={disabled} onClick={correct}>{savedFamily && savedState !== 'active' ? '纠正保留记录' : '明确认可并保存此项'}</Button>
+      <details>
+        <summary>此项记录管理</summary>
+        {savedFamily && <>
+          {savedState !== 'withdrawn' && <Button type="button" variant="secondary" disabled={disabled}
+            onClick={() => manageStored({ kind: savedState === 'stopped' ? 'resume' : 'stop', ...preferenceTarget })}>
+            {savedState === 'stopped' ? '恢复推荐' : '停止推荐'}</Button>}
+          <Button type="button" variant="secondary" disabled={disabled}
+            onClick={() => manageStored({ kind: savedState === 'withdrawn' ? 'recognize' : 'withdraw', ...preferenceTarget })}>
+            {savedState === 'withdrawn' ? '重新认可并推荐' : '取消此项认可'}</Button>
+          {targetScope && <><label>缩小到<select value={targetScope} disabled={disabled} onChange={event => setNarrowDestination(event.target.value as DirectorPreferenceScope)}>
+            {narrowerScopes.map(scope => <option key={scope} value={scope}>{scope === 'series' ? '系列' : '本集'}</option>)}</select></label>
+            <Button type="button" variant="secondary" disabled={disabled}
+              onClick={() => manageStored({ kind: 'narrow', ...preferenceTarget, to: targetScope })}>缩小范围</Button></>}
+          <Button type="button" variant="secondary" disabled={disabled} onClick={() => {
+            try {
+              setBackupDraft({ context: backupContext, text: JSON.stringify(backupDirectorPreference(project, preferenceScope, preferenceFamily), null, 2) });
+              setError('');
+            } catch (cause) { setError(cause instanceof Error ? cause.message : '无法读取备份。'); }
+          }}>生成此项备份</Button>
+          <Button type="button" variant="secondary" disabled={disabled}
+            onClick={() => manageStored({ kind: 'delete', ...preferenceTarget })}>删除此项记录</Button>
+        </>}
+        <label>备份（复制到本机文件，或粘贴回来）
+          <textarea rows={4} value={backupText} disabled={disabled} onChange={event => setBackupDraft({ context: backupContext, text: event.target.value })} />
+        </label>
+        <Button type="button" variant="secondary" disabled={disabled || !!savedFamily || !backupText.trim()} onClick={restoreBackup}>恢复此项备份</Button>
+      </details>
+      <details>
+        <summary>已采用镜头的依据（只读）</summary>
+        <label>查询镜头<select value={priorShot?.id ?? ''} onChange={event => setReceiptShotId(event.target.value)}>
+          <option value="">选择已有决策的镜头</option>
+          {project.shots.filter(shot => shot.direction?.preferenceReceipt).map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
+        </select></label>
+        {priorShot?.direction?.preferenceReceipt && <p>{priorShot.direction.style.name} · {
+          Object.entries(priorShot.direction.preferenceReceipt.source).map(([family, source]) => `${familyLabels[family as DirectorPreferenceFamily]}：${({current:'当前要求',shot:'镜头特殊安排',episode:'本集',series:'系列',personal:'个人',system:'系统'} as Record<string,string>)[source]}`).join('；')
+        }</p>}
+      </details>
       <label>本次基准<select disabled={disabled} value={raw ? 'raw' : direction?.preferences?.baseStyle ?? (direction ? 'selected' : 'inherit')} onChange={event => {
         if (event.target.value === 'raw') { change(undefined, true); return; }
         const draft = currentTrial(); change({ ...draft, preferences: { ...draft.preferences, baseStyle: event.target.value as 'selected' | 'inherit' } });

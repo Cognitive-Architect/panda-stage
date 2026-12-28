@@ -685,5 +685,34 @@ it('saves explicit scoped director preferences through workbench and Agent, reop
     expect(future).toMatchObject({ ok: true, data: { blocks: [expect.objectContaining({ directorPreferences: expect.objectContaining({
       source: expect.objectContaining({ camera: 'series', rhythm: 'series' }) }) }), expect.anything()] } });
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(after.shots);
+    const preference = { scope: 'personal', family: 'performance' };
+    const manage = (action: object) => command('script.style.preferences.manage', {
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, action: { ...preference, ...action },
+    });
+    const beforeManagement = editorProjectStore.getSnapshot()!;
+    const oldDirection = JSON.parse(JSON.stringify(added[0]!.direction));
+    const oldDecision = command('script.style.list', { receiptShotId: added[0]!.id });
+    expect(oldDecision).toMatchObject({ ok: true, data: { decision: { shotId: added[0]!.id, direction: oldDirection } } });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeManagement);
+    expect(manage({ kind: 'stop' })).toMatchObject({ ok: true });
+    const stoppedSnapshot = editorProjectStore.getSnapshot()!;
+    expect(command('script.style.preferences.manage', { expectedRevision: beforeManagement.revision,
+      action: { ...preference, kind: 'withdraw' } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.getSnapshot()).toBe(stoppedSnapshot);
+    expect(command('script.plan', { script: script.replace('宗门大厅', '后续宗门大厅') })).toMatchObject({ ok: true, data: {
+      blocks: [expect.objectContaining({ directorPreferences: expect.objectContaining({ source: expect.objectContaining({ performance: 'system' }) }) }), expect.anything()],
+    } });
+    expect(manage({ kind: 'withdraw' })).toMatchObject({ ok: true });
+    const backupResult = command('script.style.list', { backup: preference });
+    if (!backupResult.ok) throw Error(backupResult.message);
+    const savedBackup = backupResult.data.backup;
+    expect(savedBackup).toMatchObject({ state: 'withdrawn', values: { performance: { intensity: 1.5 } } });
+    expect(manage({ kind: 'delete' })).toMatchObject({ ok: true });
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    editorProjectStore.clear(); editorProjectStore.open(root, (await projects.openReadOnly(root)).project); sessionId = crypto.randomUUID();
+    expect(manage({ kind: 'restore', backup: savedBackup })).toMatchObject({ ok: true });
+    expect(command('script.style.list', { backup: preference })).toMatchObject({ ok: true, data: { backup: savedBackup } });
+    expect(command('script.style.list', { receiptShotId: added[0]!.id })).toMatchObject({ ok: true, data: { decision: { direction: oldDirection } } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(after.shots);
   } finally { editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 });

@@ -1,5 +1,5 @@
 import { ProjectSchema, type Project } from '../models/project';
-import { isFlaGraphicDefinition } from '../models/animation';
+import { isFlaGraphicDefinition, supportsAnimationFrameSwitch } from '../models/animation';
 import type { AnimationSourceRange } from '../models/animationSourceRange';
 import type { AnimationPlayback, Layer } from '../models/layer';
 import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
@@ -27,8 +27,8 @@ export function setGraphicFrameAtTime(
   const layer = shot?.layers.find((entry) => entry.id === layerId);
   const definition = project.animations.find((entry) => entry.id === animationId);
   if (!shot || layer?.source.kind !== 'animation' || layer.source.animationId !== animationId ||
-      !definition || !isFlaGraphicDefinition(definition)) {
-    throw new Error('请重新选择当前镜头里的 Graphic 实例。');
+      !definition || !supportsAnimationFrameSwitch(definition)) {
+    throw new Error('请重新选择当前镜头里的 Graphic 或图片序列实例。');
   }
   if (layer.locked) throw new Error('该图层已锁定。');
   const offset = sourceFrameIndex - definition.source.startFrameIndex;

@@ -23,6 +23,7 @@ import type {
   AnimationDropTarget,
   AssetDropPayload,
 } from '../assets/AssetDropPayload';
+import type { TrialDestination } from '../assets/arsenalDrag';
 import {
   useCanvasDrop,
   type CanvasDropPreview,
@@ -45,6 +46,7 @@ export interface CanvasViewportProps {
   onDropError?: (message: string) => void;
   onActionDrop?: (presetId: ActionPresetId, point: Point) => void;
   onDropPreview?: (preview: CanvasDropPreview | null) => void;
+  resolveTrialDestination?: (point: Point) => Exclude<TrialDestination, { kind: 'timeline' }> | null;
   onStagePoint: (point: Point | null) => void;
   onTransform?: (transform: ViewportTransform) => void;
   onViewportChromePointerDown?: () => void;
@@ -79,6 +81,7 @@ export function CanvasViewport({
   onDropError = () => undefined,
   onActionDrop,
   onDropPreview = () => undefined,
+  resolveTrialDestination,
   onStagePoint,
   onTransform,
   onViewportChromePointerDown = () => undefined,
@@ -108,6 +111,7 @@ export function CanvasViewport({
     onCharacterDrop,
     onActionDrop,
     onError: onDropError,
+    resolveTrialDestination,
   });
 
   useLayoutEffect(() => {

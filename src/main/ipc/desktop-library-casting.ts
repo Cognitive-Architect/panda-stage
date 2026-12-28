@@ -1,3 +1,6 @@
+import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import type { DesktopSeriesCommand } from '../../shared/desktop-automation-series-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { FlaLibrarySymbolSchema, type ArsenalProfile } from '../../shared/fla-library-api';
 import { actorKey, type ArsenalShelf } from './arsenal-shelf';
@@ -7,8 +10,75 @@ import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-li
 
 type Casting = Extract<DesktopLibraryCommand, { name: 'library.cast' }>;
 type Role = Casting['roles'][number];
-type Named = { row: SymbolRow; code: string; label: string; source: SymbolSource; assigned?: boolean };
-type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; beats: string[]; any: string[] };
+type Named = { row: SymbolRow; code: string; label: string; source: SymbolSource; recordedAssignment?: boolean };
+type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; beats: string[]; any: string[]; contextHint?: ContextHint };
+type SeriesQuery = (command: Extract<DesktopSeriesCommand, { action: 'query' }>) => Promise<DesktopAutomationResult>;
+const declaration = z.object({ id: z.string(), context: z.object({ identityId: z.string(), episodeId: z.string(), topic: z.string(),
+  story: z.object({ start: z.number(), end: z.number() }) }),
+  state: z.object({ kind: z.literal('story-declaration'), value: z.string(), declaredBy: z.string() }),
+  evidenceStatus: z.literal('declared'), conflicts: z.array(z.string()) });
+type Declaration = z.infer<typeof declaration>;
+type ContextHint = { status: 'name-support' | 'potential-name-conflict' | 'unknown'; matched: Declaration[];
+  conflicting: Array<{ expected: Declaration; prior: Declaration }>; };
+const fold = (name: string) => name.normalize('NFC').toLocaleLowerCase();
+const byPurpose = { same: 'exact-selected-first', explore: 'separate-source-name-groups-first',
+  variant: 'different-author-name-first', continue: 'declared-story-name-hints-first' } as const;
+
+async function castContext(command: Casting, query: SeriesQuery | undefined, signal: AbortSignal) {
+  const context = command.continuityContext;
+  if (!context) return undefined;
+  const identityIds = [...new Set(command.roles.flatMap(role => role.continuityIdentityId ? [role.continuityIdentityId] : []))];
+  const unavailable = { status: 'unavailable' as const, context, current: [] as Declaration[], prior: [] as Declaration[],
+    token: undefined, boundIdentityIds: [] as string[] };
+  if (!query) return unavailable;
+  const read = async (storyTime: number, openingShotId?: string) => {
+    signal.throwIfAborted();
+    const result = await query({ name: 'series.continuity', action: 'query', seriesId: context.seriesId, episodeId: context.episodeId,
+      storyTime, identityIds, ...(openingShotId && { openingShotId }), limit: 24, storyEvidencePin: true }).catch(() => undefined);
+    signal.throwIfAborted();
+    if (!result?.ok) return undefined;
+    const proof = z.object({ storyEvidenceToken: z.hash('sha256'), boundIdentityIds: z.array(z.string()) }).safeParse(result.data);
+    if (!proof.success) return undefined;
+    const facts = z.array(z.unknown()).safeParse(result.data.facts);
+    const rows = facts.success ? facts.data.flatMap(row => {
+      const parsed = declaration.safeParse(row);
+      return parsed.success && identityIds.includes(parsed.data.context.identityId) &&
+        parsed.data.context.story.start <= storyTime && storyTime < parsed.data.context.story.end ? [parsed.data] : [];
+    }) : [];
+    return { rows, opening: result.data.opening, partial: result.data.nextOffset !== null || !facts.success,
+      token: proof.data.storyEvidenceToken, boundIdentityIds: proof.data.boundIdentityIds };
+  };
+  const current = await read(context.storyTime, context.openingShotId);
+  if (!current) return unavailable;
+  const prior = context.priorStoryTime === undefined ? undefined : await read(context.priorStoryTime);
+  if (context.priorStoryTime !== undefined && (!prior || prior.token !== current.token)) return unavailable;
+  return { status: current.partial || context.priorStoryTime !== undefined && (!prior || prior.partial) ? 'partial' as const :
+    current.rows.length ? 'declared' as const : 'no-declarations' as const,
+    context, current: current.rows, prior: prior?.rows ?? [], opening: current.opening, token: current.token, boundIdentityIds: current.boundIdentityIds };
+}
+type CastContext = Awaited<ReturnType<typeof castContext>>;
+
+function storyNameHint(item: Named, role: Role, evidence: CastContext): ContextHint | undefined {
+  if (role.purpose !== 'continue') return undefined;
+  const own = evidence?.current.filter(fact => fact.context.identityId === role.continuityIdentityId) ?? [];
+  const prior = evidence?.prior.filter(fact => fact.context.identityId === role.continuityIdentityId) ?? [];
+  const name = fold(item.row.libraryItemName);
+  const matched: Declaration[] = [], conflicting: ContextHint['conflicting'] = [];
+  for (const expected of own) {
+    // Never use contradictory or truncated declaration sets as ranking truth.
+    if (evidence?.status !== 'declared' || !evidence.boundIdentityIds.includes(role.continuityIdentityId!) || expected.conflicts.length ||
+      own.some(other => other.context.topic === expected.context.topic && other.state.value !== expected.state.value)) continue;
+    const earlier = prior.filter(fact => fact.context.topic === expected.context.topic && fact.state.value !== expected.state.value && !fact.conflicts.length);
+    if (new Set(earlier.map(fact => fact.state.value)).size > 1) continue;
+    const expectedName = fold(expected.state.value), old = earlier[0], oldName = old && fold(old.state.value);
+    const expectedHit = name.includes(expectedName), oldHit = !!oldName && name.includes(oldName);
+    // E.g. “未受伤” also contains “受伤”: ambiguous substring evidence stays unknown.
+    if (expectedHit && oldHit) continue;
+    if (expectedHit) matched.push(expected);
+    else if (old && oldHit) conflicting.push({ expected, prior: old });
+  }
+  return { status: conflicting.length ? 'potential-name-conflict' : matched.length ? 'name-support' : 'unknown', matched, conflicting };
+}
 
 // Strip only recognized pose suffixes. An outfit, number, namespace or different
 // source keeps a separate group. Even an exact name is a hint about identity.
@@ -21,32 +91,96 @@ function groupName(item: string) {
   return name.length >= 2 && !/^(?:元件|图形|symbol|graphic)\s*\d*$/iu.test(name) ? label : normalized;
 }
 
-function actorProfile(peers: Named[], selected: Named, offset = 0): ArsenalProfile {
+type PerformanceBeat = NonNullable<Role['performanceBeats']>[number];
+type Orientation = NonNullable<PerformanceBeat['orientation']>;
+const orientationLabels = new Map<string, Orientation>([
+  ['正面', 'front'], ['背面', 'back'], ['后背', 'back'], ['侧面', 'side'], ['侧身', 'side'],
+  ['左侧面', 'left-side'], ['左侧身', 'left-side'], ['右侧面', 'right-side'], ['右侧身', 'right-side'],
+  ['front', 'front'], ['back', 'back'], ['rear', 'back'], ['side', 'side'],
+  ['leftside', 'left-side'], ['rightside', 'right-side'],
+]);
+const nameTokens = (value: string) => value.normalize('NFKC').toLowerCase().trim().split(/[\s_·-]+/u).filter(Boolean);
+const requestedBeats = (role: Role) => role.performanceBeats?.map(step => step.phrase) ?? role.beats ?? [];
+
+// For the explicit ordered query alone, strip authored trailing step tokens
+// and orientation tokens. Keep the namespace and outfit text. This is still
+// a name hint within the source, not a newly recognized actor identity.
+function performanceGroupNamer(steps: readonly PerformanceBeat[]) {
+  const hints = [...orientationLabels.keys(), ...steps.map(step => step.phrase.normalize('NFKC').toLowerCase())]
+    .sort((a, b) => b.length - a.length);
+  return (item: string) => {
+    let label = item.normalize('NFKC').trim();
+    for (;;) {
+      const lower = label.toLowerCase();
+      const hint = hints.find(value => lower.endsWith(value) && /[\s_·-]/u.test(label.at(-value.length - 1) ?? ''));
+      if (!hint) break;
+      label = label.slice(0, -hint.length).replace(/[\s_·-]+$/u, '');
+    }
+    return groupName(label);
+  };
+}
+
+function authoredOrientation(row: SymbolRow, expected: Orientation) {
+  // Deliberately read whole authored tokens from a symbol's leaf/display
+  // name only, not parent folders, arbitrary substrings or rendered pixels.
+  const evidence = [...new Set([row.libraryItemName.split('/').at(-1) ?? '', ('displayName' in row ? row.displayName?.split('/').at(-1) : undefined) ?? '']
+    .flatMap(nameTokens).filter(token => orientationLabels.has(token)))];
+  const orientations = [...new Set(evidence.map(token => orientationLabels.get(token)!))];
+  if (orientations.length !== 1) return { status: 'declared-orientation-unknown' as const, evidence };
+  const actual = orientations[0]!;
+  if (actual === expected || expected === 'side' && (actual === 'left-side' || actual === 'right-side'))
+    return { status: 'declared-orientation-match' as const, evidence };
+  if (actual === 'side' && (expected === 'left-side' || expected === 'right-side'))
+    return { status: 'declared-orientation-unknown' as const, evidence };
+  return { status: 'declared-orientation-mismatch' as const, evidence };
+}
+function performanceSegment(step: PerformanceBeat, ranked: Hit[]) {
+  const options = ranked.filter(item => item.beats.includes(step.phrase) && !item.missing.length)
+    .map(hit => ({ hit, evidence: step.orientation ? authoredOrientation(hit.row, step.orientation) :
+      { status: 'action-name-match' as const, evidence: [] } }));
+  const best = options.find(row => row.evidence.status === 'action-name-match' || row.evidence.status === 'declared-orientation-match')
+    ?? options.find(row => row.evidence.status === 'declared-orientation-unknown') ?? options[0];
+  const base = { phrase: step.phrase, ...(step.orientation && { requestedOrientation: step.orientation }),
+    missingFrames: null, repairFrames: null };
+  if (!best) return { receipt: { ...base, status: 'missing-action-name' as const, orientationEvidence: [] } };
+  const { hit, evidence } = best;
+  const { root, relativePath, archiveEntry, sourceVersion } = hit.source, libraryItemName = hit.row.libraryItemName;
+  return { hit, receipt: { ...base, status: evidence.status, orientationEvidence: evidence.evidence,
+    candidate: { code: hit.code, root, relativePath, archiveEntry, libraryItemName, sourceVersion,
+      nextCommand: { name: 'library.inspect' as const, params: { root, relativePath, archiveEntry, expectedSource: sourceVersion, libraryItemName } } } } };
+}
+
+function actorProfile(peers: Named[], selected: Named, offset = 0, purpose?: Role['purpose']): ArsenalProfile {
   const { label } = selected;
-  const group = [selected, ...peers.filter(peer => peer.code !== selected.code && peer.label === label)];
+  const others = peers.filter(peer => peer.code !== selected.code && peer.label === label);
+  const differs = (peer: Named) => Number(peer.row.libraryItemName.normalize('NFC') !== selected.row.libraryItemName.normalize('NFC'));
+  const group = purpose === 'variant' ? [...others.sort((a, b) => differs(b) - differs(a)), selected] : [selected, ...others];
   const items = group.slice(offset, offset + 24).map(({ code, row, source: { relativePath, sourceVersion, archiveEntry } }) => ({
     relativePath, sourceVersion, archiveEntry, code, ...FlaLibrarySymbolSchema.parse(row),
-    variant: selected.assigned ? row.libraryItemName : row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
+    variant: selected.recordedAssignment ? row.libraryItemName : row.libraryItemName.normalize('NFKC').trim().slice(label.length).replace(/^[\s_\-·]+/u, ''),
     ...('dependencies' in row ? { parts: row.dependencies } : {}),
   }));
-  return { kind: 'profile', label, ...(selected.assigned ? { assigned: true } : {}), total: group.length, items,
+  return { kind: 'profile', label, ...(selected.recordedAssignment ? { recordedAssignment: true } : {}), total: group.length, items,
+    ...(purpose === 'same' || purpose === 'variant' ? { purpose, rankingBasis: byPurpose[purpose] } : {}),
     next: offset + items.length < group.length ? offset + items.length : null };
 }
 
-function roleMatcher(role: Role) {
+function roleMatcher(role: Role, context?: CastContext) {
+  const phrases = requestedBeats(role);
   const predicates = new Map([...role.must ?? [], ...role.any ?? [], ...role.exclude ?? [],
-    ...role.prefer ?? [], ...role.beats ?? []].map(term => [term, stageSymbolMatcher(term)]));
+    ...role.prefer ?? [], ...phrases].map(term => [term, stageSymbolMatcher(term)]));
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   return (item: Named): Hit | undefined => {
-    const test = (term: string) => predicates.get(term)!(item.row) || (!!item.assigned &&
+    const test = (term: string) => predicates.get(term)!(item.row) || (!!item.recordedAssignment &&
       predicates.get(term)!({ ...item.row, libraryItemName: item.label }));
     if (role.exclude?.some(test)) return;
     const matched = role.must?.filter(test) ?? [], any = role.any?.filter(test) ?? [];
-    const beats = role.beats?.filter(term => predicates.get(term)!(item.row)) ?? [];
-    if (!matched.length && !any.length && !beats.length && item.code !== lock) return;
+    const beats = phrases.filter(term => predicates.get(term)!(item.row));
+    if (!matched.length && !any.length && !beats.length && item.code !== lock &&
+      !((role.purpose === 'variant' || role.purpose === 'continue') && lock && !role.must && !role.any && !phrases.length)) return;
     const missing = (role.must ?? []).filter(term => !matched.includes(term));
     if (role.any && !any.length) missing.push(role.any.join(' / '));
-    return { ...item, matched, missing, any, beats, preferred: role.prefer?.filter(test) ?? [] };
+    return { ...item, matched, missing, any, beats, preferred: role.prefer?.filter(test) ?? [], contextHint: storyNameHint(item, role, context) };
   };
 }
 
@@ -58,19 +192,29 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
   const split = !sameItem.length && !!role.must?.every(term => hits.some(hit => hit.matched.includes(term))) &&
     (!role.any || hits.some(hit => hit.any.length));
   if (!sameItem.length && !split && !locked) return;
-  const ranked = (split ? hits : sameItem).sort((a, b) => Number(b.code === lock) - Number(a.code === lock) ||
+  const authorDifference = (hit: Hit) => locked ? Number(hit.row.libraryItemName.normalize('NFC') !== locked.row.libraryItemName.normalize('NFC')) : 0;
+  const contextScore = (hit?: Hit) => (hit?.contextHint?.matched.length ?? 0) - 2 * (hit?.contextHint?.conflicting.length ?? 0);
+  const ranked = (split ? hits : sameItem).sort((a, b) =>
+    (role.purpose === 'continue' ? contextScore(b) - contextScore(a) : 0) ||
+    (role.purpose === 'variant' ? authorDifference(b) - authorDifference(a) || Number(a.code === lock) - Number(b.code === lock) : Number(b.code === lock) - Number(a.code === lock)) ||
     b.preferred.length - a.preferred.length || b.beats.length - a.beats.length ||
     a.missing.length - b.missing.length);
   const chosen = new Set<Hit>();
-  if (locked) chosen.add(locked);
-  const beats = (role.beats ?? []).map(phrase => {
+  if (locked && role.purpose !== 'variant' && role.purpose !== 'continue') chosen.add(locked);
+  const segments = role.performanceBeats?.map(step => performanceSegment(step, ranked));
+  const beats = segments ? segments.map(({ hit, receipt }) => {
+    if (hit) chosen.add(hit);
+    return { phrase: receipt.phrase, code: hit?.code ?? null };
+  }) : (role.beats ?? []).map(phrase => {
     const match = ranked.find(item => item.beats.includes(phrase) && !item.missing.length);
     if (match) chosen.add(match);
     return { phrase, code: match?.code ?? null };
   });
   const missingBeats = beats.filter(beat => !beat.code).map(beat => beat.phrase);
+  const named = segments?.filter(({ receipt }) => receipt.status === 'action-name-match' || receipt.status === 'declared-orientation-match').length;
+  const incomplete = segments !== undefined && named !== segments.length;
   const missingItem = !!locked && locked.missing.length > 0;
-  const status = split ? 'split' : missingBeats.length || missingItem ? 'partial' : 'name-match';
+  const status = split ? 'split' : missingBeats.length || missingItem || incomplete ? 'partial' : 'name-match';
   if (split) {
     for (const term of role.must ?? []) {
       const match = ranked.find(item => item.matched.includes(term));
@@ -80,42 +224,58 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     if (alternative) chosen.add(alternative);
   }
   for (const item of ranked) {
-    if (chosen.size >= (detail === 'full' ? 24 : detail === 'summary' ? 1 : 4)) break;
+    const capacity = role.purpose === 'explore' && !requestedBeats(role).length && !split ? 1 : detail === 'full' ? 24 : detail === 'summary' ? 1 : 4;
+    const reserve = locked && !chosen.has(locked) && (role.purpose === 'variant' || role.purpose === 'continue') && capacity > 1 ? 1 : 0;
+    if (chosen.size >= capacity - reserve) break;
     chosen.add(item);
+  }
+  if (locked && (role.purpose === 'variant' || role.purpose === 'continue') && detail !== 'summary') chosen.add(locked);
+  if (role.purpose === 'explore' && !requestedBeats(role).length && !split) {
+    chosen.clear();
+    if (ranked[0]) chosen.add(ranked[0]);
   }
   const { root, relativePath, archiveEntry } = (locked || hits[0]!).source;
   const choices = Array.from(chosen, hit => {
     const { row, code, preferred, matched, missing, any } = hit;
     const { root, relativePath, archiveEntry, sourceVersion } = hit.source;
     const libraryItemName = row.libraryItemName;
-    return { code, libraryItemName, preferred, missing, ...(detail === 'full' ? { matched, any, symbol: row } : {}),
+    return { code, libraryItemName, preferred, missing, ...(hit.contextHint ? { storyNameHint: hit.contextHint } : {}), ...(detail === 'full' ? { matched, any, symbol: row } : {}),
       ...(detail === 'summary' ? {} : { nextCommand: { name: 'library.inspect', params: {
         root, relativePath, archiveEntry, expectedSource: sourceVersion, libraryItemName,
       } } }),
     };
   });
   return {
-    label: hits[0]!.label, status, basis: hits[0]!.assigned ? 'assigned' : 'source-and-name', continuity: 'unverified',
-    ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset) } : {}),
+    label: hits[0]!.label, status, basis: hits[0]!.recordedAssignment ? 'recorded-assignment-unverified' : 'source-and-name', continuity: 'unverified', ...(role.purpose ? { rankingPurpose: role.purpose, rankingBasis: byPurpose[role.purpose] } : {}),
+    ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset, role.purpose) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
+    ...(segments && { performance: { nameConditions: incomplete ? 'partial' as const : 'complete' as const,
+      appearanceContinuity: 'unverified' as const, contactContinuity: 'unverified' as const,
+      distinctNamedCandidates: new Set(segments.flatMap(({ hit }) => hit ? [hit] : [])).size,
+      segments: segments.map(({ receipt }) => receipt) } }),
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
-      2 * (beats.length - missingBeats.length) + (ranked[0]?.preferred.length ?? 0),
+      2 * (beats.length - missingBeats.length) + (named ?? 0) + (ranked[0]?.preferred.length ?? 0) + (role.purpose === 'continue' ? contextScore(ranked[0]) : 0),
   };
 }
 
 export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   directoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>, shelf?: ArsenalShelf,
-  profileFiles?: ReadonlySet<string>): Promise<DesktopAutomationResult> {
+  profileFiles?: ReadonlySet<string>, query?: SeriesQuery): Promise<DesktopAutomationResult> {
+  const context = await castContext(command, query, signal);
   const limit = command.limit ?? 4;
-  const roles = command.roles.map(role => ({ role, match: roleMatcher(role), groupCount: 0,
+  const roles = command.roles.map(role => ({ role, match: roleMatcher(role, context), groupCount: 0,
+    groupName: role.performanceBeats ? performanceGroupNamer(role.performanceBeats) : undefined,
     groups: [] as NonNullable<ReturnType<typeof rankGroup>>[] }));
   let symbolsScanned = 0;
   const assigned = new Map<string, Named[]>();
   const byRoot = new Map<string, ReturnType<ArsenalShelf['actors']>>();
   function rank(candidates: Named[]) {
     for (const request of roles) {
+      const groupName = request.groupName;
+      const roleCandidates = groupName ? candidates.map(candidate => candidate.recordedAssignment ? candidate :
+        { ...candidate, label: groupName(candidate.row.libraryItemName) }) : candidates;
       const matches = new Map<string, Hit[]>();
-      for (const candidate of candidates) {
+      for (const candidate of roleCandidates) {
         const hit = request.match(candidate);
         if (!hit) continue;
         const peers = matches.get(hit.label) ?? [];
@@ -123,7 +283,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
         matches.set(hit.label, peers);
       }
       for (const hits of matches.values()) {
-        const group = rankGroup(candidates, hits, request.role, command.detail);
+        const group = rankGroup(roleCandidates, hits, request.role, command.detail);
         if (!group) continue;
         request.groupCount++;
         request.groups.push(group);
@@ -145,7 +305,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
       if (!match) { automatic.push({ source, row, label: groupName(row.libraryItemName), code }); continue; }
       const key = JSON.stringify([source.root, match.label]);
       const peers = assigned.get(key) ?? [];
-      peers.push({ source, row, label: match.label, code, assigned: true });
+      peers.push({ source, row, label: match.label, code, recordedAssignment: true });
       assigned.set(key, peers);
     }
     rank(automatic);
@@ -154,9 +314,21 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   if (!search.ok) return search;
   const { scan, diagnosticCount, diagnostics } = search.data;
   const partial = !!command.fileOffset || (scan as { nextFileOffset: number | null }).nextFileOffset !== null || !!diagnosticCount;
+  const finalContext = context ? await castContext(command, query, signal) : undefined;
+  // Names may have taken seconds to scan. Validate both declared story-time
+  // windows against the same latest series proof before publishing any ranking,
+  // and publish the fresh opening observation rather than a stale earlier one.
+  if (context && (!finalContext || context.token !== finalContext.token || context.status !== finalContext.status ||
+      !isDeepStrictEqual(context.boundIdentityIds, finalContext.boundIdentityIds) ||
+      !isDeepStrictEqual(context.current, finalContext.current) || !isDeepStrictEqual(context.prior, finalContext.prior) ||
+      !isDeepStrictEqual('opening' in context ? context.opening : undefined, 'opening' in finalContext ? finalContext.opening : undefined))) {
+    return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected story context changed; search again.' };
+  }
+  signal.throwIfAborted();
   return { ok: true, data: {
     scan, symbolsScanned, diagnosticCount, diagnostics, scope: command.scope ?? 'fla-stage',
     coverage: { names: partial ? 'partial' : 'scanned', visual: 'unverified', performance: 'unverified' },
+    ...(finalContext ? { storyContext: finalContext, continuityEvidence: 'declared-facts-and-author-name-hints-only' } : {}),
     roles: roles.map(({ role, groupCount, groups }) => ({
       id: role.id, groupCount, status: groups[0]?.status ?? (partial ? 'unsearched' : 'no-name-match'), groups,
     })),

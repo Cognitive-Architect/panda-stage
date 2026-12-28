@@ -1,4 +1,4 @@
-import { castingChoiceAssets, castingGridAlternatives } from '../../shared/rehearsal-casting-grid';
+import { castingChoiceAssets, castingGridAlternatives, castingSkinChoiceAssets } from '../../shared/rehearsal-casting-grid';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareObservedAssetReplacement } from './desktopAutomationAssetReplacement';
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
@@ -17,11 +17,12 @@ import { planEnsemblePartnerReaction, readEnsemblePartnerContact } from '../../d
 import { planCharacterReach } from '../../domain/services/CharacterReachService';
 import { characterEndEffectorLockActiveAt } from '../../domain/character-end-effector-lock';
 import { prepareShot } from '../../domain/prepared-shot';
-import { evaluatePreparedShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { evaluatePreparedShotAtTime, evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { comicDialogueDigest } from '../../shared/rehearsal-comic-history';
 import { planEnsembleRhythmClock } from '../../domain/actions/ensemble-rhythm';
 import { effectDriverTime } from '../../domain/models/effectCue';
-import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
+import { resolveLayerCharacter, resolveActiveSkinIdAtTime } from '../../domain/selectors/layerCharacterAppearance';
+import { resolveLayerVisualParts } from '../../domain/selectors/visualParts';
 import { resolveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -319,8 +320,57 @@ function gridStep(axis: Exclude<Grid['axes'][number], { kind: 'casting-role' }>,
       edit: { kind: 'key.set', timeMs: axis.timeMs, changes: { zoom: axis.values[index]! } } };
     case 'audio-volume': return { ...shot, name: 'audio.edit', clipId: axis.clipId,
       edit: { kind: 'volume', volume: axis.values[index]! } };
+    case 'casting-skin': return { name: 'c02.skin', operation: { kind: 'assign', targets: [{ shotId: axis.shotId, layerId: axis.layerId }], skinId: axis.values[index]! } };
     case 'artwork-source': return { ...shot, name: 'shot.artwork-return',
       input: { originalAssetId: axis.originalAssetId, replacementAssetId: axis.values[index]!, targets: [{ layerId: axis.layerId }] } };
+  }
+}
+
+function gridSkinAssignment(grid: Grid | undefined, operation: Variant['operations'][number]) {
+  if (operation.name !== 'c02.skin' || operation.operation.kind !== 'assign' || operation.operation.targets.length !== 1) return undefined;
+  const target = operation.operation.targets[0]!, skinId = operation.operation.skinId;
+  if (typeof skinId !== 'string') return undefined;
+  const axis = grid?.axes.find(axis => axis.kind === 'casting-skin' && axis.shotId === target.shotId &&
+    axis.layerId === target.layerId && axis.values.includes(skinId));
+  return axis?.kind === 'casting-skin' ? { axis, skinId } : undefined;
+}
+
+function selectedGridSkins(project: Project, grid: Grid | undefined, row: BatchRow) {
+  return (grid?.axes ?? []).flatMap(axis => {
+    if (axis.kind !== 'casting-skin') return [];
+    const value = row.gridRow?.parameters.find(parameter => parameter.label === axis.label)?.value;
+    if (typeof value !== 'string' || !axis.values.includes(value) || castingSkinChoiceAssets(project, axis, value).unavailable)
+      throw Error('具名造型缺失、不属于原角色，或当前图层有保护的换肤事件。');
+    return [{ axis, skinId: value }];
+  });
+}
+
+function assertGridSkinResult(project: Project, selected: ReturnType<typeof selectedGridSkins>, baseline?: Project) {
+  for (const { axis, skinId } of selected) {
+    const shot = project.shots.find(row => row.id === axis.shotId);
+    const layer = shot?.layers.find(row => row.id === axis.layerId);
+    if (layer?.source.kind !== 'character' || layer.source.characterId !== axis.characterId || layer.characterAppearance?.skinId !== skinId ||
+        castingSkinChoiceAssets(project, axis, skinId).unavailable)
+      throw Error('原生造型产物与批准的实例及实际生效的皮肤部件不一致。');
+    if (!baseline) continue;
+    const priorShot = baseline.shots.find(row => row.id === axis.shotId);
+    const priorLayer = priorShot?.layers.find(row => row.id === axis.layerId);
+    if (!priorLayer || !priorShot) throw Error('原成员不可核对。');
+    const actor = baseline.characters.find(row => row.id === axis.characterId);
+    if (resolveActiveSkinIdAtTime(actor, priorLayer, priorShot.timelineEvents, 0) === skinId) continue;
+    // One native initial frame, not a render or creative assessment: do not
+    // report a different wardrobe when all changed roles are actually hidden
+    // behind the instance's preserved geometry, expression or private art.
+    const visibleRoles = (p: Project) => {
+      const owner = p.shots.find(row => row.id === axis.shotId)!;
+      const evaluated = evaluateShotAtTime(owner, 0, p).layers.find(row => row.id === axis.layerId);
+      if (!evaluated?.visible || evaluated.opacity <= 0 || evaluated.parentSpaceUnavailable) return [];
+      return resolveLayerVisualParts(p, owner, evaluated, 0, undefined, { omitTemporalEffects: true }).parts
+        .filter(part => part.visible !== false && (part.opacity ?? 1) > 0 && part.assetId)
+        .map(part => [part.slot, part.assetId, part.localRect, part.imageTransform]);
+    };
+    if (stableReceiptJson(visibleRoles(baseline)) === stableReceiptJson(visibleRoles(project)))
+      throw Error('所选具名皮肤在原生首帧没有可核对的有效造型差异；保留原精修。');
   }
 }
 
@@ -986,6 +1036,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const layer = next.shots.find(shot => shot.id === cast.shotId)?.layers.find(item => item.id === cast.layerId);
           if (layer?.source.kind === 'character' && layer.source.characterId === cast.targetCharacterId) return next;
         }
+        const skin = gridSkinAssignment(set.batch?.grid, operation);
+        if (skin && castingSkinChoiceAssets(next, skin.axis, skin.skinId).unavailable)
+          throw Error('当前角色、具名造型或保护的换肤事件不适合整段换装。');
         const updated = operation.name === 'character.part.instance.edit' && operation.edit.kind === 'attachment-key' &&
           operation.edit.mode === 'source' && operation.edit.assemblyRepair
           ? applyDesktopCharacterEdit(next, operation, id => editorProjectStore.assertAssetNotDeleting(id), true).project
@@ -1008,6 +1061,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               stableReceiptJson(updated.shots.filter(shot => shot.id !== cast.shotId)))
             throw Error('换角需要同时改动未选对象；保留原场，不扩大配方范围。');
         }
+        if (skin) assertGridSkinResult(updated, [skin]);
         moves = advanceDirectRootMoves(next, updated, operation, moves);
         return updated;
       } catch (error) {
@@ -2753,11 +2807,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           variants.some(variant => variant.operations.some(operation =>
             (operation.name !== 'layer.keyframe' && operation.name !== 'camera.edit' &&
               operation.name !== 'audio.place' && operation.name !== 'audio.edit' &&
-              !isExplicitBatchArtwork(operation) && !(action.grid?.axes.some(axis => axis.kind === 'casting-role') &&
+              !isExplicitBatchArtwork(operation) && !gridSkinAssignment(action.grid, operation) && !(action.grid?.axes.some(axis => axis.kind === 'casting-role') &&
                 (operation.name === 'action.edit' && operation.edit.kind === 'place' ||
                   operation.name === 'c02.skin' && operation.operation.kind === 'replace-character'))) ||
             !action.shotIds.includes(operation.name === 'c02.skin' && operation.operation.kind === 'replace-character'
-              ? operation.operation.shotId : 'shotId' in operation ? operation.shotId : '')))) {
+              ? operation.operation.shotId : gridSkinAssignment(action.grid, operation)?.axis.shotId ?? ('shotId' in operation ? operation.shotId : ''))))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '轻量批次只接收已声明镜头的普通图片关键帧、显式位置换源、摄影机及音频编辑。' };
       }
       const { lockedPaths } = action;
@@ -3013,7 +3067,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           throw Error('留存候选不能原样还原。');
         // Restore the producer evidence from actual retained native output,
         // not from a saved hash supplied by an older receipt.
-        if (saved.grid.axes.some(axis => axis.kind === 'casting-role')) {
+        assertGridSkinResult(project, selectedGridSkins(restored.base, saved.grid, row), restored.base);
+        if (saved.grid.axes.some(axis => axis.kind === 'casting-role' || axis.kind === 'casting-skin')) {
           const ids = new globalThis.Set<string>();
           for (const shotId of saved.shotIds) {
             const closure = projectShotAssetClosure(native.project, shotId);
@@ -3673,9 +3728,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               throw Error('选角配方缺少批准角色、动作或素材映射。');
             return { axis, choice };
           });
+          const skins = selectedGridSkins(set.base, set.batch!.grid, row);
           const candidate = build(set, { label: row.label, operations }, undefined, row.id);
-          if (selected.length) {
+          if (selected.length || skins.length) {
             const projection = candidate.project;
+            assertGridSkinResult(projection, skins, set.base);
             for (const { axis, choice } of selected) {
               const shot = projection.shots.find(item => item.id === axis.shotId);
               const layer = shot?.layers.find(item => item.id === axis.layerId);

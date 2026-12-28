@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -6,6 +6,7 @@ import {
   CharacterServiceError,
   DEFAULT_CHARACTER_PART_STATIC_ADJUSTMENT,
   ImageAssetSchema,
+  inheritAuthoredPartRoles,
   ProjectSchema,
   type CharacterPart,
   type CharacterPartTransform,
@@ -54,6 +55,7 @@ import {
 } from './fla-commit-primitives';
 import { HashService } from './HashService';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
+import { decodeRgbaPng } from './sprite-sheet-atlas';
 import { ProjectService, type ProjectTransaction } from './ProjectService';
 
 export interface FlaCharacterCreateProjectSnapshot {
@@ -87,6 +89,40 @@ interface PlannedAsset {
   created: boolean;
   bytes: Buffer | null;
   targetFileName: string | null;
+}
+
+/** Source-grounded key for one visible authored symbol occurrence. Only the
+ * sampled frame within a proven authored span is ignored; a different key,
+ * symbol, layer, source digest or opaque grouping must not borrow its role. */
+export function flaPartSemanticReuseKey(plan: FlaPreparedPartBatch['plan'], unit: FlaPreparedPartBatch['plan']['units'][number]): string | undefined {
+  if (unit.traceability !== 'source-address-and-parent-chain' || unit.sourceKind !== 'graphic-symbol-occurrence' ||
+      !unit.occurrencePath?.length || !unit.sourceSymbolId) return;
+  const path = [];
+  for (const step of unit.occurrencePath) {
+    if (!step.sourceAddress || !step.sourceSymbolId || step.parentFrameSpanStart == null || step.parentFrameIndex == null) return;
+    const observed = `layer-${step.layerIndex}-frame-${step.parentFrameIndex}`;
+    const authored = `layer-${step.layerIndex}-frame-${step.parentFrameSpanStart}`;
+    // Match one complete authored address component, not a symbol's name.
+    const pieces = step.sourceAddress.split('/');
+    const indexes = pieces.flatMap((piece, i) => piece === observed || piece === authored ? [i] : []);
+    if (indexes.length !== 1) return;
+    pieces[indexes[0]!] = `layer-${step.layerIndex}-span-${step.parentFrameSpanStart}`;
+    path.push([step.contextPath, step.layerIndex, step.elementIndex, step.sourceSymbolId, pieces.join('/')]);
+  }
+  return createHash('sha256').update(JSON.stringify([plan.source.rawSha256, plan.target.kind, plan.target.sceneIndex,
+    plan.target.sourceLibraryItemName, unit.sourceSymbolId, path])).digest('hex');
+}
+
+function alphaBounds(bytes: Uint8Array) {
+  try {
+    const { width, height, data } = decodeRgbaPng(bytes, FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels);
+    let x = width, y = height, right = -1, bottom = -1;
+    for (let i = 3; i < data.length; i += 4) if (data[i]! > 0) {
+      const pixel = (i - 3) / 4, px = pixel % width, py = Math.floor(pixel / width);
+      x = Math.min(x, px); y = Math.min(y, py); right = Math.max(right, px); bottom = Math.max(bottom, py);
+    }
+    return right >= x && bottom >= y ? { x, y, width: right - x + 1, height: bottom - y + 1 } : undefined;
+  } catch { return undefined; }
 }
 
 interface PlannedPart {
@@ -301,7 +337,7 @@ export class FlaCharacterCreateService {
         ...planned.createdAssets,
       ],
     });
-    const nextProject = ProjectSchema.parse(planned.wholeImageAsset ? characterService.create(
+    let nextProject = ProjectSchema.parse(planned.wholeImageAsset ? characterService.create(
       withAssets,
       { name: request.name, expressions: [{ name: 'normal', assetId: planned.wholeImageAsset.asset.id }] },
     ) : characterService.createAdaptiveParts(
@@ -315,6 +351,7 @@ export class FlaCharacterCreateService {
       },
     ));
     const voiceProfile = nextProject.voiceProfiles.at(-1);
+    if (!planned.wholeImageAsset && voiceProfile) nextProject = inheritAuthoredPartRoles(nextProject, voiceProfile.characterId, this.now);
     const character = nextProject.characters.find((item) => item.id === voiceProfile?.characterId);
     const expectedMode = planned.wholeImageAsset ? 'single-image' : 'adaptive-parts';
     if (!character || character.mode !== expectedMode || !voiceProfile || character.defaultVoiceProfileId !== voiceProfile.id) {
@@ -616,6 +653,10 @@ export class FlaCharacterCreateService {
   }
 
   private toCharacterPart(part: PlannedPart, batch: FlaPreparedPartBatch): CharacterPart {
+    const unit = batch.plan.units.find(row => row.unitId === part.unitId);
+    const image = batch.parts.find(row => row.unitId === part.unitId)?.image;
+    const semanticReuseKey = unit ? flaPartSemanticReuseKey(batch.plan, unit) : undefined;
+    const semanticBounds = unit?.traceability === 'source-address-and-parent-chain' && image ? alphaBounds(image.bytes) : undefined;
     return {
       partId: part.partId,
       assetId: part.asset.asset.id,
@@ -624,6 +665,7 @@ export class FlaCharacterCreateService {
         sourceId: `fla:${batch.plan.source.rawSha256}:${part.occurrenceId}`,
         sourcePoseFrame: part.sourcePoseFrame,
         effectiveFrame: part.effectiveFrame,
+        ...(semanticReuseKey && { semanticReuseKey }), ...(semanticBounds && image && { semanticBounds: { ...semanticBounds, imageSha256: image.sha256 } }),
       },
       restTransform: { ...IDENTITY },
       sourceRestTransform: { ...IDENTITY },

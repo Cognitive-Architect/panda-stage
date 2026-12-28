@@ -1,3 +1,4 @@
+import { compareGenesisPlans } from '../../domain/scene/compareGenesisPlans';
 import { resolveMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { roughCutVoiceFileMissing } from './SeriesRoughCutEvidence';
@@ -16,7 +17,7 @@ import { extractSharedSceneFromShot, linkExistingShotToSharedScene } from '../..
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
 import { createGenesisActor } from '../../domain/services/GenesisActorService';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
-import type { GenesisScriptCommitRequest, GenesisScriptCommitResponse, GenesisScriptPlanRequest, GenesisScriptPlanResponse } from '../../shared/genesis-script-api';
+import type { GenesisScriptCommitRequest, GenesisScriptCommitResponse, GenesisScriptCompareRequest, GenesisScriptCompareResponse, GenesisScriptPlanRequest, GenesisScriptPlanResponse } from '../../shared/genesis-script-api';
 import type { AssetImportRevisionSnapshot, AssetImportService } from './AssetImportService';
 import { commitTrackedGenesisProject } from './GenesisActorCreation';
 import { renderGenesisActorImages, renderGenesisScenery } from './genesis-actor-art';
@@ -239,6 +240,24 @@ export class GenesisScriptService {
     }
   }
 
+  compare(request: GenesisScriptCompareRequest): GenesisScriptCompareResponse {
+    const first = this.plans.get(request.tokenA), second = this.plans.get(request.tokenB);
+    if (!first || !second || request.tokenA === request.tokenB || this.settlingToken)
+      return { ok: false, message: '两个不同的有效候选均须保留，且不得有正在结算的计划。' };
+    const active = this.options.getSnapshot(request.projectRoot);
+    const sameBase = ({ request: source }: Prepared) => !source.update &&
+      source.projectRoot === request.projectRoot && source.openInstanceId === request.openInstanceId &&
+      source.baseRevision === request.baseRevision && snapshotsEqual(source.project, request.project);
+    if (!active || active.openInstanceId !== request.openInstanceId || active.revision !== request.baseRevision ||
+        !snapshotsEqual(active.project, request.project) || !sameBase(first) || !sameBase(second) ||
+        first.request.script !== second.request.script)
+      return { ok: false, message: '仅可比较同一当前工程修订、同一剧本的新镜头候选。请重新保留明确候选。' };
+    const pair = compareGenesisPlans(first.plan, second.plan, request.project, request.blockIndex);
+    if (!pair) return { ok: false, message: '所选原剧本镜头不同时存在于两个候选。' };
+    return { ok: true, tokenA: request.tokenA, tokenB: request.tokenB, blockIndex: request.blockIndex,
+      ...pair, risk: 'unknown', cost: 'unknown', pixelsChecked: false, mediaFilesChecked: false, changed: false };
+  }
+
   readCandidateImage(request: AssetCanvasImageReadRequest): AssetCanvasImageReadResponse | undefined {
     for (const prepared of this.plans.values()) {
       const source = prepared.request;
@@ -428,7 +447,7 @@ export class GenesisScriptService {
           }
           next = update ? settleGenesisScriptMaterialization(next, update.sourceId, update.createdShotIds, authored)
             : captureGenesisScriptSource({ ...plan, candidateProject: next }, token,
-              createHash('sha256').update(request.script).digest('hex')) ?? next;
+              createHash('sha256').update(request.script).digest('hex'), assetIds) ?? next;
           const media = collectExportPreparationMedia({ ...next, shots: next.shots.filter(shot => shotIds.has(shot.id)) });
           const newShotMedia = update ? new Set(collectExportPreparationMedia({
             ...next, shots: next.shots.filter(shot => update.createdShotIds.includes(shot.id)),

@@ -1,23 +1,53 @@
 import { createHash } from 'node:crypto';
-import { open } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import path from 'node:path';
+import { matchesSelectedSourceSync, selectedSourceVersion } from './selected-source-version';
 import type { ImageAsset } from '../../domain';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
 import { LOCAL_PROP_PIXEL_LIMIT } from '../../domain/services/LocalPropService';
 import { decodePngBufferToRgba, encodeRgbaToPngBuffer } from './autorig/RgbaImageCodec';
-import { resolveProjectAssetPath } from './project-asset-path';
+import { isInsideDirectory, resolveProjectAssetPath } from './project-asset-path';
+import { queryWindowsFileAvailability } from './windows-volume';
 
 const MAX_PNG_BYTES = 64 * 1024 * 1024;
 
-export async function readLocalPropPng(root: string, source: ImageAsset) {
+export type LocalPropPngPin = { localNow(): Promise<boolean>; stillCurrent(): boolean };
+
+/** Explicit gap source pin, never resolve/open an unavailable cloud leaf. */
+async function localPinnedPath(root: string, source: ImageAsset) {
+  const lexical = path.resolve(root, source.relativePath), assetsRoot = path.resolve(root, 'assets');
+  if (!isInsideDirectory(assetsRoot, lexical)) throw new Error('原图不在工程素材目录中。');
+  if (await queryWindowsFileAvailability(lexical) !== 'local')
+    throw new Error('所选原图尚未确认在本机，请先找回原件。');
+  const [owner, parent] = await Promise.all([realpath(assetsRoot), realpath(path.dirname(lexical))]);
+  const file = path.join(parent, path.basename(lexical));
+  if (!isInsideDirectory(owner, file)) throw new Error('原图不在工程素材目录中。');
+  const localNow = async () => await queryWindowsFileAvailability(lexical) === 'local' &&
+    (file === lexical || await queryWindowsFileAvailability(file) === 'local');
+  if (!await localNow()) throw new Error('所选原图尚未确认在本机，请先找回原件。');
+  const info = await lstat(lexical, { bigint: true });
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error('原图登记已变化，请重新预演。');
+  const version = selectedSourceVersion(info);
+  const stillCurrent = () => matchesSelectedSourceSync(lexical, version, file);
+  if (!stillCurrent()) throw new Error('原图登记已变化，请重新预演。');
+  return { file, version, localNow, stillCurrent };
+}
+
+export async function readLocalPropPng(root: string, source: ImageAsset, pin?: (recheck: LocalPropPngPin) => void) {
   if (source.mimeType !== 'image/png' || !source.sha256 || source.width * source.height > LOCAL_PROP_PIXEL_LIMIT)
     throw new Error('本地像素拆件只支持适合处理的 PNG；其余图片可选已有透明道具和清洁底图。');
-  const file = await resolveProjectAssetPath(root, source.relativePath);
+  const pinned = pin ? await localPinnedPath(root, source) : undefined;
+  const file = pinned?.file ?? await resolveProjectAssetPath(root, source.relativePath);
   if (!file) throw new Error('背景原件不在工程中。');
-  const handle = await open(file, 'r');
+  const handle = await open(file, pinned ? constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) : 'r');
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size < 24 || stat.size > MAX_PNG_BYTES) throw new Error('原图大小超出本地像素拆件范围。');
-    const bytes = Buffer.alloc(stat.size + 1);
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
+    if (pinned && (selectedSourceVersion(stat) !== pinned.version || !pinned.stillCurrent()))
+      throw new Error('原图登记已变化，请重新预演。');
+    if (!stat.isFile() || size < 24 || size > MAX_PNG_BYTES) throw new Error('原图大小超出本地像素拆件范围。');
+    const bytes = Buffer.alloc(size + 1);
     // A referenced file may change while open. Bound the read and hash the
     // very bytes we decode, not a later/earlier lookup of the same pathname.
     let total = 0;
@@ -27,8 +57,13 @@ export async function readLocalPropPng(root: string, source: ImageAsset) {
       total += bytesRead;
     }
     const content = bytes.subarray(0, total);
-    if (total !== stat.size || content.readUInt32BE(16) !== source.width || content.readUInt32BE(20) !== source.height ||
+    if (total !== size || content.readUInt32BE(16) !== source.width || content.readUInt32BE(20) !== source.height ||
       createHash('sha256').update(content).digest('hex') !== source.sha256) throw new Error('原图字节已变，未执行拆件。');
+    if (pin && pinned) {
+      if (selectedSourceVersion(await handle.stat({ bigint: true })) !== pinned.version || !pinned.stillCurrent())
+        throw new Error('原图登记已变化，请重新预演。');
+      pin(pinned);
+    }
     return decodePngBufferToRgba(content);
   } finally { await handle.close(); }
 }

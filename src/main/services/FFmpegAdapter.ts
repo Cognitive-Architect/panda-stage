@@ -1158,7 +1158,7 @@ export class FFmpegAdapter {
 
     const stream = await probe([
       '-show_entries',
-      'stream=index,codec_type,codec_name,width,height,time_base,start_pts,duration_ts,nb_frames:stream_disposition=attached_pic:stream_side_data=rotation',
+      'stream=index,codec_type,codec_name,width,height,time_base,start_pts,duration_ts,nb_frames:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=alpha_mode,ALPHA_MODE',
     ], value => readFlaNativeVideoStream(value, allowGif, range));
     const originSeconds = stream.startTick * stream.timeBase.numerator / stream.timeBase.denominator;
     // ffprobe starts at an earlier keyframe when necessary. Validate and select
@@ -1189,6 +1189,7 @@ export class FFmpegAdapter {
       readonly streamIndex?: number;
       readonly expectedFrameCount?: number;
       readonly previewWebp?: { width: number; height: number };
+      readonly alphaDecoder?: 'vp8' | 'vp9';
       readonly referenceWindow?: { readonly seekSeconds: number; readonly firstTick: number; readonly endTick: number };
     },
     signal?: AbortSignal,
@@ -1223,6 +1224,7 @@ export class FFmpegAdapter {
       '-loglevel',
       'error',
       ...referenceVideoDemuxer(inputPath, true),
+      ...(rawInput.alphaDecoder ? ['-c:v', rawInput.alphaDecoder === 'vp9' ? 'libvpx-vp9' : 'libvpx'] : []),
       ...(window ? ['-copyts', ...seek] : []),
       '-i',
       inputPath,
@@ -1890,13 +1892,14 @@ export class FFmpegAdapter {
       'scale=' + scale(clip.width) + ':' + scale(clip.height), 'setsar=1',
     ];
     const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n', ...referenceVideoDemuxer(file, true),
+      ...(clip.alphaMode && (clip.codec === 'vp8' || clip.codec === 'vp9') ? ['-c:v', clip.codec === 'vp9' ? 'libvpx-vp9' : 'libvpx'] : []),
       '-max_pixels', String(FLA_NATIVE_VIDEO_MAX_PIXELS), '-copyts',
       ...(seek > 0 && clip.codec !== 'gif' ? ['-seek_timestamp', '1', '-ss', String(seek), '-noaccurate_seek'] : []),
       '-i', file, '-map', '0:' + clip.streamIndex, ...audioArgs, '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
       '-vf', filters.join(','), '-t', String(duration), '-frames:v', '120', '-c:v', 'libvpx-vp9',
       // The bundled encoder can drop the delayed tail of the second (alpha) stream.
       '-deadline', 'realtime', '-lag-in-frames', '0', '-cpu-used', '6', '-threads', '2', '-b:v', '420k', '-pix_fmt',
-      clip.codec === 'gif' ? 'yuva420p' : 'yuv420p', '-auto-alt-ref', '0', '-f', 'webm', output];
+      clip.codec === 'gif' || clip.alphaMode ? 'yuva420p' : 'yuv420p', '-auto-alt-ref', '0', '-f', 'webm', output];
     const result = await this.runProcess(this.ffmpegPath, args, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
     signal.throwIfAborted();
     if (result.code !== 0) throw Error('Motion preview failed.');

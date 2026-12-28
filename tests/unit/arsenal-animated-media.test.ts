@@ -17,8 +17,9 @@ it('plays original frame holds in the media picker and saves the original animat
   const item = { relativePath: '夜市/光点.webp', sourceVersion: 'v1', kind: 'video' as const };
   const button = (label: string) => Array.from(host.querySelectorAll('button')).find(b =>
     b.getAttribute('aria-label') === label || b.textContent?.trim() === label);
+  const pinned = item.sourceVersion + ':sha256:' + 'a'.repeat(64);
   const invoke = vi.fn(async (op: FlaLibraryOperation) => op.kind === 'media-preview'
-    ? FlaLibraryResultSchema.parse({ kind: 'media-preview', animatedImage: 'webp', pngBase64: 'AQ==',
+    ? FlaLibraryResultSchema.parse({ kind: 'media-preview', animatedImage: 'webp', pngBase64: 'AQ==', videoSourceVersion: pinned,
       playCount: 2, frameCount: 2, durationMs: 350, ...(op.motion ? { motionDurationMs: 350, motionFrames: [
         { durationMs: 100, pngBase64: 'AQ==' }, { durationMs: 250, webpBase64: 'Ag==' },
       ] } : {}) })
@@ -45,10 +46,10 @@ it('plays original frame holds in the media picker and saves the original animat
     expect(button('重播')).toBeTruthy();
     await act(async () => button('存为动画')!.click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', relativePath: item.relativePath,
-      sourceVersion: item.sourceVersion, scope: expect.any(Object), videoFrames: { placement: undefined } });
+      sourceVersion: pinned, scope: expect.any(Object), videoFrames: { placement: undefined } });
     await act(async () => button('逐帧入镜')!.click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', relativePath: item.relativePath,
-      sourceVersion: item.sourceVersion, scope: expect.any(Object), videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 0 } } });
+      sourceVersion: pinned, scope: expect.any(Object), videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 0 } } });
     const positionMs = { current: 0 };
     await act(async () => root.render(createElement(MotionPreview, {
       item, invoke, locked: false, positionMs, preview: { kind: 'media-preview', pngBase64: 'AQ==', frameCount: 2, durationMs: 350 },

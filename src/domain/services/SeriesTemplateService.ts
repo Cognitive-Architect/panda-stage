@@ -33,7 +33,11 @@ export function planSeriesTemplate(project: Project, raw: SeriesTemplateOptions)
     actionRecipes: retain.recipes ? project.actionRecipes : undefined,
     directorStyles: retain.director ? project.directorStyles : undefined,
     directorPreferences: retain.director && project.directorPreferences ?
-      { personal: project.directorPreferences.personal, series: project.directorPreferences.series } : undefined,
+      { personal: project.directorPreferences.personal, series: project.directorPreferences.series,
+        ...(project.directorPreferences.inactive && { inactive: {
+          ...(project.directorPreferences.inactive.personal && { personal: project.directorPreferences.inactive.personal }),
+          ...(project.directorPreferences.inactive.series && { series: project.directorPreferences.inactive.series }),
+        } }) } : undefined,
     editorialSequences: retain.delivery ? project.editorialSequences?.filter(row => row.presentations?.length)
       .map(row => ({ id: row.id, name: row.name, occurrences: [], presentations: row.presentations })) : undefined,
     activeEditorialSequenceId: undefined,

@@ -204,6 +204,8 @@ export function CharacterAppearanceSwapDialog({
   const [mappings, setMappings] = useState<CharacterAppearanceInput['recoveryMapping']>();
   const [legacyFaceChoices, setLegacyFaceChoices] = useState<Readonly<Record<string, string>>>({});
   const [promote, setPromote] = useState(false);
+  const [requireCompletePerformance, setRequireCompletePerformance] = useState(false);
+  const strictAvailable = scope.kind === 'instance' && !!rigDonor && !rigSupplement && currentAppearance.mode === 'adaptive-parts';
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -216,7 +218,8 @@ export function CharacterAppearanceSwapDialog({
   const input: CharacterAppearanceInput = useMemo(() => ({
     characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment,
     promote: scope.kind === 'project' && promote, legacyFaceChoices, scope, rigAppearance: structure, recoveryMapping: mappings, rigDonorId: rigDonor?.id, rigSupplement,
-  }), [adjustment, character.id, choices, legacyFaceChoices, mappings, promote, scope, structure, rigDonor, rigSupplement]);
+    ...(strictAvailable && requireCompletePerformance ? { requireCompletePerformance: true } : {}),
+  }), [adjustment, character.id, choices, legacyFaceChoices, mappings, promote, scope, structure, rigDonor, rigSupplement, strictAvailable, requireCompletePerformance]);
   const plan = useMemo(() => {
     if (!input.choices.length && input.rigAppearance !== 'restore' && !input.rigDonorId) return null;
     try { return planCharacterAppearance(sourceProject, input, undefined, rigDonor?.external ? external?.appearanceRoles?.find(role => role.id === rigDonor.id)?.rig : undefined); }
@@ -312,8 +315,9 @@ export function CharacterAppearanceSwapDialog({
     return [...rows.values()];
   })() : [];
   const unresolvedFaces = after?.legacyFaces.some(row => !row.selection) ?? false;
+  const incompletePerformance = !!after?.completePerformanceProblems?.length;
   const confirm = async () => {
-    if (!after || after.project === sourceProject || unresolvedFaces || busyRef.current) return;
+    if (!after || after.project === sourceProject || unresolvedFaces || incompletePerformance || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -339,7 +343,7 @@ export function CharacterAppearanceSwapDialog({
       onThumbnailError={onThumbnailError}
       allowSameValueConfirm
       confirmLabel={busy ? '检查素材…' : structure === 'restore' ? '确认恢复' : '确认换源'}
-      confirmDisabled={busy || !after || after.project === sourceProject || unresolvedFaces}
+      confirmDisabled={busy || !after || after.project === sourceProject || unresolvedFaces || incompletePerformance}
       restoreFocusOnConfirm={false}
       returnFocusTo={returnFocusTo}
       onCancel={onCancel}
@@ -443,6 +447,11 @@ export function CharacterAppearanceSwapDialog({
             <option value="whole">换成整图（原表演可恢复）</option>
             {canRestore || structure === 'restore' ? <option value="restore">恢复骨骼表演</option> : null}
           </select></label> : null}
+          {strictAvailable ? <label><input type="checkbox" checked={requireCompletePerformance} disabled={busy}
+            onChange={event => setRequireCompletePerformance(event.currentTarget.checked)} />
+            仅完整表演时换角（任何未迁移内容均不采用，保留原演法）</label> : null}
+          {after?.completePerformanceProblems?.length ? <small>完整换角未通过：{after.completePerformanceProblems.join('；')}</small> :
+            after?.completePerformanceProblems ? <small>完整迁移的工程合同通过，可回镜核对表演。</small> : null}
           {after?.performance ? <small>保留整体运动和对白。{structure === 'whole' ?
             `暂存 ${after.performance.pausedTracks} 条骨骼／部件轨、${after.performance.pausedActions} 段动作、${after.performance.pausedAttachments} 处挂接。` :
             `继承 ${after.performance.restoredTracks} 条轨和 ${after.performance.restoredActions} 段动作；暂存 ${Math.max(0, after.performance.pausedTracks - after.performance.restoredTracks)} 条轨。`}</small> : null}

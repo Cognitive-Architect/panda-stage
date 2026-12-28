@@ -1,3 +1,4 @@
+import { FLA_SOURCE_LAYER_EVIDENCE_LIMIT, type FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import crypto from 'node:crypto';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { retainGraphicDrawing } from './fla-graphic-frame-storage';
@@ -1204,6 +1205,7 @@ export interface FlaGraphicDefinitionFrameBatch {
   readonly target: {
     readonly renderTargetId: string;
     readonly name: string;
+    readonly sourceLibraryItemName?: string;
     readonly frameCount: number;
     readonly sourceFps: number;
     readonly stageWidth: number;
@@ -1237,6 +1239,7 @@ export interface FlaGraphicDefinitionFrameBatch {
   readonly fallbacks?: readonly FlaGraphicBatchFallback[];
   /** Bounded same-FLA author pose references (sibling Graphics / Scene frames). */
   readonly authorPoseReferences?: readonly FlaGraphicAuthorPoseReference[];
+  readonly sourceLayerEvidence?: FlaGraphicSourceLayerEvidence;
 }
 
 export interface FlaGraphicBatchFallback {
@@ -2019,6 +2022,24 @@ export class FlaPartPreviewService {
     const media = source.loadMedia ? await source.loadMedia() : source.media;
     const mediaLookup = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
     const frames: FlaGraphicDefinitionFrameBatch['frames'][number][] = [];
+    const sourceLayerEvidence: FlaGraphicSourceLayerEvidence = { rows: [], omitted: 0 };
+    const lastEvidence = new Map<string, number>();
+    const retainSourceEvidence = (evidence: FlaGraphicSourceLayerEvidence) => {
+      sourceLayerEvidence.omitted += evidence.omitted;
+      for (const row of evidence.rows) {
+        const { startFrame, endFrameExclusive, ...identity } = row;
+        const key = JSON.stringify(identity);
+        const previous = lastEvidence.get(key), last = previous === undefined ? undefined : sourceLayerEvidence.rows[previous];
+        if (last && last.endFrameExclusive === startFrame) {
+          last.endFrameExclusive = endFrameExclusive;
+        } else if (sourceLayerEvidence.rows.length < FLA_SOURCE_LAYER_EVIDENCE_LIMIT) {
+          lastEvidence.set(key, sourceLayerEvidence.rows.length);
+          sourceLayerEvidence.rows.push({ ...row });
+        } else {
+          sourceLayerEvidence.omitted++;
+        }
+      }
+    };
     const labels = new Map<number, string>();
     for (const layer of descriptor.frameSpanIndex?.layers ?? []) {
       for (const span of layer.spans) {
@@ -2057,6 +2078,7 @@ export class FlaPartPreviewService {
       if (!rendered.ok) {
         return { ok: false, code: 'RENDER_FAILED', message: `Graphic frame ${ordinal} could not be rendered: ${rendered.message}`.slice(0, 1_000) };
       }
+      if (rendered.sourceLayerEvidence) retainSourceEvidence(rendered.sourceLayerEvidence);
       let finalSvg = rendered.svg;
       let finalWidth = rendered.width;
       let finalHeight = rendered.height;
@@ -2773,6 +2795,7 @@ export class FlaPartPreviewService {
         target: {
           renderTargetId,
           name: descriptor.userLabel,
+          sourceLibraryItemName: descriptor.sourceLibraryItemName,
           frameCount,
           sourceFps,
           stageWidth: prepared.source.stageWidth,
@@ -2788,6 +2811,7 @@ export class FlaPartPreviewService {
         ...(batchBitmaps.length ? { bitmaps: batchBitmaps } : {}),
         ...(isolatedFallbacks.size ? { fallbacks: [...isolatedFallbacks.values()] } : {}),
         ...(authorPoseReferences.length ? { authorPoseReferences } : {}),
+        ...(sourceLayerEvidence.rows.length || sourceLayerEvidence.omitted ? { sourceLayerEvidence } : {}),
       },
     };
   }
