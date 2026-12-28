@@ -412,6 +412,7 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 - 外部素材库：无需打开工程。按用户指定范围调用 `library.search`，传本地绝对目录数组 `roots`，可选路径或文件名片段 `search`、`extensions`、`offset / limit`。按输入目录顺序及目录内名称顺序遍历；`nextOffset: null` 表示到尾，文件有增删时重新查询。不跟随子目录链接，也不读取未选文件的媒体内容。相同名称的文件按各自路径识别；无法访问的目录或文件见 `diagnostics`。应用可跨重启复用有限的目录名录，只保存已遍历目录的索引，不保存素材内容或授权；每次仍核验当前请求的目录和候选文件，索引失效或不可用时实时扫描。
 - 只查权限时，调用 `library.shelf`，传 `{ "root": "D:/素材库", "action": { "type": "access" } }`。回执含 `agentAccess` 和 `agentPreview`，不会列出卡片、标签或批注。
 - 导演可在盾牌里设置视觉查找剩余件数。留空表示不限，0 暂停该目录的视觉比对。余额 `agentAccess.visualRemaining` 跨请求和重启保留，子目录共用上级额度。`library.visual` 每开始比对一件候选扣 1 件，含缓存命中、处理失败和中途取消。参考图、文件名查询、导演手动查找不扣。其他目录继续处理，`scan.budgetSkipped` 为因余额不足跳过的件数。扫描结束时如有此类跳过，`budget.stopReason` 为 `scope-limit`。本页名额 `budget.remainingFiles` 与跨轮余额分别计算。
+- 混合来源视觉查找按现有助手预览权限处理。查找中撤销参考图来源会使本轮视觉查询不可用（不返回基于该参考的排序）；撤销候选来源只剔除对应候选，其他获准目录可继续。已撤权素材不会启动新的解码或特征缓存写入，原件不动。文件名查找仍可独立使用。
 - 选集的盾牌设置该目录下助手的操作上限。通过 `library.shelf` 的 `list` 首页读取 `agentAccess`。`level` 为 1 查找、2 单件整理、3 临时拆件或试验、4 正式入镜、5 批量整理与维护。每级包含前面各级。`projectId` 存在时，仅允许把该目录的素材导入指定工程。`inherited` 表示还受上级目录限制。未设置时沿用原操作范围。权限不足会收到 `AGENT_ACCESS_REQUIRED_L2` 等提示，可继续执行低级别操作。
 - 这些限制适用于助手的选集写入、FLA 拆件和试演、图片和序列导入、FLA 与 PSD 正式采用，以及选集备份和迁移。导演手动操作不受影响。正式写入依旧核对工程和版本。维护权限不包含删除原件、付费或外发。
 - 在百宝阁选集工具栏，导演可用眼睛按钮关闭或恢复当前目录的助手预览。默认沿用已有访问方式。设置只存在本机，随目录向下生效。助手通过 `library.shelf` 的 `list` 首页查看 `agentPreview`（`allowed`、`blocked`、`inherited`），不能通过该命令更改设置。

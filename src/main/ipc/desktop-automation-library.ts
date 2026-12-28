@@ -532,6 +532,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   const { source, before, availability } = file;
   const reason = availabilityReason(availability);
   if (reason) return { reason } as const;
+  if (mayPreview && !mayPreview(source)) return { reason: 'AGENT_PREVIEW_DISABLED' } as const;
   const { kind: fileKind, mime, extension } = identifyLibrarySource(source);
   const animatedImage = (!candidate.sequence || candidate.sequence.sheet) && (fileKind === 'image' || extension === 'apng')
     ? await animatedImageKind(source, extension, selectedSourceVersion(before)) : null;
@@ -798,9 +799,9 @@ function previewRecovery(reason: unknown, candidate: Preview['candidates'][numbe
 }
 
 export async function libraryPictureCover(ref: { root: string; relativePath: string; expectedSource: string },
-  generator: ThumbnailGenerator | undefined, signal: AbortSignal, video?: LibraryVideoReader) {
+  generator: ThumbnailGenerator | undefined, signal: AbortSignal, video?: LibraryVideoReader, mayPreview?: (source: string) => boolean) {
   const reply = await previewDesktopLibrary({ name: 'library.preview', candidates: [ref] },
-    generator, signal, undefined, undefined, video);
+    generator, signal, undefined, undefined, video, mayPreview);
   const results = reply.ok ? reply.data.results : undefined;
   const cover = Array.isArray(results) && results[0]?.status === 'ready' ? LibraryMediaPreview.parse(results[0]) : undefined;
   if (!cover?.pngBase64) throw Error(previewFailureMessage(Array.isArray(results) && results[0]?.reason));

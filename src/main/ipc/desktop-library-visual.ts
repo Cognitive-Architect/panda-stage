@@ -37,9 +37,12 @@ function trimSubject(image: NativeImage) {
     height: Math.min(height, Math.ceil((area.y + area.height) * height)) - y });
 }
 
-async function readBitmap(source: string, side: number, framing: Framing, region?: Reference['region']) {
+async function readBitmap(source: string, side: number, framing: Framing, region?: Reference['region'], checkAccess?: () => void) {
   const { nativeImage } = await import('electron');
-  let image = nativeImage.createFromBuffer(await readFile(source));
+  checkAccess?.();
+  const bytes = await readFile(source);
+  checkAccess?.();
+  let image = nativeImage.createFromBuffer(bytes);
   if (image.isEmpty()) throw Error('IMAGE_UNREADABLE');
   if (region) {
     const { width, height } = image.getSize();
@@ -85,13 +88,18 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   const inspect = new MediaInspectionService();
   const hashes = new HashService();
 
-  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal, pin?: (version: string) => void) {
+  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal,
+    mayPreview?: (source: string) => boolean, pin?: (version: string, source: string) => void) {
     if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
-    const item = await resolveLibrarySource(ref, false, hashes, signal);
+    const item = await resolveLibrarySource(ref, false, hashes, signal, mayPreview);
     if (item.reason || (item.kind !== 'image' && item.kind !== 'video') || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
     const { source, sourceVersion } = item;
-    pin?.(sourceVersion);
-    signal.throwIfAborted();
+    const check = () => {
+      signal.throwIfAborted();
+      if (mayPreview && !mayPreview(source)) throw Error('AGENT_PREVIEW_DISABLED');
+    };
+    check();
+    pin?.(sourceVersion, source);
     const method = encoder.modelVersion ? encoder.method + ':' + encoder.modelVersion : encoder.method;
     const entry = cache.entry(source, sourceVersion, method, framing, ref.region);
     const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
@@ -99,25 +107,29 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     if (item.before.size > 64n * 1024n * 1024n) throw Error('IMAGE_TOO_LARGE');
     const image = item.kind === 'image' ? await inspect.inspectForPreview(source, item.mime) : undefined;
     if (image && (!image.width || !image.height || image.width * image.height > MAX_IMAGE_PIXELS)) throw Error('IMAGE_TOO_LARGE');
-    signal.throwIfAborted();
+    check();
     let pixels: Buffer;
     if (!image || (thumbnail && (image.mimeType === 'image/webp' || image.mimeType === 'image/svg+xml'))) {
       const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
       try {
         const png = path.join(scratch, 'cover.png');
+        check();
         if (image) await thumbnail!.generate(source, png, image.width!, image.height!, signal);
         else {
           const cover = await libraryPictureCover({ root: ref.root, relativePath: ref.relativePath,
-            expectedSource: sourceVersion }, thumbnail, signal, media);
+            expectedSource: sourceVersion }, thumbnail, signal, media, mayPreview);
+          check();
           await writeFile(png, Buffer.from(cover.pngBase64, 'base64'));
         }
-        pixels = await decode(png, encoder.side, framing, ref.region);
+        check();
+        pixels = await decode(png, encoder.side, framing, ref.region, check);
       } finally { await rm(scratch, { recursive: true, force: true }); }
-    } else pixels = await decode(source, encoder.side, framing, ref.region);
-    signal.throwIfAborted();
+    } else pixels = await decode(source, encoder.side, framing, ref.region, check);
+    check();
     const vector = await encoder.image(pixels);
-    signal.throwIfAborted();
+    check();
     if (!await matchesSelectedSource(source, sourceVersion)) throw Error('SOURCE_CHANGED');
+    check();
     entry.write(vector);
     return { feature: vector, sourceVersion, reused: false };
   }
@@ -163,6 +175,10 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const admitted = new Map<string, string | undefined>();
     const denied = new Set<string>(), unreadable = new Set<string>();
     const referencePins = new Map<number, string>();
+    const referencePaths = new Map<number, string>();
+    const candidatePaths = new Map<string, string>();
+    const referencesAllowed = () => !mayPreview || [...referencePaths.values()].every(mayPreview);
+    const deniedReference = { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' } as const;
     const fileOffset = command.fileOffset ?? 0;
     const directories = { restrictedDirectories: 0, unavailableDirectories: 0 };
     const visited: Array<{ root: string; relativePath: string }> = [];
@@ -203,20 +219,30 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         yield { source: next.value, replay: false };
       }
     }
+    let response: DesktopAutomationResult;
     try {
-      return await attempt(encoder, false);
+      response = await attempt(encoder, false);
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof VisualInferenceError) || error.kind !== 'image' || encoder.method === 'color-layout') throw error;
-      return await attempt(await basic.acquire(false), true);
+      response = await attempt(await basic.acquire(false), true);
     } finally { await sourceWalk.return(undefined); }
+    signal.throwIfAborted();
+    if (!referencesAllowed()) return deniedReference;
+    if (response.ok && mayPreview && Array.isArray(response.data.candidates) && response.data.method !== 'filename') {
+      response.data.candidates = response.data.candidates.filter(row => {
+        const source = candidatePaths.get(path.join(row.root, row.relativePath));
+        return !!source && mayPreview(source);
+      });
+    }
+    return response;
 
     async function attempt(encoder: VisualEncoder, fallback: boolean): Promise<DesktopAutomationResult> {
       const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
       const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
       const layoutFor = async (ref: Reference, version: string) => {
         if (!extra) return;
-        return feature({ ...ref, expectedSource: version }, extra, framing, signal);
+        return feature({ ...ref, expectedSource: version }, extra, framing, signal, mayPreview);
       };
       const terms: VisualTerm[] = [];
       const evidence: object[] = [], limitations: string[] = fallback ? ['IMAGE_MODEL_FAILED'] : [];
@@ -242,18 +268,25 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
       }
       for (const [i, reference] of references.entries()) {
+        if (!referencesAllowed()) return deniedReference;
         try {
           if (mayPreview && !mayPreview(path.resolve(await openLibraryRoot(reference.root), reference.relativePath))) {
             return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
           }
           const result = await feature({ ...reference, expectedSource: referencePins.get(i) ?? reference.expectedSource },
-            encoder, framing, signal, version => referencePins.set(i, version));
+            encoder, framing, signal, mayPreview, (version, source) => {
+              const prior = referencePaths.get(i);
+              if (prior && prior !== source) throw Error('SOURCE_CHANGED');
+              referencePins.set(i, version); referencePaths.set(i, source);
+            });
           const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
+          if (!referencesAllowed()) return deniedReference;
           terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
           evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
             avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
         } catch (error) {
           signal.throwIfAborted();
+          if (!referencesAllowed()) return deniedReference;
           if (error instanceof VisualInferenceError) throw error;
           return { ok: false, code: 'INVALID_REQUEST', message: 'Reference ' + (i + 1) + ' is unavailable or changed.' };
         }
@@ -264,6 +297,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       const best: RankedImage[] = [], limit = command.limit ?? 12;
       for await (const { source, replay } of window()) {
         signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
         const { root, relativePath } = source;
         const file = path.join(root, relativePath);
         const wasAdmitted = admitted.has(file);
@@ -271,6 +305,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         // stop before charging or decoding an additional source.
         const now = !replay ? await resources?.refresh() : undefined;
         signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
         if (now?.visualFileLimit === 0) {
           limitations.push(now.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED');
           scan.nextFileOffset = fileOffset + visited.length;
@@ -291,9 +326,11 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         scan.filesScanned++;
         if (unreadable.has(file)) { scan.unreadable++; continue; }
         try {
-          const result = await feature({ root, relativePath, expectedSource: admitted.get(file) }, encoder, framing, signal,
-            version => admitted.set(file, version));
+          const result = await feature({ root, relativePath, expectedSource: admitted.get(file) }, encoder, framing, signal, mayPreview,
+            (version, canonical) => { admitted.set(file, version); candidatePaths.set(file, canonical); });
           const layout = extra ? await layoutFor({ root, relativePath }, result.sourceVersion) : undefined;
+          if (!referencesAllowed()) return deniedReference;
+          if (mayPreview && !mayPreview(candidatePaths.get(file)!)) continue;
           if (result.reused && (!layout || layout.reused)) scan.reusedFiles++;
           const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature);
           if (best.length === limit && rank.score <= best[best.length - 1]!.score) continue;
@@ -310,7 +347,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       const candidates = [];
       for (const row of best) {
         signal.throwIfAborted();
-        if (mayPreview && !mayPreview(path.join(row.root, row.relativePath))) continue;
+        if (!referencesAllowed()) return deniedReference;
+        if (mayPreview && !mayPreview(candidatePaths.get(path.join(row.root, row.relativePath))!)) continue;
         candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
           name: 'library.preview', params: { candidates: [
             { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
