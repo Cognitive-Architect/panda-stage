@@ -396,7 +396,10 @@ export const LibraryMediaPreview = z.object({
   width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
   reason: z.string().optional(),
 });
-const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.uuid().optional(),
+const AgentSourcePreferences = z.strictObject({ sourcePriority: z.int().min(-100).max(100).optional(),
+  externalAnalysis: z.boolean().optional() });
+export type ArsenalAgentSourcePreferences = z.infer<typeof AgentSourcePreferences>;
+const AgentAccess = AgentSourcePreferences.extend({ level: z.int().min(1).max(5), projectId: z.uuid().optional(),
   visualRemaining: z.int().nonnegative().nullable().optional() });
 export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
@@ -405,6 +408,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
   LibraryMediaSelection.extend({ kind: z.literal('media-preview'), verifyVideo: z.literal(true).optional(), verifyAudio: z.literal(true).optional(), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
+  z.strictObject({ kind: z.literal('agent-source-preferences'), preferences: AgentSourcePreferences }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('inspection-handoff'), batchId: z.uuid(), coverId: z.uuid().optional() }),

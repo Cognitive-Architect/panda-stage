@@ -133,6 +133,24 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     await libraryShelf.setAgentPreview(b, false);
     expect(await request('library.search', { roots: [b], search: '走路', extensions: ['png'] })).toMatchObject({
       data: { candidates: [{ relativePath: '走路 02.png' }] } });
+    const canonicalA = await realpath(a), canonicalB = await realpath(b);
+    await libraryShelf.setAgentAccess(a, { level: 5, sourcePriority: -5 });
+    await libraryShelf.setAgentAccess(b, { level: 5, sourcePriority: 10, externalAnalysis: true });
+    expect((await request('library.search', { ...query, roots: [a, b] })).data).toMatchObject({
+      candidates: [{ root: canonicalB, relativePath: '走路 01.FLA' }], nextOffset: 1,
+    });
+    expect((await request('library.search', { ...query, roots: [a, b], offset: 1 })).data).toMatchObject({
+      candidates: [{ root: canonicalA, relativePath: '子目录/走路 01.FLA' }], nextOffset: null,
+    });
+    expect((await request('library.search', { ...query, roots: [a] })).data).toMatchObject({
+      candidates: [{ root: canonicalA }], nextOffset: null,
+    });
+    expect(await readFile(path.join(b, '走路 01.FLA'))).toEqual(source);
+    expect(await request('library.shelf', { root: b, action: { type: 'access' } })).toMatchObject({
+      data: { agentAccess: { sourcePriority: 10, externalAnalysis: true } },
+    });
+    await libraryShelf.setAgentAccess(a, { level: 5, sourcePriority: 0 });
+    await libraryShelf.setAgentAccess(b, { level: 5, sourcePriority: 0 });
     const privateImage = { root: b, relativePath: '走路 02.png' };
     // A policy change while decoding must also protect images already generated.
     const generate = async (_input: string, output: string) => {
@@ -164,6 +182,36 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
       action: { type: 'agent-preview', allowed: true } }).success).toBe(false);
     await libraryShelf.setAgentPreview(b, true);
     expect(await request('library.preview', { candidates: [privateImage] })).toMatchObject({ data: { results: [{ status: 'ready' }] } });
+    const externalRows = (await request('library.search', { roots: [a, b], extensions: ['png'] })).data.candidates;
+    const candidateFrom = (root: string, relativePath: string) => ({
+      root, relativePath, expectedSource: externalRows.find((row: { root: string; relativePath: string }) =>
+        row.root === root && row.relativePath === relativePath).sourceVersion as string,
+    });
+    const permitted = candidateFrom(canonicalB, '走路 02.png'), localOnly = candidateFrom(canonicalA, '公开.png');
+    const external = { purpose: 'external-analysis', candidates: [localOnly, permitted] } as const;
+    const ext = await request('library.preview', external);
+    expect(ext.data.results).toMatchObject([
+      { status: 'unavailable', reason: 'AGENT_EXTERNAL_ANALYSIS_DISABLED' }, { status: 'ready', pngBase64: expect.any(String) },
+    ]);
+    expect(ext.data.results[0]).not.toHaveProperty('pngBase64');
+    // External authorization and local preview are independent. Revocation
+    // while preparing a batch must remove a previously prepared image too.
+    const revoke = async (_input: string, output: string) => {
+      await writeFile(output, png);
+      await libraryShelf.setAgentAccess(b, { level: 5, externalAnalysis: false });
+    };
+    const externalLate = await previewDesktopLibrary({ name: 'library.preview', purpose: 'external-analysis', candidates: [permitted] },
+      { generate: revoke }, new AbortController().signal, undefined, undefined, undefined, libraryShelf.mayPreview,
+      undefined, libraryShelf.mayExternalAnalyze);
+    expect(externalLate).toMatchObject({ ok: true, data: { results: [{ status: 'unavailable', reason: 'AGENT_EXTERNAL_ANALYSIS_DISABLED' }] } });
+    expect(JSON.stringify(externalLate)).not.toContain('pngBase64');
+    expect(await request('library.preview', { candidates: [privateImage] })).toMatchObject({ data: { results: [{ status: 'ready' }] } });
+    expect(await request('library.preview', { purpose: 'external-analysis', candidates: [permitted] })).toMatchObject({
+      data: { results: [{ reason: 'AGENT_EXTERNAL_ANALYSIS_DISABLED' }] },
+    });
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.preview', purpose: 'external-analysis', candidates: [privateImage] }).success).toBe(false);
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.preview', purpose: 'external-analysis', mode: 'retrieve', candidates: [permitted] }).success).toBe(false);
+
     // A directory allowance spans calls and the permission is visible before another scan.
     await libraryShelf.setAgentAccess(b, { level: 5, visualRemaining: 1 });
     const visual = { roots: [b], references: [{ root: a, relativePath: '公开.png' }], method: 'color-layout' };
@@ -224,6 +272,44 @@ it('overlaps two still previews, preserves order and rechecks grants when the wh
       : { relativePath, pngBase64: Buffer.from(relativePath).toString('base64') }) } });
     expect(JSON.stringify(page)).not.toContain(Buffer.from(names[1]!).toString('base64'));
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('re-pins every external preview after later decoders settle; old media and evicted sources cannot be published', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-external-pin-'));
+  const root = await realpath(dir);
+  const image = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const names = ['first.png', 'evicted.png', 'third.png'];
+  const probe = vi.mocked(availability.queryWindowsFileAvailability);
+  let evicted = false;
+  probe.mockImplementation(async source => evicted && path.basename(source) === names[1] ? 'cloud-only' : 'local');
+  try {
+    await Promise.all(names.map(name => writeFile(path.join(root, name), image)));
+    const found = await searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: ['png'] }, new AbortController().signal);
+    if (!found.ok) throw Error(found.message);
+    const rows = found.data.candidates as { relativePath: string; sourceVersion: string }[];
+    const candidates = names.map(relativePath => ({ root, relativePath, expectedSource: rows.find(row => row.relativePath === relativePath)!.sourceVersion }));
+    const generator = { generate: async (input: string, output: string) => {
+      const name = path.basename(input);
+      if (name === names[2]) {
+        // The first pair has already completed. Change the version of its
+        // first member and evict the second without reading either again.
+        await writeFile(path.join(root, names[0]!), Buffer.concat([image, Buffer.from('new')]));
+        evicted = true;
+      }
+      await writeFile(output, Buffer.from(name));
+    }};
+    const page = await previewDesktopLibrary({ name: 'library.preview', purpose: 'external-analysis', candidates }, generator,
+      new AbortController().signal, undefined, undefined, undefined, () => true, undefined, () => true);
+    expect(page).toMatchObject({ ok: true, data: { results: [
+      { relativePath: names[0], reason: 'SOURCE_CHANGED' }, { relativePath: names[1], reason: 'CLOUD_SOURCE_PENDING' },
+      { relativePath: names[2], status: 'ready', pngBase64: Buffer.from(names[2]!).toString('base64') },
+    ] } });
+    expect(JSON.stringify(page)).not.toContain(Buffer.from(names[0]!).toString('base64'));
+    expect(JSON.stringify(page)).not.toContain(Buffer.from(names[1]!).toString('base64'));
+  } finally {
+    probe.mockImplementation(async () => 'local');
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -171,7 +171,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     finally { setBusy(false); }
   }
 
-  async function updateAccess(operation: Extract<Parameters<Invoke>[0], { kind: 'agent-preview' | 'agent-access' }>) {
+  async function updateAccess(operation: Extract<Parameters<Invoke>[0], { kind: 'agent-preview' | 'agent-access' | 'agent-source-preferences' }>) {
     const id = ++ticket.current;
     setBusy(true);
     setError('');
@@ -421,9 +421,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       {preview && <IconButton aria-label={previewLabel} title={previewLabel} variant="secondary"
         disabled={busy || locked || offline || preview === 'inherited'}
         icon={preview === 'allowed' ? <Eye size={16} /> : <EyeOff size={16} />} onClick={() => void updateAccess({ kind: 'agent-preview', allowed: preview === 'blocked' })} />}
-      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited, scope.visualRemaining].join('/')}
+      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited, scope.visualRemaining, scope.sourcePriority, scope.externalAnalysis].join('/')}
         scope={scope} projectId={project?.id} disabled={busy || locked || offline}
-        onSave={value => updateAccess({ kind: 'agent-access', scope: value })} />}
+        onSave={value => updateAccess({ kind: 'agent-access', scope: value })}
+        onSavePreferences={preferences => updateAccess({ kind: 'agent-source-preferences', preferences })} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
       {libraryToken && <IconButton aria-label="备份与迁移" title="备份与迁移" variant="secondary" disabled={busy || locked}

@@ -893,7 +893,19 @@ function previewLevels(row: {
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
-  video?: LibraryVideoReader, mayPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  video?: LibraryVideoReader, localPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean,
+  externalAnalysis?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  const external = command.purpose === 'external-analysis';
+  if (external && (command.mode === 'select' || command.mode === 'retrieve' ||
+      command.candidates.some(item => !item.expectedSource || item.sequence || item.flaJobId))) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'External analysis requires pinned, single-source previews.' };
+  }
+  // The preparation endpoint does not upload. It merely allows the same
+  // bounded preview to be prepared for an independently authorized purpose.
+  // Reuse every existing live check (including the final whole-page sweep).
+  const mayPreview = external
+    ? (source: string) => (!localPreview || localPreview(source)) && !!externalAnalysis?.(source)
+    : localPreview;
   if (command.candidates.some(item => item.verifyVideo || item.verifyAudio) && (command.candidates.length !== 1 ||
       (command.candidates[0]?.verifyVideo && command.candidates[0]?.verifyAudio) ||
       command.mode === 'retrieve' || command.mode === 'select' || !command.candidates[0]?.expectedSource)) {
@@ -904,6 +916,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     return { ok: false, code: 'INVALID_REQUEST', message: 'Retrieve only one explicitly selected source.' };
   }
   const checkedSources: string[] = [];
+  const externalPins: Array<{ lexical: string; canonical: string; metadata: string } | undefined> = [];
   type AtlasPin = { lexical: string; canonical: string; version: string; digest: string; grid: ImageSequencePage };
   const atlasPins: Array<AtlasPin | undefined> = [];
   const allowedAtlas = (lexical: string, canonical: string) =>
@@ -950,6 +963,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       const candidate: Preview['candidates'][number] = command.candidates[index]!;
       let resolvedSource = false;
       atlasPins[index] = undefined;
+      externalPins[index] = undefined;
       try {
         if (command.mode === 'retrieve') return await retrieveLibrarySource(candidate, hashes, signal, mayPreview);
         const verify = candidate.verifyVideo || candidate.verifyAudio;
@@ -966,6 +980,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           return { ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' };
         resolvedSource = true;
         checkedSources[index] = source;
+        if (external) externalPins[index] = {
+          lexical: path.resolve(candidate.root, candidate.relativePath), canonical: source,
+          metadata: selectedSourceVersion(before),
+        };
         const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
@@ -1246,12 +1264,36 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     try { return (await readAtlas(pin.lexical, pin.canonical, pin.version)).digest === pin.digest; }
     catch { signal.throwIfAborted(); return false; }
   }));
+  // Probe locality only for presently allowed, already-pinned sources.
+  // Once all asynchronous checks settle, match the original metadata and
+  // canonical parent again synchronously in the publisher.
+  const externalLocality = await Promise.all(externalPins.map(async pin => {
+    if (!pin || !mayPreview?.(pin.canonical) ||
+        !matchesSelectedSourceSync(pin.lexical, pin.metadata, pin.canonical)) return undefined;
+    try { return await queryWindowsFileAvailability(pin.canonical, signal); }
+    catch { signal.throwIfAborted(); return 'unknown' as const; }
+  }));
   signal.throwIfAborted();
   return { ok: true, data: { results: results.map((row, i) => {
     const source = checkedSources[i];
     if (source && mayPreview && !mayPreview(source)) {
-      const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
+      const denied = { ...command.candidates[i], status: 'unavailable', reason: external ? 'AGENT_EXTERNAL_ANALYSIS_DISABLED' : 'AGENT_PREVIEW_DISABLED' };
       return { ...denied, levels: previewLevels(denied) };
+    }
+    if (external && 'reason' in row && row.reason === 'AGENT_PREVIEW_DISABLED') {
+      const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_EXTERNAL_ANALYSIS_DISABLED' };
+      return { ...denied, levels: previewLevels(denied) };
+    }
+    const externalPin = externalPins[i];
+    if (externalPin) {
+      const locality = externalLocality[i];
+      const reason = !matchesSelectedSourceSync(externalPin.lexical, externalPin.metadata, externalPin.canonical)
+        ? 'SOURCE_CHANGED' : locality !== 'local'
+          ? availabilityReason(locality ?? 'unknown') : undefined;
+      if (reason) {
+        const denied = { ...command.candidates[i], status: 'unavailable', reason };
+        return { ...denied, levels: previewLevels(denied) };
+      }
     }
     const pin = atlasPins[i];
     if (pin && row.status === 'ready' && 'sequence' in row && (!validAtlas[i] || !allowedAtlas(pin.lexical, pin.canonical) ||

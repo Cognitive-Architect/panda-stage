@@ -6,11 +6,35 @@ import { buildProjectWithAnimation, IDS } from './domain/testProject';
 import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
+import { ArsenalAccess } from '../../src/renderer/features/assets/ArsenalAccess';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import { ArsenalShelfTransfer } from '../../src/renderer/features/assets/ArsenalShelfTransfer';
 import { ArsenalActor } from '../../src/renderer/features/assets/ArsenalActor';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+
+it('allows source-only preferences on inherited permission scopes without sending new cap values', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const onSave = vi.fn(async () => true), onSavePreferences = vi.fn(async () => true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(ArsenalAccess, {
+      scope: { level: 4, inherited: true, projectId: crypto.randomUUID(), visualRemaining: 7, externalAnalysis: true },
+      disabled: false, onSave, onSavePreferences,
+    })));
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label=助手权限]')!.click());
+    expect(host.querySelector<HTMLSelectElement>('[aria-label=助手操作上限]')!.disabled).toBe(true);
+    expect(host.querySelector<HTMLSelectElement>('[aria-label=入镜工程]')!.disabled).toBe(true);
+    expect(host.querySelector<HTMLInputElement>('[aria-label=视觉查找剩余件数]')!.disabled).toBe(true);
+    const priority = host.querySelector<HTMLInputElement>('[aria-label=来源优先级]')!;
+    priority.value = '12';
+    host.querySelector<HTMLInputElement>('input[name=externalAnalysis]')!.checked = false;
+    await act(async () => priority.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onSavePreferences).toHaveBeenCalledWith({ sourcePriority: 12, externalAnalysis: false });
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
 
 it('traces only the original symbol to current still and animated layers without touching the project', async () => {
   const project = buildProjectWithAnimation();
@@ -160,6 +184,13 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     await act(async () => limit.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1, visualRemaining: 12 } });
     expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('仅查找');
+    await click('助手权限');
+    const priority = el.querySelector<HTMLInputElement>('[aria-label=来源优先级]')!;
+    priority.value = '25';
+    el.querySelector<HTMLInputElement>('input[name=externalAnalysis]')!.checked = true;
+    await act(async () => priority.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1, sourcePriority: 25, externalAnalysis: true } });
+    expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('来源优先级 25');
     await click('关闭此目录的助手预览');
     expect(invoke).toHaveBeenCalledWith({ kind: 'agent-preview', allowed: false });
     await click('刷新选集');

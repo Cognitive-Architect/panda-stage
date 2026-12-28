@@ -90,6 +90,48 @@ it('passes the inspected frame between agent and director, preserves separate fe
   }
 });
 
+it('persists independent external analysis scopes and priorities without broadening an ancestor denial', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-source-policy-'));
+  const a = path.join(profile, 'work'), b = path.join(profile, 'reference'), child = path.join(b, 'nested');
+  await Promise.all([mkdir(a), mkdir(child, { recursive: true })]);
+  const canonical = await realpath(profile), sourceA = path.join(canonical, 'work', 'a.png');
+  const sourceB = path.join(canonical, 'reference', 'b.png'), sourceChild = path.join(canonical, 'reference', 'nested', 'c.png');
+  let shelf = createArsenalShelf(profile);
+  try {
+    expect(shelf.mayExternalAnalyze(sourceA)).toBe(false);
+    await shelf.setAgentAccess(a, { level: 4, projectId: randomUUID(), sourcePriority: -10 });
+    const targetProject = randomUUID();
+    await shelf.setAgentAccess(b, { level: 4, projectId: targetProject, visualRemaining: 7, sourcePriority: 20, externalAnalysis: true });
+    expect(await shelf.orderRoots([a, b, child])).toEqual([b, child, a]);
+    expect(shelf.mayExternalAnalyze(sourceB)).toBe(true);
+    expect(shelf.mayExternalAnalyze(sourceChild)).toBe(true);
+    await expect(shelf.setAgentAccess(child, { level: 5, externalAnalysis: false })).rejects.toThrow('上级');
+    expect(await shelf.setSourcePreferences(child, { sourcePriority: 30, externalAnalysis: false })).toMatchObject({
+      inherited: true, level: 4, projectId: targetProject, visualRemaining: 7, sourcePriority: 30, externalAnalysis: false,
+    });
+    expect(shelf.canOperate(sourceChild, 4, targetProject)).toBe(true);
+    expect(shelf.canOperate(sourceChild, 4, randomUUID())).toBe(false);
+    expect(shelf.canOperate(sourceChild, 5)).toBe(false);
+    expect(await shelf.orderRoots([a, b, child])).toEqual([child, b, a]);
+    expect(shelf.mayExternalAnalyze(sourceChild)).toBe(false);
+    expect(shelf.mayExternalAnalyze(sourceB)).toBe(true);
+    await shelf.setSourcePreferences(b, { externalAnalysis: false });
+    await expect(shelf.setSourcePreferences(child, { externalAnalysis: true })).rejects.toThrow('上级');
+    expect(shelf.agentAccess(await realpath(child))).toMatchObject({ level: 4, visualRemaining: 7 });
+    shelf.close();
+    shelf = createArsenalShelf(profile);
+    expect(await shelf.run(b, { type: 'access' }, 'agent')).toMatchObject({
+      agentAccess: { level: 4, projectId: targetProject, visualRemaining: 7, sourcePriority: 20, externalAnalysis: false },
+    });
+    expect(shelf.mayExternalAnalyze(sourceB)).toBe(false);
+    expect(shelf.mayExternalAnalyze(sourceChild)).toBe(false);
+    expect(shelf.mayPreview(sourceB)).toBe(true);
+    expect(await shelf.orderRoots([a, b])).toEqual([b, a]);
+    // The source directory and mappings remain independent of lookup requests.
+    expect(await readdir(b)).toEqual(['nested']);
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
 it('reconnects only the same inspected contents after a change of timestamp or file name', async () => {
   const profile = await mkdtemp(path.join(tmpdir(), 'panda-relink-'));
   const root = await realpath(profile);

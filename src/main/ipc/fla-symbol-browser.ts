@@ -235,9 +235,10 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       return pictures.motion.sample(directory, operation, operation.expectedDigest && pictures.shelf
         ? source => pictures.shelf!.mayPreview(source) && pictures.shelf!.canOperateLexical(source, 2) : undefined);
     }
-    if (operation.kind === 'agent-access') {
+    if (operation.kind === 'agent-access' || operation.kind === 'agent-source-preferences') {
       if (!pictures.shelf) throw Error('选集服务暂不可用。');
-      const agentAccess = await pictures.shelf.setAgentAccess(directory, operation.scope);
+      const agentAccess = operation.kind === 'agent-access' ? await pictures.shelf.setAgentAccess(directory, operation.scope)
+        : await pictures.shelf.setSourcePreferences(directory, operation.preferences);
       return { kind: 'shelf', items: [], next: null, agentAccess };
     }
     if (operation.kind === 'agent-preview') {

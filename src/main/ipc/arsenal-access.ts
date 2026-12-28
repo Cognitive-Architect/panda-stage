@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import type { ArsenalAgentAccess } from '../../shared/fla-library-api';
+import type { ArsenalAgentAccess, ArsenalAgentSourcePreferences } from '../../shared/fla-library-api';
 import { openLibraryRoot } from './desktop-automation-library';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 import { ShelfNotice } from './arsenal-shelf-records';
@@ -41,6 +41,36 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
     }));
   }
 
+  // Source preferences are local, not portable shelf knowledge. An unset
+  // external-analysis grant denies disclosure; a parent refusal wins.
+  function preferences() {
+    if (!hasStore()) return [];
+    return database().prepare('SELECT root,priority,external_analysis FROM agent_source_preferences').all().map(row => ({
+      root: String(row.root),
+      priority: row.priority === null ? undefined : Number(row.priority),
+      externalAnalysis: row.external_analysis === null ? undefined : Number(row.external_analysis) === 1,
+    }));
+  }
+
+  const includes = (root: string, file: string) => !path.relative(root, file) || isLibraryDescendant(root, file);
+  function mayExternalAnalyze(file: string) {
+    try {
+      const scopes = preferences().filter(row => includes(row.root, file) && row.externalAnalysis !== undefined);
+      return scopes.some(row => row.externalAnalysis === true) && !scopes.some(row => row.externalAnalysis === false);
+    } catch { return false; }
+  }
+
+  async function orderRoots(roots: readonly string[]) {
+    if (roots.length < 2) return [...roots];
+    const known = preferences();
+    if (!known.some(row => row.priority)) return [...roots];
+    const entries = await Promise.all(roots.map(async root => ({
+      root, canonical: await openLibraryRoot(root).catch(() => undefined),
+    })));
+    const priority = (canonical?: string) => known.find(row => canonical && !path.relative(row.root, canonical))?.priority ?? 0;
+    return entries.sort((a, b) => priority(b.canonical) - priority(a.canonical)).map(row => row.root);
+  }
+
   function read(root: string) {
     let level = 5, inherited = false, projectId: string | undefined;
     for (const rule of rules()) {
@@ -60,12 +90,40 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       }
       visualRemaining = Math.min(visualRemaining ?? left, left);
     }
-    return { level, inherited, ...(visualRemaining === undefined ? {} : { visualRemaining }), ...(level >= 4 && projectId ? { projectId } : {}) };
+    const pref = preferences().filter(row => includes(row.root, root));
+    const sourcePriority = pref.find(row => !path.relative(row.root, root))?.priority;
+    const externalAnalysis = pref.some(row => row.externalAnalysis !== undefined) ? mayExternalAnalyze(root) : undefined;
+    return { level, inherited, ...(sourcePriority === undefined ? {} : { sourcePriority }),
+      ...(externalAnalysis === undefined ? {} : { externalAnalysis }), ...(visualRemaining === undefined ? {} : { visualRemaining }), ...(level >= 4 && projectId ? { projectId } : {}) };
+  }
+
+  function checkPreferences(root: string, scope: ArsenalAgentSourcePreferences) {
+    if (scope.externalAnalysis === true && preferences().some(row =>
+      row.externalAnalysis === false && isLibraryDescendant(row.root, root))) {
+      throw new ShelfNotice('上级素材目录禁止外部分析。');
+    }
+  }
+
+  function writePreferences(root: string, scope: ArsenalAgentSourcePreferences) {
+    if (scope.sourcePriority === undefined && scope.externalAnalysis === undefined) return;
+    const current = preferences().find(row => !path.relative(row.root, root));
+    database().prepare('INSERT OR REPLACE INTO agent_source_preferences(root,priority,external_analysis) VALUES(?,?,?)').run(
+      root, scope.sourcePriority ?? current?.priority ?? null,
+      scope.externalAnalysis !== undefined ? Number(scope.externalAnalysis)
+        : current?.externalAnalysis !== undefined ? Number(current.externalAnalysis) : null);
+  }
+
+  async function setSourcePreferences(directory: string, scope: ArsenalAgentSourcePreferences) {
+    const root = await openLibraryRoot(directory);
+    checkPreferences(root, scope);
+    writePreferences(root, scope);
+    return read(root);
   }
 
   async function set(directory: string, scope: ArsenalAgentAccess) {
     const root = await openLibraryRoot(directory);
     if (read(root).inherited) throw new ShelfNotice('请在上级素材目录调整助手权限。');
+    checkPreferences(root, scope);
     const db = database();
     if (scope.level === 5 && !scope.projectId) db.prepare('DELETE FROM agent_access WHERE root=?').run(root);
     else db.prepare('INSERT OR REPLACE INTO agent_access(root,level,project) VALUES(?,?,?)')
@@ -77,6 +135,7 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       db.prepare('INSERT OR REPLACE INTO agent_visual_budget(root,remaining) VALUES(?,?)').run(root, scope.visualRemaining);
       budgets().set(root, scope.visualRemaining);
     }
+    writePreferences(root, scope);
     return read(root);
   }
 
@@ -96,5 +155,5 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       });
     } catch { return false; }
   }
-  return { takeVisual, setAgentAccess: set, agentAccess: read, canOperate, canOperateLexical: (file: string, level: number, projectId?: string, subtree = false) => canOperate(file, level, projectId, subtree, true) };
+  return { takeVisual, orderRoots, mayExternalAnalyze, setSourcePreferences, setAgentAccess: set, agentAccess: read, canOperate, canOperateLexical: (file: string, level: number, projectId?: string, subtree = false) => canOperate(file, level, projectId, subtree, true) };
 }

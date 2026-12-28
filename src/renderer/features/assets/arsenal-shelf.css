@@ -80,6 +80,9 @@
 .arsenal-shelf-bar select { max-width: min(100%, 184px); text-overflow: ellipsis; }
 .arsenal-batch { display: flex; align-items: center; gap: var(--ui-space-2); flex-wrap: wrap; padding-bottom: var(--ui-space-2); }
 .arsenal-batch input { flex: 1 1 86px; min-width: 64px; }
+.arsenal-source-priority, .arsenal-external-analysis { display: inline-flex; align-items: center; gap: var(--ui-space-1); }
+.arsenal-source-priority input { flex: none; width: 64px; }
+.arsenal-external-analysis input { flex: none; min-width: 0; }
 .arsenal-batch-impact { flex-basis: 100%; overflow-wrap: anywhere; font: var(--ui-font-secondary); }
 .arsenal-shelf-item small { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 

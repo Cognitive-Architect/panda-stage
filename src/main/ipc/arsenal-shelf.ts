@@ -94,6 +94,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
         CREATE TABLE IF NOT EXISTS agent_visual_budget (root TEXT PRIMARY KEY, remaining INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS agent_access (root TEXT PRIMARY KEY, level INTEGER NOT NULL, project TEXT) STRICT;
         CREATE TABLE IF NOT EXISTS agent_preview_blocks (root TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE IF NOT EXISTS agent_source_preferences (
+          root TEXT PRIMARY KEY, priority INTEGER, external_analysis INTEGER
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS material_links (
           root TEXT NOT NULL, source TEXT NOT NULL, companion TEXT NOT NULL, source_digest TEXT NOT NULL, companion_digest TEXT NOT NULL,
           detached INTEGER NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(root,source,companion,source_digest,companion_digest)
