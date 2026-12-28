@@ -343,3 +343,87 @@ it('B05 selects a complete dossier correction chain from independent backups and
       .rejects.toThrow('所选知识已变化');
   } finally { await b.close(); await a.close(); }
 });
+
+it.each(['checksum', 'wrong-category', 'wrong-prior', 'legacy-wrong-category', 'legacy-wrong-prior', 'legacy-standalone', 'legacy-repeat'] as const)('P6 restores an intact correction chain beside %s damage, without importing an incomplete chain or replacing newer local feedback', async damage => {
+  const a = await fixture(), b = await fixture();
+  try {
+    const name = '素材.png';
+    for (const root of [a.root, b.destination]) await writeFile(path.join(root, name), 'original artwork');
+    const anchor = await identity(a.root, name), dest = await identity(b.destination, name);
+    const record = { type: 'material-dossier-record', entry: { field: 'usage', value: '原用途' }, basis: 'observed', note: '原观察' } as const;
+    for (const category of ['prop', 'scene'] as const) {
+      await a.shelf.run(a.root, { ...record, anchor, category }, 'director');
+      const first = await a.shelf.run(a.root, { type: 'material-dossier', anchor, category }, 'director');
+      if (first.kind !== 'material-dossier') throw Error('missing dossier');
+      if (damage !== 'legacy-standalone' || category !== 'scene')
+        await a.shelf.run(a.root, { ...record, anchor, category, priorId: first.fields.find(row => row.field === 'usage')!.current!.id,
+          entry: { field: 'usage', value: '第二用途' } }, 'director');
+    }
+    const file = path.join(a.profile, 'damaged.arsenal');
+    await a.shelf.transfer(a.root, { type: 'backup', file, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    const original = await readFile(file, 'utf8');
+    const restore = { type: 'restore', file, includeKnowledge: true, knowledgeOnly: true } as const;
+    const clean = await b.shelf.transfer(b.destination, restore);
+    const sceneId = clean.knowledgeDossiers!.samples.find(row => row.category === 'scene')!.id;
+    const propId = clean.knowledgeDossiers!.samples.find(row => row.category === 'prop')!.id;
+    const actualPropRecordId = original.split('\n').filter(Boolean).map(line => JSON.parse(line))
+      .find(row => row.knowledge?.category === 'prop' && !row.knowledge.record.priorId).knowledge.record.id;
+    const damagedCount = damage === 'legacy-repeat' ? 1024 : 1;
+    await writeFile(file, original.split('\n').flatMap(line => {
+      if (!line) return line;
+      const item = JSON.parse(line);
+      if (item.format && damage.startsWith('legacy')) {
+        delete item.dossierChains;
+        item.knowledgeCount += damagedCount - 1;
+        return JSON.stringify(item);
+      }
+      if (item.knowledge?.category !== 'scene' || !(item.knowledge.record.priorId || damage === 'legacy-standalone')) return line;
+      return Array.from({ length: damagedCount }, () => JSON.stringify({ ...item, check: item.check === 1 ? 2 : 1,
+        ...(damage.endsWith('wrong-category') ? { knowledge: { ...item.knowledge, category: 'prop' } } : {}),
+        ...(damage.endsWith('wrong-prior') ? { knowledge: { ...item.knowledge, record: { ...item.knowledge.record, priorId: actualPropRecordId } } } : {}) }));
+    }).join('\n'));
+    const inventory = await b.shelf.transfer(b.destination, restore);
+    expect(inventory.knowledge?.damaged).toBe(damagedCount);
+    if (damage === 'legacy-wrong-category' || damage === 'legacy-wrong-prior') {
+      // In a legacy backup neither the corrupted priorId nor its category
+      // can establish the intended chain. Both conflicting chains stay pending.
+      expect(inventory.knowledgeDossiers?.total).toBe(0);
+      expect(inventory.knowledge?.pending).toBe(3);
+      for (const id of [sceneId, propId])
+        await expect(b.shelf.transfer(b.destination, { ...restore, knowledgeDossierIds: [id] })).rejects.toThrow('所选知识');
+      expect((await b.shelf.transfer(b.destination, { ...restore, apply: true })).knowledge?.added).toBe(0);
+      for (const category of ['prop', 'scene'] as const)
+        expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category }, 'director'))
+          .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ field: 'usage', history: [] })]) });
+      return;
+    }
+    const prop = inventory.knowledgeDossiers!.samples.find(row => row.category === 'prop')!;
+    expect(prop.records).toBe(2);
+    const selected = { ...restore, knowledgeDossierIds: [prop.id] };
+    const preview = await b.shelf.transfer(b.destination, selected);
+    expect(preview.knowledgeDossiers).toMatchObject({ total: 1, samples: [prop] });
+    expect(preview.knowledge?.damaged).toBe(damagedCount);
+    const apply = async () => {
+      const fresh = await b.shelf.transfer(b.destination, selected);
+      return b.shelf.transfer(b.destination, { ...selected, apply: true, expectedSourceVersion: fresh.sourceVersion, expectedDestinationVersion: fresh.destinationVersion });
+    };
+    expect((await apply()).knowledge).toMatchObject({ added: 2, damaged: damagedCount });
+    expect((await apply()).knowledge).toMatchObject({ added: 0, existing: 2 });
+    const local = await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director');
+    if (local.kind !== 'material-dossier') throw Error('missing dossier');
+    const usage = local.fields.find(row => row.field === 'usage')!;
+    expect(usage.current?.entry.value).toBe('第二用途');
+    expect(usage.current?.priorId).toBe(usage.history[0]?.id);
+    await b.shelf.run(b.destination, { ...record, anchor: dest, category: 'prop', priorId: usage.current!.id,
+      entry: { field: 'usage', value: '本地修正' } }, 'director');
+    expect((await apply()).knowledge).toMatchObject({ added: 0, conflicts: 2 });
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ current: expect.objectContaining({ entry: { field: 'usage', value: '本地修正' } }) })]) });
+    const partial = inventory.knowledgeDossiers!.samples.find(row => row.category === 'scene');
+    expect(partial).toBeUndefined();
+    await expect(b.shelf.transfer(b.destination, { ...restore, knowledgeDossierIds: [sceneId] })).rejects.toThrow('所选知识');
+    expect((await b.shelf.transfer(b.destination, { ...restore, apply: true })).knowledge).toMatchObject({ added: 0, damaged: damagedCount });
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'scene' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ field: 'usage', history: [] })]) });
+  } finally { await b.close(); await a.close(); }
+});

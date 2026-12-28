@@ -70,10 +70,7 @@ type DossierChainRecord = Extract<PortableKnowledge, { kind: 'dossiers' }>;
 const dossierChainKey = (record: DossierChainRecord) => JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null,
   record.sourceDigest, record.category, record.record.entry.field]);
 
-// Selection tokens cover complete correction chains, not individual history
-// records. Neither preview inventory nor the token exposes correction notes.
-export function dossierChainSelection(records: readonly PortableKnowledge[], selected: readonly string[] | undefined,
-  offset: number, report: ArsenalTransferReport) {
+function dossierGroups(records: readonly PortableKnowledge[]) {
   const groups = new Map<string, DossierChainRecord[]>();
   for (const row of records) {
     if (row.kind !== 'dossiers') continue;
@@ -81,19 +78,119 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
     const group = groups.get(key);
     if (group) group.push(row); else groups.set(key, [row]);
   }
-  const entries = [...groups.values()].map(group => {
+  return groups;
+}
+const dossierChainId = (group: readonly DossierChainRecord[]) => createHash('sha256').update(JSON.stringify(group)).digest('hex');
+
+// Newly written backups pin each chain independently. The manifest is only
+// opaque content digests (no private notes) and old backups remain readable.
+export function dossierChainManifest(records: readonly PortableKnowledge[]) {
+  return [...dossierGroups(records).values()].map(dossierChainId);
+}
+
+// Selection tokens cover complete correction chains, not individual history
+// records. Neither preview inventory nor the token exposes correction notes.
+export function dossierChainSelection(records: readonly PortableKnowledge[], selected: readonly string[] | undefined,
+  offset: number, report: ArsenalTransferReport, damaged: readonly PortableKnowledge[] = [], unidentifiedDamage = false,
+  expectedChains?: readonly string[]) {
+  const groups = dossierGroups(records);
+  const blockedKeys = new Set<string>();
+  if (expectedChains) {
+    const expected = new Set(expectedChains);
+    for (const [key, group] of groups) if (!expected.has(dossierChainId(group))) blockedKeys.add(key);
+  } else {
+    // For a legacy package use the good records as the chain owner. A bad
+    // row's category/path is not trusted over its actual predecessor or
+    // a good successor linking back to its ID.
+    const bad = damaged.filter((row): row is DossierChainRecord => row.kind === 'dossiers');
+    const badById = new Map<string, DossierChainRecord[]>(), badByPrior = new Map<string, DossierChainRecord[]>();
+    const goodById = new Map<string, Set<string>>(), goodByPrior = new Map<string, Set<string>>();
+    function indexBad(index: Map<string, DossierChainRecord[]>, key: string, row: DossierChainRecord) {
+      const bucket = index.get(key);
+      if (bucket) bucket.push(row); else index.set(key, [row]);
+    }
+    function indexGood(index: Map<string, Set<string>>, id: string, key: string) {
+      const bucket = index.get(id);
+      if (bucket) bucket.add(key); else index.set(id, new Set([key]));
+    }
+    for (const [key, group] of groups) for (const row of group) {
+      indexGood(goodById, row.record.id, key);
+      if (row.record.priorId) indexGood(goodByPrior, row.record.priorId, key);
+    }
+    for (const row of bad) {
+      indexBad(badById, row.record.id, row);
+      if (row.record.priorId) indexBad(badByPrior, row.record.priorId, row);
+    }
+    // Visit each bad connected component once. Consume adjacency buckets
+    // after expansion so repeated corrupt IDs cannot trigger repeated scans.
+    const visited = new Set<DossierChainRecord>();
+    const EMPTY_KEYS = new Set<string>();
+    for (const row of bad) {
+      if (visited.has(row)) continue;
+      const connected = new Set<string>();
+      let ambiguous = false, linkedToGood = false;
+      const pending: DossierChainRecord[] = [];
+      function enqueue(next: DossierChainRecord) {
+        if (!visited.has(next)) { visited.add(next); pending.push(next); }
+      }
+      function expandBad(index: Map<string, DossierChainRecord[]>, id: string) {
+        const bucket = index.get(id);
+        index.delete(id);
+        for (const next of bucket ?? []) enqueue(next);
+      }
+      function expandGood(index: Map<string, Set<string>>, id: string) {
+        const bucket = index.get(id);
+        // A processed valid bucket already marked its owners blocked;
+        // later components sharing an ID are still known to have a witness.
+        if (bucket) linkedToGood = true;
+        for (const key of bucket ?? []) connected.add(key);
+        if (bucket) index.set(id, EMPTY_KEYS);
+      }
+      enqueue(row);
+      for (const current of pending) {
+        const { id, priorId } = current.record;
+        // In legacy files neither damaged identity field is authoritative.
+        // A conflicting self-declared key might be the true chain when the
+        // corrupted field is priorId rather than category. Preserve both.
+        const declared = dossierChainKey(current);
+        if (groups.has(declared)) blockedKeys.add(declared);
+        ambiguous ||= !!priorId || groups.has(declared);
+        expandBad(badById, id);
+        expandBad(badByPrior, id);
+        expandGood(goodById, id);
+        expandGood(goodByPrior, id);
+        if (priorId) {
+          expandBad(badById, priorId);
+          expandGood(goodById, priorId);
+        }
+      }
+      for (const key of connected) blockedKeys.add(key);
+      if (!linkedToGood && ambiguous) unidentifiedDamage = true;
+    }
+    if (unidentifiedDamage) for (const key of groups.keys()) blockedKeys.add(key);
+  }
+  // A broken predecessor chain is never a selectable or writable prefix.
+  for (const [key, group] of groups) if (group.some((row, i) => row.record.priorId !== (i ? group[i - 1]?.record.id : undefined)) ||
+    new Set(group.map(row => row.record.id)).size !== group.length) blockedKeys.add(key);
+  const blocked = (row: PortableKnowledge) => row.kind === 'dossiers' && blockedKeys.has(dossierChainKey(row));
+  const entries = [...groups.values()].filter(group => !blocked(group[0]!)).map(group => {
     const first = group[0]!;
-    const id = createHash('sha256').update(JSON.stringify(group)).digest('hex');
+    const id = dossierChainId(group);
     const { relativePath, archiveEntry } = first.source;
     return { group, summary: { id, relativePath, ...(archiveEntry && { archiveEntry }),
       sourceDigest: first.sourceDigest, category: first.category, field: first.record.entry.field, records: group.length } };
   });
   const selection = selected ? new Set(selected) : undefined;
   const target = selection ? entries.filter(entry => selection.has(entry.summary.id)) : entries;
-  if (selection && (target.length !== selection.size || report.knowledge?.damaged))
+  if (selection && target.length !== selection.size)
     throw new ShelfNotice('所选知识已变化或备份知识不完整，请重新预览。');
   report.knowledgeDossiers = { total: target.length, samples: target.slice(offset, offset + 48).map(entry => entry.summary) };
-  return selection ? target.flatMap(entry => entry.group) : records;
+  if (!selection && report.knowledge) {
+    const pending = records.filter(blocked).length;
+    report.knowledge.dossiers = (report.knowledge.dossiers ?? 0) + pending;
+    report.knowledge.pending += pending;
+  }
+  return selection ? target.flatMap(entry => entry.group) : records.filter(row => !blocked(row));
 }
 
 export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableKnowledge[] {

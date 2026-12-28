@@ -12,11 +12,11 @@ import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { createTransferActorPlan, ShelfNotice, type ShelfRecord, type ShelfRecords, type TransferActorPlan } from './arsenal-shelf-records';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import type { ShelfTransferAuthorization } from './arsenal-shelf-transfer';
-import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, dossierChainSelection, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
+import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, dossierChainManifest, dossierChainSelection, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
 
 const Header = z.strictObject({
   format: z.enum(['panda-arsenal-shelf-v1', 'panda-arsenal-shelf-v2']), count: z.int().nonnegative(),
-  filters: z.array(ArsenalFilterSchema.omit({ id: true })), knowledgeCount: z.int().nonnegative().optional(),
+  filters: z.array(ArsenalFilterSchema.omit({ id: true })), knowledgeCount: z.int().nonnegative().optional(), dossierChains: z.array(z.hash('sha256')).max(MAX_PORTABLE_KNOWLEDGE_RECORDS).optional(),
 });
 const HistorySchema = z.strictObject({ entries: z.array(ArsenalActorCorrectionSchema).max(16), omitted: z.int().nonnegative() });
 const RecordSchema = z.strictObject({
@@ -42,7 +42,7 @@ function checkFile(file: string) {
 // saved-card identity guard, not from the original FLA or cache.
 const headerLine = (records: ShelfRecords, knowledge: readonly PortableKnowledge[]) =>
   JSON.stringify({ format: knowledge.length || records.items.some(item => item.history) ? 'panda-arsenal-shelf-v2' : 'panda-arsenal-shelf-v1', count: records.items.length, filters: records.filters,
-    ...(knowledge.length ? { knowledgeCount: knowledge.length } : {}) }) + '\n';
+    ...(knowledge.length ? { knowledgeCount: knowledge.length, dossierChains: dossierChainManifest(knowledge) } : {}) }) + '\n';
 const knowledgeLine = (record: PortableKnowledge) => appendCheck({ knowledge: record });
 function recordLine(item: ShelfRecord): string | undefined {
   const image = item.cover();
@@ -275,7 +275,8 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     const count = header.data.count, knowledgeCount = hasKnowledge ? header.data.knowledgeCount ?? 0 : 0;
     if (action.includeKnowledge && !selected && knowledgeCount > MAX_PORTABLE_KNOWLEDGE_RECORDS)
       throw new ShelfNotice('辅助知识超过本次安全处理容量，请缩小范围后重新预览。');
-    const knowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
+    const knowledge: PortableKnowledge[] = [], damagedKnowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
+    let unidentifiedKnowledgeDamage = false;
     let verifiedDigest: string | undefined;
     async function* rows() {
       let read = 0, knowledgeRead = 0, index = 0;
@@ -290,9 +291,21 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
           if (!action.includeKnowledge || selected || !report.knowledge) continue;
           budget(value);
           let raw: object;
-          try { raw = checkedRecord(decoded); } catch { report.knowledge.damaged++; continue; }
+          try { raw = checkedRecord(decoded); } catch {
+            report.knowledge.damaged++;
+            // Only a schema-valid identity can localize damage; its contents
+            // are never supplied to the writer or returned as evidence.
+            const damaged = PortableKnowledgeSchema.safeParse(decoded.knowledge);
+            if (damaged.success) damagedKnowledge.push(damaged.data);
+            else unidentifiedKnowledgeDamage = true;
+            continue;
+          }
           const parsed = z.strictObject({ knowledge: PortableKnowledgeSchema }).safeParse(raw);
-          if (!parsed.success || knowledgeRead > knowledgeCount) { report.knowledge.damaged++; continue; }
+          if (!parsed.success || knowledgeRead > knowledgeCount) {
+            report.knowledge.damaged++;
+            unidentifiedKnowledgeDamage = true;
+            continue;
+          }
           if (linePins.get(index)?.digest !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
           if (action.apply) await assertStable();
           knowledge.push(parsed.data.knowledge);
@@ -315,15 +328,21 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
         }
       }
       report.damaged += Math.max(0, count - read);
-      if (report.knowledge && !selected) report.knowledge.damaged += Math.max(0, knowledgeCount - knowledgeRead);
+      if (report.knowledge && !selected) {
+        const missing = Math.max(0, knowledgeCount - knowledgeRead);
+        report.knowledge.damaged += missing;
+        unidentifiedKnowledgeDamage ||= missing > 0;
+      }
       if (action.knowledgeOnly) {
         // No card writes are possible in this mode. Finish authenticating the
         // package before handing any selected correction chain to the writer.
         await assertStable();
         verifiedDigest = digest.digest('hex');
         if (verifiedDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览。');
-        const chosen = dossierChainSelection(knowledge, action.knowledgeDossierIds, action.sampleOffset ?? 0, report);
-        if (action.knowledgeDossierIds) knowledge.splice(0, knowledge.length, ...chosen);
+      }
+      if (report.knowledge && !selected) {
+        const chosen = dossierChainSelection(knowledge, action.knowledgeDossierIds, action.sampleOffset ?? 0, report, damagedKnowledge, unidentifiedKnowledgeDamage, header.data.dossierChains);
+        knowledge.splice(0, knowledge.length, ...chosen);
       }
     }
     check();
