@@ -14,6 +14,7 @@ import {
   ProjectSchema,
   resolveCharacterSemanticBoneSlots,
   suggestLoosePartsTemplateLayout,
+  setCharacterSemanticSlotRoles,
   type Project,
 } from '../../domain';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -263,6 +264,13 @@ export async function runDesktopAutoRigCommand(
 
     if (command.name === 'character.autorig.edit') {
       const op = command.operation;
+      if (op.kind === 'part-role') {
+        const change = editorProjectStore.editProjectWithResult(project => ({
+          project: setCharacterSemanticSlotRoles(project, op.characterId, { [op.partId]: op.role }),
+          label: '更正拆件用途', value: { characterId: op.characterId, partId: op.partId, role: op.role },
+        }));
+        return outcome(current.revision, { command: command.name, ...change.value });
+      }
       if (op.kind === 'job-cancel') {
         const res = await window.pandaStage.autorig.cancelJob({ jobId: op.jobId });
         return { ok: true, data: { command: command.name, revision: current.revision, ...res } };

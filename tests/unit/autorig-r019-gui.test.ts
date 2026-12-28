@@ -167,6 +167,33 @@ describe('R019: CharacterAutoRigControl direct interactive canvas editing & sing
     editorProjectStore.clear();
   });
 
+  it('corrects an existing Part role without changing its rig or source, with one Undo and Agent parity', async () => {
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    editorProjectStore.open('/tmp/r019-role-test', buildSkinnedGuiProject());
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const shot = snapshot.project.shots[0]!, layer = shot.layers[0]!;
+    const actor = snapshot.project.characters[0] as AdaptivePartsCharacter;
+    const part = actor.parts[0]!;
+    container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);
+    act(() => root!.render(createElement(CharacterAutoRigControl, { snapshot, shot, layer })));
+    const select = container.querySelector<HTMLSelectElement>('[aria-label="更正拆件用途"]')!;
+    expect(select).toBeTruthy();
+    act(() => { select.value = 'hand.L'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    const changed = editorProjectStore.getSnapshot()!.project.characters[0] as AdaptivePartsCharacter;
+    expect(changed.semanticSlotRoles).toEqual({ [part.partId]: 'hand.L' });
+    expect(changed.parts).toEqual(actor.parts); expect(changed.bones).toEqual(actor.bones); expect(changed.bitmapSkins).toEqual(actor.bitmapSkins);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    const session = { sessionId: randomUUID(), projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const command = { name: 'character.autorig.edit' as const, session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      operation: { kind: 'part-role' as const, characterId: actor.id, partId: part.partId, role: 'hand.R' as const } };
+    expect(await runDesktopAutoRigCommand(command)).toMatchObject({ ok: true });
+    expect((editorProjectStore.getSnapshot()!.project.characters[0] as AdaptivePartsCharacter).semanticSlotRoles).toEqual({ [part.partId]: 'hand.R' });
+    expect(await runDesktopAutoRigCommand(command)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.characters[0]).toEqual(actor);
+  });
+
   it('renders selectable bone/brush/topology tools (no arrow-nudge buttons) and commits a multi-point brush stroke in ONE Undo entry', () => {
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const project = buildSkinnedGuiProject();
