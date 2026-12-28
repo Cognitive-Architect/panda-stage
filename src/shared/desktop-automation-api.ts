@@ -2204,8 +2204,17 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     .refine(c => !c.observePerformanceJoins || c.roles.some(role => (role.performanceBeats?.length ?? 0) >= 2), 'Observed joins require ordered performance steps.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
     flaCandidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12).optional(),
+    // An optional discovery window uses the existing deep symbol catalog, not
+    // arbitrary text-to-actor inference. One source's bounded page at a time.
+    flaDiscovery: z.strictObject({
+      fileOffset: z.int().nonnegative().max(1_000_000).optional(),
+      symbolOffset: z.int().nonnegative().max(1_000_000).optional(),
+      sourcePin: z.strictObject({ root: ProjectPathSchema, relativePath: LibraryInspectFields.relativePath,
+        archiveEntry: LibraryInspectFields.archiveEntry, expectedSource: LibraryInspectFields.expectedSource }).optional(),
+    }).refine(c => !!c.symbolOffset === !!c.sourcePin, 'A continued symbol page requires its original source identity.').optional(),
     search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,
-  }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.'),
+  }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.')
+    .refine(c => !c.flaDiscovery || (!c.flaCandidates && c.fileOffset === undefined), 'Choose either explicit frames or the discovery cursor.'),
   z.strictObject({ name: z.literal('library.motion'), roots: z.array(ProjectPathSchema).min(1).max(16),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.int().min(1).max(4).optional(),
     direction: z.enum(['left', 'right', 'up', 'down', 'mixed', 'stationary']).optional(),

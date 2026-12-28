@@ -372,6 +372,9 @@ function commandExamples(name: string, schema: z.ZodType) {
     { parameters: { roots: ['C:/素材库'], references: [{ root: 'C:/参考图', relativePath: '角色.png',
       region: { x: 0.2, y: 0, width: 0.6, height: 0.5 } }] },
       note: 'Use only user-authorized roots and references. Open related files to inspect individual symbols.' },
+    { parameters: { roots: ['C:/素材库'], flaDiscovery: {}, fileLimit: 4,
+      references: [{ root: 'C:/参考图', relativePath: '角色.png' }] },
+      note: 'Discover a bounded source page of stage, nested and unused FLA symbols without names. Compare first frames locally; continue with discovery.nextCursor verbatim. Unseen frames/sources remain unknown.' },
   ] : name === 'library.motion' ? [
     { parameters: { roots: ['C:/素材库'], direction: 'right', minDisplacement: 20, limit: 3 },
       note: 'Bounded measured translation of local FLA spans, independent of labels. Use nextOffset for sources and nextCommand for the exact interval. Pose/contact/sound/loop are not verified.' },

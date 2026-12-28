@@ -12,6 +12,7 @@ import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import { matchesSelectedSource, matchesSelectedSourceSync } from '../services/selected-source-version';
+import { outerZipVersion } from '../services/fla-library-zip';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { createLibraryEncoder, rankVisualMatch, VisualInferenceError, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
 import type { ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
@@ -23,6 +24,9 @@ import { sampleFlaForVisual, type FlaVisualJobs, type FlaVisualCandidate } from 
 type Visual = Extract<DesktopLibraryCommand, { name: 'library.visual' }>;
 type Reference = NonNullable<Visual['references']>[number];
 type Framing = NonNullable<Visual['framing']>;
+type DiscoveryCursor = NonNullable<Visual['flaDiscovery']>;
+type SourcePin = NonNullable<DiscoveryCursor['sourcePin']>;
+type DiscoveredSymbol = { nextCommand: { params: FlaVisualCandidate }; symbol: { libraryItemName: string; location?: 'stage' | 'nested' | 'unplaced' | 'unknown' } };
 type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
 type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[]; comparisons: LibraryVisualComparison[] };
 const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif', 'apng'] as const;
@@ -160,20 +164,38 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
-    frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'>, flaJobs?: FlaVisualJobs): Promise<DesktopAutomationResult> {
-    const mayPreview = access?.mayPreview;
+    frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'> & Partial<Pick<ArsenalShelf, 'canOperateLexical'>>, flaJobs?: FlaVisualJobs): Promise<DesktopAutomationResult> {
+    const discovery = command.flaDiscovery;
+    const mayPreview = access && discovery ? (file: string) => access.mayPreview(file) && (access.canOperateLexical?.(file, 2) ?? false) : access?.mayPreview;
     const started = performance.now(), deadline = started + settings.softDeadlineMs;
     signal.throwIfAborted();
     const policy = await resources?.refresh();
     signal.throwIfAborted();
-    const fileLimit = Math.min(command.fileLimit ?? settings.defaultFileLimit, command.flaCandidates?.length ?? Infinity, policy?.visualWorkload === 'light' ? policy.visualFileLimit : Infinity);
+    const fileLimit = Math.min(command.fileLimit ?? settings.defaultFileLimit, discovery ? 12 : command.flaCandidates?.length ?? Infinity,
+      policy?.visualWorkload === 'light' ? policy.visualFileLimit : Infinity);
     const text = command.text, references = command.references ?? [];
-    const explicitFla = command.flaCandidates;
+    let explicitFla = command.flaCandidates;
+    let discoveredRows: DiscoveredSymbol[] = [];
+    let nextDiscovery: DiscoveryCursor | null = discovery ?? null;
+    let discoveryCoverage: object | undefined;
+    let cursorChanged = false;
+    const locationFor = (candidateIndex: number) => discoveredRows[candidateIndex]?.symbol.location ?? 'unknown';
+    const allowedDiscovered = (candidate: FlaVisualCandidate) => !mayPreview || mayPreview(path.join(candidate.root, candidate.relativePath));
+    const safeDiscoveryCursor = (cursor: DiscoveryCursor | null) => cursor?.sourcePin && mayPreview &&
+      !mayPreview(path.join(cursor.sourcePin.root, cursor.sourcePin.relativePath)) ? { fileOffset: cursor.fileOffset } : cursor;
+    const discoveryReceipt = (compared: number, effective = compared, returned = effective) => ({
+      discovery: { cursor: discovery, nextCursor: safeDiscoveryCursor(nextDiscovery), representation: 'first-frame-only',
+        discovered: discoveredRows.filter(row => allowedDiscovered(row.nextCommand.params)).length,
+        compared, effective, returned, sourceCoverage: discoveryCoverage,
+        outsideWindow: 'unknown', cursorChanged },
+    });
     const structureOnly = (reason: string) => ({ ok: true as const, data: { method: 'structure-only', candidates: [],
-      unresolved: (explicitFla ?? []).map(candidate => ({ candidate, reason })), limitations: [reason], visualCoverage: 0 } });
+      unresolved: (explicitFla ?? []).flatMap((candidate, i) => discovery && !allowedDiscovered(candidate) ? [] :
+        [{ candidate, reason, ...(discovery && { location: locationFor(i) }) }]), limitations: [reason], visualCoverage: 0,
+      ...(discovery && discoveryReceipt(0)) } });
     if (policy?.visualFileLimit === 0) {
       const reason = policy.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED';
-      if (explicitFla) return structureOnly(reason);
+      if (explicitFla || discovery) return structureOnly(reason);
       if (!text) return { ok: false, code: 'UNAVAILABLE', message: reason };
       // Name lookup stays on the existing metadata-only path, no model or
       // image decode is started while resource-intensive work is paused.
@@ -187,6 +209,34 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     if (pixels) aspects.push(frameAspect);
     const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
     const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose' || a === 'identity' || a === 'mood');
+    // Discover one bounded source window using the actual deep catalog. Its
+    // existing permission gate prevents opening denied directories/archives.
+    // Separate source and symbol offsets avoid skipping a source's later rows.
+    if (discovery) {
+      if (references.some(ref => ref.candidateRegion)) return structureOnly('FLA_CANDIDATE_REGION_UNAVAILABLE');
+      const fileOffset = discovery.fileOffset ?? 0, symbolOffset = discovery.symbolOffset ?? 0;
+      const found = await searchDesktopLibrary({ name: 'library.search', roots: command.roots, scope: 'fla-library',
+        extensions: ['fla'], search: '', pathFilter: command.search, fileOffset, fileLimit: 1,
+        offset: symbolOffset, limit: fileLimit }, signal, index, undefined, undefined, undefined, undefined, mayPreview);
+      if (!found.ok) return found;
+      const page = found.data as { candidates: DiscoveredSymbol[]; nextOffset: number | null;
+        scan: { nextFileOffset: number | null }; coverage: object };
+      discoveredRows = page.candidates;
+      const sourcePin = (candidate: SourcePin): SourcePin => ({
+        root: candidate.root, relativePath: candidate.relativePath, archiveEntry: candidate.archiveEntry, expectedSource: candidate.expectedSource,
+      });
+      const first = discoveredRows[0]?.nextCommand.params;
+      if (discovery.sourcePin && (!first || JSON.stringify(sourcePin(first)) !== JSON.stringify(sourcePin(discovery.sourcePin)))) {
+        cursorChanged = true; discoveredRows = [];
+        nextDiscovery = { fileOffset };
+        return structureOnly('FLA_DISCOVERY_CURSOR_CHANGED');
+      }
+      explicitFla = discoveredRows.map(row => row.nextCommand.params);
+      discoveryCoverage = page.coverage;
+      nextDiscovery = page.nextOffset !== null && first
+        ? { fileOffset, symbolOffset: page.nextOffset, sourcePin: sourcePin(first) }
+        : page.scan.nextFileOffset !== null ? { fileOffset: page.scan.nextFileOffset } : null;
+    }
     // Exact FLA frames use the same bounded local layout encoder. No silent
     // whole-library image scan or semantic claim when no frame is renderable.
     if (explicitFla && references.some(ref => ref.candidateRegion)) return structureOnly('FLA_CANDIDATE_REGION_UNAVAILABLE');
@@ -289,7 +339,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     } finally { await sourceWalk.return(undefined); }
     signal.throwIfAborted();
     if (!referencesAllowed()) return deniedReference;
-    if (response.ok && mayPreview && Array.isArray(response.data.candidates) && response.data.method !== 'filename') {
+    if (response.ok && !discovery && mayPreview && Array.isArray(response.data.candidates) && response.data.method !== 'filename') {
       response.data.candidates = response.data.candidates.filter(row => {
         const source = candidatePaths.get(path.join(row.root, row.relativePath));
         const allowed = !!source && mayPreview(source) && (!explicitFla || mayPreview(path.resolve(row.root, row.relativePath)));
@@ -297,6 +347,60 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           response.data.unresolved.push({ candidate: explicitFla[row.candidateIndex], reason: 'AGENT_PREVIEW_DISABLED' });
         return allowed;
       });
+    }
+    if (response.ok && discovery && Array.isArray(response.data.candidates)) {
+      const compared = response.data.candidates.length;
+      for (const [i, canonical] of referencePaths) {
+        const ref = references[i]!;
+        if (!await localPin(path.resolve(ref.root, ref.relativePath), canonical, referencePins.get(i)!))
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Reference unavailable or changed.' };
+      }
+      // A prior frame can become stale while another is rasterized. Publish
+      // only current metadata and permission; exact bytes remain in the
+      // existing resume pin and are checked on opening the frame.
+      const current = [];
+      const checkedSources = new Map<string, boolean>();
+      for (const row of response.data.candidates) {
+        const requested = path.join(row.root, row.relativePath), canonical = candidatePaths.get(requested);
+        const version = row.archiveEntry ? outerZipVersion(row.sourceVersion) : row.sourceVersion;
+        if (!canonical) continue;
+        const key = JSON.stringify([requested, canonical, version]);
+        if (!checkedSources.has(key)) checkedSources.set(key, await localPin(requested, canonical, version));
+        if (checkedSources.get(key)) current.push(row);
+      }
+      signal.throwIfAborted();
+      if (!referencesAllowed()) return deniedReference;
+      for (const [i, canonical] of referencePaths) {
+        const ref = references[i]!, requested = path.resolve(ref.root, ref.relativePath);
+        if (!sourceAllowed(requested, canonical) || !matchesSelectedSourceSync(requested, referencePins.get(i)!, canonical))
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Reference unavailable or changed.' };
+      }
+      const available = current.filter(row => {
+        const requested = path.join(row.root, row.relativePath), canonical = candidatePaths.get(requested);
+        return !!canonical && sourceAllowed(requested, canonical) &&
+          matchesSelectedSourceSync(requested, row.archiveEntry ? outerZipVersion(row.sourceVersion) : row.sourceVersion, canonical);
+      });
+      // Compare all successfully observed rows before applying the display
+      // limit. Otherwise a revoked/stale leader can hide a still-valid match.
+      const returned = available.slice(0, command.limit ?? 12);
+      response.data.candidates = returned;
+      if (Array.isArray(response.data.unresolved)) response.data.unresolved = response.data.unresolved.filter(row => allowedDiscovered(row.candidate));
+      const removed = compared - available.length;
+      const resume = (response.data.scan as { nextFileOffset?: number | null } | undefined)?.nextFileOffset;
+      if (removed) {
+        if (Array.isArray(response.data.limitations)) response.data.limitations.push('FLA_DISCOVERY_RESULT_CHANGED');
+        // A changed source may also have changed its symbol ordering. Restart
+        // this live source window instead of skipping any newly unseen rows.
+        nextDiscovery = { fileOffset: discovery.fileOffset ?? 0 };
+      } else if (typeof resume === 'number' && explicitFla?.[resume]) {
+        const { root, relativePath, archiveEntry, expectedSource } = explicitFla[resume]!;
+        const symbolOffset = (discovery.symbolOffset ?? 0) + resume;
+        if (allowedDiscovered(explicitFla[resume]!)) nextDiscovery = { fileOffset: discovery.fileOffset ?? 0,
+          ...(symbolOffset > 0 && { symbolOffset, sourcePin: { root, relativePath, archiveEntry, expectedSource } }) };
+        else nextDiscovery = { fileOffset: discovery.fileOffset ?? 0 };
+      }
+      response.data.visualCoverage = available.length;
+      Object.assign(response.data, discoveryReceipt(compared, available.length, returned.length));
     }
     if (response.ok && Array.isArray(response.data.partSuggestions)) {
       // This separate shortlist can contain items outside the combined top N.
@@ -420,6 +524,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           candidates.push({ ...candidate, sourceVersion: result.sourceVersion, sourceDigest: result.sourceDigest,
             frameIndex: result.frameIndex, frameCount: result.frameCount, previewSha256: createHash('sha256').update(result.png).digest('hex'),
             candidateIndex: i, relation: 'fla-frame-visual-similarity', ...rank,
+            ...(discovery && { location: locationFor(i) }),
             comparisons: details.map((detail, index) => ({ ...detail, similarity: rank.similarities[index]! })),
             nextCommand: { name: 'library.inspect', params: { ...candidate, frameIndex: result.frameIndex,
               resume: { id: randomUUID(), sourceVersion: result.selectedVersion } } } });
@@ -432,9 +537,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         }
       }
       candidates.sort((a, b) => b.score - a.score);
-      const ranked = candidates.slice(0, command.limit ?? 12);
+      const ranked = discovery ? candidates : candidates.slice(0, command.limit ?? 12);
       return { ok: true, data: { candidates: ranked, unresolved, scan, method: encoder.method, framing, evidence,
-        limitations: [...limitations, 'EXPLICIT_FLA_FRAMES_ONLY'], visualCoverage: candidates.length,
+        limitations: [...limitations, discovery ? 'DISCOVERED_FLA_FIRST_FRAMES_ONLY' : 'EXPLICIT_FLA_FRAMES_ONLY'], visualCoverage: candidates.length,
         budget: { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
           stopReason: scan.nextFileOffset === null ? scan.budgetSkipped ? 'scope-limit' : 'complete' : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-or-resource-limit' } } };
     }

@@ -3027,6 +3027,114 @@ it('ranks confirmed frames of same-named unknown FLA symbols without covers, pre
         candidateRegion: { x: 0, y: 0, width: 0.5, height: 0.5 } }] });
     expect(unsupported.data).toMatchObject({ method: 'structure-only', candidates: [], unresolved: [{ reason: 'FLA_CANDIDATE_REGION_UNAVAILABLE' }] });
     expect(rasterize).toHaveBeenCalledTimes(priorRasters + 1);
+
+    // Discover without passing any known symbol names. Two source pages
+    // contain the same anonymous name, with different actual pixels.
+    const discoveryRoot = path.join(dir, 'discovery'), blockedRoot = path.join(dir, 'blocked');
+    await mkdir(discoveryRoot); await mkdir(blockedRoot);
+    const nestedZip = await JSZip.loadAsync(red);
+    const nestedDoc = await nestedZip.file('DOMDocument.xml')!.async('string');
+    const nestedXml = await nestedZip.file('LIBRARY/道具/空闲.xml')!.async('string');
+    nestedZip.file('DOMDocument.xml', nestedDoc.replace('</symbols>', '<Include href="匿名子件.xml"/></symbols>'));
+    nestedZip.file('LIBRARY/匿名子件.xml', nestedXml.replaceAll('道具/空闲', '匿名子件').replace('00000125', '00000126'));
+    const stageXml = await nestedZip.file('LIBRARY/甲/背面.xml')!.async('string');
+    nestedZip.file('LIBRARY/甲/背面.xml', stageXml.replace('</elements>', '<DOMSymbolInstance libraryItemName="匿名子件" symbolType="graphic"/></elements>'));
+    const nestedRed = await nestedZip.generateAsync({ type: 'nodebuffer' });
+    const brokenPath = path.join(discoveryRoot, '00-broken.fla');
+    const redPath = path.join(discoveryRoot, '01.fla'), bluePath = path.join(discoveryRoot, '02.fla');
+    const blockedPath = path.join(blockedRoot, 'hidden.fla');
+    await writeFile(brokenPath, 'invalid FLA'); await writeFile(redPath, nestedRed);
+    await writeFile(bluePath, blue); await writeFile(blockedPath, red);
+    await shelf.setAgentAccess(blockedRoot, { level: 1 });
+    // Only files actually created above are deterministically local in this
+    // fixture. Native FLA bytes/rendering, parser, identities and socket stay real.
+    const local = new Set([brokenPath, redPath, bluePath, blockedPath, path.join(dir, 'red.png')]);
+    const nativeProbe = windowsVolume.queryWindowsFileAvailability;
+    const fixtureLocality: typeof nativeProbe = (file, signal) => {
+      signal?.throwIfAborted();
+      return local.has(file) ? Promise.resolve('local') : nativeProbe(file, signal);
+    };
+    const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(fixtureLocality);
+    try {
+      const discover = (flaDiscovery: Record<string, unknown>, limit?: number) => run('library.visual', {
+        roots: [discoveryRoot, blockedRoot], flaDiscovery, fileLimit: 2, limit, framing: 'full',
+        references: [{ root: dir, relativePath: 'red.png' }],
+      });
+      const bad = await discover({});
+      expect(bad.data.discovery).toMatchObject({ discovered: 0, compared: 0, sourceCoverage: { parseFailed: 1 },
+        outsideWindow: 'unknown', nextCursor: { fileOffset: 1 } });
+      const first = await discover(bad.data.discovery.nextCursor);
+      expect(first.data.discovery).toMatchObject({ discovered: 2, compared: 2, effective: 2, returned: 2, nextCursor: { fileOffset: 1, symbolOffset: 2 } });
+      const top = await discover({ fileOffset: 1 }, 1);
+      expect(top.data).toMatchObject({ visualCoverage: 2, candidates: [{ libraryItemName: first.data.candidates[0].libraryItemName, previewSha256: first.data.candidates[0].previewSha256 }],
+        discovery: { discovered: 2, compared: 2, effective: 2, returned: 1, nextCursor: { fileOffset: 1, symbolOffset: 2 } } });
+      const second = await discover(first.data.discovery.nextCursor);
+      expect(second.data.discovery).toMatchObject({ discovered: 2, compared: 2, nextCursor: { fileOffset: 2 } });
+      expect(second.data.candidates.map((row: { location: string }) => row.location).sort()).toEqual(['nested', 'unplaced']);
+      const third = await discover(second.data.discovery.nextCursor);
+      const fourth = await discover(third.data.discovery.nextCursor);
+      expect(fourth.data.discovery.nextCursor).toBeNull();
+      const anonymous = [first, second, third, fourth].flatMap(row => row.data.candidates)
+        .filter(row => row.libraryItemName === '元件 23');
+      expect(anonymous).toHaveLength(2);
+      expect(anonymous[0]).toMatchObject({ relativePath: '01.fla', sourceDigest: createHash('sha256').update(nestedRed).digest('hex'), frameIndex: 0 });
+      expect(anonymous[1]).toMatchObject({ relativePath: '02.fla', sourceDigest: createHash('sha256').update(blue).digest('hex'), frameIndex: 0 });
+      expect(anonymous[0].score).toBeGreaterThan(anonymous[1].score);
+      expect(locality.mock.calls.some(([file]) => file === blockedPath)).toBe(false);
+      expect(JSON.stringify([bad.data, first.data, second.data, third.data, fourth.data])).not.toContain('hidden.fla');
+      await expect(discover({ fileOffset: 1, symbolOffset: 1 })).rejects.toThrow();
+      // No guessed visual scores when there is only a textual query and no
+      // installed text model; allow structure-only continuation.
+      const noVisual = await run('library.visual', { roots: [discoveryRoot], flaDiscovery: { fileOffset: 1 }, fileLimit: 2, text: '红衣' });
+      expect(noVisual.data).toMatchObject({ method: 'structure-only', candidates: [], visualCoverage: 0,
+        unresolved: [{ reason: 'FLA_VISUAL_REFERENCE_REQUIRED' }, { reason: 'FLA_VISUAL_REFERENCE_REQUIRED' }],
+        discovery: { discovered: 2, compared: 0, nextCursor: { fileOffset: 1, symbolOffset: 2 } } });
+      await shelf.setAgentAccess(discoveryRoot, { level: 5, visualRemaining: 1 });
+      const budget = await discover({ fileOffset: 1 });
+      expect(budget.data).toMatchObject({ candidates: [{ relativePath: '01.fla' }],
+        unresolved: [{ reason: 'AGENT_PREVIEW_OR_BUDGET_DISABLED' }], discovery: { discovered: 2, compared: 1 } });
+      await shelf.setAgentAccess(discoveryRoot, { level: 5, visualRemaining: null });
+      const open = await run(anonymous[0].nextCommand.name, anonymous[0].nextCommand.params);
+      const viewed = await vi.waitFor(async () => {
+        const status = await run('library.inspect.status', { jobId: open.data.jobId });
+        expect(status.data.status).toBe('completed'); return status.data;
+      });
+      expect(createHash('sha256').update(Buffer.from(viewed.pngBase64, 'base64')).digest('hex')).toBe(anonymous[0].previewSha256);
+      await run('library.inspect.cancel', { jobId: open.data.jobId });
+
+      // Change source permission/bytes at the final positive-reference check,
+      // after both actual raster comparisons but before publication. The
+      // display limit must never erase the comparison count or stale result.
+      const afterTwoFrames = async (change: () => Promise<unknown>) => {
+        const before = rasterize.mock.calls.length;
+        let changed = false;
+        locality.mockImplementation(async (file, signal) => {
+          if (!changed && file === path.join(dir, 'red.png') && rasterize.mock.calls.length === before + 2) {
+            changed = true;
+            await change();
+          }
+          return fixtureLocality(file, signal);
+        });
+        try {
+          const result = await discover({ fileOffset: 1 }, 1);
+          expect(changed).toBe(true);
+          expect(rasterize.mock.calls.length).toBe(before + 2);
+          expect(result.data).toMatchObject({ candidates: [], visualCoverage: 0,
+            limitations: expect.arrayContaining(['FLA_DISCOVERY_RESULT_CHANGED']),
+            discovery: { compared: 2, effective: 0, returned: 0, nextCursor: { fileOffset: 1 } } });
+          return result;
+        } finally { locality.mockImplementation(fixtureLocality); }
+      };
+      const revoked = await afterTwoFrames(() => shelf.setAgentPreview(discoveryRoot, false));
+      expect(revoked.data.unresolved).toEqual([]);
+      expect(revoked.data.discovery.nextCursor).not.toHaveProperty('sourcePin');
+      expect(JSON.stringify(revoked.data)).not.toContain('01.fla');
+      await shelf.setAgentPreview(discoveryRoot, true);
+      await afterTwoFrames(() => writeFile(redPath, blue));
+      const changed = await discover(first.data.discovery.nextCursor);
+      expect(changed.data).toMatchObject({ method: 'structure-only', candidates: [], limitations: ['FLA_DISCOVERY_CURSOR_CHANGED'],
+        discovery: { cursorChanged: true, nextCursor: { fileOffset: 1 } } });
+    } finally { locality.mockRestore(); }
   } finally { close(); index.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
 
