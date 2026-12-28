@@ -299,10 +299,11 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
           },
         },
       };
+      const sessionId = randomUUID();
       const cliUndoRes = await runDesktopAutoRigCommand({
         name: 'character.autorig.apply',
         session: {
-          sessionId: randomUUID(),
+          sessionId,
           projectId: committedSnap.project.id,
           instanceId: editorProjectStore.getProjectInstanceId()!,
         },
@@ -313,7 +314,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
           mode: 'supplement',
           operationId: 'op-r026-undo',
         },
-      });
+      }, { sessionId, deadlineMs: Date.now() + 5000 }, () => true);
       expect(cliUndoRes.ok).toBe(false);
       if (!cliUndoRes.ok) expect(cliUndoRes.code).toBe('REVISION_CONFLICT');
       // Must NOT restore old result over user's Undo!
@@ -341,7 +342,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
       const cliRenameRes = await runDesktopAutoRigCommand({
         name: 'character.autorig.apply',
         session: {
-          sessionId: randomUUID(),
+          sessionId,
           projectId: committedSnap2.project.id,
           instanceId: editorProjectStore.getProjectInstanceId()!,
         },
@@ -352,7 +353,7 @@ describe('Project AutoRig #1724 Review 04 (R026–R028) Focused Remediation Suit
           mode: 'supplement',
           operationId: 'op-r026-rename',
         },
-      });
+      }, { sessionId, deadlineMs: Date.now() + 5000 }, () => true);
       expect(cliRenameRes.ok).toBe(true);
       if (cliRenameRes.ok) {
         expect(cliRenameRes.data.alreadyCommitted).toBe(true);

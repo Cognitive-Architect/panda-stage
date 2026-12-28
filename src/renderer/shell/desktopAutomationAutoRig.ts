@@ -61,7 +61,21 @@ function outcome(previousRevision: number, data: Record<string, unknown>): Deskt
 
 export async function runDesktopAutoRigCommand(
   command: AutoRigDesktopCommand,
+  request: Pick<DesktopAutomationRendererRequest, 'sessionId' | 'deadlineMs'>,
+  canCommit: () => boolean,
 ): Promise<DesktopAutomationResult> {
+  const checkDispatch = () => {
+    if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
+    if (!canCommit()) return fail('UNAVAILABLE', '编辑已暂停，请重新操作。');
+    const live = editorProjectStore.getSnapshot();
+    if (!live || command.session.sessionId !== request.sessionId || command.session.projectId !== live.project.id ||
+        command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {
+      return fail('STALE_SESSION', '工程已关闭或切换，请重新读取当前工程。');
+    }
+    return undefined;
+  };
+  const blocked = checkDispatch();
+  if (blocked) return blocked;
   const current = editorProjectStore.getSnapshot();
   if (!current) return fail('NO_PROJECT', 'No Project is currently open.');
   const projectRoot = current.projectRoot;
@@ -372,8 +386,6 @@ export async function runDesktopAutoRigCommand(
         return outcome(current.revision, { command: command.name, ...change.value });
       }
       if (op.kind === 'image-rig') {
-        const startInstanceId = editorProjectStore.getProjectInstanceId();
-        const startProjectId = current.project.id;
         const applied = await window.pandaStage.autorig.applyImage({
           draftId: op.draftId,
           project: current.project,
@@ -388,11 +400,9 @@ export async function runDesktopAutoRigCommand(
         // merge via the SINGLE canonical domain merger shared with GUI (preserving unrelated
         // edits + non-conflicting character rename/action edits while rejecting real rig/asset
         // conflicts and inheriting complete canonical shot/lock/basePose/track/mask cleanup!).
-        const live = editorProjectStore.getSnapshot();
-        const liveInstanceId = editorProjectStore.getProjectInstanceId();
-        if (!live || live.project.id !== startProjectId || liveInstanceId !== startInstanceId) {
-          return fail('STALE_SESSION', '工程已在操作期间关闭或切换，未写入过期结果。');
-        }
+        const unavailable = checkDispatch();
+        if (unavailable) return unavailable;
+        const live = editorProjectStore.getSnapshot()!;
         if (applied.alreadyCommitted) {
           // R026: Verify the `alreadyCommitted` receipt STILL holds on the LIVE project after await!
           const verified = verifyAutoRigAlreadyCommittedOnLiveProject({
@@ -528,8 +538,6 @@ export async function runDesktopAutoRigCommand(
 
     if (command.name === 'character.skin.mesh.generate') {
       if (!projectRoot) return fail('UNAVAILABLE', 'Project root path is unavailable.');
-      const startInstanceId = editorProjectStore.getProjectInstanceId();
-      const startProjectId = current.project.id;
       const startRevision = current.revision;
       const res = await window.pandaStage.autorig.generateBitmapSkin({
         projectRoot,
@@ -542,12 +550,9 @@ export async function runDesktopAutoRigCommand(
         ...(command.rigidBoneIds ? { rigidBoneIds: command.rigidBoneIds } : {}),
       });
       // R001: Verify active project/instance/revision STILL matches, then attach pure `skin` onto live project!
-      const live = editorProjectStore.getSnapshot();
-      const liveInstanceId = editorProjectStore.getProjectInstanceId();
-      if (!live || live.project.id !== startProjectId || liveInstanceId !== startInstanceId) {
-        return fail('STALE_SESSION', '工程已在生成蒙皮网格期间关闭或切换，未写入过期结果。');
-      }
-      if (live.revision !== startRevision) {
+      const unavailable = checkDispatch();
+      if (unavailable) return unavailable;
+      if (editorProjectStore.getSnapshot()!.revision !== startRevision) {
         return fail('REVISION_CONFLICT', '工程在生成蒙皮网格期间发生了变更，请重新读取最新修订后重试。');
       }
       const change = editorProjectStore.editProjectWithResult((latestProject) => ({

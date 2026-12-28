@@ -62,6 +62,42 @@ it('keeps the neighboring draft and focus intact when loading fails, then retrie
   }
 });
 
+it.each(['loading', 'failed'])('keeps Escape inside a %s modal and preserves the subtitle selection', async state => {
+  const { host, root } = mount();
+  const draft = document.createElement('textarea');
+  document.body.append(draft);
+  draft.value = '未提交的字幕';
+  draft.setSelectionRange(1, 3);
+  const discardDraft = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      draft.value = '';
+    }
+  };
+  document.addEventListener('keydown', discardDraft);
+  const Modal = lazySurface<{ close(): void }>(async () => {
+    if (state === 'failed') throw new Error('offline');
+    return new Promise<never>(() => {});
+  }, props => props.close);
+  try {
+    const close = () => root.render(null);
+    await act(async () => root.render(createElement(Modal, { close })));
+    const dialog = host.querySelector('dialog')!;
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(async () => {
+      if (dialog.querySelector('button')!.dispatchEvent(escape)) {
+        dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+      }
+    });
+    expect(draft.value).toBe('未提交的字幕');
+    expect([draft.selectionStart, draft.selectionEnd]).toEqual([1, 3]);
+    expect(host.querySelector('dialog')).toBeNull();
+  } finally {
+    document.removeEventListener('keydown', discardDraft);
+    act(() => root.unmount());
+  }
+});
+
 it('lets Escape dismiss a pending modal without a late load stealing focus', async () => {
   const { host, root } = mount();
   let finish!: () => void;
