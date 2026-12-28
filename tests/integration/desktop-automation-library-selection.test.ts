@@ -1641,3 +1641,121 @@ it('estimates explicit scoped census candidates, pauses only over-budget roots, 
     expect(await readFile(path.join(b, 'two.fla'))).toEqual(original);
   } finally { session?.close(); await rm(dir, { recursive: true, force: true }); }
 });
+
+it('ranks confirmed frames of same-named unknown FLA symbols without covers, preserving exact source and permission', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-fla-visual-')));
+  const library = path.join(dir, 'library'), restricted = path.join(dir, 'restricted');
+  await mkdir(library); await mkdir(restricted);
+  const image = (r: number, g: number, b: number) => encodeRgbaPng({ width: 8, height: 8,
+    data: Buffer.from(Array.from({ length: 64 }, () => [r,g,b,255]).flat()) });
+  await writeFile(path.join(dir, 'red.png'), image(255,0,0));
+  const makeFla = async (color: string) => {
+    const zip = await JSZip.loadAsync(await twoActors());
+    const doc = await zip.file('DOMDocument.xml')!.async('string');
+    zip.file('DOMDocument.xml', doc.replaceAll('乙/背面', '元件 23'));
+    const item = await zip.file('LIBRARY/乙/背面.xml')!.async('string');
+    zip.remove('LIBRARY/乙/背面.xml');
+    zip.file('LIBRARY/元件 23.xml', item.replaceAll('乙/背面', '元件 23').replaceAll('#0066CC', color).replaceAll('#E28B52', color));
+    return zip.generateAsync({ type: 'nodebuffer' });
+  };
+  const [red, blue, green] = await Promise.all([makeFla('#FF0000'), makeFla('#0000FF'), makeFla('#00FF00')]);
+  await writeFile(path.join(library, 'one.fla'), blue); await writeFile(path.join(library, 'two.fla'), red);
+  await writeFile(path.join(library, 'broken.fla'), green); await writeFile(path.join(restricted, 'hidden.fla'), red);
+  const service = inspector();
+  const { renderSvgPng } = await import('../../src/main/services/SafeImageConversionService');
+  const { decodeRgbaPng } = await import('../../src/main/services/sprite-sheet-atlas');
+  let heldRequestId: string | undefined, unblockRaster = () => {};
+  const cancelRaster = vi.fn((id: string) => {
+    if (id !== heldRequestId) return false;
+    unblockRaster(); return true;
+  });
+  const rasterize = vi.fn(async ({ svg }: { svg: string; requestId: string }) => {
+    if (/#00ff00/iu.test(svg)) throw Error('fixture native raster failure');
+    const file = path.join(dir, 'frame.svg'), output = path.join(dir, 'frame.png');
+    await writeFile(file, svg);
+    const { width, height } = await renderSvgPng(file, output, 224);
+    return { pngBytes: await readFile(output), width, height, pixelCount: width * height };
+  });
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+    const entry = service.getSession(id);
+    return entry?.sourceBytes ? { bytes: entry.sourceBytes, ...entry.ir.source } : null;
+  } }, rasterizer: { rasterize, cancel: cancelRaster, close: () => undefined } });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots), shelf = createArsenalShelf(dir);
+  const index = createDesktopLibraryDirectoryIndex(dir);
+  const decode = async (file: string, side: number) => {
+    const { width, height, data } = decodeRgbaPng(await readFile(file));
+    const result = Buffer.alloc(side * side * 4);
+    for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+      const i = (Math.floor(y * height / side) * width + Math.floor(x * width / side)) * 4, j = (y * side + x) * 4;
+      for (let k = 0; k < 3; k++) result[j + k] = Math.round(data[i + 2 - k]! * data[i + 3]! / 255);
+      result[j + 3] = data[i + 3]!;
+    }
+    return result;
+  };
+  const visual = createLibraryVisualSearch(dir, index, decode);
+  const close = await startDesktopAutomation({ ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, flaInspection: jobs, libraryShelf: shelf, libraryVisualSearch: visual });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const select = async (root: string, file: string) => (await run('library.search', { roots: [root], file, scope: 'fla-stage', search: '元件 23' })).data.candidates[0].nextCommand.params;
+    const selected = await Promise.all([select(library, 'one.fla'), select(library, 'two.fla'), select(library, 'broken.fla'), select(restricted, 'hidden.fla')]);
+    await shelf.setAgentPreview(restricted, false);
+    const result = await run('library.visual', { roots: [library, restricted], flaCandidates: selected, method: 'color-layout',
+      framing: 'full', references: [{ root: dir, relativePath: 'red.png' }] });
+    expect(result.data).toMatchObject({ method: 'color-layout', candidates: [
+      { relativePath: 'two.fla', libraryItemName: '元件 23', frameIndex: 0, sourceDigest: createHash('sha256').update(red).digest('hex') },
+      { relativePath: 'one.fla', libraryItemName: '元件 23', frameIndex: 0, sourceDigest: createHash('sha256').update(blue).digest('hex') },
+    ], unresolved: [ { candidate: { relativePath: 'broken.fla' } }, { candidate: { relativePath: 'hidden.fla' }, reason: 'AGENT_PREVIEW_OR_BUDGET_DISABLED' } ] });
+    expect(result.data.candidates[0].score).toBeGreaterThan(result.data.candidates[1].score);
+    expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(jobs.hasActiveInspection()).toBe(false);
+    const next = result.data.candidates[0].nextCommand;
+    const opened = await run(next.name, next.params);
+    const preview = await vi.waitFor(async () => {
+      const status = await run('library.inspect.status', { jobId: opened.data.jobId });
+      expect(status.data.status).toBe('completed'); return status.data;
+    }, { timeout: 10_000 });
+    expect(createHash('sha256').update(Buffer.from(preview.pngBase64, 'base64')).digest('hex')).toBe(result.data.candidates[0].previewSha256);
+    await run('library.inspect.cancel', { jobId: opened.data.jobId });
+    const render = rasterize.getMockImplementation()!;
+    const priorRasters = rasterize.mock.calls.length;
+    let reachedRaster = () => {};
+    const rasterEntered = new Promise<void>(resolve => { reachedRaster = resolve; });
+    const held = new Promise<void>(resolve => { unblockRaster = resolve; });
+    rasterize.mockImplementationOnce(async input => {
+      const result = await render(input);
+      heldRequestId = input.requestId; reachedRaster();
+      await held;
+      return result;
+    });
+    const startSpy = vi.spyOn(jobs, 'start');
+    const revokedPromise = run('library.visual', { roots: [library], flaCandidates: selected.slice(0, 2), method: 'color-layout',
+      framing: 'full', references: [{ root: dir, relativePath: 'red.png' }] });
+    try {
+      await rasterEntered;
+      const started = startSpy.mock.results.at(-1)!.value as DesktopAutomationResult;
+      const [sourcePath, sourceVersion, selection, resumeId] = startSpy.mock.calls.at(-1)!;
+      if (!started.ok || !sourceVersion || !selection || !resumeId) throw Error('Expected exact visual owner');
+      expect(jobs.cancelEphemeralSymbol(String(started.data.jobId), { sourcePath, sourceVersion, selection, resumeId: randomUUID() })).toMatchObject({
+        data: { accepted: false, status: 'retained' } });
+      expect(jobs.cancelEphemeralSymbol(String(started.data.jobId), { sourcePath, sourceVersion, resumeId, selection: { ...selection, frameIndex: 9 } })).toMatchObject({
+        data: { accepted: false, status: 'retained' } });
+      expect(cancelRaster).not.toHaveBeenCalledWith(heldRequestId);
+      await shelf.setAgentPreview(library, false);
+      const revoked = await revokedPromise;
+      expect(revoked.data.candidates).toEqual([]);
+      expect(revoked.data.unresolved).toHaveLength(2);
+      expect(JSON.stringify(revoked.data.unresolved)).not.toContain('previewSha256');
+      expect(rasterize).toHaveBeenCalledTimes(priorRasters + 1);
+      expect(cancelRaster).toHaveBeenCalledWith(heldRequestId);
+      await vi.waitFor(() => expect(jobs.hasActiveInspection()).toBe(false));
+    } finally { unblockRaster(); }
+    await shelf.setAgentPreview(library, true);
+    const unsupported = await run('library.visual', { roots: [library], flaCandidates: [selected[0]], method: 'color-layout',
+      references: [{ root: dir, relativePath: 'red.png', expectedSource: 'not-read', region: { x: 0, y: 0, width: 0.5, height: 0.5 },
+        candidateRegion: { x: 0, y: 0, width: 0.5, height: 0.5 } }] });
+    expect(unsupported.data).toMatchObject({ method: 'structure-only', candidates: [], unresolved: [{ reason: 'FLA_CANDIDATE_REGION_UNAVAILABLE' }] });
+    expect(rasterize).toHaveBeenCalledTimes(priorRasters + 1);
+  } finally { close(); index.close(); await rm(dir, { recursive: true, force: true }); }
+}, 20_000);

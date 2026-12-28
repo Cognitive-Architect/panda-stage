@@ -2149,6 +2149,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
   }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length, 'Use unique role labels.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    flaCandidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12).optional(),
     search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,
   }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.'),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),

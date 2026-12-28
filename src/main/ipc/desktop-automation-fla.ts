@@ -572,6 +572,25 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       }
       return next;
     },
+    /** Internal visual-query ownership only. Unlike an ordinary board, this
+     * caller never publishes a live job or allows adoption. It carries the
+     * exact start target and private resume ID, so it may stop its own active
+     * parse/raster when permission expires, without releasing other work. */
+    cancelEphemeralSymbol(id: string, owner: { resumeId: string; sourcePath: string; sourceVersion: string;
+      selection: SymbolSelection; previewId?: string }): DesktopAutomationResult {
+      const job = jobs.get(id), current = job?.symbol;
+      if (!job || !current) return missing();
+      const { code, libraryItemName, archiveEntry, sourceTimelineIndex, frameIndex } = current;
+      const same = owner.selection;
+      if (job.resume?.id !== owner.resumeId || job.sourcePath !== owner.sourcePath || job.expectedSourceVersion !== owner.sourceVersion ||
+          !isDeepStrictEqual(job.resume.selection, same) || code !== same.code || libraryItemName !== same.libraryItemName ||
+          archiveEntry !== same.archiveEntry || sourceTimelineIndex !== same.sourceTimelineIndex || frameIndex !== same.frameIndex ||
+          (owner.previewId !== undefined && current.previewId !== owner.previewId) || hasOtherSymbolWork(job, current))
+        return ok({ jobId: id, status: 'retained', accepted: false });
+      if (!job.cancelled) release(job);
+      job.cancelled = true;
+      return ok({ jobId: id, status: 'cancelled', accepted: true });
+    },
     cancelSymbol(id: string, board?: { resumeId: string; sourceVersion: string; previewId?: string }): DesktopAutomationResult {
       const job = jobs.get(id);
       if (!job?.symbol) return missing();
