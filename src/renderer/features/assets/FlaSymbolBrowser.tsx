@@ -140,11 +140,20 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     try {
       const page = await invoke(request);
       if (id !== generation.current || page?.kind !== 'pictures') return;
+      // Scores from different methods or installed model identities are not
+      // comparable. Keep the previous choices visible and ask for a new search.
+      if (request.fileOffset && gallery && (gallery.method !== page.method ||
+          gallery.modelVersion !== page.modelVersion || gallery.textModelVersion !== page.textModelVersion)) {
+        setGallery({ ...gallery, next: null });
+        setError('查找方式或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
+        return;
+      }
       setGallery(previous => {
         if (!previous || !request.fileOffset) return { ...page, aspect: request.aspect };
         const files = new Map([...previous.items, ...page.items].map(row => [pictureKey(row), row]));
         const items = [...files.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-        return { ...page, items, aspect: request.aspect, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
+        return { ...page, items, limitations: [...new Set([...(previous.limitations ?? []), ...(page.limitations ?? [])])],
+          aspect: request.aspect, scanned: previous.scanned + page.scanned, skipped: previous.skipped + page.skipped };
       });
     } catch (e) { failed(e, id); }
     finally { finish(id); }

@@ -52,6 +52,8 @@ const Pictures = z.object({
     related: Related.optional(),
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
+  modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
+  limitations: z.array(z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE'])).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
   scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
     unavailableDirectories: z.int() }).optional(),
@@ -65,7 +67,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
       references: reference ? [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
     : await visual.browse(directory, fileOffset, signal);
-  const { candidates, method, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const { candidates, method, modelVersion, textModelVersion, limitations, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
   const items = [];
   for (const { root, ...candidate } of candidates) {
     signal.throwIfAborted();
@@ -73,7 +75,9 @@ async function findPictures(visual: PictureServices['visual'], directory: string
     const related = candidate.related ?? await visual.related({ root, relativePath: candidate.relativePath });
     items.push({ ...candidate, related: related.map(x => x.nextCommand.params.file) });
   }
-  return { kind: 'pictures', method: method ?? 'browse', items, scanned: scan?.filesScanned ?? items.length,
+  return { kind: 'pictures', method: method ?? 'browse',
+    ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
+    items, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
 }

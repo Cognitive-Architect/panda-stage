@@ -11,7 +11,7 @@ import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
 import { matchesSelectedSource } from '../services/selected-source-version';
-import { createLibraryEncoder, rankVisualMatch, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
+import { createLibraryEncoder, rankVisualMatch, VisualInferenceError, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
 import type { ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 import { createVisualCache } from '../services/library-visual-cache';
 import { libraryPictureCover, type LibraryVideoReader, isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
@@ -85,13 +85,15 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   const inspect = new MediaInspectionService();
   const hashes = new HashService();
 
-  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal) {
+  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal, pin?: (version: string) => void) {
     if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
     const item = await resolveLibrarySource(ref, false, hashes, signal);
     if (item.reason || (item.kind !== 'image' && item.kind !== 'video') || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
     const { source, sourceVersion } = item;
+    pin?.(sourceVersion);
     signal.throwIfAborted();
-    const entry = cache.entry(source, sourceVersion, encoder.method, framing, ref.region);
+    const method = encoder.modelVersion ? encoder.method + ':' + encoder.modelVersion : encoder.method;
+    const entry = cache.entry(source, sourceVersion, method, framing, ref.region);
     const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
     if (stored) return { feature: stored, sourceVersion, reused: true };
     if (item.before.size > 64n * 1024n * 1024n) throw Error('IMAGE_TOO_LARGE');
@@ -142,87 +144,133 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
     const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose');
     const encoder = await (command.method === 'color-layout' || layoutOnly ? basic : model).acquire(!!text);
-    const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
-    const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
-    const layoutFor = async (ref: Reference, version: string) => {
-      if (!extra) return;
-      return feature({ ...ref, expectedSource: version }, extra, framing, signal);
-    };
-    const terms: VisualTerm[] = [];
-    const evidence: object[] = [], limitations: string[] = [];
-    if (text && encoder.text) {
-      try {
-        terms.push({ feature: await encoder.text(text), weight: 1 });
-        evidence.push({ kind: 'text' });
-      } catch { limitations.push('TEXT_MODEL_FAILED'); }
-    } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
-    if (pixels) {
-      signal.throwIfAborted();
-      const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
-      terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
-      evidence.push({ kind: 'frame', aspect: frameAspect });
-    }
-    if (!terms.length && !references.some(ref => !ref.avoid)) {
-      if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
-      const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
-        extensions: [...extensions], search: text, pathFilter: command.search,
-        limit: command.limit, offset: command.fileOffset }, signal, index);
-      if (!result.ok) return result;
-      return { ok: true, data: { ...result.data, method: 'filename', limitations, visualCoverage: 0,
-        nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
-    }
-    for (const [i, reference] of references.entries()) {
-      try {
-        if (mayPreview && !mayPreview(path.resolve(await openLibraryRoot(reference.root), reference.relativePath))) {
-          return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
-        }
-        const result = await feature(reference, encoder, framing, signal);
-        const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
-        terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
-        evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
-          avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
-      } catch {
-        signal.throwIfAborted();
-        return { ok: false, code: 'INVALID_REQUEST', message: 'Reference ' + (i + 1) + ' is unavailable or changed.' };
-      }
-    }
-
+    // A failed model invalidates the ranking, not the image. Re-run the same
+    // bounded query with basic features. Admission is charged once per path and
+    // every source already observed is pinned to its first-attempt version.
+    const admitted = new Map<string, string | undefined>();
+    const denied = new Set<string>(), unreadable = new Set<string>();
+    const referencePins = new Map<number, string>();
     const fileOffset = command.fileOffset ?? 0;
-    const scan = { fileOffset, restrictedDirectories: 0, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
-      nextFileOffset: null as number | null };
-    const best: RankedImage[] = [], limit = command.limit ?? 12;
-    const query = fold(command.search?.trim() ?? '');
-    const roots = new Set<string>();
-    let skipped = 0;
-    async function* images(root: string, prefix: string): AsyncGenerator<string> {
-      signal.throwIfAborted();
-      if (mayPreview && !mayPreview(path.join(root, prefix))) { scan.restrictedDirectories++; return; }
-      const rows = await index.read(root, path.join(root, prefix)).catch(() => { scan.unavailableDirectories++; return []; });
-      for (const item of rows) {
-        const file = prefix ? prefix + '/' + item.name : item.name;
-        if (item.directory) yield* images(root, file);
-        else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(file) && fold(file).includes(query)) yield file;
+    const directories = { restrictedDirectories: 0, unavailableDirectories: 0 };
+    const visited: Array<{ root: string; relativePath: string }> = [];
+    const sourceWalk = sources();
+    async function* sources() {
+      const query = fold(command.search?.trim() ?? '');
+      const roots = new Set<string>();
+      let skipped = 0;
+      async function* images(root: string, prefix: string): AsyncGenerator<string> {
+        signal.throwIfAborted();
+        if (mayPreview && !mayPreview(path.join(root, prefix))) { directories.restrictedDirectories++; return; }
+        const rows = await index.read(root, path.join(root, prefix)).catch(() => { directories.unavailableDirectories++; return []; });
+        for (const item of rows) {
+          const file = prefix ? prefix + '/' + item.name : item.name;
+          if (item.directory) yield* images(root, file);
+          else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(file) && fold(file).includes(query)) yield file;
+        }
+      }
+      for (const requested of command.roots) {
+        const root = await openLibraryRoot(requested).catch(() => undefined);
+        if (!root) { directories.unavailableDirectories++; continue; }
+        if (roots.has(root)) continue;
+        roots.add(root);
+        for await (const relativePath of images(root, '')) {
+          signal.throwIfAborted();
+          if (skipped++ >= fileOffset) yield { root, relativePath };
+        }
       }
     }
-    sources: for (const requested of command.roots) {
-      const root = await openLibraryRoot(requested).catch(() => undefined);
-      if (!root) { scan.unavailableDirectories++; continue; }
-      if (roots.has(root)) continue;
-      roots.add(root);
-      for await (const relativePath of images(root, '')) {
+    async function* window() {
+      // Keep the original ordered directory walk paused after the failed item.
+      // Replay all visited paths, including denied ones, without consuming new
+      // scope or stopping at a deadline until the original window is covered.
+      for (const source of visited) yield { source, replay: true };
+      while (true) {
+        const next = await sourceWalk.next();
+        if (next.done) return;
+        yield { source: next.value, replay: false };
+      }
+    }
+    try {
+      return await attempt(encoder, false);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof VisualInferenceError) || error.kind !== 'image' || encoder.method === 'color-layout') throw error;
+      return await attempt(await basic.acquire(false), true);
+    } finally { await sourceWalk.return(undefined); }
+
+    async function attempt(encoder: VisualEncoder, fallback: boolean): Promise<DesktopAutomationResult> {
+      const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
+      const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
+      const layoutFor = async (ref: Reference, version: string) => {
+        if (!extra) return;
+        return feature({ ...ref, expectedSource: version }, extra, framing, signal);
+      };
+      const terms: VisualTerm[] = [];
+      const evidence: object[] = [], limitations: string[] = fallback ? ['IMAGE_MODEL_FAILED'] : [];
+      if (text && encoder.text) {
+        try {
+          terms.push({ feature: await encoder.text(text), weight: 1 });
+          evidence.push({ kind: 'text' });
+        } catch { signal.throwIfAborted(); limitations.push('TEXT_MODEL_FAILED'); }
+      } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
+      if (pixels) {
         signal.throwIfAborted();
-        if (skipped++ < fileOffset) continue;
-        if (scan.filesScanned >= fileLimit || (scan.filesScanned + scan.budgetSkipped > 0 && performance.now() > deadline)) {
-          scan.nextFileOffset = fileOffset + scan.filesScanned + scan.budgetSkipped;
-          break sources;
+        const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
+        terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
+        evidence.push({ kind: 'frame', aspect: frameAspect });
+      }
+      if (!terms.length && !references.some(ref => !ref.avoid)) {
+        if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
+        const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
+          extensions: [...extensions], search: text, pathFilter: command.search,
+          limit: command.limit, offset: command.fileOffset }, signal, index);
+        if (!result.ok) return result;
+        return { ok: true, data: { ...result.data, method: 'filename', limitations, visualCoverage: 0,
+          nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
+      }
+      for (const [i, reference] of references.entries()) {
+        try {
+          if (mayPreview && !mayPreview(path.resolve(await openLibraryRoot(reference.root), reference.relativePath))) {
+            return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
+          }
+          const result = await feature({ ...reference, expectedSource: referencePins.get(i) ?? reference.expectedSource },
+            encoder, framing, signal, version => referencePins.set(i, version));
+          const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
+          terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
+          evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
+            avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof VisualInferenceError) throw error;
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Reference ' + (i + 1) + ' is unavailable or changed.' };
         }
-        if (access && !access.takeVisual(path.join(root, relativePath))) {
+      }
+
+      const scan = { fileOffset, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0,
+        nextFileOffset: null as number | null };
+      const best: RankedImage[] = [], limit = command.limit ?? 12;
+      for await (const { source, replay } of window()) {
+        signal.throwIfAborted();
+        const { root, relativePath } = source;
+        const file = path.join(root, relativePath);
+        const wasAdmitted = admitted.has(file);
+        if (!replay && (scan.filesScanned >= fileLimit || admitted.size >= fileLimit ||
+          (visited.length > 0 && performance.now() > deadline))) {
+          scan.nextFileOffset = fileOffset + visited.length;
+          break;
+        }
+        if (!replay) visited.push(source);
+        if (denied.has(file) || (mayPreview && !mayPreview(file)) || (!wasAdmitted && access && !access.takeVisual(file))) {
+          denied.add(file);
           scan.budgetSkipped++;
           continue;
         }
+        if (!wasAdmitted) admitted.set(file, undefined);
         scan.filesScanned++;
+        if (unreadable.has(file)) { scan.unreadable++; continue; }
         try {
-          const result = await feature({ root, relativePath }, encoder, framing, signal);
+          const result = await feature({ root, relativePath, expectedSource: admitted.get(file) }, encoder, framing, signal,
+            version => admitted.set(file, version));
           const layout = extra ? await layoutFor({ root, relativePath }, result.sourceVersion) : undefined;
           if (result.reused && (!layout || layout.reused)) scan.reusedFiles++;
           const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature);
@@ -230,29 +278,34 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank });
           best.sort((a, b) => b.score - a.score);
           if (best.length > limit) best.pop();
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof VisualInferenceError) throw error;
+          unreadable.add(file);
           scan.unreadable++;
         }
       }
-    }
-    const candidates = [];
-    for (const row of best) {
+      const candidates = [];
+      for (const row of best) {
+        signal.throwIfAborted();
+        if (mayPreview && !mayPreview(path.join(row.root, row.relativePath))) continue;
+        candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
+          name: 'library.preview', params: { candidates: [
+            { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
+          ] },
+        } });
+      }
+      await index.flush();
       signal.throwIfAborted();
-      if (mayPreview && !mayPreview(path.join(row.root, row.relativePath))) continue;
-      candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
-        name: 'library.preview', params: { candidates: [
-          { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
-        ] },
-      } });
+      const budget = { fileLimit, remainingFiles: fileLimit - Math.max(admitted.size, scan.filesScanned),
+        stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
+          : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+      return { ok: true, data: { candidates, scan: { ...scan, ...directories }, budget, evidence, method: encoder.method, framing, limitations,
+        ...(encoder.modelVersion ? { modelVersion: encoder.modelVersion } : {}),
+        ...(encoder.textModelVersion && evidence.some(row => 'kind' in row && row.kind === 'text')
+          ? { textModelVersion: encoder.textModelVersion } : {}),
+        elapsedMs: Math.round(performance.now() - started) } };
     }
-    await index.flush();
-    signal.throwIfAborted();
-    const budget = { fileLimit, remainingFiles: fileLimit - scan.filesScanned,
-      stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
-        : scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
-    return { ok: true, data: { candidates, scan, budget, evidence, method: encoder.method, framing, limitations,
-      elapsedMs: Math.round(performance.now() - started) } };
   }
 
   async function browse(root: string, fileOffset: number | undefined, signal: AbortSignal) {

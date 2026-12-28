@@ -2,9 +2,11 @@
 
 ## 可选的中文模型
 
-基础检索可离线使用。需要中文看图时，在 Windows 终端中运行 `./scripts/install-arsenal-vision.ps1`。此命令由用户主动运行，约下载 719 MiB，目标为 `%APPDATA%\Panda Stage Arsenal\models\chinese-clip-vit-b-16`。其他开发或安装目录可用 `-Destination` 指向相应用户数据目录下的同一子目录。已有离线包时用 `-FromDirectory` 指向含有 visual.onnx、text.onnx、vocab.txt 的文件夹，安装过程也不会联网。脚本核对这三份下载的校验值，遇到不同版本会停止，保留原文件。
+基础检索可离线使用。需要中文看图时，在 Windows 终端中运行 `./scripts/install-arsenal-vision.ps1`。此命令由用户主动运行，约下载 719 MiB，目标为 `%APPDATA%\Panda Stage Arsenal\models\chinese-clip-vit-b-16`。其他开发或安装目录可用 `-Destination` 指向相应用户数据目录下的同一子目录。已有离线包时用 `-FromDirectory` 指向含有 visual.onnx、text.onnx、vocab.txt 的文件夹，安装过程也不会联网。脚本核对这三份文件的校验值，遇到不同版本会停止，保留原文件。安装中断后可用同一参数重跑，已核对通过的整件不用重传，未完成的单件从头补做。当前只支持下列固定模型版本，不自动替换不同版本。
 
-程序按需在 CPU 上运行已安装的 ONNX Runtime，空闲约两分钟卸载模型。图片和检索词均留在本机。关闭应用后移走上述目录里的三份模型文件即可停用。未安装、文件不完整或本机推理不可用时仍可按名称和参考图的配色布局找素材。没有文本模型时会注明限制。
+程序按需在 CPU 上运行已安装的 ONNX Runtime，空闲约两分钟卸载模型。图片和检索词均留在本机。关闭应用后移走上述目录里的三份模型文件即可停用。未安装、文件不完整或本机推理不可用时仍可按名称和参考图的配色布局找素材。没有文本模型时会注明限制。图像模型推理失败时，整段结果改用基础配色布局（IMAGE_MODEL_FAILED），不会混排模型分数、重复扣减同一素材的视觉额度；回退时先补完原检索窗口（包括不可读取或额度不足的路径），再按原截止时间继续未查部分，续查不会跳回已扣减的路径。只有文字时回退文件名查找。桌面结果会注明实际方法和回退原因。
+
+用 `capabilities`（`prefix: "library"`）查看 `library.visual`：`files-present` 仅表示文件尺寸符合预期，`loaded` 表示对应推理会话已加载；`load` 另记加载成功、失败或尚未尝试；`inference` 中的 `passed / failed / not-tested` 才表示当前文件版本的最近推理证据。返回各文件预期和实际字节、支持的安装版本、设备（当前 CPU）及磁盘占用；运行时内存未单独测量，返回 null。支持的安装版本不代表程序再次认证了文件字节，安装脚本另行校验 SHA256。正常换版/移走文件后，下次检索不会继续使用旧模型会话。视觉检索回执带实际使用的模型文件元数据版本，不会将旧版特征作为新版特征命中；按需重建，无需删除选集、人工修正或原件。桌面结果标题悬停可见模型版本；继续翻页时如模型或算法已变化，保留旧结果并提示从头搜索，不混排分数。
 
 - [Chinese-CLIP ViT-B/16](https://github.com/OFA-Sys/Chinese-CLIP) 的 [ONNX 转换版](https://huggingface.co/i-dj/chinese-clip-onnx/tree/18ab3f78a52163f81ecdb700f2d26eb3a01b3b7b/chinese-clip-vit-b-16) 标注 MIT，由用户另行获取，安装包及源码仓库均不含权重。
 - 文本输入按原项目的 [BERT 分词方式](https://github.com/OFA-Sys/Chinese-CLIP/blob/master/cn_clip/clip/bert_tokenizer.py) 实现，取前 50 个内容词片。建议使用简短、具体的视觉描述。
