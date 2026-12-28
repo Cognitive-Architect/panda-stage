@@ -1,3 +1,4 @@
+import { propCopyOutsideFrame } from '../../src/domain/services/prop-contact-visuals';
 import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -744,7 +745,7 @@ it('preserves the already supported direct same-size source replacement on a nat
 });
 
 
-it.each(['regular','depth','grip'] as const)('keeps the attached actor action intersection and direct swap with %s evidence', condition => {
+it.each(['regular','depth','grip','visibility','opacity','hidden','offscreen','registered-offscreen','registered-offset-outside','owner-transparent'] as const)('keeps the attached actor action intersection and direct swap with %s evidence', condition => {
   const fixture = appearanceTurnFixture();
   const base = fixture.project;
   const shot = base.shots[0]!;
@@ -765,10 +766,20 @@ it.each(['regular','depth','grip'] as const)('keeps the attached actor action in
         property:'transform.rotationDeg',keys:[{timeMs:0,value:0,interpolationToNext:'linear'},
           {timeMs:250,value:1,interpolationToNext:'linear'}]}],
     }]}:row),
-    shots:base.shots.map(row=>row.id===shot.id?{...row,layers:row.layers.map(layer=>layer.id!==held.id?layer:
-        condition==='depth'?{...layer,depthKeys:[{timeMs:0,value:50,interpolationToNext:'linear'},{timeMs:500,value:75,interpolationToNext:'linear'}]}:
+    shots:base.shots.map(row=>row.id===shot.id?{...row,layers:row.layers.map(layer=>layer.id===actor.id&&(condition==='offscreen'||condition==='registered-offscreen')
+      ? {...layer,x:20000} : layer.id===actor.id&&condition==='owner-transparent'
+      ? {...layer,opacity:0} : layer.id!==held.id?layer:
+        condition==='registered-offscreen'||condition==='registered-offset-outside'?{...layer,source:{...layer.source,artworkRegistration:condition==='registered-offscreen'
+          ? {x:-original.width/2,y:-original.height/2,scale:1,rotationDeg:0}
+          : {x:20000,y:0,scale:1.5,rotationDeg:45}}}:condition==='depth'?{...layer,depthKeys:[{timeMs:0,value:50,interpolationToNext:'linear'},{timeMs:500,value:75,interpolationToNext:'linear'}]}:
           condition==='grip'?{...layer,contactMarks:layer.contactMarks!.map(mark=>({...mark,start:{x:original.width+100,y:0}}))}:layer),
-      timelineEvents:[...row.timelineEvents,{
+      timelineEvents:[...row.timelineEvents,
+        ...(condition==='visibility'||condition==='hidden'?[[0,false],[292,condition==='visibility'],[417,false]].map(([ms,value])=>({
+          type:'visibility',id:randomUUID(),layerId:held.id,startMs:ms,endMs:ms,visible:value,switchClock:'frame',
+        })):condition==='opacity'?[{type:'opacity',id:randomUUID(),layerId:held.id,startMs:0,endMs:0,from:0,to:0},
+          {type:'opacity',id:randomUUID(),layerId:held.id,startMs:292,endMs:333,from:0,to:1},
+          {type:'opacity',id:randomUUID(),layerId:held.id,startMs:375,endMs:417,from:1,to:0}]:[]),
+        {
       type:'character-action',id:randomUUID(),layerId:actor.id,actionId,startMs:250,endMs:500,
     }]}:row),
   });
@@ -779,13 +790,34 @@ it.each(['regular','depth','grip'] as const)('keeps the attached actor action in
     expect.objectContaining({label:expect.stringContaining('动作尾'),timeMs:458}),
   ])});
   expect(plan.rows.find(row=>row.layerId===held.id)?.blocked).toBeUndefined();
-  expect(plan.rows.find(row=>row.layerId===held.id)?.reviewNotice).toEqual(condition==='regular'?undefined:expect.stringContaining('需人工核对'));
-  if(condition !== 'regular') {
+  const row = plan.rows.find(row=>row.layerId===held.id)!;
+  const visibleAt = (time: number) => evaluateShotAtTime(staged.shots[0]!,time,staged).layers.some(
+    layer=>layer.id===held.id && layer.visible && layer.opacity>0);
+  if (condition==='visibility'||condition==='opacity') {
+    expect(visibleAt(333)).toBe(true);
+    expect([0,250,458,2958].some(visibleAt)).toBe(false);
+    expect(row.reviewFrames?.some(frame=>frame.timeMs>=250&&frame.timeMs<500&&visibleAt(frame.timeMs))).toBe(true);
+  }
+  if(condition==='hidden'||condition==='offscreen'||condition==='registered-offscreen'||condition==='registered-offset-outside'||condition==='owner-transparent') {
+    if(condition==='hidden') expect(row.reviewFrames?.some(frame=>visibleAt(frame.timeMs))).toBe(false);
+    if(condition==='offscreen'||condition==='registered-offscreen'||condition==='registered-offset-outside') {
+      const evaluated = evaluateShotAtTime(staged.shots[0]!,333,staged).layers.find(layer=>layer.id===held.id)!;
+      expect(evaluated.visible).toBe(true);
+      expect(propCopyOutsideFrame(staged,staged.shots[0]!,333,evaluated)).toBe(true);
+    }
+    if(condition==='owner-transparent') {
+      const evaluated = evaluateShotAtTime(staged.shots[0]!,333,staged).layers.find(layer=>layer.id===actor.id)!;
+      expect(evaluated.opacity).toBe(0);
+    }
+    expect(row.reviewNotice).toContain('未找到可核对的道具可见画格');
+  }
+  expect(row.reviewNotice).toEqual(condition==='regular'||condition==='visibility'||condition==='opacity'?undefined:expect.stringContaining('需人工核对'));
+  if(condition === 'depth'||condition==='grip') {
     const calibrated = planShotArtworkReturn(staged,{...input,calibration:{original:[{x:0,y:0},{x:1,y:0}],replacement:[{x:0,y:0},{x:1,y:0}]}});
     expect(calibrated.rows.find(row=>row.layerId===held.id)?.blocked).toBeTruthy();
   }
   const oldProp = staged.shots[0]!.layers.find(row=>row.id===held.id)!;
-  expect(plan.project.shots[0]!.layers.find(row=>row.id===held.id)).toEqual({...oldProp,source:{kind:'asset',assetId:replacementId}});
+  expect(plan.project.shots[0]!.layers.find(row=>row.id===held.id)).toEqual({...oldProp,source:{...oldProp.source,assetId:replacementId}});
   for(const time of [0,250,458]) {
     const before=evaluateShotAtTime(staged.shots[0]!,time,staged).layers;
     const after=evaluateShotAtTime(plan.project.shots[0]!,time,plan.project).layers;

@@ -7,9 +7,10 @@ import { readHandoffTiming } from './PropHandoffService';
 import { ArtworkCalibrationSchema, ArtworkRegistrationSchema, type ArtworkCalibration, type ArtworkRegistration } from '../models/artworkRegistration';
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type CharacterPart } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
+import { isDrawableStageLayer } from '../selectors/coverageMaskGeometry';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
-import { hasVisibleMappedPalm } from './prop-contact-visuals';
+import { hasVisibleMappedPalm, propCopyOutsideFrame } from './prop-contact-visuals';
 import type { Layer, Shot } from '../models';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { scanAssetReferences } from '../validators/referenceScanner';
@@ -150,12 +151,16 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
     // overlapping it, never unrelated actors or unrelated dialogue.
     add(label + '（挂接起）', first);
     add(label + '（挂接尾）', last);
+    const actionRanges: Array<{ start: number; end: number }> = [];
     for (const event of shot.timelineEvents) {
       if (event.layerId !== owner.id || event.type !== 'character-action' ||
           event.startMs >= end || event.endMs <= start) continue;
       const from = firstExportFrameTimeAtOrAfter(Math.max(start, event.startMs), project.fps);
       const to = exportFrameTimeMs(exportFrameIndexAtOrAfter(Math.min(end, event.endMs), project.fps) - 1, project.fps);
-      if (from <= to) { add(label + '（动作起）', from); add(label + '（动作尾）', to); }
+      if (from <= to) {
+        add(label + '（动作起）', from); add(label + '（动作尾）', to);
+        actionRanges.push({ start: Math.max(start, event.startMs), end: Math.min(end, event.endMs) });
+      }
     }
     // No owner rewrites or fallback grip: use the same hand mapping and visible
     // palm proof as native contact authoring. A locked owner is read-only here.
@@ -164,23 +169,63 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
       issues.add('挂接部件尚不能核实为手部');
       continue;
     }
-    for (const ms of [first, last]) {
-      const verify = () => {
-        const samples = evaluateShotAtTime(shot, ms, project).layers;
-        const held = samples.find(row => row.id === layer.id);
-        const performer = samples.find(row => row.id === owner.id);
-        return !!held && !held.parentAttachmentFallback && !held.parentSpaceUnavailable && !!performer &&
+    const samples = new Map<number, { verified: boolean; visible: boolean }>();
+    const sample = (ms: number) => {
+      const previous = samples.get(ms);
+      if (previous) return previous;
+      let result = { verified: false, visible: false };
+      try {
+        const evaluated = evaluateShotAtTime(shot, ms, project).layers;
+        const held = evaluated.find(row => row.id === layer.id);
+        const performer = evaluated.find(row => row.id === owner.id);
+        // Use the formal projected artwork rectangle (including registration)
+        // only for definite outside exclusion, never as pixel-visibility proof.
+        const outside = !!held && propCopyOutsideFrame(project, shot, ms, held);
+        const visible = !!held && held.visible && held.opacity > 0 && !held.control &&
+          isDrawableStageLayer(held) && !outside && !!performer && performer.visible &&
+          performer.opacity > 0 && !performer.control && isDrawableStageLayer(performer);
+        result = { visible, verified: !!held && !held.parentAttachmentFallback && !held.parentSpaceUnavailable && !!performer &&
           (held.effectiveDepth ?? 0) === (performer.effectiveDepth ?? 0) &&
           (!held.visible || held.opacity <= 0 || (performer.visible && !!hand.partId &&
-            hasVisibleMappedPalm(project, shot, performer, hand.partId, ms)));
-      };
-      let verified = false;
-      try { verified = verify(); }
-      catch (error) { if (enforceCalibration) throw error; }
-      if (!verified) {
+            hasVisibleMappedPalm(project, shot, performer, hand.partId, ms))) };
+      } catch (error) { if (enforceCalibration) throw error; }
+      samples.set(ms, result);
+      return result;
+    };
+    for (const ms of [first, last]) {
+      if (!sample(ms).verified) {
         if (enforceCalibration) return { frames: [], blocked: '原握持在该动作区间无法核对，请保留原道具。' };
         issues.add('原握持在该动作区间尚不能核实');
       }
+    }
+    // A hidden prop's two endpoints are not a usable visual comparison.
+    // Keep existing review locations; look for a visible native sample within
+    // each affected action (or attachment when there is no action). Split the
+    // candidate interval at authored visibility/opacity changes rather than
+    // walking arbitrarily long shots frame by frame.
+    const appearanceBoundaries = shot.timelineEvents.flatMap(event =>
+      (event.layerId === layer.id || event.layerId === owner.id) &&
+      (event.type === 'visibility' || event.type === 'opacity') ? [event.startMs, event.endMs] : []);
+    for (const range of actionRanges.length ? actionRanges : [{ start, end }]) {
+      const usable = (ms: number) => {
+        if (ms < range.start || ms >= range.end) return false;
+        const observed = sample(ms);
+        return observed.visible && observed.verified;
+      };
+      if (frames.some(frame => usable(frame.timeMs))) continue;
+      const cuts = [...new Set([range.start, range.end, ...appearanceBoundaries.filter(ms =>
+        ms > range.start && ms < range.end)])].sort((a, b) => a - b);
+      const candidates = cuts.slice(0, -1).flatMap((from, i) => {
+        const to = cuts[i + 1]!;
+        const startFrame = firstExportFrameTimeAtOrAfter(from, project.fps);
+        const endFrame = exportFrameTimeMs(exportFrameIndexAtOrAfter(to, project.fps) - 1, project.fps);
+        if (startFrame >= to || endFrame < startFrame) return [];
+        return [firstExportFrameTimeAtOrAfter((from + to) / 2, project.fps), startFrame, endFrame]
+          .filter(ms => ms >= from && ms < to);
+      });
+      const visibleFrame = [...new Set(candidates)].find(usable);
+      if (visibleFrame !== undefined) add(label + '（可见对照）', visibleFrame);
+      else issues.add('未找到可核对的道具可见画格');
     }
   }
   return { frames: frames.sort((a, b) => a.timeMs - b.timeMs),

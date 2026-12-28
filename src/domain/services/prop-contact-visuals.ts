@@ -1,4 +1,4 @@
-import { affineRectViewportRelation, multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { affineRectViewportRelation, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { isSpatialLayerEffect } from '../layer-effect-stack';
 import { evaluatedLayerWorldMatrix, layerPoseMatrix } from '../layer-parent-space';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
@@ -29,6 +29,21 @@ export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: numbe
     (legacy && (legacy.blur > 0 || legacy.glow.radius > 0 || legacy.outline.radius > 0 || legacy.feather > 0)) ||
     row.effectStack?.some(isSpatialLayerEffect) ||
     row.adjustments?.some(pass => pass.effects.some(isSpatialLayerEffect))) return false;
+  let rect = { x: -asset.width / 2, y: -asset.height / 2, width: asset.width, height: asset.height };
+  let imageTransform: AffineMatrix2D | undefined;
+  if (layer.source.artworkRegistration) {
+    // Registered artwork is drawn in source-pixel space with the exact
+    // affine from the native visual selector, not an ordinary centered box.
+    try {
+      const { parts } = resolveLayerVisualParts(project, shot, row, timeMs, undefined,
+        { collectCandidates: false, omitTemporalEffects: true });
+      const part = parts[0];
+      if (parts.length !== 1 || !part?.imageTransform || part.assetId !== asset.id ||
+          part.rotationDeg !== 0 || part.flipX) return false;
+      rect = part.localRect;
+      imageTransform = part.imageTransform;
+    } catch { return false; } // Unknown bounds must not exclude a prop.
+  }
   const cameraTime = outputFrame && (shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid')
     ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs;
   // Without an authored mode, the genuine export setting can request either
@@ -46,7 +61,7 @@ export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: numbe
       ty: matrix.ty - matrix.b * projection.offsetX - matrix.d * projection.offsetY,
     }, world);
     // Preserve the original one-pixel margin and conservative unknown behavior.
-    return affineRectViewportRelation(projected,{x:-asset.width/2,y:-asset.height/2,width:asset.width,height:asset.height},
+    return affineRectViewportRelation(imageTransform ? multiplyAffineMatrices(projected, imageTransform) : projected, rect,
       project.width,project.height,1)==='outside';
   });
 }
