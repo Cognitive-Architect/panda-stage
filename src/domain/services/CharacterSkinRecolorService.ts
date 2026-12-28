@@ -4,11 +4,20 @@ import type { ImageAsset } from '../models/asset';
 import type { Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, effectiveRigGeometry, resolveActiveSkinIdAtTime } from '../selectors/layerCharacterAppearance';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
 import type { GenesisVisualEdit } from '../../shared/genesis-visual-api';
 import { assertRecolorSource, inheritRecoloredImageEvidence } from './PartSourceEvidenceService';
 import { assignCharacterSkinToTargets, upsertCharacterSkin } from './CharacterSkinAndMigrationService';
 
 export type SkinRecolorEdit = Extract<GenesisVisualEdit, { kind: 'skin-recolor' }>;
+
+// Keep persisted UI choices and Main's exact attempt identity in agreement.
+export function canonicalSkinTrialEdit(edit: SkinRecolorEdit) {
+  return { ...edit, parts: [...edit.parts].sort((a,b)=>a.partId.localeCompare(b.partId)),
+    applyTo: edit.applyTo && [...edit.applyTo].sort((a,b)=>(a.shotId+a.layerId).localeCompare(b.shotId+b.layerId)) };
+}
+
+export const skinTrialEditKey = (edit: SkinRecolorEdit) => stableReceiptJson(canonicalSkinTrialEdit(edit));
 
 export function skinRecolorScope(project: Project, shotId: string, layerId: string, sourceSkinId: string | null) {
   const shot = project.shots.find(row => row.id === shotId);

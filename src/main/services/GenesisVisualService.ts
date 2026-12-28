@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { genesisVisualNames, genesisVisualUsage, planGenesisVisual } from '../../domain/services/GenesisVisualService';
-import { resolveSkinColorReference, resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
+import { canonicalSkinTrialEdit, skinTrialEditKey, resolveSkinColorReference, resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
 import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
 import { createRepairBudgetStore, RepairRequestIdentityConflict } from '../ipc/desktop-automation-repair-budget';
 import { applyExpressionTone, resolveExpressionTone } from '../../domain/services/ExpressionToneService';
@@ -75,12 +75,11 @@ export class GenesisVisualService {
   }
 
   private trialIdentity(request: GenesisVisualPlanRequest, edit: Extract<GenesisVisualPlanRequest['edit'], {kind: 'skin-recolor'}>) {
-    const canonicalEdit = { ...edit, parts: [...edit.parts].sort((a,b)=>a.partId.localeCompare(b.partId)),
-      applyTo: edit.applyTo && [...edit.applyTo].sort((a,b)=>(a.shotId+a.layerId).localeCompare(b.shotId+b.layerId)) };
+    const canonicalEdit = canonicalSkinTrialEdit(edit);
     const requestFingerprint = createHash('sha256').update(stableReceiptJson({ project: request.project, edit: canonicalEdit })).digest('hex');
     // Bind a logical trial to the batch + exact edit; the durable store must
     // reject a changed project fingerprint rather than admit it as new work.
-    const attemptHash = createHash('sha256').update(stableReceiptJson(canonicalEdit)).digest('hex');
+    const attemptHash = createHash('sha256').update(skinTrialEditKey(edit)).digest('hex');
     const attemptId = attemptHash.slice(0,8)+'-'+attemptHash.slice(8,12)+'-4'+attemptHash.slice(13,16)+'-8'+attemptHash.slice(17,20)+'-'+attemptHash.slice(20,32);
     const identity = { attemptId, requestFingerprint };
     return identity;
@@ -115,7 +114,8 @@ export class GenesisVisualService {
         this.exactTrialScope(request);
       };
       const identity = this.trialIdentity(request, edit);
-      const receipt = async () => { const { consumed, known } = await store.read(directory); return { limit: 3 as const, consumed, known }; };
+      const minimumConsumed = request.localTrialContext?.minimumConsumed ?? 0;
+      const receipt = async () => { const { consumed, known } = await store.readSkinTrial(directory, minimumConsumed); return { limit: 3 as const, consumed, known }; };
       const uncertain = async (error: unknown): Promise<GenesisVisualPlanResponse> => ({
         ok: false, message: `原候选待核对，保留原额度，未再次执行：${error instanceof Error ? error.message : '素材或工程不可用'}`,
         uncertain: true, localTrialBudget: await receipt().catch(() => undefined),
@@ -138,12 +138,15 @@ export class GenesisVisualService {
         try { existing = await store.lookupSkinTrial(directory, identity); }
         catch (error) {
           if (!(error instanceof RepairRequestIdentityConflict)) return uncertain(error);
-          return { ok: false, message: '该次试装对应的工程版本已变化，旧额度仍保留，未再次执行；请明确选择新的候选。', localTrialBudget: await receipt(), localTrialVersionConflict: true };
+          return { ok: false, message: '该次试装对应的工程版本已变化，旧额度仍保留，未再次执行；请明确选择新的候选。', localTrialBudget: await receipt().catch(() => undefined), localTrialVersionConflict: true };
         }
         if (!existing) return undefined;
-        if (existing.outcome !== 'candidate' || !existing.candidateId)
-          return { ok: false, message: '该次试装已计数，尚无可核对的成功候选；未再次执行。',
-            localTrialBudget: await receipt(), ...(existing.outcome === 'unknown' && { uncertain: true }) };
+        if (existing.outcome !== 'candidate' || !existing.candidateId) {
+          try {
+            return { ok: false, message: '该次试装已计数，尚无可核对的成功候选；未再次执行。',
+              localTrialBudget: await receipt(), ...(existing.outcome === 'unknown' && { uncertain: true }) };
+          } catch (error) { return uncertain(error); }
+        }
         const token = existing.candidateId;
         try {
           this.assertTrialRights(this.exactTrialScope(request), edit);
@@ -176,23 +179,39 @@ export class GenesisVisualService {
       };
       const old = await retained();
       if (old) return old;
+      if (request.localTrialContext?.recoverOnly)
+        return uncertain(new Error('未找到原试装请求的确切凭证，请找回原记录。'));
+      try { await receipt(); } catch (error) { return uncertain(error); }
       this.assertTrialRights(this.exactTrialScope(request), edit);
       await verifyOwner();
       let reservation: Awaited<ReturnType<typeof store.reserveSkinTrial>>;
-      try { reservation = await store.reserveSkinTrial(directory, 3, identity); }
+      try { reservation = await store.reserveSkinTrial(directory, 3, identity, minimumConsumed); }
       catch (error) {
         if (error instanceof RepairRequestIdentityConflict) return await retained() ?? uncertain(error);
-        throw error;
+        return uncertain(error);
       }
-      if (!reservation) return await retained() ?? { ok: false, message: '该组本地试装额度已用尽，其他操作不受影响。', localTrialBudget: await receipt() };
+      if (!reservation) {
+        try { return await retained() ?? { ok: false, message: '该组本地试装额度已用尽，其他操作不受影响。', localTrialBudget: await receipt() }; }
+        catch (error) { return uncertain(error); }
+      }
+      try {
+        if (!reservation.assertAdmissionCurrent) throw new Error('试装受理凭证待核对。');
+        this.exactTrialScope(request);
+        reservation.assertAdmissionCurrent();
+      } catch (error) { return uncertain(error); }
       const result = await this.planUnbudgeted(request);
       if (result.ok) {
         try { this.assertTrialRights(this.exactTrialScope(request), edit); await verifyOwner(); }
-        catch (error) { this.plans.delete(result.token); await store.settle(directory, reservation, { outcome: 'no-candidate' }); throw error; }
+        catch (error) {
+          this.plans.delete(result.token);
+          try { await store.settle(directory, reservation, { outcome: 'no-candidate' }); }
+          catch (settlementError) { return uncertain(settlementError); }
+          throw error;
+        }
       }
       try {
         await store.settle(directory, reservation, result.ok ? { outcome: 'candidate', candidateId: result.token, candidateAt: result.project.updatedAt } : { outcome: 'no-candidate' });
-      } catch (error) { if (result.ok) this.plans.delete(result.token); throw error; }
+      } catch (error) { if (result.ok) this.plans.delete(result.token); return uncertain(error); }
       if (result.ok) {
         try {
           const pins = this.plans.get(result.token)?.trialPins;

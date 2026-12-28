@@ -72,7 +72,12 @@ export type PropExternalReview = z.infer<typeof PropExternalReviewSchema>;
 const Session = AssetImportProjectRequestSchema.extend({ openInstanceId: z.number().int().positive() });
 export const LocalTrialBudget = z.strictObject({ limit: z.literal(3), consumed: z.int().min(0).max(3), known: z.int().min(0).max(3) });
 const Failure = z.strictObject({ ok: z.literal(false), message: z.string(), uncertain: z.boolean().optional() });
-export const GenesisVisualPlanRequestSchema = Session.extend({ edit: GenesisVisualEditSchema }).strict();
+export const GenesisVisualPlanRequestSchema = Session.extend({ edit: GenesisVisualEditSchema,
+  // Recovery never admits a new attempt. The observed lower bound can only
+  // restrict admission; Main's durable records still own the actual budget.
+  localTrialContext: z.strictObject({ recoverOnly: z.boolean(), minimumConsumed: z.int().min(0).max(3) }).optional(),
+}).strict().refine(row => !row.localTrialContext || (row.edit.kind === 'skin-recolor' && !!row.edit.localTrialBatch),
+  'Trial recovery context requires a local trial batch.');
 export const GenesisVisualCommitRequestSchema = Session.extend({ token: z.uuid(), checkOnly: z.boolean().optional() }).strict();
 export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failure.extend({ localTrialBudget: LocalTrialBudget.optional(), localTrialVersionConflict: z.literal(true).optional() }), z.strictObject({
   ok: z.literal(true), localTrialBudget: LocalTrialBudget.optional(), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, skinId: z.uuid().optional(), note: z.string().optional(), externalReview: PropExternalReviewSchema.optional(),

@@ -81,10 +81,54 @@ export function createRepairBudgetStore(userData: string) {
     }
     return { outcome: 'unknown' as const };
   }
+  // Keep only immutable admission witnesses OUTSIDE the replaceable batch
+  // receipt directory. Claims and results inside remain the accounting owner;
+  // a lost/replaced directory is not an unused batch. Existing claims are
+  // witnessed on first access, without rewriting an old receipt.
+  const skinWitnessPath = (directory:string,index:number) => directory + '.' + index + '.admitted';
+  const sameClaim = (left:z.infer<typeof Slot> | null,right:z.infer<typeof Slot>) =>
+    left?.attemptId === right.attemptId && left.requestFingerprint === right.requestFingerprint;
+  async function retainSkinAdmission(directory:string,index:number,claim:z.infer<typeof Slot>) {
+    const file = skinWitnessPath(directory,index);
+    try { await insert(claim,file); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    if (!sameClaim(await readBoundedJsonFile(file,512,Slot,'Local skin trial admission witness'),claim))
+      throw new Error('原试装组的受理凭证待核对。');
+  }
+  async function verifySkinTrialClaims(directory: string) {
+    let count = 0;
+    for (const index of [1, 2, 3]) {
+      const claimPath = slot(directory, index);
+      const witnessPath = skinWitnessPath(directory,index);
+      const claim = await readBoundedJsonFile(claimPath, 512, Slot, 'Local skin trial reservation');
+      const witness = () => readBoundedJsonFile(witnessPath, 512, Slot, 'Local skin trial admission witness');
+      let saved = await witness();
+      if (claim && !saved) {
+        await retainSkinAdmission(directory,index,claim);
+        saved = await witness();
+      }
+      if (saved && (!claim || !sameClaim(saved,claim)))
+        throw new Error('原试装组凭证缺失或已替换，请找回原记录；未重新开放额度。');
+      if (claim) {
+        if (!saved) throw new Error('原试装组的受理凭证待核对。');
+        count++;
+      }
+    }
+    return count;
+  }
+  async function readSkinTrial(directory: string, minimumConsumed = 0) {
+    const admitted = await verifySkinTrialClaims(directory);
+    const status = await readCurrent(directory);
+    if (status.consumed < Math.max(admitted, minimumConsumed))
+      throw new Error('原试装组凭证不完整，请找回原记录；未重新开放额度。');
+    return status;
+  }
+
   // A missing request index does not release its numbered skin-trial claim.
   // The claim is the independently durable evidence that a logical attempt
   // was admitted; only restoration of the request can make it recoverable.
   async function lookupSkinTrial(directory: string, request: RequestIdentity) {
+    await verifySkinTrialClaims(directory);
     const indexed = await lookup(directory, request);
     if (indexed) return indexed;
     let claimed = false;
@@ -100,8 +144,8 @@ export function createRepairBudgetStore(userData: string) {
   // Only the local visual trial publication path requires a synchronous
   // witness of the three durable owner leaves after the asynchronous read.
   // Ordinary repair lookup/accounting retains its existing semantics.
-  async function lookupSkinTrialCompletion(directory: string, request: RequestIdentity) {
-    const changed = () => new Error('原候选结算凭证在核对期间已变化。');
+  async function pinSkinTrialOwner(directory: string) {
+    const changed = () => new Error('原试装组凭证在核对期间已变化。');
     const canonical = await realpath(directory);
     const owner = lstatSync(canonical, { bigint: true });
     if (!owner.isDirectory() || owner.isSymbolicLink()) throw changed();
@@ -119,7 +163,8 @@ export function createRepairBudgetStore(userData: string) {
       if (!before) return null;
       if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(maxBytes)) throw changed();
       const version = selectedSourceVersion(before);
-      const leaf = path.join(canonical, path.basename(file));
+      const parent = path.dirname(file) === directory ? canonical : path.dirname(canonical);
+      const leaf = path.join(parent, path.basename(file));
       const pin = () => matchesSelectedSourceSync(file, version, leaf);
       if (!pin()) throw changed();
       const parsed = await readBoundedJsonFile(file, maxBytes, schema, label);
@@ -127,6 +172,11 @@ export function createRepairBudgetStore(userData: string) {
       pins.push(pin);
       return parsed;
     };
+    return { read, assertCurrent };
+  }
+  async function lookupSkinTrialCompletion(directory: string, request: RequestIdentity) {
+    await verifySkinTrialClaims(directory);
+    const { read, assertCurrent } = await pinSkinTrialOwner(directory);
     const receipt = await lookup(directory, request, read);
     // Re-check every participating leaf together: an earlier request/claim
     // cannot disappear or be substituted while the later result is read.
@@ -160,8 +210,8 @@ export function createRepairBudgetStore(userData: string) {
     return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-skin-trial',
       hash([key.shotId.toLowerCase(), key.layerId.toLowerCase(), key.batchId.toLowerCase()]));
   };
-  async function reserveCurrent(directory: string, limit: number, request?: RequestIdentity, skinTrial = false) {
-    const status = await readCurrent(directory);
+  async function reserveCurrent(directory: string, limit: number, request?: RequestIdentity, skinTrial = false, minimumConsumed = 0) {
+    const status = skinTrial ? await readSkinTrial(directory, minimumConsumed) : await readCurrent(directory);
     if (status.stopped || status.consumed >= limit) return null;
     // Recheck inside the same serialized admission gate, even if a prior
     // caller lookup saw no index. A lost index must never consume another slot.
@@ -180,16 +230,29 @@ export function createRepairBudgetStore(userData: string) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
         throw error;
       }
-      return { claim, index, budget: await readCurrent(directory) };
+      if (!skinTrial) return { claim, index, budget: await readCurrent(directory) };
+      // We have just exclusively published THIS claim. Witness that known
+      // identity outside the directory, even if the directory vanished before
+      // a rescan. Never infer that the newly admitted slot did not exist.
+      await retainSkinAdmission(directory,index,claim);
+      const budget = await readSkinTrial(directory, Math.max(minimumConsumed,status.consumed+1));
+      const {read,assertCurrent} = await pinSkinTrialOwner(directory);
+      for (const file of [slot(directory,index), path.join(directory,claim.attemptId.toLowerCase()+'.request'),skinWitnessPath(directory,index)]) {
+        if (!sameClaim(await read(file,512,Slot,'Local skin trial admission'),claim))
+          throw new Error('原试装受理凭证待核对，未执行试装。');
+      }
+      assertCurrent();
+      return {claim,index,budget,assertAdmissionCurrent:assertCurrent};
     }
     return null;
   }
   return { locate, locateSkinTrial, read: (directory: string) => serialized(directory, () => readCurrent(directory)),
     lookup: (directory: string, request: RequestIdentity) => serialized(directory, () => lookup(directory, request)),
+    readSkinTrial: (directory: string, minimumConsumed = 0) => serialized(directory, () => readSkinTrial(directory, minimumConsumed)),
     lookupSkinTrialCompletion: (directory: string, request: RequestIdentity) => serialized(directory, () => lookupSkinTrialCompletion(directory, request)),
     lookupSkinTrial: (directory: string, request: RequestIdentity) => serialized(directory, () => lookupSkinTrial(directory, request)),
     reserve: (directory: string, limit: number, request?: RequestIdentity) => serialized(directory, () => reserveCurrent(directory, limit, request)),
-    reserveSkinTrial: (directory: string, limit: number, request: RequestIdentity) => serialized(directory, () => reserveCurrent(directory, limit, request, true)),
+    reserveSkinTrial: (directory: string, limit: number, request: RequestIdentity, minimumConsumed = 0) => serialized(directory, () => reserveCurrent(directory, limit, request, true, minimumConsumed)),
     settle(directory: string, reservation: LocalRepairReservation, result: Omit<z.infer<typeof Known>, 'attemptId'>) {
       return serialized(directory, async () => {
         await insert(Known.parse({ ...reservation.claim, ...result }), done(directory, reservation.index));

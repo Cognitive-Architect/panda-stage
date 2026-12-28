@@ -11,7 +11,7 @@ import { commitGenesisActor } from '../../src/main/services/GenesisActorCreation
 import { GenesisCompletionService } from '../../src/main/services/GenesisCompletionService';
 import { genesisExportSummary, listGenesisCompletion, planGenesisCompletion } from '../../src/domain/services/GenesisCompletionService';
 import { editCreativeIntent } from '../../src/domain/services/CreativeIntentService';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -1068,7 +1068,7 @@ it('uses an exact registered other sequence frame as an independent gap patch wi
   expect(editor.redo()).toBe(true);
 });
 
-it('B50 accounts exact authorized local trials, pauses at three, and adopts only the combined selection with one undo', async () => {
+async function localSkinTrialFixture() {
   const { root, editor, visual, options, projects, controller, shotId, capture, sync, createRole } = await workspace();
   await createRole();
   const actor = capture().project.characters.find(row=>row.mode==='adaptive-parts')!;
@@ -1098,6 +1098,12 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   const before=capture().project, saved=await readFile(path.join(root,'project.json'));
   const edit: Extract<GenesisVisualEdit,{kind:'skin-recolor'}> = {kind:'skin-recolor',shotId,layerId:body.layer.id,sourceSkinId:null,skinName:'甲',localTrialBatch:randomUUID(),parts:[rows[0]!]};
   const plan = (next: typeof edit) => visual.plan({...capture(),edit:next});
+  return {root,editor,visual,options,projects,controller,shotId,capture,sync,actor,body,rows,hand,before,saved,edit,plan};
+}
+
+it('B50 accounts exact authorized local trials, pauses at three, and adopts only the combined selection with one undo', async () => {
+  const {root,editor,visual,options,projects,controller,shotId,capture,sync,actor,body,rows,hand,before,saved,edit,plan}=await localSkinTrialFixture();
+
   expect(await plan({...edit,parts:[{...rows[0]!,operation:{kind:'replace',assetId:hand!.asset.id,sha256:hand!.asset.sha256!}}]}))
     .toMatchObject({ok:false,message:expect.stringContaining('工程使用许可')});
   const a=await plan(edit);
@@ -1309,4 +1315,49 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   expect(await new GenesisVisualService(options).plan({...capture(),edit:retryB}))
     .toMatchObject({ok:false,localTrialVersionConflict:true,localTrialBudget:{consumed:2,known:2}});
   expect(await plan({...retryA,skinName:'明确新组合',parts:rows})).toMatchObject({ok:true,localTrialBudget:{consumed:3,known:3}});
+});
+
+it('B50 never readmits a missing or replaced batch and restores the original count and token', async () => {
+  const {root,options,shotId,capture,body,rows,before,saved,edit,plan}=await localSkinTrialFixture();
+  const a=await plan(edit);
+  expect(a).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
+  expect(await plan({...edit,skinName:'乙',parts:[rows[1]!]})).toMatchObject({ok:true,localTrialBudget:{consumed:2,known:2}});
+  const {createRepairBudgetStore}=await import('../../src/main/ipc/desktop-automation-repair-budget');
+  const store=createRepairBudgetStore(options.userData!);
+  const directory=await store.locateSkinTrial({root,projectId:before.id,shotId,layerId:body.layer.id,batchId:edit.localTrialBatch!});
+  // A whole batch disappearing must neither admit a restored candidate nor
+  // replenish the budget for a distinct new choice. Restoration proves the
+  // original token, two settled outcomes and unchanged on-disk project.
+  const missingDirectory=directory+'.missing';
+  await rename(directory,missingDirectory);
+  try {
+    const fresh=new GenesisVisualService(options);
+    const recovery=await fresh.plan({...capture(),edit,localTrialContext:{recoverOnly:true,minimumConsumed:2}});
+    expect(recovery).toMatchObject({ok:false,uncertain:true});
+    expect(recovery.localTrialBudget).toBeUndefined();
+    expect(await fresh.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true});
+    expect(await fresh.plan({...capture(),edit:{...edit,skinName:'不能重开额度'}})).toMatchObject({ok:false,uncertain:true});
+    expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+    await expect(readdir(directory)).rejects.toMatchObject({code:'ENOENT'});
+  } finally { await rename(missingDirectory,directory); }
+  expect(await new GenesisVisualService(options).plan({...capture(),edit,localTrialContext:{recoverOnly:true,minimumConsumed:2}}))
+    .toEqual({...a,localTrialBudget:{limit:3,consumed:2,known:2}});
+  // An older client/batch without an admission witness still cannot silently
+  // treat an explicitly restored request as new, or admit below its known count.
+  const legacyBatch={...edit,localTrialBatch:randomUUID()};
+  expect(await new GenesisVisualService(options).plan({...capture(),edit:legacyBatch,localTrialContext:{recoverOnly:true,minimumConsumed:0}}))
+    .toMatchObject({ok:false,uncertain:true});
+  expect(await new GenesisVisualService(options).plan({...capture(),edit:legacyBatch,localTrialContext:{recoverOnly:false,minimumConsumed:2}}))
+    .toMatchObject({ok:false,uncertain:true});
+  // Valid but unrelated empty replacement is not a fresh batch either.
+  await rename(directory,missingDirectory);
+  await mkdir(directory);
+  try {
+    expect(await new GenesisVisualService(options).plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true});
+    expect(await readdir(directory)).toEqual([]);
+  } finally {
+    await rm(directory,{recursive:true}); await rename(missingDirectory,directory);
+  }
+  expect(await new GenesisVisualService(options).plan({...capture(),edit}))
+    .toEqual({...a,localTrialBudget:{limit:3,consumed:2,known:2}});
 });
