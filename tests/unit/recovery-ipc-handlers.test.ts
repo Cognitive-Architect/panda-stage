@@ -66,7 +66,7 @@ function dependencies(): {
       detectLatest: vi.fn().mockResolvedValue(null),
       restore: vi.fn(),
       ignore: vi.fn(),
-      discardCandidate: vi.fn().mockResolvedValue(undefined),
+      discardCandidateWithReceipt: vi.fn().mockResolvedValue({ removedArtifactBytes: 123, storageStatus: 'shared-at-removal' }),
     } as unknown as RecoveryService,
     autosaveService: {
       track: vi.fn(),
@@ -360,8 +360,8 @@ describe('recovery IPC handlers', () => {
     ).rejects.toThrow('untrusted sender');
     await expect(
       handler(event(), { projectRoot, recoveryFilePath }),
-    ).resolves.toEqual({ ok: true, discarded: true });
-    expect(services.recoveryService.discardCandidate).toHaveBeenCalledWith(
+    ).resolves.toEqual({ ok: true, discarded: true, removedArtifactBytes: 123, storageStatus: 'shared-at-removal' });
+    expect(services.recoveryService.discardCandidateWithReceipt).toHaveBeenCalledWith(
       projectRoot,
       recoveryFilePath,
       project.id,

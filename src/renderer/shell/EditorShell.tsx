@@ -4125,7 +4125,10 @@ export function EditorShell(): React.JSX.Element {
         setRecoveryNotice(null);
         setPendingRestoreConflict(null);
         setConfirmingDiscardRecovery(null);
-        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。' + (response.removedArtifactBytes === undefined ? '' : `已清理快照文件共 ${response.removedArtifactBytes} 字节（非磁盘释放量）。`));
+        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。' +
+          (response.removedArtifactBytes === undefined ? '' : `已删除快照文件共 ${response.removedArtifactBytes} 字节。`) +
+          (response.storageStatus === 'shared-at-removal' ? '清理时有数据被其他文件共用。' : '') +
+          '实际释放空间未知。');
       } else {
         setConfirmingDiscardRecovery(null);
         const formatted = formatRecoveryError(
