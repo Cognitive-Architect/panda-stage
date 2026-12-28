@@ -106,7 +106,7 @@ it('checks retained stage coverage after the final story-context await, not befo
     const page = await browser.read(root, { kind: 'search', search: '剑客' });
     if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing source');
     const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
-      () => ({ ...page.items[0]!, sourcePath: file, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
+      () => ({ ...page.items[0]!, archiveEntry: page.items[0]!.archiveEntry, sourcePath: file, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
         frameCount: 1, frameIndex: 0, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
     if (kept.kind !== 'shelf') throw Error('Missing retained card');
     await shelf.run(root, { type: 'edit', id: kept.items[0]!.id, expected: { actor: null }, change: { actor: '剑客' } }, 'director');

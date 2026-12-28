@@ -20,7 +20,7 @@ it('leaves oversized or deadline-exhausted retained source evidence explicitly u
     const digest = createHash('sha256').update(bytes).digest('hex');
     const source = { root, relativePath: 'actor.fla', sourcePath: file, sourceVersion };
     const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () =>
-      ({ sourcePath: file, sourceVersion, sourceDigest: digest, libraryItemName: '演员', code: '12345678',
+      ({ sourcePath: file, sourceVersion, archiveEntry: undefined, sourceDigest: digest, libraryItemName: '演员', code: '12345678',
         frameCount: 300, frameIndex: 0, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
     if (kept.kind !== 'shelf') throw Error('Missing retained record');
     expect(shelf.sourceEvidence(source, 'director', performance.now() + 1000)).toMatchObject({ visualObserved: true });

@@ -98,7 +98,7 @@ it('returns exact original symbols and separately ranked pictures under the same
     const sourcePath = path.join(root, candidate.relativePath);
     const writeBytes = await readFile(sourcePath);
     const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
-      () => ({ sourcePath, sourceVersion: candidate.sourceVersion, sourceDigest: createHash('sha256').update(writeBytes).digest('hex'),
+      () => ({ sourcePath, sourceVersion: candidate.sourceVersion, archiveEntry: candidate.archiveEntry, sourceDigest: createHash('sha256').update(writeBytes).digest('hex'),
         libraryItemName: candidate.symbol.libraryItemName, code: candidate.code, frameCount: 1, frameIndex: 0,
         originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
 

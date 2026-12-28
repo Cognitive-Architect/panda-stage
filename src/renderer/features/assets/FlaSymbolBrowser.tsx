@@ -108,7 +108,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [description, setDescription] = useState('');
   const [referenceGroup, setReferenceGroup] = useState<NonNullable<PictureRequest['references']>>([]);
   const [rounds, setRounds] = useState<PictureRound[]>([]);
-  const temporarySamples = useRef(new Map<number, Uint8Array>());
+  const temporarySamples = useRef(new Map<number, Uint8Array<ArrayBuffer>>());
   const temporaryBasis = useRef<TemporaryReference | undefined>(undefined);
   const quickBasis = useRef<TemporaryReference | undefined>(undefined);
   const basisCurrent = (basis: TemporaryReference | undefined) => !!basis && basis.instance !== null &&
@@ -278,7 +278,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       const conditions = { ...request }; delete conditions.fileOffset; delete conditions.pixels;
       const pixels = request.pixels;
       if (pixels && basis?.replayable) {
-        temporarySamples.current.set(roundId, pixels.slice());
+        temporarySamples.current.set(roundId, new Uint8Array(pixels));
         while (temporarySamples.current.size > MAX_TEMPORARY_SAMPLES)
           temporarySamples.current.delete(temporarySamples.current.keys().next().value!);
       }
