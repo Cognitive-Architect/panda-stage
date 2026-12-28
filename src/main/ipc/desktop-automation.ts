@@ -4272,7 +4272,7 @@ export async function startDesktopAutomation(options: {
             // proof, including a fully-ready registration or a preserved row
             // after isolated invalidation. Unknown alternative media is only
             // permissible when absent from the baseline and selected rows.
-            const casting = proof.grid.axes.some(axis => axis.kind === 'casting-role');
+            const casting = proof.grid.axes.some(axis => axis.kind === 'casting-role' || axis.kind === 'casting-skin');
             const castingConfirmation = casting && action.kind === 'confirm';
             const initiallyIncomplete = !gridMediaReady(proof.media);
             let independent = false;
