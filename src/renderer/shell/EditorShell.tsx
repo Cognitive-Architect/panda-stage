@@ -4403,7 +4403,7 @@ export function EditorShell(): React.JSX.Element {
           <PendingDialoguePlacementProvider desktopWorkbench>
             <GraphicFrameTargetProvider>
               <div className="workbench-body" data-testid="editor-body" inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}>
-                <EditorWorkbench onPanelVisibilityChange={updatePanelVisibility}
+                <EditorWorkbench onPanelVisibilityChange={updatePanelVisibility} panelVisibility={panelVisibility}
                   controls={workbench}
                   canHide={(panel) => {
                     if (panel === 'assets') return !assemblyActive && !characterFloatMode && !flaCharacterCommitActiveRef.current;
