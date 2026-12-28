@@ -117,6 +117,10 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
     // row's category/path is not trusted over its actual predecessor or
     // a good successor linking back to its ID.
     const bad = damaged.filter((row): row is DossierChainRecord => row.kind === 'dossiers');
+    // A broken checksum invalidates the payload's self-described kind as
+    // well. Without a per-chain manifest an unlinked row has no independent
+    // chain identity, even when it claims to be a standalone correction.
+    unidentifiedDamage ||= bad.length !== damaged.length;
     const badById = new Map<string, DossierChainRecord[]>(), badByPrior = new Map<string, DossierChainRecord[]>();
     const goodById = new Map<string, Set<string>>(), goodByPrior = new Map<string, Set<string>>();
     function indexBad(index: Map<string, DossierChainRecord[]>, key: string, row: DossierChainRecord) {
@@ -142,7 +146,7 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
     for (const row of bad) {
       if (visited.has(row)) continue;
       const connected = new Set<string>();
-      let ambiguous = false, linkedToGood = false;
+      let linkedToGood = false;
       const pending: DossierChainRecord[] = [];
       function enqueue(next: DossierChainRecord) {
         if (!visited.has(next)) { visited.add(next); pending.push(next); }
@@ -168,7 +172,6 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
         // corrupted field is priorId rather than category. Preserve both.
         const declared = dossierChainKey(current);
         if (groups.has(declared)) blockedKeys.add(declared);
-        ambiguous ||= !!priorId || groups.has(declared);
         expandBad(badById, id);
         expandBad(badByPrior, id);
         expandGood(goodById, id);
@@ -179,7 +182,7 @@ export function dossierChainSelection(records: readonly PortableKnowledge[], sel
         }
       }
       for (const key of connected) blockedKeys.add(key);
-      if (!linkedToGood && ambiguous) unidentifiedDamage = true;
+      if (!linkedToGood) unidentifiedDamage = true;
     }
     if (unidentifiedDamage) for (const key of groups.keys()) blockedKeys.add(key);
   }

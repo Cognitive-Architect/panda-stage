@@ -344,7 +344,7 @@ it('B05 selects a complete dossier correction chain from independent backups and
   } finally { await b.close(); await a.close(); }
 });
 
-it.each(['checksum', 'wrong-category', 'wrong-prior', 'legacy-wrong-category', 'legacy-wrong-prior', 'legacy-standalone', 'legacy-repeat'] as const)('P6 restores an intact correction chain beside %s damage, without importing an incomplete chain or replacing newer local feedback', async damage => {
+it.each(['checksum', 'wrong-category', 'wrong-prior', 'legacy-wrong-category', 'legacy-wrong-prior', 'legacy-standalone', 'legacy-repeat', 'legacy-anonymous', 'legacy-clean'] as const)('P6 restores an intact correction chain beside %s damage, without importing an incomplete chain or replacing newer local feedback', async damage => {
   const a = await fixture(), b = await fixture();
   try {
     const name = '素材.png';
@@ -368,27 +368,29 @@ it.each(['checksum', 'wrong-category', 'wrong-prior', 'legacy-wrong-category', '
     const propId = clean.knowledgeDossiers!.samples.find(row => row.category === 'prop')!.id;
     const actualPropRecordId = original.split('\n').filter(Boolean).map(line => JSON.parse(line))
       .find(row => row.knowledge?.category === 'prop' && !row.knowledge.record.priorId).knowledge.record.id;
-    const damagedCount = damage === 'legacy-repeat' ? 1024 : 1;
+    const damagedCount = damage === 'legacy-repeat' ? 1024 : damage === 'legacy-clean' ? 0 : 1;
     await writeFile(file, original.split('\n').flatMap(line => {
       if (!line) return line;
       const item = JSON.parse(line);
       if (item.format && damage.startsWith('legacy')) {
         delete item.dossierChains;
-        item.knowledgeCount += damagedCount - 1;
+        if (damagedCount) item.knowledgeCount += damagedCount - 1;
         return JSON.stringify(item);
       }
-      if (item.knowledge?.category !== 'scene' || !(item.knowledge.record.priorId || damage === 'legacy-standalone')) return line;
+      if (!damagedCount || item.knowledge?.category !== 'scene' || !(item.knowledge.record.priorId || damage === 'legacy-standalone')) return line;
       return Array.from({ length: damagedCount }, () => JSON.stringify({ ...item, check: item.check === 1 ? 2 : 1,
         ...(damage.endsWith('wrong-category') ? { knowledge: { ...item.knowledge, category: 'prop' } } : {}),
-        ...(damage.endsWith('wrong-prior') ? { knowledge: { ...item.knowledge, record: { ...item.knowledge.record, priorId: actualPropRecordId } } } : {}) }));
+        ...(damage.endsWith('wrong-prior') ? { knowledge: { ...item.knowledge, record: { ...item.knowledge.record, priorId: actualPropRecordId } } } : {}),
+        ...(damage === 'legacy-anonymous' ? { knowledge: { ...item.knowledge, source: { ...item.knowledge.source, relativePath: '匿名.png' },
+          category: 'action', record: { ...item.knowledge.record, priorId: undefined } } } : {}) }));
     }).join('\n'));
     const inventory = await b.shelf.transfer(b.destination, restore);
     expect(inventory.knowledge?.damaged).toBe(damagedCount);
-    if (damage === 'legacy-wrong-category' || damage === 'legacy-wrong-prior') {
+    if (damage === 'legacy-wrong-category' || damage === 'legacy-wrong-prior' || damage === 'legacy-anonymous' || damage === 'legacy-standalone') {
       // In a legacy backup neither the corrupted priorId nor its category
       // can establish the intended chain. Both conflicting chains stay pending.
       expect(inventory.knowledgeDossiers?.total).toBe(0);
-      expect(inventory.knowledge?.pending).toBe(3);
+      expect(inventory.knowledge?.pending).toBe(damage === 'legacy-standalone' ? 2 : 3);
       for (const id of [sceneId, propId])
         await expect(b.shelf.transfer(b.destination, { ...restore, knowledgeDossierIds: [id] })).rejects.toThrow('所选知识');
       expect((await b.shelf.transfer(b.destination, { ...restore, apply: true })).knowledge?.added).toBe(0);
@@ -409,6 +411,7 @@ it.each(['checksum', 'wrong-category', 'wrong-prior', 'legacy-wrong-category', '
     };
     expect((await apply()).knowledge).toMatchObject({ added: 2, damaged: damagedCount });
     expect((await apply()).knowledge).toMatchObject({ added: 0, existing: 2 });
+    if (damage === 'legacy-clean') return;
     const local = await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director');
     if (local.kind !== 'material-dossier') throw Error('missing dossier');
     const usage = local.fields.find(row => row.field === 'usage')!;

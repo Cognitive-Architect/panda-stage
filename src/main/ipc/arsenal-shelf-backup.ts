@@ -271,8 +271,9 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     try { data = line && JSON.parse(line); } catch { throw new ShelfNotice('备份文件头已损坏。'); }
     const header = Header.safeParse(data);
     if (!header.success) throw new ShelfNotice('无法读取选集备份。');
-    const hasKnowledge = header.data.format === 'panda-arsenal-shelf-v2';
-    const count = header.data.count, knowledgeCount = hasKnowledge ? header.data.knowledgeCount ?? 0 : 0;
+    const headerData = header.data;
+    const hasKnowledge = headerData.format === 'panda-arsenal-shelf-v2';
+    const count = headerData.count, knowledgeCount = hasKnowledge ? headerData.knowledgeCount ?? 0 : 0;
     if (action.includeKnowledge && !selected && knowledgeCount > MAX_PORTABLE_KNOWLEDGE_RECORDS)
       throw new ShelfNotice('辅助知识超过本次安全处理容量，请缩小范围后重新预览。');
     const knowledge: PortableKnowledge[] = [], damagedKnowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
@@ -341,12 +342,12 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
         if (verifiedDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览。');
       }
       if (report.knowledge && !selected) {
-        const chosen = dossierChainSelection(knowledge, action.knowledgeDossierIds, action.sampleOffset ?? 0, report, damagedKnowledge, unidentifiedKnowledgeDamage, header.data.dossierChains);
+        const chosen = dossierChainSelection(knowledge, action.knowledgeDossierIds, action.sampleOffset ?? 0, report, damagedKnowledge, unidentifiedKnowledgeDamage, headerData.dossierChains);
         knowledge.splice(0, knowledge.length, ...chosen);
       }
     }
     check();
-    await copy(rows(), selected || action.knowledgeOnly ? [] : header.data.filters, check, knowledge, actors);
+    await copy(rows(), selected || action.knowledgeOnly ? [] : headerData.filters, check, knowledge, actors);
     check();
     if (!selected && !action.knowledgeOnly) report.total += report.damaged;
     await assertStable();
