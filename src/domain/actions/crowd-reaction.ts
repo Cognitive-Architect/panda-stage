@@ -33,7 +33,7 @@ function orderedMembers(project: Project, shot: Shot, ids: readonly string[], ti
   const rows = ids.map(id => measurements.get(id)!).sort((a, b) => a.worldBounds.centerX - b.worldBounds.centerX || a.layerId.localeCompare(b.layerId));
   return (reverse ? rows.reverse() : rows).map(row => row.layerId);
 }
-function form(project: Project, shot: Shot, ids: string[], timeMs: number, lane: CrowdLane, autoKey: boolean) {
+function groupImpact(shot: Shot, ids: string[]) {
   const selected = new Set(ids);
   const layers = new Map(shot.layers.map(row => [row.id, row]));
   const affectedByGroup = (id: string, visited = new Set<string>()): boolean => {
@@ -44,6 +44,10 @@ function form(project: Project, shot: Shot, ids: string[], timeMs: number, lane:
     const possibleParents = [layer?.parentLayerId, ...(layer?.parentKeys ?? []).map(key => key.parentLayerId)];
     return possibleParents.some(parent => parent && affectedByGroup(parent, visited));
   };
+  return affectedByGroup;
+}
+function form(project: Project, shot: Shot, ids: string[], timeMs: number, lane: CrowdLane, autoKey: boolean) {
+  const affectedByGroup = groupImpact(shot, ids);
   if (lane.protectedLayerIds.some(id => affectedByGroup(id))) throw Error('主角留白对象不能是群演或受群演父级带动的后代。');
   const plan = planStandingPlacement(project, { shotId: shot.id, layerIds: ids, timeMs, autoKey,
     leftXRatio: lane.left, rightXRatio: lane.right, groundYRatio: lane.ground, canvasWidth: project.width, canvasHeight: project.height });
@@ -95,8 +99,16 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
     const order = orderedMembers(project, shot, members.map(row => row.id), timeMs, edit.reverse);
     return { project: form(project, shot, order, timeMs, edit.lane, true), receipt: { kind: edit.kind, controllerId: controller.id, orderedLayerIds: order, timeMs } };
   }
-  const ids = edit.members.map(row => row.layerId);
-  if (new Set(ids).size !== ids.length || !edit.members.some(row => row.actionId !== null)) throw Error('参与者不可重复，至少选择一个实际反应动作。');
+  const ids = edit.members.filter(row => !row.excluded).map(row => row.layerId);
+  const affected = groupImpact(shot, ids);
+  for (const row of edit.members) {
+    if (row.excluded && (row.actionId !== null || affected(row.layerId) ||
+        !shot.layers.some(layer => layer.id === row.layerId && layer.source.kind === 'character'))) {
+      throw Error('独立角色须保留原动作，且不能由当前群演带动。');
+    }
+  }
+  if (ids.length < 2) throw Error('请至少选两位参与编排的角色。');
+  if (new Set(edit.members.map(row => row.layerId)).size !== edit.members.length || !edit.members.some(row => row.actionId !== null)) throw Error('参与者不可重复，至少选择一个实际反应动作。');
   const actors = ids.map(id => shot.layers.find(row => row.id === id));
   if (actors.some(row => !row || row.source.kind !== 'character' || row.locked || row.parentLayerId || row.parentKeys?.length || row.parentAttachment || row.endEffectorLocks?.length)) {
     throw Error('请先选择未绑定、无独立接触锁且未锁定的角色，保留其他正式演法。');
@@ -105,18 +117,19 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
   const physicalOrder = orderedMembers(project, shot, ids, timeMs, false);
   const order = edit.direction === 'right-left' ? [...physicalOrder].reverse() : physicalOrder;
   const reactions = order.map((layerId, index) => {
-    const actionId = edit.members.find(row => row.layerId === layerId)!.actionId;
-    const startMs = frameTimeMs(edit.firstFrame + index * edit.gapFrames, project.fps);
-    const endMs = frameTimeMs(edit.firstFrame + index * edit.gapFrames + edit.durationFrames, project.fps);
+    const { actionId, amplitudeScale, delayFrames, directionSign } = edit.members.find(row => row.layerId === layerId)!;
+    const first = edit.firstFrame + index * edit.gapFrames + (delayFrames ?? 0);
+    const startMs = frameTimeMs(first, project.fps);
+    const endMs = frameTimeMs(first + edit.durationFrames, project.fps);
     if (actionId && (endMs > shot.durationMs || shot.timelineEvents.some(row => row.type === 'character-action' && row.layerId === layerId && row.startMs < endMs && row.endMs > startMs))) {
       throw Error('错峰区间超出镜头或与已有角色动作重叠；未覆盖原表演。');
     }
-    return { layerId, actionId, startMs, endMs };
+    return { layerId, actionId, startMs, endMs, ...(directionSign === -1 ? { directionSign } : {}), ...(amplitudeScale !== undefined && amplitudeScale !== 1 ? { amplitudeScale } : {}) };
   });
   let next = edit.lane ? form(project, shot, physicalOrder, timeMs, edit.lane, false) : project;
   const bound = service.createControllerAndBindLayers(next, shot.id, order, timeMs);
   next = service.renameContentLayers(bound.project, shot.id, new Map([[bound.layer.id, '群演控制层']]));
   for (const row of reactions) if (row.actionId) next = upsertCharacterActionEvent(next, shot.id, row.layerId,
-    { actionId: row.actionId, startMs: row.startMs, endMs: row.endMs, name: '群演错峰反应' });
+    { actionId: row.actionId, startMs: row.startMs, endMs: row.endMs, amplitudeScale: row.amplitudeScale, directionSign: row.directionSign, name: '群演错峰反应' });
   return { project: next, receipt: { kind: edit.kind, controllerId: bound.layer.id, reactions } };
 }

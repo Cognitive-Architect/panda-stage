@@ -1,3 +1,4 @@
+import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { measureShotLayerWorldBounds } from '../../src/domain/layout/layerAlignDistribute';
 import { expect, it } from 'vitest';
 import { ProjectSchema, LayerService, evaluateShotAtTime, resolveLayerVisualParts, frameTimeMs } from '../../src/domain';
@@ -8,6 +9,31 @@ import { crowdReactionFixture as setup } from '../helpers/crowdReactionFixture';
 import { IDS } from './domain/testProject';
 
 const pose = (project: ReturnType<typeof setup>['project'], id: string, frame: number) => evaluateShotAtTime(project.shots[0]!, frameTimeMs(frame), project).layers.find(layer => layer.id === id)!;
+it('anchors reverse reactions to the story beat and keeps a protected actor out of the controller', () => {
+  const { project: initial, ids, shotId, actionId } = setup(7);
+  const hero = ids[2]!;
+  const project = upsertCharacterActionEvent(initial, shotId, hero,
+    { actionId, startMs: frameTimeMs(9), endMs: frameTimeMs(15), name: '手调主角' });
+  const shot = project.shots[0]!;
+  const before = shot.layers.find(layer => layer.id === hero)!;
+  const plan = planCrowdReaction(project, shotId, {
+    kind: 'arrange', firstFrame: 8, gapFrames: 2, durationFrames: 6, direction: 'right-left',
+    members: ids.map(layerId => layerId === hero ? { layerId, actionId: null, excluded: true } :
+      { layerId, actionId, ...(layerId === ids.at(-1) ? { delayFrames: 3, amplitudeScale: 0.5, directionSign: -1 } : {}) }),
+  });
+  if (plan.receipt.kind !== 'arrange') throw Error('wrong receipt');
+  expect(plan.receipt.reactions.map(row => row.layerId)).toEqual([...ids].reverse().filter(id => id !== hero));
+  const after = ProjectSchema.parse(plan.project).shots[0]!;
+  expect(after.layers.find(layer => layer.id === hero)).toEqual(before);
+  expect(after.timelineEvents.filter(event => event.layerId === hero)).toEqual(shot.timelineEvents.filter(event => event.layerId === hero));
+  expect(after.audioClips).toEqual(shot.audioClips);
+  expect(after.timelineEvents.find(e => e.layerId === ids.at(-1) && e.type === 'character-action'))
+    .toMatchObject({ startMs: frameTimeMs(11), endMs: frameTimeMs(17), amplitudeScale: 0.5, directionSign: -1 });
+  expect(after.timelineEvents.find(e => e.layerId === ids.at(-2) && e.type === 'character-action'))
+    .toMatchObject({ startMs: frameTimeMs(10) });
+  expect(crowdMembers(after, plan.receipt.controllerId, frameTimeMs(8))).toHaveLength(6);
+});
+
 it('schedules six actual actor-local motions by stage order, preserves an explicit exception, reverses formation and extracts at the exact frame after reopen', () => {
   const { project, ids, shotId, actionId, clipId } = setup();
   const except = ids[2]!;
