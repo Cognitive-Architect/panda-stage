@@ -191,7 +191,8 @@ export class HiddenWindowManager {
 
   /** Use the existing startup window for the first real capture. No project
    * is loaded and no renderer lease is taken here. */
-  prewarmFormal(): Promise<BrowserWindow> {
+  async prewarmFormal(): Promise<BrowserWindow | undefined> {
+    if (this.jobModeLock || this.getWindow()) return;
     return this.create(this.nextFormalDrawMode, this.nextFormalPngMode);
   }
 
@@ -280,7 +281,7 @@ export class HiddenWindowManager {
     pngMode: ExportPngMode = 'legacy-blob',
   ): Promise<BrowserWindow> {
     const existingWindow = this.getWindow();
-    if (existingWindow && !this.creatingWindow) {
+    if (existingWindow) {
       if (this.windowDrawMode !== drawMode || this.windowPngMode !== pngMode) {
         if (
           this.jobModeLock &&
@@ -291,9 +292,10 @@ export class HiddenWindowManager {
             'Hidden window export modes cannot change during a Job.',
           );
         }
+        // Supersede an incompatible warmup before installing a new ready handshake.
         this.close();
       } else {
-        return existingWindow;
+        return this.creatingWindow ?? existingWindow;
       }
     }
     if (this.creatingWindow && this.windowDrawMode === drawMode && this.windowPngMode === pngMode) {
@@ -317,6 +319,8 @@ export class HiddenWindowManager {
       }, READY_TIMEOUT_MS);
     });
 
+    // Closing during navigation can reject the handshake before loadFile settles.
+    void readyPromise.catch(() => undefined);
     const window = new BrowserWindow({
       width: 640,
       height: 360,
@@ -396,7 +400,6 @@ export class HiddenWindowManager {
       resolveCreating(window);
       return window;
     } catch (error) {
-      void readyPromise.catch(() => undefined);
       if (this.creatingWindow === creating) this.creatingWindow = null;
       rejectCreating(error);
       if (this.window === window) this.close();

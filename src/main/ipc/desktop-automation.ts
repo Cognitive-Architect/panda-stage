@@ -439,6 +439,7 @@ export async function startDesktopAutomation(options: {
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'>>;
+  queueReady?: Promise<void>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -2089,6 +2090,15 @@ export async function startDesktopAutomation(options: {
           changeSubscriptions: ['production.status', ...(options.exportJobs?.subscribe || options.frameObservation ? ['job.status'] : []),
             ...(options.projectChangeEvents ? ['production-context', 'shot', 'object'] : [])] } });
         return;
+      }
+      // Resolve only dependencies on restored production jobs. Snapshot,
+      // editor and session checks below still run against the live owners.
+      if (options.queueReady && (sessionExport(command.name) || command.name === 'export.enqueue' ||
+          command.name === 'export.deliver' || command.name === 'series.delivery' ||
+          command.name === 'capabilities' || command.name === 'help' ||
+          ((command.name === 'impact.rework.plan' || command.name === 'impact.rework.apply') && command.basis.kind === 'frozen'))) {
+        await options.queueReady;
+        if (socket.destroyed) return;
       }
       if (command.name === 'export.queue' || command.name === 'export.derive') {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
@@ -6140,7 +6150,7 @@ export async function startDesktopAutomation(options: {
   }
   server.maxConnections = 32;
 
-  try {
+  async function connect() {
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', () => {
@@ -6155,7 +6165,18 @@ export async function startDesktopAutomation(options: {
       credential: secret.toString('hex') }), { mode: 0o600, flag: 'wx' });
     status = { protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion, sessionFile, cliFile: options.cliFile,
       ...(options.cliLauncherFile ? { cliLauncherFile: options.cliLauncherFile } : {}) };
+  }
+
+  const connected = connect();
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, async (event, value: unknown) => {
+    if (value !== undefined || !trustedSender(event)) return null;
+    try { await connected; } catch { return null; }
+    return trustedSender(event) ? status : null;
+  });
+  try {
+    await connected;
   } catch (error) {
+    options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     server.close();
     for (const socket of sockets) socket.destroy();
     throw error;
@@ -6289,8 +6310,6 @@ export async function startDesktopAutomation(options: {
         await savedProductionProject(scope.root, command.session.projectId), command.expectedRevision,
         reviewId => directorReviews.get(command.session.projectId, scope.root, reviewId)) : undefined);
   });
-  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, (event, value: unknown) =>
-    value === undefined && trustedSender(event) ? status : null);
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, async (event, value: unknown) => {
     if (!trustedSender(event)) throw new Error('The desktop import sender is unavailable.');
     const { requestId, projectRoot } = DesktopAutomationImportGrantSchema.parse(value);

@@ -133,6 +133,8 @@ import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
 let mainWindow: BrowserWindow | null = null;
+let quitting = false;
+let warmupPending = false;
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
 });
@@ -273,12 +275,21 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
 }
 
 async function createApplicationWindows(): Promise<void> {
-  const window = await createMainWindow({
+  await createMainWindow({
+    onCreated: bindEditorWindow,
     show: process.env.PANDA_STAGE_ISSUE762_PROFILE !== '1',
     issue816Acceptance:
       !app.isPackaged && process.env.PANDA_STAGE_ISSUE816_ACCEPTANCE === '1',
   });
+}
+
+function bindEditorWindow(window: BrowserWindow): void {
   mainWindow = window;
+  window.once('ready-to-show', () => {
+    if (mainWindow !== window || quitting) return;
+    warmupPending = true;
+    arsenalForeground.activity();
+  });
   flaSnapshotWindowManager.setEditorOpen(true);
   bindArsenalForegroundWindowActivity(window.webContents, () => mainWindow === window,
     arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
@@ -348,6 +359,7 @@ async function createApplicationWindows(): Promise<void> {
   window.once('closed', () => {
     if (mainWindow === window) {
       mainWindow = null;
+      warmupPending = false;
       flaSnapshotWindowManager.setEditorOpen(false);
       arsenalForeground.setWindowOpen(false);
       idleRendering?.stop();
@@ -357,8 +369,6 @@ async function createApplicationWindows(): Promise<void> {
     hiddenWindowManager.close();
     for (const helper of drawingHelpers) helper.close();
   });
-
-  await hiddenWindowManager.prewarmFormal();
 }
 
 async function initialize(): Promise<void> {
@@ -631,7 +641,8 @@ async function initialize(): Promise<void> {
   });
   let seriesDelivery: SeriesDeliveryService | undefined;
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshotIdentity(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery, ffmpegAdapter);
+    root => !!autosaveService?.getProjectSnapshotIdentity(root), projectOperationCoordinator, app.getPath('userData'),
+    async () => { await queueReady; return seriesDelivery; }, ffmpegAdapter);
   const seriesContinuity = createDesktopAutomationSeries({
     selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
@@ -711,30 +722,39 @@ async function initialize(): Promise<void> {
       return { expiredCandidates, cacheBytes };
     }, visualReuse);
   }
-  try {
-    const profile = app.getPath('userData');
-    releaseQueueProfile = await claimQueueProfile(profile);
-    const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
-    const queue = new ExportQueue(store, exportService,
-      () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
-      output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
-      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
-      active => arsenalForeground.setDeliveryQueueActive(active));
-    await queue.open();
-    productionQueue = queue;
-    seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
-      autosaveService?.getProjectSnapshotIdentity(root)?.dirty === true);
-  } catch {
-    releaseQueueProfile?.();
-    releaseQueueProfile = undefined;
-    console.warn('The local export queue is already in use or could not be opened. Direct export remains available.');
+  const queueReady = openQueue(projectService, exportService, exportFileSystem);
+  async function openQueue(projectService: ProjectService, exporter: ExportService, files: FileSystemService) {
+    let release: (() => void) | undefined;
+    try {
+      const profile = app.getPath('userData');
+      release = await claimQueueProfile(profile);
+      if (quitting) return;
+      const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
+      const queue = new ExportQueue(store, exporter,
+        () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
+        output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
+        deliveryProcessor(files, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
+        active => arsenalForeground.setDeliveryQueueActive(active));
+      await queue.open();
+      if (quitting) { queue.close(); return; }
+      seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
+        autosaveService?.getProjectSnapshotIdentity(root)?.dirty === true);
+      productionQueue = queue;
+      releaseQueueProfile = release;
+      release = undefined;
+    } catch {
+      console.warn('The local export queue is already in use or could not be opened. Direct export remains available.');
+    } finally {
+      release?.();
+    }
   }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
       getSeriesDelivery: () => seriesDelivery,
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
-      queue: productionQueue,
+      queueReady,
+      get queue() { return productionQueue; },
       arsenalForeground: { getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
         setForeground: (identity, active) => arsenalForeground.setPlayback(identity, active) },
       resources: idleRendering ? {
@@ -1422,14 +1442,22 @@ async function initialize(): Promise<void> {
       store: flaFrameSequenceService,
       render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
     } : undefined, flaEmbeddedVideoService ?? undefined);
-  arsenalForeground.connect(blocked => libraryInspection.setQueueForegroundBlocked(blocked));
+  arsenalForeground.connect(blocked => {
+    libraryInspection.setQueueForegroundBlocked(blocked);
+    if (blocked || !warmupPending || quitting) return;
+    warmupPending = false;
+    void hiddenWindowManager.prewarmFormal().catch(() => {
+      // A probe, window close or failed warmup leaves on-demand rendering available.
+    });
+  });
+  let automation: Promise<() => void>;
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
       preparationOptions.getCurrentProjectSnapshot,
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
-    stopDesktopAutomation = await startDesktopAutomation({
+    automation = startDesktopAutomation({
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
@@ -1447,7 +1475,8 @@ async function initialize(): Promise<void> {
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
-      seriesDelivery,
+      queueReady,
+      get seriesDelivery() { return seriesDelivery; },
       readLiveProjectSnapshot: projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
       projectChangeEvents: true,
       readStill: (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request)
@@ -1456,7 +1485,9 @@ async function initialize(): Promise<void> {
       frameObservation: frameObservationJobs ?? undefined,
       openRehearsalObservation: openRehearsalPlayer,
       idleRenderer: idleRendering,
-      exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
+      get exportQueue() {
+        return productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined;
+      },
       exportJobs: desktopExportJobs,
       resourceLibrary: (root, command) => runDesktopLibraryOperation(resourceLibrary, root, command),
       readSavedCameraBorrowSource: (root, token, video) => projectResourceImportService.readSavedCameraBorrowSource(root, token, video),
@@ -1468,17 +1499,31 @@ async function initialize(): Promise<void> {
         ? { cliLauncherFile: path.join(process.resourcesPath, 'automation', 'panda-live.cmd') } : {}),
     });
   } catch (error) {
+    automation = Promise.reject(error);
+  }
+  void automation.catch(error => {
     console.error('Desktop automation could not start.', error);
-    ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
-    stopDesktopAutomation = () => {
+    if (!quitting) ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
+    return () => {
       libraryShelf.close();
       void libraryVisualSearch.close();
       libraryDirectoryIndex.close();
       ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     };
-  }
+  }).then(stop => {
+    if (quitting) stop();
+    else stopDesktopAutomation = stop;
+  });
   await createApplicationWindows();
+  if (quitting) return;
   void visualReuse.retryAfterWindowLoad();
+  app.on('activate', () => {
+    if (!mainWindow && !quitting) {
+      void createApplicationWindows().catch((error: unknown) => {
+        console.error('Panda Stage failed to recreate its windows.', error);
+      });
+    }
+  });
 }
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'panda-asset',
@@ -1510,20 +1555,12 @@ void app
     void writeGateError.finally(() => app.exit(1));
   });
 
-app.on('activate', () => {
-  if (process.env.PANDA_STAGE_GATE_A === '1') return;
-  if (!mainWindow) {
-    void createApplicationWindows().catch((error: unknown) => {
-      console.error('Panda Stage failed to recreate its windows.', error);
-    });
-  }
-});
-
 app.on('before-quit', (event) => {
   unsavedCloseGuard?.handleBeforeQuit(event);
 });
 
 app.on('will-quit', () => {
+  quitting = true;
   arsenalForeground.stop();
   productionQueue?.close();
   productionQueue = undefined;

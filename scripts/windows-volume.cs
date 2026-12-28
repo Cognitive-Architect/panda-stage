@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 // Shared by the packaged probe, persistent native helper (--serve), and PowerShell fallback.
@@ -134,6 +135,31 @@ public static class PandaVolume {
     }
   }
 
+  private static string ReadSubtitleRegistry() {
+    const string root = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\";
+    var rows = new List<string>();
+    foreach (var group in new[] { "Fonts", "UserFonts", "FontSubstitutes", @"FontLink\SystemLink" }) {
+      bool user = group == "UserFonts";
+      var hive = user ? Registry.CurrentUser : Registry.LocalMachine;
+      using (var key = hive.OpenSubKey(root + (user ? "Fonts" : group))) {
+        if (key == null) throw new InvalidOperationException("Font key unavailable");
+        var names = key.GetValueNames();
+        Array.Sort(names, StringComparer.Ordinal);
+        foreach (var name in names) {
+          object value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+          var strings = value as string[] ?? new[] { (string)value };
+          var fields = new List<string> { group, name, key.GetValueKind(name).ToString() };
+          fields.AddRange(strings);
+          foreach (var field in fields)
+            if (field == null || field.IndexOfAny(new[] { '\n', '\r', '\0' }) >= 0)
+              throw new InvalidOperationException("Invalid font value");
+          rows.Add(String.Join("\0", fields));
+        }
+      }
+    }
+    return String.Join("\n", rows);
+  }
+
   private static string ToB64(string value) {
     return Convert.ToBase64String(Encoding.UTF8.GetBytes(value ?? ""));
   }
@@ -151,6 +177,8 @@ public static class PandaVolume {
         } else if (line.StartsWith("ATTR ", StringComparison.Ordinal)) {
           string file = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(5)));
           Console.Out.WriteLine("OK " + ToB64(ReadAttributes(file)));
+        } else if (line == "FONT_REG") {
+          Console.Out.WriteLine("OK " + ToB64(ReadSubtitleRegistry()));
         } else if (line == "FONTS") {
           Console.Out.WriteLine("OK " + ToB64(ReadFonts()));
         } else if (line == "PING") {

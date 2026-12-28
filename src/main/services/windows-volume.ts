@@ -301,6 +301,21 @@ export async function queryWindowsInstalledFontFamilies(
   }
 }
 
+/** Read registrations afresh so font replacements invalidate subtitle reuse. */
+export async function queryWindowsSubtitleRegistry(resources = process.resourcesPath) {
+  if (process.platform !== 'win32') return;
+  try {
+    const configuration = await nativeHelper.request('FONT_REG', resources);
+    const files: string[] = [];
+    for (const row of configuration.split('\n')) {
+      const [group, , type, ...values] = row.split('\0');
+      if (!type) return;
+      if (group === 'Fonts' || group === 'UserFonts') files.push(...values);
+    }
+    if (files.length) return { files, configuration };
+  } catch { /* Older packaged helpers use the reg.exe fallback. */ }
+}
+
 /** File availability is a per-file, live metadata observation, not a content read.
  * UNPINNED alone can still mean local bytes; OFFLINE / RECALL flags indicate
  * that opening or reading could request remote content. */

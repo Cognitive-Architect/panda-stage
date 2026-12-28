@@ -18,6 +18,51 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 
 const exec = promisify(execFile);
 
+it('handles early status requests only for the editor frame still active when automation is ready', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const sender = { id: 11, mainFrame: { routingId: 9 } };
+  const starting = startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3',
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const status = ipc.handle.mock.calls.find(([key]) => key === IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS)?.[1];
+    expect(status).toBeDefined();
+    const stale = status({ sender, senderFrame: sender.mainFrame });
+    sender.mainFrame = { routingId: 10 };
+    const current = status({ sender, senderFrame: sender.mainFrame });
+    expect(await stale).toBeNull();
+    expect(await current).toMatchObject({ appVersion: '1.2.3' });
+  } finally {
+    (await starting)();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('accepts session queries while export.queue waits for restored jobs', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  let finish!: () => void;
+  const queueReady = new Promise<void>(resolve => { finish = resolve; });
+  const worker = { command: vi.fn().mockResolvedValue({ items: [] }), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3', getWindow: () => null,
+    queueReady, exportQueue: { worker, snapshot: () => null } });
+  try {
+    const run = await desktopAutomationSocket(path.join(dir, (await readdir(dir))[0]!));
+    const { sessionId } = (await run('session.info')).data;
+    const pending = run('export.queue', { sessionId, action: { kind: 'list' } });
+    expect((await run('session.info')).data.sessionId).toBe(sessionId);
+    expect(worker.command).not.toHaveBeenCalled();
+    finish();
+    await expect(pending).resolves.toMatchObject({ ok: true, data: { items: [] } });
+  } finally {
+    finish();
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('serves the real CLI over the local session and accepts only the verified editor response', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-'));
   const senderFrame = { routingId: 9 };
