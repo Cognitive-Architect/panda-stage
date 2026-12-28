@@ -10,6 +10,7 @@ import { multiplyAffineMatrices } from '../../shared/affine-matrix';
  */
 
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FlaInstanceProjection } from '../../shared/fla-instance-projection';
 import { invertAffineMatrix } from '../../shared/affine-matrix';
 import { flaRgbaAttributeNames, readFlaRgbaTransform, type FlaRgbaTransform } from '../../shared/fla-instance-color';
@@ -41,7 +42,7 @@ import {
 import {
   FLA_DISPLAY_LIST_IDENTITY_MATRIX,
   type FlaDisplayListElement,
-  type FlaDisplayListBlurFilter,
+  type FlaDisplayListFrameFilter,
   type FlaInstanceFilter,
   type FlaDisplayListFrameContext,
   type FlaDisplayListMatrix,
@@ -243,15 +244,13 @@ function decodeXmlEntities(value: string): string {
 }
 
 function findTagEnd(xml: string, start: number): number {
-  let quote = '';
   for (let index = start + 1; index < xml.length; index += 1) {
     const char = xml[index];
-    if (quote) {
-      if (char === quote) quote = '';
-      continue;
-    }
     if (char === '"' || char === "'") {
-      quote = char;
+      // Edge paths can occupy most of the document. Skip quoted values in
+      // one native scan, preserving literal '>' and the opposite quotation.
+      index = xml.indexOf(char, index + 1);
+      if (index < 0) return -1;
       continue;
     }
     if (char === '>') return index + 1;
@@ -314,12 +313,12 @@ function parseTagToken(xml: string, start: number, readAttributes = true): XmlTo
   const nameMatch = content.match(/^([^\s/>]+)/u);
   if (!nameMatch) return null;
   const name = nameMatch[1] as string;
-  const selfClosing = !closing && /\/\s*$/u.test(content);
+  const selfClosing = !closing && content.endsWith('/');
   // Subtree-boundary scans need only structural tokens. Re-decoding every
   // descendant's attributes for each ancestor dominates large gradient inputs.
   // Keep quote-aware tag boundaries and nesting checks identical in both paths.
   if (!readAttributes) return { start, end, name, closing, selfClosing, attributes: {} };
-  const attributeText = content.slice(name.length).replace(/\/\s*$/u, '');
+  const attributeText = content.slice(name.length, selfClosing ? -1 : undefined);
   const attributes: Record<string, string> = {};
   const attributePattern = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu;
   for (const match of attributeText.matchAll(attributePattern)) {
@@ -370,12 +369,54 @@ function firstElementToken(xml: string, name?: string): XmlToken | null {
   return null;
 }
 
+// Nested timelines commonly read the very same XML for every pose, both
+// for painting and for authoring. Reuse immutable children for one batch
+// only. No display state, transforms, frame indices or failures are shared.
+type XflFrameCache = {
+  rows: Map<string, { parent: string; children: readonly FlaXflElementBlock[] }>;
+  chars: number;
+  nodes: number;
+};
+const frameCache = new AsyncLocalStorage<XflFrameCache>();
+
+// Separate IPC calls for the same hover may share a bounded, short-lived batch.
+export function createFlaFrameCache() {
+  const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
+  return <T>(work: () => T): T => frameCache.run(cache, work);
+}
+
+export function currentFlaFrameBatch(): object | undefined {
+  return frameCache.getStore();
+}
+
+export async function withFlaFrameCache<T>(work: () => Promise<T>): Promise<T> {
+  const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
+  try { return await frameCache.run(cache, work); }
+  finally { cache.rows.clear(); }
+}
+
 /** Returns up to maxChildren immediate children, skipping each complete subtree. */
 export function getFlaXflDirectChildren(
   elementXml: string,
   parentName: string,
   maxChildren = Infinity,
 ): readonly FlaXflElementBlock[] {
+  const cache = maxChildren === Infinity ? frameCache.getStore() : undefined;
+  if (!cache) return scanDirectChildren(elementXml, parentName, maxChildren);
+  const held = cache.rows.get(elementXml);
+  if (held?.parent === parentName) return held.children;
+  const children = scanDirectChildren(elementXml, parentName, maxChildren);
+  // When full, keep scanning normally. Explicit limits always use the scanner.
+  if (!held && children.length && cache.chars + elementXml.length <= 16 * 1024 * 1024 &&
+    cache.nodes + children.length <= 32_768) {
+    cache.chars += elementXml.length;
+    cache.nodes += children.length;
+    cache.rows.set(elementXml, { parent: parentName, children });
+  }
+  return children;
+}
+
+function scanDirectChildren(elementXml: string, parentName: string, maxChildren: number): readonly FlaXflElementBlock[] {
   const opening = firstElementToken(elementXml, parentName);
   if (!opening) return [];
   const parentEnd = matchingElementEnd(elementXml, opening);
@@ -808,8 +849,8 @@ function parseStaticTextDescriptor(
   return { ok: true, value: { left, width, height, runs } };
 }
 
-function readInstanceFilters(instance: FlaXflElementBlock): readonly FlaInstanceFilter[] | null {
-  const container = directChild(instance.xml, instance.name, 'filters');
+function readInstanceFilters(instance: FlaXflElementBlock, containerName = 'filters'): readonly FlaInstanceFilter[] | null {
+  const container = directChild(instance.xml, instance.name, containerName);
   if (!container) return [];
   const nodes = getFlaXflDirectChildren(container.xml, container.name);
   if (nodes.length > 8) return null;
@@ -1857,8 +1898,8 @@ function sampleSolidShapeTween(
   };
 }
 
-type ClassicMotionFrameBlurResult =
-  | { readonly ok: true; readonly filter?: FlaDisplayListBlurFilter }
+type ClassicMotionFrameFilterResult =
+  | { readonly ok: true; readonly filter?: FlaDisplayListFrameFilter }
   | { readonly ok: false; readonly message: string };
 
 function parseClassicMotionBlurValue(raw: string | undefined): number | null {
@@ -1868,10 +1909,10 @@ function parseClassicMotionBlurValue(raw: string | undefined): number | null {
   return Number.isFinite(parsed) && parsed >= 0 && parsed <= 255 ? parsed : null;
 }
 
-function classicMotionFrameBlurFilter(
+function classicMotionFrameFilter(
   frame: FlaXflElementBlock,
   endpoint: 'start' | 'end',
-): ClassicMotionFrameBlurResult {
+): ClassicMotionFrameFilterResult {
   const frameChildren = getFlaXflDirectChildren(frame.xml, 'DOMFrame');
   const frameFilterContainers = frameChildren.filter((child) => child.name === 'frameFilters');
   if (frameFilterContainers.length > 1) {
@@ -1887,11 +1928,16 @@ function classicMotionFrameBlurFilter(
     const blurY = filter.attributes.blurY?.slice(0, 32) ?? 'default';
     return `BlurFilter (blurX=${blurX}, blurY=${blurY})`;
   };
-  const unsupported = (detail?: string): ClassicMotionFrameBlurResult => ({
+  const unsupported = (detail?: string): ClassicMotionFrameFilterResult => ({
     ok: false,
     message: `${endpoint} frame contains unsupported frame filter interpolation: ${filters
       .map(describeFilter).join(', ')}${detail ? `; ${detail}` : ''}`,
   });
+  if (filters.length === 1 && filters[0]?.name === 'GlowFilter') {
+    const glow = readInstanceFilters(frame, 'frameFilters')?.[0];
+    if (glow?.kind !== 'glow' || !glow.enabled) return unsupported();
+    return { ok: true, filter: { ...glow, kind: 'glow', enabled: true } };
+  }
   if (filters.length !== 1 || filters[0]?.name !== 'BlurFilter') return unsupported();
 
   const filter = filters[0]!;
@@ -1913,6 +1959,22 @@ function classicMotionFrameBlurFilter(
   };
 }
 
+// A single Graphic can carry both an instance transform and the opacity
+// of its enclosing frame. These are independent tracks, each sampled first.
+function frameOpacity(frame: FlaXflElementBlock): number | null {
+  if (!frame.xml.includes('<frameColor')) return 1;
+  const wrappers = getFlaXflDirectChildren(frame.xml, 'DOMFrame').filter(child => child.name === 'frameColor');
+  if (!wrappers.length) return 1;
+  if (wrappers.length !== 1) return null;
+  const values = getFlaXflDirectChildren(wrappers[0]!.xml, 'frameColor');
+  const color = values[0];
+  if (values.length !== 1 || color?.name !== 'Color' ||
+      Object.keys(color.attributes).some(key => key !== 'alphaMultiplier')) return null;
+  const raw = color.attributes.alphaMultiplier;
+  const opacity = raw === undefined ? 1 : raw.trim() ? Number(raw) : Number.NaN;
+  return Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : null;
+}
+
 function classicMotionFrameStructureRejectionReason(
   frame: FlaXflElementBlock,
   endpoint: 'start' | 'end',
@@ -1923,28 +1985,38 @@ function classicMotionFrameStructureRejectionReason(
     return `${endpoint} frame must contain exactly one elements container`;
   }
   const unsupportedFrameChildren = frameChildren.filter((child) =>
-    child.name !== 'elements' && child.name !== 'frameFilters' && child.name !== 'tweens');
+    child.name !== 'elements' && child.name !== 'frameFilters' && child.name !== 'tweens' &&
+      !(child.name === 'frameColor' && frameOpacity(frame) !== null));
   if (unsupportedFrameChildren.length > 0) {
     return `${endpoint} frame contains unsupported direct child: ${unsupportedFrameChildren
       .map((child) => child.name).join(', ')}`;
   }
 
-  const filterResult = classicMotionFrameBlurFilter(frame, endpoint);
+  const filterResult = classicMotionFrameFilter(frame, endpoint);
   return filterResult.ok ? null : filterResult.message;
 }
 
-function interpolateClassicMotionFrameBlurFilter(
+function interpolateClassicMotionFrameFilter(
   startFrame: FlaXflElementBlock,
   endFrame: FlaXflElementBlock,
   progress: number,
-): ClassicMotionFrameBlurResult {
-  const startFilter = classicMotionFrameBlurFilter(startFrame, 'start');
+): ClassicMotionFrameFilterResult {
+  const startFilter = classicMotionFrameFilter(startFrame, 'start');
   if (!startFilter.ok) return startFilter;
-  const endFilter = classicMotionFrameBlurFilter(endFrame, 'end');
+  const endFilter = classicMotionFrameFilter(endFrame, 'end');
   if (!endFilter.ok) return endFilter;
   if (!startFilter.filter && !endFilter.filter) return { ok: true };
   if (!Number.isFinite(progress) || progress < 0 || progress > 1) {
     return { ok: false, message: 'motion filter progress must be finite and within 0..1' };
+  }
+  if (startFilter.filter?.kind === 'glow' || endFilter.filter?.kind === 'glow') {
+    // The two radii follow the same eased tween as Blur. Preserve the
+    // authored colour, opacity and composition only if both ends agree.
+    const a = startFilter.filter, b = endFilter.filter;
+    if (a?.kind !== 'glow' || b?.kind !== 'glow' ||
+        !classicMotionStaticFiltersMatch([{ ...a, blurX: b.blurX, blurY: b.blurY }], [b])) {
+      return { ok: false, message: 'unsupported frame filter interpolation: changing GlowFilter' };
+    }
   }
   const from = startFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
   const to = endFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
@@ -1988,7 +2060,8 @@ function classicMotionStaticFiltersMatch(
     const end = endFilters[index]!;
     if (start.kind !== end.kind || start.enabled !== end.enabled) return false;
     if (!start.enabled) return true;
-    return start.blurX === end.blurX &&
+    return !!start.inner === !!end.inner && !!start.knockout === !!end.knockout &&
+      start.blurX === end.blurX &&
       start.blurY === end.blurY &&
       start.color.toLowerCase() === end.color.toLowerCase() &&
       start.alpha === end.alpha &&
@@ -2201,7 +2274,7 @@ function classicMotionFramePairRejectionReason(
 
 type RigCalculationResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly message: string; readonly fromObjectMotion?: true };
+  | { readonly ok: false; readonly message: string; readonly fromObjectMotion?: true; readonly budgetExceeded?: true };
 
 interface RigEvaluationContext {
   readonly timelineXml: string;
@@ -2390,7 +2463,7 @@ function rigMotionParentPoses(
   const parentLayerIndex = startParent.value;
   if (parentLayerIndex === null) return { ok: true, value: null };
   if (ancestry.length > MAX_RIG_PARENT_DEPTH) {
-    return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+    return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
   }
   const start = evaluateRigLayerObjectMatrix(context, parentLayerIndex, Number(startFrame.attributes.index), ancestry);
   if (!start.ok) return start;
@@ -2462,7 +2535,7 @@ function evaluateRigLayerObjectMatrix(
       return { ok: false, message: `Rig parent cycle detected at layer ${cyclicDependency}` };
     }
     if (cached.maxParentDepth > 0 && ancestry.length + cached.maxParentDepth > MAX_RIG_PARENT_DEPTH) {
-      return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+      return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
     }
     return { ok: true, value: cached };
   }
@@ -2580,7 +2653,7 @@ function computeRigLayerObjectMatrix(
     };
   }
   if (nextAncestry.length > MAX_RIG_PARENT_DEPTH) {
-    return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+    return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
   }
   const parentAtStart = evaluateRigLayerObjectMatrix(context, parent.value, span.index, nextAncestry);
   if (!parentAtStart.ok) return parentAtStart;
@@ -2641,7 +2714,7 @@ function applyRigCorrectionToElements(
   if (parent.value === null) return { ok: true, value: elements };
   const ancestry = [layerIndex];
   if (ancestry.length > MAX_RIG_PARENT_DEPTH) {
-    return { ok: false, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
+    return { ok: false, budgetExceeded: true, message: `Rig parent chain exceeds depth ${MAX_RIG_PARENT_DEPTH}` };
   }
   const parentAtStart = evaluateRigLayerObjectMatrix(context, parent.value, frameSpanStart, ancestry);
   if (!parentAtStart.ok) return parentAtStart;
@@ -3158,12 +3231,13 @@ function buildGraphicFrameContext(
     isMask: boolean,
   ): LayerSampleResult<{
     readonly elements: readonly FlaDisplayListElement[];
-    readonly frameFilter?: FlaDisplayListBlurFilter;
+    readonly frameFilter?: FlaDisplayListFrameFilter;
   }> => {
     // Animate's export still uses mask geometry when the mask layer is hidden.
     const sampleVisible = selection.visible || isMask;
     let elements: readonly FlaDisplayListElement[] = [];
-    let frameFilter: FlaDisplayListBlurFilter | undefined;
+    let frameFilter: FlaDisplayListFrameFilter | undefined;
+    let opacity = 1;
     if (selection.kind === 'ik-pose' && sampleVisible) {
       const sampled = buildIkPoseFrameElements(selection.sourceFrame, selection.span, frameIndex,
         scope, selection.layerIndex, state, layerReasons);
@@ -3227,6 +3301,9 @@ function buildGraphicFrameContext(
       elements = rigged.value;
     } else if (selection.kind === 'authored-frame') {
       const frame = selection.sourceFrame;
+      const authoredOpacity = frameOpacity(frame);
+      if (authoredOpacity !== null) opacity = authoredOpacity;
+      else layerReasons.push('Unsupported frame color transform');
       const elementContainer = directChild(frame.xml, 'DOMFrame', 'elements') ?? frame;
       const indexedLayer = frameSpanIndex.layers[selection.layerIndex];
       const selectedLayerSpan = indexedLayer?.spans.find((span) => span.index === selection.span.index);
@@ -3239,7 +3316,7 @@ function buildGraphicFrameContext(
       const incomingMotionSpan = indexedLayer?.spans.find((span) =>
         span.tweenType === 'motion' && span.endExclusive === selection.span.index);
       if (incomingMotionSpan) {
-        const authoredFilterResult = classicMotionFrameBlurFilter(frame, 'end');
+        const authoredFilterResult = classicMotionFrameFilter(frame, 'end');
         if (!authoredFilterResult.ok) return fail('RENDER_FAILED', authoredFilterResult.message);
         if (authoredFilterResult.filter) {
           const incomingPairRejectionReason = classicMotionFramePairRejectionReason(
@@ -3271,6 +3348,10 @@ function buildGraphicFrameContext(
           outgoingMotionSpan.duration,
         )) {
         motionSpanMetadata = true;
+        if (!frameFilter) {
+          const authored = classicMotionFrameFilter(frame, 'start');
+          if (authored.ok && authored.filter?.kind === 'glow') frameFilter = authored.filter;
+        }
         const rawSync = outgoingMotionSpan.sourceFrame.attributes.motionTweenSync;
         motionSync = rawSync === undefined ? undefined : rawSync === 'true';
       }
@@ -3316,6 +3397,7 @@ function buildGraphicFrameContext(
         synchronizedElements,
       );
       if (!riggedElements.ok) {
+        if (riggedElements.budgetExceeded) return fail('BUDGET_EXCEEDED', riggedElements.message);
         if (!riggedElements.fromObjectMotion) {
           return fail('RENDER_FAILED', `Graphic frame ${frameIndex} has unsupported Rig parenting: ${riggedElements.message}`);
         }
@@ -3359,7 +3441,10 @@ function buildGraphicFrameContext(
         frameIndex,
         [selection.layerIndex],
       );
-      if (!rigParentPoses.ok) return rejectTween(rigParentPoses.message);
+      if (!rigParentPoses.ok) {
+        return rigParentPoses.budgetExceeded
+          ? fail('BUDGET_EXCEEDED', rigParentPoses.message) : rejectTween(rigParentPoses.message);
+      }
       const syncFirstFrames = classicMotionSyncFirstFrames(indexedLayer.spans, startSpan);
       if (!syncFirstFrames.ok) return rejectTween(syncFirstFrames.message);
       const sourceRotationResult = classicMotionRotationForFrame(startFrame);
@@ -3374,6 +3459,9 @@ function buildGraphicFrameContext(
       );
       if (!evaluatedProgress.ok) return rejectTween(evaluatedProgress.message);
       const progress = evaluatedProgress.progress;
+      const startOpacity = frameOpacity(startFrame), endOpacity = frameOpacity(endFrame);
+      if (startOpacity === null || endOpacity === null) return rejectTween('Unsupported frame color transform');
+      opacity = startOpacity + (endOpacity - startOpacity) * progress;
       const rawSync = startFrame.attributes.motionTweenSync;
       const sourceMotionSync = rawSync === undefined ? undefined : rawSync === 'true';
       const rigStartInverse = rigParentPoses.value ? inverse(rigParentPoses.value.start.matrix) : null;
@@ -3408,7 +3496,7 @@ function buildGraphicFrameContext(
       if (syncedStartElements.length !== endParsed.value.length || syncedStartElements.length === 0) {
         return rejectTween('Classic Motion endpoints must preserve the same non-empty display element count');
       }
-      const interpolatedFrameFilter = interpolateClassicMotionFrameBlurFilter(
+      const interpolatedFrameFilter = interpolateClassicMotionFrameFilter(
         startFrame,
         endFrame,
         progress,
@@ -3470,6 +3558,18 @@ function buildGraphicFrameContext(
         });
       }
       elements = interpolatedElements;
+    }
+    if (opacity !== 1 && elements.length) {
+      const item = elements[0];
+      // Animate fades the composed layer once. Fading each stroke separately
+      // darkens overlapping ink. Reuse an existing isolated group when possible.
+      if (elements.length === 1 && item?.kind === 'symbol' && item.symbolType === 'graphic' && !item.rgbaTransform) {
+        elements = [{ ...item, alphaMultiplier: (item.alphaMultiplier ?? 1) * opacity }];
+      } else if (elements.length === 1 && item?.kind === 'group') {
+        elements = [{ ...item, alphaMultiplier: opacity }];
+      } else {
+        elements = [{ kind: 'group', groupId: `frame-opacity-${selection.layerIndex}`, alphaMultiplier: opacity, elements }];
+      }
     }
     return { ok: true, value: { elements, ...(frameFilter ? { frameFilter } : {}) } };
   };
@@ -3696,7 +3796,13 @@ function needsIndexedSceneFrames(xml: string, state: SourceBuildState, hasMovieC
       // Use authored span timing for scenes containing hidden Folder content.
       if (type === 'mask' || (type === 'folder' && sourceLayerIsHidden(token.attributes))) return true;
     }
-    if (token.name === 'DOMFrame' && ['motion object', 'ik pose'].includes(token.attributes.tweenType?.trim().toLowerCase() ?? '')) return true;
+    if (token.name === 'frameColor') return true;
+    if (token.name === 'DOMFrame') {
+      // Counting DOMFrame nodes loses gaps and held frames on ordinary scene timelines.
+      const { index, duration, labelType, tweenType } = token.attributes;
+      if (Number(index) > 0 || Number(duration) > 1 || labelType ||
+          ['motion object', 'ik pose'].includes(tweenType?.trim().toLowerCase() ?? '')) return true;
+    }
     if (token.name !== 'DOMSymbolInstance') continue;
     const name = token.attributes.libraryItemName?.trim();
     if (!name) continue;
@@ -4022,16 +4128,19 @@ function* adaptFlaXflDisplaySourceSteps(
       `graphic:${shell.sourceLibraryItemName}`,
       state,
     );
-    if (!parsed.ok) {
-      if (shell.symbolType && shell.symbolType !== 'graphic') continue;
-      return parsed;
-    }
+    if (!parsed.ok && parsed.code === 'BUDGET_EXCEEDED') return parsed;
+    if (!parsed.ok && shell.symbolType && shell.symbolType !== 'graphic') continue;
+    // A broken frame in a sibling must not prevent opening an unrelated
+    // Graphic. Keep the failure on the frame so every actual consumer sees it.
+    const frameContext = parsed.ok ? parsed.value : {
+      frameIndex: 0, layers: [], unsupportedDisplayReason: parsed.message,
+    };
     const definition: FlaGraphicSymbolDefinition = {
       kind: 'graphic',
       libraryItemName: shell.sourceLibraryItemName,
       sourceFrameCount: shell.frameCount,
       ...(shell.scale9Grid ? { scale9Grid: shell.scale9Grid } : {}),
-      frameContext: parsed.value,
+      frameContext,
     };
     const descriptor = {
       ...definition,
@@ -4039,7 +4148,7 @@ function* adaptFlaXflDisplaySourceSteps(
       userLabel: shell.userLabel,
       frameCount: shell.frameCount,
       frameSpanIndex: shell.frameSpanIndex,
-      hasNestedSymbol: countNestedSymbols(parsed.value.layers.flatMap((layer) => layer.elements)),
+      hasNestedSymbol: countNestedSymbols(frameContext.layers.flatMap((layer) => layer.elements)),
       hasPotentialDisplayElements: timelineHasPotentialDisplayElements(shell.frameSpanIndex),
       timelineXml: shell.timelineXml,
       ...(shell.movieClipHasScript ? { movieClipHasScript: true } : {}),
@@ -4096,6 +4205,7 @@ function* adaptFlaXflDisplaySourceSteps(
     sceneTimelines.push({
       ...scene,
       frameCount,
+      ...(spans?.ok ? { frameSpanIndex: spans.value } : {}),
       frameContext: parsed.value,
       ...(firstObjectMotionFrameIndex !== undefined ? { firstObjectMotionFrameIndex } : {}),
       ...(laterCoverFrames.size ? { laterCoverFrameIndices: [...laterCoverFrames].sort((a, b) => a - b).slice(0, 16) } : {}),

@@ -143,6 +143,17 @@ function referenceVideoDemuxer(inputPath: string, allowGif: boolean): string[] {
   return ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
 }
 
+function videoAudioFilters(startSeconds: number, durationMs: number) {
+  // Prime the resampler with 100 ms of pre-roll. Anchor it to the picture,
+  // then discard those 4800 samples. A completely empty interval stays empty.
+  const warmStart = startSeconds - 0.1;
+  return [
+    'atrim=start=' + warmStart + ':end=' + (startSeconds + durationMs / 1000),
+    'asetpts=PTS-(' + warmStart + ')/TB', 'aresample=48000:first_pts=0',
+    'atrim=start_sample=4800:end_sample=' + (4800 + Math.round(durationMs * 48)), 'asetpts=PTS-STARTPTS',
+  ];
+}
+
 export class FFmpegAdapterError extends Error {
   constructor(
     readonly code: FFmpegErrorCode,
@@ -1177,6 +1188,7 @@ export class FFmpegAdapter {
       readonly maxFrames?: number;
       readonly streamIndex?: number;
       readonly expectedFrameCount?: number;
+      readonly previewWebp?: { width: number; height: number };
       readonly referenceWindow?: { readonly seekSeconds: number; readonly firstTick: number; readonly endTick: number };
     },
     signal?: AbortSignal,
@@ -1198,6 +1210,11 @@ export class FFmpegAdapter {
         ? `0:${rawInput.streamIndex}`
         : '0:v:0';
     const window = rawInput.referenceWindow;
+    const size = rawInput.previewWebp;
+    const filters = [
+      ...(window ? [`select=gte(pts\\,${window.firstTick})*lt(pts\\,${window.endTick})`] : []),
+      ...(size ? [`scale=${size.width}:${size.height}:flags=area`] : []),
+    ];
     const seek = window && window.seekSeconds > 0 && path.extname(inputPath).toLowerCase() !== '.gif'
       ? ['-seek_timestamp', '1', '-ss', String(window.seekSeconds), '-noaccurate_seek'] : [];
     const args = [
@@ -1211,14 +1228,15 @@ export class FFmpegAdapter {
       inputPath,
       '-map',
       mapSpec,
-      ...(window ? ['-vf', `select=gte(pts\\,${window.firstTick})*lt(pts\\,${window.endTick})`] : []),
+      ...(filters.length ? ['-vf', filters.join(',')] : []),
       '-vsync',
       '0',
       '-frames:v',
       String(maxFrames),
       '-start_number',
       '0',
-      path.join(outputDirectory, 'frame_%06d.png'),
+      ...(size ? ['-c:v', 'libwebp', '-quality', '85', '-compression_level', '3', '-f', 'image2'] : []),
+      path.join(outputDirectory, size ? 'frame_%06d.webp' : 'frame_%06d.png'),
     ];
     const result = await this.runProcess(this.ffmpegPath, args, { signal });
     if (signal?.aborted) {
@@ -1234,7 +1252,7 @@ export class FFmpegAdapter {
       });
     }
     const entries = (await readdir(outputDirectory))
-      .filter((name) => /^frame_\d{6}\.png$/u.test(name))
+      .filter((name) => (size ? /^frame_\d{6}\.webp$/u : /^frame_\d{6}\.png$/u).test(name))
       .sort((a, b) => a.localeCompare(b));
     if (entries.length === 0) {
       throw new FFmpegAdapterError('PROCESS_FAILED', '内嵌视频解码未产出任何可用画面帧。', {
@@ -1270,6 +1288,8 @@ export class FFmpegAdapter {
       readonly videoPath: string;
       readonly outputWavPath: string;
       readonly audioStreamIndex?: number;
+      /** Absolute video presentation time. Preserve any leading gap on the audio stream. */
+      readonly window?: { startSeconds: number; durationMs: number };
     },
     signal?: AbortSignal,
   ): Promise<{ readonly outputPath: string; readonly bytes: number }> {
@@ -1281,7 +1301,10 @@ export class FFmpegAdapter {
       throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     }
     const temporaryOutputPath = createTemporaryOutputPath(outputPath);
-    const format = path.extname(inputPath).toLowerCase() === '.webm' ? 'matroska' : 'mov';
+    const cut = rawInput.window;
+    const seek = cut && cut.startSeconds > 1
+      ? ['-seek_timestamp', '1', '-ss', String(cut.startSeconds - 1), '-noaccurate_seek'] : [];
+    const filters = cut ? videoAudioFilters(cut.startSeconds, cut.durationMs) : [];
     const audioMapSpec =
       rawInput.audioStreamIndex !== undefined &&
       Number.isInteger(rawInput.audioStreamIndex) &&
@@ -1293,17 +1316,14 @@ export class FFmpegAdapter {
       '-hide_banner',
       '-loglevel',
       'error',
-      '-protocol_whitelist',
-      'file',
-      '-enable_drefs',
-      '0',
-      '-f',
-      format,
+      ...referenceVideoDemuxer(inputPath, false),
+      ...(cut ? ['-copyts', ...seek] : []),
       '-i',
       inputPath,
       '-vn',
       '-map',
       audioMapSpec,
+      ...(cut ? ['-af', filters.join(','), '-map_metadata', '-1', '-bitexact'] : []),
       '-c:a',
       'pcm_s16le',
       '-ar',
@@ -1327,8 +1347,8 @@ export class FFmpegAdapter {
         });
       }
       const stats = await stat(temporaryOutputPath).catch(() => null);
-      if (!stats?.isFile() || stats.size === 0) {
-        throw new FFmpegAdapterError('PROCESS_FAILED', '提取的内嵌视频音轨为空。', {
+      if (!stats?.isFile() || stats.size <= (cut ? 44 : 0)) {
+        throw new FFmpegAdapterError('PROCESS_FAILED', cut ? '这段画面内没有声音。' : '提取的内嵌视频音轨为空。', {
           executable: this.ffmpegPath,
           args,
           exitCode: result.code,
@@ -1783,6 +1803,58 @@ export class FFmpegAdapter {
   async inspectDeliveryAudioWindow(input: string, window: DeliveryAudioWindow) {
     const signal = AbortSignal.timeout(20_000);
     return inspectDeliveryAudioWindow(args => this.runProcess(this.ffmpegPath, args, { signal }), input, window);
+  }
+
+  // A twenty-second mono PCM16 audition at 24 kHz fits the library's
+  // existing 1 MiB response budget. The import path keeps the source file.
+  /** Optional sound is for audition only. Imports always read the original. */
+  async writeMotionPreview(input: string, output: string, clip: FlaNativeVideoProbe, signal: AbortSignal, sound = false) {
+    signal.throwIfAborted();
+    const file = path.resolve(input);
+    const first = clip.presentationTicks[0]!;
+    const begin = clip.referenceRange ? clip.startTick : first;
+    const duration = Math.min(10, clip.durationSeconds);
+    const factor = Math.min(1, 480 / Math.max(clip.width, clip.height));
+    const scale = (size: number) => Math.max(2, 2 * Math.round(size * factor / 2));
+    const timeBase = clip.timeBase.numerator / clip.timeBase.denominator;
+    const startSeconds = Math.max(first * timeBase, clip.streamStartTick * timeBase + (clip.referenceRange?.startMs ?? 0) / 1000);
+    const audioArgs = sound && clip.hasAudio
+      ? ['-map', clip.audioStreamIndex == null ? '0:a:0' : '0:' + clip.audioStreamIndex,
+        '-af', videoAudioFilters(startSeconds, duration * 1000).join(','), '-ac', '2', '-c:a', 'libopus', '-b:a', '64k']
+      : ['-an'];
+    const seek = (clip.referenceRange?.seekSeconds ?? 0) - (sound ? 1 : 0);
+    const filters = [
+      'trim=start_pts=' + first + ':end_pts=' + clip.endTick,
+      // A frame held across the left edge belongs at time zero, without its preroll.
+      'setpts=max(PTS-(' + begin + ')\\,0)', 'fps=fps=12:round=up',
+      'scale=' + scale(clip.width) + ':' + scale(clip.height), 'setsar=1',
+    ];
+    const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n', ...referenceVideoDemuxer(file, true),
+      '-max_pixels', String(FLA_NATIVE_VIDEO_MAX_PIXELS), '-copyts',
+      ...(seek > 0 && clip.codec !== 'gif' ? ['-seek_timestamp', '1', '-ss', String(seek), '-noaccurate_seek'] : []),
+      '-i', file, '-map', '0:' + clip.streamIndex, ...audioArgs, '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
+      '-vf', filters.join(','), '-t', String(duration), '-frames:v', '120', '-c:v', 'libvpx-vp9',
+      // The bundled encoder can drop the delayed tail of the second (alpha) stream.
+      '-deadline', 'realtime', '-lag-in-frames', '0', '-cpu-used', '6', '-threads', '2', '-b:v', '420k', '-pix_fmt',
+      clip.codec === 'gif' ? 'yuva420p' : 'yuv420p', '-auto-alt-ref', '0', '-f', 'webm', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
+    signal.throwIfAborted();
+    if (result.code !== 0) throw Error('Motion preview failed.');
+    return Math.ceil(duration * 1000 - 1e-8);
+  }
+
+  async writeAudioAudition(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal) {
+    if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
+        durationMs <= 0 || durationMs > 20_000) throw Error('Invalid audition interval.');
+    signal.throwIfAborted();
+    const format = path.extname(input).toLowerCase() === '.mp3' ? 'mp3' : 'wav';
+    const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-n',
+      '-ss', String(startMs / 1000), '-protocol_whitelist', 'file', '-f', format, '-i', path.resolve(input),
+      '-t', String(durationMs / 1000), '-map', '0:a:0', '-map_metadata', '-1', '-vn',
+      '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', '-f', 'wav', output];
+    const result = await this.runProcess(this.ffmpegPath, args, { signal });
+    signal.throwIfAborted();
+    if (result.code !== 0) throw Error('Audio audition failed.');
   }
 
   async decodeMouthPosePcm(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal): Promise<void> {

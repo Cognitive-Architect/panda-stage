@@ -103,6 +103,7 @@ import {
   adaptFlaXflDisplaySource,
   adaptFlaXflDisplaySourceCooperatively,
   getFlaXflDirectChildren,
+  currentFlaFrameBatch,
   type FlaStaticSnapshotDisplaySourceExecution,
   type FlaStaticSnapshotDisplaySource,
 } from './fla-static-snapshot-display-list-adapter';
@@ -527,7 +528,40 @@ interface ParsedShape {
   readonly issue: ShapeParseIssue | null;
 }
 
+// Cache source geometry only. Frame-specific transforms, masks, gradient ids
+// and every composition budget are evaluated on each visit as before.
+type ShapeBatch = {
+  shapes: Map<string, ParsedShape>;
+  chars: number;
+  commands: number;
+  paths: WeakMap<ParsedShape, StyleAwareShapeRepresentation>;
+  fills: WeakMap<StyleAwareShapeRepresentation, ReconstructedFills>;
+};
+const batches = new WeakMap<object, ShapeBatch>();
+function currentShapes() {
+  const key = currentFlaFrameBatch();
+  if (!key) return;
+  let batch = batches.get(key);
+  if (!batch) {
+    batch = { shapes: new Map(), chars: 0, commands: 0, paths: new WeakMap(), fills: new WeakMap() };
+    batches.set(key, batch);
+  }
+  return batch;
+}
+
 function parseShapeAt(block: string): ParsedShape {
+  const batch = currentShapes();
+  const existing = batch?.shapes.get(block);
+  if (existing) return existing;
+  const shape = parseShapeBlock(block);
+  if (batch && !shape.issue && batch.chars + block.length <= 6 * 1024 * 1024 && batch.shapes.size < 8192) {
+    batch.shapes.set(block, shape);
+    batch.chars += block.length;
+  }
+  return shape;
+}
+
+function parseShapeBlock(block: string): ParsedShape {
   const fillStyles: ParsedShapeStyle[] = [];
   const strokeStyles: ParsedShapeStyle[] = [];
   const edgeStrings: ParsedShapeEdge[] = [];
@@ -644,6 +678,9 @@ function buildStyleAwareShapeRepresentation(
   shape: ParsedShape,
   shapeId: string,
 ): { readonly ok: true; readonly representation: StyleAwareShapeRepresentation } | BuildSvgFailure {
+  const batch = currentShapes();
+  const ready = batch?.paths.get(shape);
+  if (ready) return { ok: true, representation: ready };
   if (shape.issue) {
     return { ok: false, code: shape.issue.code, message: `Shape ${shapeId}: ${shape.issue.message}` };
   }
@@ -659,9 +696,15 @@ function buildStyleAwareShapeRepresentation(
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-source budget exceeded' };
   }
 
+  // Animate can append thousands of unpainted cubic editing guides to
+  // ordinary painted edges. They draw neither ink nor a fill. Keep standalone
+  // paths (including masks), and cubics that carry any paint of their own.
+  const hasPaint = (edge: ParsedShapeEdge) =>
+    edge.fillStyle0 !== null || edge.fillStyle1 !== null || edge.strokeStyle !== null;
+  const hasPaintedEdges = shape.edgeStrings.some(edge => edge.edges && hasPaint(edge));
   for (let edgeIndex = 0; edgeIndex < shape.edgeStrings.length; edgeIndex += 1) {
     const edge = shape.edgeStrings[edgeIndex];
-    if (!edge) continue;
+    if (!edge || (hasPaintedEdges && edge.cubics && !edge.edges && !hasPaint(edge))) continue;
     edgeReferences.push({
       fillStyle0: edge.fillStyle0,
       fillStyle1: edge.fillStyle1,
@@ -726,18 +769,13 @@ function buildStyleAwareShapeRepresentation(
     }
   }
 
-  return {
-    ok: true,
-    representation: {
-      fillStyles: shape.fillStyles,
-      strokeStyles: shape.strokeStyles,
-      edgeReferences,
-      commands,
-      styleRuns,
-      styleChanges,
-      styleSourceChars,
-    },
-  };
+  const representation = { fillStyles: shape.fillStyles, strokeStyles: shape.strokeStyles, edgeReferences,
+    commands, styleRuns, styleChanges, styleSourceChars };
+  if (batch && batch.commands + commands.length <= 200_000) {
+    batch.paths.set(shape, representation);
+    batch.commands += commands.length;
+  }
+  return { ok: true, representation };
 }
 
 type FillDrawCommand = Extract<DecodedEdges['commands'][number], { type: 'L' | 'Q' | 'C' }>;
@@ -1117,6 +1155,21 @@ function matchesEvidenceBoundLinearStroke(
   });
 }
 
+// Compact XFL uses the same round fixed-width stroke as solid ink and
+// ordinary pad/sRGB paint. Validate color stops and matrix values below in
+// parseLinearGradientPaint, including the held color after the second stop.
+function isSimpleTwoStopStroke(solidStrokeXml: string, gradientBlock: string): boolean {
+  const ink = xmlAttributes(solidStrokeXml.match(/<SolidStroke\b[^>]*>/u)?.[0]);
+  if (!ink || !hasExactAttributeNames(ink, ['scaleMode', 'weight']) ||
+      ink.scaleMode !== 'normal' || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
+  if (!hasExactAttributeNames(xmlAttributes(gradientBlock.match(/<LinearGradient\b[^>]*>/u)?.[0]), [])) return false;
+  const matrix = xmlAttributes(gradientBlock.match(/<Matrix\b[^>]*>/u)?.[0]);
+  if (!hasExactAttributeNames(matrix, ['a', 'd', 'tx', 'ty']) &&
+      !hasExactAttributeNames(matrix, ['a', 'b', 'c', 'd', 'tx', 'ty'])) return false;
+  const stops = extractSelfClosingTags(gradientBlock, 'GradientEntry');
+  return stops.length === 2 && stops.every(tag => hasExactAttributeNames(xmlAttributes(tag), ['color', 'ratio']));
+}
+
 function hasExplicitSafeLinearStrokeSemantics(
   solidStrokeXml: string,
   gradientBlock: string,
@@ -1408,6 +1461,9 @@ function reconstructFills(
   renderTargetId: string,
   frameIndex: number,
 ): { readonly ok: true; readonly result: ReconstructedFills } | BuildSvgFailure {
+  const cache = currentShapes()?.fills;
+  const ready = cache?.get(representation);
+  if (ready) return { ok: true, result: ready };
   const stylesByIndex = new Map(representation.fillStyles.map((style) => [style.index, style]));
   const boundaryByStyle = new Map<number, FillBoundarySegment[]>();
   const resolvedStyles = new Map<number, ReconstructedFillPaint | BitmapFillPaint>();
@@ -1599,10 +1655,9 @@ function reconstructFills(
     });
     contourCount += stitched.contourCount;
   }
-  return {
-    ok: true,
-    result: { fills, contourCount, boundarySegmentCount: segmentCount },
-  };
+  const result = { fills, contourCount, boundarySegmentCount: segmentCount };
+  if (cache && representation.fillStyles.every(style => style.type === 'solid')) cache.set(representation, result);
+  return { ok: true, result };
 }
 
 /**
@@ -1688,6 +1743,7 @@ type StrokeScaleMode = 'normal' | 'horizontal';
 type StrokeDrawCommand = Extract<DecodedEdges['commands'][number], { type: 'L' | 'Q' | 'C' }>;
 
 interface ParsedSolidStrokeStyle {
+  readonly dash?: readonly [number, number];
   readonly color: string;
   readonly opacity: number;
   readonly gradientPaint: ReconstructedFillPaint | null;
@@ -1825,9 +1881,19 @@ function parseSolidStrokeStyle(
     code: 'RENDER_FAILED',
     message: `Shape ${shapeId} StrokeStyle ${style.index} has a malformed ${detail}`,
   });
-  const solidStrokeBlocks = extractBalancedBlocks(style.sourceXml, 'SolidStroke');
-  if (solidStrokeBlocks.length !== 1) return unsupported('non-SolidStroke construct');
-  const solidStrokeXml = solidStrokeBlocks[0] as string;
+  const dashed = extractBalancedBlocks(style.sourceXml, 'DashedStroke');
+  const solid = extractBalancedBlocks(style.sourceXml, 'SolidStroke');
+  if (solid.length + dashed.length !== 1) return unsupported('stroke construct');
+  const strokeTag = dashed.length ? 'DashedStroke' : 'SolidStroke';
+  const solidStrokeXml = (dashed[0] ?? solid[0])!;
+  let dash: [number, number] | undefined;
+  if (dashed.length) {
+    // XFL uses local pixels for both lengths. Leave scaling to the path's SVG transform.
+    dash = [Number(attributeFromElement(solidStrokeXml, strokeTag, 'dash1') ?? 6),
+      Number(attributeFromElement(solidStrokeXml, strokeTag, 'dash2') ?? 6)];
+    if (!dash.every(value => Number.isFinite(value) && value > 0)) return malformed('dash length or gap');
+    if (style.type !== 'solid') return unsupported('dashed gradient stroke');
+  }
   const variableWidth = parseVariablePointWidthMarkers(solidStrokeXml, shapeId, style.index);
   if (!variableWidth.ok) return variableWidth;
   const fillBlocks = extractBalancedBlocks(solidStrokeXml, 'fill');
@@ -1853,7 +1919,8 @@ function parseSolidStrokeStyle(
     const gradientBlock = extractBalancedBlocks(style.sourceXml, 'LinearGradient')[0];
     if (!gradientBlock) return unsupported('linear-gradient stroke paint structure');
     const matchesEvidence = matchesEvidenceBoundLinearStroke(style, solidStrokeXml);
-    const hasExplicitSemantics = hasExplicitSafeLinearStrokeSemantics(solidStrokeXml, gradientBlock);
+    const supportedPaint = hasExplicitSafeLinearStrokeSemantics(solidStrokeXml, gradientBlock) ||
+      (!variableWidth.block && isSimpleTwoStopStroke(solidStrokeXml, gradientBlock));
     const closedStructure = hasClosedLinearStrokeStructure(
       style,
       solidStrokeXml,
@@ -1861,7 +1928,7 @@ function parseSolidStrokeStyle(
       gradientBlock,
       variableWidth.block,
     );
-    if (!closedStructure || (!matchesEvidence && !hasExplicitSemantics)) {
+    if (!closedStructure || (!matchesEvidence && !supportedPaint)) {
       const matrixBlocks = extractBalancedBlocks(gradientBlock, 'matrix');
       const matrixTags = matrixBlocks.length === 1
         ? (matrixBlocks[0] as string).match(/<Matrix\b[^>]*\/?\s*>/gu) ?? []
@@ -1912,7 +1979,7 @@ function parseSolidStrokeStyle(
     return unsupported(`${style.type} stroke fill`);
   }
 
-  const rawWidth = attributeFromElement(solidStrokeXml, 'SolidStroke', 'weight');
+  const rawWidth = attributeFromElement(solidStrokeXml, strokeTag, 'weight');
   const width = rawWidth === null ? 1 : Number(rawWidth);
   if (!Number.isFinite(width) || width < 0) {
     return {
@@ -1923,17 +1990,17 @@ function parseSolidStrokeStyle(
   }
   if (width === 0) return unsupported('zero-weight hairline stroke');
 
-  const rawCap = attributeFromElement(solidStrokeXml, 'SolidStroke', 'caps') ?? 'round';
+  const rawCap = attributeFromElement(solidStrokeXml, strokeTag, 'caps') ?? 'round';
   const cap: StrokeCap | null = rawCap === 'none' || rawCap === 'butt' ? 'butt' :
     rawCap === 'round' ? 'round' : rawCap === 'square' ? 'square' : null;
   if (!cap) return unsupported(`cap value "${rawCap}"`);
 
-  const rawJoin = attributeFromElement(solidStrokeXml, 'SolidStroke', 'joints') ?? 'round';
+  const rawJoin = attributeFromElement(solidStrokeXml, strokeTag, 'joints') ?? 'round';
   const join: StrokeJoin | null = rawJoin === 'miter' ? 'miter' :
     rawJoin === 'round' ? 'round' : rawJoin === 'bevel' ? 'bevel' : null;
   if (!join) return unsupported(`join value "${rawJoin}"`);
 
-  const rawMiterLimit = attributeFromElement(solidStrokeXml, 'SolidStroke', 'miterLimit');
+  const rawMiterLimit = attributeFromElement(solidStrokeXml, strokeTag, 'miterLimit');
   const miterLimit = rawMiterLimit === null ? 3 : Number(rawMiterLimit);
   if (!Number.isFinite(miterLimit) || miterLimit < 1) {
     return {
@@ -1943,13 +2010,14 @@ function parseSolidStrokeStyle(
     };
   }
 
-  const scaleMode = attributeFromElement(solidStrokeXml, 'SolidStroke', 'scaleMode') ?? 'normal';
+  const scaleMode = attributeFromElement(solidStrokeXml, strokeTag, 'scaleMode') ?? 'normal';
   if (scaleMode !== 'normal' && scaleMode !== 'horizontal') return unsupported(`scaleMode "${scaleMode}"`);
+  if (dash && (scaleMode !== 'normal' || variableWidth.markers)) return unsupported('scaled or variable-width dash');
   if (gradientPaint && scaleMode !== 'normal') return unsupported(`gradient scaleMode "${scaleMode}"`);
   if (variableWidth.markers && scaleMode !== 'normal') {
     return unsupported(`variable-width stroke scaleMode "${scaleMode}"`);
   }
-  const pixelHinting = attributeFromElement(solidStrokeXml, 'SolidStroke', 'pixelHinting');
+  const pixelHinting = attributeFromElement(solidStrokeXml, strokeTag, 'pixelHinting');
   if (pixelHinting !== null && pixelHinting !== 'true' && pixelHinting !== 'false') {
     return {
       ok: false,
@@ -1970,6 +2038,7 @@ function parseSolidStrokeStyle(
       join,
       miterLimit,
       scaleMode,
+      ...(dash ? { dash } : {}),
       ...(variableWidth.markers ? { variableWidthMarkers: variableWidth.markers } : {}),
     },
   };
@@ -2746,27 +2815,28 @@ export async function buildRenderableTargetDirectory(
   bytes: Uint8Array,
   source: FlaStaticSnapshotDisplaySource,
   includeAuthoredStates: boolean,
-  execution: FlaStaticSnapshotDisplaySourceExecution,
+  execution: FlaStaticSnapshotDisplaySourceExecution | undefined,
   listed?: readonly BuildCatalogSuccess['entries'][number][],
 ): Promise<FlaRenderableTargetDirectory | null> {
   const entries: DirectoryEntry[] = [];
   const listedIds = listed && new Set(listed.map(entry => entry.target.renderTargetId));
   const listedSymbols = listed && new Set(listed.map(entry => entry.target.sourceLibraryItemName));
   const targetId = renderTargetIdsForSource(bytes);
-  const scene = source.sceneTimelines[0];
-  if (!listed && scene && scene.frameCount > 0) {
+  for (const scene of source.sceneTimelines) {
+    if (listed || scene.frameCount <= 0) continue;
     const frameCount = Math.min(100_000, scene.playbackFrameCount ?? scene.frameCount);
     const frameIndex = Math.min(frameCount - 1, scene.frameContext.layers.some((layer) =>
       layer.visible && layer.elements.length > 0) ? 0 : scene.laterCoverFrameIndices?.[0] ?? 0);
     const target: FlaRenderTarget = {
       renderTargetId: targetId('scene\u0000timeline\u0000' + scene.index),
-      kind: 'scene', userLabel: `主场景 · 第 ${frameIndex + 1} 帧`,
+      kind: 'scene', userLabel: (scene.index === 0 ? '主场景' : '第 ' + (scene.index + 1) + ' 场') + ` · 第 ${frameIndex + 1} 帧`,
       sourceTimelineIndex: scene.index, frameCount, selectedFrameIndex: frameIndex,
       compatibility: ['unknown'],
     };
     entries.push({ descriptor: { target, catalogRole: 'scene' }, searchText: target.userLabel });
   }
   const references: VisibleSceneGraphicReference[] = [];
+  const scene = source.sceneTimelines[0];
   for (const layer of scene?.frameContext.layers ?? []) {
     if (layer.visible) collectVisibleSceneGraphicReferences(layer.elements, references);
   }
@@ -2790,7 +2860,7 @@ export async function buildRenderableTargetDirectory(
     Number(referencedFrames.has(b.sourceLibraryItemName)) - Number(referencedFrames.has(a.sourceLibraryItemName)) ||
     Number(b.hasNestedSymbol) - Number(a.hasNestedSymbol));
   for (let index = 0; index < symbols.length; index += 1) {
-    if (index % 32 === 0) {
+    if (execution && index % 32 === 0) {
       await execution.yieldToEventLoop();
       if (!execution.shouldContinue()) return null;
     }
@@ -2836,7 +2906,7 @@ export async function buildRenderableTargetDirectory(
       ].join(' ').toLocaleLowerCase('en-US') });
     }
   }
-  return execution.shouldContinue() ? entries : null;
+  return execution && !execution.shouldContinue() ? null : entries;
 }
 
 // ---- Public catalog builder ----
@@ -2848,6 +2918,7 @@ export async function buildRenderableTargetCatalog(
     readonly deferChecks?: true;
     readonly metadataOnlyBitmaps?: boolean;
     readonly frameSuggestionsFor?: FlaSourceFrameSuggestionQuery;
+    readonly sequenceTargetId?: string;
   } = {},
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   execution?: FlaStaticSnapshotDisplaySourceExecution,
@@ -2869,6 +2940,20 @@ export async function buildRenderableTargetCatalog(
       ok: true, entries: [], omittedCandidateCount: 0,
       summary: '源关键帧',
       frameSuggestions: listSourceFrameSuggestions(source, options.frameSuggestionsFor),
+    };
+  }
+  // An accepted directory pick may be a later scene or beyond the bounded
+  // contact sheet. Rebuild its identity from these bytes for render and commit.
+  if (options.sequenceTargetId) {
+    const directory = await buildRenderableTargetDirectory(bytes, source, false, execution);
+    if (!directory) return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
+    const match = directory.find(row => row.descriptor.target.renderTargetId === options.sequenceTargetId);
+    if (match) return {
+      // As in the sequence catalog below, an empty frame is a timed hold
+      // of transparency. Only single-frame directory previews reject blanks.
+      ok: true, entries: [{ ...match.descriptor, target: { ...match.descriptor.target, compatibility: ['degraded'] },
+        previewSupported: false, isBlank: false, unchecked: true }],
+      omittedCandidateCount: 0, summary: '选定的时间轴',
     };
   }
   const targetId = renderTargetIdsForSource(bytes);
@@ -3990,25 +4075,10 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
   const flattened = flattenResolvedDisplayList(displayList, shapeBlocks, renderTargetId, input.symbolVisibility);
   if (!flattened.ok) return flattened;
 
-  const frameBlurIdByLayer = new Map<FlaResolvedDisplayLayer, string>();
+  const frameFilterIdByLayer = new Map<FlaResolvedDisplayLayer, string>();
   const frameBlurById = new Map<string, FlaDisplayListBlurFilter>();
-  let maxFrameBlurExpansionX = 0;
-  let maxFrameBlurExpansionY = 0;
-  for (const [layerIndex, layer] of displayList.layers.entries()) {
-    if (!layer.frameFilter) continue;
-    if (!isSupportedFrameBlurFilter(layer.frameFilter)) {
-      return { ok: false, code: 'TARGET_UNSUPPORTED', message: `Layer ${layer.name} contains an unsupported frame filter` };
-    }
-    if (!flattened.leaves.some((leaf) => leaf.layer === layer)) continue;
-    const filterId = `fla-frame-blur-${crypto.createHash('sha256')
-      .update(`${renderTargetId}\u0000${layerIndex}`)
-      .digest('hex').slice(0, 24)}`;
-    frameBlurIdByLayer.set(layer, filterId);
-    frameBlurById.set(filterId, layer.frameFilter);
-    maxFrameBlurExpansionX = Math.max(maxFrameBlurExpansionX, Math.ceil(layer.frameFilter.blurX * 3));
-    maxFrameBlurExpansionY = Math.max(maxFrameBlurExpansionY, Math.ceil(layer.frameFilter.blurY * 3));
-  }
-
+  let maxFrameFilterExpansionX = 0;
+  let maxFrameFilterExpansionY = 0;
   type CompositeGroup = Extract<FlaResolvedDisplayNode, { readonly kind: 'group' }>;
   type ResolvedTextNode = Extract<FlaResolvedDisplayNode, { readonly kind: 'text' }>;
   const instanceFilterByGroup = new Map<CompositeGroup, { id: string; x: number; y: number }>();
@@ -4092,6 +4162,36 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     instancePrimitivesById.set(id, markup);
     return { id, x: expansionX, y: expansionY };
   };
+  for (const [layerIndex, layer] of displayList.layers.entries()) {
+    if (!layer.frameFilter) continue;
+    if (layer.frameFilter.kind === 'glow') {
+      const glow = layer.frameFilter;
+      if (glow.enabled !== true || !/^#[0-9a-f]{6}$/iu.test(glow.color) || glow.distance !== 0 ||
+          !Number.isFinite(glow.angle) || !Number.isFinite(glow.alpha) || glow.alpha < 0 || glow.alpha > 1 ||
+          ![glow.blurX, glow.blurY, glow.strength].every(value => Number.isFinite(value) && value >= 0 && value <= 255)) {
+        return { ok: false, code: 'TARGET_UNSUPPORTED', message: `Layer ${layer.name} contains an invalid frame glow` };
+      }
+      if (!flattened.leaves.some(leaf => leaf.layer === layer)) continue;
+      const effect = compileInstanceFilters([glow]);
+      if (!effect) return { ok: false, code: 'TARGET_UNSUPPORTED', message: 'Cannot render frame glow.' };
+      frameFilterIdByLayer.set(layer, effect.id);
+      maxFrameFilterExpansionX = Math.max(maxFrameFilterExpansionX, effect.x);
+      maxFrameFilterExpansionY = Math.max(maxFrameFilterExpansionY, effect.y);
+      continue;
+    }
+    if (!isSupportedFrameBlurFilter(layer.frameFilter)) {
+      return { ok: false, code: 'TARGET_UNSUPPORTED', message: `Layer ${layer.name} contains an unsupported frame filter` };
+    }
+    if (!flattened.leaves.some((leaf) => leaf.layer === layer)) continue;
+    const filterId = `fla-frame-blur-${crypto.createHash('sha256')
+      .update(`${renderTargetId}\u0000${layerIndex}`)
+      .digest('hex').slice(0, 24)}`;
+    frameFilterIdByLayer.set(layer, filterId);
+    frameBlurById.set(filterId, layer.frameFilter);
+    maxFrameFilterExpansionX = Math.max(maxFrameFilterExpansionX, Math.ceil(layer.frameFilter.blurX * 3));
+    maxFrameFilterExpansionY = Math.max(maxFrameFilterExpansionY, Math.ceil(layer.frameFilter.blurY * 3));
+  }
+
   let instanceExpansionX = 0;
   let instanceExpansionY = 0;
   for (const { node, compositeGroups } of flattened.leaves) {
@@ -4139,8 +4239,8 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Composition exceeds the cumulative instance filter expansion budget' };
   }
   const filterExpansion = {
-    x: maxFrameBlurExpansionX + instanceExpansionX,
-    y: maxFrameBlurExpansionY + instanceExpansionY,
+    x: maxFrameFilterExpansionX + instanceExpansionX,
+    y: maxFrameFilterExpansionY + instanceExpansionY,
   };
 
   const graphicBounds = framingMode === 'content' ? createBounds() : null;
@@ -4493,7 +4593,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
         openLayerFilter = false;
       }
       openLayer = layer;
-      const filterId = frameBlurIdByLayer.get(layer);
+      const filterId = frameFilterIdByLayer.get(layer);
       if (filterId) {
         const openFailure = appendCompositeGroupTag(`<g filter="url(#${filterId})">`);
         if (openFailure) return openFailure;
@@ -4827,7 +4927,8 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
             ? ` transform="${matrixToSvgTransform(node.worldTransform)}"`
             : '';
           const strokePaint = style.gradientPaint?.svgPaint ?? style.color;
-          const pathNode = `<path d="${pathD}"${transformAttribute} fill="none" stroke="${strokePaint}" stroke-opacity="${formatSvgNumber(style.opacity)}" stroke-width="${formatSvgNumber(expansion.width)}" stroke-linecap="${style.cap}" stroke-linejoin="${style.join}" stroke-miterlimit="${formatSvgNumber(style.miterLimit)}"/>`;
+          const dash = style.dash ? ' stroke-dasharray="' + style.dash.map(formatSvgNumber).join(' ') + '"' : '';
+          const pathNode = `<path d="${pathD}"${transformAttribute}${dash} fill="none" stroke="${strokePaint}" stroke-opacity="${formatSvgNumber(style.opacity)}" stroke-width="${formatSvgNumber(expansion.width)}" stroke-linecap="${style.cap}" stroke-linejoin="${style.join}" stroke-miterlimit="${formatSvgNumber(style.miterLimit)}"/>`;
           const appendFailure = appendEmittedNode(pathNode, leafClips);
           if (appendFailure) return appendFailure;
           strokePathCount += 1;

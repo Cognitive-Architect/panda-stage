@@ -158,6 +158,64 @@ export type FlaGraphicShapeOverrides = z.infer<
   typeof FlaGraphicShapeOverridesSchema
 >;
 
+// Instance edits can span many exposures of the same drawing. Keep the first
+// occurrence in its normal slot and store only the other addresses alongside it.
+// This is a flat value, never a chain of references to other frames.
+const InstanceDrawingSchema = FlaGraphicShapeNodeOverrideSchema.extend({
+  repeatAt: z.array(z.tuple([z.int().nonnegative(), z.string().startsWith('[').max(65_536)])).optional(),
+});
+export const FlaGraphicInstanceShapeOverridesSchema = z.record(
+  FlaGraphicShapeOverridesSchema.keyType,
+  z.record(FlaGraphicShapeOverridesSchema.valueType.keyType, InstanceDrawingSchema),
+);
+type InstanceDrawings = z.infer<typeof FlaGraphicInstanceShapeOverridesSchema>;
+
+export function compactInstanceDrawings(drawings: FlaGraphicShapeOverrides): InstanceDrawings {
+  const packed: InstanceDrawings = {};
+  const first = new Map<string, z.infer<typeof InstanceDrawingSchema>>();
+  for (const [frame, entries] of Object.entries(drawings)) {
+    for (const [path, node] of Object.entries(entries)) {
+      const key = JSON.stringify(node);
+      const owner = first.get(key);
+      if (owner) (owner.repeatAt ??= []).push([Number(frame), path]);
+      else {
+        const copy = { ...node };
+        first.set(key, copy);
+        (packed[frame] ??= {})[path] = copy;
+      }
+    }
+  }
+  return packed;
+}
+
+// The editor works with immutable snapshots. Reuse the resolved view across
+// playback, the inspector and export, and split a single slot on the next edit.
+const resolvedDrawings = new WeakMap<InstanceDrawings, FlaGraphicShapeOverrides>();
+export function resolveInstanceDrawings(stored: InstanceDrawings | undefined): FlaGraphicShapeOverrides | undefined {
+  if (!stored) return;
+  const cached = resolvedDrawings.get(stored);
+  if (cached) return cached;
+  let expanded: FlaGraphicShapeOverrides | undefined;
+  for (const [frame, entries] of Object.entries(stored)) {
+    for (const [path, owner] of Object.entries(entries)) {
+      if (!owner.repeatAt) continue;
+      expanded ??= Object.fromEntries(Object.entries(stored).map(([f, nodes]) => [f, { ...nodes }]));
+      const { repeatAt, ...drawing } = owner;
+      expanded[frame]![path] = drawing;
+      for (const [ordinal, key] of repeatAt) (expanded[ordinal] ??= {})[key] = drawing;
+    }
+  }
+  const result = expanded ?? stored;
+  resolvedDrawings.set(stored, result);
+  return result;
+}
+
+// Preserve the original frame-addressed format for ordinary manual edits.
+// A palette already stored with repeats needs its owner slots reassigned.
+export function storeEditedInstanceDrawings(previous: InstanceDrawings | undefined, next: FlaGraphicShapeOverrides) {
+  return resolveInstanceDrawings(previous) === previous ? next : compactInstanceDrawings(next);
+}
+
 export interface FlaShapeVertexTarget {
   readonly contourIndex: number;
   readonly commandIndex: number;
@@ -556,6 +614,10 @@ function minDistancePointToPoly(pt: Pt, poly: readonly Pt[]): number {
   for (let i = 0; i + 1 < poly.length; i += 1) {
     const a = poly[i]!;
     const b = poly[i + 1]!;
+    // Once a nearby edge is known, a segment entirely beyond that distance
+    // along either axis cannot improve the minimum.
+    if ((a.x < pt.x - min && b.x < pt.x - min) || (a.x > pt.x + min && b.x > pt.x + min) ||
+        (a.y < pt.y - min && b.y < pt.y - min) || (a.y > pt.y + min && b.y > pt.y + min)) continue;
     const d = distToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y);
     if (d < min) min = d;
   }
@@ -866,6 +928,7 @@ export function decomposeSvgToEditableShapeRegions(
     return {
       regionRef,
       grp,
+      bounds: rawStrokes.length ? grp.polys.map(polylineBounds) : [],
       strokes: [] as FlaEditableStroke[],
     };
   });
@@ -891,7 +954,12 @@ export function decomposeSvgToEditableShapeRegions(
     ];
     const samples = [...new Set(sampleIndices)].map((i) => strokePts[i]!);
     const tol = Math.max(2.5, stroke.lineWidth * 0.75 + 1.5);
-    const scored = preliminaryRegions.map((item) => {
+    // Only a region within tolerance of some sample can own or share
+    // this stroke. Keep exact distance and tie handling for those candidates.
+    const scored = preliminaryRegions.filter(item => item.bounds.some(box =>
+      samples.some(pt => pt.x >= box.x - tol && pt.x <= box.x + box.width + tol &&
+        pt.y >= box.y - tol && pt.y <= box.y + box.height + tol),
+    )).map((item) => {
       let maxSampleDist = 0;
       let minSampleDist = Infinity;
       for (const sPt of samples) {
@@ -1365,7 +1433,7 @@ export function collectFlaExtractedRegionTransformPaths(
     }
   };
   addFrom(sharedShapeOverrides);
-  addFrom(instanceShapeOverrides);
+  addFrom(resolveInstanceDrawings(instanceShapeOverrides));
   return result;
 }
 

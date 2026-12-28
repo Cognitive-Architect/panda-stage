@@ -1,0 +1,239 @@
+import { randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { ArsenalCardSchema, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult } from '../../shared/fla-library-api';
+import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { HashService } from '../services/HashService';
+import { splitSelectedSourceVersion } from '../services/selected-source-version';
+import { isLibraryDescendant } from './desktop-automation-library-index';
+
+import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { transferShelf } from './arsenal-shelf-transfer';
+export { actorKey, ShelfNotice };
+
+type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' }>;
+export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
+const groups = {
+  all: '',
+  locked: " AND json_extract(card, '$.decision')='locked'",
+  active: " AND json_extract(card, '$.decision') IN ('keep','locked')",
+  excluded: " AND json_extract(card, '$.decision')='exclude'",
+  approved: " AND json_extract(card, '$.approved')=1",
+  favorites: " AND json_extract(card, '$.favorite')=1",
+};
+
+async function reduce(pngBase64: string) {
+  const { nativeImage } = await import('electron');
+  const image = nativeImage.createFromBuffer(Buffer.from(pngBase64, 'base64'));
+  if (image.isEmpty()) throw Error('未取得这张图，请重选。');
+  const { width, height } = image.getSize();
+  if (Math.max(width, height) <= 384) return image.toPNG();
+  return image.resize(width > height ? { width: 384 } : { height: 384 }).toPNG();
+}
+
+// Unlike the search indexes these records are user choices. Keep them in a
+// separate, durable database. No directory is created alongside source files.
+export function createArsenalShelf(userData: string, thumbnail = reduce) {
+  let handle: DatabaseSync | undefined;
+  function database() {
+    if (handle) return handle;
+    const file = path.join(userData, 'arsenal-choices-v1.sqlite');
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    const sqlite = process.getBuiltinModule('node:sqlite');
+    if (!sqlite || (stat && !stat.isFile())) throw Error('本机选集暂不可用。');
+    const db = new sqlite.DatabaseSync(file);
+    try {
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;');
+      // Keep full commit durability for director choices. A local WAL avoids
+      // creating and deleting a rollback journal for each retained frame.
+      if (!file.startsWith('\\\\')) {
+        try { db.exec('PRAGMA journal_mode=WAL;'); }
+        catch { /* A redirected or locked profile can keep its current journal. */ }
+      }
+      db.exec(`CREATE TABLE IF NOT EXISTS choices (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
+          image BLOB NOT NULL, UNIQUE(root,identity)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS saved_filters (
+          id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
+          UNIQUE(root,category,query)
+        ) STRICT;`);
+      // New frames inherit only this symbol's assigned actor, even on a
+      // shelf with thousands of cards. Browsing still works without the index.
+      try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor'));`); }
+      catch { /* Fall back to scanning existing records. */ }
+      handle = db;
+      return db;
+    } catch (e) { db.close(); throw e; }
+  }
+
+  function actors(root: string) {
+    const links = new Map<string, { label: string; file: string }>();
+    const rows = database().prepare(`SELECT card FROM choices WHERE root=? AND json_type(card,'$.actor')='text'`).all(root);
+    for (const row of rows) {
+      const { candidate, actor } = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+      if (actor) links.set(actorKey(candidate, candidate.libraryItemName), { label: actor, file: candidate.relativePath });
+    }
+    return links;
+  }
+
+  async function run(directory: string, action: ArsenalShelfAction, source: ArsenalCard['source'],
+    select?: Selector): Promise<Response> {
+    if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
+    const db = database();
+    const remembered = path.resolve(directory);
+    const saved = () => db.prepare('SELECT 1 FROM choices WHERE root=? UNION ALL SELECT 1 FROM saved_filters WHERE root=? LIMIT 1')
+      .get(remembered, remembered);
+    // A shelf cover and feedback belong to the local database. Avoid touching
+    // a disconnected drive for every visible card when the canonical key matches.
+    const local = action.type !== 'list' && action.type !== 'keep' && action.type !== 'reconnect';
+    let root: string;
+    let offline = false;
+    if (local && saved()) root = remembered;
+    else {
+      try { root = await openLibraryRoot(directory); }
+      catch (error) {
+        if (!saved()) throw error;
+        if (!local && action.type !== 'list') throw new ShelfNotice('素材目录离线，请接回原目录后再试。');
+        root = remembered;
+        offline = true;
+      }
+    }
+    const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
+      .all(root).map(row => ({ id: String(row.id), group: row.category as ArsenalFilter['group'], query: String(row.query) }));
+    if (action.type === 'save-filter' || action.type === 'remove-filter') {
+      if (action.type === 'save-filter') {
+        db.prepare('INSERT OR IGNORE INTO saved_filters(id,root,category,query) VALUES(?,?,?,?)')
+          .run(randomUUID(), root, action.group, action.query.trim());
+      } else db.prepare('DELETE FROM saved_filters WHERE root=? AND id=?').run(root, action.id);
+      return { kind: 'shelf', items: [], next: null, filters: filters() };
+    }
+    if (action.type === 'list') {
+      const offset = action.offset ?? 0;
+      const group = action.group ? groups[action.group] : '';
+      const terms = action.query?.trim().split(/\s+/u).filter(Boolean) ?? [];
+      const match = terms.length ? ` AND NOT EXISTS (
+        SELECT 1 FROM json_each(?) term WHERE instr(lower(
+          json_extract(card,'$.candidate.libraryItemName') || ' ' || json_extract(card,'$.candidate.relativePath') ||
+          ' ' || coalesce(json_extract(card,'$.actor'),'') ||
+          ' #' || json_extract(card,'$.candidate.code') || ' ' || json_extract(card,'$.note') ||
+          ' ' || (SELECT coalesce(group_concat(value,' '),'') FROM json_each(card,'$.tags'))
+        ), lower(term.value))=0)` : '';
+      const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + match + ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
+        .all(root, ...(terms.length ? [JSON.stringify(terms)] : []), offset);
+      const names = new Map<string, number>();
+      if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
+      return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
+        ...(offset ? {} : { filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
+    }
+    if (action.type === 'reconnect') {
+      const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
+      const row = lookup.get(root, action.id);
+      if (!row) throw new ShelfNotice('请刷新选集。');
+      const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+      const old = card.candidate;
+      const relativePath = action.relativePath ?? old.relativePath;
+      const detached = old.sourceVersion.startsWith('shelf:');
+      const source = { root, relativePath, archiveEntry: old.archiveEntry,
+        expectedSource: action.sourceVersion ?? (!detached && old.archiveEntry ? old.sourceVersion : undefined) };
+      const hashes = new HashService(), signal = new AbortController().signal;
+      const current = await resolveLibrarySource(source, detached ? 'relocate' : false, hashes, signal).catch(() => null);
+      if (!current || current.reason || current.kind !== 'fla') throw new ShelfNotice('找不到原版本，请重新精查。');
+      if (relativePath === old.relativePath && current.sourceVersion === old.sourceVersion) {
+        return { kind: 'shelf', items: [card], next: null };
+      }
+      const digest = savedDigest(card, String(row.identity));
+      if (!digest) throw new ShelfNotice('旧选集缺少核对信息，请重新精查。');
+      const selected = detached ? current : await resolveLibrarySource({ ...source, expectedSource: current.sourceVersion }, true, hashes, signal);
+      if (selected.reason || !selected.selectedVersion || splitSelectedSourceVersion(selected.selectedVersion).digest !== digest) {
+        throw new ShelfNotice('文件内容已变化，原选集已保留。请重新精查。');
+      }
+      const latest = lookup.get(root, action.id);
+      if (!latest || latest.identity !== row.identity) throw new ShelfNotice('选集已变化，请刷新。');
+      // A director may have edited the note or decision while the file was read.
+      const updated = ArsenalCardSchema.parse(JSON.parse(String(latest.card)));
+      const code = libraryTargetCode(current.source, current.sourceVersion, old.libraryItemName, old.sourceTimelineIndex);
+      updated.candidate = { ...old, relativePath, sourceVersion: current.sourceVersion, code };
+      const identity = keyFor(updated.candidate, card.frameIndex, digest);
+      const changed = db.prepare('UPDATE OR IGNORE choices SET card=?,identity=? WHERE root=? AND id=?')
+        .run(JSON.stringify(updated), identity, root, action.id);
+      if (!changed.changes) throw new ShelfNotice('同一位置已有候选，原记录已保留。');
+      return { kind: 'shelf', items: [updated], next: null };
+    }
+    if (action.type === 'cover') {
+      const row = db.prepare('SELECT image FROM choices WHERE root=? AND id=?').get(root, action.id);
+      if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
+      return { kind: 'thumbnail', pngBase64: Buffer.from(row.image).toString('base64') };
+    }
+    if (action.type === 'edit' || action.type === 'batch') {
+      const read = db.prepare('SELECT card FROM choices WHERE root=? AND id=?');
+      const save = db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?');
+      const items: ArsenalCard[] = [], skipped: string[] = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const { id, expected, change } of action.type === 'edit' ? [action] : action.edits) {
+          const row = read.get(root, id);
+          const current = row && ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+          if (!current || Object.entries(expected ?? {}).some(([key, value]) =>
+            JSON.stringify(key === 'actor' ? current.actor ?? null : current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
+            if (action.type === 'edit') throw new ShelfNotice('候选已变化，请刷新选集。');
+            skipped.push(id);
+            continue;
+          }
+          const card = ArsenalCardSchema.parse({ ...current, ...change });
+          if (change.actor !== undefined) {
+            db.prepare(`UPDATE choices SET card=json_set(card,'$.actor',?) WHERE ` + sameSymbol)
+              .run(card.actor ?? null, root, actorKey(card.candidate, card.candidate.libraryItemName));
+          }
+          save.run(JSON.stringify(card), root, id);
+          items.push(card);
+        }
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      return { kind: 'shelf', items, next: null, ...(skipped.length ? { skipped } : {}) };
+    }
+    const item = select?.(action.jobId, action.previewId);
+    if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
+    const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
+    const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
+    const candidate = { relativePath, sourceVersion, archiveEntry, libraryItemName, code,
+      ...(item.sourceTimelineIndex !== undefined ? { sourceTimelineIndex: item.sourceTimelineIndex } : {}) };
+    const identity = keyFor(candidate, frameIndex, item.sourceDigest);
+    const lookup = db.prepare('SELECT card FROM choices WHERE root=? AND identity=?');
+    let row = lookup.get(root, identity);
+    if (!row && item.sourceDigest) {
+      // Upgrade only the exact pre-digest frame on a fresh explicit keep.
+      // Different versions, source files, symbols and frames stay separate.
+      const upgraded = db.prepare('UPDATE OR IGNORE choices SET identity=? WHERE root=? AND identity=?')
+        .run(identity, root, keyFor(candidate, frameIndex));
+      if (upgraded.changes) row = lookup.get(root, identity);
+    }
+    if (!row) {
+      const existing = db.prepare(`SELECT json_extract(card,'$.actor') AS actor FROM choices WHERE ` + sameSymbol +
+        ` AND json_type(card,'$.actor')='text' LIMIT 1`).get(root, actorKey(candidate, libraryItemName));
+      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, originalSize, actor: existing?.actor, decision: 'keep',
+        favorite: false, approved: false, note: '', tags: [],
+        candidate });
+      const image = await thumbnail(item.pngBase64);
+      db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?) ON CONFLICT(root,identity) DO NOTHING')
+        .run(card.id, root, identity, JSON.stringify(card), image);
+      row = lookup.get(root, identity);
+    }
+    const card = ArsenalCardSchema.parse(JSON.parse(String(row?.card)));
+    // A repeated recommendation must not reverse the director's decision.
+    const restore = source === 'director' && card.decision === 'none';
+    if (restore || !card.originalSize || card.candidate.sourceVersion !== sourceVersion) {
+      card.originalSize = originalSize;
+      if (restore) card.decision = 'keep';
+      card.candidate = candidate;
+      db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?').run(JSON.stringify(card), root, card.id);
+    }
+    return { kind: 'shelf', items: [card], next: null };
+  }
+  const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
+    transferShelf(database(), root, action, signal);
+  return { run, actors, transfer, close() { handle?.close(); handle = undefined; } };
+}

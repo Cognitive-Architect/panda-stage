@@ -440,6 +440,43 @@ describe('FLA Graphic instance commit', () => {
     expect(third.project.shots[0]!.layers).toHaveLength(second.project.shots[0]!.layers.length);
   });
 
+  it('places a Graphic at a trial location once and does not move an already edited occurrence on reuse', async () => {
+    const h = await harness();
+    const placement = { position: { x: 428, y: 643 }, initialScale: 0.63 };
+    const first = await h.service.commit({ ...commitRequest(h, 0), placement });
+    if (!first.ok) throw new Error(first.error.message);
+    const expected = { id: first.layerId, x: 428, y: 643, scaleX: 0.63, scaleY: 0.63 };
+    expect(first.project.shots[0]!.layers.at(-1)).toMatchObject(expected);
+    const reused = await h.service.commit({ ...commitRequest(h, 1), placement: { position: { x: 100, y: 100 } } });
+    expect(reused).toMatchObject({ ok: true, projectChanged: false, layerId: first.layerId });
+    const reopened = await h.projectService.open(h.projectRoot);
+    expect(reopened.project.shots[0]!.layers.at(-1)).toMatchObject(expected);
+  });
+
+  it('places a tiny Graphic at the layer limit when the default trial box would scale it too far', async () => {
+    const h = await harness();
+    const placed = await h.service.commit({ ...commitRequest(h, 0), placement: {
+      position: { x: 960, y: 540 }, fit: { width: 1248, height: 702 },
+    } });
+    if (!placed.ok) throw new Error(placed.error.message);
+    const reopened = await h.projectService.open(h.projectRoot);
+    expect(reopened.project.shots[0]!.layers.at(-1)).toMatchObject({ x: 960, y: 540, scaleX: 20, scaleY: 20 });
+  });
+
+  it('fits a trial box to the actual Graphic canvas before saving', async () => {
+    const h = await harness();
+    const first = await h.service.commit({ ...commitRequest(h, 0), placement: {
+      position: { x: 612, y: 428 }, fit: { width: 64, height: 32 },
+    } });
+    if (!first.ok) throw new Error(first.error.message);
+    const definition = first.project.animations[0]!;
+    const layer = first.project.shots[0]!.layers.at(-1)!;
+    const canvas = definition.source.canvas;
+    expect(layer).toMatchObject({ x: 612, y: 428 });
+    expect(layer.scaleX).toBeCloseTo(Math.min(64 / canvas.width, 32 / canvas.height));
+    expect(layer.scaleY).toBe(layer.scaleX);
+  });
+
   it('preserves manually reordered and interleaved existing layers when another occurrence is imported', async () => {
     const h = await harness();
     const layerService = new LayerService();

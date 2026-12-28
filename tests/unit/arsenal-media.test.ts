@@ -1,0 +1,194 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { FlaSymbolBrowser } from '../../src/renderer/features/assets/FlaSymbolBrowser';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { ProjectSchema } from '../../src/domain';
+import { buildProject, IDS } from './domain/testProject';
+
+it('keeps the exact video and interval when adopting a preview, with a separate audition for audio', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const video = { relativePath: '夜市/风车.gif', sourceVersion: 'v1' };
+  const movie = { relativePath: '夜市/风声.mp4', sourceVersion: 'v4' };
+  const sound = { relativePath: '街道/叫卖.wav', sourceVersion: 'v2' };
+  const audioId = '14100000-0000-4000-8000-000000000003';
+  const initial = buildProject();
+  const project = ProjectSchema.parse({ ...initial, assets: [...initial.assets, {
+    id: audioId, name: '叫卖', kind: 'audio', relativePath: 'assets/voice.wav',
+    mimeType: 'audio/wav', durationMs: 23000, metadata: { status: 'ready', warnings: [] },
+  }] });
+  const library = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind === 'media-import' && request.sourceVersion === 'v2') return {
+      status: 'media-import', result: { ok: true, status: 'completed', project, projectChanged: false, baseRevision: 0, savedRevision: 0,
+        results: [{ status: 'duplicate', duplicateOfAssetId: audioId, sourceName: '叫卖.wav' }] },
+    };
+    if (request.kind === 'media-import') return { status: 'media-import', result: { ok: true, status: 'cancelled' } };
+    if (request.kind !== 'fla-symbols') throw Error('Unexpected operation.');
+    const op = request.operation;
+    if (op.kind === 'search' && op.scenes) return { status: 'fla-symbols', result: { kind: 'page',
+      items: [{ relativePath: '夜市/风车.fla', libraryItemName: '第 1 场', displayName: '风车 · 夜景',
+        sourceTimelineIndex: 0, sourceVersion: 'v3', code: '0123ABCD' }], next: null, scanned: 1, skipped: 0 } };
+    if (op.kind === 'inspect' && op.sourceTimelineIndex === 0) return { status: 'fla-symbols', result: {
+      kind: 'preview', jobId: 'test', previewId: 'test-still', code: '0123ABCD', pngBase64: 'AAAA', modes: ['sequence', 'snapshot'],
+      target: { kind: 'scene', sourceTimelineIndex: 0, frameCount: 1, selectedFrameIndex: 0 } } };
+    if (op.kind === 'media') return { status: 'fla-symbols', result: { kind: 'media', skipped: 0, next: null,
+      items: [{ ...video, kind: 'video', related: ['夜市/风车.fla'] }, { ...sound, kind: 'audio' }, { ...movie, kind: 'video' }] } };
+    if (op.kind === 'media-preview') return { status: 'fla-symbols', result: { kind: 'media-preview',
+      ...(op.sourceVersion === 'v2' ? { audioBase64: 'AAAA', mimeType: 'audio/wav', durationMs: 23000,
+          previewRange: op.auditionRange ? { startMs: 22000, endMs: 23000 } : { startMs: 0, endMs: 20000 } }
+        : { hasAudio: op.sourceVersion === 'v4', ...(op.sourceVersion === 'v1' && { playCount: 3 }), pngBase64: op.referenceRange ? 'BBBB' : 'AAAA', durationMs: op.referenceRange ? 500 : 2000, frameCount: 10,
+            ...(op.motion ? { motionBase64: 'AQID', motionMimeType: 'video/webm', motionDurationMs: 500 } : {}) }) } };
+    return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library } });
+  editorProjectStore.open('D:/test.pandastage', project);
+  shotStore.select(IDS.shot);
+  const makeUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:motion-sample');
+  const release = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (name: string) => Array.from(host.querySelectorAll('button')).find(item =>
+    item.getAttribute('aria-label') === name || item.textContent?.trim() === name)!;
+  const change = async (name: string, value: string) => act(async () => {
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="' + name + '"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(FlaSymbolBrowser, {
+      libraryToken: 'token', snapshot, directory: '原画', lastSearch: { current: { phrase: '', deep: false } },
+      onClose: vi.fn(), setBusy: vi.fn(),
+    })));
+    await act(async () => button('展开百宝阁').click());
+    await act(async () => button('影音').click());
+    await act(async () => button('风车.gif').click());
+    expect(host.querySelector('img')?.getAttribute('src')).toContain('AAAA');
+    await act(async () => button('选段').click());
+    await change('开始秒数', '0.5');
+    await change('结束秒数', '1');
+    expect(button('逐帧入镜')).toBeUndefined();
+    await act(async () => button('预览选段').click());
+    expect(host.querySelector('img')?.getAttribute('src')).toContain('BBBB');
+    expect(library.mock.calls.some(([r]) => r.kind === 'media-import')).toBe(false);
+    expect(host.querySelector('video')).toBeNull();
+    await act(async () => button('试播').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'media-preview', ...video, referenceRange: { startMs: 500, endMs: 1000 }, motion: 'frames',
+    } });
+    expect(makeUrl).toHaveBeenCalledTimes(1);
+    const player = host.querySelector('video');
+    expect(player?.src).toBe('blob:motion-sample');
+    expect(player?.muted).toBe(true);
+    expect(player?.controls).toBe(true);
+    expect(player?.loop).toBe(false);
+    const repeat = vi.spyOn(player!, 'play').mockResolvedValue(undefined);
+    for (let i = 0; i < 3; i++) await act(async () => { player!.dispatchEvent(new Event('ended')); });
+    expect(repeat).toHaveBeenCalledTimes(2);
+    repeat.mockRestore();
+    await act(async () => button('导入选段').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+      projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 } });
+    timelineUiStore.seek(375, 3000);
+    await act(async () => button('逐帧入镜').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+      projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
+      videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });
+    await act(async () => button('取图入镜').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...video, scope: {
+      projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 500, endMs: 1000 },
+      videoFrames: { mode: 'still', placement: { shotId: IDS.shot } } });
+    expect(button('取声入轨')).toBeUndefined();
+    await act(async () => button('风声.mp4').click());
+    await act(async () => button('选段').click());
+    await change('开始秒数', '0.15');
+    await change('结束秒数', '0.71');
+    expect(button('取声入轨')).toBeUndefined();
+    await act(async () => button('预览选段').click());
+    await act(async () => button('试播').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'media-preview', ...movie, referenceRange: { startMs: 150, endMs: 710 }, motion: 'with-audio',
+    } });
+    expect(host.querySelector('video')?.muted).toBe(true);
+    await act(async () => button('取声入轨').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...movie, scope: {
+      projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 150, endMs: 710 },
+      videoAudio: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });
+    timelineUiStore.seek(0, 3000);
+    await act(async () => button('叫卖.wav').click());
+    expect(button('逐帧入镜')).toBeUndefined();
+    expect(button('取图入镜')).toBeUndefined();
+    expect(button('取声入轨')).toBeUndefined();
+    expect(release).toHaveBeenCalledWith('blob:motion-sample');
+    expect(host.querySelector('video')).toBeNull();
+    expect(button('试听')).toBeTruthy();
+    expect(host.querySelector('img')).toBeNull();
+    await act(async () => root.render(createElement(FlaSymbolBrowser, {
+      libraryToken: 'token', snapshot, directory: '原画', lastSearch: { current: { phrase: '', deep: false } },
+      onClose: vi.fn(), setBusy: vi.fn(), docked: true,
+    })));
+    expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(true);
+    expect(button('返回影音列表')).toBeTruthy();
+    await act(async () => button('选段').click());
+    await change('开始秒数', '22');
+    await change('结束秒数', '24');
+    await act(async () => button('预览选段').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'media-preview', ...sound, auditionRange: { startMs: 22000, endMs: 24000 },
+    } });
+    expect(host.textContent).toContain('22–23 秒');
+    await act(async () => button('导入原声').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', ...sound, scope: expect.any(Object) });
+    const clips = () => editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips;
+    expect(clips()).toHaveLength(0);
+    await act(async () => button('放入音效').click());
+    expect(clips()).toMatchObject([{ role: 'sfx', assetId: audioId, startMs: 0, endMs: 1000, offsetMs: 22000 }]);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(clips()).toHaveLength(0);
+    expect(editorProjectStore.getSnapshot()!.project.assets.some(a => a.id === audioId)).toBe(true);
+    timelineUiStore.seek(2500, 3000);
+    await act(async () => button('放入音效').click());
+    expect(clips()).toMatchObject([{ startMs: 2500, endMs: 3000, offsetMs: 22000 }]);
+    expect(host.textContent).toContain('已放入 0.5 秒');
+    expect(editorProjectStore.undo()).toBe(true);
+    timelineUiStore.seek(3000, 3000);
+    await act(async () => button('放入音效').click());
+    expect(host.textContent).toContain('播放头已在镜头末尾');
+    expect(clips()).toHaveLength(0);
+    await act(async () => button('返回影音列表').click());
+    expect(host.querySelector<HTMLElement>('[aria-label="影音列表"]')?.hidden).toBe(false);
+    expect(button('叫卖.wav')).toBeTruthy();
+    await act(async () => button('风车.gif').click());
+    await act(async () => button('查看文件中的元件').click());
+    expect(library).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
+      operation: { kind: 'search', search: '', file: '夜市/风车.fla' } });
+    expect(host.querySelector('.arsenal-clip')).toBeNull();
+    expect(host.querySelector<HTMLSelectElement>('[aria-label="浏览范围"]')?.value).toBe('scenes');
+    await act(async () => button('风车 · 夜景').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token', operation: {
+      kind: 'inspect', relativePath: '夜市/风车.fla', sourceVersion: 'v3', sourceTimelineIndex: 0,
+    } });
+    await act(async () => root.render(createElement(FlaSymbolBrowser, {
+      libraryToken: 'token', snapshot, directory: '原画', lastSearch: { current: { phrase: '', deep: false } },
+      onClose: vi.fn(), setBusy: vi.fn(),
+    })));
+    expect(host.querySelector<HTMLSelectElement>('[aria-label="采用方式"]')?.value).toBe('snapshot');
+    expect(button('演员档案')).toBeUndefined();
+    expect(host.querySelector('.fla-symbol-image img')?.getAttribute('src')).toContain('AAAA');
+    expect(button('整场').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button('查找元件列表').click());
+    expect(button('深入元件库')).toBeTruthy();
+    expect(host.textContent).toContain('没有匹配的元件');
+    await act(async () => button('整场').click());
+    expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
+      operation: { kind: 'search', search: '', file: '夜市/风车.fla', scenes: true } });
+  } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+});

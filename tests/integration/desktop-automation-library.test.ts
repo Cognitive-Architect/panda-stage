@@ -1,15 +1,35 @@
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
+import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { previewDesktopLibrary, searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 
 const exec = promisify(execFile);
+
+const ffmpegPath = process.env.PANDA_TEST_FFMPEG ??
+  (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+
+it('keeps detail for an explicit side-by-side view without enlarging the thumbnail cache', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-compare-'));
+  try {
+    const source = path.resolve('tests/fixtures/fla-object-motion/animate-5.png');
+    const width = async (generator: FFmpegThumbnailGenerator) => {
+      const output = path.join(dir, 'preview.png');
+      await generator.generate(source, output, 480, 320);
+      return (await readFile(output)).readUInt32BE(16);
+    };
+    expect(await width(new FFmpegThumbnailGenerator(ffmpegPath))).toBe(256);
+    expect(await width(new FFmpegThumbnailGenerator(ffmpegPath, 1024))).toBe(480);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 it('discovers two authorized roots without an editor, keeping duplicate names and stable pages', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-library-'));
@@ -29,8 +49,7 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   const cli = path.resolve('scripts/panda-live.cjs');
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
     userData: dir, cliFile: cli, appVersion: '0.1.0',
-    thumbnailGenerator: new FFmpegThumbnailGenerator(process.env.PANDA_TEST_FFMPEG ??
-      (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg')),
+    thumbnailGenerator: new FFmpegThumbnailGenerator(ffmpegPath),
   });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
@@ -192,3 +211,117 @@ it('reuses the authorized library index across Main sessions and rebuilds stale 
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+it('finds motion references, previews only the chosen interval, and keeps that range on verified import', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-motion-search-'));
+  const signal = new AbortController().signal;
+  const media = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.platform === 'win32'
+    ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe' });
+  const generator = new FFmpegThumbnailGenerator(ffmpegPath);
+  let coverAttempts = 0;
+  Object.assign(media, { async readAnimatedImage() { coverAttempts++; throw Error('GIF cover unsupported'); } });
+  const file = path.join(dir, '变色.GIF');
+  try {
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=80x48:rate=10:duration=2', '-loop', '2', file]);
+    for (const name of ['片段.mp4', '片段.mov', '片段.webm', '未完成.mp4.part']) await writeFile(path.join(dir, name), 'partial');
+    const find = DesktopLibraryCommandSchema.parse({ name: 'library.search', roots: [dir], extensions: ['mp4', 'mov', 'webm', 'gif'] });
+    if (find.name !== 'library.search') throw Error('search required');
+    const found = await searchDesktopLibrary(find, signal);
+    if (!found.ok) throw Error(found.message);
+    const rows = found.data.candidates as { root: string; relativePath: string; sourceVersion: string }[];
+    expect(rows).toHaveLength(4);
+    for (const row of rows) expect(row).toMatchObject({ kind: 'video', preview: 'on-demand' });
+    const { root, relativePath, sourceVersion: expectedSource } = rows.find(row => row.relativePath === '变色.GIF')!;
+    const one = { root, relativePath, expectedSource };
+    const referenceRange = { startMs: 500, endMs: 1000 };
+    const cut = { ...one, referenceRange };
+    const preview = async (candidates: object[], select = false) => {
+      const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates, mode: select ? 'select' : 'preview' });
+      if (command.name !== 'library.preview') throw Error('preview required');
+      const result = await previewDesktopLibrary(command, generator, signal, undefined, undefined, media);
+      if (!result.ok) throw Error(result.message);
+      return result.data.results as { pngBase64?: string; motionBase64?: string }[];
+    };
+    const pictures = await preview([one, cut, { root, relativePath: '片段.mp4' }]);
+    expect(coverAttempts).toBe(1); // The failed cover falls back, while the cut goes straight to the video reader.
+    expect(pictures).toMatchObject([
+      { status: 'ready', frameCount: 20, playCount: 3, durationMs: 2000, width: 80, height: 48, pngBase64: expect.any(String) },
+      { status: 'ready', frameCount: 5, playCount: 3, durationMs: 500, referenceRange, pngBase64: expect.any(String),
+        nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expectedSource } } },
+      { status: 'unavailable' },
+    ]);
+    expect(pictures[0]!.pngBase64).not.toBe(pictures[1]!.pngBase64);
+    expect(pictures[1]).not.toHaveProperty('motionBase64');
+    const [moving] = await preview([{ ...cut, motion: true }]);
+    expect(moving).toMatchObject({ status: 'ready', motionMimeType: 'video/webm', motionDurationMs: 500,
+      pngBase64: pictures[1]!.pngBase64, motionBase64: expect.any(String), frameCount: 5,
+      nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expectedSource } } });
+    const movie = path.join(dir, '试听.webm');
+    await writeFile(movie, Buffer.from(moving!.motionBase64!, 'base64'));
+    const clip = await media.probeReferenceVideo(movie);
+    expect(clip.hasAudio).toBe(false);
+    expect(clip.frameCount).toBeGreaterThan(1);
+    expect(clip.durationSeconds).toBeCloseTo(0.5, 1);
+    // A longer alpha-encoded GIF must flush all frames, including the tail.
+    const [whole] = await preview([{ ...one, motion: true }]);
+    await writeFile(movie, Buffer.from(whole!.motionBase64!, 'base64'));
+    const entire = await media.probeReferenceVideo(movie);
+    expect(entire.durationSeconds).toBeCloseTo(2, 1);
+    expect(entire.frameCount).toBe(24);
+    const held = { ...one, motion: true, referenceRange: { startMs: 520, endMs: 1000 } };
+    const [partial] = await preview([held]);
+    expect(partial).toMatchObject({ frameCount: 5, motionDurationMs: 480, pngBase64: pictures[1]!.pngBase64 });
+    const [precise] = await preview([{ ...held, motion: 'frames' }]);
+    expect(precise).toMatchObject({ durationMs: 480, playCount: 3, motionDurationMs: 480,
+      motionFrames: [80, 100, 100, 100, 100].map(durationMs => ({ durationMs, pngBase64: expect.any(String) })) });
+    expect(precise).not.toHaveProperty('motionBase64');
+    const large = '大图.gif';
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=10:duration=1',
+      path.join(dir, large)]);
+    const [small] = await preview([{ root, relativePath: large, motion: 'frames' }]);
+    expect(small).toMatchObject({ width: 640, height: 360, motionDurationMs: 1000,
+      motionFrames: Array.from({ length: 10 }, () => ({ durationMs: 100, webpBase64: expect.any(String) })) });
+    expect((await preview([held], true))[0]).not.toHaveProperty('motionBase64');
+    expect((await preview([cut], true))[0]).toMatchObject({ status: 'selected', playCount: 3,
+      nextCommand: { name: 'asset.import', params: { referenceRange, expectedSourceVersion: expect.stringContaining(':sha256:') } } });
+    await writeFile(file, 'changed');
+    expect(await preview([cut], true)).toMatchObject([{ status: 'unavailable', reason: 'SOURCE_CHANGED' }]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 20_000);
+
+it('auditions a window of a large local sound without substituting preview audio during adoption', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-window-sound-'));
+  const signal = new AbortController().signal;
+  const media = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.platform === 'win32'
+    ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe' });
+  const relativePath = '长风.wav';
+  const file = path.join(root, relativePath);
+  try {
+    await exec(ffmpegPath, ['-loglevel', 'error', '-f', 'lavfi', '-i', 'anoisesrc=color=pink:duration=23:sample_rate=44100:seed=18',
+      '-af', 'afade=t=in:d=1', '-c:a', 'pcm_s16le', file]);
+    const original = await readFile(file);
+    const result = await searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: ['wav'] }, signal);
+    if (!result.ok) throw Error(result.message);
+    const expectedSource = (result.data.candidates as { sourceVersion: string }[])[0]!.sourceVersion;
+    const source = { root, relativePath, expectedSource };
+    const audition = { ...source, auditionRange: { startMs: 22000, endMs: 24000 } };
+    const command = DesktopLibraryCommandSchema.parse({ name: 'library.preview', candidates: [source, audition] });
+    if (command.name !== 'library.preview') throw Error('preview required');
+    const clips = await previewDesktopLibrary(command, undefined, signal, media);
+    if (!clips.ok) throw Error(clips.message);
+    const results = clips.data.results as { audioBase64: string }[];
+    expect(results).toMatchObject([
+      { status: 'ready', durationMs: 23000, previewRange: { startMs: 0, endMs: 20000 }, mimeType: 'audio/wav' },
+      { status: 'ready', durationMs: 23000, previewRange: { startMs: 22000, endMs: 23000 }, mimeType: 'audio/wav' },
+    ]);
+    expect(Buffer.from(results[0]!.audioBase64, 'base64').length).toBeLessThanOrEqual(1024 * 1024);
+    const tail = Buffer.from(results[1]!.audioBase64, 'base64');
+    expect(tail.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(tail.length).toBeLessThan(49000);
+    expect(tail.length).toBeGreaterThanOrEqual(48000);
+    const picked = await previewDesktopLibrary({ ...command, mode: 'select', candidates: [audition] }, undefined, signal, media);
+    expect(picked).toMatchObject({ ok: true, data: { results: [{ status: 'selected',
+      nextCommand: { name: 'asset.import', params: { paths: [await realpath(file)], expectedSourceVersion: expect.stringContaining(':sha256:') } } }] } });
+    expect((await readFile(file)).equals(original)).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 20_000);

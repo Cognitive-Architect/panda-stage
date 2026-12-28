@@ -4,6 +4,20 @@ This file records upstream sources that materially informed Panda Stage code.
 It is intentionally small: only sources with a concrete implementation or
 compatibility relationship belong here.
 
+## FLA stage search
+
+Main uses [yauzl 3.4.0](https://github.com/thejoshwolfe/yauzl) and pend 1.2.0
+(MIT) for on-demand ZIP entry reading. [saxes 6.0.0](https://github.com/lddubeau/saxes/tree/211fa0ebec9b628affc09219199639887174bfc3)
+(ISC) and xmlchars 2.2.0 (MIT) parse the stage XML stream. The
+[notices](../resources/licenses/FLA-STAGE-SEARCH-NOTICES.txt) ship with the desktop app.
+
+## @resvg/resvg-wasm 2.6.2
+
+Main renders local SVG thumbnails and adopted PNGs with the unmodified WebAssembly
+package. The desktop app includes the [Mozilla Public License 2.0](../resources/licenses/RESVG-WASM-MPL-2.0.txt)
+and the location of the [corresponding source and build instructions](https://github.com/thx/resvg-js/tree/v2.6.2).
+For drawings containing text, the host can use an installed fallback font.
+
 ## ag-psd 34.2.3
 
 [Upstream source](https://github.com/Agamnentzar/ag-psd) (MIT), pinned in the

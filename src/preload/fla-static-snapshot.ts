@@ -9,6 +9,7 @@
  */
 
 import { contextBridge, ipcRenderer } from 'electron';
+import { FLA_STATIC_SNAPSHOT_LIMITS } from '../shared/fla-static-snapshot-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { subscribeValidated } from './invoke';
 import {
@@ -29,7 +30,7 @@ export interface FlaSnapshotRenderRequest {
 
 export interface FlaSnapshotRenderResult {
   requestId: string;
-  png: number[];
+  png: Uint8Array;
   width: number;
   height: number;
   pixelCount: number;
@@ -90,8 +91,8 @@ function isRenderResult(value: unknown): value is FlaSnapshotRenderResult {
   const candidate = value as Record<string, unknown>;
   return (
     typeof candidate.requestId === 'string' &&
-    Array.isArray(candidate.png) &&
-    candidate.png.every((item) => typeof item === 'number') &&
+    candidate.png instanceof Uint8Array &&
+    candidate.png.byteLength > 0 && candidate.png.byteLength <= FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes &&
     typeof candidate.width === 'number' &&
     typeof candidate.height === 'number' &&
     (candidate.sourceViewport === undefined || isViewport(candidate.sourceViewport)) &&

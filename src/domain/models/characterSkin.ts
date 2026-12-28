@@ -64,6 +64,8 @@ export const CharacterStructureMappingSchema = z.strictObject({
 export const CharacterReplacementMappingOverridesSchema = z.strictObject({
   partMap: z.record(IdSchema, IdSchema.nullable()).optional(),
   boneMap: z.record(IdSchema, IdSchema.nullable()).optional(),
+  /** Joint coordinates on the replacement part's own canvas, for this placement only. */
+  targetPartPivots: z.record(IdSchema, z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema })).optional(),
   bakeMixedAxes: z.boolean().optional(),
 });
 export type CharacterReplacementMappingOverrides = z.infer<typeof CharacterReplacementMappingOverridesSchema>;

@@ -1,0 +1,111 @@
+import { useState } from 'react';
+import { ArrowLeft, ArchiveRestore, FolderSync, Save } from 'lucide-react';
+import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
+import { Button, IconButton } from '../../ui';
+
+type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
+type Mode = Request['mode'];
+type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }> & { mode: Mode };
+const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
+const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
+function size(n: number) {
+  return n < 1024 * 1024 ? (n / 1024).toFixed(1) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, onRestore }: {
+  libraryToken: string; offline: boolean; onOpen?(plan: string): void; onClose(): void; onRestore(): void;
+}) {
+  const [current, setCurrent] = useState<Plan>();
+  const [done, setDone] = useState(false);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [issue, setIssue] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const report = current?.report;
+  const total = report ? report.total - report.damaged : 0;
+
+  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0) {
+    setBusy(true);
+    setError('');
+    try {
+      const reply = await window.pandaStage.projectResourceImport.library!({
+        kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset,
+        ...(apply && chosen.length ? { ids: chosen } : {}),
+      });
+      if (reply.status === 'error') throw Error(reply.message);
+      if (reply.status !== 'shelf-transfer') return;
+      setCurrent({ ...reply, mode });
+      setOffset(sampleOffset);
+      setIssue(issueOffset);
+      setDone(apply);
+      if (apply && mode === 'restore') onRestore();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '请重新选择文件。');
+    } finally { setBusy(false); }
+  }
+  const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing > 0);
+  return <div className="arsenal-transfer" onKeyDown={event => {
+    if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
+  }}>
+    <div className="arsenal-transfer-tools">
+      <IconButton icon={<ArrowLeft size={16} />} aria-label="返回选集" title="返回选集" variant="secondary" disabled={busy} onClick={onClose} />
+      <strong>{current ? current.label : '备份与迁移'}</strong>
+    </div>
+    {!current ? <div className="arsenal-transfer-tools">
+      <Button variant="secondary" disabled={busy} onClick={() => void request('backup')}><Save size={16} />备份选集</Button>
+      {!offline && <Button variant="secondary" disabled={busy} onClick={() => void request('restore')}><ArchiveRestore size={16} />恢复选集</Button>}
+      <Button variant="secondary" disabled={busy} onClick={() => void request('relocate')}><FolderSync size={16} />整库搬家</Button>
+    </div> : report && <>
+      <div className="arsenal-transfer-stats" role="status">
+        <strong>{done ? '已' + labels[current.mode] + ' ' + report.added + ' 项' : report.total + ' 项'}</strong>
+        {!!report.bytes && <span>{size(report.bytes)}</span>}
+        {!!report.filters && !chosen.length && <span>筛选 {report.filters}</span>}
+        {!!report.existing && <span>已有 {report.existing}</span>}
+        {!!report.detached && <span>仅封面 {report.detached}</span>}
+        {!!report.damaged && <span>损坏 {report.damaged}</span>}
+        {current.mode === 'relocate' && !done && <span>可迁 {report.matched}</span>}
+        {current.mode !== 'relocate' && !done && <span>不含原件</span>}
+      </div>
+      {!!report.issues.length && <details open={done}>
+        <summary>未连原件 · {report.changed + report.missing + report.conflicts + report.unverified}</summary>
+        {report.issues.map(row => <div className="arsenal-transfer-issue" key={row.id}
+          title={[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}>
+          <span>{errors[row.reason]}</span><span>{row.name} · {row.relativePath}</span>
+        </div>)}
+        {!done && <div className="arsenal-transfer-tools">
+          {issue > 0 && <Button variant="secondary" disabled={busy}
+            onClick={() => void request(current.mode, false, offset, issue - 48)}>上一批异常</Button>}
+          {report.next !== null && <Button variant="secondary" disabled={busy}
+            onClick={() => void request(current.mode, false, offset, report.next!)}>下一批异常</Button>}
+        </div>}
+      </details>}
+      {!done && !!report.samples.length && <div className="arsenal-transfer-samples">
+        {report.samples.map(row => <label key={row.id} title={row.relativePath}>
+          <input type="checkbox" checked={chosen.includes(row.id)} disabled={busy} onChange={() =>
+            setChosen(existing => existing.includes(row.id) ? existing.filter(id => id !== row.id) : [...existing, row.id])} />
+          <span>{row.name} · 第 {row.frameIndex + 1} 帧</span>
+          <small>{row.relativePath}</small>
+        </label>)}
+      </div>}
+      <div className="arsenal-transfer-tools">
+        {canOpen && <Button onClick={() => onOpen(current.plan)}>打开新选集</Button>}
+        {!done && <>
+          {offset > 0 && <Button variant="secondary" disabled={busy}
+            onClick={() => void request(current.mode, false, offset - 48, issue)}>上一页</Button>}
+          {offset + report.samples.length < total && <Button variant="secondary" disabled={busy}
+            onClick={() => void request(current.mode, false, offset + 48, issue)}>下一页</Button>}
+          <Button disabled={busy || !(report.matched + report.filters + report.detached +
+            (current.mode === 'relocate' ? report.existing : 0))} onClick={() => void request(current.mode, true)}>
+            {labels[current.mode] + (chosen.length ? ' ' + chosen.length + ' 项' : '全部')}
+          </Button>
+          <Button variant="secondary" disabled={busy} onClick={() => {
+            setCurrent(undefined); setChosen([]); setError('');
+          }}>重选</Button>
+        </>}
+      </div>
+    </>}
+    {busy && <span role="status">处理中…</span>}
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}

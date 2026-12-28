@@ -1,12 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { type EvaluatedFlaGraphicNode, evaluateShotAtTime, evaluateFlaGraphicVisual } from '../../../domain';
+import { type EvaluatedFlaGraphicNode, type Layer, evaluateShotAtTime, evaluateFlaGraphicVisual } from '../../../domain';
 import { evaluateFlaGraphicProjectionVisual } from '../canvas/FlaGraphicStructureProjection';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 import { CanvasImageResourceSession, EMPTY_CANVAS_IMAGE_STATE } from '../canvas/canvasImageResources';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 import { useStructuredGraphicSelection } from './useStructuredGraphicSelection';
 
-export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
+interface PreviewProps {
+  previewLayer?: Layer;
+  frameOrdinal?: number;
+  label?: string;
+  onSample?: (rgb: Uint8ClampedArray) => void;
+}
+
+export function FlaGraphicInspectorPreview({ previewLayer, frameOrdinal, label, onSample }: PreviewProps = {}): React.JSX.Element | null {
   const { snapshot, target, scope, path } = useStructuredGraphicSelection();
   const time = useTimelineUi();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -14,6 +21,16 @@ export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
   const session = useRef<CanvasImageResourceSession | null>(null);
   const visual = useMemo(() => {
     if (!target || !snapshot) return null;
+    if (previewLayer && frameOrdinal !== undefined) {
+      const { source } = previewLayer;
+      return evaluateFlaGraphicVisual({ definition: target.animation, frameOrdinal, mode: 'instance',
+        internalTimeMs: target.animation.frames.find(frame => frame.ordinal === frameOrdinal)?.startMs,
+        instanceColor: source.kind === 'animation' ? source.flaOccurrence?.instanceColor : undefined,
+        instanceTransformOverrides: previewLayer.flaGraphicInstanceTransformOverrides,
+        instanceShapeOverrides: previewLayer.flaGraphicInstanceShapeOverrides,
+        hiddenLayers: previewLayer.flaGraphicHiddenLayers,
+        instanceTextOverrides: previewLayer.flaGraphicInstanceTextOverrides });
+    }
     const shot = snapshot.project.shots.find(shot => shot.id === target.shotId);
     const playback = shot ? evaluateShotAtTime(shot, time.currentTimeMs, snapshot.project).layers.find(layer => layer.id === target.layerId) : null;
     const { source } = target.layer;
@@ -22,14 +39,16 @@ export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
       editMode: scope.editMode, internalTimeMs: scope.editMode === 'definition' && time.flaGraphicInternalContext?.timelineAuthoringActive ? time.flaGraphicInternalContext.internalTimeMs : undefined,
       instanceTransformOverrides: target.layer.flaGraphicInstanceTransformOverrides,
       instanceShapeOverrides: target.layer.flaGraphicInstanceShapeOverrides,
+      hiddenLayers: target.layer.flaGraphicHiddenLayers,
       instanceTextOverrides: target.layer.flaGraphicInstanceTextOverrides,
       instanceColor, draftMatrices: {} })
       : evaluateFlaGraphicVisual({ definition: target.animation, frameOrdinal: playback?.animationFrame?.frameOrdinal ?? 0,
         internalTimeMs: playback?.animationFrame?.internalTimeMs, instanceColor, mode: 'instance',
         instanceTransformOverrides: target.layer.flaGraphicInstanceTransformOverrides,
         instanceShapeOverrides: target.layer.flaGraphicInstanceShapeOverrides,
+        hiddenLayers: target.layer.flaGraphicHiddenLayers,
         instanceTextOverrides: target.layer.flaGraphicInstanceTextOverrides });
-  }, [target?.key, target?.layer, snapshot, scope, time.currentTimeMs, time.flaGraphicInternalContext]);
+  }, [previewLayer, frameOrdinal, target?.key, target?.layer, snapshot, scope, time.currentTimeMs, time.flaGraphicInternalContext]);
   useEffect(() => {
     const resourceSession = new CanvasImageResourceSession(); session.current = resourceSession;
     return () => { resourceSession.dispose(); if (session.current === resourceSession) session.current = null; };
@@ -44,7 +63,7 @@ export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
     const canvas = canvasRef.current;
     const context = canvas?.getContext('2d');
     if (!canvas || !context) return;
-    canvas.width = 660; canvas.height = 290;
+    canvas.width = previewLayer ? 920 : 660; canvas.height = previewLayer ? 920 : 290;
     if (!visual) return;
     // Keep ancestor composites/clips while narrowing display to the selected occurrence.
     const focus = (nodes: readonly EvaluatedFlaGraphicNode[]): EvaluatedFlaGraphicNode[] => nodes.flatMap(node => {
@@ -56,7 +75,7 @@ export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
     const ready = visual.resourceAssetIds.every(id => images.images.has(id));
     const raster = ready ? renderFlaGraphicCanvas(focused, images.images, 1) : null;
     const fallbackId = target?.animation.frames.find(frame => frame.ordinal === visual.frameOrdinal)?.assetId;
-    const source = raster?.canvas ?? (fallbackId ? images.images.get(fallbackId) : null);
+    const source = raster?.canvas ?? (!previewLayer && fallbackId ? images.images.get(fallbackId) : null);
     if (!source) return;
     let crop = { x: 0, y: 0, width: source.width, height: source.height };
     if (raster && scope && path?.length) {
@@ -69,10 +88,22 @@ export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
         if (right >= left) crop = { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
       }
     }
-    const scale = Math.min(620 / Math.max(1, crop.width), 250 / Math.max(1, crop.height));
+    const scale = Math.min((canvas.width - 40) / Math.max(1, crop.width), (canvas.height - 40) / Math.max(1, crop.height));
     context.drawImage(source, crop.x, crop.y, crop.width, crop.height,
-      (660 - crop.width * scale) / 2, (290 - crop.height * scale) / 2, crop.width * scale, crop.height * scale);
-  }, [visual, images, path, scope, target?.key]);
-  const loading = Boolean(visual && visual.resourceAssetIds.some(id => !images.images.has(id)) && !images.images.has(target?.animation.frames.find(frame => frame.ordinal === visual.frameOrdinal)?.assetId ?? ''));
-  return target ? <div className="fla-inspector-preview" aria-busy={loading} data-testid="fla-inspector-preview"><canvas ref={canvasRef} aria-label="元件预览" role="img" /></div> : null;
+      (canvas.width - crop.width * scale) / 2, (canvas.height - crop.height * scale) / 2, crop.width * scale, crop.height * scale);
+  }, [visual, images, path, scope, target?.key, previewLayer]);
+  const missing = previewLayer && visual?.resourceAssetIds.some(id => images.missing.has(id));
+  const loading = Boolean(!missing && visual && visual.resourceAssetIds.some(id => !images.images.has(id)) &&
+    (previewLayer || !images.images.has(target?.animation.frames.find(frame => frame.ordinal === visual.frameOrdinal)?.assetId ?? '')));
+  if (missing) return <div className="fla-inspector-preview" role="status">当前帧缺少图形</div>;
+  return target ? <div className="fla-inspector-preview" aria-busy={loading} data-testid="fla-inspector-preview"><canvas
+    ref={canvasRef} aria-label={label ?? '元件预览'} role="img"
+    onClick={onSample ? event => {
+      const canvas = event.currentTarget, rect = canvas.getBoundingClientRect();
+      const x = (event.clientX - rect.left) * canvas.width / rect.width;
+      const y = (event.clientY - rect.top) * canvas.height / rect.height;
+      const pixel = canvas.getContext('2d')?.getImageData(x, y, 1, 1).data;
+      if (pixel?.[3]) onSample(pixel);
+    } : undefined}
+  /></div> : null;
 }

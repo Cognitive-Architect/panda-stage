@@ -106,6 +106,23 @@ function strokePaths(svg: string): string[] {
 }
 
 describe('P2-C07 evidence-bounded linear-gradient stroke reconstruction', () => {
+  it('renders ordinary two-stop fixed-width ink with a compact matrix and a held end color', async () => {
+    const ink = `<StrokeStyle index="1"><SolidStroke scaleMode="normal" weight="2"><fill>
+      <LinearGradient><matrix><Matrix a="0.04" d="0.06" tx="17" ty="8"/></matrix>
+        <GradientEntry color="#FFFFFF" ratio="0"/><GradientEntry color="#555555" ratio="0.85"/>
+      </LinearGradient>
+    </fill></SolidStroke></StrokeStyle>`;
+    const edge = '<Edge strokeStyle="1" cubics="!100 100|200 100"/>';
+    const result = await renderScene(ink, edge);
+    if (!result.ok) throw Error(result.message);
+    expect(strokePaths(result.svg)[0]).toContain('stroke-width="2"');
+    expect(result.svg).toContain('spreadMethod="pad" color-interpolation="sRGB"');
+    expect(result.svg).toContain('gradientTransform="matrix(0.04 0 0 0.06 17 8)"');
+    expect(result.svg).toContain('<stop offset="0.85" stop-color="#555555" stop-opacity="1"/>');
+    expect(await renderScene(ink.replace('weight="2"', 'weight="2" pixelHinting="true"'), edge))
+      .toMatchObject({ ok: false, code: 'TARGET_UNSUPPORTED' });
+  });
+
   it('renders the #944 proven fixed-width stroke with its source-order radial control', async () => {
     const rendered = await renderScene(
       EVIDENCED_LINEAR_STROKE + RADIAL_CONTROL_STROKE,

@@ -352,6 +352,7 @@ export function listShotGraphicImageAssetsAtTime(project: Project, shot: Shot, t
       mode: 'instance',
       instanceTransformOverrides: layer.flaGraphicInstanceTransformOverrides,
       instanceShapeOverrides: layer.flaGraphicInstanceShapeOverrides,
+      hiddenLayers: layer.flaGraphicHiddenLayers,
       instanceTextOverrides: layer.flaGraphicInstanceTextOverrides,
     });
     for (const assetId of visual?.resourceAssetIds ?? []) addFrameResource(assetId);

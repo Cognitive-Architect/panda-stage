@@ -23,7 +23,7 @@ vi.mock('electron', () => ({
   contextBridge: { exposeInMainWorld: (name: string, api: Window['pandaStage']) => {
     if (name === 'pandaStage') preload.api = api;
   } },
-  ipcRenderer: { invoke: preload.invoke },
+  ipcRenderer: { invoke: preload.invoke, on: vi.fn() },
   webUtils: {},
 }));
 await import('../../src/preload/index');

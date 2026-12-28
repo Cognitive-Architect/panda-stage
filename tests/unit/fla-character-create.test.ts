@@ -83,6 +83,7 @@ function partUnit(index: number) {
       outputScale: 1 as const,
       transformApplication: 'resolved-once-in-main; reassembly-uses-stage-identity' as const,
     },
+    layer: { name: index < 2 ? '脚' : '头' },
     sourceFrame: { effectiveChildFrameIndex: index + 3 },
   };
 }
@@ -317,6 +318,16 @@ describe('F1-03 FLA Part Character commit', () => {
       operationId: OPERATION_ID, projectRoot: h.projectRoot, projectId: h.current.project.id,
     })).toMatchObject({ ok: true, status: 'COMMITTED', result: { characterId: result.characterId } });
     expect(await restarted.commit(request)).toMatchObject({ characterId: result.characterId, savedRevision: 1 });
+  });
+
+  it('keeps authored layer names on re-open and distinguishes parts sharing both artwork and layer', async () => {
+    const h = await harness({ bytes: [png(7), png(7), png(8)] });
+    await h.createService().commit(h.request());
+    const saved = await h.projectService.open(h.projectRoot);
+    const actor = saved.project.characters[0];
+    if (actor?.mode !== 'adaptive-parts') throw new Error('Expected editable parts');
+    expect(actor.parts.map(part => part.displayName)).toEqual(['脚 1', '脚 2', '头']);
+    expect(actor.parts[0]?.assetId).toBe(actor.parts[1]?.assetId);
   });
 
   it('persists the Main-held batch once, deduplicates bytes, and returns the same outcome on retry', async () => {
@@ -632,12 +643,16 @@ describe('F1-03 FLA Part Character commit', () => {
     expect(status).toMatchObject({ ok: true, status: 'COMMITTED', result: { project: result.project } });
   });
 
-  it('recovers a saved operation after a process interruption before the journal commit marker', async () => {
-    const h = await harness();
+  it.each([2, 25])('recovers all %i character parts after interruption before the journal commit marker', async count => {
+    const h = await harness({ bytes: Array.from({ length: count }, (_, i) => png(i + 1)) });
     const result = fullResult(await h.createService().commit(h.request()));
     const journalStore = new FlaCharacterCreateJournalService();
     const committedJournal = await journalStore.read(h.projectRoot, OPERATION_ID);
     if (!committedJournal) throw new Error('Expected a durable Character creation journal.');
+    expect(committedJournal.files).toHaveLength(count);
+    const actor = result.project.characters[0];
+    if (actor?.mode !== 'adaptive-parts') throw new Error('Expected editable parts');
+    expect(actor.parts).toHaveLength(count);
     await journalStore.write(h.projectRoot, { ...committedJournal, phase: 'saving' });
 
     const restartedService = h.createService();

@@ -1,5 +1,6 @@
 export const IPC_CHANNELS = Object.freeze({
   APP_PING: 'app:ping',
+  ARSENAL_ANIMATED_IMAGE: 'arsenal:decode-animated-image',
   HIDDEN_READY: 'hidden:ready',
   EXPORT_LOAD_PROBE: 'export:load-probe',
   EXPORT_PROBE_LOADED: 'export:probe-loaded',

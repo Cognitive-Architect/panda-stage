@@ -1,3 +1,4 @@
+import { hueOf, shiftedHue } from '../../domain/graphic-palette';
 import { applyFlaRgbaTransform, type FlaRgbaTransform } from '../../shared/fla-instance-color';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
 import { encodeRgbaToPngBuffer, type RgbaImageData } from './autorig/RgbaImageCodec';
@@ -13,13 +14,6 @@ export function shadeExpressionPixels(original: RgbaImageData, color: string): B
     for (let k = 0; k < 3; k++) data[i + k] = Math.round(result[k]!);
   }
   return encodeRgbaToPngBuffer({ ...original, data });
-}
-
-function hueOf(r: number, g: number, b: number) {
-  const max = Math.max(r, g, b), min = Math.min(r, g, b), delta = max - min;
-  if (!delta) return undefined;
-  const sector = max === r ? (g-b)/delta : max === g ? (b-r)/delta+2 : (r-g)/delta+4;
-  return (sector*60+360)%360;
 }
 
 function parseHue(color: string) {
@@ -41,11 +35,8 @@ export function recolorSkinPixels(original: RgbaImageData, crop: CompositionCrop
     const [r,g,b] = data.subarray(offset,offset+3) as unknown as [number,number,number];
     const hue = hueOf(r,g,b);
     if (!data[offset+3] || hue === undefined || Math.abs((hue-from+540)%360-180)>tolerance) continue;
-    const h=((hue+shift+360)%360)/60, min=Math.min(r,g,b), chroma=Math.max(r,g,b)-min;
-    const secondary=chroma*(1-Math.abs(h%2-1));
-    const channels = h<1?[chroma,secondary,0]:h<2?[secondary,chroma,0]:h<3?[0,chroma,secondary]:
-      h<4?[0,secondary,chroma]:h<5?[secondary,0,chroma]:[chroma,0,secondary];
-    const next = channels.map(channel => Math.round(channel+min));
+    const min = Math.min(r, g, b);
+    const next = shiftedHue(hue + shift, min, Math.max(r, g, b) - min);
     if (next[0]!==r || next[1]!==g || next[2]!==b) changed=true;
     data.set(next,offset);
   }

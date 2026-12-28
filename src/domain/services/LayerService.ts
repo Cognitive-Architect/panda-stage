@@ -42,6 +42,7 @@ import {
   type ShapeMorphFailureCode,
   type StaticArrayOrientationMode,
 } from '../geometry';
+import { planInstanceColors, type GraphicPaletteInput, type PaletteDrawingCache, type ReadDrawing } from './GraphicPaletteService';
 import { evaluateAnimationEase } from '../evaluate-animation-core';
 import {
   FLA_GRAPHIC_IDENTITY_ALIAS_ID_PATTERN,
@@ -94,6 +95,9 @@ import {
   cloneFlaEditableShapeRegion,
   cloneFlaGraphicShapeNodeOverride,
   cloneFlaGraphicShapeOverrides,
+  compactInstanceDrawings,
+  storeEditedInstanceDrawings,
+  resolveInstanceDrawings,
   decomposeSvgToEditableShapeRegions,
   findFlaExtractedShapeRegionByPath,
   moveFlaShapeRegionVertex as moveShapeRegionVertexPure,
@@ -486,9 +490,16 @@ export interface LayerTransformInput {
   flipX: boolean;
 }
 
+function originalPlayback(animation: Project['animations'][number]): AnimationPlayback {
+  const source = animation.source;
+  const count = source.targetKind === 'video-frames' && 'playCount' in source ? source.playCount : undefined;
+  if (count === undefined || count === 1) return { mode: 'once', endBehavior: 'hold' };
+  return { mode: 'loop', endBehavior: 'hold', ...(count > 1 && { playCount: count }) };
+}
+
 export interface AnimationPlaybackInput {
   startTimeMs?: number;
-  mode?: AnimationPlayback['mode'];
+  mode?: AnimationPlayback['mode'] | 'source';
   endBehavior?: AnimationPlayback['endBehavior'];
 }
 
@@ -798,7 +809,7 @@ export class LayerService {
       },
       startTimeMs: input.startTimeMs,
       animationFirstFrame: firstFrameIndex,
-      animationPlayback: input.playback ?? { mode: 'once', endBehavior: 'hold' },
+      animationPlayback: input.playback ?? originalPlayback(animation),
       ...(range ? { animationSourceRange: range } : {}),
       anchor: 'center',
       x: position.x,
@@ -1155,7 +1166,7 @@ export class LayerService {
     const extractedMatch =
       !node
         ? findFlaExtractedShapeRegionByPath(
-            layer.flaGraphicInstanceShapeOverrides?.[frameKey],
+            resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides)?.[frameKey],
             nodePath,
           ) ??
           findFlaExtractedShapeRegionByPath(
@@ -1654,6 +1665,39 @@ export class LayerService {
     }
   }
 
+  async planGraphicPalette(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
+    const { shot, layerIndex, layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
+    if (input.animationId !== definition.id) throw Error('元件已更换，请重新取色。');
+    const { changes, report, visibility } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
+      try {
+        return this.resolveOrSeedShapeNodeOverride({ existingOverride: undefined,
+          sourceShapeRef: node.sourceRef, fallbackViewBox: node.fallbackViewBox, svgText });
+      } catch (error) {
+        if (error instanceof LayerServiceError) return;
+        throw error;
+      }
+    }, cache);
+    const recipes = layer.flaGraphicPaletteSteps ?? [];
+    if (!report.changedFrames) return { project, value: { ...report, recipes } };
+    const steps = [...recipes, {
+      ...(input.recipeName?.trim() ? { recipeName: input.recipeName.trim() } : {}),
+      ...(input.layerNames?.length && report.changedRegions ? { layerNames: [...input.layerNames] } : {}),
+      colors: report.changedRegions ? input.colors!.map(row => ({ ...row })) : [],
+      ...(visibility.length ? { visibility } : {}),
+    }];
+    const layers = [...shot.layers];
+    const updated = { ...layer, flaGraphicPaletteSteps: steps };
+    if (report.changedRegions) {
+      updated.flaGraphicInstanceShapeOverrides = compactInstanceDrawings({
+        ...resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides), ...changes,
+      });
+    }
+    if (report.hiddenLayers.length) updated.flaGraphicHiddenLayers = report.hiddenLayers;
+    else delete updated.flaGraphicHiddenLayers;
+    layers[layerIndex] = updated;
+    return { project: this.replaceShot(project, { ...shot, layers }), value: { ...report, recipes: steps } };
+  }
+
   private commitShapeOverrides(
     project: Project,
     context: ReturnType<LayerService['resolveEditableFlaGraphicContext']>,
@@ -1679,7 +1723,7 @@ export class LayerService {
       return { ...project, animations: nextAnimations };
     }
     const nextInstance: FlaGraphicShapeOverrides =
-      cloneFlaGraphicShapeOverrides(context.layer.flaGraphicInstanceShapeOverrides) ?? {};
+      { ...resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides) };
     nextInstance[frameKey] = {
       ...nextInstance[frameKey],
       [ownerPathKey]: nextNodeOverride,
@@ -1687,7 +1731,7 @@ export class LayerService {
     const layers = [...context.shot.layers];
     layers[context.layerIndex] = {
       ...context.layer,
-      flaGraphicInstanceShapeOverrides: nextInstance,
+      flaGraphicInstanceShapeOverrides: storeEditedInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides, nextInstance),
     };
     return this.replaceShot(project, { ...context.shot, layers });
   }
@@ -1729,7 +1773,7 @@ export class LayerService {
     const ownerPathKey = flaGraphicInstanceNodePathKey(input.nodePath);
     const existingOverride =
       input.mode === 'instance'
-        ? context.layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[ownerPathKey] ??
+        ? resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey]?.[ownerPathKey] ??
           context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey]
         : context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey];
     const nodeOverride = this.resolveOrSeedShapeNodeOverride({
@@ -1847,7 +1891,7 @@ export class LayerService {
     const extractedMatch =
       (input.mode === 'instance'
         ? findFlaExtractedShapeRegionByPath(
-            context.layer.flaGraphicInstanceShapeOverrides?.[frameKey],
+            resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey],
             input.nodePath,
           ) ??
           findFlaExtractedShapeRegionByPath(
@@ -1862,7 +1906,7 @@ export class LayerService {
     if (extractedMatch) {
       const existingOwner =
         input.mode === 'instance'
-          ? context.layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[
+          ? resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey]?.[
               extractedMatch.ownerPathKey
             ] ??
             context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[
@@ -1907,7 +1951,7 @@ export class LayerService {
     const ownerPathKey = flaGraphicInstanceNodePathKey(input.nodePath);
     const existingOverride =
       input.mode === 'instance'
-        ? context.layer.flaGraphicInstanceShapeOverrides?.[frameKey]?.[ownerPathKey] ??
+        ? resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frameKey]?.[ownerPathKey] ??
           context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey]
         : context.definition.flaGraphicSharedShapeOverrides?.[frameKey]?.[ownerPathKey];
     const nodeOverride = this.resolveOrSeedShapeNodeOverride({
@@ -3040,9 +3084,17 @@ export class LayerService {
         '动画开始时间必须位于当前镜头时长内。',
       );
     }
-    const mode = input.mode ?? layer.animationPlayback.mode;
-    const endBehavior =
-      input.endBehavior ?? layer.animationPlayback.endBehavior;
+    const { animationId } = layer.source;
+    let playback = layer.animationPlayback;
+    if (input.mode === 'source') {
+      const definition = project.animations.find(item => item.id === animationId);
+      if (!definition) throw new LayerServiceError('ANIMATION_NOT_FOUND', '找不到源动画。');
+      playback = originalPlayback(definition);
+    } else if (input.mode) {
+      playback = { mode: input.mode, endBehavior: playback.endBehavior };
+    }
+    const { mode, playCount } = playback;
+    const endBehavior = input.endBehavior ?? playback.endBehavior;
     if (
       (mode !== 'once' && mode !== 'loop') ||
       (endBehavior !== 'hold' && endBehavior !== 'hide')
@@ -3055,6 +3107,7 @@ export class LayerService {
     if (
       startTimeMs === layer.startTimeMs &&
       mode === layer.animationPlayback.mode &&
+      playCount === layer.animationPlayback.playCount &&
       endBehavior === layer.animationPlayback.endBehavior
     ) {
       return project;
@@ -3063,7 +3116,7 @@ export class LayerService {
     layers[layerIndex] = {
       ...layer,
       startTimeMs,
-      animationPlayback: { mode, endBehavior },
+      animationPlayback: { mode, endBehavior, ...(playCount !== undefined && { playCount }) },
     };
     return this.replaceShot(project, { ...shot, layers });
   }
@@ -5210,7 +5263,7 @@ export class LayerService {
           : {}),
         ...(layer.flaGraphicInstanceShapeOverrides
           ? {
-              flaGraphicInstanceShapeOverrides: cloneFlaGraphicShapeOverrides(
+              flaGraphicInstanceShapeOverrides: structuredClone(
                 layer.flaGraphicInstanceShapeOverrides,
               ),
             }
@@ -5649,7 +5702,7 @@ export class LayerService {
           : {}),
         ...(layer.flaGraphicInstanceShapeOverrides
           ? {
-              flaGraphicInstanceShapeOverrides: cloneFlaGraphicShapeOverrides(
+              flaGraphicInstanceShapeOverrides: structuredClone(
                 layer.flaGraphicInstanceShapeOverrides,
               ),
             }
@@ -5826,7 +5879,7 @@ export class LayerService {
         : {}),
       ...(layer.flaGraphicInstanceShapeOverrides
         ? {
-            flaGraphicInstanceShapeOverrides: cloneFlaGraphicShapeOverrides(
+            flaGraphicInstanceShapeOverrides: structuredClone(
               layer.flaGraphicInstanceShapeOverrides,
             ),
           }

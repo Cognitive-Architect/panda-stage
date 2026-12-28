@@ -1,0 +1,197 @@
+import { mkdtemp, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { expect, it, vi } from 'vitest';
+import { HashService } from '../../src/main/services/HashService';
+import { resolveLibrarySource } from '../../src/main/ipc/desktop-automation-library';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+
+it('passes the inspected frame between agent and director, preserves separate feedback and keeps the library untouched', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-shelf-'));
+  const root = path.join(profile, 'originals'), other = path.join(profile, 'other');
+  await mkdir(root);
+  await mkdir(other);
+  const file = path.join(root, 'one.fla');
+  await writeFile(file, 'first');
+  // An inspection returns a canonical source even when Windows TEMP was a short path.
+  const current = { sourcePath: await realpath(file), archiveEntry: undefined, sourceVersion: 'v1', code: '0000ABCD', libraryItemName: '侠客/背面',
+    frameIndex: 23, frameCount: 60, originalSize: { width: 1600, height: 2110 }, pngBase64: 'AAAA' };
+  const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
+  const selection = vi.fn((jobId: string, previewId: string) =>
+    jobId === keep.jobId && previewId === keep.previewId ? current : undefined);
+  const thumbnail = vi.fn(async (value: string) => Buffer.from(value, 'base64'));
+  let db = createArsenalShelf(profile, thumbnail);
+  const list = { type: 'list' } as const;
+  try {
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: keep }).success).toBe(true);
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root,
+      action: { ...keep, pngBase64: 'AAAA' } }).success).toBe(false);
+    await expect(db.run(other, keep, 'agent', selection)).rejects.toThrow();
+    await expect(db.run(root, { ...keep, previewId: randomUUID() }, 'agent', selection)).rejects.toThrow();
+    const saved = await db.run(root, keep, 'agent', selection);
+    if (saved.kind !== 'shelf') throw Error('Missing selection');
+    expect(saved.items).toMatchObject([{ source: 'agent', frameIndex: 23, frameCount: 60, decision: 'keep', originalSize: current.originalSize,
+      candidate: { relativePath: 'one.fla', libraryItemName: current.libraryItemName, sourceVersion: 'v1' } }]);
+    const id = saved.items[0]!.id;
+    expect(JSON.stringify(saved)).not.toContain('pngBase64');
+    await db.run(root, { type: 'edit', id, change: { decision: 'locked', note: '第二场', favorite: true } }, 'director');
+    await db.run(root, keep, 'agent', selection);
+    await expect(db.run(other, { type: 'edit', id, change: { decision: 'exclude' } }, 'director')).rejects.toThrow();
+    expect(await db.run(other, list, 'director')).toMatchObject({ items: [] });
+    db.close();
+    db = createArsenalShelf(profile, thumbnail);
+    expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ id, decision: 'locked', note: '第二场',
+      favorite: true, approved: false }] });
+    expect(await db.run(root, { type: 'cover', id }, 'director')).toEqual({ kind: 'thumbnail', pngBase64: 'AAAA' });
+    await db.run(root, { type: 'edit', id, change: { decision: 'exclude', approved: true, tags: ['背面'] } }, 'director');
+    expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ decision: 'exclude', approved: true,
+      favorite: true, tags: ['背面'] }] });
+    await db.run(root, { type: 'edit', id, change: { decision: 'none' } }, 'director');
+    expect(await db.run(root, keep, 'agent', selection)).toMatchObject({ items: [{ decision: 'none' }] });
+    expect(await db.run(root, keep, 'director', selection)).toMatchObject({ items: [{ decision: 'keep', favorite: true }] });
+    await db.run(root, { type: 'edit', id, change: { decision: 'exclude' } }, 'director');
+    current.sourceVersion = 'v2';
+    await db.run(root, keep, 'agent', selection);
+    expect(await db.run(root, list, 'director')).toMatchObject({ items: [
+      { decision: 'keep', favorite: false, approved: false }, { id, decision: 'exclude', favorite: true },
+    ] });
+    expect(await readdir(root)).toEqual(['one.fla']);
+    await expect(db.run(root, { type: 'reconnect', id }, 'director')).rejects.toThrow(/重新精查/u);
+  } finally {
+    db.close();
+    await rm(profile, { recursive: true, force: true });
+  }
+});
+
+it('reconnects only the same inspected contents after a change of timestamp or file name', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-relink-'));
+  const root = await realpath(profile);
+  const file = path.join(root, 'old.fla');
+  await writeFile(file, 'sample');
+  const db = createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  const version = async (relativePath: string) => {
+    const row = await resolveLibrarySource({ root, relativePath }, false, new HashService(), new AbortController().signal);
+    if (row.reason || !row.sourceVersion) throw Error('missing fixture');
+    return row.sourceVersion;
+  };
+  const current = { sourcePath: file, archiveEntry: undefined, sourceVersion: 'prior-metadata',
+    sourceDigest: createHash('sha256').update('sample').digest('hex'), code: '0123ABCD',
+    libraryItemName: '演员/站立', frameIndex: 1, frameCount: 30, originalSize: { width: 124, height: 240 }, pngBase64: 'AAAA' };
+  const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
+  try {
+    const saved = await db.run(root, keep, 'agent', () => ({ ...current, sourceDigest: undefined }));
+    if (saved.kind !== 'shelf') throw Error('Missing selection');
+    const id = saved.items[0]!.id;
+    const action = { type: 'reconnect', id } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action }).success).toBe(true);
+    expect(JSON.stringify(saved)).not.toContain(current.sourceDigest);
+    await db.run(root, { type: 'edit', id, change: { decision: 'locked', note: '不要替换', tags: ['老版'] } }, 'director');
+    // The same frame was kept before the shelf recorded inspected digests.
+    expect(await db.run(root, keep, 'director', () => current)).toMatchObject({ items: [{ id, decision: 'locked', note: '不要替换' }] });
+    expect(await db.run(root, { type: 'list' }, 'agent')).toMatchObject({ items: [{ id }] });
+    const old = await version('old.fla');
+    expect(await db.run(root, action, 'agent')).toMatchObject({ items: [{ id, candidate: { sourceVersion: old },
+      decision: 'locked', frameIndex: 1, note: '不要替换' }] });
+    await expect(db.run(root, { ...action, relativePath: '../another.fla' }, 'agent')).rejects.toThrow();
+    const renamed = path.join(root, 'new.fla');
+    await rename(file, renamed);
+    const updated = await version('new.fla');
+    expect(await db.run(root, { ...action, relativePath: 'new.fla' }, 'agent')).toMatchObject({ items: [{
+      id, candidate: { relativePath: 'new.fla', sourceVersion: updated }, tags: ['老版'],
+    }] });
+    current.sourcePath = renamed;
+    current.sourceVersion = updated;
+    expect(await db.run(root, keep, 'agent', () => current)).toMatchObject({ items: [{ id, decision: 'locked' }] });
+    await writeFile(renamed, 'edited');
+    await expect(db.run(root, action, 'agent')).rejects.toThrow(/内容/u);
+    expect(await db.run(root, { type: 'list' }, 'director')).toMatchObject({ items: [{ id, decision: 'locked',
+      candidate: { sourceVersion: updated } }] });
+    expect(await db.run(root, { type: 'cover', id }, 'director')).toMatchObject({ pngBase64: 'AQID' });
+  } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+it('filters before pagination and keeps later edits intact when an earlier batch is undone', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-collections-'));
+  const root = path.join(await realpath(profile), 'library'), other = path.join(await realpath(profile), 'other');
+  await mkdir(root);
+  await mkdir(other);
+  const sourcePath = path.join(root, 'star.fla');
+  await writeFile(sourcePath, 'test');
+  const open = () => createArsenalShelf(profile, async () => Buffer.from([1, 2, 3]));
+  let db = open();
+  try {
+    const ids: string[] = [];
+    for (let frameIndex = 0; frameIndex < 50; frameIndex++) {
+      const kept = await db.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'agent',
+        () => ({ sourcePath, sourceVersion: 'v1', code: '0000CAFE', libraryItemName: '侠客/打坐', frameIndex,
+          frameCount: 60, originalSize: { width: 118, height: 154 }, pngBase64: 'AAAA', archiveEntry: undefined }));
+      if (kept.kind !== 'shelf') throw Error('Missing card');
+      ids.push(kept.items[0]!.id);
+    }
+    const selected = ids.slice(0, 2);
+    const edits = selected.map(id => ({ id, change: { tags: ['灯下'], favorite: true }, expected: { tags: [], favorite: false } }));
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: { type: 'batch', edits } }).success).toBe(true);
+    expect(await db.run(root, { type: 'batch', edits }, 'agent')).toMatchObject({ items: [{ tags: ['灯下'] }, { tags: ['灯下'] }] });
+    expect(await db.run(other, { type: 'batch', edits }, 'agent')).toMatchObject({ items: [], skipped: selected });
+    const criteria = { group: 'active', query: '侠客 灯下' } as const;
+    const list = { type: 'list', ...criteria } as const;
+    expect(await db.run(root, list, 'director')).toMatchObject({ items: [{ frameIndex: 1 }, { frameIndex: 0 }], next: null });
+    await db.run(root, { type: 'save-filter', ...criteria }, 'director');
+    await db.run(root, { type: 'save-filter', ...criteria }, 'director');
+    db.close(); db = open();
+    const visible = await db.run(root, list, 'agent');
+    if (visible.kind !== 'shelf') throw Error('Missing cards');
+    expect(visible.filters).toMatchObject([criteria]);
+    const filterId = visible.filters![0]!.id;
+    await db.run(root, { type: 'edit', id: selected[0]!, change: { note: '后加的批注' } }, 'agent');
+    await db.run(root, { type: 'edit', id: selected[1]!, change: { tags: ['灯下', '明天'] } }, 'agent');
+    const undo = edits.map(({ id, change, expected }) => ({ id, change: expected, expected: change }));
+    expect(await db.run(root, { type: 'batch', edits: undo }, 'director')).toMatchObject({
+      items: [{ note: '后加的批注', tags: [], favorite: false }], skipped: [selected[1]],
+    });
+    expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ tags: ['灯下', '明天'] }] });
+    await db.run(root, { type: 'remove-filter', id: filterId }, 'director');
+    expect(await db.run(root, list, 'agent')).toMatchObject({ filters: [], items: [{ id: selected[1] }] });
+    expect(await readdir(root)).toEqual(['star.fla']);
+  } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+
+it('keeps saved choices and covers usable during an offline restart without inventing a replacement root', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'arsenal-offline-'));
+  const mount = path.join(profile, 'library'), away = path.join(profile, 'away');
+  await mkdir(mount);
+  const root = await realpath(mount);
+  const image = 'AQID', thumbnail = async (value: string) => Buffer.from(value, 'base64');
+  let shelf = createArsenalShelf(profile, thumbnail);
+  const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
+  try {
+    const picked = await shelf.run(root, keep, 'director', () => ({ sourcePath: path.join(root, '雪.fla'),
+      archiveEntry: undefined, sourceVersion: 'old', code: '1234ABCD', libraryItemName: '松林', originalSize: { width: 1, height: 1 },
+      frameIndex: 0, frameCount: 1, pngBase64: image }));
+    if (picked.kind !== 'shelf') throw Error('Expected a saved card');
+    const id = picked.items[0]!.id;
+    await shelf.run(root, { type: 'save-filter', group: 'active', query: '松林' }, 'director');
+    shelf.close();
+    await rename(mount, away);
+    shelf = createArsenalShelf(profile, thumbnail);
+    await expect(shelf.run(root, { type: 'list', query: '松林' }, 'agent')).resolves.toMatchObject({
+      offline: true, items: [{ id }], filters: [{ query: '松林' }],
+    });
+    await expect(shelf.run(root, { type: 'cover', id }, 'director')).resolves.toMatchObject({ pngBase64: image });
+    await shelf.run(root, { type: 'edit', id, change: { favorite: true, note: '离线留给下场' } }, 'director');
+    await expect(shelf.run(root, { type: 'reconnect', id }, 'agent')).rejects.toThrow(/离线/u);
+    await expect(shelf.run(root, keep, 'agent')).rejects.toThrow(/离线/u);
+    await expect(shelf.run(path.join(profile, 'unknown'), { type: 'list' }, 'agent')).rejects.toThrow();
+    expect(await readdir(profile)).not.toContain('library');
+    await rename(away, mount);
+    const result = await shelf.run(root, { type: 'list', group: 'favorites' }, 'agent');
+    expect(result).toMatchObject({ items: [{ id, note: '离线留给下场' }] });
+    expect(result).not.toHaveProperty('offline', true);
+  } finally {
+    shelf.close();
+    await rm(profile, { recursive: true, force: true });
+  }
+});

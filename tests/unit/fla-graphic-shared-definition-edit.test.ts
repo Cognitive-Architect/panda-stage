@@ -156,6 +156,7 @@ function twoInstanceGraphicProject(): {
     durationMs: 80,
     source: {
       ...animation.source,
+      targetKind: 'graphic-symbol',
       endFrameIndex: animation.source.startFrameIndex + 1,
     },
     frames: [

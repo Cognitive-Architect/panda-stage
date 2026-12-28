@@ -41,6 +41,15 @@ it('packages the fixed launcher, CLI script and actual skill next to installed a
   expect(pkg.scripts['automation:cli']).toBe('node scripts/panda-live.cjs');
 });
 
+it('keeps the preview installer, launch program and profile separate from the production app', () => {
+  const preview = require('../../scripts/arsenal-preview-config.cjs');
+  expect(preview.appId).toBe('com.pandastage.arsenal.preview');
+  expect(preview.productName).toBe('Panda Stage Arsenal');
+  expect(preview.extraMetadata.productName).toBe(preview.productName);
+  const launcher = preview.extraResources.find((r: { to: string }) => r.to === 'automation/panda-live.cmd');
+  expect(readFileSync(launcher.from, 'utf8')).toContain(preview.productName + '.exe');
+});
+
 it('parses the installed skill request examples with the live command schema', () => {
   const root = 'resources/skills/panda-stage-animation';
   const skill = readFileSync(path.join(root, 'SKILL.md'), 'utf8');
@@ -81,6 +90,8 @@ const installedCli = 'C:\\动画工具\\resources\\automation\\panda-live.cjs';
 const sourceCli = 'C:\\dev\\scripts\\panda-live.cjs';
 it.each([
   { mode: 'installed launcher', exe: installedExe, script: installedCli, electron: true, bundled: true },
+  { mode: 'Arsenal preview', exe: 'C:\\动画工具\\Panda Stage Arsenal.exe', script: installedCli, electron: true, bundled: true },
+  { mode: 'external preview', exe: 'C:\\动画工具\\Panda Stage Arsenal.exe', script: sourceCli, electron: true, bundled: false },
   { mode: 'Node', exe: 'C:\\node.exe', script: sourceCli, electron: false, bundled: false },
   { mode: 'development Electron', exe: 'C:\\dev\\node_modules\\electron\\dist\\electron.exe', script: sourceCli, electron: true, bundled: false },
   { mode: 'external script', exe: installedExe, script: sourceCli, electron: true, bundled: false },
@@ -89,10 +100,11 @@ it.each([
   const env = { APPDATA: 'C:\\Test User', ELECTRON_RUN_AS_NODE: '1' };
   const spawn = vi.fn(() => { throw new Error('No test editor'); });
   const launcher = { exports: {} };
+  const directories: string[] = [];
   const gate = { once: vi.fn(), listen: (_: string, ready: () => void) => ready(), close: vi.fn() };
   const imports = Object.assign((id: string) => {
     if (id === 'node:child_process') return { spawn };
-    if (id === 'node:fs/promises') return { readdir: async () => [] };
+    if (id === 'node:fs/promises') return { readdir: async (dir: string) => { directories.push(dir); return []; } };
     if (id === 'node:net') return { createServer: () => gate };
     return require(id);
   }, { main: launcher });
@@ -105,6 +117,7 @@ it.each([
   });
   await vi.waitFor(() => expect(stdout).toHaveBeenCalledOnce());
   if (bundled) {
+    if (exe.endsWith('Arsenal.exe')) expect([...new Set(directories)]).toEqual([path.join(env.APPDATA, 'Panda Stage Arsenal')]);
     expect(spawn).toHaveBeenCalledExactlyOnceWith(exe, [], expect.objectContaining({
       env: { APPDATA: env.APPDATA }, stdio: 'ignore', detached: true,
     }));

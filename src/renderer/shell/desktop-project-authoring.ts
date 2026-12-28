@@ -397,6 +397,7 @@ export function applyDesktopProjectAuthoringCommand(
         compatibility: res.compatibility.grade,
         migratedTrackCount: res.migratedTrackCount,
         parkedTrackCount: res.parkedTrackCount,
+        migratedDialogueIds: res.migratedDialogueIds,
         mixedAxisSegments: res.mixedAxisSegments,
       },
     };

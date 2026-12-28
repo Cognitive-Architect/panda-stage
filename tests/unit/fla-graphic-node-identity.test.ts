@@ -188,6 +188,7 @@ function buildIdentityProject(): {
     durationMs: ARM_SPAN * frameDurationMs,
     source: {
       ...baseAnim.source,
+      targetKind: 'graphic-symbol',
       endFrameIndex: baseAnim.source.startFrameIndex + ARM_SPAN - 1,
     },
     frames: Array.from({ length: ARM_SPAN }, (_, ordinal) => ({

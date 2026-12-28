@@ -24,6 +24,7 @@ import {
   type ApplyCameraMotionPresetInput,
 } from '../camera-motion-presets';
 
+import { captureShotStaging, type ShotStagingSelection } from './ShotStaging';
 import { assertShotEditable } from '../models/shotFinal';
 
 export type ShotServiceErrorCode =
@@ -1023,7 +1024,17 @@ export class ShotService {
     shotId: string,
     input: SaveShotTemplateInput,
   ): Project {
+    return this.saveTemplateSource(project, project.shots[this.shotIndex(project, shotId)]!, input);
+  }
+
+  saveStagingTemplate(project: Project, shotId: string, name: string, selection: ShotStagingSelection) {
     const source = project.shots[this.shotIndex(project, shotId)]!;
+    const { shot, ...omissions } = captureShotStaging(project, source, selection);
+    return { project: this.saveTemplateSource(project, shot, { name }),
+      staging: { layerCount: shot.layers.length, timeMs: selection.timeMs, ...omissions } };
+  }
+
+  private saveTemplateSource(project: Project, source: Shot, input: SaveShotTemplateInput): Project {
     const includeNonDialogueAudio = Boolean(input.includeNonDialogueAudio);
     const usedIds = this.projectIds(project);
     const content = rebindShotContentCharacterActions(project, cloneShotContent(

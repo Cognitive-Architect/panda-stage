@@ -1,3 +1,6 @@
+import { AssetImportResponseSchema } from './asset-import-api';
+import { ImageSequenceImport, VideoAudioImport, VideoFramesImport } from './library-image-sequence-api';
+import { LibraryMediaSelection, ArsenalTransferReportSchema, FlaLibraryOperationSchema, FlaLibraryResultSchema } from './fla-library-api';
 import { MuseSearchRequestSchema, MuseSearchResultSchema } from './muse-search-api';
 import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
@@ -118,10 +121,20 @@ export const ResourceLibraryPurgePlanSchema = z.strictObject({
 });
 export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, TrialPreview, PublishResource, DecideVersion, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
 const NativeScope = { libraryToken: z.uuid() };
+const MediaScope = ProjectResourceImportChooseRequestSchema.pick({ projectRoot: true, openInstanceId: true, baseRevision: true })
+  .required().extend({ projectId: z.uuid() });
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
+  z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
+    plan: z.uuid().optional(), apply: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
+    sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope, scope: MediaScope,
+    videoFrames: VideoFramesImport.optional(), videoAudio: VideoAudioImport.optional() }),
+  z.strictObject({ kind: z.literal('sequence-import'), ...NativeScope, scope: MediaScope, imageSequence: ImageSequenceImport }),
+  z.strictObject({ kind: z.literal('shelf-open'), ...NativeScope, plan: z.uuid() }),
   Browse.extend(NativeScope),
+  z.strictObject({ kind: z.literal('fla-symbols'), ...NativeScope, operation: FlaLibraryOperationSchema }),
   MuseSearch.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenHistory.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenLibraryUse.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
@@ -141,9 +154,12 @@ export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSc
 export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('error'), message: z.string().max(1000) }),
-  z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
+  z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(), offline: z.literal(true).optional(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
+  z.strictObject({ status: z.literal('media-import'), result: AssetImportResponseSchema }),
+  z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
+  z.strictObject({ status: z.literal('shelf-transfer'), plan: z.uuid(), label: z.string(), report: ArsenalTransferReportSchema }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)

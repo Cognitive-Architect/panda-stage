@@ -5,6 +5,9 @@ const path = require('node:path');
 const projectRoot = path.resolve(__dirname, '..');
 const builderCli = require.resolve('electron-builder/cli.js');
 const args = [builderCli, '--win', 'nsis', '--x64'];
+if (process.argv.includes('--arsenal')) {
+  args.push('--config', path.join(__dirname, 'arsenal-preview-config.cjs'), '--publish', 'never');
+}
 const override = process.env.ELECTRON_OVERRIDE_DIST_PATH?.trim();
 const installedElectronDist = path.join(projectRoot, 'node_modules', 'electron', 'dist');
 const electronDist = override || (fs.existsSync(installedElectronDist) ? installedElectronDist : null);

@@ -25,7 +25,7 @@ export function planSeriesTemplate(project: Project, raw: SeriesTemplateOptions)
     [profile.introShotId, profile.outroShotId].filter((id): id is string => !!id)) ?? []) ?? [] : []);
   // Keep reusable definitions and required opening/closing artwork, not the pilot's editorial working shots.
   const draft: Project = { ...project, shots: project.shots.filter(shot => profileShots.has(shot.id)),
-    shotFinals: undefined, shotTakes: undefined, shotSplitReceipts: undefined, genesisScriptSources: undefined,
+    arsenalNotes: undefined, shotFinals: undefined, shotTakes: undefined, shotSplitReceipts: undefined, genesisScriptSources: undefined,
     characters: retain.actors ? project.characters : [], voiceProfiles: retain.actors ? project.voiceProfiles : [],
     sharedScenes: retain.sets ? project.sharedScenes : undefined,
     compositions: retain.sets ? project.compositions : undefined,

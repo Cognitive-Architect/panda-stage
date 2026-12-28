@@ -159,6 +159,19 @@ async function withSource<T>(bytes: Uint8Array, action: (sourcePath: string) => 
 }
 
 describe('FLA C3 production recovery entry path', () => {
+  it('decodes hover media in the existing sandbox only after preflight, without reserving a session', async () => {
+    const { service, inspect } = makeHarness();
+    const signal = new AbortController().signal;
+    await expect(service.readPreviewMedia(new Uint8Array(1), 'broken.fla', signal)).rejects.toThrow();
+    expect(inspect).not.toHaveBeenCalled();
+    await expect(service.readPreviewMedia(makeZip(), 'sample.fla', signal)).resolves.toEqual([]);
+    const request = inspect.mock.calls[0]![0];
+    expect(request.mode).toBe('raster-compatibility');
+    expect(service.getSession(request.sessionId)).toBeNull();
+    await expect(service.readPreviewMedia(makeZip(), 'sample.fla', AbortSignal.abort())).rejects.toThrow();
+    expect(inspect).toHaveBeenCalledOnce();
+  });
+
   it('keeps strict-valid input on the normal parser path without recovery', async () => {
     const original = makeZip();
     const { service, inspect } = makeHarness();

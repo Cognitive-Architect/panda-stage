@@ -1,5 +1,6 @@
 import { evaluateFlaGraphicFrame } from '../../shared/fla-graphic-playback';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../models/animation';
+import type { AnimationPlayback } from '../models/layer';
 import type { TalkingAnimationPlayback } from '../models/character';
 import { collectFlaGraphicTimelineDurationMs } from '../models/flaGraphicTimeline';
 
@@ -88,4 +89,46 @@ export function isTalkingAnimationPlaybackInRange(
   const { totalFrames } = resolveFlaGraphicPreviewTimeline(animation, true);
   return playback.firstFrame <= playback.lastFrame && playback.lastFrame < totalFrames &&
     (playback.restFrame === undefined || playback.restFrame < totalFrames);
+}
+
+/** Sample the original display intervals, including the held frames at each cut. */
+export function sampleTimedFrames(
+  frames: readonly { readonly startMs?: number; readonly durationMs?: number }[],
+  elapsedMs: number, playback: AnimationPlayback['mode'] | Pick<AnimationPlayback, 'mode' | 'playCount'>,
+  first = 0, last = frames.length - 1, from = first,
+) {
+  const start = frames[first]?.startMs;
+  const initial = frames[from]?.startMs;
+  const terminal = frames[last];
+  if (start === undefined || initial === undefined || terminal?.startMs === undefined || !terminal.durationMs) return null;
+  const span = terminal.startMs + terminal.durationMs - start;
+  if (span <= 0) return null;
+  const position = initial - start + Math.max(0, elapsedMs);
+  const { mode, playCount } = typeof playback === 'string' ? { mode: playback, playCount: undefined } : playback;
+  const completedOnce = position + 1e-8 >= span;
+  const finished = mode === 'once' ? completedOnce : mode === 'loop' && !!playCount && position + 1e-8 >= span * playCount;
+  const internalTimeMs = mode === 'single-frame' ? initial
+    : finished ? terminal.startMs
+    : mode === 'loop' ? start + Math.max(0, position - Math.floor((position + 1e-8) / span) * span)
+    : start + position;
+  let low = first, high = last + 1;
+  while (low + 1 < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (frames[middle]!.startMs! <= internalTimeMs + 1e-8) low = middle;
+    else high = middle;
+  }
+  return { sourceFrameIndex: low, internalTimeMs, completedOnce, finished };
+}
+
+export function timedPlaybackFrames(animation: ProjectAnimationDefinition, playback?: TalkingAnimationPlayback) {
+  if (animation.source.targetKind !== 'video-frames') return undefined;
+  if (!playback) return animation.frames;
+  const frames = animation.frames.slice(playback.firstFrame, playback.lastFrame + 1);
+  if (playback.mode === 'loop reverse' || playback.mode === 'play once reverse') frames.reverse();
+  let time = 0;
+  return frames.map(({ durationMs }) => {
+    const startMs = time;
+    time += durationMs;
+    return { startMs, durationMs };
+  });
 }

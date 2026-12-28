@@ -179,6 +179,13 @@ export function stripFlaExtension(basename: string, fallback = 'FLA 动画'): st
   return basename.replace(/\.(?:fla|xfl)$/iu, '').trim() || fallback;
 }
 
+// The catalog appends a cover frame to generated scene labels. The saved
+// still or interval has its own position, independent of that cover.
+export function flaTargetName(target: { kind: string; userLabel: string }): string {
+  if (target.kind !== 'scene') return target.userLabel;
+  return /^(主场景|第 \d+ 场) · 第 \d+ 帧$/u.exec(target.userLabel)?.[1] ?? target.userLabel;
+}
+
 /** Allocate a unique animation definition name within a Project. */
 export function allocateUniqueAnimationName(
   project: Project,

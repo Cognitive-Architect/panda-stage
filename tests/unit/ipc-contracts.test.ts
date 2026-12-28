@@ -46,6 +46,7 @@ describe('IPC channel registry', () => {
     expect(new Set(channels).size).toBe(channels.length);
     expect(channels).toEqual([
       'app:ping',
+      'arsenal:decode-animated-image',
       'hidden:ready',
       'export:load-probe',
       'export:probe-loaded',

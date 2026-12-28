@@ -481,6 +481,8 @@ export function CanvasStage({
   const configureEditorLayer = useCallback((layer: Konva.Layer | null) => {
     if (layer) {
       configureKonvaScenePixelRatio(layer, editorCanvasPixelRatio);
+      // Only native artwork can serve as a reference. Keep both layers on the editor's pixel ratio.
+      if (layer.hasName?.('project-artwork')) layer.getNativeCanvasElement().dataset.stageContent = 'true';
     }
   }, []);
   const snapshot = useSyncExternalStore(
@@ -3275,7 +3277,7 @@ export function CanvasStage({
                 ref={konvaStageRef}
                 width={stageWidth}
               >
-                <KonvaLayer listening ref={configureEditorLayer}>
+                <KonvaLayer listening name="project-artwork" ref={configureEditorLayer}>
                   <Rect
                     fill={displayCamera ? 'black' : '#111914'}
                     height={stageHeight}
@@ -3502,6 +3504,7 @@ export function CanvasStage({
                                     ? undefined
                                     : selectedFlaGraphicTarget.layer.flaGraphicInstanceShapeOverrides,
                                 instanceColor: visual?.flaGraphic?.instanceColor,
+                                hiddenLayers: selectedFlaGraphicTarget.layer.flaGraphicHiddenLayers,
                                 instanceTextOverrides: selectedFlaGraphicTarget.layer.flaGraphicInstanceTextOverrides,
                                 draftMatrices: activeFlaGraphicEditDraftMatrices,
                                 layerLocked: layer.locked,

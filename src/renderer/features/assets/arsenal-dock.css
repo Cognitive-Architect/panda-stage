@@ -1,0 +1,46 @@
+.asset-library:has(> .arsenal-dock-host) { position: relative; min-height: 0; height: 100%; }
+.asset-library:has(> .arsenal-dock-host) > :not(.arsenal-dock-host) { display: none; }
+.arsenal-dock-host { position: absolute; inset: 0; min-width: 0; overflow: hidden; }
+.arsenal-dock, .arsenal-dock .project-resource-import-dialog, .arsenal-dock .fla-symbol-browser {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  box-sizing: border-box;
+}
+.arsenal-dock .project-resource-import-dialog {
+  border: 0;
+  border-radius: 0;
+  background: var(--ui-color-surface-panel);
+}
+.arsenal-dock .project-resource-import-header { display: none; }
+.arsenal-dock .fla-symbol-browser { padding: var(--ui-space-1); gap: var(--ui-space-2); }
+.arsenal-dock .fla-symbol-search { gap: var(--ui-space-1); }
+.arsenal-dock .fla-symbol-search input { flex: 1 1 54px; min-width: 0; }
+.arsenal-dock .fla-symbol-search select { max-width: 70px; }
+.arsenal-dock .fla-symbol-search [role=status] { font: var(--ui-font-secondary); }
+.arsenal-dock .fla-symbol-content { display: flex; flex-direction: column; }
+.arsenal-dock .arsenal-center { flex: 1; }
+.arsenal-dock .arsenal-shelf-bar { background: var(--ui-color-surface-panel); }
+.arsenal-dock .arsenal-shelf-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ui-space-2); }
+.arsenal-dock .arsenal-tiles[data-layout=grid] { grid-template-columns: repeat(auto-fill, minmax(min(100%, 98px), 1fr)); }
+.arsenal-dock .arsenal-card-tools { display: none; }
+.arsenal-dock .arsenal-shelf-item small { font: var(--ui-font-secondary); }
+.arsenal-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  color: var(--ui-color-text-primary);
+}
+.arsenal-dock .fla-symbol-browser [draggable=true] { cursor: grab; }
+.arsenal-dock .fla-symbol-browser [draggable=true]:active { cursor: grabbing; }
+@media (max-width: 1100px) {
+  /* Dockview already owns the panel width. The standalone 56px overlay rail clips it. */
+  .editor-workbench [data-workbench-panel=assets] :is(.left-workspace, .resource-activity-dock, .resource-activity-surface) {
+    width: 100%;
+    height: 100%;
+    position: relative;
+    box-sizing: border-box;
+    border: 0;
+    box-shadow: none;
+  }
+}

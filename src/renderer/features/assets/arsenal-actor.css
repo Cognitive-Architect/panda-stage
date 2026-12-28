@@ -1,0 +1,10 @@
+.arsenal-center:has(> .arsenal-actor) > :not(.arsenal-actor) { display: none; }
+.arsenal-actor .arsenal-shelf-bar strong { flex: 1; width: auto; min-width: 0; }
+.arsenal-actor .arsenal-shelf-list[data-quad=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.fla-symbol-browser .fla-symbol-adopt select:first-of-type { flex-basis: 96px; }
+.fla-symbol-adopt select + button:last-child { margin-left: auto; }
+.arsenal-actor-details { margin-bottom: var(--ui-space-3); color: var(--ui-color-text-secondary); overflow-wrap: anywhere; }
+.arsenal-actor-details summary { cursor: pointer; }
+.arsenal-actor-variant { display: flex; gap: var(--ui-space-2); align-items: center; justify-content: space-between; }
+.arsenal-actor-variant > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arsenal-actor-variant small { white-space: nowrap; font-variant-numeric: tabular-nums; }

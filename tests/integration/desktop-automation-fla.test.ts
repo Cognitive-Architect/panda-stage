@@ -221,10 +221,11 @@ it('discovers the real FLA render target, polls its preview and commits only the
     } },
     rasterizer: { rasterize, cancel: () => false, close: () => undefined },
   });
+  let samplePartPixels: Uint8Array | undefined;
   const parts = new FlaPartPreviewService({
     flaImportService: fla, renderSession: snapshots,
     rasterizer: { rasterize: async ({ width, height, pixelCount }) => ({ pngBytes: encodeRgbaPng({ width, height,
-      data: Buffer.alloc(4 * pixelCount, 255) }), width, height, pixelCount }),
+      data: samplePartPixels?.length === 4 * pixelCount ? samplePartPixels : Buffer.alloc(4 * pixelCount, 255) }), width, height, pixelCount }),
       cancel: () => false, close: () => undefined },
   });
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -360,6 +361,10 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(graphicBudget).toBeGreaterThan(FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs);
     const native = await projects.open(target.projectRoot);
     expect(native.project.animations).toContainEqual(expect.objectContaining({ id: graphicResult.ok && graphicResult.data.animationId }));
+    // Identical canvas sizes can hide a tiny shoe or a completely transparent layer.
+    samplePartPixels = new Uint8Array(4 * 480 * 320);
+    samplePartPixels[(318 * 480 + 477) * 4 + 3] = 255;
+    samplePartPixels[(319 * 480 + 479) * 4 + 3] = 255;
     const nativeParts = await run('fla.inspect.parts', { jobId, purpose: 'parts', candidateId: scene.target.renderTargetId, frameIndex: 0 });
     expect(nativeParts).toMatchObject({ ok: true, data: { status: 'running' } });
     const partsId = nativeParts.data.previewId;
@@ -369,6 +374,11 @@ it('discovers the real FLA render target, polls its preview and commits only the
       expect(status).toMatchObject({ ok: true, data: { status: 'completed', capability: 'EDITABLE_PARTS_READY' } });
       return status.data;
     });
+    expect(partPlan.units[0]).not.toHaveProperty('visibleBounds');
+    const measured = await run('fla.inspect.parts.status', { jobId, previewId: partsId, includeVisibleBounds: true });
+    expect(measured.data.units[0]).toMatchObject({ width: 480, height: 320, visibleBounds: { x: 477, y: 318, width: 3, height: 2 } });
+    expect(measured.data).not.toHaveProperty('image');
+    samplePartPixels.fill(0);
     const verified = await run('library.preview', { candidates: [{ ...card, flaJobId: jobId }] });
     expect(verified).toMatchObject({ ok: true, data: { results: [{
       status: 'ready', flaSummary: { selectedContentVerified: false,
@@ -402,11 +412,16 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(await run('fla.inspect.parts.status', olderPose)).toMatchObject({
       ok: true, data: { units: [expect.objectContaining({ partStatus: 'invalidated' }), expect.any(Object)] },
     });
+    const invalidated = await run('fla.inspect.parts.status', { ...olderPose, includeVisibleBounds: true });
+    expect(invalidated.data.units[0]).not.toHaveProperty('visibleBounds');
     expect(await run('fla.inspect.parts.refetch', { ...olderPose, unitId: 'part-000000000000' })).toMatchObject({ ok: false });
     const repaired = await run('fla.inspect.parts.refetch', olderPose);
     expect(repaired).toMatchObject({ ok: true, data: { status: 'completed', rasterCount: 2,
       refetchedUnitIds: [olderPose.unitId], image: { mimeType: 'image/png' } } });
     expect(jobs.ownsCharacterParts(jobId, partsId, partPlan.confirmation)).toBe(true);
+    const measuredAgain = await run('fla.inspect.parts.status', { ...olderPose, includeVisibleBounds: true });
+    expect(measuredAgain.data.units[0]).toHaveProperty('visibleBounds', null);
+    expect(measuredAgain.data.units[1].visibleBounds).toEqual(measured.data.units[1].visibleBounds);
     expect((await run('fla.inspect.parts.status', siblingKey)).data).toEqual(siblingStatus);
     await run('fla.inspect.parts.cancel', siblingKey);
     expect((await run('fla.inspect.parts.status', olderPose)).data.confirmation).toEqual(partPlan.confirmation);
@@ -526,9 +541,11 @@ it('prepares a catalog-owned FLA range, cancels without writing, then imports a 
       },
     });
     const doCommit = vi.fn(commit.commit.bind(commit));
+    let sequenceBudget = 0;
     dispatchImport = async raw => {
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
       if (request.command.name !== 'fla.sequence.import') throw new Error('Unexpected command');
+      sequenceBudget = request.deadlineMs - Date.now();
       const result = await executeDesktopFlaSequence(request, request.command, { frameSequenceCommit: doCommit },
         async () => undefined, () => true);
       ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
@@ -539,6 +556,7 @@ it('prepares a catalog-owned FLA range, cancels without writing, then imports a 
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(doCommit).not.toHaveBeenCalled();
     const result = await run('fla.sequence.import', { ...params, sequenceId });
+    expect(sequenceBudget).toBeGreaterThan(FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs);
     expect(result).toMatchObject({ ok: true, data: { editorSynced: true, savedRevision: 1, animationId: expect.any(String),
       frames: [{ frameIndex: 0, assetId: expect.any(String) }, { frameIndex: 1, assetId: expect.any(String) }] } });
     const reopened = await projects.open(target.projectRoot);
