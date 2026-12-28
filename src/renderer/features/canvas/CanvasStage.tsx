@@ -4103,7 +4103,7 @@ export function CanvasStage({
                   top: dropPreview.point.y,
                 }}
               >
-                <strong>放置图层</strong>
+                <strong>{dropPreview.trial ? '镜头试摆（不写入）' : '放置图层'}</strong>
                 <span>
                   x {dropPreview.point.x.toFixed(1)} · y{' '}
                   {dropPreview.point.y.toFixed(1)}

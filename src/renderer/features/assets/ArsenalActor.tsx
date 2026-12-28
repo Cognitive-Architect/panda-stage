@@ -3,6 +3,7 @@ import { ArrowLeft, Image, Info, Layers, Play } from 'lucide-react';
 import type { ArsenalProfile, FlaLibraryCandidate, FlaLibraryResult } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
+import { trialCandidateIdentity } from './arsenalDrag';
 import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-actor.css';
 
@@ -115,7 +116,8 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         const frames = current?.target.frameCount ?? cover?.frameCount;
         const image = sample?.pngBase64 ?? current?.pngBase64 ?? cover?.pngBase64;
         const caption = variant || '原造型';
-        return <button type="button" draggable={draggable && !busy} className="arsenal-shelf-item" key={code} data-profile-code={code}
+        return <button type="button" draggable={draggable && !busy} className="arsenal-shelf-item" key={code} data-profile-code={code} data-trial-candidate={trialCandidateIdentity(item)}
+          data-trial-frame={current?.target.selectedFrameIndex}
           aria-label={'切换造型 ' + caption} aria-pressed={selected?.code === code} title={item.libraryItemName}
           onPointerEnter={() => {
             if (!motion.enabled || busy || !frames || frames <= 1) return;

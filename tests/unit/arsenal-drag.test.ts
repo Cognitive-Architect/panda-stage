@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { expect, it, vi } from 'vitest';
-import { beginTrialDrag, dropTrial, hasTrialDrag } from '../../src/renderer/features/assets/arsenalDrag';
+import { beginTrialDrag, canOpenTrialSource, dropTrial, hasTrialDrag } from '../../src/renderer/features/assets/arsenalDrag';
 
 const target = { projectId: '15710000-0000-4000-8000-000000000002', projectInstanceId: 2, projectRevision: 3,
   shotId: '15710000-0000-4000-8000-000000000003' };
@@ -32,4 +32,23 @@ it('forgets cancelled or superseded drags and refuses a different shot or projec
   endSecond();
   expect(dropTrial(second, target, point)).toBe(false);
   expect(audition).not.toHaveBeenCalled();
+});
+
+it('rejects a reused source row after its candidate, selected frame or availability changes', () => {
+  const button = document.body.appendChild(document.createElement('button'));
+  button.draggable = true;
+  button.dataset.trialCandidate = 'selected-version';
+  button.dataset.trialFrame = '5';
+  expect(canOpenTrialSource(button, 'selected-version', '5')).toBe(true);
+  button.dataset.trialCandidate = 'other-version';
+  expect(canOpenTrialSource(button, 'selected-version', '5')).toBe(false);
+  button.dataset.trialCandidate = 'selected-version';
+  button.dataset.trialFrame = '6';
+  expect(canOpenTrialSource(button, 'selected-version', '5')).toBe(false);
+  button.dataset.trialFrame = '5';
+  button.disabled = true;
+  expect(canOpenTrialSource(button, 'selected-version', '5')).toBe(false);
+  button.disabled = false;
+  button.remove();
+  expect(canOpenTrialSource(button, 'selected-version', '5')).toBe(false);
 });

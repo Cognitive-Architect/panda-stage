@@ -6,6 +6,7 @@ import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
 import { panComparison, useComparison } from './ArsenalCompare';
+import { trialCandidateIdentity } from './arsenalDrag';
 import { useArsenalMotion } from './useArsenalMotion';
 import { ArsenalSource } from './ArsenalSource';
 import { ArsenalAccess, type Scope } from './ArsenalAccess';
@@ -281,6 +282,7 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
   const frame = '第 ' + (card.frameIndex + 1) + ' 帧';
   return <article ref={element} data-active={selected || checked || note}>
     <button draggable={draggable && !locked} className="arsenal-shelf-item" title={[name, frame, card.actor, endorsement, relativePath, card.note].filter(Boolean).join('\n')}
+      data-trial-candidate={trialCandidateIdentity(card.candidate)} data-trial-frame={card.frameIndex}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
       onPointerEnter={comparison?.zoom ? undefined : hover} onPointerMove={comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
       onClick={() => { motion.stop(); press(); }}>

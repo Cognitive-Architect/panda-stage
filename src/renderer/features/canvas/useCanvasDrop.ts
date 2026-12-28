@@ -1,8 +1,8 @@
 import type { ActionPresetId } from '../../../domain';
-import { dropTrial, hasTrialDrag } from '../assets/arsenalDrag';
+import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation } from '../assets/arsenalDrag';
 import { hasActionPresetDrag, readActionPresetDrag } from '../actions/actionWorkbench';
 import {
-  useState,
+  useLayoutEffect, useRef, useState,
   type DragEvent,
   type RefObject,
 } from 'react';
@@ -27,6 +27,7 @@ import {
 export interface CanvasDropPreview {
   payload: AssetDropPayload | null;
   point: Point;
+  trial?: true;
 }
 
 export interface CanvasDropHandlers {
@@ -108,6 +109,25 @@ export function useCanvasDrop({
   onError,
 }: CanvasDropOptions): CanvasDropHandlers {
   const [dragOver, setDragOver] = useState(false);
+  const trialMarker = useRef(false);
+  const { projectId, projectInstanceId, projectRevision, shotId } = animationDropTarget ?? {};
+  useLayoutEffect(() => {
+    const clear = () => {
+      if (!trialMarker.current) return;
+      trialMarker.current = false;
+      setDragOver(false);
+      onPreview(null);
+    };
+    clear();
+    const unsubscribe = subscribeTrialInvalidation(clear);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('blur', clear);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('blur', clear);
+    };
+  }, [projectId, projectInstanceId, projectRevision, shotId, disabled, onPreview]);
 
   const pointFor = (
     event: DragEvent<HTMLDivElement>,
@@ -136,13 +156,23 @@ export function useCanvasDrop({
     onPreview({ payload, point });
   };
 
+  function previewTrial(event: DragEvent<HTMLDivElement>) {
+    const point = hasCurrentTrialDrag(event.dataTransfer, animationDropTarget) ? pointFor(event) : null;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = point ? 'copy' : 'none';
+    trialMarker.current = !!point;
+    setDragOver(!!point);
+    onPreview(point ? { payload: null, point, trial: true } : null);
+  }
+
   const characterDrag = (event: DragEvent<HTMLDivElement>) =>
     Boolean(onCharacterDrop && event.dataTransfer.types.includes(CHARACTER_DRAG_MIME));
   return {
     dragOver,
     onDragEnter: (event) => {
       if (disabled) return;
-      if (hasTrialDrag(event.dataTransfer) || (onActionDrop && hasActionPresetDrag(event.dataTransfer))) {
+      if (hasTrialDrag(event.dataTransfer)) { previewTrial(event); return; }
+      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) {
         event.preventDefault();
         return;
       }
@@ -158,12 +188,14 @@ export function useCanvasDrop({
       ) {
         return;
       }
+      trialMarker.current = false;
       setDragOver(false);
       onPreview(null);
     },
     onDragOver: (event) => {
       if (disabled) return;
-      if (hasTrialDrag(event.dataTransfer) || (onActionDrop && hasActionPresetDrag(event.dataTransfer))) {
+      if (hasTrialDrag(event.dataTransfer)) { previewTrial(event); return; }
+      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) {
         event.preventDefault();
         event.dataTransfer.dropEffect = 'copy';
         return;
@@ -179,6 +211,9 @@ export function useCanvasDrop({
       if (hasTrialDrag(event.dataTransfer)) {
         event.preventDefault();
         event.stopPropagation();
+        trialMarker.current = false;
+        setDragOver(false);
+        onPreview(null);
         const point = pointFor(event);
         if (!point || !dropTrial(event.dataTransfer, animationDropTarget, point)) {
           onError('请从百宝阁重新拖入当前画布。');
