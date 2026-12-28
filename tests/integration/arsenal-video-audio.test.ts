@@ -43,6 +43,7 @@ it('keeps late sound aligned, rejects empty cuts, and places the selected origin
       return (result.data.results as { motionBase64?: string; videoAudioCommand?: { name: string; params: object } }[])[0]!;
     };
     expect(await read('preview')).toMatchObject({ status: 'ready', hasAudio: true,
+      levels: { preview: 'supported', use: 'supported', edit: 'unverified' },
       videoAudioCommand: { name: 'asset.import', params: { referenceRange, videoAudio: {} } } });
     const previewFile = path.join(root, 'preview.webm');
     const audible = await read('preview', 'with-audio');
@@ -54,7 +55,7 @@ it('keeps late sound aligned, rejects empty cuts, and places the selected origin
     expect((await media.probeReferenceVideo(previewFile)).hasAudio).toBe(false);
     const chosen = await read('select');
     const digest = hash('sha256', await readFile(file));
-    expect(chosen).toMatchObject({ status: 'selected', videoAudioCommand: { name: 'asset.import',
+    expect(chosen).toMatchObject({ status: 'selected', levels: { preview: 'unverified' }, videoAudioCommand: { name: 'asset.import',
       params: { paths: [file], referenceRange, expectedSourceVersion: expect.stringContaining(digest), videoAudio: {} } } });
     const projectService = new ProjectService();
     const doc = await projectService.createAt(root, '潮汐', { name: '潮汐' });

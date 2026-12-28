@@ -46,6 +46,8 @@ it('previews only the requested grid cells, excluding margins and gaps, without 
   try {
     await writeFile(path.join(root, relativePath), sheet());
     const page = await cut(root, grid, 1, 2);
+    expect(page).toMatchObject({ levels: { preview: 'unverified', understand: 'supported', use: 'supported',
+      edit: 'unverified', recompose: 'supported' } });
     expect(page).toMatchObject({ status: 'ready', sequence: { count: 4, first: 1, last: 4, next: 3,
       frames: [{ number: 2, relativePath }, { number: 3, relativePath }],
       sheet: { layout: grid, width: 19, height: 15, cells: [

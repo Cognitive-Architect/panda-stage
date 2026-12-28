@@ -1,0 +1,61 @@
+import { useEffect, useState } from 'react';
+import type { Project } from '../../../domain';
+import { indexProjectAssetReferences, scanAnimationDefinitionReferences } from '../../../domain/validators/referenceScanner';
+import type { ArsenalCard, FlaLibraryResult } from '../../../shared/fla-library-api';
+import type { Invoke } from './FlaPictureGrid';
+
+type Impact = NonNullable<Extract<FlaLibraryResult, { kind: 'shelf' }>['impact']>;
+
+export function usageLabels(project: Project, targets: Set<string>) {
+  const labels = new Map<string, string>();
+  if (!targets.size) return [];
+  for (const asset of project.assets) {
+    if (asset.kind !== 'image') continue;
+    const info = asset.flaSnapshot;
+    if (!info?.sourceLibraryItemName || !targets.has(info.sourceSha256 + ':' + info.sourceLibraryItemName)) continue;
+    for (const ref of indexProjectAssetReferences(project).get(asset.id) ?? []) labels.set(ref.path, ref.label);
+  }
+  for (const animation of project.animations) {
+    const { sha256, targetName, targetKind } = animation.source;
+    if (targetKind !== 'graphic-symbol' || !targets.has(sha256 + ':' + targetName)) continue;
+    for (const ref of scanAnimationDefinitionReferences(project, animation.id)) labels.set(ref.path, ref.label);
+  }
+  return [...labels.values()];
+}
+
+export function ArsenalImpact({ cards, invoke, project }: { cards: ArsenalCard[]; invoke: Invoke; project?: Project }) {
+  const ids = cards.map(card => card.id).join(',');
+  const [result, setResult] = useState<{ ids: string; rows?: Impact }>();
+  useEffect(() => {
+    let live = true;
+    const read = async () => {
+      const list = ids.split(','), rows: Impact = [];
+      for (let i = 0; live && i < list.length; i += 48) {
+        const response = await invoke({ kind: 'shelf', action: { type: 'actor-impact', ids: list.slice(i, i + 48) } });
+        if (response?.kind !== 'shelf' || !response.impact || response.skipped?.length) return undefined;
+        rows.push(...response.impact);
+      }
+      return rows;
+    };
+    void read().catch(() => undefined).then(rows => { if (live) setResult({ ids, rows }); });
+    return () => { live = false; };
+  }, [ids, invoke]);
+  if (result?.ids !== ids) return <> · 核对关联帧…</>;
+  if (!result.rows) return <> · 关联帧待核对</>;
+  const names = new Map(cards.map(({ id, candidate }) => [id, candidate.sourceTimelineIndex == null ? candidate.libraryItemName : undefined]));
+  let total = 0, confirmed = 0, unknown = 0;
+  const targets = new Set<string>();
+  for (const row of result.rows) {
+    total += row.cards;
+    confirmed += row.confirmed;
+    const name = names.get(row.id);
+    if (name && row.sourceSha256) targets.add(row.sourceSha256 + ':' + name);
+    else unknown++;
+  }
+  const labels = project ? usageLabels(project, targets) : [];
+  return <> · 共 {total} 张卡{confirmed > 0 && ' · ' + confirmed + ' 张已锁定或导演认可'}
+    {unknown > 0 && ' · ' + unknown + ' 个造型待核对来源'}
+    {!!labels.length && <details><summary>当前工程引用 {labels.length} 处</summary>
+      {labels.map((label, i) => <div key={i}>{label}</div>)}</details>}
+  </>;
+}

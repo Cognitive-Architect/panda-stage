@@ -36,7 +36,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'shelf') {
       if (op.action.type === 'cover') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'DDDD' } };
       const card = { id: version, source: 'agent', candidate: item, decision: 'keep', frameIndex: 1, frameCount: 60,
-        favorite: false, approved: false, note: '', tags: [], ...(op.action.type === 'edit' ? op.action.change : {}) };
+        favorite: false, approved: false, note: '旧批注', tags: [], ...(op.action.type === 'edit' ? op.action.change : {}) };
       return { status: 'fla-symbols', result: { kind: 'shelf', items: [card], next: null } };
     }
     if (op.kind === 'visual') return { status: 'fla-symbols', result: { kind: 'pictures', method: 'browse', scanned: 1,
@@ -96,6 +96,14 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => button('对照同名 PNG').click());
     expect(document.querySelector('img[alt="同名 PNG"]')?.getAttribute('src')).toBe('data:image/png;base64,BBBB');
     expect(document.querySelector('img[alt="乙/背面"]')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
+    const difference = document.querySelector<HTMLInputElement>('input[aria-label="对照差异"]')!;
+    expect(difference).toBeTruthy();
+    difference.value = '袖口颜色不同';
+    await act(async () => button('记入选集').click());
+    expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'shelf', action: { type: 'edit', id: version, expected: { note: '旧批注', decision: 'keep' },
+        change: { note: '旧批注\n对照 第1/60帧 · item.png · 袖口颜色不同' } } } });
+    expect(difference.value).toBe('');
     await act(async () => button('下一帧').click());
     expect(submitted).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'frame', jobId: entryId, previewId: version, frameIndex: 1 } });
