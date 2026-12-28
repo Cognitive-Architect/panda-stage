@@ -45,7 +45,7 @@ it('requires both exact formal frames before native adoption, revokes readiness 
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const stage = {} as Parameters<NonNullable<StageProps['onReady']>>[0];
+  const stage = {} as Parameters<NonNullable<Extract<StageProps, { preferDirectCanvas?: false }>['onReady']>>[0];
   try {
     await act(async () => root.render(createElement(CharacterAppearanceSwapDialog, {
       snapshot: store.getSnapshot()!, character: before.characters.find(row => row.id === owner.id)!,
