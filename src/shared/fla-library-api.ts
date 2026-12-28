@@ -122,6 +122,28 @@ const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'direc
 const FilterText = z.string().trim().max(1000);
 export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
 export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;
+const CollectionMembership = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('dynamic') }),
+  z.strictObject({ mode: z.literal('explicit'), ids: z.array(z.uuid()).min(1).max(48) }),
+]);
+export const ArsenalCollectionSchema = z.strictObject({ id: z.uuid(), name: z.string().trim().min(1).max(120),
+  group: ShelfGroup, query: FilterText });
+export const ArsenalCollectionActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('collections') }),
+  z.strictObject({ type: z.literal('collection-create'), ...ArsenalCollectionSchema.omit({ id: true }).shape, membership: CollectionMembership }),
+  z.strictObject({ type: z.literal('collection-add'), id: z.uuid(), membership: CollectionMembership }),
+  z.strictObject({ type: z.literal('collection-read'), id: z.uuid(), offset: z.int().nonnegative().optional() }),
+]);
+export type ArsenalCollectionAction = z.infer<typeof ArsenalCollectionActionSchema>;
+export const ArsenalCollectionResultSchema = z.strictObject({ kind: z.literal('collections'),
+  collections: z.array(ArsenalCollectionSchema).max(96), next: z.int().nonnegative().nullable(),
+  selected: ArsenalCollectionSchema.optional(), rows: z.array(z.strictObject({
+    root: z.string().min(1).max(4096), currentRoot: z.boolean(), card: ArsenalCardSchema,
+    explicit: z.boolean(), dynamic: z.boolean(),
+  })).max(48),
+});
+export type ArsenalCollectionResult = z.infer<typeof ArsenalCollectionResultSchema>;
+
 export const ArsenalTransferReportSchema = z.strictObject({
   total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
   missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
@@ -273,7 +295,7 @@ export const ArsenalMaterialResultSchema = z.discriminatedUnion('kind', [
       value: AuthorValue.optional(), reason: z.enum(['missing','conflict','incomplete']).optional() })).length(7) }),
 ]);
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
-  ...ArsenalMaterialActionSchema.options,
+  ...ArsenalMaterialActionSchema.options, ...ArsenalCollectionActionSchema.options,
   z.strictObject({ type: z.literal('access') }),
   z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
     offset: z.int().nonnegative().optional(), lookup: TaxonomyLookup.optional() }),
@@ -420,7 +442,7 @@ const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
-  ArsenalProfileSchema, Rehearsal, ActorTrials, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
+  ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),

@@ -10,6 +10,7 @@ import { splitSelectedSourceVersion } from '../services/selected-source-version'
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
 import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actorTargetKey, actorHistory, appendActorHistory, compareRecordedFrames, keyFor, sameActorSource, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { runArsenalCollections, literalShelfFilter } from './arsenal-collections';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
@@ -20,20 +21,9 @@ import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' | 'actor-work' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'collections' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' | 'actor-work' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
-const groups = {
-  all: '',
-  locked: " AND json_extract(card, '$.decision')='locked'",
-  active: " AND json_extract(card, '$.decision') IN ('keep','locked')",
-  excluded: " AND json_extract(card, '$.decision')='exclude'",
-  approved: " AND json_extract(card, '$.approved')=1",
-  'director-approved': " AND json_extract(card, '$.approved')=1 AND json_extract(card, '$.approvedBy') IN ('director','both')",
-  recommended: " AND json_extract(card, '$.approved')=1 AND json_extract(card, '$.approvedBy') IN ('agent','both')",
-  preferred: " AND json_extract(card, '$.preference')='prefer'",
-  avoided: " AND json_extract(card, '$.preference')='avoid'",
-  favorites: " AND json_extract(card, '$.favorite')=1",
-};
+
 
 function approvalChange(current: ArsenalCard, source: ArsenalCard['source'], approved?: boolean) {
   if (approved == null) return {};
@@ -116,6 +106,13 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, record TEXT NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS actor_trials_source ON actor_trials(root,source_key);
+        CREATE TABLE IF NOT EXISTS cross_collections (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS cross_collection_members (
+          collection TEXT NOT NULL, root TEXT NOT NULL, card TEXT NOT NULL,
+          PRIMARY KEY(collection,root,card)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -195,6 +192,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     select?: Selector): Promise<Response> {
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
+    if (action.type === 'collections' || action.type === 'collection-create' || action.type === 'collection-add' || action.type === 'collection-read')
+      return runArsenalCollections(db, directory, action, file => mayPreview(file) && access.canOperateLexical(file, 2));
     if (action.type === 'actor-work' || action.type === 'actor-work-bind' || action.type === 'actor-work-detach')
       return runActorWork(db, directory, action, file => source === 'director' ||
         (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select);
@@ -252,15 +251,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     }
     if (action.type === 'list') {
       const offset = action.offset ?? 0;
-      const group = action.group ? groups[action.group] : '';
-      const terms = action.query?.trim().split(/\s+/u).filter(Boolean) ?? [];
-      const match = terms.length ? ` AND NOT EXISTS (
-        SELECT 1 FROM json_each(?) term WHERE instr(lower(
-          json_extract(card,'$.candidate.libraryItemName') || ' ' || json_extract(card,'$.candidate.relativePath') ||
-          ' ' || coalesce(json_extract(card,'$.actor'),'') ||
-          ' #' || json_extract(card,'$.candidate.code') || ' ' || json_extract(card,'$.note') ||
-          ' ' || (SELECT coalesce(group_concat(value,' '),'') FROM json_each(card,'$.tags'))
-        ), lower(term.value))=0)` : '';
+      const { group, match, args } = literalShelfFilter(action.group, action.query);
       const taxonomy = taxonomyMappings(db, root);
       const lookup = action.lookup ?? 'literal';
       const expansions = lookup === 'literal' ? [] : taxonomyExpansions(taxonomy, action.query ?? '', lookup);
@@ -271,7 +262,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
         WHERE lower(trim(tag.value)) IN (SELECT value FROM json_each(?)))`;
       const rows = db.prepare('SELECT card FROM choices WHERE root=?' + group + (mapped ? expansionMatch : match) +
         ' ORDER BY rowid DESC LIMIT 49 OFFSET ?')
-        .all(root, ...(mapped ? [JSON.stringify(expansions.map(x => x.replace(/[A-Z]/gu, c => c.toLowerCase())))] : terms.length ? [JSON.stringify(terms)] : []), offset);
+        .all(root, ...(mapped ? [JSON.stringify(expansions.map(x => x.replace(/[A-Z]/gu, c => c.toLowerCase())))] : args), offset);
       const names = offset ? new Map<string, number>() : historicalActorCounts(root);
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
         ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), taxonomy, actors: Array.from(names, ([label, count]) => ({ label, count })) }), ...(mapped ? { expansions } : {}), next: rows.length > 48 ? offset + 48 : null };

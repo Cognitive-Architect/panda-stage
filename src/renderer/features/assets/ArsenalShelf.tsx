@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
 import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
-import { shelfApproval, type ArsenalCard, type ArsenalInspectionHandoff, type FlaLibraryCandidate, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
+import { shelfApproval, type ArsenalCard, type ArsenalCollectionAction, type ArsenalCollectionResult, type ArsenalInspectionHandoff, type FlaLibraryCandidate, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
@@ -57,6 +57,30 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const previewLabel = preview === 'allowed' ? '关闭此目录的助手预览'
     : preview === 'blocked' ? '允许助手预览此目录' : '上级目录已关闭助手预览';
   const [transfer, setTransfer] = useState(false);
+  const [collectionsOpen, setCollectionsOpen] = useState(false);
+  const [collections, setCollections] = useState<ArsenalCollectionResult>();
+  const [collectionBusy, setCollectionBusy] = useState(false);
+  const [collectionError, setCollectionError] = useState('');
+  const collectionTicket = useRef(0);
+  useEffect(() => {
+    setCollectionsOpen(false); setCollections(undefined); setCollectionBusy(false);
+    return () => { collectionTicket.current++; };
+  }, [invoke]);
+  async function collectionAction(action: ArsenalCollectionAction) {
+    const current = ++collectionTicket.current;
+    setCollectionBusy(true); setCollectionError('');
+    // Never show old rows while a permission-sensitive page is refreshed.
+    setCollections(undefined);
+    try {
+      const response = await invoke({ kind: 'shelf', action });
+      if (collectionTicket.current !== current) return;
+      if (response?.kind !== 'collections') throw Error('集合暂不可访问。');
+      setCollections(response);
+    } catch (error) {
+      if (collectionTicket.current === current) setCollectionError(error instanceof Error ? error.message : '集合暂不可访问。');
+    } finally { if (collectionTicket.current === current) setCollectionBusy(false); }
+  }
+
   const invalidateHandoff = useCallback(() => {
     ++handoffGeneration.current; setHandoffBusy(false); setHandoff(undefined); setHandoffError('助手候选或预览权限已变化，请重新核对批次。');
   }, []);
@@ -238,6 +262,57 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     }
     return invoke(operation);
   }, [handoff, invoke, invalidateHandoff]);
+  if (collectionsOpen) {
+    const membership = (data: FormData) => data.get('membership') === 'explicit'
+      ? { mode: 'explicit' as const, ids: compared.filter(id => items.some(card => card.id === id)) }
+      : { mode: 'dynamic' as const };
+    return <div className="arsenal-shelf" aria-label="跨库集合">
+      <div className="arsenal-shelf-bar">
+        <Button variant="secondary" onClick={() => { ++collectionTicket.current; setCollectionBusy(false); setCollectionsOpen(false); }}>返回原选集</Button>
+        <Button variant="secondary" disabled={collectionBusy || locked} onClick={() => void collectionAction(collections?.selected
+          ? { type: 'collection-read', id: collections.selected.id } : { type: 'collections' })}>重新核对集合</Button>
+      </div>
+      <p>仅汇总授权来源的选集引用，不复制素材或封面。其他目录的候选需明确打开原目录才能继续，不在这里预览。</p>
+      <form className="arsenal-shelf-bar" onSubmit={event => {
+        event.preventDefault(); const data = new FormData(event.currentTarget), selected = membership(data);
+        if (selected.mode === 'explicit' && !selected.ids.length) { setCollectionError('请先在原选集多选候选。'); return; }
+        void collectionAction({ type: 'collection-create', name: String(data.get('name') ?? ''), group, query: query.trim(), membership: selected });
+      }}>
+        <input name="name" aria-label="跨库集合名称" required maxLength={120} placeholder="新集合名称" disabled={collectionBusy || locked} />
+        <select name="membership" aria-label="新集合成员方式" disabled={collectionBusy || locked}>
+          <option value="dynamic">当前文字筛选（原名/标签/批注）</option><option value="explicit">当前已多选 {compared.length} 项</option>
+        </select>
+        <Button type="submit" variant="secondary" disabled={collectionBusy || locked}>创建集合</Button>
+      </form>
+      <form className="arsenal-shelf-bar" onSubmit={event => {
+        event.preventDefault(); const data = new FormData(event.currentTarget), selected = membership(data);
+        if (selected.mode === 'explicit' && !selected.ids.length) { setCollectionError('请先在原选集多选候选。'); return; }
+        void collectionAction({ type: 'collection-add', id: String(data.get('id') ?? '').trim(), membership: selected });
+      }}>
+        <input name="id" aria-label="加入集合 ID" defaultValue={collections?.selected?.id ?? ''} key={collections?.selected?.id ?? ''}
+          required maxLength={36} placeholder="已有集合 ID" disabled={collectionBusy || locked} />
+        <select name="membership" aria-label="加入集合成员方式" disabled={collectionBusy || locked}>
+          <option value="dynamic">按集合原动态筛选</option><option value="explicit">当前已多选 {compared.length} 项</option>
+        </select>
+        <Button type="submit" variant="secondary" disabled={collectionBusy || locked}>加入当前目录</Button>
+      </form>
+      {collectionError && <span role="alert">{collectionError}</span>}
+      {collections?.collections.map(item => <Button key={item.id} variant="secondary" disabled={collectionBusy || locked}
+        onClick={() => void collectionAction({ type: 'collection-read', id: item.id })}>{item.name} · {groups[item.group]} {item.query}</Button>)}
+      {collections?.selected && <>
+        <p>{collections.selected.name} · 助手接续 ID：<code>{collections.selected.id}</code></p>
+        {collections.rows.map(row => <div key={row.root + ':' + row.card.id}>
+          <strong>{row.card.candidate.libraryItemName}</strong> · {row.root} / {row.card.candidate.relativePath}
+          {' · '}{row.explicit ? '明确候选' : ''}{row.explicit && row.dynamic ? ' + ' : ''}{row.dynamic ? '动态命中' : ''}
+          {row.currentRoot ? <Button variant="secondary" disabled={locked || collectionBusy}
+            onClick={() => { setCollectionsOpen(false); setLookup('literal'); setGroup('all'); onQuery?.('#' + row.card.candidate.code); }}>在当前原选集查找</Button>
+            : <small> 请切到原素材目录继续</small>}
+        </div>)}
+        {collections.next !== null && <Button variant="secondary" disabled={collectionBusy || locked}
+          onClick={() => void collectionAction({ type: 'collection-read', id: collections.selected!.id, offset: collections.next! })}>下一页</Button>}
+      </>}
+    </div>;
+  }
   if (handoff) {
     const retained = handoff.rows.flatMap(row => row.card ? [row.card] : []);
     const cards = [...new Map(retained.map(card => [card.id, card])).values()];
@@ -286,6 +361,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       onRestore={() => { setPair(false); setCompared([]); void read(); }} onClose={() => setTransfer(false)} />
   </div>;
   return <div className="arsenal-shelf">
+    <Button variant="secondary" disabled={busy || locked || offline || handoffBusy}
+      onClick={() => { motion.stop(); setCollectionsOpen(true); void collectionAction({ type: 'collections' }); }}>跨库集合</Button>
     <form className="arsenal-shelf-bar" onSubmit={event => { event.preventDefault(); void openHandoff(String(new FormData(event.currentTarget).get('batchId') ?? '')); }}>
       <input name="batchId" aria-label="助手精查批次 ID" defaultValue={batchId} maxLength={36} required
         placeholder="助手精查批次 ID" disabled={busy || locked || handoffBusy} />
