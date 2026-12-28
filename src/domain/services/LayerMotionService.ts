@@ -344,7 +344,11 @@ export function layerCompositePoseSnapshot(
 
 /** Thin Domain service for Character-free FLA Graphic Layer animation tracks and basis edits. */
 export class LayerMotionService {
-  private readonly positionProjectService = new PositionProjectService();
+  private readonly positionProjectService: PositionProjectService;
+
+  constructor(private readonly options: { ownsValidatedSnapshot?: (project: Project) => boolean } = {}) {
+    this.positionProjectService = new PositionProjectService(options);
+  }
 
   saveUserMotionPreset(project: Project, input: LayerMotionTargetInput & {
     name: string; startMs: number; endMs: number; replaceId?: string;
@@ -1098,7 +1102,7 @@ export class LayerMotionService {
     clip: ShotMotion,
     extraCheckTimesMs: readonly number[] = [],
   ): Project {
-    const nextProject = replaceLayerAnimation(project, shotId, layerId, clip);
+    const nextProject = replaceLayerAnimation(project, shotId, layerId, clip, this.options.ownsValidatedSnapshot);
     const nextShot = nextProject.shots.find((shot) => shot.id === shotId)!;
     const nextLayer = nextShot.layers.find((layer) => layer.id === layerId)!;
     assertLayerClipFinalScalesInBounds(

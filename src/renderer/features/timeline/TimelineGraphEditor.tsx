@@ -513,6 +513,7 @@ export function TimelineGraphEditor({
           keyTimeMs: drag.fromKey.timeMs,
         },
         { curveToNext: { bezier: snapped } },
+        editorProjectStore.ownsValidatedSnapshot,
       );
       setError('');
       setDraftProject(previewProj);
@@ -589,6 +590,7 @@ export function TimelineGraphEditor({
           keyTimeMs: drag.fromKey.timeMs,
         },
         { curveToNext: { bezier: drag.bezier } },
+        editorProjectStore.ownsValidatedSnapshot,
       );
       if (nextProj !== drag.snapshot.project) {
         editorProjectStore.updateProject(nextProj, '曲线图编辑贝塞尔手柄');

@@ -19,7 +19,7 @@ import {
   type AnimationKey, type AnimationProperty, type AnimationTargetRef,
   type AnimationTrack,
 } from '../models/animationCore';
-import { ProjectSchema, type Project } from '../models/project';
+import { ProjectSchema, tryParseProjectShotEdit, type Project } from '../models/project';
 import { OpacityEventSchema } from '../models/timeline-event';
 import { frameTimeMs, isValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 
@@ -108,6 +108,7 @@ export function editOpacityEventKey(
 /** Edit exactly one authored property key. The renderer may evaluate this as a draft before a single commit. */
 export function editAnimationPropertyKey(
   project: Project, address: AnimationPropertyKeyAddress, change: Partial<AnimationKey>,
+  ownsValidatedSnapshot?: (project: Project) => boolean,
 ): Project {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.target.layerId);
@@ -131,19 +132,22 @@ export function editAnimationPropertyKey(
   const tracks = clip.tracks.map((candidate) => candidate === track
     ? { ...track, keys: track.keys.map((entry) => entry === key ? next : entry) }
     : candidate);
-  return commitTrackChanges(project, shot, layer, tracks, [next.timeMs]);
+  return commitTrackChanges(project, shot, layer, tracks, [next.timeMs], ownsValidatedSnapshot);
 }
 
 function commitTrackChanges(
   project: Project, shot: Project['shots'][number], layer: Project['shots'][number]['layers'][number],
   tracks: readonly AnimationTrack[], checkTimes: readonly number[],
+  ownsValidatedSnapshot?: (project: Project) => boolean,
 ): Project {
   const clip = layer.shotMotion;
   if (!clip) return project;
-  const edited = ProjectSchema.parse({ ...project, shots: project.shots.map((entry) => entry === shot
+  const proposed = { ...project, shots: project.shots.map((entry) => entry === shot
     ? { ...shot, layers: shot.layers.map((candidate) => candidate === layer
-      ? { ...layer, shotMotion: { ...clip, tracks } } : candidate) }
-    : entry) });
+      ? { ...layer, shotMotion: { ...clip, tracks: [...tracks] } } : candidate) }
+    : entry) };
+  const local = ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
+  const edited = local ?? ProjectSchema.parse(proposed);
   if (clip.graphicBasis || tracks.some((track) => track.target.kind === 'layer' && !clip.tracks.includes(track))) {
     const nextShot = edited.shots.find(({ id }) => id === shot.id)!;
     const nextLayer = nextShot.layers.find(({ id }) => id === layer.id)!;

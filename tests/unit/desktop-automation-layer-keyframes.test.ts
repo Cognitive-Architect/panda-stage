@@ -1,4 +1,5 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { applyDesktopLayerKeyframe } from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { DialogueService, evaluateShotAtTime, frameTimeMs, LayerService, ProjectSchema, ShotService, resizeShotDurationNonDestructive, type Project } from '../../src/domain';
 import { applyOrdinaryPositionRangeRetime, planOrdinaryPositionComposition } from '../../src/domain/ordinary-layer-performance';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -40,6 +41,40 @@ function workspace(project?: Project, preferred?: { shotId: string; layerId: str
 }
 
 afterEach(() => { editorProjectStore.clear(); });
+
+it('validates current key inserts and changes locally but checks detached projects in full', () => {
+  const view = workspace();
+  const before = view.snapshot().project;
+  const upsert = (value: number, timeMs = 125) => ({
+    kind: 'upsert' as const, timeMs, values: { 'transform.offsetX': value },
+  });
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    expect(view.keyframe(upsert(12))).toMatchObject({ ok: true, data: { changed: true } });
+    const inserted = view.snapshot().project;
+    expect(view.keyframe(upsert(26))).toMatchObject({ ok: true, data: { changed: true } });
+    const edited = view.snapshot().project;
+    expect(edited.shots[0]).toBe(before.shots[0]);
+    expect(edited.assets).toBe(before.assets);
+    expect(parse).not.toHaveBeenCalled();
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(view.snapshot().project).toBe(inserted);
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(view.snapshot().project).toBe(edited);
+
+    // A different object with the same project ID is not a trusted editor snapshot.
+    const detached = { ...edited, shots: edited.shots.map((shot, index) =>
+      index === 0 ? { ...shot, durationMs: -1 } : shot) };
+    for (const timeMs of [125, 250]) {
+      expect(() => applyDesktopLayerKeyframe(detached, { name: 'layer.keyframe',
+        shotId: view.shotId, layerId: view.layerId, edit: upsert(37, timeMs) })).toThrow();
+    }
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(view.snapshot().project).toBe(edited);
+  } finally {
+    parse.mockRestore();
+  }
+});
 
 it('places explicit neutral and changed root keys on native frames without mutating the base or changing GUI shot', () => {
   const view = workspace();
