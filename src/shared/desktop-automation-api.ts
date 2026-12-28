@@ -1406,7 +1406,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('resource.source'), ...Scene, expectedRevision: TimeMsSchema, sourceRoot: ProjectPathSchema,
     includeWholeShots: z.boolean().optional() }),
   z.strictObject({ name: z.literal('resource.part-source'), ...Scene, expectedRevision: TimeMsSchema,
-    use: PartSourceUseSchema, target: z.discriminatedUnion('kind', [
+    use: PartSourceUseSchema, includeLineage: z.literal(true).optional(), target: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('asset'), assetId: z.uuid() }),
       z.strictObject({ kind: z.literal('part'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(), timeMs: TimeMsSchema }),
     ]) }),

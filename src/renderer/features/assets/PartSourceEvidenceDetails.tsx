@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { CharacterPartVisualSource } from '../../../domain/models/character';
 import type { PartSourceEvidenceInput, PartSourceUse } from '../../../domain/models/partSourceEvidence';
 import type { Project } from '../../../domain/models/project';
-import { permittedPartSourceAlternatives, readImageSourceEvidence, readInstancePartSourceEvidence, type PartSourceAddress } from '../../../domain/services/PartSourceEvidenceService';
+import { permittedPartSourceAlternatives, readImageSourceEvidence, readInstancePartSourceEvidence, traceImageDerivation, type PartSourceAddress } from '../../../domain/services/PartSourceEvidenceService';
 import { Button } from '../../ui';
 import { verifyPartSourceFile } from './verifyPartSourceFile';
 
@@ -15,6 +15,7 @@ export function PartSourceEvidenceDetails({ project, projectRoot, source, addres
 }) {
   const [use, setUse] = useState<PartSourceUse>('project-use');
   const [expanded, setExpanded] = useState(false);
+  const [showLineage, setShowLineage] = useState(false);
   const referenceAssetId = source?.kind === 'image' ? source.assetId : undefined;
   const asset = referenceAssetId ? project.assets.find(row => row.kind === 'image' && row.id === referenceAssetId) : undefined;
   const result = (() => {
@@ -25,6 +26,7 @@ export function PartSourceEvidenceDetails({ project, projectRoot, source, addres
   })();
   const readAssetId = result && 'assetId' in result ? result.assetId : undefined;
   const expected = result && 'source' in result ? result.source?.version : undefined;
+  const lineage = showLineage && readAssetId ? traceImageDerivation(project, readAssetId, use) : undefined;
   const [generation, setGeneration] = useState(0);
   const [receipt, setReceipt] = useState<{ key: string; ok: boolean }>();
   const verificationKey = JSON.stringify([projectRoot, readAssetId, expected, generation]);
@@ -49,8 +51,10 @@ export function PartSourceEvidenceDetails({ project, projectRoot, source, addres
   const alternatives = !result || result.status === 'allowed' ? [] : 'alternatives' in result ? result.alternatives
     : permittedPartSourceAlternatives(project, use, asset?.id);
   return <details onToggle={event => {
+    if (event.target !== event.currentTarget) return;
     const open = event.currentTarget.open;
     if (open) setGeneration(value => value + 1);
+    else setShowLineage(false);
     setExpanded(open);
   }}>
     <summary>来源与许可{result && status ? ' · ' + statuses[status] : ''}</summary>
@@ -73,6 +77,27 @@ export function PartSourceEvidenceDetails({ project, projectRoot, source, addres
       <p>文件版本：{origin.version}</p>
       {'library' in result && result.library && <p>库版本：{result.library.versionId}</p>}
       {'derivedSource' in result && result.derivedSource?.originalBasename && <p>派生自：{result.derivedSource.originalBasename}</p>}
+    </details>}
+    {readAssetId && <details onToggle={event => { if (event.target === event.currentTarget) setShowLineage(event.currentTarget.open); }}>
+      <summary>追查派生版本与引用</summary>
+      {lineage && <>
+        <p>以下是本工程目录记录；{fileVerified ? '当前选中图片文件已核对' : '当前选中图片文件尚未核对通过'}，不能据此确认旧原件字节或画面可见性。</p>
+        {lineage.chain.map((row, index) => <section key={row.assetId}>
+          <strong>{index === 0 ? '当前版本：' : '记录的上游：'}{row.name}</strong>
+          <p>版本：{row.version ?? '未知'} · {row.derivedSource?.origin ?? '无进一步加工记录'}</p>
+          {row.derivedSource?.expressionTone && <p>原色调整：{row.derivedSource.expressionTone.color}</p>}
+          {row.derivedSource?.psd && <p>原 PSD 摘要：{row.derivedSource.psd.sha256} · 层 {row.derivedSource.psd.layerPath.join('/')}</p>}
+          {row.parentLink && <p>{row.parentLink === 'recorded-version-matches' ? '记录的上游摘要与当前目录一致' : row.parentLink === 'recorded-version-changed' ? '上游已换版，停止追溯旧字节' : '旧上游字节版本未留档'}</p>}
+          {row.catalogEvidence?.basis && <p>本地目录依据：{row.catalogEvidence.basis}（{statuses[row.catalogDecision]}，{index === 0 ? fileVerified ? '当前文件已核对' : '当前文件未核对通过，仅目录历史' : '上游文件未核对'}）</p>}
+          {row.references.map(ref => <p key={ref.path}>{ref.label}</p>)}
+          {!!row.omittedReferences && <p>另有 {row.omittedReferences} 处目录引用。</p>}
+        </section>)}
+        {lineage.terminal !== 'no-further-recorded-parent' && <p>追溯停止：{{ 'parent-missing': '上游记录缺失', 'recorded-parent-version-changed': '上游记录版本变更', cycle: '目录关系循环', limit: '达到安全查询上限' }[lineage.terminal]}</p>}
+        {lineage.siblingVersions.length > 0 && <details><summary>同一上游 ID 的其他版本（{lineage.siblingVersions.length}）</summary>
+          {lineage.siblingVersions.map(row => <p key={row.assetId}>{row.name} · {row.version ?? '版本未知'} · {row.references.length + row.omittedReferences} 处目录引用</p>)}
+          {!!lineage.omittedSiblings && <p>另有 {lineage.omittedSiblings} 个版本未展示。</p>}
+        </details>}
+      </>}
     </details>}
     {result.history.length > 0 && <details>
       <summary>以往记录</summary>
