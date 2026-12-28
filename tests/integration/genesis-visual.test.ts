@@ -1,3 +1,5 @@
+import * as windowsVolume from '../../src/main/services/windows-volume';
+import * as fsPromises from 'node:fs/promises';
 import { decodePngBufferToRgba, encodeRgbaToPngBuffer } from '../../src/main/services/autorig/RgbaImageCodec';
 import { bindEffectCue } from '../../src/domain/services/EffectCueService';
 import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
@@ -26,6 +28,10 @@ import { EditorProjectStore, editorProjectStore } from '../../src/renderer/store
 import type { GenesisVisualEdit, GenesisVisualPlanRequest } from '../../src/shared/genesis-visual-api';
 import { renderGenesisVisual } from '../../src/main/services/genesis-actor-art';
 
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 const folders: string[] = [];
 afterEach(async () => { vi.unstubAllGlobals(); editorProjectStore.clear(); await Promise.all(folders.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
@@ -870,4 +876,112 @@ it('samples an exact reference PNG for garment shading and preserves protected p
   expect(savedOnly.shotTakes).toEqual(withRetained.shotTakes);
   const savedBase = savedOnly.shots.find(row=>row.id===secondShotId)!;
   expect(readShotTake(savedBase, savedOnly.shotTakes![0]!.takes[1]!.overrides)).toEqual(retainedBefore);
+});
+
+it('adopts registered hidden pixels and explicit inferred color as two independent gap patches without mutating the original scene', async () => {
+  const { root, projects, editor, visual, shotId, capture, sync, plan, commit } = await workspace();
+  const create = async (name: string, pixel: readonly [number, number, number, number]) => {
+    const bytes = encodeRgbaToPngBuffer({ width: 8, height: 8, data: Uint8ClampedArray.from(Array.from({ length: 64 }, () => pixel).flat()) });
+    const id = randomUUID(), relativePath = 'assets/' + id + '.png', sha256 = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(root, relativePath), bytes);
+    return { asset: { kind: 'image' as const, id, name, relativePath, sha256, width: 8, height: 8, mimeType: 'image/png', usage: 'prop' as const, keywords: [] }, bytes };
+  };
+  const target = await create('原件', [12, 24, 36, 255]), hidden = await create('隐藏原画', [30, 130, 230, 255]);
+  const arm = await create('可独立抬起的手臂', [80, 70, 60, 255]);
+  const service = new LayerService();
+  const base = { ...capture().project, assets: [...capture().project.assets, target.asset, hidden.asset, arm.asset] };
+  const place = (project: typeof base, id: string) => service.createFromAsset(project, shotId, {
+    type: 'asset-image', version: 2, assetId: id, position: { x: 500, y: 400 },
+  });
+  const first = place(base, target.asset.id), donor = place(first.project, hidden.asset.id);
+  const hiddenProject = service.updateLayerAppearance(donor.project, shotId, donor.layer.id, { visible: false });
+  const foreground = place(hiddenProject, arm.asset.id);
+  const moving = applyPresetEvents(foreground.project, shotId, createPresetEvents(foreground.project, shotId, foreground.layer.id, 'move-to',
+    { startMs: 250, durationMs: 400, targetX: 540, targetY: 340 }));
+  editor.updateProject(recordPartSourceEvidence(moving, hidden.asset.id, hidden.asset.sha256,
+    { use: 'external-distribution', decision: 'restricted', basis: '此处原画不允许对外转交' }), '原手臂试演与隐藏原件'); await sync();
+  const before = capture().project;
+  const source = { shotId, layerId: first.layer.id, sourceSha256: target.asset.sha256, kind: 'gap-patch' as const };
+  const restored = { ...source, crop: { x: 0, y: 0, width: 2, height: 2 },
+    fill: { kind: 'registered-hidden' as const, layerId: donor.layer.id, sourceSha256: hidden.asset.sha256 } };
+  const inferred = { ...source, crop: { x: 4, y: 4, width: 2, height: 2 },
+    fill: { kind: 'inferred-color' as const, color: '#9a6210', note: '未找到此处原画，临时人工补色', confirmedNoSuitableOriginal: true as const } };
+  expect(DesktopAutomationRendererRequestSchema.safeParse({ appVersion: 'test', requestId: randomUUID(), sessionId: randomUUID(),
+    deadlineMs: Date.now() + 1000, command: { name: 'visual.plan', session: { sessionId: randomUUID(), projectId: before.id,
+      instanceId: capture().openInstanceId }, edit: restored } }).success).toBe(true);
+  const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(async file =>
+    path.basename(file) === path.basename(hidden.asset.relativePath) ? 'cloud-only' : 'local');
+  const opened = vi.mocked(fsPromises.open);
+  opened.mockClear();
+  try {
+    expect(await visual.plan({ ...capture(), edit: restored })).toMatchObject({ ok: false, message: expect.stringContaining('本机') });
+    expect(opened.mock.calls.some(([file]) => path.basename(String(file)) === path.basename(hidden.asset.relativePath))).toBe(false);
+    opened.mockClear();
+    probe.mockImplementation(async file => path.basename(file) === path.basename(target.asset.relativePath) ? 'unknown' : 'local');
+    expect(await visual.plan({ ...capture(), edit: restored })).toMatchObject({ ok: false, message: expect.stringContaining('本机') });
+    expect(opened.mock.calls.some(([file]) => path.basename(String(file)) === path.basename(target.asset.relativePath))).toBe(false);
+  } finally { opened.mockClear(); probe.mockRestore(); }
+  editorProjectStore.open(root, before);
+  try {
+    const sessionId = randomUUID();
+    const reply = await executeGenesisVisualCommand(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
+      command: { name: 'visual.plan', session: { sessionId, projectId: before.id, instanceId: editorProjectStore.getProjectInstanceId() }, edit: restored },
+    }), { planVisual: (request: GenesisVisualPlanRequest) => visual.plan({ ...capture(), edit: request.edit }),
+      commitVisual: () => { throw new Error('plan cannot commit'); } } as never, () => true);
+    expect(reply).toMatchObject({ ok: true, data: { changed: false, gapPatch: { basis: 'registered-hidden', sourceSha256: hidden.asset.sha256 } } });
+    expect(capture().project).toBe(before);
+  } finally { editorProjectStore.clear(); }
+  const preview = await plan(restored);
+  expect(capture().project).toBe(before);
+  const draftLayer = preview.project.shots[0]!.layers.find(row => row.id === preview.layerId)!;
+  if (draftLayer.source.kind !== 'asset') throw Error('gap image expected');
+  const draftAssetId = draftLayer.source.assetId;
+  const draftAsset = preview.project.assets.find(row => row.id === draftAssetId)!;
+  const image = visual.readCandidateImage({ projectRoot: root, assetId: draftAsset.id, sha256: draftAsset.sha256! });
+  expect(image?.ok).toBe(true);
+  if (!image?.ok) throw Error('preview bytes unavailable');
+  expect([...decodePngBufferToRgba(Buffer.from(image.bytes)).data.slice(0, 4)]).toEqual([30, 130, 230, 255]);
+  // Source file changes after the native preview must not adopt a candidate.
+  await writeFile(path.join(root, hidden.asset.relativePath), target.bytes);
+  expect(await visual.commit(preview.request)).toMatchObject({ ok: false });
+  expect(capture().project).toBe(before);
+  expect((await projects.open(root)).project.shots[0]!.layers).toEqual(before.shots[0]!.layers);
+  await writeFile(path.join(root, hidden.asset.relativePath), hidden.bytes);
+  expect(await visual.plan({ ...capture(), edit: { ...restored, fill: { ...restored.fill, layerId: foreground.layer.id } } })).toMatchObject({ ok: false });
+  const restoredResult = await commit(restored);
+  const firstPatchId = restoredResult.visualLayerId;
+  expect(capture().project.shots[0]!.layers.find(row => row.id === first.layer.id)!.source).toEqual(first.layer.source);
+  const inferredResult = await commit(inferred);
+  const secondPatchId = inferredResult.visualLayerId;
+  const saved = (await projects.open(root)).project;
+  const shot = saved.shots[0]!;
+  const patch = (id: string) => {
+    const layer = shot.layers.find(row => row.id === id)!;
+    if (layer.source.kind !== 'asset') throw Error('expected patch layer');
+    const assetId = layer.source.assetId;
+    const asset = saved.assets.find(row => row.id === assetId);
+    if (asset?.kind !== 'image') throw Error('expected patch asset');
+    return { layer, asset };
+  };
+  const a = patch(firstPatchId), b = patch(secondPatchId);
+  expect(a.asset.derivedSource?.gapPatch).toMatchObject({ basis: 'registered-hidden', sourceSha256: hidden.asset.sha256, crop: restored.crop });
+  expect(b.asset.derivedSource?.gapPatch).toMatchObject({ basis: 'inferred-color', sourceSha256: target.asset.sha256, crop: inferred.crop });
+  expect(readImageSourceEvidence(saved, a.asset.id, 'external-distribution').status).toBe('restricted');
+  expect([...decodePngBufferToRgba(await readFile(path.join(root, b.asset.relativePath))).data.slice(0, 4)]).toEqual([154, 98, 16, 255]);
+  expect(shot.timelineEvents).toEqual(before.shots[0]!.timelineEvents);
+  expect(shot.layers.find(row => row.id === first.layer.id)!.visible).toBe(true);
+  expect(shot.layers.find(row => row.id === donor.layer.id)!.visible).toBe(false);
+  expect(a.layer.zIndex).toBeLessThan(shot.layers.find(row => row.id === foreground.layer.id)!.zIndex);
+  expect(a.layer.x).toBe(497); expect(a.layer.y).toBe(397);
+  expect(await readFile(path.join(root, target.asset.relativePath))).toEqual(target.bytes);
+  expect(await readFile(path.join(root, hidden.asset.relativePath))).toEqual(hidden.bytes);
+  expect(await visual.plan({ ...capture(), edit: restored })).toMatchObject({ ok: false });
+  expect(editor.undo()).toBe(true);
+  expect(capture().project.shots[0]!.layers.some(row => row.id === firstPatchId)).toBe(true);
+  expect(capture().project.shots[0]!.layers.some(row => row.id === secondPatchId)).toBe(false);
+  expect(editor.redo()).toBe(true);
+  const independentlyHidden = service.updateLayerAppearance(capture().project, shotId, firstPatchId, { visible: false });
+  expect(independentlyHidden.shots[0]!.layers.find(row => row.id === firstPatchId)!.visible).toBe(false);
+  expect(independentlyHidden.shots[0]!.layers.find(row => row.id === secondPatchId)).toEqual(b.layer);
 });

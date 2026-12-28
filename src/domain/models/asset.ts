@@ -1,3 +1,4 @@
+import { CompositionCropSchema } from './compositionCrop';
 import { ImportedImageOriginSchema } from './partSourceEvidence';
 import { z } from 'zod';
 import {
@@ -113,11 +114,20 @@ const ImageAssetV16Shape = {
       .optional(),
 };
 
+const GapPatchContext = { projectId: IdSchema, shotId: IdSchema, targetLayerId: IdSchema, targetAssetId: IdSchema,
+  targetSha256: z.hash('sha256'), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema };
+const GapPatchProvenance = z.discriminatedUnion('basis', [
+  z.strictObject({ ...GapPatchContext, basis: z.literal('registered-hidden'), donorLayerId: IdSchema }),
+  z.strictObject({ ...GapPatchContext, basis: z.literal('inferred-color'), color: z.string().regex(/^#[0-9a-f]{6}$/iu),
+    note: z.string().trim().min(1).max(400) }),
+]);
+
 const ImageDerivedSourceSchema = z
   .object({
     sourceAssetId: IdSchema.optional(),
     originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg', 'psd']).optional(),
-    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer', 'skin-recolor', 'expression-tone']),
+    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer', 'skin-recolor', 'expression-tone', 'gap-patch']),
+    gapPatch: GapPatchProvenance.optional(),
     expressionTone: z.strictObject({ sourceSha256: z.hash('sha256'), color: z.string().regex(/^#[0-9a-f]{6}$/iu) }).optional(),
     originalBasename: z.string().trim().min(1).max(260).optional(),
     partSlot: z.string().trim().min(1).max(64).optional(),
@@ -128,7 +138,10 @@ const ImageDerivedSourceSchema = z
     : !source.expressionTone, 'Expression tone must identify its original PNG.')
   .refine(source => source.origin === 'psd-layer'
     ? !!source.psd && source.originalFormat === 'psd'
-    : source.psd === undefined && source.originalFormat !== 'psd', 'PSD layer provenance must describe the original PSD and layer index.');
+    : source.psd === undefined && source.originalFormat !== 'psd', 'PSD layer provenance must describe the original PSD and layer index.')
+  .refine(source => source.origin === 'gap-patch'
+    ? !!source.gapPatch && !!source.sourceAssetId && source.originalFormat === 'png'
+    : source.gapPatch === undefined, 'Local gap patch provenance must identify its source and crop.');
 
 export const VideoExtractSourceSchema = z.strictObject({
   sourceBasename: z.string().trim().min(1).max(260),
@@ -150,6 +163,9 @@ const ImageAssetV22Schema = z
   })
   .strict()
   .superRefine((asset, context) => {
+    const patch = asset.derivedSource?.gapPatch;
+    if (patch && (asset.mimeType !== 'image/png' || asset.width !== patch.crop.width || asset.height !== patch.crop.height))
+      context.addIssue({ code: 'custom', path: ['derivedSource', 'gapPatch'], message: 'Gap patch dimensions must match the recorded PNG crop.' });
     if (asset.flaGraphicFrame &&
         (asset.mimeType !== 'image/svg+xml' || !asset.sha256)) {
       context.addIssue({

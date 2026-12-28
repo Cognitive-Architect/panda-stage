@@ -55,7 +55,7 @@ export function traceImageDerivation(project: Project, assetId: string, use: Par
     if (chain.length >= 16) { terminal = 'limit'; break; }
     const parent = images.get(parentId);
     if (!parent) { terminal = 'parent-missing'; break; }
-    const pinned = current.derivedSource?.expressionTone?.sourceSha256;
+    const pinned = current.derivedSource?.expressionTone?.sourceSha256 ?? current.derivedSource?.gapPatch?.sourceSha256;
     if (pinned && parent.sha256 !== pinned) {
       record.parentLink = 'recorded-version-changed';
       terminal = 'recorded-parent-version-changed';

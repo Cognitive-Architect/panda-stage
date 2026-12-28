@@ -1,4 +1,5 @@
 import { stageLocalProp } from './LocalPropService';
+import { stageGapPatch } from './LocalGapPatchService';
 import type { GenesisVisualArt, GenesisVisualEdit } from '../../shared/genesis-visual-api';
 import { GENESIS_BACKGROUNDS } from '../scene/genesisSceneNeeds';
 import { ProjectSchema, type Project } from '../models/project';
@@ -36,6 +37,10 @@ export function planGenesisVisual(
   if (edit.kind === 'expression-tone') throw new Error('表情底色须通过原图试色。');
   if (edit.kind === 'skin-recolor') throw new Error('改色造型须通过局部服饰预演。');
   if (edit.kind === 'prop-external-review') throw new Error('外制范围核对不写入工程。');
+  if (edit.kind === 'gap-patch') {
+    if (!id || !image) throw new Error('缺少登记补片。');
+    return stageGapPatch(project, edit, image, id);
+  }
   if (edit.kind === 'prop-cutout') {
     if (!id || !image || !repair) throw new Error('缺少道具或修补底图。');
     return stageLocalProp(project, edit, image, repair, id);
