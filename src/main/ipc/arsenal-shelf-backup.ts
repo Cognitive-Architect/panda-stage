@@ -118,7 +118,7 @@ export async function backupShelf(records: ShelfRecords, knowledge: readonly Por
       check();
       await write(knowledgeLine(record));
       if (report.knowledge) {
-        report.knowledge[record.kind]++;
+        report.knowledge[record.kind] = (report.knowledge[record.kind] ?? 0) + 1;
         if (output) report.knowledge.added++;
       }
     }

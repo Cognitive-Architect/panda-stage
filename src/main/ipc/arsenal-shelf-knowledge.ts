@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalTaxonomyMappingSchema, MaterialComparison,
+import { ActorTrialRecordSchema, ArsenalMaterialIdentity, ArsenalAuthorField, ArsenalDossierCategory, ArsenalDossierRecordSchema, arsenalDossierFields, ArsenalTaxonomyMappingSchema, MaterialComparison,
   type ActorTrialRecord, type ArsenalMaterialFile, type ArsenalTransferLinkIssue, type ArsenalTransferReport } from '../../shared/fla-library-api';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
@@ -10,7 +10,8 @@ import { outerZipVersion } from '../services/fla-library-zip';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { identifyLibrarySource } from './desktop-automation-library-index';
 import { resolveLibraryContainedMetadata, resolveLibrarySource } from './desktop-automation-library';
-import { decodeMaterialIdentity, isArsenalMaterialPair, materialIdentityKey } from './arsenal-material-links';
+import { decodeMaterialIdentity, isArsenalMaterialPair, materialIdentityKey, readPinnedAuthorText } from './arsenal-material-links';
+import { isAuthorText } from './arsenal-author-notes';
 import { changeTaxonomy, taxonomyMappings } from './arsenal-taxonomy';
 import { ShelfNotice } from './arsenal-shelf-records';
 
@@ -26,6 +27,10 @@ export const PortableKnowledgeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('taxonomy'), mapping: ArsenalTaxonomyMappingSchema.omit({ id: true }) }),
   z.strictObject({ kind: z.literal('links'), ...Pair, detached: z.boolean(), notes: z.array(MaterialComparison) }),
   z.strictObject({ kind: z.literal('suggestions'), ...Pair, reason: z.string().trim().min(1).max(400), rejected: z.boolean() }),
+  z.strictObject({ kind: z.literal('authorNotes'), ...Pair, field: ArsenalAuthorField, value: z.string().trim().min(1).max(400) }),
+  z.strictObject({ kind: z.literal('dossiers'), source: Material, sourceDigest: z.hash('sha256'), category: ArsenalDossierCategory,
+    record: ArsenalDossierRecordSchema.omit({ relatedUseId: true, useEvidence: true }) }).refine(row =>
+      arsenalDossierFields[row.category].includes(row.record.entry.field)),
   z.strictObject({ kind: z.literal('trials'), record: ActorTrialRecordSchema.refine(row =>
     portableRelative(row.source.relativePath) && (!row.source.archiveEntry || portableRelative(row.source.archiveEntry))) }),
 ]);
@@ -42,7 +47,7 @@ export function portableKnowledgeBudget() {
   };
 }
 export function knowledgeReport() {
-  return { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, added: 0,
+  return { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: 0, authorNotes: 0, added: 0,
     existing: 0, pending: 0, conflicts: 0, damaged: 0 };
 }
 
@@ -61,6 +66,17 @@ export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableK
     add({ kind: 'suggestions', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
       target: decodeMaterialIdentity(row.target), targetDigest: row.target_digest, rejected: row.rejected === 1,
       reason: JSON.parse(String(row.evidence)).reason });
+  for (const row of db.prepare('SELECT source,source_digest,document,document_digest,field,value FROM material_author_notes WHERE root=? ORDER BY rowid').iterate(root))
+    add({ kind: 'authorNotes', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+      target: decodeMaterialIdentity(row.document), targetDigest: row.document_digest, field: row.field, value: row.value });
+  // Do not export private saved-project proof pointers, or descendants of a
+  // proof-linked correction chain. Those need explicit project-scope support.
+  for (const row of db.prepare(`SELECT d.source,d.source_digest,d.category,d.record FROM material_dossiers d WHERE d.root=?
+    AND NOT EXISTS (SELECT 1 FROM material_dossiers private WHERE private.root=d.root AND private.source=d.source
+      AND private.source_digest=d.source_digest AND private.category=d.category AND private.field=d.field AND private.related_use_id IS NOT NULL)
+    ORDER BY d.rowid`).iterate(root))
+    add({ kind: 'dossiers', source: decodeMaterialIdentity(row.source), sourceDigest: row.source_digest,
+      category: row.category, record: JSON.parse(String(row.record)) });
   for (const row of db.prepare('SELECT record FROM actor_trials WHERE root=? ORDER BY rowid').iterate(root))
     add({ kind: 'trials', record: JSON.parse(String(row.record)) });
   return records;
@@ -133,10 +149,14 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
   const linkGroups = new Map<string, Link[]>();
   const fold = (s: string) => s.trim().replace(/[A-Z]/gu, c => c.toLowerCase());
   let taxonomy = taxonomyMappings(db, dest);
+  type Dossier = Extract<PortableKnowledge, { kind: 'dossiers' }>;
+  const dossierGroups = new Map<string, Dossier[]>();
+  type Note = Extract<PortableKnowledge, { kind: 'authorNotes' }>;
+  const noteGroups = new Map<string, Note[]>();
   const plannedTrials = new Map<string, ActorTrialRecord>();
   for (const record of records) {
     check();
-    report[record.kind]++;
+    report[record.kind] = (report[record.kind] ?? 0) + 1;
     if (record.kind === 'taxonomy') {
       const { category, term, relation } = record.mapping;
       const existing = taxonomy.find(row => [row.category, row.term].some(x => fold(x) === fold(category)) &&
@@ -172,6 +192,20 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
           .run(id, dest, JSON.stringify([source.relativePath, source.archiveEntry ?? null, source.libraryItemName]), JSON.stringify(transferred));
         report[Number(result.changes) === 1 ? 'added' : 'conflicts']++;
       } else plannedTrials.set(id, transferred);
+      continue;
+    }
+    if (record.kind === 'dossiers') {
+      const key = JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null,
+        record.sourceDigest, record.category, record.record.entry.field]);
+      const group = dossierGroups.get(key);
+      if (group) group.push(record); else dossierGroups.set(key, [record]);
+      continue;
+    }
+    if (record.kind === 'authorNotes') {
+      const key = JSON.stringify([record.source.relativePath, record.source.archiveEntry ?? null,
+        record.sourceDigest, record.target.relativePath, record.targetDigest, record.field]);
+      const group = noteGroups.get(key);
+      if (group) group.push(record); else noteGroups.set(key, [record]);
       continue;
     }
     // Only a content-confirmed pair is rebound. The package retains an
@@ -251,6 +285,114 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
       report.added += Number(inserted.changes);
       report.existing += group.length - Number(inserted.changes);
     } else report.existing += group.length - 1; // equivalent incoming duplicates
+  }
+
+  const plannedDossierCounts = new Map<string, number>();
+  for (const group of dossierGroups.values()) {
+    const first = group[0]!;
+    const sourceKey = JSON.stringify([first.source.relativePath, first.source.archiveEntry ?? null]);
+    const conflict = () => {
+      report.conflicts += group.length;
+      report.conflictingPairs = (report.conflictingPairs ?? 0) + 1;
+      addProblem({ reason: 'conflicts', conflict: 'dossier-local', relativePath: first.source.relativePath,
+        archiveEntry: first.source.archiveEntry, companionPath: first.source.relativePath, records: group.length });
+    };
+    if (!identifyLibrarySource(first.source.relativePath).kind || group.length > 64 ||
+        group.some((item, i) => item.record.priorId !== (i ? group[i - 1]?.record.id : undefined)) ||
+        new Set(group.map(item => item.record.id)).size !== group.length) { conflict(); continue; }
+    const pinned = await pin(first.source, first.sourceDigest);
+    check();
+    if (!pinned || !matchesSelectedSourceSync(pinned.file, pinned.pin)) { report.pending += group.length; continue; }
+    allowed?.(pinned.file);
+    const source = materialIdentityKey(pinned.item);
+    const field = first.record.entry.field;
+    // A local history is authoritative even when only its physical metadata
+    // changed. Never append an older backup to the current correction chain.
+    const local = db.prepare('SELECT source,record,related_use_id FROM material_dossiers WHERE root=? AND source_key=? AND source_digest=? AND category=? AND field=? ORDER BY rowid')
+      .all(dest, sourceKey, first.sourceDigest, first.category, field);
+    const semantic = (row: Dossier['record']) => JSON.stringify([row.entry, row.basis, row.note, row.enteredBy, row.recordedAt]);
+    if (local.length) {
+      const exact = local.length === group.length && local.every((row, i) =>
+        row.source === source && !row.related_use_id && semantic(JSON.parse(String(row.record))) === semantic(group[i]!.record));
+      if (exact) report.existing += group.length; else conflict();
+      continue;
+    }
+    const count = Number(db.prepare('SELECT count(*) AS n FROM material_dossiers WHERE root=? AND source=? AND source_digest=? AND category=?')
+      .get(dest, source, first.sourceDigest, first.category)?.n);
+    const countKey = JSON.stringify([source, first.sourceDigest, first.category]);
+    const planned = plannedDossierCounts.get(countKey) ?? 0;
+    if (count + planned + group.length > 64) { conflict(); continue; }
+    if (!apply) { plannedDossierCounts.set(countKey, planned + group.length); continue; }
+    // The field's linked correction chain is a single atomic unit. A retry
+    // sees all of it or none; no orphaned priorId can become current.
+    db.exec('SAVEPOINT portable_dossier');
+    try {
+      let priorId: string | undefined;
+      for (const row of group) {
+        const id = randomUUID();
+        const record = { ...row.record, id, ...(priorId ? { priorId } : {}) };
+        db.prepare('INSERT INTO material_dossiers(id,root,source_key,source,source_digest,category,field,record,related_use_id) VALUES(?,?,?,?,?,?,?,?,NULL)')
+          .run(id, dest, sourceKey, source, first.sourceDigest, first.category, field, JSON.stringify(record));
+        priorId = id;
+      }
+      db.exec('RELEASE portable_dossier');
+      report.added += group.length;
+    } catch (error) {
+      db.exec('ROLLBACK TO portable_dossier; RELEASE portable_dossier');
+      throw error;
+    }
+  }
+  const plannedNoteCounts = new Map<string, number>();
+  for (const group of noteGroups.values()) {
+    const first = group[0]!;
+    const conflict = () => {
+      report.conflicts += group.length;
+      report.conflictingPairs = (report.conflictingPairs ?? 0) + 1;
+      addProblem({ reason: 'conflicts', conflict: 'author-local', relativePath: first.source.relativePath,
+        archiveEntry: first.source.archiveEntry, companionPath: first.target.relativePath, records: group.length });
+    };
+    if (!identifyLibrarySource(first.source.relativePath).kind || !isAuthorText(first.target.relativePath) || first.target.archiveEntry || first.target.relativePath === first.source.relativePath ||
+        path.posix.dirname(first.source.relativePath) !== path.posix.dirname(first.target.relativePath)) { conflict(); continue; }
+    const pair = verifiedPair(await pin(first.source, first.sourceDigest), await pin(first.target, first.targetDigest));
+    if (!pair) { report.pending += group.length; continue; }
+    const [a, b] = pair;
+    const source = materialIdentityKey(a.item), document = materialIdentityKey(b.item);
+    // Preserve a detach even when file metadata changed. The formal author
+    // reader will also hide the notes for a currently detached document.
+    const linkKey = JSON.stringify([first.source.relativePath, first.source.archiveEntry ?? null, first.sourceDigest,
+      first.target.relativePath, null, first.targetDigest]);
+    if (linkGroups.get(linkKey)?.some(row => row.detached) || db.prepare("SELECT 1 FROM material_links WHERE root=? AND source_digest=? AND companion_digest=? AND detached=1 AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(companion,'$[0]')=?")
+      .get(dest, first.sourceDigest, first.targetDigest, first.source.relativePath, first.source.archiveEntry ?? null, first.target.relativePath)) { conflict(); continue; }
+    const values = [...new Set(group.map(row => row.value))];
+    const text = readPinnedAuthorText(b.file, b.pin, first.targetDigest);
+    if (text === undefined || !values.every(value => text.includes(value))) { conflict(); continue; }
+    if (!verifiedPair(a, b)) { report.pending += group.length; continue; }
+    const local = db.prepare("SELECT source,document,value FROM material_author_notes WHERE root=? AND source_digest=? AND document_digest=? AND field=? AND json_extract(source,'$[0]')=? AND json_extract(source,'$[2]') IS ? AND json_extract(document,'$[0]')=?")
+      .all(dest, first.sourceDigest, first.targetDigest, first.field, first.source.relativePath, first.source.archiveEntry ?? null, first.target.relativePath);
+    if (local.length) {
+      if (local.every(row => row.source === source && row.document === document && values.includes(String(row.value))) &&
+          values.every(value => local.some(row => row.value === value))) report.existing += group.length;
+      else conflict();
+      continue;
+    }
+    const count = Number(db.prepare('SELECT count(*) AS n FROM material_author_notes WHERE root=? AND source=? AND source_digest=?').get(dest, source, first.sourceDigest)?.n);
+    const countKey = JSON.stringify([source, first.sourceDigest]);
+    const planned = plannedNoteCounts.get(countKey) ?? 0;
+    if (count + planned + values.length > 64) { conflict(); continue; }
+    if (!apply) plannedNoteCounts.set(countKey, planned + values.length);
+    if (apply) {
+      db.exec('SAVEPOINT portable_author_notes');
+      try {
+        for (const value of values) db.prepare('INSERT INTO material_author_notes(root,source,source_digest,document,document_digest,field,value) VALUES(?,?,?,?,?,?,?)')
+          .run(dest, source, first.sourceDigest, document, first.targetDigest, first.field, value);
+        db.exec('RELEASE portable_author_notes');
+        report.added += values.length;
+        report.existing += group.length - values.length;
+      } catch (error) {
+        db.exec('ROLLBACK TO portable_author_notes; RELEASE portable_author_notes');
+        throw error;
+      }
+    }
   }
 
 }

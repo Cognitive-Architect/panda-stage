@@ -2,7 +2,8 @@
 // pnpm exec vitest run --config vitest.integration.config.ts tests/integration/arsenal-2480-regressions.test.ts
 // All files and databases belong to disposable test profiles.
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { crc32 } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -126,5 +127,62 @@ it('V5 keeps one native trial when its exported copy returns to the originating 
     if (restored.kind !== 'actor-trials') throw Error('missing restored trials');
     expect(restored.items).toHaveLength(1);
     expect(restored.items[0]).toMatchObject({ id, version: 'current', feedback: [{ note: '本机新意见' }] });
+  } finally { await b.close(); await a.close(); }
+});
+
+it('B05 restores all seven exact dossier categories and literal author notes without overwriting later corrections', async () => {
+  const a = await fixture(), b = await fixture();
+  try {
+    const name = '素材.png', doc = '素材.md', bytes = 'original artwork', original = '许可：仅允许阅读';
+    for (const root of [a.root, b.destination]) {
+      await writeFile(path.join(root, name), bytes);
+      await writeFile(path.join(root, doc), original);
+    }
+    const anchor = await identity(a.root, name);
+    for (const category of ['scene','building','prop','mount','effect','audio','action'] as const) {
+      const action = { type: 'material-dossier-record', anchor, category, entry: { field: 'usage', value: '原用途' },
+        note: '原始观察', basis: 'observed' } as const;
+      await a.shelf.run(a.root, action, 'director');
+      const result = await a.shelf.run(a.root, { type: 'material-dossier', anchor, category }, 'director');
+      if (result.kind !== 'material-dossier') throw Error('missing dossier');
+      const initial = result.fields.find(row => row.field === 'usage')!.current!;
+      await a.shelf.run(a.root, { ...action, priorId: initial.id, entry: { field: 'usage', value: '新用途' } }, 'director');
+    }
+    const document = await identity(a.root, doc);
+    await a.shelf.run(a.root, { type: 'material-author-record', anchor, document, documentDigest: createHash('sha256').update(original).digest('hex'),
+      field: 'rights', value: '仅允许阅读' }, 'director');
+    const file = path.join(a.profile, 'knowledge.arsenal');
+    const { preview, applied } = await transferKnowledge(a.shelf, a.root, b.shelf, b.destination, file);
+    expect(preview.knowledge).toMatchObject({ dossiers: 14, authorNotes: 1, conflicts: 0 });
+    expect(applied.knowledge).toMatchObject({ added: 15 });
+    const dest = await identity(b.destination, name);
+    for (const category of ['scene','building','prop','mount','effect','audio','action'] as const) {
+      const result = await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category }, 'director');
+      if (result.kind !== 'material-dossier') throw Error('missing dossier');
+      const usage = result.fields.find(row => row.field === 'usage')!;
+      expect(usage.current).toMatchObject({ entry: { value: '新用途' }, priorId: usage.history[0]!.id });
+      if (category === 'prop') await b.shelf.run(b.destination, { type: 'material-dossier-record', anchor: dest, category,
+        entry: { field: 'usage', value: '本地导演修正' }, basis: 'observed', note: '新观察', priorId: usage.current!.id }, 'director');
+    }
+    expect(await b.shelf.run(b.destination, { type: 'material-author', anchor: dest }, 'director'))
+      .toMatchObject({ documents: expect.arrayContaining([expect.objectContaining({ claims: expect.arrayContaining([
+        { field: 'rights', value: '仅允许阅读', manual: true },
+      ]) })]) });
+    // The CRC validates a line, not the authority of a manual claim.
+    const corrupt = (await readFile(file, 'utf8')).split('\n').map(line => {
+      if (!line) return line;
+      const item = JSON.parse(line);
+      if (item.knowledge?.kind !== 'authorNotes') return line;
+      const raw = { knowledge: { ...item.knowledge, value: '可自由商用' } };
+      return JSON.stringify({ ...raw, check: crc32(JSON.stringify(raw)) });
+    }).join('\n');
+    const bad = path.join(a.profile, 'bad.arsenal');
+    await writeFile(bad, corrupt);
+    const invalid = await b.shelf.transfer(b.destination, { type: 'restore', file: bad, includeKnowledge: true, apply: true });
+    expect(invalid.knowledge).toMatchObject({ added: 0, conflicts: 3 });
+    const retry = await b.shelf.transfer(b.destination, { type: 'restore', file, includeKnowledge: true, apply: true });
+    expect(retry.knowledge).toMatchObject({ conflicts: 2, existing: 13, added: 0 });
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ current: expect.objectContaining({ entry: { field: 'usage', value: '本地导演修正' } }) })]) });
   } finally { await b.close(); await a.close(); }
 });

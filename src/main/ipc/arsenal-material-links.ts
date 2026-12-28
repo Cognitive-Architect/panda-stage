@@ -34,6 +34,27 @@ function decodeMaterialIdentity(value: unknown) {
 
 export { identity as materialIdentityKey, decodeMaterialIdentity, paired as isArsenalMaterialPair };
 
+export function readPinnedAuthorText(target: string, version: string, sha256: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    const initial = lstatSync(target, { bigint: true });
+    if (!initial.isFile() || initial.size > 65_536n || selectedSourceVersion(initial) !== version) return undefined;
+    fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    if (selectedSourceVersion(fstatSync(fd, { bigint: true })) !== version) return undefined;
+    const bytes = Buffer.alloc(Number(initial.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!count) return undefined;
+      offset += count;
+    }
+    return selectedSourceVersion(fstatSync(fd, { bigint: true })) === version &&
+      selectedSourceVersion(lstatSync(target, { bigint: true })) === version &&
+      createHash('sha256').update(bytes).digest('hex') === sha256 ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : undefined;
+  } catch { return undefined; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 type Saved = { detached: boolean; comparisons: Comparison[] };
 function readStored(db: DatabaseSync, root: string, source: ArsenalMaterialFile, companion: ArsenalMaterialFile,
   sourceDigest: string, companionDigest: string): Saved {
@@ -169,26 +190,7 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
   // The caller has just checked local availability without opening leaves.
   // No awaited work after these checks can expose an earlier stale report.
   function currentAuthorText(doc: ArsenalMaterialFile & { sha256: string }) {
-    const target = path.join(root, doc.relativePath);
-    if (!permittedNow(doc)) return false;
-    let fd: number | undefined;
-    try {
-      const initial = lstatSync(target, { bigint: true });
-      if (!initial.isFile() || initial.size > 65_536n || selectedSourceVersion(initial) !== doc.sourceVersion) return false;
-      fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-      if (selectedSourceVersion(fstatSync(fd, { bigint: true })) !== doc.sourceVersion) return false;
-      const bytes = Buffer.alloc(Number(initial.size));
-      let offset = 0;
-      while (offset < bytes.length) {
-        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-        if (!count) return false;
-        offset += count;
-      }
-      return selectedSourceVersion(fstatSync(fd, { bigint: true })) === doc.sourceVersion &&
-        selectedSourceVersion(lstatSync(target, { bigint: true })) === doc.sourceVersion &&
-        createHash('sha256').update(bytes).digest('hex') === doc.sha256 && permittedNow(doc);
-    } catch { return false; }
-    finally { if (fd !== undefined) closeSync(fd); }
+    return permittedNow(doc) && readPinnedAuthorText(path.join(root, doc.relativePath), doc.sourceVersion, doc.sha256) !== undefined && permittedNow(doc);
   }
   if (action.type === 'material-description') {
     if (!isDescription(action.file.relativePath)) throw new ShelfNotice('请选择 TXT 或 Markdown 说明。');

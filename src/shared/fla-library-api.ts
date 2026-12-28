@@ -175,7 +175,7 @@ const TransferCardIssue = z.strictObject({
   incomingActor: ActorName.nullable().optional(), localActor: ActorName.nullable().optional(),
 });
 const TransferLinkIssue = z.strictObject({
-  reason: z.literal('conflicts'), conflict: z.enum(['link-state', 'link-notes', 'link-local']),
+  reason: z.literal('conflicts'), conflict: z.enum(['link-state', 'link-notes', 'link-local', 'dossier-local', 'author-local']),
   relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
   companionPath: FileIdentity.relativePath, records: z.int().positive(),
 });
@@ -189,6 +189,7 @@ export const ArsenalTransferReportSchema = z.strictObject({
   knowledge: z.strictObject({
     actorHistory: z.int().nonnegative(), taxonomy: z.int().nonnegative(), links: z.int().nonnegative(),
     trials: z.int().nonnegative(), suggestions: z.int().nonnegative(),
+    dossiers: z.int().nonnegative().optional(), authorNotes: z.int().nonnegative().optional(),
     added: z.int().nonnegative(), existing: z.int().nonnegative(), pending: z.int().nonnegative(),
     conflicts: z.int().nonnegative(), damaged: z.int().nonnegative(),
     conflictingPairs: z.int().nonnegative().optional(),
@@ -293,7 +294,7 @@ const DossierEntry = z.strictObject({ field: ArsenalDossierField, value: z.union
   if (!valid) ctx.addIssue({ code: 'custom', message: 'Invalid dossier field value.' });
 });
 export type ArsenalDossierEntry = z.infer<typeof DossierEntry>;
-const DossierRecord = z.strictObject({ id: z.uuid(), entry: DossierEntry, basis: z.enum(['observed','trial-reported']),
+export const ArsenalDossierRecordSchema = z.strictObject({ id: z.uuid(), entry: DossierEntry, basis: z.enum(['observed','trial-reported']),
   note: AuthorValue, enteredBy: z.enum(['director','agent']), recordedAt: z.int().nonnegative(), priorId: z.uuid().optional(),
   relatedUseId: z.uuid().optional(), useEvidence: z.enum(['saved-co-use','unavailable']).optional() });
 
@@ -334,9 +335,9 @@ export const ArsenalMaterialResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('material-description'), text: z.string().max(65_536) }),
   z.strictObject({ kind: z.literal('material-dossier-recorded') }),
   z.strictObject({ kind: z.literal('material-dossier'), category: ArsenalDossierCategory, previousVersionRecords: z.int().nonnegative(),
-    previous: z.array(z.strictObject({ sourceVersion: FileIdentity.sourceVersion, sourceDigest: AuthorDigest, record: DossierRecord })).max(16),
+    previous: z.array(z.strictObject({ sourceVersion: FileIdentity.sourceVersion, sourceDigest: AuthorDigest, record: ArsenalDossierRecordSchema })).max(16),
     fields: z.array(z.strictObject({ field: ArsenalDossierField, status: z.enum(['unknown','observed','trial-reported']),
-      current: DossierRecord.optional(), history: z.array(DossierRecord).max(64) })).max(5) }),
+      current: ArsenalDossierRecordSchema.optional(), history: z.array(ArsenalDossierRecordSchema).max(64) })).max(5) }),
   z.strictObject({ kind: z.literal('material-related'), items: z.array(RelatedRecord).max(48), incomplete: z.boolean() }),
   z.strictObject({ kind: z.literal('material-related-target'), target: ArsenalMaterialIdentity }),
   z.strictObject({ kind: z.literal('material-related-recorded') }),

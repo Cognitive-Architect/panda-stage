@@ -9,7 +9,7 @@ type Plan = Extract<ResourceLibraryNativeResponse, { status: 'shelf-transfer' }>
 const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
 const labels = { backup: '备份', restore: '恢复', relocate: '迁移' };
 const errors = { conflicts: '冲突', missing: '缺件', changed: '已变化', unverified: '待核对' };
-const pairReasons = { 'link-state': '关联与解除记录冲突', 'link-notes': '配图备注不一致', 'link-local': '本机有其他版本的决定' };
+const pairReasons = { 'link-state': '关联与解除记录冲突', 'link-notes': '配图备注不一致', 'link-local': '本机有其他版本的决定', 'dossier-local': '用途档案历史冲突', 'author-local': '作者摘录或解除决定冲突' };
 const cardReasons = { 'incoming-actor': '同批演员冲突', 'target-actor': '本机演员冲突', 'existing-actor': '同帧演员冲突', 'duplicate-frame': '重复画格' };
 function size(n: number) {
   return n < 1024 * 1024 ? (n / 1024).toFixed(1) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB';
@@ -65,7 +65,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   }
 
   const knowledge = report?.knowledge;
-  const knowledgeCount = knowledge ? knowledge.actorHistory + knowledge.taxonomy + knowledge.links + knowledge.trials + knowledge.suggestions : 0;
+  const knowledgeCount = knowledge ? knowledge.actorHistory + knowledge.taxonomy + knowledge.links + knowledge.trials + knowledge.suggestions + (knowledge.dossiers ?? 0) + (knowledge.authorNotes ?? 0) : 0;
   const actionableKnowledge = knowledgeCount - (knowledge?.pending ?? 0) - (knowledge?.conflicts ?? 0);
   const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing + (knowledge?.added ?? 0) + (knowledge?.existing ?? 0) > 0);
   return <div className="arsenal-transfer" onKeyDown={event => {
@@ -75,7 +75,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       <IconButton icon={<ArrowLeft size={16} />} aria-label="返回选集" title="返回选集" variant="secondary" disabled={busy} onClick={onClose} />
       <strong>{current ? current.label : '备份与迁移'}</strong>
     </div>
-    {!done && <label title="只附带选中卡片的修正记录；全部选集另含词表、已核对的配套关系与历史试演。">
+    {!done && <label title="只附带选中卡片的修正记录；全部选集另含词表、用途档案、作者摘录、已核对的配套关系与历史试演。">
       <input type="checkbox" aria-label="附带辅助知识" checked={includeKnowledge} disabled={busy} onChange={event => setIncludeKnowledge(event.target.checked)} />
       附带辅助知识
     </label>}
@@ -98,18 +98,18 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       {!knowledge && <span>仅选集、小图与筛选；未附辅助知识。</span>}
       {knowledge && <details open>
         <summary>辅助知识 · {knowledgeCount} 条</summary>
-        <div>演员修正 {knowledge.actorHistory} · 词表 {knowledge.taxonomy} · 关联 {knowledge.links + knowledge.suggestions} · 历史试演 {knowledge.trials}</div>
+        <div>演员修正 {knowledge.actorHistory} · 词表 {knowledge.taxonomy} · 关联 {knowledge.links + knowledge.suggestions} · 历史试演 {knowledge.trials} · 用途档案 {knowledge.dossiers ?? 0} · 作者摘录 {knowledge.authorNotes ?? 0}</div>
         <div>已处理 {knowledge.added} · 已有或重复 {knowledge.existing} · 待原件 {knowledge.pending} · 冲突 {knowledge.conflicts} · 损坏 {knowledge.damaged}</div>
         {current.ids.length > 0 && <span>所选范围仅附演员修正。</span>}
-        <span>不含原件、缓存、助手授权、作品绑定、已入镜凭证、作者声明摘录或能力档案。</span>
+        <span>不含原件、缓存、助手授权、作品绑定、已入镜凭证及其关联档案。用途档案和作者摘录恢复时须核实原件。</span>
       </details>}
       {!!report.issues.length && <details open={done || report.conflicts > 0 || !!knowledge?.conflictingPairs}>
         <summary>待处理 · {report.changed + report.missing + report.conflicts + report.unverified + (knowledge?.conflictingPairs ?? 0)}</summary>
         {report.issues.map((row, i) => 'companionPath' in row
           ? <div className="arsenal-transfer-issue" key={'pair-' + (issue + i)}>
-            <span>配图</span>
+            <span>{row.conflict === 'dossier-local' ? '用途档案' : row.conflict === 'author-local' ? '作者摘录' : '配图'}</span>
             <span>{[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')} ↔ {row.companionPath}
-              <br />{pairReasons[row.conflict]}，{row.records} 条{done ? '未导入' : '不导入'}。请在配图中确认是否解除关联。</span>
+              <br />{pairReasons[row.conflict]}，{row.records} 条{done ? '未导入' : '不导入'}。{row.conflict === 'dossier-local' || row.conflict === 'author-local' ? '保留本机记录，请核对历史依据。' : '请在配图中确认是否解除关联。'}</span>
           </div>
           : <div className="arsenal-transfer-issue" key={row.id + '-' + row.reason}
           title={[row.relativePath, row.archiveEntry].filter(Boolean).join(' / ')}>
