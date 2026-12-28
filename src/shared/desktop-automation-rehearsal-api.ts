@@ -199,7 +199,7 @@ const GridAxisSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...GridAxisFields, kind: z.literal('audio-volume'), clipId: z.uuid(),
     values: gridValues(z.number().min(0).max(2)) }),
   z.strictObject({ ...GridAxisFields, kind: z.literal('artwork-source'), layerId: z.uuid(), originalAssetId: z.uuid(),
-    values: gridValues(z.uuid()) }),
+    sceneBackground: z.literal(true).optional(), values: gridValues(z.uuid()) }),
   z.strictObject({ ...GridAxisFields, kind: z.literal('casting-skin'), layerId: z.uuid(), characterId: z.uuid(), values: gridValues(z.uuid()) }),
   // Each value is an explicitly approved recipe identity, not a display name
   // or array position. A role-only recipe does not imply an action mapping.

@@ -474,9 +474,13 @@ it('does not replay an unresolved cast confirmation across unmount and can open 
 it('registers a named wardrobe axis with an exact actor and accepted-member lock through the existing grid controls', async () => {
   const base=buildProject(), actor=base.characters[0]!;
   if(actor.mode!=='single-image') throw Error('fixture');
-  const skinA=crypto.randomUUID(),skinB=crypto.randomUUID(),other=crypto.randomUUID();
+  const skinA=crypto.randomUUID(),skinB=crypto.randomUUID(),other=crypto.randomUUID(),sceneA=crypto.randomUUID(),sceneB=crypto.randomUUID();
+  const sceneSource=base.assets.find(row=>row.id===IDS.assetBg);
+  if(sceneSource?.kind!=='image') throw Error('fixture');
   const source=base.shots[0]!.layers.find(row=>row.id===IDS.layerChar)!;
-  const project={...base,characters:[{...actor,defaultSkinId:skinA,skins:[{id:skinA,name:'红衣',whole:{assetId:IDS.assetChar,framing:{width:640,height:640,scale:1,offsetX:0,offsetY:0}},expressionImages:{[IDS.expressionNormal]:IDS.assetChar}},
+  const project={...base,assets:[...base.assets.map(row=>row.id===IDS.assetBg?{...row,sha256:'a'.repeat(64)}:row),
+      {...sceneSource,id:sceneA,name:'黄昏布景',relativePath:'dusk.png',usage:'background' as const,sha256:'b'.repeat(64)},
+      {...sceneSource,id:sceneB,name:'清晨布景',relativePath:'dawn.png',usage:'background' as const,sha256:'c'.repeat(64)}],characters:[{...actor,defaultSkinId:skinA,skins:[{id:skinA,name:'红衣',whole:{assetId:IDS.assetChar,framing:{width:640,height:640,scale:1,offsetX:0,offsetY:0}},expressionImages:{[IDS.expressionNormal]:IDS.assetChar}},
     {id:skinB,name:'蓝衣',whole:{assetId:IDS.assetChar2,framing:{width:640,height:640,scale:1,offsetX:0,offsetY:0}},expressionImages:{[IDS.expressionNormal]:IDS.assetChar2}}]}],
     shots:[{...base.shots[0]!,layers:[...base.shots[0]!.layers,{...source,id:other,name:'已选群演',zIndex:3}]}]};
   editorProjectStore.open('wardrobe-grid-controls.pandastage',project);
@@ -499,14 +503,17 @@ it('registers a named wardrobe axis with an exact actor and accepted-member lock
     await act(async()=>root.render(createElement(BatchGridControls,{shot:snapshot.project.shots[0]!,fps:project.fps,revision:snapshot.revision,disabled:false,
       characters:snapshot.project.characters,assets:project.assets,session,dispatch:task=>{pending=task(native);},release:async setId=>{await native({kind:'release',setId});}})));
     await check('加入衣着轴');await check('红衣');await check('蓝衣');await check('已选群演');
+    await check('加入背景轴');await check('黄昏布景');await check('清晨布景');
     expect(button('登记批量计划').disabled).toBe(false);
     await click('登记批量计划');
     expect(calls).toContainEqual(expect.objectContaining({kind:'start-batch',grid:expect.objectContaining({axes:expect.arrayContaining([
       {kind:'casting-skin',label:'衣着',shotId:IDS.shot,layerId:IDS.layerChar,characterId:actor.id,values:[skinA,skinB]},
+      {kind:'artwork-source',label:'背景',shotId:IDS.shot,layerId:IDS.layerBg,originalAssetId:IDS.assetBg,sceneBackground:true,values:[sceneA,sceneB]},
     ])}),lockedPaths:expect.arrayContaining([[{field:'shots'},{id:IDS.shot},{field:'layers'},{id:other}]])}));
     await click('推进本页最多八项');await click('预览方案 1');
     expect(shown?.shots[0]!.layers.find(row=>row.id===other)).toEqual(snapshot.project.shots[0]!.layers.find(row=>row.id===other));
     expect(shown?.shots[0]!.layers.find(row=>row.id===IDS.layerChar)?.characterAppearance?.skinId).toBe(skinA);
+    expect(shown?.shots[0]!.layers.find(row=>row.id===IDS.layerBg)?.source).toEqual({kind:'asset',assetId:sceneA});
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     await click('结束整组（不再可重建）');
   }finally{await act(async()=>root.unmount());host.remove();vi.unstubAllGlobals();editorProjectStore.clear();}
