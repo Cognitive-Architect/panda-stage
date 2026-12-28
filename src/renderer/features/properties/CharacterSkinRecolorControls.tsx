@@ -119,7 +119,7 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
       if (record && record!=='unavailable' && edit.localTrialBatch && result.localTrialBudget) {
         const old=record.edits;
         const next=result.ok && !old.some(row=>JSON.stringify(row)===JSON.stringify(edit)) ? [...old,edit].slice(-3) : old;
-        const stale = !result.ok && result.localTrialVersionConflict;
+        const stale = !result.ok && (result.localTrialVersionConflict || result.uncertain);
         saveRecord({...record,budget:result.localTrialBudget,edits:next,pending:Boolean(stale),pendingEdit:stale?edit:undefined});
       }
       if (!result.ok) {setMessage(result.message);return;}

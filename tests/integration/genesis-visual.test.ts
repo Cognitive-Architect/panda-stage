@@ -1121,13 +1121,88 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
 
   expect(await plan(edit)).toMatchObject({ok:true,localTrialBudget:{consumed:3,known:3}});
   expect(await plan({...edit,skinName:'合并',parts:[...rows].reverse()})).toEqual(final);
-  expect(await new GenesisVisualService(options).plan({...capture(),edit}))
-    .toMatchObject({ok:false,message:expect.stringContaining('未再次执行'),localTrialBudget:{consumed:3,known:3}});
-  expect(await visual.plan({...capture(),edit:{...edit,localTrialBatch:undefined,skinName:'普通试装'}})).toMatchObject({ok:true});
+  const recoveredService = new GenesisVisualService(options);
+  const recoveredA = await recoveredService.plan({...capture(),edit});
+  expect(recoveredA).toEqual({...a,localTrialBudget:{limit:3,consumed:3,known:3}});
+  // The candidate remains identical after an actual new service and a new
+  // transient editor instance/revision, given the same exact project contents.
+  const newScope={...capture(),openInstanceId:capture().openInstanceId+1,baseRevision:capture().baseRevision+1};
+  const reopenedService=new GenesisVisualService({...options,getSnapshot:root=>{
+    const active=options.getSnapshot(root);
+    return active && {...active,openInstanceId:newScope.openInstanceId,revision:newScope.baseRevision};
+  }});
+  expect(await reopenedService.plan({...newScope,edit})).toEqual(recoveredA);
+  // Eviction from the six-item in-memory window must not consume a fourth slot.
+  for (let index=0;index<7;index++) expect(await visual.plan({...capture(),edit:{...edit,localTrialBatch:undefined,skinName:'普通试装'+index}})).toMatchObject({ok:true});
+  expect(await plan(edit)).toEqual(recoveredA);
+
+  // Exact source and donor bytes are both mandatory for a retained comparison.
+  for (const assetId of [rows[0]!.sourceAssetId,rows[0]!.operation.assetId]) {
+    const asset=before.assets.find(row=>row.id===assetId)!;
+    const file=path.join(root,asset.relativePath);
+    const bytes=await readFile(file);
+    await writeFile(file,Buffer.concat([bytes,Buffer.from('changed byte content')]));
+    try {
+      expect(await visual.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:3}});
+      expect(await new GenesisVisualService(options).plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:3}});
+    } finally { await writeFile(file,bytes); }
+    expect(await new GenesisVisualService(options).plan({...capture(),edit})).toEqual(recoveredA);
+  }
+  // Missing completion evidence must stay uncertain rather than replaying the attempt.
+  const { createRepairBudgetStore } = await import('../../src/main/ipc/desktop-automation-repair-budget');
+  const store=createRepairBudgetStore(options.userData!);
+  const directory=await store.locateSkinTrial({root,projectId:before.id,shotId,layerId:body.layer.id,batchId:edit.localTrialBatch!});
+  const receiptPath=path.join(directory,'1.result');
+  const receiptBytes=await readFile(receiptPath);
+  await rm(receiptPath);
+  try {
+    expect(await new GenesisVisualService(options).plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:2}});
+    expect(await visual.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:2}});
+    if (!recoveredA.ok) throw Error('missing original candidate');
+    expect(await recoveredService.commit({...capture(),token:recoveredA.token})).toMatchObject({ok:false,uncertain:true});
+  } finally { await writeFile(receiptPath,receiptBytes); }
+  expect(await new GenesisVisualService(options).plan({...capture(),edit})).toEqual(recoveredA);
+  const probeAsset=before.assets.find(row=>row.id===rows[0]!.sourceAssetId)!;
+  const probePath=path.join(root,probeAsset.relativePath);
+  const withMissingCompletionDuringProbe=async (run:()=>Promise<void>, substitute=false)=>{
+    let removed=false;
+    const probe=vi.spyOn(windowsVolume,'queryWindowsFileAvailability').mockImplementation(async file=>{
+      if(!removed && file===probePath){
+        removed=true;
+        if(substitute) await writeFile(receiptPath,JSON.stringify({...JSON.parse(receiptBytes.toString('utf8')),candidateId:randomUUID()}));
+        else await rm(receiptPath);
+      }
+      return 'local';
+    });
+    try { await run(); expect(removed).toBe(true); }
+    finally { probe.mockRestore(); await writeFile(receiptPath,receiptBytes); }
+  };
+  // Delete the exact known completion while checking actual files, not merely
+  // before the request starts. Neither the live cache nor cold rehydration
+  // may return a stale successful candidate.
+  for(const owner of [recoveredService,new GenesisVisualService(options)]){
+    await withMissingCompletionDuringProbe(async()=>{
+      expect(await owner.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:2}});
+    });
+    expect(await owner.plan({...capture(),edit})).toEqual(recoveredA);
+    await withMissingCompletionDuringProbe(async()=>{
+      expect(await owner.plan({...capture(),edit})).toMatchObject({ok:false,uncertain:true,localTrialBudget:{limit:3,consumed:3,known:3}});
+    },true);
+    expect(await owner.plan({...capture(),edit})).toEqual(recoveredA);
+  }
+  // Adoption's initial lookup succeeds, then the completion disappears in
+  // the native importer’s final file checks. The formal project stays intact.
+  if(!recoveredA.ok)throw Error('missing recovered candidate');
+  await withMissingCompletionDuringProbe(async()=>{
+    expect(await recoveredService.commit({...capture(),token:recoveredA.token})).toMatchObject({ok:false});
+    expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+  });
+  expect(await new GenesisVisualService(options).plan({...capture(),edit})).toEqual(recoveredA);
   expect(capture().project).toEqual(before);
   expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
   if (!final.ok || !a.ok || !b.ok) throw new Error('missing candidate');
-  const result=await controller.startVisual({...capture(),token:final.token},sync,next=>visual.commit(next));
+  expect(await recoveredService.plan({...capture(),edit:{...edit,skinName:'合并',parts:rows}})).toEqual(final);
+  const result=await controller.startVisual({...capture(),token:final.token},sync,next=>recoveredService.commit(next));
   expect(result.ok).toBe(true);
   const reopened=(await projects.open(root)).project;
   const adopted=reopened.characters.find(row=>row.id===actor.id);
@@ -1148,6 +1223,13 @@ it('B50 accounts exact authorized local trials, pauses at three, and adopts only
   const retryB={...retryA,skinName:'乙',parts:[rows[1]!]};
   expect(await plan(retryA)).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
   expect(await plan(retryB)).toMatchObject({ok:true,localTrialBudget:{consumed:2,known:2}});
+  editor.editProject(project=>recordPartSourceEvidence(project,rows[0]!.operation.assetId,rows[0]!.operation.sha256,
+    {use:'project-use',decision:'restricted',basis:'测试撤回许可'}));
+  await sync();
+  expect(await new GenesisVisualService(options).plan({...capture(),edit:retryA}))
+    .toMatchObject({ok:false,localTrialVersionConflict:true,localTrialBudget:{consumed:2,known:2}});
+  expect(editor.undo()).toBe(true);
+  await sync();
   editor.editProject(project=>({...project,shots:project.shots.map(shot=>({...shot,name:'无关镜头改名'}))}));
   await sync();
   expect(await plan(retryB)).toMatchObject({ok:false,localTrialVersionConflict:true,localTrialBudget:{consumed:2,known:2}});

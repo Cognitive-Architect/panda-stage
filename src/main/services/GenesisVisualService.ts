@@ -31,7 +31,7 @@ type Options = {
   settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
 };
 type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisualPlanResponse, { ok: true }>;
-  tones?: Map<string, ImageAsset>;
+  tones?: Map<string, ImageAsset>; trialPins?: LocalPropPngPin[];
   staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset; skinImages?: ImageAsset[] };
 
 function needsFreshImageIds(edit: GenesisVisualPlanRequest['edit']) {
@@ -74,50 +74,127 @@ export class GenesisVisualService {
     return active.project;
   }
 
+  private trialIdentity(request: GenesisVisualPlanRequest, edit: Extract<GenesisVisualPlanRequest['edit'], {kind: 'skin-recolor'}>) {
+    const canonicalEdit = { ...edit, parts: [...edit.parts].sort((a,b)=>a.partId.localeCompare(b.partId)),
+      applyTo: edit.applyTo && [...edit.applyTo].sort((a,b)=>(a.shotId+a.layerId).localeCompare(b.shotId+b.layerId)) };
+    const requestFingerprint = createHash('sha256').update(stableReceiptJson({ project: request.project, edit: canonicalEdit })).digest('hex');
+    // Bind a logical trial to the batch + exact edit; the durable store must
+    // reject a changed project fingerprint rather than admit it as new work.
+    const attemptHash = createHash('sha256').update(stableReceiptJson(canonicalEdit)).digest('hex');
+    const attemptId = attemptHash.slice(0,8)+'-'+attemptHash.slice(8,12)+'-4'+attemptHash.slice(13,16)+'-8'+attemptHash.slice(17,20)+'-'+attemptHash.slice(20,32);
+    const identity = { attemptId, requestFingerprint };
+    return identity;
+  }
+
+  private async requireTrialCompletion(directory: string, identity: ReturnType<GenesisVisualService['trialIdentity']>,
+    token: string, expected?: { candidateAt?: string }) {
+    const exact = await this.trialBudget?.lookup(directory, identity);
+    if (exact?.outcome !== 'candidate' || exact.candidateId !== token ||
+        (expected && exact.candidateAt !== expected.candidateAt))
+      throw new Error('原候选结算结果待核对。');
+    return exact;
+  }
+
+  private assertTrialPinsCurrent(pins: LocalPropPngPin[]) {
+    if (!pins.every(pin => pin.stillCurrent()))
+      throw new Error('本地试装素材登记已变化，请重新核对。');
+  }
+
   private async planLocalTrial(request: GenesisVisualPlanRequest, edit: Extract<GenesisVisualPlanRequest['edit'], {kind: 'skin-recolor'}>) : Promise<GenesisVisualPlanResponse> {
     const store = this.trialBudget;
     if (!store) return { ok: false, message: '本地试装额度记录不可用。' };
     try {
-      this.assertTrialRights(this.exactTrialScope(request), edit);
-      const directory = await store.locateSkinTrial({ root: request.projectRoot, projectId: request.project.id,
+      this.exactTrialScope(request);
+      const locate = () => store.locateSkinTrial({ root: request.projectRoot, projectId: request.project.id,
         shotId: edit.shotId, layerId: edit.layerId, batchId: edit.localTrialBatch! });
-      const canonicalEdit = { ...edit, parts: [...edit.parts].sort((a,b)=>a.partId.localeCompare(b.partId)),
-        applyTo: edit.applyTo && [...edit.applyTo].sort((a,b)=>(a.shotId+a.layerId).localeCompare(b.shotId+b.layerId)) };
-      const requestFingerprint = createHash('sha256').update(stableReceiptJson({ project: request.project, edit: canonicalEdit })).digest('hex');
-      // Bind a logical trial to the batch + exact edit; the durable store must
-      // reject a changed project fingerprint rather than admit it as new work.
-      const attemptHash = createHash('sha256').update(stableReceiptJson(canonicalEdit)).digest('hex');
-      const attemptId = attemptHash.slice(0,8)+'-'+attemptHash.slice(8,12)+'-4'+attemptHash.slice(13,16)+'-8'+attemptHash.slice(17,20)+'-'+attemptHash.slice(20,32);
-      const identity = { attemptId, requestFingerprint };
+      const directory = await locate();
+      const verifyOwner = async () => {
+        if (await locate() !== directory) throw new Error('试装所属工程位置已变化。');
+        this.exactTrialScope(request);
+      };
+      const identity = this.trialIdentity(request, edit);
       const receipt = async () => { const { consumed, known } = await store.read(directory); return { limit: 3 as const, consumed, known }; };
+      const uncertain = async (error: unknown): Promise<GenesisVisualPlanResponse> => ({
+        ok: false, message: `原候选待核对，保留原额度，未再次执行：${error instanceof Error ? error.message : '素材或工程不可用'}`,
+        uncertain: true, localTrialBudget: await receipt().catch(() => undefined),
+      });
+      const finalCandidate = async (token: string, expected: { candidateAt?: string }, pins: LocalPropPngPin[]) => {
+        const budget = await receipt();
+        await verifyOwner();
+        await this.verifyTrialPins(pins);
+        // Counts alone cannot prove THIS candidate. Re-read the exact immutable
+        // completion after all long-running file/owner checks, and immediately
+        // recheck byte pins and the active snapshot before publishing success.
+        await this.requireTrialCompletion(directory, identity, token, expected);
+        this.assertTrialPinsCurrent(pins);
+        this.exactTrialScope(request);
+        return budget;
+      };
       const retained = async () : Promise<GenesisVisualPlanResponse | undefined> => {
         let existing: Awaited<ReturnType<typeof store.lookup>>;
         try { existing = await store.lookup(directory, identity); }
         catch (error) {
-          if (!(error instanceof RepairRequestIdentityConflict)) throw error;
+          if (!(error instanceof RepairRequestIdentityConflict)) return uncertain(error);
           return { ok: false, message: '该次试装对应的工程版本已变化，旧额度仍保留，未再次执行；请明确选择新的候选。', localTrialBudget: await receipt(), localTrialVersionConflict: true };
         }
         if (!existing) return undefined;
-        const live = existing.candidateId && this.plans.get(existing.candidateId);
-        // A counted but unavailable candidate is never silently rebuilt.
-        if (!live || live.request.openInstanceId !== request.openInstanceId || live.request.baseRevision !== request.baseRevision) return { ok: false, message: '该次试装已计数，候选不可恢复；未再次执行。', localTrialBudget: await receipt() };
-        this.assertTrialRights(this.exactTrialScope(request), edit);
-        for (const row of live.skinImages ?? []) await this.assertAvailable(request.projectRoot, row);
-        this.exactTrialScope(request);
-        return { ...live.result, localTrialBudget: await receipt() };
+        if (existing.outcome !== 'candidate' || !existing.candidateId)
+          return { ok: false, message: '该次试装已计数，尚无可核对的成功候选；未再次执行。',
+            localTrialBudget: await receipt(), ...(existing.outcome === 'unknown' && { uncertain: true }) };
+        const token = existing.candidateId;
+        try {
+          this.assertTrialRights(this.exactTrialScope(request), edit);
+          const live = this.plans.get(token);
+          if (live && (live.request.edit.kind !== 'skin-recolor' ||
+              this.trialIdentity(live.request, live.request.edit).requestFingerprint !== identity.requestFingerprint))
+            throw new Error('候选与已结算请求不一致。');
+          if (live && live.request.projectRoot === request.projectRoot && live.request.openInstanceId === request.openInstanceId &&
+              live.request.baseRevision === request.baseRevision) {
+            const pins = await this.pinTrialFiles(request.projectRoot, request.project, edit);
+            if (existing.candidateAt && existing.candidateAt !== live.result.project.updatedAt)
+              throw new Error('候选时间与已结算请求不一致。');
+            return { ...live.result, localTrialBudget: await finalCandidate(token, existing, pins) };
+          }
+          // A successful local slot combination is deterministic given the
+          // exact project, edit and original token. Rehydrate only that
+          // settled candidate; never reserve a slot or issue another request.
+          // Historic receipts lack a preview clock; use the original project's
+          // clock for that metadata, not a fresh candidate or asset identity.
+          const restored = await this.planUnbudgeted(request, { token, candidateAt: existing.candidateAt ?? request.project.updatedAt });
+          if (!restored.ok) throw new Error(restored.message);
+          const pins = this.plans.get(token)?.trialPins;
+          if (!pins) throw new Error('原候选暂不可用，请重新核对。');
+          return { ...restored, localTrialBudget: await finalCandidate(token, existing, pins) };
+        } catch (error) {
+          // An invalidated cached token must not remain a usable candidate.
+          this.plans.delete(token);
+          return uncertain(error);
+        }
       };
       const old = await retained();
       if (old) return old;
+      this.assertTrialRights(this.exactTrialScope(request), edit);
+      await verifyOwner();
       const reservation = await store.reserve(directory, 3, identity);
       if (!reservation) return await retained() ?? { ok: false, message: '该组本地试装额度已用尽，其他操作不受影响。', localTrialBudget: await receipt() };
       const result = await this.planUnbudgeted(request);
       if (result.ok) {
-        try { this.assertTrialRights(this.exactTrialScope(request), edit); }
+        try { this.assertTrialRights(this.exactTrialScope(request), edit); await verifyOwner(); }
         catch (error) { this.plans.delete(result.token); await store.settle(directory, reservation, { outcome: 'no-candidate' }); throw error; }
       }
       try {
-        await store.settle(directory, reservation, result.ok ? { outcome: 'candidate', candidateId: result.token } : { outcome: 'no-candidate' });
+        await store.settle(directory, reservation, result.ok ? { outcome: 'candidate', candidateId: result.token, candidateAt: result.project.updatedAt } : { outcome: 'no-candidate' });
       } catch (error) { if (result.ok) this.plans.delete(result.token); throw error; }
+      if (result.ok) {
+        try {
+          const pins = this.plans.get(result.token)?.trialPins;
+          if (!pins) throw new Error('原候选暂不可用，请重新核对。');
+          return { ...result, localTrialBudget: await finalCandidate(result.token, { candidateAt: result.project.updatedAt }, pins) };
+        } catch (error) {
+          this.plans.delete(result.token);
+          return uncertain(error);
+        }
+      }
       return { ...result, localTrialBudget: await receipt() };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : '本地试装失败。' };
@@ -130,7 +207,28 @@ export class GenesisVisualService {
     return this.planUnbudgeted(request);
   }
 
-  private async planUnbudgeted(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse> {
+  private async pinTrialFiles(root: string, project: Project, edit: Extract<GenesisVisualPlanRequest['edit'], {kind: 'skin-recolor'}>) {
+    this.assertTrialRights(project, edit);
+    const assets = new Map<string, ImageAsset>();
+    for (const { asset, operation } of resolveSkinRecolorSources(project, edit).rows) {
+      if (operation.kind !== 'replace') throw new Error('试装仅可使用本地同槽补件。');
+      const replacement = project.assets.find((row): row is ImageAsset => row.kind === 'image' && row.id === operation.assetId);
+      if (!replacement || replacement.sha256 !== operation.sha256) throw new Error('补件版本已变化。');
+      assets.set(asset.id, asset);
+      assets.set(replacement.id, replacement);
+    }
+    const pins: LocalPropPngPin[] = [];
+    for (const asset of assets.values()) await readLocalPropPng(root, asset, pin => pins.push(pin));
+    return pins;
+  }
+
+  private async verifyTrialPins(pins: LocalPropPngPin[]) {
+    if (!(await Promise.all(pins.map(pin => pin.localNow()))).every(Boolean) || !pins.every(pin => pin.stillCurrent()))
+      throw new Error('本地试装素材尚未确认在本机或登记已变化，请重新核对。');
+  }
+
+  private async planUnbudgeted(request: GenesisVisualPlanRequest,
+    recovered?: { token: string; candidateAt: string }): Promise<GenesisVisualPlanResponse> {
     const { edit } = request;
     if (!this.sessionMatches(request)) return { ok: false, message: '工程已切换，请重新预演。' };
     try {
@@ -161,7 +259,8 @@ export class GenesisVisualService {
         project = { ...project, assets: [...project.assets, created] };
         return created;
       };
-      const token = randomUUID();
+      const token = recovered?.token ?? randomUUID();
+      let trialPins: LocalPropPngPin[] | undefined;
       if (edit.kind === 'prop-external-review') {
         // Trust only the tracked editor snapshot, not rights records supplied
         // in a preview request from a renderer or automation caller.
@@ -206,13 +305,14 @@ export class GenesisVisualService {
         }
       } else if (edit.kind === 'skin-recolor') {
         const scope = resolveSkinRecolorSources(project, edit);
+        if (edit.localTrialBatch) trialPins = await this.pinTrialFiles(request.projectRoot, project, edit);
         skinImages = [];
         const sampledColors = new Map<string, string>();
         for (const { part, asset, operation } of scope.rows) {
           if (operation.kind === 'replace') {
             const replacement = existing(operation.assetId);
             if (replacement.sha256 !== operation.sha256) throw new Error('补件版本已变化。');
-            await readLocalPropPng(request.projectRoot, replacement);
+            if (!trialPins) await readLocalPropPng(request.projectRoot, replacement);
             skinImages.push(replacement);
           } else {
             const pixels = await readLocalPropPng(request.projectRoot, asset);
@@ -284,11 +384,15 @@ export class GenesisVisualService {
         ? plan.project.assets.find(item => plan.layer.source.kind === 'asset' && item.id === plan.layer.source.assetId) : undefined;
       for (const live of [asset, repair]) if (live?.kind === 'image' && !staged.some(row => row.image.id === live.id))
         await this.assertAvailable(request.projectRoot, live);
+      if (trialPins) {
+        await this.verifyTrialPins(trialPins);
+        this.exactTrialScope(request);
+      }
       if (!this.sessionMatches(request)) throw new Error('工程已切换，请重新预演。');
-      const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: plan.project,
+      const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: recovered ? { ...plan.project, updatedAt: recovered.candidateAt } : plan.project,
         ...(edit.kind === 'skin-recolor' ? { skinId: token } : {}),
         ...(plan.note ? { note: plan.note } : {}) };
-      this.plans.set(token, { request, staged, result, image, repair, original, skinImages, tones });
+      this.plans.set(token, { request, staged, result, image, repair, original, skinImages, tones, trialPins });
       for (const old of this.plans.keys()) {
         if (this.plans.size <= 6) break;
         if (old !== this.settling) this.plans.delete(old);
@@ -318,6 +422,26 @@ export class GenesisVisualService {
     if (request.projectRoot !== captured.projectRoot || request.openInstanceId !== captured.openInstanceId ||
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {
       return { ok: false, message: '工程已变更，请重新预演。' };
+    }
+    let recheckTrialCompletion: (() => Promise<unknown>) | undefined;
+    if (captured.edit.kind === 'skin-recolor' && captured.edit.localTrialBatch) {
+      try {
+        const store = this.trialBudget;
+        if (!store) throw new Error('试装额度记录不可用。');
+        const edit = captured.edit;
+        const locate = () => store.locateSkinTrial({ root: captured.projectRoot, projectId: captured.project.id,
+          shotId: edit.shotId, layerId: edit.layerId, batchId: edit.localTrialBatch! });
+        const directory = await locate();
+        const identity = this.trialIdentity(captured, edit);
+        const receipt = await this.requireTrialCompletion(directory, identity, request.token);
+        if (receipt.candidateAt && receipt.candidateAt !== result.project.updatedAt) throw new Error('候选时间与已结算请求不一致。');
+        recheckTrialCompletion = async () => {
+          if (await locate() !== directory) throw new Error('试装所属工程位置已变化。');
+          await this.requireTrialCompletion(directory, identity, request.token, receipt);
+        };
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : '试装结算记录不可用。', uncertain: true };
+      }
     }
     if (this.settling && this.settling !== request.token) return { ok: false, message: '另一项操作正在保存。' };
     this.settling = request.token;
@@ -449,7 +573,7 @@ export class GenesisVisualService {
                   return applyExpressionTone(base, scope, images).project;
                 }
                 if (captured.edit.kind === 'skin-recolor') {
-                  if (captured.edit.localTrialBatch) this.assertTrialRights(base, captured.edit);
+                  const trialPins = captured.edit.localTrialBatch ? await this.pinTrialFiles(request.projectRoot, base, captured.edit) : undefined;
                   const scope = resolveSkinRecolorSources(base, captured.edit);
                   // A replacement preserves the recorded slot/size but does not read the old pixels.
                   // Recoloring still requires its exact original; replacement bytes are checked below.
@@ -459,9 +583,15 @@ export class GenesisVisualService {
                     if (operation.reference) references.set(operation.reference.assetId, resolveSkinColorReference(base, operation.reference));
                   }
                   const images = skinImages!.map(row => mapped.get(row.id) ?? row);
-                  for (const row of skinImages!) if (!mapped.has(row.id)) await this.assertAvailable(request.projectRoot, row);
+                  if (!trialPins) for (const row of skinImages!) if (!mapped.has(row.id)) await this.assertAvailable(request.projectRoot, row);
                   // Repeat the exact bounded reference read at the existing final project-build boundary.
                   for (const reference of references.values()) await readLocalPropPng(request.projectRoot, reference);
+                  if (trialPins) {
+                    await this.verifyTrialPins(trialPins);
+                    await recheckTrialCompletion!();
+                    this.assertTrialPinsCurrent(trialPins);
+                    this.exactTrialScope(captured);
+                  }
                   return saveRecoloredSkin(base, captured.edit, result.skinId!, images).project;
                 }
                 if (captured.edit.kind === 'gap-patch') {

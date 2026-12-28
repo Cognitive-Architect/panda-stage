@@ -12,10 +12,11 @@ export class RepairRequestIdentityConflict extends Error {
 type RequestIdentity = { attemptId: string; requestFingerprint: string };
 const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopped']),
   candidateId: z.uuid().optional(),
+  candidateAt: z.iso.datetime().optional(),
   admission: z.literal('not-dispatched').optional(),
   curveFingerprint: RepairCurveFingerprintSchema.optional(),
   terminalStop: z.strictObject({ reason: z.literal('oscillation'), source: z.literal('native-repeated-motion') }).optional(),
-}).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
+}).refine(row => (!row.candidateAt || (row.outcome === 'candidate' && !!row.candidateId)) && (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
   (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)) &&
   (!row.admission || row.outcome === 'no-candidate'));
 const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: RepairDirectorStopSchema,
@@ -73,7 +74,8 @@ export function createRepairBudgetStore(userData: string) {
       if (item.requestFingerprint !== claim.requestFingerprint) throw new Error('Repair request reservation mismatch.');
       const result = await readBoundedJsonFile(done(directory, index), 512, Known, 'Local repair result');
       if (result && (result.attemptId !== item.attemptId || result.requestFingerprint !== item.requestFingerprint)) throw new Error('Repair result reservation mismatch.');
-      return { outcome: result?.outcome ?? 'unknown', candidateId: result?.candidateId, admission: result?.admission };
+      return { outcome: result?.outcome ?? 'unknown', candidateId: result?.candidateId, admission: result?.admission,
+        candidateAt: result?.candidateAt };
     }
     return { outcome: 'unknown' as const };
   }
