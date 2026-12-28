@@ -185,6 +185,10 @@ export async function searchDesktopLibrary(
     [command.search, command.extensions, command.offset, command.limit].some(value => value !== undefined))) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Use unique query IDs and put search options inside each query.' };
   }
+  const refresh = command.refreshSubtree;
+  if (refresh !== undefined && (command.roots.length !== 1 || command.file)) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Refresh a directory within one library root without a file filter.' };
+  }
   const deep = command.scope === 'fla-library';
   const sceneScope = command.scope === 'fla-scenes';
   const stage = deep || sceneScope || command.scope === 'fla-stage';
@@ -377,9 +381,20 @@ export async function searchDesktopLibrary(
   }> {
     let listing;
     try {
-      listing = await directoryIndex.read(root, directory);
+      listing = await directoryIndex.read(root, directory, refresh !== undefined);
     } catch {
       report({ root, relativePath: prefix, code: 'ENTRY_UNAVAILABLE' });
+      return;
+    }
+    // Re-read the ancestors too: a newly synced folder can be missing from a parent hint.
+    if (refresh && refresh !== '.' && (!prefix || refresh.startsWith(prefix + '/'))) {
+      const child = refresh.slice(prefix ? prefix.length + 1 : 0).split('/', 1)[0]!;
+      const next = prefix ? prefix + '/' + child : child;
+      if (!listing.some(row => row.directory && row.name === child)) {
+        report({ root, relativePath: next, code: 'ENTRY_UNAVAILABLE' });
+        return;
+      }
+      yield* entries(root, path.join(directory, child), next);
       return;
     }
     const rows = prepareSearchEntries(listing, prefix);

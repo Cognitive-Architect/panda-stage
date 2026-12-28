@@ -187,6 +187,50 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
   }
 });
 
+it('refreshes a synced subtree through stale parent hints without walking sibling folders', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-refresh-'));
+  const root = path.join(await realpath(dir), 'library');
+  const child = path.join(root, '分镜', '第一集');
+  const other = path.join(root, '别处');
+  const seed = createDesktopLibraryDirectoryIndex(dir);
+  const live = createDesktopLibraryDirectoryIndex(dir);
+  const signal = new AbortController().signal;
+  const query = { name: 'library.search' as const, roots: [root] };
+  try {
+    await mkdir(child, { recursive: true });
+    await mkdir(other);
+    await writeFile(path.join(child, '到货.png'), 'available');
+    await writeFile(path.join(other, '无关.png'), 'elsewhere');
+    await searchDesktopLibrary(query, signal, seed);
+    await seed.flush();
+    seed.close();
+    // Simulate a sync provider preserving directory timestamps while the app was closed.
+    const file = path.join(dir, 'desktop-library-index-v1.json');
+    const stale = JSON.parse(await readFile(file, 'utf8'));
+    for (const listing of stale.listings) listing.rows = [];
+    await writeFile(file, JSON.stringify(stale));
+    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [] } });
+    const read = vi.spyOn(live, 'read');
+    const request = { ...query, refreshSubtree: '分镜/第一集' };
+    expect(DesktopLibraryCommandSchema.safeParse(request).success).toBe(true);
+    const hit = { relativePath: '分镜/第一集/到货.png', root };
+    expect(await searchDesktopLibrary(request, signal, live)).toMatchObject({ data: { candidates: [hit] } });
+    expect(read.mock.calls.map(call => call[1])).toEqual([root, path.dirname(child), child]);
+    expect(await searchDesktopLibrary(query, signal, live)).toMatchObject({ data: { candidates: [hit] } });
+    expect(await searchDesktopLibrary({ ...request, refreshSubtree: '.' }, signal, live))
+      .toMatchObject({ data: { candidates: expect.arrayContaining([expect.objectContaining(hit), expect.objectContaining({ relativePath: '别处/无关.png', root })]) } });
+    for (const refreshSubtree of ['', '..', 'a/../b', '/abs', 'C:/dir', 'a//b', 'a\\b']) {
+      expect(DesktopLibraryCommandSchema.safeParse({ ...query, refreshSubtree }).success).toBe(false);
+    }
+    for (const extra of [{ file: 'a.fla', scope: 'fla-stage' as const }, { roots: [root, other] }]) {
+      expect(await searchDesktopLibrary({ ...request, ...extra }, signal, live)).toMatchObject({ code: 'INVALID_REQUEST' });
+    }
+  } finally {
+    live.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('reuses the authorized library index across Main sessions and rebuilds stale or invalid hints', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-library-index-'));
   const userData = path.join(dir, 'app data');

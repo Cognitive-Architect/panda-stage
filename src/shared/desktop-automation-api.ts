@@ -2116,6 +2116,8 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     limit: z.int().positive().max(50).optional(),
   }).refine(c => !!c.text || c.references?.some(r => !r.avoid), 'Provide a description or a positive reference.'),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    refreshSubtree: z.string().min(1).max(32_767).refine(value => value === '.' ||
+      value.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:\0]/u.test(part))).optional(),
     scope: z.enum(['fla-stage', 'fla-library', 'fla-scenes', 'image-sequences', 'media']).optional(), file: z.string().min(1).max(32_767).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
     search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),

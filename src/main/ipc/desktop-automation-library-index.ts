@@ -184,7 +184,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     }
   }
 
-  async function read(root: string, directory: string): Promise<readonly Row[]> {
+  async function read(root: string, directory: string, refresh = false): Promise<readonly Row[]> {
     await (loaded ??= load());
     const before = await lstat(directory, { bigint: true });
     if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
@@ -197,19 +197,19 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
     const watchRecord = ensureWatch(key, directory);
     const generation = watchRecord?.generation;
     const cached = listings.get(key);
-    if (cached?.version === version && isFresh(cached)) {
+    if (!refresh && cached?.version === version && isFresh(cached)) {
       keep(cached);
       return cached.rows;
     }
     if (listings.delete(key)) changed = true;
     const pendingKey = key + ':' + version + ':' + (generation ?? 0);
     const previous = pending.get(pendingKey);
-    if (previous) return previous;
+    if (previous && !refresh) return previous;
     const listing = readLive();
-    if (pending.size >= MAX_SHARED_LISTINGS) return listing;
+    if (!previous && pending.size >= MAX_SHARED_LISTINGS) return listing;
     pending.set(pendingKey, listing);
     try { return await listing; }
-    finally { pending.delete(pendingKey); }
+    finally { if (pending.get(pendingKey) === listing) pending.delete(pendingKey); }
 
     async function readLive(): Promise<readonly Row[]> {
       const entries = await readdir(canonical, { withFileTypes: true });
@@ -220,6 +220,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string) {
       if (entries.length <= MAX_INDEX_DIRECTORY_ENTRIES &&
           rows.every(row => row.name.length <= 1024 && isContainedName(row.name)) &&
           selectedSourceVersion(await lstat(directory, { bigint: true })) === version && !stopped &&
+          pending.get(pendingKey) === listing &&
           (!watchRecord || (watched.get(key) === watchRecord && watchRecord.generation === generation))) {
         keep({ key, version, indexedAtMs: Date.now(), rows });
         changed = true;
