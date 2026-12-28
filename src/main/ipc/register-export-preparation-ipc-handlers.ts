@@ -24,6 +24,10 @@ interface ExportPreparationIpcDependencies {
     idle: Pick<IdleRenderService, 'command' | 'setForeground'>;
     exporter: Pick<ExportService, 'manageExportCache' | 'setDrawingMode'>;
   };
+  arsenalForeground?: {
+    getCurrentProjectSnapshot: ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
+    setForeground: IdleRenderService['setForeground'];
+  };
   queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'> & Partial<Pick<ExportQueue, 'provenance' | 'submitMany'>>;
   chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
   reveal?: (output: string) => void;
@@ -40,27 +44,31 @@ export function registerExportPreparationIpcHandlers(
 ): () => void {
   const ipc = createIpcRegistrar();
   ipc.handle(exportPreparationInvoke.resources, async (event, raw: unknown) => {
-    const { resources } = dependencies;
+    const { resources, arsenalForeground } = dependencies;
     const contract = exportPreparationInvoke.resources;
     assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
     const request = contract.request.parse(raw);
     const error = (problem: 'STALE' | 'BUSY' | 'UNAVAILABLE') => contract.response.parse({ kind: 'error', problem });
-    if (!resources) return error('UNAVAILABLE');
+    if (!resources && !(request.operation === 'foreground' && arsenalForeground)) return error('UNAVAILABLE');
     try {
       // Like cancellation, this belongs to the frozen job, even after an
       // edit or a project switch. It cannot alter the open project.
-      if (request.operation === 'drawing') return contract.response.parse({
+      if (request.operation === 'drawing') return resources ? contract.response.parse({
         kind: 'drawing', accepted: resources.exporter.setDrawingMode(request.jobId, request.mode),
-      });
+      }) : error('UNAVAILABLE');
       const { projectRoot: root, projectId, openInstanceId: instanceId } = request.context;
-      const current = resources.getCurrentProjectSnapshot(root);
+      const getSnapshot = resources?.getCurrentProjectSnapshot ?? arsenalForeground?.getCurrentProjectSnapshot;
+      if (!getSnapshot) return error('UNAVAILABLE');
+      const current = getSnapshot(root);
       if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId) return error('STALE');
       // Playback is an advisory hold on the same open instance, not a
       // revision-dependent edit. An edit while playing must not lose the hold.
       if (request.operation === 'foreground') {
-        resources.idle.setForeground({ root, projectId, instanceId }, request.active);
+        resources?.idle.setForeground({ root, projectId, instanceId }, request.active);
+        arsenalForeground?.setForeground({ root, projectId, instanceId }, request.active);
         return contract.response.parse({ kind: 'foreground', accepted: true });
       }
+      if (!resources) return error('UNAVAILABLE');
       const { revision } = request.context;
       if (current.revision !== revision) return error('STALE');
       if (request.operation === 'idle') {

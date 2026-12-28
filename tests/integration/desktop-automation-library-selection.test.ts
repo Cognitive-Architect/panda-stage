@@ -15,6 +15,7 @@ import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-seque
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
+import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import * as windowsVolume from '../../src/main/services/windows-volume';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
@@ -321,6 +322,7 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
     const run = await desktopAutomationSocket(path.join(dir, descriptor));
     return { service, jobs, shelf, close, run, descriptor: path.join(dir, descriptor) };
   };
+  const foreground = new ArsenalForegroundActivity();
   let watcher: ReturnType<typeof spawn> | undefined;
   let session: Awaited<ReturnType<typeof open>> | undefined;
   let release!: () => void, releaseUrgent!: () => void, releaseRetain!: () => void;
@@ -362,7 +364,13 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
     await queue({ type: 'submit', batchId: B, retain: true, candidates: [urgent] });
     await queue({ type: 'move', batchId: B, beforeId: A });
     expect((await queue({ type: 'status' })).data.batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([B, A]);
-    session.jobs.setQueueForegroundBlocked(true);
+    // Bind the same Main foreground bridge as the installed application.
+    // Separate playback and export preparation holds must not release each other.
+    foreground.connect(blocked => session!.jobs.setQueueForegroundBlocked(blocked));
+    foreground.setWindowOpen(true);
+    const editor = { root: 'D:/foreground-project', projectId: randomUUID(), instanceId: 1 };
+    foreground.setPlayback(editor, true);
+    const releasePreparation = foreground.holdExportPreparation();
     release();
     const drained = await vi.waitFor(async () => {
       const result = await status(A);
@@ -380,10 +388,13 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
     expect(await readLine()).toMatchObject({ id: watchId, result: { data: { watching: watchId } } });
     expect(await readLine()).toMatchObject({ id: watchId, event: 'receipt', state: 'progress',
       result: { data: { status: 'foreground-paused' } } });
-    session.jobs.setQueueForegroundBlocked(false);
+    foreground.setPlayback(editor, false);
+    expect(await status(B)).toMatchObject({ status: 'foreground-paused', completed: 0, pending: 1 });
+    expect(checking).toHaveBeenCalledTimes(2);
+    releasePreparation();
     // Both batches are still enabled: the actual next native parser must
     // belong to moved batch B, rather than slow A's remaining candidate.
-    await vi.waitFor(() => expect(checking).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(checking).toHaveBeenCalledTimes(3), { timeout: 10_000 });
     expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
     expect(await status(A)).toMatchObject({ status: 'queued', completed: 2, pending: 1 });
     const cancelled = (await queue({ type: 'cancel', batchId: A })).data.batch;
@@ -417,6 +428,7 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
       expect(probe).not.toHaveBeenCalled();
     } finally { probe.mockRestore(); }
     await session.shelf.setAgentPreview(materials, true);
+    foreground.stop();
     session.close(); session = await open();
     const freshChecking = vi.spyOn(session.service, 'inspectSource');
     expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2 });
@@ -508,7 +520,7 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
       items: [{ shelfId: lostId, continuation: 'retained' }] }), { timeout: 10_000 });
     expect(afterCrash).toHaveBeenCalledTimes(2);
   } finally {
-    release(); releaseUrgent(); releaseRetain(); watcher?.kill(); session?.close();
+    foreground.stop(); release(); releaseUrgent(); releaseRetain(); watcher?.kill(); session?.close();
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);

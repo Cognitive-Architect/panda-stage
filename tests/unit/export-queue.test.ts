@@ -62,9 +62,10 @@ function queueHarness() {
   };
   const exporter = { getJob: () => stats || phase ? { exportStats: stats, status: 'running', phase, totalFrames: 72, completedFrames: phase ? 24 : 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: (input: FrozenExportInput) => startFormalExport(input),
     interruptIdle: async () => undefined, cancelJob: () => { if (canCancel) process?.cancel(); return canCancel; } };
-  const make = () => new ExportQueue(store, exporter, () => busy);
+  const activity = vi.fn();
+  const make = () => new ExportQueue(store, exporter, () => busy, undefined, undefined, undefined, undefined, undefined, activity);
   let queue = make();
-  return { store, started, errors, snapshot, setStats: (value: ExportJobRecord['exportStats']) => { stats = value; }, setBusy: (value: boolean) => { busy = value; },
+  return { store, started, errors, snapshot, activity, setStats: (value: ExportJobRecord['exportStats']) => { stats = value; }, setBusy: (value: boolean) => { busy = value; },
     setPhase: (value: ExportJobRecord['phase']) => {
       phase = value;
       if (value === 'rendering') void beforeFrame?.();
@@ -470,4 +471,21 @@ it('protects a labelled delivery against a distinct unlabelled job and vice vers
   expect(deliveries.map(row => row.ok)).toEqual([true, true, false, false, true]);
   await tick();
   expect((await q.page()).items).toHaveLength(3);
+});
+
+it('holds Arsenal dispatch while the actual delivery owner acquires and finishes a native job', async () => {
+  const q = queueHarness();
+  const request = order();
+  const resume = q.holdAcquire(request.jobId);
+  await q.submit(request);
+  await tick();
+  expect(q.started).toEqual([]);
+  expect(q.activity.mock.calls).toEqual([[true]]);
+  resume();
+  await tick();
+  expect(q.started).toEqual([request.jobId]);
+  expect(q.activity.mock.calls).toEqual([[true]]);
+  q.finish();
+  await tick();
+  expect(q.activity.mock.calls).toEqual([[true], [false]]);
 });

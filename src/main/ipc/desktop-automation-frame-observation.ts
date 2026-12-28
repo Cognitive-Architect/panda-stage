@@ -940,7 +940,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   beginBoundedRendererReuse?: () => (() => void) & { touch?(): void },
   readReferenceImage?: AssetCanvasImageService['readFromValidatedProject'],
   readVisualEpoch?: () => string | undefined,
-  getIdentity: (root: string) => SnapshotIdentity | null = getSnapshot) {
+  getIdentity: (root: string) => SnapshotIdentity | null = getSnapshot,
+  onCaptureActivity?: (active: boolean) => void) {
   const mediaReader = new MainProjectAssetReader();
   const jobs = new Map<string, Job>();
   const batches = new Map<string, Batch>();
@@ -1009,12 +1010,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const [owner, entry] = selected;
     waiting.delete(owner);
     rendering = true;
+    onCaptureActivity?.(true);
     const execute = async () => {
       try { await entry.start(); }
       finally {
         rendering = false;
         entry.resolve();
         drainRenderQueue();
+        if (!rendering) onCaptureActivity?.(false);
       }
     };
     void execute().catch(error => {

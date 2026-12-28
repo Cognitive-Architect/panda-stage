@@ -122,6 +122,7 @@ import { deliveryProcessor, derivativeExtension } from './services/delivery-proc
 import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
 import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
+import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from './services/ArsenalForegroundActivity';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
 
@@ -140,6 +141,11 @@ let exportPreparationService: ExportPreparationService | null = null;
 let productionQueue: ExportQueue | undefined;
 let releaseQueueProfile: (() => void) | undefined;
 let idleRendering: IdleRenderService | undefined;
+const arsenalForeground = new ArsenalForegroundActivity();
+function recordForegroundInteraction() {
+  idleRendering?.activity();
+  arsenalForeground.activity();
+}
 let exportFileSystem: FileSystemService | null = null;
 const formalOutputNameSeries = new FormalOutputNameSeriesService();
 let removeIpcHandlers: (() => void) | null = null;
@@ -263,13 +269,8 @@ async function createApplicationWindows(): Promise<void> {
   });
   mainWindow = window;
   flaSnapshotWindowManager.setEditorOpen(true);
-  window.webContents.on('before-input-event', () => idleRendering?.activity());
-  window.webContents.on('before-mouse-event', (_event, input) => {
-    if (input.type !== 'mouseMove' || input.modifiers?.some(modifier =>
-      modifier === 'leftbuttondown' || modifier === 'middlebuttondown' || modifier === 'rightbuttondown')) idleRendering?.activity();
-  });
-  window.webContents.on('media-started-playing', () => idleRendering?.activity());
-  window.webContents.on('render-process-gone', () => idleRendering?.stop());
+  bindArsenalForegroundWindowActivity(window.webContents, () => mainWindow === window,
+    arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
@@ -337,6 +338,7 @@ async function createApplicationWindows(): Promise<void> {
     if (mainWindow === window) {
       mainWindow = null;
       flaSnapshotWindowManager.setEditorOpen(false);
+      arsenalForeground.setWindowOpen(false);
       idleRendering?.stop();
       disposeProjectVideoResources();
     }
@@ -414,8 +416,10 @@ async function initialize(): Promise<void> {
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
     visualReuse.readVisualEpoch,
     projectRoot => autosaveService?.getProjectSnapshotIdentity(projectRoot) ?? null,
+    active => arsenalForeground.setCaptureActive(active),
   );
   exportService.subscribe((update) => {
+    arsenalForeground.exportChanged(update.jobId, update.status);
     const window = mainWindow;
     if (window && !window.isDestroyed()) {
       window.webContents.send(IPC_CHANNELS.EXPORT_JOB_UPDATE, update);
@@ -427,17 +431,18 @@ async function initialize(): Promise<void> {
     if (!preparation || !exportService) {
       throw new Error('Formal export is unavailable.');
     }
-    idleRendering?.activity();
+    recordForegroundInteraction();
+    const releasePreparationHold = arsenalForeground.holdExportPreparation();
     const input = await preparation.acquireCandidateForExport(
       request.snapshotId,
       request.reuseSnapshot,
-    );
+    ).catch(error => { releasePreparationHold(); throw error; });
     let handle;
     try {
       if (frameObservationJobs?.hasActiveCapture()) {
         throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
       }
-      idleRendering?.activity();
+      recordForegroundInteraction();
       await exportService.interruptIdle();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
@@ -452,7 +457,7 @@ async function initialize(): Promise<void> {
         console.error('Export snapshot release failed.', cleanupError);
       }
       throw error;
-    }
+    } finally { releasePreparationHold(); }
     const finalizeCandidate = async () => {
       try {
         await preparation.finalizeCandidateExport(request.snapshotId);
@@ -536,8 +541,10 @@ async function initialize(): Promise<void> {
   const projectOperationCoordinator = new ProjectOperationCoordinator();
   autosaveService = new AutosaveService({
     recoveryService,
-    onSnapshotChange: (root, projectId, instanceId, revision) =>
-      idleRendering?.changed(root, projectId, instanceId, revision),
+    onSnapshotChange: (root, projectId, instanceId, revision) => {
+      idleRendering?.changed(root, projectId, instanceId, revision);
+      arsenalForeground.projectChanged(root, projectId, instanceId);
+    },
     coordinator: projectOperationCoordinator,
     onError: (error) => {
       const window = mainWindow;
@@ -639,6 +646,8 @@ async function initialize(): Promise<void> {
     },
     onProjectContextChanged: () => {
       idleRendering?.stop();
+      arsenalForeground.activity();
+      arsenalForeground.invalidatePlayback();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
@@ -698,8 +707,9 @@ async function initialize(): Promise<void> {
     const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
-      output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
-      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter));
+      output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
+      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
+      active => arsenalForeground.setDeliveryQueueActive(active));
     await queue.open();
     productionQueue = queue;
     seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
@@ -715,6 +725,8 @@ async function initialize(): Promise<void> {
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
+      arsenalForeground: { getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
+        setForeground: (identity, active) => arsenalForeground.setPlayback(identity, active) },
       resources: idleRendering ? {
         getCurrentProjectSnapshot: preparationOptions.getCurrentProjectSnapshot,
         idle: idleRendering, exporter: exportService,
@@ -807,6 +819,8 @@ async function initialize(): Promise<void> {
     coordinator: projectOperationCoordinator,
     onProjectContextChanged: () => {
       idleRendering?.stop();
+      arsenalForeground.activity();
+      arsenalForeground.invalidatePlayback();
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();
     },
@@ -1383,6 +1397,7 @@ async function initialize(): Promise<void> {
       store: flaFrameSequenceService,
       render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
     } : undefined, flaEmbeddedVideoService ?? undefined);
+  arsenalForeground.connect(blocked => libraryInspection.setQueueForegroundBlocked(blocked));
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
       (root, usage) => usage === 'compare' ? borrowForComparison(root) : preparationOptions.getCurrentProjectSnapshot(root),
@@ -1477,6 +1492,7 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  arsenalForeground.stop();
   productionQueue?.close();
   productionQueue = undefined;
   releaseQueueProfile?.();

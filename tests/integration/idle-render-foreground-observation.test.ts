@@ -80,10 +80,11 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
   const observer = new ExportService(renderer, fs);
   let requestingTurn!: () => void;
   const turnRequested = new Promise<void>(resolve => { requestingTurn = resolve; });
+  const captureActivity = vi.fn();
   const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), (signal, priority) => {
     requestingTurn();
     return background.acquireForegroundRenderer(signal, priority);
-  });
+  }, undefined, undefined, undefined, undefined, captureActivity);
   const idle = new IdleRenderService(idleRenderer({ getCurrentProjectSnapshot: getSnapshot }, background), () => true, getSnapshot);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 4 };
@@ -116,8 +117,10 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
       samples: { kind: 'times', timesMs: [0, 42] }, output: { width: 2, height: 2 } });
     expect(accepted.data).toMatchObject({ status: 'running' });
     await turnRequested;
+    expect(captureActivity.mock.calls).toEqual([[true]]);
     openGate();
     await observation.whenSettled(jobId);
+    await vi.waitFor(() => expect(captureActivity.mock.calls).toEqual([[true], [false]]));
     const observed = (await run('job.status', { jobId })).data;
     expect(observed).toMatchObject({ status: 'completed' });
     expect(decodeRgbaPng(await readFile(observed.frames[0].path)).data[0]).toBe(143);
