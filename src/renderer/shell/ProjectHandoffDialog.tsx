@@ -4,6 +4,8 @@ import type { DesktopProjectHandoffWorkbenchRequest, PortableProjectHandoffActio
 import { PortableCreativeKnowledgeSchema, type PortableCreativeKnowledge } from '../../shared/project-api';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { Button } from '../ui';
+import type { ArsenalNote } from '../../domain/models/arsenalNote';
+import { categories, repairOutcomes, noteAuthor } from '../features/assets/arsenalNoteLabels';
 import { isTopmostModalElement, trapDialogTabKey } from '../ui/dialogFocus';
 
 type SealCommand = Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'seal' }>['command'];
@@ -15,7 +17,7 @@ type ReceivePending = {
 };
 type ClaimPending = { command: Extract<PortableProjectHandoffAction, { kind: 'claim-unit' }>; operationId: string };
 export type ProjectHandoffRecovery = { claimPending?: ClaimPending; sealCommand?: SealCommand; sealReceipt?: z.infer<typeof sealReceiptSchema>; receivePending?: ReceivePending };
-type CopySource = { name: string; projectId: string; instanceId: number; revision: number; dirty: boolean };
+type CopySource = { name: string; projectId: string; instanceId: number; revision: number; dirty: boolean; notes: readonly ArsenalNote[]; shots: readonly { id: string; name: string }[] };
 const sha = z.hash('sha256');
 const identity = z.object({ originProjectId: z.uuid(), sealedProjectId: z.uuid(), sha256: sha });
 const manifestPage = z.object({
@@ -94,6 +96,9 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   const [sourceOperation, setSourceOperation] = useState('');
   const [authorizedSource, setAuthorizedSource] = useState<string>();
   const sourceKey = source ? JSON.stringify([source.projectId, source.instanceId, source.revision, source.dirty]) : '';
+  const [noteSelection, setNoteSelection] = useState<{ source: string; ids: string[] }>();
+  const selectedNoteIds = noteSelection && noteSelection.source === sourceKey ? noteSelection.ids : [];
+  const shotNames = new Map(source?.shots.map(shot => [shot.id, shot.name] as const));
   const sealAuthorized = !!sourceKey && authorizedSource === sourceKey;
   const setSealAuthorized = (authorized: boolean) => setAuthorizedSource(authorized ? sourceKey : undefined);
   const [sealCommand, updateSealCommand] = useState(recovery.sealCommand);
@@ -190,7 +195,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
       const session = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.int().nonnegative() }).parse(queried.data.session);
       if (session.projectId !== source.projectId || session.instanceId !== source.instanceId) throw Error('当前工程已变更，请重新选择。');
       const command: SealCommand = { name: 'project.save-as', session, expectedRevision: source.revision,
-        jobId: crypto.randomUUID(), parentDirectory: directory.trim(), projectName: name.trim(), sealPackage: true,
+        jobId: crypto.randomUUID(), parentDirectory: directory.trim(), projectName: name.trim(), sealPackage: true, handoffNoteIds: selectedNoteIds,
         ...(split && { splitManifest: true }), ...(sourceOperation.trim() && { sourceOperationId: sourceOperation.trim() }) };
       setSealCommand(command); setSealReceipt(undefined); setSealAuthorized(false);
       // A lost IPC reply is not proof of a failed write. Keep the exact request for status-only lookup.
@@ -351,6 +356,23 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
           <label><input type="checkbox" checked={split} onChange={e => { setSplit(e.target.checked); setSealAuthorized(false); }} />分离素材清单（接收后另补素材）</label>
           <label className="new-project-field">已停止、明确授权的生产操作 ID（选填）
             <input value={sourceOperation} onChange={e => { setSourceOperation(e.target.value); setSealAuthorized(false); }} /></label>
+          {!!source?.notes.length && <details>
+            <summary>交接场记（已选 {selectedNoteIds.length} / {source.notes.length}）</summary>
+            <p>仅带明确选中的场记及其完整修复历史；未选记录留在原工程。</p>
+            <ul>{source.notes.map(note => <li key={note.id}>
+              <label><input type="checkbox" checked={selectedNoteIds.includes(note.id)} disabled={!selectedNoteIds.includes(note.id) && selectedNoteIds.length >= 4096} onChange={event => {
+                setNoteSelection({ source: sourceKey, ids: event.target.checked ? [...selectedNoteIds, note.id] : selectedNoteIds.filter(id => id !== note.id) });
+                setSealAuthorized(false);
+              }} />{note.text} · {shotNames.get(note.version.shotId) ?? '镜头不可用'} · {note.timeMs} ms · {categories[note.category]} · {noteAuthor(note.source)}</label>
+              {note.repairHistory?.length ? <ul>{note.repairHistory.map(attempt => <li key={attempt.id}>
+                <strong>{repairOutcomes[attempt.outcome]} · {noteAuthor(attempt.source)}</strong>
+                <p>原问题：{attempt.problem} · 修法：{attempt.solution}</p>
+                {attempt.nativeRework && <p>{attempt.judgment
+                  ? '后续判断：' + repairOutcomes[attempt.judgment.outcome] + ' · ' + noteAuthor(attempt.judgment.source) + (attempt.judgment.comment ? ' · ' + attempt.judgment.comment : '')
+                  : '尚未记录后续判断'}</p>}
+              </li>)}</ul> : null}
+            </li>)}</ul>
+          </details>}
           <label><input type="checkbox" checked={sealAuthorized} onChange={e => setSealAuthorized(e.target.checked)} />我确认有权在所选目录封存本工程及其素材。</label>
           <Button type="button" disabled={!sealAuthorized || !directory.trim() || !name.trim() || (!!sourceOperation.trim() && !z.uuid().safeParse(sourceOperation.trim()).success)}
             onClick={() => void seal()}>封存独立副本</Button>

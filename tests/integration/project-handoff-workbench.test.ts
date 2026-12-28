@@ -12,6 +12,7 @@ import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
+import { captureShotInputs } from '../../src/domain/services/ShotFinalService';
 import { ProjectHandoffDialog, type ProjectHandoffRecovery } from '../../src/renderer/shell/ProjectHandoffDialog';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
@@ -36,8 +37,26 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
   await mkdir(path.join(created.projectRoot, 'assets'), { recursive: true });
   for (const [i, asset] of assets.entries()) await writeFile(path.join(created.projectRoot, asset.relativePath), media[i]!);
   const blank = new ShotService().create(ProjectSchema.parse({ ...created.project, assets }), { name: '续镜', durationMs: 1000 });
-  const withNote = editArsenalNote(blank, blank.shots[0]!.id, { kind: 'add', category: 'next', text: '内部场记', timeMs: 0 }, 'director').project;
-  const saved = await projects.save(created.projectRoot, withNote);
+  const withNote = editArsenalNote(blank, blank.shots[0]!.id, { kind: 'add', category: 'repair', text: '获准场记', timeMs: 0 }, 'director');
+  const withPrivate = editArsenalNote(withNote.project, blank.shots[0]!.id, { kind: 'add', category: 'repair', text: '内部场记，不交接', timeMs: 0 }, 'director');
+  // Retain synthetic persisted repair receipts, not a claim that the animation was replayed.
+  // The exact after version matches the actual shot; the older shot had another name.
+  const earlier = ProjectSchema.parse({ ...withPrivate.project, shots: withPrivate.project.shots.map(shot => ({ ...shot, name: '修前镜头' })) });
+  const before = captureShotInputs(earlier, earlier.shots[0]!);
+  const withHistory = ProjectSchema.parse({ ...withPrivate.project, arsenalNotes: withPrivate.project.arsenalNotes!.map(note => {
+    const allowed = note.id === withNote.value;
+    return { ...note, repairHistory: [{
+      id: randomUUID(), source: 'agent', problem: allowed ? '获准历史问题' : '不交接历史问题',
+      solution: allowed ? '获准历史修法' : '不交接历史修法', outcome: 'unverified',
+      noteVersionAtAttempt: before, before, after: note.version,
+      nativeRework: { kind: 'source-cue-retime', markId: randomUUID(), cueId: randomUUID(), layerId: randomUUID(),
+        fromMs: 0, toMs: 42, deltaFrames: 1, fps: withPrivate.project.fps, pictureEvidence: 'locator-only' },
+      judgment: { source: 'director', outcome: allowed ? 'director-confirmed' : 'not-improved',
+        comment: allowed ? '获准复核理由' : '私人复核理由，不交接' },
+    }] };
+  }) });
+  const saved = await projects.save(created.projectRoot, withHistory);
+  const publicNotes = saved.project.arsenalNotes!.filter(note => note.id === withNote.value);
   const baseline = await readFile(path.join(saved.projectRoot, 'project.json'));
   const operationId = randomUUID();
   const plan = ProductionScriptSchema.parse({ units: [
@@ -100,7 +119,7 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
   const recovery: ProjectHandoffRecovery = {};
   const close = () => root.render(null);
   const open = () => root.render(createElement(ProjectHandoffDialog, { recovery, source: {
-    name: 'Origin', projectId: saved.project.id, instanceId: 7, revision: 3, dirty: false,
+    name: 'Origin', projectId: saved.project.id, instanceId: 7, revision: 3, dirty: false, notes: saved.project.arsenalNotes ?? [], shots: saved.project.shots,
   }, onClose: close }));
   try {
     await act(async () => open());
@@ -108,11 +127,25 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     await type('独立工程存放目录', sourceParent);
     await type('新工程名称', 'Sealed');
     await tick('分离素材清单');
-    await type('生产操作 ID', operationId); await tick('我确认有权');
+    await type('生产操作 ID', operationId);
+    expect(host.textContent).toContain('获准场记');
+    expect(host.textContent).toContain('内部场记，不交接');
+    expect(host.textContent).toContain('获准历史问题');
+    expect(host.textContent).toContain('获准历史修法');
+    expect(host.textContent).toContain('未验证 · Agent');
+    expect(host.textContent).toContain('后续判断：导演确认改善 · 导演 · 获准复核理由');
+    expect(host.textContent).toContain('后续判断：没有改善 · 导演 · 私人复核理由，不交接');
+    expect(field('获准场记').checked).toBe(false);
+    expect(field('内部场记，不交接').checked).toBe(false);
+    await tick('我确认有权');
+    await tick('获准场记');
+    expect(button('封存独立副本').disabled).toBe(true);
+    await tick('我确认有权');
     expect(button('封存独立副本').disabled).toBe(false);
     await click('封存独立副本');
     await wait('原作业');
     const command = (handoff.mock.calls.find(([request]) => request.kind === 'seal')![0] as Extract<DesktopProjectHandoffWorkbenchRequest, { kind: 'seal' }>).command;
+    expect(command.handoffNoteIds).toEqual([withNote.value]);
     await jobs.whenCopySettled(command.jobId);
     handoff.mockRejectedValueOnce(Error('暂时无法读取原作业'));
     await click('查询原封存作业');
@@ -126,7 +159,17 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     await wait('已封存独立副本');
     expect(handoff.mock.calls.filter(([request]) => request.kind === 'seal')).toHaveLength(1);
     const packagePath = path.join(sourceParent, 'Sealed.pandastage', 'portable-project-seal.json');
-    const digest = hash(await readFile(packagePath));
+    const packageBytes = await readFile(packagePath);
+    const digest = hash(packageBytes);
+    const sealedProject = await projects.openReadOnly(path.dirname(packagePath));
+    const packedProject = Buffer.from(JSON.parse(packageBytes.toString('utf8')).entries[0].bytesBase64, 'base64').toString('utf8');
+    expect(sealedProject.project.arsenalNotes).toEqual(publicNotes);
+    expect(packedProject).toContain('获准场记');
+    expect(JSON.parse(packedProject).arsenalNotes).toEqual(publicNotes);
+    expect(packedProject).not.toContain('内部场记，不交接');
+    expect(packedProject).not.toContain('不交接历史问题');
+    expect(packedProject).not.toContain('不交接历史修法');
+    expect(packedProject).not.toContain('私人复核理由，不交接');
     expect(await transport({ kind: 'seal-status', command: { ...command, projectName: 'Different' } })).toMatchObject({ ok: false });
     expect(await readdir(sourceParent)).not.toContain('Different.pandastage');
     await click('接收 / 补件');
@@ -172,6 +215,7 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     const receivedRoot = path.join(targetParent, 'Received.pandastage');
     const received = await projects.openReadOnly(receivedRoot);
     expect(received.project.id).not.toBe(saved.project.id);
+    expect(received.project.arsenalNotes).toEqual(publicNotes);
     expect(host.textContent).toContain('缺失（仅此依赖待补证）');
     expect(host.textContent).toContain('本地明确受阻素材：' + assets[0]!.id);
     expect(host.textContent).toContain('现有场记输入匹配 1');

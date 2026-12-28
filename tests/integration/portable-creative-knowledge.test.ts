@@ -135,3 +135,31 @@ it('inspects carried creative records and separate shelf/grant boundaries in an 
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+it('preserves ordinary copy notes, but an explicit empty or stale handoff selection cannot leak unselected notes', async () => {
+  const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'private-note-handoff-')));
+  try {
+    const projects = new ProjectService();
+    const origin = await projects.create(path.join(parent, 'Origin.pandastage'), { name: '原工程' });
+    const blank = new ShotService().create(origin.project, { name: '续拍', durationMs: 1000 });
+    const withPrivate = editArsenalNote(blank, blank.shots[0]!.id, { kind: 'add', category: 'next',
+      text: '不交接的私人场记', timeMs: 0 }, 'director').project;
+    const saved = await projects.save(origin.projectRoot, withPrivate);
+    const original = await readFile(path.join(saved.projectRoot, 'project.json'));
+    const request = { projectRoot: saved.projectRoot, parentDirectory: parent, project: saved.project, revision: 0, openInstanceId: 1 };
+    const ordinary = await projects.saveAsCopy({ ...request, projectName: 'Personal' }, () => undefined);
+    expect(ordinary.project.arsenalNotes).toEqual(saved.project.arsenalNotes);
+    const excluded = await projects.saveAsCopy({ ...request, projectName: 'NoNotes', handoffNoteIds: [] }, () => undefined);
+    expect(excluded.project.arsenalNotes).toBeUndefined();
+    const seal = await sealPortableProject(excluded.projectRoot, excluded.project, saved.projectRoot, saved.project, 0);
+    const sealedFile = path.join(parent, 'incoming.json');
+    await writeFile(sealedFile, seal.bytes);
+    const checked = await projects.inspectPortableCopy(sealedFile, seal.sha256);
+    expect(checked).toMatchObject({ authorization: 'not-established', creativeKnowledge: { notes: { sealed: 0 }, crossWorkExperience: 'separate-local-grant-required' } });
+    const received = await projects.receivePortableCopy({ packagePath: sealedFile, sha256: seal.sha256, parentDirectory: parent, projectName: 'Receiver' });
+    expect((await projects.openReadOnly(received.projectRoot)).project.arsenalNotes).toBeUndefined();
+    await expect(projects.saveAsCopy({ ...request, projectName: 'Stale', handoffNoteIds: [randomUUID()] }, () => undefined)).rejects.toThrow();
+    expect(await readdir(parent)).not.toContain('Stale.pandastage');
+    expect(await readFile(path.join(saved.projectRoot, 'project.json'))).toEqual(original);
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});

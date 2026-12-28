@@ -11,16 +11,13 @@ import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import { formatFrameNumber, formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore } from '../timeline/timelineUiStore';
+import { categories, repairOutcomes, noteAuthor } from './arsenalNoteLabels';
 import './arsenal-notes.css';
 
 type Category = ArsenalNote['category'];
 type Entry = ReturnType<typeof readArsenalNotes>[number];
 type Draft = Pick<ArsenalNote, 'text' | 'category' | 'timeMs' | 'layerId'> & { original?: Entry };
-const categories: Record<Category, string> = {
-  choice: '选用', protect: '保留', rejected: '未采用', repair: '修复', missing: '缺件', next: '待办',
-};
 const changes = { shot: '镜头', assets: '素材', cast: '角色或动画', dialogue: '对白', scene: '布景' };
-const repairOutcomes = { unverified: '未验证', 'not-improved': '没有改善', 'director-confirmed': '导演确认改善' };
 type RepairDraft = { entry: Entry; snapshot: ReturnType<typeof editorProjectStore.getSnapshot>; solution: string; outcome: keyof typeof repairOutcomes };
 const status = { 'outside-shot': '超出镜头', 'missing-layer': '图层已移除', review: '待复核', current: '' };
 
@@ -164,19 +161,19 @@ export function ArsenalNotesDialog({ onBack, onJump }: { onBack(): void; onJump(
                 <div className="arsenal-note-meta">
                   <strong>{categories[entry.category]}</strong>
                   <span>{layerName(entry.layerId)}</span>
-                  <span>{entry.source === 'agent' ? 'Agent' : '导演'}</span>
+                  <span>{noteAuthor(entry.source)}</span>
                   {entry.status !== 'current' && <em title={entry.changed.map(key => changes[key]).join('、')}>{status[entry.status]}</em>}
                 </div>
                 <p>{entry.text}</p>
                 {!!entry.repairHistory?.length && <details><summary>修复尝试（{entry.repairHistory.length}）</summary>
                   {entry.repairHistory.map(row => <div key={row.id}>
-                    <strong>{repairOutcomes[row.outcome]} · {row.source === 'director' ? '导演' : 'Agent'}</strong>
+                    <strong>{repairOutcomes[row.outcome]} · {noteAuthor(row.source)}</strong>
                     <p>原问题：{row.problem}</p><p>修法：{row.solution}</p>
                     <p>{row.currentInputs ? '修后输入版本与当前一致' : '历史修后输入版本；当前已变化'}；{row.nativeRework ? '已采纳原生改时，未自动留图或验证改善。' : '记录为人工结果，不代表实际画面已复测。'}</p>
                     {row.nativeRework && <>
                       <p>原生接点改时 · 修前 {row.nativeRework.fromMs} ms → 修后 {row.nativeRework.toMs} ms（定位依据）</p>
                       {row.currentInputs && <Button variant="secondary" onClick={() => jump({ ...entry, timeMs: row.nativeRework!.toMs, layerId: row.nativeRework!.layerId })}>回看修后时点</Button>}
-                      <p>{row.judgment ? '后续判断：' + repairOutcomes[row.judgment.outcome] + ' · ' + (row.judgment.source === 'director' ? '导演' : 'Agent') + (row.judgment.comment ? ' · ' + row.judgment.comment : '') : '尚未记录后续判断'}</p>
+                      <p>{row.judgment ? '后续判断：' + repairOutcomes[row.judgment.outcome] + ' · ' + noteAuthor(row.judgment.source) + (row.judgment.comment ? ' · ' + row.judgment.comment : '') : '尚未记录后续判断'}</p>
                       {entry.category === 'repair' && row.currentInputs && entry.status !== 'missing-layer' && entry.status !== 'outside-shot' && <>
                         <Button variant="secondary" onClick={() => edit({ kind: 'judge-repair', id: entry.id, attemptId: row.id, outcome: 'not-improved' })}>标记未改善</Button>
                         <Button variant="secondary" onClick={() => edit({ kind: 'judge-repair', id: entry.id, attemptId: row.id, outcome: 'director-confirmed' })}>导演确认改善</Button>
