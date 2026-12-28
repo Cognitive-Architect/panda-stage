@@ -138,15 +138,15 @@
 
 ### Phase A：止血零风险性能悬崖
 1. [RecentProjectsService.ts](../../src/main/services/RecentProjectsService.ts) & [src/main/index.ts](../../src/main/index.ts)：移除 `record()` 无用尾部 `this.list()`，为 `list()` 增加 `(projectFilePath, mtimeMs, size)` 元数据缓存。
-2. [SelectableLayer.tsx](../../src/renderer/features/stage/SelectableLayer.tsx)、[CanvasStage.tsx](../../src/renderer/features/stage/CanvasStage.tsx)、[StageRenderer.tsx](../../src/renderer/stage/StageRenderer.tsx)：消除 inline `ref` 引起的每帧缓存重建与 `getImageData`；将 `currentTimeMs` 从 `gestureContext` 拆出消除全局监听器风暴；对 `data-*` 全量 `JSON.stringify` 属性做受控优化（保证全部现有 `verify:*` 与测试兼容）；复用已求值帧消除 O(L²) `evaluateShotAtTime`；补齐 `StageTemporalVisual` `useLayoutEffect` 依赖数组。
+2. [SelectableLayer.tsx](../../src/renderer/features/canvas/SelectableLayer.tsx)、[CanvasStage.tsx](../../src/renderer/features/canvas/CanvasStage.tsx)、[StageRenderer.tsx](../../src/renderer/stage/StageRenderer.tsx)：消除 inline `ref` 引起的每帧缓存重建与 `getImageData`；将 `currentTimeMs` 从 `gestureContext` 拆出消除全局监听器风暴；对 `data-*` 全量 `JSON.stringify` 属性做受控优化（保证全部现有 `verify:*` 与测试兼容）；复用已求值帧消除 O(L²) `evaluateShotAtTime`；补齐 `StageTemporalVisual` `useLayoutEffect` 依赖数组。
 3. [AssetThumbnailService.ts](../../src/main/services/AssetThumbnailService.ts)、[AssetPreviewAudioService.ts](../../src/main/services/AssetPreviewAudioService.ts)、[AssetImportService.ts](../../src/main/services/AssetImportService.ts)、[FFmpegAdapter.ts](../../src/main/services/FFmpegAdapter.ts)、[CacheService.ts](../../src/main/services/CacheService.ts)、[src/preload/index.ts](../../src/preload/index.ts)：使用 `borrowValidatedProject`、有界并发 + `nativeImage` 缩略图、去掉缓存 `fsync`、移除音频 `hashIndexKey` 中 `project.updatedAt`、WAV 44B 头部读取、导入复用已持久化 `asset.sha256` + 单读缓冲、修复 Preload 双重解析 Bug。
-4. 领域与观察快赢：渲染热路径统一 `collectCandidates: false`；[resolve-speaker-focus-camera.ts](../../src/domain/services/resolve-speaker-focus-camera.ts) 改用 `prepareShotCached`；[HiddenWindowManager.ts](../../src/main/windows/HiddenWindowManager.ts) 延长/保持观察窗口常驻。
+4. 领域与观察快赢：渲染热路径统一 `collectCandidates: false`；[resolve-speaker-focus-camera.ts](../../src/domain/resolve-speaker-focus-camera.ts) 改用 `prepareShotCached`；[HiddenWindowManager.ts](../../src/main/windows/hidden-window-manager.ts) 延长/保持观察窗口常驻。
 
 ### Phase B：状态 / 校验 / 历史大动脉 + 帧合并呈现屏障
 1. 统一域服务增量切片校验与持久化结构共享（迁移高频服务并修复 `positionStore`/`layerStore` 合成场景）；消除 `projectReferences.ts` 中 O(N²) 线性扫描与数值拖动全工程 Zod 解析。
 2. [EditorProjectStore.ts](../../src/renderer/stores/EditorProjectStore.ts) 以 O(1) revision/引用跟踪取代每次 2× `JSON.stringify(project)`；[useDesktopAutomation.ts](../../src/renderer/shell/useDesktopAutomation.ts) 取消空闲态 `setTimeout(0)` 并落地 rAF 帧合并呈现屏障 + 防抖自动保存同步（确保 `query`/`observe`/`save` 永远同步读到最新已提交正式状态）。
 3. 清零 [src/main/index.ts](../../src/main/index.ts) 25 处 `autosaveService.getProjectSnapshot()` `structuredClone` 泄漏；精简 `project:saveTracked` IPC 回执并避免 Main 已持有最新校验快照时的冗余磁盘重读。
-4. 拆分 [timelineUiStore.ts](../../src/renderer/stores/timelineUiStore.ts) 高频 `currentTimeMs` 订阅通道；暂停隐藏/未激活 Dockview 面板渲染；消除 [ShotLayerListPanel.tsx](../../src/renderer/features/stage/ShotLayerListPanel.tsx) 60fps 强制同步回流与检查器 O(L²) 求值。
+4. 拆分 [timelineUiStore.ts](../../src/renderer/features/timeline/timelineUiStore.ts) 高频 `currentTimeMs` 订阅通道；暂停隐藏/未激活 Dockview 面板渲染；消除 [ShotLayerListPanel.tsx](../../src/renderer/features/properties/ShotLayerListPanel.tsx) 60fps 强制同步回流与检查器 O(L²) 求值。
 
 ### Phase C：零拷贝观察引擎 + 事件推送 CLI + `panda-asset://`
 1. 扩展 `DirectPngBatch` / `DirectStagePainter` 覆盖 `observationRegion`、`layerIds`、`stageSize`、`editorialSequence`；只读观察直连 Main stat 校验原图字节与常驻 Worker `ImageBitmap` 池，绕开 `ExportPreparationService` 三读三哈希与 `%TEMP%` 复制，取消 12 帧硬切。
