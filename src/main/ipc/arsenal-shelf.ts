@@ -24,6 +24,8 @@ const groups = {
   approved: " AND json_extract(card, '$.approved')=1",
   'director-approved': " AND json_extract(card, '$.approved')=1 AND json_extract(card, '$.approvedBy') IN ('director','both')",
   recommended: " AND json_extract(card, '$.approved')=1 AND json_extract(card, '$.approvedBy') IN ('agent','both')",
+  preferred: " AND json_extract(card, '$.preference')='prefer'",
+  avoided: " AND json_extract(card, '$.preference')='avoid'",
   favorites: " AND json_extract(card, '$.favorite')=1",
 };
 
@@ -209,11 +211,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       db.exec('BEGIN IMMEDIATE');
       try {
         for (const { id, expected, change } of action.type === 'edit' ? [action] : action.edits) {
+          if (change.preference !== undefined && source !== 'director') {
+            if (action.type === 'edit') throw new ShelfNotice('长期偏好由导演在选集内设置。');
+            skipped.push(id);
+            continue;
+          }
           const row = read.get(root, id);
           const current = row && ArsenalCardSchema.parse(JSON.parse(String(row.card)));
           if (!current || Object.entries(expected ?? {}).some(([key, value]) =>
             JSON.stringify(key === 'approved' ? shelfApproval(current, source)
-              : key === 'actor' ? current.actor ?? null : current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
+              : key === 'actor' || key === 'preference' ? current[key] ?? null : current[key as keyof ArsenalCard]) !== JSON.stringify(value))) {
             if (action.type === 'edit') throw new ShelfNotice('候选已变化，请刷新选集。');
             skipped.push(id);
             continue;

@@ -48,6 +48,7 @@ export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
   actor: ActorName.nullable().optional(),
+  preference: z.enum(['prefer', 'avoid']).nullable().optional(),
   decision: z.enum(['keep', 'locked', 'exclude', 'none']), favorite: z.boolean(), approved: z.boolean(),
   tags: z.array(z.string().trim().min(1).max(80)).max(32), note: z.string().trim().max(1000),
 });
@@ -58,7 +59,7 @@ export const ArsenalCardSchema = z.strictObject({
   legacyApproval: z.literal(true).optional(),
   frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
 });
-const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'locked', 'all']);
+const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'preferred', 'avoided', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
 export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
 export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;

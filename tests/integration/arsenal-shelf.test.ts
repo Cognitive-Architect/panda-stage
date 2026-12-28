@@ -241,5 +241,18 @@ it('keeps the original picker distinct from both voters, including reopen and un
     });
     expect(await db.run(root, { type: 'list', group: 'recommended' }, 'director')).toMatchObject({ items: [{ id }] });
     expect(await db.run(root, vote(false), 'agent')).toMatchObject({ items: [{ approved: false }] });
+    const prefer = { type: 'edit', id, expected: { preference: null }, change: { preference: 'prefer' } } as const;
+    await db.run(root, prefer, 'director');
+    await db.run(root, { type: 'edit', id, change: { decision: 'exclude' } }, 'agent');
+    db.close(); db = open();
+    expect(await db.run(root, { type: 'list', group: 'preferred' }, 'agent')).toMatchObject({
+      items: [{ id, preference: 'prefer', decision: 'exclude', approved: false, favorite: false }],
+    });
+    await expect(db.run(root, { type: 'edit', id, change: { preference: null } }, 'agent')).rejects.toThrow('导演');
+    await db.run(root, { type: 'edit', id, change: { preference: 'avoid' } }, 'director');
+    expect(await db.run(root, { type: 'list', group: 'avoided' }, 'agent')).toMatchObject({ items: [{ id }] });
+    await expect(db.run(root, prefer, 'director')).rejects.toThrow('变化');
+    await db.run(root, { type: 'edit', id, change: { preference: null } }, 'director');
+    expect(await db.run(root, { type: 'list', group: 'avoided' }, 'agent')).toMatchObject({ items: [] });
   } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
 });

@@ -60,7 +60,7 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
       impact: action.ids.map(id => ({ id, cards: 25, confirmed: 1 })) };
     if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
     if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
-    if (action.type === 'batch') for (const edit of action.edits) {
+    if (action.type === 'edit' || action.type === 'batch') for (const edit of action.type === 'edit' ? [action] : action.edits) {
       const row = cards.findIndex(card => card.id === edit.id);
       cards[row] = { ...cards[row]!, ...edit.change };
     }
@@ -114,6 +114,14 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     expect(cards.map(c => c.actor)).toEqual(['小陆', '小陆']);
     await click('撤销选集修改');
     expect(cards.map(c => c.actor)).toEqual([null, null]);
+    await click('标签与批注');
+    const preference = el.querySelector<HTMLSelectElement>('[aria-label=长期偏好]')!;
+    preference.value = 'prefer';
+    await act(async () => preference.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards[0]!.preference).toBe('prefer');
+    expect(el.querySelector('.arsenal-shelf-item small')?.textContent).toContain('长期优先');
+    await click('撤销选集修改');
+    expect(cards[0]!.preference).toBeNull();
   } finally {
     await act(async () => root.unmount());
     el.remove(); vi.unstubAllGlobals();

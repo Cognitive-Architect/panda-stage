@@ -13,7 +13,7 @@ import './arsenal-shelf.css';
 type Edit = Extract<ArsenalShelfAction, { type: 'edit' }>;
 type Group = NonNullable<Extract<ArsenalShelfAction, { type: 'list' }>['group']>;
 const groups = { active: '本轮保留', favorites: '收藏', 'director-approved': '导演认可', recommended: '助手推荐',
-  approved: '全部认可与推荐', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
+  preferred: '长期优先', avoided: '长期少用', approved: '全部认可与推荐', locked: '已锁定', excluded: '本轮排除', all: '全部记录' };
 
 const detached = (card: ArsenalCard) => card.candidate.sourceVersion.startsWith('shelf:');
 
@@ -86,7 +86,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       const revert = before && editCard(before, action.change).expected;
       setUndo(revert ? { type: 'edit', id: action.id, change: revert, expected: action.change } : undefined);
       if (!before) { await read(); return; }
-      if (query.trim() || group === 'director-approved' || group === 'recommended') { await read(); return; }
+      if (query.trim() || group === 'director-approved' || group === 'recommended' || group === 'preferred' || group === 'avoided') { await read(); return; }
       const belongs = group === 'all' || (group === 'locked' && updated.decision === 'locked') || (group === 'active' ? ['keep', 'locked'].includes(updated.decision) :
         group === 'favorites' ? updated.favorite : group === 'approved' ? updated.approved : group === 'excluded' && updated.decision === 'exclude');
       setItems(rows => rows.flatMap(c => c.id !== action.id ? [c] : belongs ? [updated] : []));
@@ -249,7 +249,7 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>
-      <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
+      <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
     </button>
     <div className="arsenal-card-tools">
       {relink && <IconButton aria-label="重连原件" title="重连原件" variant="secondary" icon={<Link2 size={15} />}
@@ -259,7 +259,7 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
         ['锁定候选', Lock, card.decision === 'locked', () => edit({ decision: card.decision === 'locked' ? 'keep' : 'locked' })],
         ['收藏候选', Star, card.favorite, () => edit({ favorite: !card.favorite })],
         ['认可候选', CheckCheck, voted, () => edit({ approved: !voted })],
-        ['标签与批注', NotebookPen, note || !!card.note || !!card.tags.length, () => setNote(!note)],
+        ['标签与批注', NotebookPen, note || !!card.preference || !!card.note || !!card.tags.length, () => setNote(!note)],
         [card.decision === 'exclude' ? '恢复候选' : '本轮排除', Ban, card.decision === 'exclude',
           () => edit({ decision: card.decision === 'exclude' ? 'keep' : 'exclude' })],
         [card.decision === 'none' ? '本轮保留' : '移出选集', X, false,
@@ -272,11 +272,17 @@ function ShelfItem({ card, invoke, selected, relink, press, checked, compare, ed
       event.preventDefault();
       const values = new FormData(event.currentTarget);
       const tags = parseTags(values.get('tags'));
-      edit({ note: String(values.get('note') ?? '').trim(), tags });
+      const choice = values.get('preference');
+      const preference = choice === 'prefer' || choice === 'avoid' ? choice : null;
+      edit({ note: String(values.get('note') ?? '').trim(), tags,
+        ...(preference === (card.preference ?? null) ? {} : { preference }) });
       setNote(false);
     }}>
       <input name="tags" aria-label="候选标签" placeholder="标签" defaultValue={card.tags.join('、')} />
       <textarea name="note" aria-label="候选批注" placeholder="批注" rows={2} maxLength={1000} defaultValue={card.note} />
+      <select name="preference" aria-label="长期偏好" defaultValue={card.preference ?? ''}>
+        <option value="">无长期偏好</option><option value="prefer">长期优先</option><option value="avoid">长期少用</option>
+      </select>
       <Button type="submit" disabled={locked}>保存批注</Button>
     </form>}
   </article>;

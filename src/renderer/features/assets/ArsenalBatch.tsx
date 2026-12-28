@@ -17,7 +17,7 @@ export function parseTags(value: FormDataEntryValue | null) {
 
 export function editCard(card: ArsenalCard, change: BatchEdit['change']): BatchEdit {
   const expected = Object.fromEntries(Object.keys(change).map(key => [key,
-    key === 'approved' ? shelfApproval(card, 'director') : key === 'actor' ? card.actor ?? null : card[key as keyof ArsenalCard]]));
+    key === 'approved' ? shelfApproval(card, 'director') : key === 'actor' || key === 'preference' ? card[key] ?? null : card[key as keyof ArsenalCard]]));
   return { id: card.id, expected, change };
 }
 
