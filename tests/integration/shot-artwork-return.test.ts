@@ -101,7 +101,8 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
         if (asset.kind !== 'image') return asset;
         const color = 40 + i * 30;
         const data = fixturePixels(asset.width, asset.height, color, asset.id === padded
-          ? { x: 2, y: 3, width: propAsset.width + 2, height: propAsset.height + 3 } : undefined);
+          ? { x: 2, y: 3, width: propAsset.width + 2, height: propAsset.height + 3 } : asset.id === artA
+            ? {x:1,y:2,width:asset.width - 2,height:asset.height - 3} : undefined);
         const bytes = encodeRgbaPng({ width: asset.width, height: asset.height, data });
         const relativePath = 'assets/' + path.basename(asset.relativePath);
         const file = path.join(root, relativePath);
@@ -236,6 +237,43 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     editor.updateProject(lockedStage.reduce((current, layer) =>
       new LayerService().setLocked(current, first.id, layer.id, true), beforeLocks), '锁定演员与布景');
     const beforeRegistration = editor.getSnapshot()!.project;
+    // The same-size candidate has a different silhouette, not just another ID.
+    const directInput: ShotArtworkReturnInput = {originalAssetId: propAssetId, replacementAssetId: artA,
+      targets: [{layerId: prop.id}]};
+    const directImpact = await wire({kind:'artwork-return-impact',scopeShotIds:[first.id],input:directInput});
+    expect(await wire({kind:'artwork-return-impact',scopeShotIds:[first.id],input:directInput},true)).toEqual(directImpact);
+    const directRow = directImpact.data.rows.find((row: {layerId:string}) => row.layerId === prop.id);
+    expect(directRow).toMatchObject({reviewFrames:expect.arrayContaining([
+      expect.objectContaining({label:expect.stringContaining('挂接起'),timeMs:0}),
+      expect.objectContaining({label:expect.stringContaining('挂接尾')}),
+    ])});
+    expect(directRow.blocked).toBeUndefined();
+    const lockedDirect = new LayerService().setLocked(beforeRegistration,first.id,prop.id,true);
+    expect(planShotArtworkReturn(lockedDirect,directInput).rows.find(row=>row.layerId===prop.id)?.blocked).toContain('解锁');
+    const direct = await wire({kind:'start',shotIds:[first.id],goal:'同尺寸普通挂手换图',variants:[{label:'新碗',
+      operations:[{name:'shot.artwork-return',shotId:first.id,input:directInput}]}]});
+    const [originalDirect,candidateDirect]=direct.data.candidates;
+    for(const frame of directRow.reviewFrames as {timeMs:number}[]) {
+      for(const candidateId of [originalDirect.id,candidateDirect.id]) {
+        expect(await wire({kind:'preview',setId:direct.data.setId,candidateId,shotId:first.id,
+          auditLocation:{revision:directImpact.data.revision,timeMs:frame.timeMs,layerIds:[prop.id]}},true))
+          .toMatchObject({ok:true,data:{status:'previewed'}});
+        const sample=evaluateShotAtTime(preview!.shots[0]!,frame.timeMs,preview!).layers.find(row=>row.id===prop.id)!;
+        const oldSample=evaluateShotAtTime(beforeRegistration.shots[0]!,frame.timeMs,beforeRegistration).layers.find(row=>row.id===prop.id)!;
+        expect(evaluatedLayerWorldMatrix(sample)).toEqual(evaluatedLayerWorldMatrix(oldSample));
+        expect(sample.effectiveDepth).toBe(oldSample.effectiveDepth);
+        expect(sample.parentAttachmentFallback).toBeUndefined();
+      }
+    }
+    expect(editor.getSnapshot()!.project).toBe(beforeRegistration);
+    expect(await wire({kind:'confirm',setId:direct.data.setId,candidateId:candidateDirect.id},true))
+      .toMatchObject({ok:true,data:{changed:true,directorReviewStatus:'recorded'}});
+    const directlyAdopted=editor.getSnapshot()!.project;
+    const oldDirectShot=beforeRegistration.shots[0]!;
+    expect(directlyAdopted.shots[0]).toEqual({...oldDirectShot,layers:oldDirectShot.layers.map(layer=>
+      layer.id===prop.id?{...layer,source:{kind:'asset',assetId:artA}}:layer)});
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(beforeRegistration);
     const calibratedInput: ShotArtworkReturnInput = { originalAssetId: propAssetId, replacementAssetId: padded,
       calibration: { original: [{ x: 0, y: 0 }, { x: propAsset.width, y: 0 }],
         replacement: [{ x: 2, y: 3 }, { x: propAsset.width + 2, y: 3 }] }, targets: [{ layerId: prop.id }] };
@@ -703,4 +741,57 @@ it('preserves the already supported direct same-size source replacement on a nat
   expect(changed.layers.find(row => row.id === prop.id)).toEqual({ ...prop, source: { kind: 'asset', assetId: replacementAssetId } });
   expect(changed.layers.filter(row => row.id !== prop.id)).toEqual(shot.layers.filter(row => row.id !== prop.id));
   expect(result.project.shots.filter(row => row.id !== shotId)).toEqual(base.shots.filter(row => row.id !== shotId));
+});
+
+
+it.each(['regular','depth','grip'] as const)('keeps the attached actor action intersection and direct swap with %s evidence', condition => {
+  const fixture = appearanceTurnFixture();
+  const base = fixture.project;
+  const shot = base.shots[0]!;
+  const actor = shot.layers.find(row => row.id === fixture.input.layerId)!;
+  if (actor.source.kind !== 'character') throw Error('expected actor');
+  const character = base.characters.find(row => row.id === (actor.source.kind === 'character' && actor.source.characterId))!;
+  if (character.mode !== 'adaptive-parts') throw Error('expected rig');
+  const actionId = randomUUID(), replacementId = randomUUID();
+  const held = shot.layers.find(row => row.id === fixture.input.grip.propLayerId)!;
+  if (held.source.kind !== 'asset') throw Error('expected prop');
+  const original = base.assets.find(row => row.id === (held.source.kind === 'asset' && held.source.assetId))!;
+  if (original.kind !== 'image') throw Error('expected original image');
+  const staged = ProjectSchema.parse({...base,
+    assets:[...base.assets.map(row=>row.id===original.id?{...row,sha256:'a'.repeat(64)}:row),
+      {...original,id:replacementId,relativePath:'assets/new-bowl.png',sha256:'b'.repeat(64)}],
+    characters:base.characters.map(row=>row.id===character.id?{...character,actions:[{
+      id:actionId,name:'持碗',kind:'layered',tracks:[{partId:character.parts[2]!.partId,
+        property:'transform.rotationDeg',keys:[{timeMs:0,value:0,interpolationToNext:'linear'},
+          {timeMs:250,value:1,interpolationToNext:'linear'}]}],
+    }]}:row),
+    shots:base.shots.map(row=>row.id===shot.id?{...row,layers:row.layers.map(layer=>layer.id!==held.id?layer:
+        condition==='depth'?{...layer,depthKeys:[{timeMs:0,value:50,interpolationToNext:'linear'},{timeMs:500,value:75,interpolationToNext:'linear'}]}:
+          condition==='grip'?{...layer,contactMarks:layer.contactMarks!.map(mark=>({...mark,start:{x:original.width+100,y:0}}))}:layer),
+      timelineEvents:[...row.timelineEvents,{
+      type:'character-action',id:randomUUID(),layerId:actor.id,actionId,startMs:250,endMs:500,
+    }]}:row),
+  });
+  const input = {originalAssetId:original.id,replacementAssetId:replacementId,targets:[{layerId:held.id}]};
+  const plan = planShotArtworkReturn(staged,input,shot.id);
+  expect(plan.rows.find(row=>row.layerId===held.id)).toMatchObject({reviewFrames:expect.arrayContaining([
+    expect.objectContaining({label:expect.stringContaining('动作起'),timeMs:250}),
+    expect.objectContaining({label:expect.stringContaining('动作尾'),timeMs:458}),
+  ])});
+  expect(plan.rows.find(row=>row.layerId===held.id)?.blocked).toBeUndefined();
+  expect(plan.rows.find(row=>row.layerId===held.id)?.reviewNotice).toEqual(condition==='regular'?undefined:expect.stringContaining('需人工核对'));
+  if(condition !== 'regular') {
+    const calibrated = planShotArtworkReturn(staged,{...input,calibration:{original:[{x:0,y:0},{x:1,y:0}],replacement:[{x:0,y:0},{x:1,y:0}]}});
+    expect(calibrated.rows.find(row=>row.layerId===held.id)?.blocked).toBeTruthy();
+  }
+  const oldProp = staged.shots[0]!.layers.find(row=>row.id===held.id)!;
+  expect(plan.project.shots[0]!.layers.find(row=>row.id===held.id)).toEqual({...oldProp,source:{kind:'asset',assetId:replacementId}});
+  for(const time of [0,250,458]) {
+    const before=evaluateShotAtTime(staged.shots[0]!,time,staged).layers;
+    const after=evaluateShotAtTime(plan.project.shots[0]!,time,plan.project).layers;
+    if(condition==='depth')expect(before.find(row=>row.id===held.id)?.effectiveDepth).not.toBe(before.find(row=>row.id===actor.id)?.effectiveDepth);
+    expect(after.find(row=>row.id===held.id)?.effectiveDepth).toBe(before.find(row=>row.id===held.id)?.effectiveDepth);
+  }
+  expect(plan.project.shots[0]!.timelineEvents).toEqual(staged.shots[0]!.timelineEvents);
+  expect(plan.project.shots[0]!.layers.filter(row=>row.id!==held.id)).toEqual(staged.shots[0]!.layers.filter(row=>row.id!==held.id));
 });

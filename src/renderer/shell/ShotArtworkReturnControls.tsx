@@ -89,7 +89,8 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
         onChange={event => toggle(rows, event.target.checked)} /> {rows[0]?.shotName}</label>
       <div>{rows.map(row => row.blocked ? <small key={key(row)}>{row.label}：{row.blocked}</small>
         : <label key={key(row)}><input type="checkbox" checked={chosen.includes(key(row))} disabled={pending}
-            onChange={event => toggle([row], event.target.checked)} /> {row.label}</label>)}</div>
+            onChange={event => toggle([row], event.target.checked)} /> {row.label}
+          {row.reviewNotice && <small>：{row.reviewNotice}</small>}</label>)}</div>
       {review && rows.filter(row => chosen.includes(key(row))).flatMap(row => (row.reviewFrames ?? []).map((frame, index) => <span key={key(row) + index}>
         {row.label} · {frame.label}：{(['原画', '新画稿'] as const).map(label => <Button key={label} variant="secondary" disabled={pending}
           onClick={() => handle(async run => {

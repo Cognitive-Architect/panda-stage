@@ -87,12 +87,19 @@ export function inspectShotCharacterArtworkSlot(project: Project, shot: Project[
 
 type ArtworkReviewFrame = { label: string; timeMs: number };
 
+// Linked/editorial handoffs and independent contacts retain their existing
+// approval and direct replacement path. A plain attachment has no such owner.
+function hasIndependentHeldContact(layer: Layer) {
+  return !!layer.doorGrip || !!layer.contactPasses?.some(pass =>
+    pass.kind !== 'handoff' || pass.handoffLink || pass.handoffSource);
+}
+
 /** The existing artwork registration maps pixels into the *same* authored prop
  * coordinate space. Keep the grip, parent keys, actor tracks and depth intact;
  * only inspect the hand and time ranges actually belonging to this prop. */
 function attachedPropReview(project: Project, shot: Shot, layer: Layer,
-  replacement: { width: number; height: number }, registration?: ArtworkRegistration):
-  { frames: ArtworkReviewFrame[]; blocked?: string } {
+  replacement: { width: number; height: number }, registration: ArtworkRegistration | undefined, enforceCalibration: boolean):
+  { frames: ArtworkReviewFrame[]; blocked?: string; notice?: string } {
   const boundaries = [...new Set([0, ...(layer.parentKeys ?? []).map(row => row.timeMs)
     .filter(ms => ms > 0 && ms < shot.durationMs), shot.durationMs])].sort((a, b) => a - b);
   const frames: ArtworkReviewFrame[] = [];
@@ -118,7 +125,7 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
     return [{ start, end, owner, hand }];
   });
   if (!ranges.length) return { frames };
-  if (layer.doorGrip || layer.contactPasses?.some(pass => pass.kind !== 'handoff' || pass.handoffLink || pass.handoffSource))
+  if (hasIndependentHeldContact(layer))
     return { frames, blocked: '此持握含独立接触方案；请在原持握入口核对后再换图，保留原道具。' };
   // A mark outside the newly registered pixels cannot be a genuine grip.
   const fit = registration ?? { x: -replacement.width / 2, y: -replacement.height / 2, scale: 1, rotationDeg: 0 };
@@ -128,9 +135,11 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
     const u = x * Math.cos(angle) + y * Math.sin(angle), v = -x * Math.sin(angle) + y * Math.cos(angle);
     return u >= -1e-6 && v >= -1e-6 && u <= replacement.width + 1e-6 && v <= replacement.height + 1e-6;
   };
+  const issues = new Set<string>();
   if (layer.contactMarks?.some(mark => mark.kind === 'grip' &&
       (!onImage(mark.start) || (mark.end && !onImage(mark.end))))) {
-    return { frames, blocked: '新图配准后没有覆盖原握点，请重选或校准，保留原道具。' };
+    if (enforceCalibration) return { frames, blocked: '新图配准后没有覆盖原握点，请重选或校准，保留原道具。' };
+    issues.add('原握点超出图片像素范围');
   }
   for (const { start, end, owner, hand } of ranges) {
     const first = firstExportFrameTimeAtOrAfter(start, project.fps);
@@ -150,19 +159,32 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
     }
     // No owner rewrites or fallback grip: use the same hand mapping and visible
     // palm proof as native contact authoring. A locked owner is read-only here.
-    if (!hand) return { frames: [], blocked: '无法核对挂接的是实际手部，请在原挂接入口检查，保留原道具。' };
+    if (!hand) {
+      if (enforceCalibration) return { frames: [], blocked: '无法核对挂接的是实际手部，请在原挂接入口检查，保留原道具。' };
+      issues.add('挂接部件尚不能核实为手部');
+      continue;
+    }
     for (const ms of [first, last]) {
-      const samples = evaluateShotAtTime(shot, ms, project).layers;
-      const held = samples.find(row => row.id === layer.id);
-      const performer = samples.find(row => row.id === owner.id);
-      if (!held || held.parentAttachmentFallback || held.parentSpaceUnavailable || !performer ||
-          (held.effectiveDepth ?? 0) !== (performer.effectiveDepth ?? 0) ||
-          (held.visible && held.opacity > 0 && (!performer.visible || !hand.partId ||
-            !hasVisibleMappedPalm(project, shot, performer, hand.partId, ms))))
-        return { frames: [], blocked: '原握持在该动作区间无法核对，请保留原道具。' };
+      const verify = () => {
+        const samples = evaluateShotAtTime(shot, ms, project).layers;
+        const held = samples.find(row => row.id === layer.id);
+        const performer = samples.find(row => row.id === owner.id);
+        return !!held && !held.parentAttachmentFallback && !held.parentSpaceUnavailable && !!performer &&
+          (held.effectiveDepth ?? 0) === (performer.effectiveDepth ?? 0) &&
+          (!held.visible || held.opacity <= 0 || (performer.visible && !!hand.partId &&
+            hasVisibleMappedPalm(project, shot, performer, hand.partId, ms)));
+      };
+      let verified = false;
+      try { verified = verify(); }
+      catch (error) { if (enforceCalibration) throw error; }
+      if (!verified) {
+        if (enforceCalibration) return { frames: [], blocked: '原握持在该动作区间无法核对，请保留原道具。' };
+        issues.add('原握持在该动作区间尚不能核实');
+      }
     }
   }
-  return { frames: frames.sort((a, b) => a.timeMs - b.timeMs) };
+  return { frames: frames.sort((a, b) => a.timeMs - b.timeMs),
+    ...(issues.size && { notice: [...issues].join('；') + '。需人工核对；直接换图保留原握点、挂接和深度。' }) };
 }
 
 /** Only ordinary image instances and exactly matched bitmap parts are editable here.
@@ -203,7 +225,7 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
   if (input.targets && selected?.size !== input.targets.length) throw new Error('画稿换源项不能重复。');
   const selectedForEdit = (layerId: string, partId?: string) => shotId && (!selected || selected.has(key(layerId, partId)));
   const references = shotId ? undefined : scanAssetReferences(project, original.id);
-  const rows: { shotId: string; shotName: string; layerId: string; label: string; partId?: string; blocked?: string; reviewFrames?: { label: string; timeMs: number }[] }[] = [];
+  const rows: { shotId: string; shotName: string; layerId: string; label: string; partId?: string; blocked?: string; reviewNotice?: string; reviewFrames?: { label: string; timeMs: number }[] }[] = [];
   let candidate = project;
   for (const shot of project.shots) {
     if (shotId && shot.id !== shotId || requested && !requested.has(shot.id)) continue;
@@ -220,9 +242,15 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
           try { registration = registerArtwork(original, replacement, input.calibration, registration); }
           catch (error) { calibrationError = error instanceof Error ? error.message : '校准不可用'; }
         }
-        // Preserve the established unchanged-size direct replacement path. The new
-        // geometric hand/attachment checks apply to explicit pixel registration.
-        const heldReview = input.calibration && !layerBlock && !calibrationError ? attachedPropReview(project, shot, layer, replacement, registration) : undefined;
+        // Equal raster dimensions preserve the existing registration, not the
+        // silhouette. Offer the same exact attached-hand review for ordinary
+        // direct replacements; keep independent/linked contact owners on their
+        // established path. These are comparison locations, not pixel/occlusion
+        // certificates: the actual artwork still needs the director's review.
+        const directOrdinary = original.width === replacement.width && original.height === replacement.height &&
+          !hasIndependentHeldContact(layer);
+        const heldReview = (input.calibration || directOrdinary) && !layerBlock && !calibrationError
+          ? attachedPropReview(project, shot, layer, replacement, registration, !!input.calibration) : undefined;
         const blocked = layerBlock ?? (layer.id === shot.backgroundLayerId || layer.localProp || layer.visualPlaceholder || layer.pinWarp || layer.particleEmitter
           || (input.calibration && (layer.visualEffects || layer.effectStack?.length || layer.maskTargets?.length || shot.layers.some(row => row.maskTargets?.includes(layer.id))))
           ? '有独立图像约束，请在原编辑入口换源'
@@ -236,7 +264,8 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
             { label: '飞行终点', timeMs: frameTimeMs(timing.flightEndFrame) }].filter(frame => frame.timeMs < shot.durationMs);
         });
         const reviewFrames = [...(handoff ?? []), ...(heldReview?.frames ?? [])];
-        rows.push({ ...owner, label: layer.name, blocked, ...(reviewFrames.length && { reviewFrames }) });
+        rows.push({ ...owner, label: layer.name, blocked, ...(heldReview?.notice && { reviewNotice: heldReview.notice }),
+          ...(reviewFrames.length && { reviewFrames }) });
         if (!blocked && selectedForEdit(layer.id)) candidate = ProjectSchema.parse({ ...candidate,
           shots: candidate.shots.map(s => s.id !== shot.id ? s : { ...s, layers: s.layers.map(l =>
             l.id !== layer.id ? l : { ...l, source: { kind: 'asset', assetId: replacement.id, ...(registration && { artworkRegistration: registration }) } }) }) });
