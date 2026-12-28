@@ -81,7 +81,9 @@ function LinkCurrentWork({ editor, name, dirty, seriesChoices, busy, setBusy, on
 }
 
 function CloseoutSuggestions({ editor, seriesId, episodeId, disabled }: { editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; disabled: boolean }) {
-  const [result, setResult] = useState<{ suggestions: { shotId: string; name: string; token: string }[]; retained: number; dismissed: number; otherVersion: number; omitted: number }>();
+  const [result, setResult] = useState<{ suggestions: { shotId: string; name: string; token: string }[]; retained: number; dismissed: number; otherVersion: number; omitted: number;
+    componentSuggestions?: { shotId: string; name: string; token: string; kind: string; timeMs: number }[];
+    componentRetained?: number; componentDismissed?: number; componentOtherVersion?: number; componentOmitted?: number }>();
   const [recordedBy, setRecordedBy] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -113,6 +115,14 @@ function CloseoutSuggestions({ editor, seriesId, episodeId, disabled }: { editor
         <Button disabled={disabled || busy || !recordedBy.trim()} onClick={() => void refresh({ shotId: row.shotId, token: row.token, decision: 'keep' })}>留存此镜头候选</Button>
         <Button variant="secondary" disabled={disabled || busy || !recordedBy.trim()} onClick={() => void refresh({ shotId: row.shotId, token: row.token, decision: 'dismiss' })}>不留存</Button>
       </div>)}
+      {result.componentSuggestions && <><strong>定稿输入中的独立素材引用</strong>
+        <p>已留存 {result.componentRetained} · 已拒绝 {result.componentDismissed} · 既有版本 {result.componentOtherVersion}{result.componentOmitted ? ' · 另有待检查 ' + result.componentOmitted : ''}</p>
+        {result.componentSuggestions.map(row => <div key={row.token}>
+          <strong>{row.name}</strong> · {({ character: '演员', 'character-skin': '造型', 'character-action': '动作', image: '图片', audio: '音效', 'shared-scene': '场景' } as Record<string, string>)[row.kind] ?? row.kind}
+          <small title={row.shotId}> · {row.timeMs} ms</small>
+          <Button disabled={disabled || busy || !recordedBy.trim()} onClick={() => void refresh({ shotId: row.shotId, token: row.token, decision: 'keep' })}>留存此素材候选</Button>
+          <Button variant="secondary" disabled={disabled || busy || !recordedBy.trim()} onClick={() => void refresh({ shotId: row.shotId, token: row.token, decision: 'dismiss' })}>不留存</Button>
+        </div>)}</>}
     </>}
     {notice && <p role="status">{notice}</p>}
   </details>;

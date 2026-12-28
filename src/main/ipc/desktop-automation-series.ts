@@ -6,6 +6,7 @@ import { habitScopeRank, resolveHabitPrecedence } from '../../domain/services/Se
 import { suggestCharacterMotionMapping, suggestCharacterBoneMotionMapping } from '../../domain/services/CharacterMotionMappingService';
 import { ProjectResourceImportSelectionSchema } from '../../shared/project-resource-import-api';
 import { shotApproval } from '../../domain/services/ShotFinalService';
+import { resolveActiveSkinIdAtTime } from '../../domain/selectors/layerCharacterAppearance';
 import { buildHistoricalFlashbackSource } from '../../domain/services/HistoricalFlashbackService';
 import type { ProjectResourceImportService } from '../services/ProjectResourceImportService';
 import type { MuseHistorySelection } from '../../shared/muse-search-api';
@@ -264,23 +265,80 @@ function withFact(series: Series, fact: Fact): void {
   else series.facts.push(fact);
 }
 
-function findResource(project: Project, record: Series['resources'][number]) {
+function findResource(project: Project, record: Pick<Series['resources'][number], 'kind' | 'resourceId'>) {
   const items = record.kind === 'recipe' ? project.actionRecipes : record.kind === 'animation-segment' ? project.animationSegments
     : record.kind === 'motion-preset' ? project.userMotionPresets : record.kind === 'whole-shot' ? project.shots
       : record.kind === 'character-action' ? project.characters.flatMap(character =>
-        (character.actions ?? []).filter(action => !('instanceScope' in action && action.instanceScope))) : project.shotTemplates;
+        (character.actions ?? []).filter(action => !('instanceScope' in action && action.instanceScope)))
+      : record.kind === 'character' ? project.characters
+      : record.kind === 'character-skin' ? project.characters.flatMap(character => character.mode === 'composite' ? [] : character.skins ?? [])
+      : record.kind === 'image' || record.kind === 'audio' ? project.assets.filter(asset => asset.kind === record.kind)
+      : record.kind === 'shared-scene' ? project.sharedScenes : project.shotTemplates;
   const matches = items?.filter(item => item.id === record.resourceId);
   return matches?.length === 1 ? matches[0] : undefined;
 }
 
 type Resource = Series['resources'][number];
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+type CloseoutPart = { kind: Resource['kind']; resourceId: string; name: string; shotId: string; timeMs: number; definitionHash: string };
+/** Authoring inputs of approved final shots, never an assertion about
+ * composited pixels or audibility. One exact formal resource per episode. */
+function closeoutParts(project: Project, at?: { shotId: string; timeMs: number }): CloseoutPart[] {
+  const parts = new Map<string, CloseoutPart>();
+  for (const shot of project.shots) {
+    if (at && shot.id !== at.shotId || !project.shotFinals?.some(row => row.shotId === shot.id) || shotApproval(project, shot.id)?.status !== 'approved') continue;
+    const include = (kind: Resource['kind'], resourceId: string, timeMs = 0) => {
+      const formal = findResource(project, { kind, resourceId });
+      if (!formal || timeMs < 0 || timeMs >= shot.durationMs || at && timeMs !== at.timeMs) return;
+      const definitionHash = fingerprint(formal), key = JSON.stringify([kind, resourceId, definitionHash]);
+      if (!parts.has(key)) parts.set(key, { kind, resourceId, name: formal.name, shotId: shot.id, timeMs, definitionHash });
+    };
+    if (shot.sharedSceneLink) include('shared-scene', shot.sharedSceneLink.sharedSceneId);
+    for (const layer of shot.layers) {
+      if (!layer.visible || layer.opacity <= 0) continue;
+      const source = layer.source;
+      if (source.kind === 'asset') include('image', source.assetId);
+      if (source.kind !== 'character') continue;
+      const actor = project.characters.find(row => row.id === source.characterId);
+      if (!actor) continue;
+      // A named skin is a direct saved input. Local appearance overrides
+      // remain in the whole-shot candidate, not a falsely reusable skin.
+      include('character', actor.id);
+      if (layer.characterAppearance && Object.keys(layer.characterAppearance).some(key => key !== 'skinId')) continue;
+      const times = [0, ...shot.timelineEvents.flatMap(event => event.type === 'character-skin' && event.layerId === layer.id ? [event.startMs] : [])];
+      for (const time of times) {
+        const skin = resolveActiveSkinIdAtTime(actor, layer, shot.timelineEvents, time);
+        if (skin) include('character-skin', skin, time);
+      }
+    }
+    for (const event of shot.timelineEvents) {
+      if (event.type !== 'character-action' || event.endMs <= event.startMs) continue;
+      const layer = shot.layers.find(row => row.id === event.layerId);
+      if (layer?.source.kind !== 'character' || !layer.visible || layer.opacity <= 0) continue;
+      include('character-action', event.actionId, event.startMs);
+    }
+    for (const clip of shot.audioClips) if (clip.role === 'sfx' && !clip.muted && clip.volume > 0 && clip.endMs > clip.startMs) {
+      include('audio', clip.assetId, clip.startMs);
+    }
+  }
+  return [...parts.values()];
+}
+
 function resourceEvidence(project: Project, resource: Resource) {
   const found = findResource(project, resource);
   if (!found) return { status: 'stale' as const };
   const shot = resource.sourcePin?.location && project.shots.find(item => item.id === resource.sourcePin?.location?.shotId);
   if (resource.sourcePin && (resource.sourcePin.projectId !== project.id || resource.sourcePin.definitionHash !== fingerprint(found) ||
     (resource.sourcePin.location && (!shot || resource.sourcePin.location.timeMs >= shot.durationMs)))) return { status: 'stale' as const };
+  // A closeout part is evidence of an exact finalized use, not just the
+  // continued presence of a similarly named resource somewhere in the file.
+  // Keep the retained location; never silently repoint to a later occurrence.
+  if (resource.closeoutToken && resource.kind !== 'whole-shot') {
+    const location = resource.sourcePin?.location;
+    if (!location || !closeoutParts(project, location).some(part => part.kind === resource.kind &&
+        part.resourceId === resource.resourceId && part.definitionHash === resource.sourcePin?.definitionHash))
+      return { status: 'stale' as const };
+  }
   return { status: 'verified' as const, resource: found };
 }
 function matchingBorrow(project: Project, characterId: string, action: CharacterAction, source: Pick<Project, 'id'>,
@@ -1291,10 +1349,10 @@ export function createDesktopAutomationSeries(options: {
         resources: [{ kind: resource.kind === 'recipe' ? 'action-recipe' : resource.kind, id: resource.resourceId }],
         historicalUseSource: { seriesId: command.seriesId, sourceProjectId: episode.projectId, sourceRoot: verified.root,
           sourceProjectUpdatedAt: verified.project.updatedAt, resourceRecordId: resource.id, episodeId: episode.episodeId,
-          ...(resource.kind === 'character-action' ? { requiresExplicitActionTarget: true } : {}) },
+          ...(resource.kind === 'character-action' || resource.kind === 'character-skin' ? { requiresExplicitActionTarget: true } : {}) },
         ...(resource.sourcePin?.location ? { sourceLocation: resource.sourcePin.location } : {}),
         ...(resource.sourcePin ? { sourceVersion: resource.sourcePin.projectUpdatedAt } : {}),
-        next: ['resource.source', 'resource.preview', 'resource.apply'],
+        next: resource.kind === 'character-skin' ? ['resource.source'] : ['resource.source', 'resource.preview', 'resource.apply'],
       });
     }
     if (command.action === 'suggest-closeout' || command.action === 'decide-closeout') {
@@ -1311,9 +1369,18 @@ export function createDesktopAutomationSeries(options: {
         const exact = existing.find(row => row.closeoutToken === token && row.sourcePin?.definitionHash === definitionHash && row.sourcePin.projectId === episode.projectId);
         const dismissed = currentSeries.closeoutDismissals?.some(row => row.token === token && row.episodeId === episode.episodeId && row.shotId === shot.id);
         const status = exact ? 'retained' : dismissed ? 'dismissed' : existing.length ? 'existing-other-version' : 'suggested';
-        return [{ shotId: shot.id, name: shot.name, token, definitionHash, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested',
+        return [{ shotId: shot.id, name: shot.name, token, definitionHash, kind: 'whole-shot' as const, resourceId: shot.id, timeMs: 0, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested',
           ...(exact ? { resourceRecordId: exact.id } : {}) }];
       });
+      const componentRows = (project: Project) => closeoutParts(project).map(part => {
+        const token = fingerprint([currentSeries.id, episode.episodeId, episode.projectId, part.kind, part.resourceId, part.definitionHash]);
+        const existing = currentSeries.resources.filter(row => row.episodeId === episode.episodeId && row.kind === part.kind && row.resourceId === part.resourceId);
+        const exact = existing.find(row => row.closeoutToken === token && row.sourcePin?.definitionHash === part.definitionHash && row.sourcePin.projectId === episode.projectId);
+        const dismissed = currentSeries.closeoutDismissals?.some(row => row.token === token && row.episodeId === episode.episodeId);
+        const status = exact ? 'retained' : dismissed ? 'dismissed' : existing.length ? 'existing-other-version' : 'suggested';
+        return { ...part, token, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested', ...(exact ? { resourceRecordId: exact.id } : {}) };
+      });
+      const components = componentRows(saved.project);
       const editorMatchesSaved = () => {
         if (!workbench) return true;
         const live = matchedEditor(workbench);
@@ -1325,7 +1392,9 @@ export function createDesktopAutomationSeries(options: {
           return final && shotApproval(live.project, shot.id)?.status === 'approved'
             ? [fingerprint([currentSeries.id, episode.episodeId, episode.projectId, final, fingerprint(shot)])] : [];
         }).sort();
-        return JSON.stringify(localTokens) === JSON.stringify(rows.map(row => row.token).sort());
+        return JSON.stringify(localTokens) === JSON.stringify(rows.map(row => row.token).sort()) &&
+          JSON.stringify(componentRows(live.project).map(row => [row.token, row.shotId, row.timeMs])) ===
+          JSON.stringify(components.map(row => [row.token, row.shotId, row.timeMs]));
       };
       const stillCurrent = async () => await realpath(episode.projectRoot).catch(() => undefined) === saved.root &&
         await projectFileVersion(saved.root).catch(() => undefined) === saved.version && editorMatchesSaved();
@@ -1334,11 +1403,16 @@ export function createDesktopAutomationSeries(options: {
         // Existing and rejected entries are separately counted, not silently
         // promoted to approval. This is authored-input evidence, not film QA.
         const candidates = rows.filter(row => row.status === 'suggested');
+        const componentCandidates = components.filter(row => row.status === 'suggested');
         return ok({ scope: 'saved-finalized-shot-inputs', suggestions: candidates.slice(0, 8), omitted: Math.max(0, candidates.length - 8),
+          componentSuggestions: componentCandidates.slice(0, 12), componentOmitted: Math.max(0, componentCandidates.length - 12),
+          componentRetained: components.filter(row => row.status === 'retained').length,
+          componentDismissed: components.filter(row => row.status === 'dismissed').length,
+          componentOtherVersion: components.filter(row => row.status === 'existing-other-version').length,
           retained: rows.filter(row => row.status === 'retained').length, dismissed: rows.filter(row => row.status === 'dismissed').length,
           otherVersion: rows.filter(row => row.status === 'existing-other-version').length });
       }
-      const row = rows.find(row => row.shotId === command.shotId && row.token === command.token);
+      const row = [...rows, ...components].find(row => row.shotId === command.shotId && row.token === command.token);
       if (!row || !await stillCurrent()) return reject('收工建议来源已变化，请重新检查。');
       if (row.status !== 'suggested') return ok({ status: row.status, affectsSavedProjects: false, resourceRecordId: row.resourceRecordId });
       if (command.decision === 'dismiss') {
@@ -1348,11 +1422,11 @@ export function createDesktopAutomationSeries(options: {
       } else {
         const id = `closeout-${row.token.slice(0, 48)}`;
         if (currentSeries.resources.some(resource => resource.id === id)) return reject('已有同名资源记录，请重新核对。');
-        currentSeries.resources.push(SeriesResourceSchema.parse({ id, episodeId: episode.episodeId, resourceId: row.shotId,
-          kind: 'whole-shot', status: 'unused-candidate', recordedBy: command.recordedBy, closeoutToken: row.token,
-          suitability: '已定稿镜头的目录留存候选；未确认成片观感或对外授权。',
+        currentSeries.resources.push(SeriesResourceSchema.parse({ id, episodeId: episode.episodeId, resourceId: row.resourceId,
+          kind: row.kind, status: 'unused-candidate', recordedBy: command.recordedBy, closeoutToken: row.token,
+          suitability: '已定稿镜头的正式输入引用候选；未确认成片观感或对外授权。',
           sourcePin: { projectId: episode.projectId, projectUpdatedAt: saved.project.updatedAt, definitionHash: row.definitionHash,
-            location: { shotId: row.shotId, timeMs: 0 } } }));
+            location: { shotId: row.shotId, timeMs: row.timeMs } } }));
       }
       await save(store, workbench, async () => { if (!await stillCurrent()) throw Error('收工建议来源已变化，请重新检查。'); });
       return ok({ status: command.decision === 'keep' ? 'retained' : 'dismissed', affectsSavedProjects: false,

@@ -205,7 +205,7 @@ const approvalHistory = approval.extend({
   outcome: z.enum(['source-replaced', 'withdrawn', 'superseded']),
 });
 export const SeriesResourceSchema = z.strictObject({
-  id, episodeId: id, resourceId: id, kind: z.enum(['recipe', 'animation-segment', 'shot-template', 'whole-shot', 'motion-preset', 'character-action']),
+  id, episodeId: id, resourceId: id, kind: z.enum(['recipe', 'animation-segment', 'shot-template', 'whole-shot', 'motion-preset', 'character-action', 'character', 'character-skin', 'image', 'audio', 'shared-scene']),
   status: z.enum(['unused-candidate', 'used', 'director-approved']), recordedBy: label,
   suitability: z.string().trim().max(512), scope: label.optional(),
   sourcePin: sourcePin.optional(), actualUses: z.array(savedUse).max(64).optional(), approval: approval.optional(), scopedApprovals: z.array(approval).optional(), approvalHistory: z.array(approvalHistory).optional(),

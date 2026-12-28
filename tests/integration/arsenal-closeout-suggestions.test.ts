@@ -18,7 +18,12 @@ it('suggests saved finalized shot candidates only, preserves explicit declines a
     const root = path.join(folder, 'episode.pandastage'), userData = path.join(folder, 'app');
     const created = (await service.create(root, { name: '收工' })).project;
     const fixture = buildProject();
-    let project = ProjectSchema.parse({ ...fixture, id: created.id, shots: fixture.shots.map(shot => ({ ...shot, name: '修后定稿' })) });
+    const soundId = '10000000-0000-4000-8000-000000000099', clipId = '10000000-0000-4000-8000-000000000098';
+    let project = ProjectSchema.parse({ ...fixture, id: created.id,
+      assets: [...fixture.assets, { id: soundId, kind: 'audio', name: '街声', relativePath: 'street.wav', mimeType: 'audio/wav',
+        durationMs: 1000, metadata: { status: 'ready', warnings: [] } }],
+      shots: fixture.shots.map(shot => ({ ...shot, name: '修后定稿', audioClips: [{ id: clipId, name: '街声', role: 'sfx',
+        startMs: 100, endMs: 400, assetId: soundId, volume: 1 }] })) });
     project = editShotApproval(project, IDS.shot, 'finalize');
     const ids: string[] = [IDS.shot];
     for (const name of ['已留存', '明确不要', '未定稿']) {
@@ -69,5 +74,40 @@ it('suggests saved finalized shot candidates only, preserves explicit declines a
     // Same clean open editor identity/revision, actual disk dependencies newer.
     expect(await series({ name: 'series.continuity', seriesId: 's', action: 'suggest-closeout', episodeId: 'e1' }, scope)).toMatchObject({ ok: false });
     expect((JSON.parse(await readFile(path.join(userData, 'creative-studio-continuity.json'), 'utf8')).series[0].resources as unknown[])).toHaveLength(2);
+    const afterBytes = await readFile(path.join(root, 'project.json'));
+    const componentRows = (await suggestions()).componentSuggestions as { kind: string; resourceId: string; shotId: string; token: string; timeMs: number }[];
+    expect(componentRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'image', resourceId: IDS.assetBg, shotId: IDS.shot }),
+      expect.objectContaining({ kind: 'character', resourceId: IDS.character, shotId: IDS.shot }),
+      expect.objectContaining({ kind: 'audio', resourceId: soundId, shotId: IDS.shot, timeMs: 100 }),
+    ]));
+    expect(componentRows.filter(row => row.resourceId === IDS.assetBg)).toHaveLength(1);
+    const image = componentRows.find(row => row.resourceId === IDS.assetBg)!, audio = componentRows.find(row => row.resourceId === soundId)!;
+    const keepPart = { ...keep, shotId: image.shotId, token: image.token };
+    const dismissPart = { ...dismiss, shotId: audio.shotId, token: audio.token };
+    const keptPart = await read(keepPart);
+    expect(keptPart).toMatchObject({ status: 'retained', affectsSavedProjects: false });
+    if (typeof keptPart.resourceRecordId !== 'string') throw Error('Missing retained component record ID');
+    expect(await read(dismissPart)).toMatchObject({ status: 'dismissed' });
+    expect(await read(keepPart)).toMatchObject({ status: 'retained', resourceRecordId: keptPart.resourceRecordId });
+    const afterParts = await suggestions();
+    expect(afterParts).toMatchObject({ componentRetained: 1, componentDismissed: 1,
+      componentSuggestions: [expect.objectContaining({ kind: 'character', resourceId: IDS.character })] });
+    const part = JSON.parse(await readFile(path.join(userData, 'creative-studio-continuity.json'), 'utf8')).series[0].resources
+      .find((row: { id: string }) => row.id === keptPart.resourceRecordId);
+    expect(part).toMatchObject({ kind: 'image', resourceId: IDS.assetBg, status: 'unused-candidate', sourcePin: { location: { shotId: IDS.shot, timeMs: 0 } } });
+    expect(part.approval).toBeUndefined();
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(afterBytes);
+    expect(await read({ action: 'locate-resource', resourceRecordId: keptPart.resourceRecordId })).toMatchObject({ evidenceStatus: 'verified' });
+    // Leave the old asset definition intact but remove its exact saved use.
+    const beforeRemoval = (await service.openReadOnly(root)).project;
+    const unfinalized = editShotApproval(beforeRemoval, IDS.shot, 'unlock');
+    await service.save(root, unfinalized);
+    expect(await read({ action: 'locate-resource', resourceRecordId: keptPart.resourceRecordId })).toMatchObject({ evidenceStatus: 'stale' });
+    const changedInput = ProjectSchema.parse({ ...unfinalized, shots: unfinalized.shots.map(shot => shot.id === IDS.shot
+      ? { ...shot, layers: shot.layers.filter(layer => layer.id !== IDS.layerAsset && layer.id !== IDS.layerBg), backgroundLayerId: null }
+      : shot) });
+    await service.save(root, editShotApproval(changedInput, IDS.shot, 'finalize'));
+    expect(await read({ action: 'locate-resource', resourceRecordId: keptPart.resourceRecordId })).toMatchObject({ evidenceStatus: 'stale' });
   } finally { await rm(folder, { recursive: true, force: true }); }
 });

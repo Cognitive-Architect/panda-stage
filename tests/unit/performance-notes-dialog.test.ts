@@ -468,13 +468,15 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const seed = graphicFaceProject();
   const project = { ...seed, shotFinals: [{ shotId: IDS.shot, shot: 'a'.repeat(64), assets: 'b'.repeat(64), cast: 'c'.repeat(64), dialogue: 'd'.repeat(64), scene: 'e'.repeat(64) }] };
-  let kept = false;
+  let kept = false, dismissed = false;
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
     if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
-    if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0 } };
-    if (command.action === 'decide-closeout') { kept = true; return { ok: true, data: { status: 'retained' } }; }
+    if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0,
+      componentSuggestions: dismissed ? [] : [{ shotId: IDS.shot, token: 'e'.repeat(64), name: '街声', kind: 'audio', timeMs: 100 }],
+      componentRetained: 0, componentDismissed: dismissed ? 1 : 0, componentOtherVersion: 0, componentOmitted: 0 } };
+    if (command.action === 'decide-closeout') { if (command.token === 'e'.repeat(64)) { dismissed = true; return { ok: true, data: { status: 'dismissed' } }; } kept = true; return { ok: true, data: { status: 'retained' } }; }
     return { ok: true, data: {} };
   });
   vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
@@ -494,6 +496,10 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
     expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', episodeId: 'e1', shotId: IDS.shot, token: 'f'.repeat(64), decision: 'keep', recordedBy: '导演' }));
     expect(section.textContent).toContain('待选素材记录');
     expect(section.textContent).not.toContain('本次定稿');
+    expect(section.textContent).toContain('街声');
+    await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '不留存')!.click());
+    expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', token: 'e'.repeat(64), decision: 'dismiss' }));
+    expect(section.textContent).not.toContain('街声');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
