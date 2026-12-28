@@ -80,6 +80,7 @@ it('passes the manual two-point registration to the same impact and candidate op
     ] };
     if (action.kind === 'start') return { setId: 'set', candidates: [{ id: 'old' }, { id: 'new' }] };
     if (action.kind === 'preview') return { status: 'previewed' };
+    if (action.kind === 'confirm') return { status: 'confirmed', directorReviewStatus: 'recorded' };
     throw Error('unexpected');
   });
   let settled: Promise<void> | undefined;
@@ -104,6 +105,8 @@ it('passes the manual two-point registration to the same impact and candidate op
       input: expect.objectContaining({ targets: [{ layerId: 'prop' }], calibration: expect.any(Object) }) }] }] }));
     await click('原画 · 握住'); await click('新画稿 · 握住');
     expect(run).toHaveBeenCalledWith({ kind: 'preview', setId: 'set', candidateId: 'new', shotId: 'A', auditLocation: { revision: 5, timeMs: 125, layerIds: ['prop'] } });
+    await click('采用所选 1 镜');
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ kind: 'confirm', setId: 'set', candidateId: 'new' }));
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }

@@ -20,7 +20,7 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
   const [points, setPoints] = useState(['', '', '', '']);
   const [storedImpact, setImpact] = useState<Impact>();
   const [chosen, setChosen] = useState<string[]>([]);
-  const [review, setReview] = useState<{ setId: string; candidateId: string; originalId: string; seen: string[]; partialMedia?: true }>();
+  const [review, setReview] = useState<{ setId: string; candidateId: string; originalId: string; seen: string[]; seenFrames: string[]; partialMedia?: true }>();
   const [notice, setNotice] = useState('');
   const images = assets.filter(asset => asset.kind === 'image' && asset.sha256);
   const pointValues = points.map(value => {
@@ -39,6 +39,12 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
   }
   const key = (row: Impact['rows'][number]) => row.shotId + '/' + row.layerId + '/' + (row.partId ?? '');
   const selected = [...shotRows].filter(([, rows]) => rows.some(row => chosen.includes(key(row)))).map(([id]) => id);
+  const reviewed = (id: string) => {
+    if (review?.seen.includes(id)) return true;
+    const rows = (shotRows.get(id) ?? []).filter(row => chosen.includes(key(row)));
+    return !!rows.length && rows.every(row => row.reviewFrames?.length && row.reviewFrames.every((_, index) =>
+      ['原画', '新画稿'].every(label => review?.seenFrames.includes(key(row) + '/' + index + '/' + label))));
+  };
   const selectionPlan = groupArtworkReturnMatches((impact?.rows ?? []).filter(row => chosen.includes(key(row))), input);
   const toggle = (rows: Impact['rows'], checked: boolean) => {
     setReview(undefined);
@@ -90,6 +96,9 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
             const reply = await run({ kind: 'preview', setId: review.setId, candidateId: label === '原画' ? review.originalId : review.candidateId,
               shotId: id, auditLocation: { revision, timeMs: frame.timeMs, layerIds: [row.layerId] } });
             if (reply.status !== 'previewed') throw Error('此接触帧不可预览。');
+            const seenFrame = key(row) + '/' + index + '/' + label;
+            setReview(current => current?.setId === review.setId && !current.seenFrames.includes(seenFrame)
+              ? { ...current, seenFrames: [...current.seenFrames, seenFrame] } : current);
           })}>{label} · {frame.label}</Button>)}
       </span>))}
       {review && selected.includes(id) && (['原画', '新画稿'] as const).map(label => <Button key={label} variant="secondary"
@@ -106,9 +115,9 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
           goal: '让新画稿回到选中旧镜', variants: [{ label: '新画稿', operations: selectionPlan.operations }] });
         const [original, candidate] = result.candidates as { id: string }[];
         if (!original || !candidate) throw Error('未建立原画与新画稿试演。');
-        setReview({ setId: String(result.setId), candidateId: candidate.id, originalId: original.id, seen: [] });
+        setReview({ setId: String(result.setId), candidateId: candidate.id, originalId: original.id, seen: [], seenFrames: [] });
       })}>建立试演</Button>}
-    {impact && review && <Button disabled={pending || review.seen.length !== selected.length} onClick={() => handle(async run => {
+    {impact && review && <Button disabled={pending || !selected.every(reviewed)} onClick={() => handle(async run => {
       const result = await run({ kind: 'confirm', expectedRevision: revision, setId: review.setId, candidateId: review.candidateId,
         ...(review.partialMedia && { acceptPartialMedia: true }) });
       if (result.status === 'retention-incomplete') {

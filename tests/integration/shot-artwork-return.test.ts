@@ -9,7 +9,7 @@ import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime, LayerMotionService, LayerService, ProjectSchema, resolveLayerVisualParts, ShotService, type Project } from '../../src/domain';
 import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
 import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
-import { planShotArtworkReturn } from '../../src/domain/services/ShotArtworkReturnService';
+import { planShotArtworkReturn, type ShotArtworkReturnInput } from '../../src/domain/services/ShotArtworkReturnService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -21,6 +21,8 @@ import { DirectorReceiptSchema } from '../../src/shared/desktop-automation-direc
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { planPropHandoff } from '../../src/domain/services/PropHandoffService';
+import { handoffFixture } from '../helpers/propHandoffFixture';
 import { appearanceTurnFixture } from '../helpers/appearanceTurnFixture';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { withBones } from '../helpers/boneTreeFixtures';
@@ -99,7 +101,7 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
         if (asset.kind !== 'image') return asset;
         const color = 40 + i * 30;
         const data = fixturePixels(asset.width, asset.height, color, asset.id === padded
-          ? { x: 2, y: 3, width: propAsset.width, height: propAsset.height } : undefined);
+          ? { x: 2, y: 3, width: propAsset.width + 2, height: propAsset.height + 3 } : undefined);
         const bytes = encodeRgbaPng({ width: asset.width, height: asset.height, data });
         const relativePath = 'assets/' + path.basename(asset.relativePath);
         const file = path.join(root, relativePath);
@@ -229,19 +231,56 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(editor.getSnapshot()!.project.shots[0]).toEqual(adopted.shots[0]);
     expect(editor.getSnapshot()!.project.shots[1]).toEqual(adopted.shots[1]);
     // A different-sized real transparent PNG, adopted through the same formal route.
+    const beforeLocks = editor.getSnapshot()!.project;
+    const lockedStage = beforeLocks.shots[0]!.layers.filter(layer => layer.source.kind === 'character' || layer.id === beforeLocks.shots[0]!.backgroundLayerId);
+    editor.updateProject(lockedStage.reduce((current, layer) =>
+      new LayerService().setLocked(current, first.id, layer.id, true), beforeLocks), '锁定演员与布景');
     const beforeRegistration = editor.getSnapshot()!.project;
-    const calibratedInput = { originalAssetId: propAssetId, replacementAssetId: padded,
+    const calibratedInput: ShotArtworkReturnInput = { originalAssetId: propAssetId, replacementAssetId: padded,
       calibration: { original: [{ x: 0, y: 0 }, { x: propAsset.width, y: 0 }],
         replacement: [{ x: 2, y: 3 }, { x: propAsset.width + 2, y: 3 }] }, targets: [{ layerId: prop.id }] };
+    const affected = await wire({ kind: 'artwork-return-impact', scopeShotIds: [first.id], input: calibratedInput });
+    const affectedRow = affected.data.rows.find((row: { layerId: string }) => row.layerId === prop.id);
+    expect(affectedRow).toMatchObject({ reviewFrames: expect.arrayContaining([
+      expect.objectContaining({ timeMs: 0, label: expect.stringContaining('握点／前后遮挡') }),
+    ]) });
+    expect(affectedRow.blocked).toBeUndefined();
+    const incompatible = { ...calibratedInput, calibration: {
+      original: [{ x: 0, y: 0 }, { x: propAsset.width, y: 0 }],
+      replacement: [{ x: propAsset.width + 6, y: propAsset.height + 8 }, { x: propAsset.width + 6, y: propAsset.height + 7 }],
+    } };
+    // Shift the image away from the authored grip using two valid pixels.
+    const incompatibleImpact = await wire({ kind: 'artwork-return-impact', scopeShotIds: [first.id], input: incompatible });
+    expect(incompatibleImpact.data.rows.find((row: { layerId: string }) => row.layerId === prop.id).blocked).toContain('原握点');
+    expect(editor.getSnapshot()!.project).toBe(beforeRegistration);
+    const lockedTarget = new LayerService().setLocked(beforeRegistration, first.id, prop.id, true);
+    expect(planShotArtworkReturn(lockedTarget, calibratedInput).rows.find(row => row.layerId === prop.id)?.blocked).toContain('解锁');
     const calibrated = await wire({ kind: 'start', shotIds: [first.id], goal: '新画稿握点配准', variants: [{ label: '透明边距', operations: [
       { name: 'shot.artwork-return', shotId: first.id, input: calibratedInput },
     ] }] });
     const calibratedId = calibrated.data.candidates[1].id;
-    expect(await wire({ kind: 'preview', setId: calibrated.data.setId, candidateId: calibratedId, shotId: first.id })).toMatchObject({ ok: true });
+    expect(await wire({ kind: 'preview', setId: calibrated.data.setId, candidateId: calibratedId, shotId: first.id,
+      auditLocation: { revision: affected.data.revision, timeMs: 0, layerIds: [prop.id] } })).toMatchObject({ ok: true });
     const previewProp = preview!.shots[0]!.layers.find(layer => layer.id === prop.id)!;
     expect(previewProp.source).toEqual({ kind: 'asset', assetId: padded, artworkRegistration: { scale: 1, rotationDeg: 0,
       x: -propAsset.width / 2 - 2, y: -propAsset.height / 2 - 3 } });
     expect(editor.getSnapshot()!.project).toBe(beforeRegistration);
+    const originalSheet = beforeRegistration.shots[0]!;
+    const previewSheet = preview!.shots[0]!;
+    expect(previewSheet.layers.filter(layer => layer.id !== prop.id)).toEqual(originalSheet.layers.filter(layer => layer.id !== prop.id));
+    expect(previewSheet.timelineEvents).toEqual(originalSheet.timelineEvents);
+    expect(previewSheet.dialogues).toEqual(originalSheet.dialogues);
+    expect(previewSheet.audioClips).toEqual(originalSheet.audioClips);
+    expect(previewSheet.camera).toEqual(originalSheet.camera);
+    expect(previewProp.parentKeys).toEqual(originalSheet.layers.find(layer => layer.id === prop.id)!.parentKeys);
+    expect(previewProp.contactMarks).toEqual(originalSheet.layers.find(layer => layer.id === prop.id)!.contactMarks);
+    for (const frame of affectedRow.reviewFrames as { timeMs: number }[]) {
+      const oldPose = evaluateShotAtTime(originalSheet, frame.timeMs, beforeRegistration).layers.find(layer => layer.id === prop.id)!;
+      const newPose = evaluateShotAtTime(previewSheet, frame.timeMs, preview!).layers.find(layer => layer.id === prop.id)!;
+      expect(evaluatedLayerWorldMatrix(newPose)).toEqual(evaluatedLayerWorldMatrix(oldPose));
+      expect(newPose.effectiveDepth).toBe(oldPose.effectiveDepth);
+      expect(newPose.parentAttachmentFallback).toBeUndefined();
+    }
     const calibratedReceipt = await wire({ kind: 'confirm', setId: calibrated.data.setId, candidateId: calibratedId });
     expect(calibratedReceipt).toMatchObject({ ok: true, data: { changed: true, directorReviewStatus: 'recorded' } });
     await projects.save(root, editor.getSnapshot()!.project);
@@ -250,6 +289,8 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(await wire({ kind: 'reverse', reviewId: calibratedReceipt.data.directorReviewId, operationId: randomUUID(),
       groups: [{ shotId: first.id, kind: 'content' }] }, false, 'director.review')).toMatchObject({ ok: true, data: { status: 'reversed', changed: true } });
     expect(editor.getSnapshot()!.project.shots).toEqual(beforeRegistration.shots);
+    editor.updateProject(lockedStage.reduce((current, layer) =>
+      new LayerService().setLocked(current, first.id, layer.id, layer.locked), editor.getSnapshot()!.project), '恢复独立测试的锁定选择');
     // Repeated editorial use: explicitly separate only the second occurrence,
     // then use the same Main-backed artwork custody, preview and adoption.
     const sequenceId = randomUUID(), firstOccurrence = randomUUID(), secondOccurrence = randomUUID();
@@ -633,4 +674,33 @@ it.each([false, true])('reverses the first fitted shoulder key and hand artwork 
     expect(partial.keptConflicts).not.toHaveLength(0);
     expect(readLayer(partial.project)).toEqual(readLayer(conflicting));
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+
+it('preserves the already supported direct same-size source replacement on a native linked handoff', () => {
+  const { project, shotId, input } = handoffFixture();
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const durationMs = project.shots.find(shot => shot.id === shotId)!.durationMs;
+  const staged = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '真实交接', occurrences: [
+      { id: occurrenceId, shotId, sourceInMs: 0, sourceOutMs: durationMs },
+    ] }] });
+  const handoff = planPropHandoff(staged, shotId, { ...input, editorialCut: { sequenceId, occurrenceId, frame: 8 } }).project;
+  const shot = handoff.shots.find(row => row.id === shotId)!;
+  const prop = shot.layers.find(row => row.id === input.propId)!;
+  expect(prop.contactPasses?.some(pass => pass.handoffLink?.kind === 'editorial')).toBe(true);
+  if (prop.source.kind !== 'asset') throw Error('missing linked prop');
+  const art = handoff.assets.find(row => prop.source.kind === 'asset' && row.id === prop.source.assetId)!;
+  if (art.kind !== 'image') throw Error('missing prop artwork');
+  const replacementAssetId = randomUUID();
+  const base = ProjectSchema.parse({ ...handoff, assets: [
+    ...handoff.assets.map(row => row.id === art.id ? { ...row, sha256: 'a'.repeat(64) } : row),
+    { ...art, id: replacementAssetId, relativePath: 'assets/linked-replacement.png', sha256: 'b'.repeat(64) },
+  ] });
+  const result = planShotArtworkReturn(base, { originalAssetId: art.id, replacementAssetId, targets: [{ layerId: prop.id }] }, shotId);
+  expect(result.rows.find(row => row.layerId === prop.id)?.blocked).toBeUndefined();
+  const changed = result.project.shots.find(row => row.id === shotId)!;
+  expect(changed.layers.find(row => row.id === prop.id)).toEqual({ ...prop, source: { kind: 'asset', assetId: replacementAssetId } });
+  expect(changed.layers.filter(row => row.id !== prop.id)).toEqual(shot.layers.filter(row => row.id !== prop.id));
+  expect(result.project.shots.filter(row => row.id !== shotId)).toEqual(base.shots.filter(row => row.id !== shotId));
 });
