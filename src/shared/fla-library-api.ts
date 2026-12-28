@@ -225,6 +225,21 @@ export const ArsenalVariantComparisonSchema = z.strictObject({ purpose: VariantP
     reason: z.enum(['recorded-size', 'whole-image-observed-size', 'whole-image-observed-size-unverified', 'size-unverified', 'editable-parts-observed', 'editable-parts-unverified']),
     preferredIds: z.array(z.uuid()).max(48),
   })).max(24).optional(),
+  // A read-only comparison of already retained exact byte versions; no
+  // current-source or semantic identity verification is implied.
+  actorLinks: z.strictObject({
+    basis: z.literal('selected-historical-records'), comparedPairs: z.int().nonnegative(),
+    unknownPairs: z.int().nonnegative(), omitted: z.int().nonnegative(),
+    rows: z.array(z.strictObject({
+      members: z.tuple([VariantMember.extend({ sourceSha256: z.hash('sha256'), actor: ActorName.optional() }),
+        VariantMember.extend({ sourceSha256: z.hash('sha256'), actor: ActorName.optional() })]),
+      status: z.enum(['recorded-same-assignment','recorded-conflict','name-visual-conflict','hypothesis','unknown']),
+      name: z.enum(['same-authored-name','same-leaf-different-path','different-name']),
+      structure: z.enum(['same-recorded-class','different-recorded-class','unknown']),
+      visual: z.enum(['similar-retained-cover','different-retained-cover','unknown']),
+      variantSeparated: z.boolean(),
+    })).max(12),
+  }).optional(),
   separated: z.array(VariantPair).max(1128).optional(),
 });
 export type ArsenalVariantComparison = z.infer<typeof ArsenalVariantComparisonSchema>;

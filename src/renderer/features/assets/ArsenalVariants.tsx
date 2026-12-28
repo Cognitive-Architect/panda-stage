@@ -36,7 +36,7 @@ export function ArsenalVariants({ cards, invoke, locked, onPick, onClose }: {
   const [purpose, setPurpose] = useState<ArsenalVariantComparison['purpose']>('cover');
   const [state, setState] = useState<{ key: string; result?: ArsenalVariantComparison; skipped?: number; message?: string }>();
   const ids = cards.map(card => card.id).join(',');
-  const key = JSON.stringify([purpose, cards.map(card => [card.id, card.candidate, card.frameIndex])]);
+  const key = JSON.stringify([purpose, cards.map(card => [card.id, card.candidate, card.frameIndex, card.actor])]);
   useEffect(() => {
     let live = true;
     void invoke({ kind: 'shelf', action: { type: 'variant-groups', ids: ids.split(','), purpose } }).then(value => {
@@ -119,6 +119,25 @@ export function ArsenalVariants({ cards, invoke, locked, onPick, onClose }: {
       <small>已分开 {cards.filter(card => card.id === first || card.id === second).map(versionLabel).join(' / ')}</small>
       <Button variant="secondary" disabled={locked || correcting === key} onClick={() => void separate(first, second, false)}>恢复相似核对</Button>
     </div>)}
+    {current?.result?.actorLinks && <details>
+      <summary>跨原稿演员线索（{current.result.actorLinks.rows.length}）</summary>
+      <p>只比较已精查的历史版本；不等于身份确认，换版须重新精查。可返回选集改归演员。</p>
+      <small>确切历史版本对比 {current.result.actorLinks.comparedPairs} 对 · 未能形成关联线索 {current.result.actorLinks.unknownPairs} 对
+        {current.result.actorLinks.omitted ? ' · 另有 ' + current.result.actorLinks.omitted + ' 对未显示' : ''}</small>
+      {current.result.actorLinks.rows.map(link => <div key={link.members.map(member => member.id).join(':')}>
+        <strong>{{'recorded-same-assignment':'已有相同演员归属','recorded-conflict':'演员归属冲突','name-visual-conflict':'同名但留图需复查','hypothesis':'可能相关，待导演核对','unknown':'身份待核对'}[link.status]}</strong>
+        {link.members.map(member => {
+          const card = cards.find(row => row.id === member.id);
+          return <div key={member.id}><Button variant="secondary" disabled={locked || !card} onClick={() => { if (card) onPick(card); }}>
+            {member.candidate.relativePath}{member.candidate.archiveEntry ? ' / ' + member.candidate.archiveEntry : ''} · {member.candidate.libraryItemName}
+          </Button><small> · {member.actor ?? '未归演员'}</small><VersionEvidence member={member} /></div>;
+        })}
+        <small>{{'same-authored-name':'原名相同','same-leaf-different-path':'末级名称相同、路径不同','different-name':'原名不同'}[link.name]} ·
+          {{'same-recorded-class':'已核对结构分类相同','different-recorded-class':'已核对结构分类不同','unknown':'结构分类未知'}[link.structure]} ·
+          {{'similar-retained-cover':'历史留图布局相近','different-retained-cover':'历史留图布局未达相近条件','unknown':'历史留图未知'}[link.visual]}
+          {link.variantSeparated && ' · 已由导演分开版本，不能据此合并身份'}</small>
+      </div>)}
+    </details>}
     {!!current?.skipped && <small>另有 {current.skipped} 个记录不可核对。</small>}
   </section>;
 }

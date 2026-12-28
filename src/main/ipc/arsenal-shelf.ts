@@ -401,7 +401,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           separated.push([first, second]);
       }
       const variants = { ...compareRecordedFrames(records, action.purpose),
-        similarGroups: compareSimilarRecordedFrames(records, action.purpose, new Set(separated.map(pair => JSON.stringify(pair)))),
+        ...compareSimilarRecordedFrames(records, action.purpose, new Set(separated.map(pair => JSON.stringify(pair)))),
         separated };
       return { kind: 'shelf', items: [], next: null, variants, skipped };
     }

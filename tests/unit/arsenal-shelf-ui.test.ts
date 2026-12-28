@@ -437,6 +437,12 @@ it('lets the director split and restore a visual hypothesis without reconnecting
       similarGroups: split ? [] : [{basis:'retained-cover-hypothesis' as const, members:cards,
         reasons:['appearance' as const,'parts-variant-possible' as const], reason:'recorded-size' as const, preferredIds:[cards[0]!.id]}],
       separated: split ? [[cards[1]!.id,cards[2]!.id]] : [],
+      actorLinks:{basis:'selected-historical-records',comparedPairs:3,unknownPairs:0,omitted:0,rows:[{
+        members:[{...cards[1]!,sourceSha256:'1'.repeat(64),actor:'甲'},{...cards[2]!,sourceSha256:'2'.repeat(64),actor:'乙'}],
+        status:'recorded-conflict',name:'same-authored-name',structure:'different-recorded-class',visual:'similar-retained-cover',
+        variantSeparated:split,
+      }]},
+
     }};
     return {kind: 'shelf', items: cards, next: null};
   });
@@ -448,6 +454,10 @@ it('lets the director split and restore a visual hypothesis without reconnecting
     await act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === '核对重复版本')!.click());
     const section = el.querySelector('[aria-label="重复版本核对"]')!;
     expect(section.textContent).toContain('可能是整图与分件版');
+    expect(section.textContent).toContain('演员归属冲突');
+    expect(section.textContent).toContain('历史留图布局相近');
+    expect(section.textContent).toContain('不等于身份确认');
+
     const similar = section.querySelector('[aria-label="疑似相似版本组"]')!;
     const picker = [...similar.querySelectorAll<HTMLSelectElement>('select')].find(select => select.getAttribute('aria-label')?.includes('actor-1.fla'))!;
     picker.value = cards[2]!.id;

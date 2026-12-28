@@ -208,7 +208,7 @@ function variantLayout(bytes?: Uint8Array) {
 
 const variantPair = (a: string, b: string) => JSON.stringify([a, b].sort());
 export function compareSimilarRecordedFrames(records: readonly VariantRecord[], purpose: ArsenalVariantComparison['purpose'],
-  separated: ReadonlySet<string>): NonNullable<ArsenalVariantComparison['similarGroups']> {
+  separated: ReadonlySet<string>): Pick<ArsenalVariantComparison, 'similarGroups' | 'actorLinks'> {
   const eligible = records.flatMap(record => {
     // Historical byte identity is mandatory; a metadata-only card can never
     // prove that a hypothesis refers to a stable version.
@@ -218,18 +218,26 @@ export function compareSimilarRecordedFrames(records: readonly VariantRecord[], 
   });
   type Row = typeof eligible[number];
   type Reason = 'appearance' | 'recolor-possible' | 'parts-variant-possible';
-  function relation(a: Row, b: Row): Reason[] {
-    if (separated.has(variantPair(a.card.id, b.card.id))) return [];
-    if (a.card.actor && b.card.actor && a.card.actor !== b.card.actor) return [];
+  const compared = new Map<string, Reason[]>();
+  function visualRelation(a: Row, b: Row): Reason[] {
+    const key = variantPair(a.card.id, b.card.id), cached = compared.get(key);
+    if (cached) return cached;
     const appearance = aspectSimilarity('composition', 0, a.layout, b.layout);
     const contour = aspectSimilarity('pose', 0, a.layout, b.layout);
     // Strong shared arrangement and contours are only a visual hypothesis.
-    // Different actor labels always win; author names alone never qualify.
-    if (contour < .88 || appearance < .72) return [];
+    // This threshold is only a visual signal; assignments and explicit
+    // separations still govern the original similar-version grouping.
+    if (contour < .88 || appearance < .72) { compared.set(key, []); return []; }
     const result: Reason[] = ['appearance'];
     if (aspectSimilarity('color', 0, a.layout, b.layout) < .8) result.push('recolor-possible');
     if (a.card.partEvidence && b.card.partEvidence && a.card.partEvidence !== b.card.partEvidence) result.push('parts-variant-possible');
+    compared.set(key, result);
     return result;
+  }
+  function relation(a: Row, b: Row): Reason[] {
+    if (separated.has(variantPair(a.card.id, b.card.id))) return [];
+    if (a.card.actor && b.card.actor && a.card.actor !== b.card.actor) return [];
+    return visualRelation(a, b);
   }
   const groups: Row[][] = [];
   // Complete-link grouping avoids a chain of pairwise similarities joining
@@ -238,7 +246,7 @@ export function compareSimilarRecordedFrames(records: readonly VariantRecord[], 
     const group = groups.find(rows => rows.every(other => relation(row, other).length));
     if (group) group.push(row); else groups.push([row]);
   }
-  return groups.flatMap<NonNullable<ArsenalVariantComparison['similarGroups']>[number]>(group => {
+  const similarGroups = groups.flatMap<NonNullable<ArsenalVariantComparison['similarGroups']>[number]>(group => {
     if (group.length < 2 || new Set(group.map(recordedVariantKey)).size < 2) return [];
     const reasons = [...new Set(group.flatMap((row, i) => group.slice(i + 1).flatMap(other => relation(row, other))))];
     const members = group.map(({ card: { id, candidate, frameIndex, frameCount, originalSize, partEvidence } }) =>
@@ -248,4 +256,44 @@ export function compareSimilarRecordedFrames(records: readonly VariantRecord[], 
       reason: editable.length ? 'editable-parts-observed' as const : 'editable-parts-unverified' as const, preferredIds: editable.map(member => member.id) }];
     return [{ members, reasons, basis: 'retained-cover-hypothesis' as const, ...coverRecommendation(members) }];
   });
+  // Read only the exact retained cards in the request. The same visual
+  // layout comparison above is reused; no new source reads or model calls.
+  // Do not conflate a match of cover layout, recorded editable/whole
+  // classification, name or human assignment with verified identity.
+  type Link = NonNullable<ArsenalVariantComparison['actorLinks']>['rows'][number];
+  const links: Link[] = [];
+  const source = (record: VariantRecord) => JSON.stringify([record.card.candidate.relativePath, record.card.candidate.archiveEntry ?? null]);
+  const exact = records.filter(record => !!record.digest && supportsSingleContainerActorProof(record.card.candidate));
+  const eligibleById = new Map(eligible.map(row => [row.card.id, row]));
+  let comparedPairs = 0, unknownPairs = 0;
+  for (const [i, first] of records.entries()) for (const second of records.slice(i + 1)) {
+    if (source(first) === source(second)) continue;
+    if (!exact.includes(first) || !exact.includes(second)) { unknownPairs++; continue; }
+    comparedPairs++;
+    const nameA = first.card.candidate.libraryItemName.normalize('NFC');
+    const nameB = second.card.candidate.libraryItemName.normalize('NFC');
+    const name = nameA === nameB ? 'same-authored-name' : nameA.split('/').at(-1) === nameB.split('/').at(-1)
+      ? 'same-leaf-different-path' : 'different-name';
+    const structure = first.card.partEvidence && second.card.partEvidence
+      ? first.card.partEvidence === second.card.partEvidence ? 'same-recorded-class' : 'different-recorded-class' : 'unknown';
+    const a = eligibleById.get(first.card.id), b = eligibleById.get(second.card.id);
+    const visual = a && b ? visualRelation(a, b).length ? 'similar-retained-cover' : 'different-retained-cover' : 'unknown';
+    const variantSeparated = separated.has(variantPair(first.card.id, second.card.id));
+    const bothAssigned = first.card.actor && second.card.actor;
+    const status = bothAssigned ? first.card.actor === second.card.actor ? 'recorded-same-assignment' : 'recorded-conflict' :
+      variantSeparated ? 'unknown' : name !== 'different-name' && visual === 'different-retained-cover' ? 'name-visual-conflict' :
+      name !== 'different-name' || visual === 'similar-retained-cover' ? 'hypothesis' : 'unknown';
+    if (status === 'unknown' && !variantSeparated) { unknownPairs++; continue; }
+    const member = ({ card, digest }: VariantRecord) => ({
+      id: card.id, candidate: card.candidate, frameIndex: card.frameIndex, frameCount: card.frameCount,
+      originalSize: card.originalSize, partEvidence: card.partEvidence, sourceSha256: digest!, ...(card.actor && {actor:card.actor}),
+    });
+    links.push({members:[member(first), member(second)], name, structure, visual, variantSeparated, status});
+  }
+  // Conflicting author decisions and already-separated pairs first.
+  const priority = (link: Link) => link.status === 'recorded-conflict' ? 0 : link.variantSeparated ? 1 :
+    link.status === 'name-visual-conflict' ? 2 : link.status === 'recorded-same-assignment' ? 3 : 4;
+  links.sort((a,b) => priority(a) - priority(b));
+  return {similarGroups, actorLinks:{basis:'selected-historical-records', comparedPairs, unknownPairs,
+    rows:links.slice(0,12), omitted:Math.max(0, links.length-12)}};
 }

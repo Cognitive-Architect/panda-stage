@@ -10,6 +10,7 @@ import { selectedSourceVersion } from '../../src/main/services/selected-source-v
 import { keyFor } from '../../src/main/ipc/arsenal-shelf-records';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 
 it('leaves oversized or deadline-exhausted retained source evidence explicitly unknown without another scan', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-coverage-budget-')));
@@ -468,7 +469,8 @@ it('groups only recorded equal-source bytes and exact target frames without merg
 
 it('keeps visual hypotheses separate from exact duplicates and persists a director pair correction', async () => {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-similar-variants-')));
-  const root = path.join(dir, 'source'); await mkdir(root);
+  const root = path.join(dir, 'source'); await mkdir(path.join(root,'private'),{recursive:true});
+  const file = (i: number) => path.join(root,i === 1 ? 'private' : '', 'version-' + i + '.fla');
   let shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
   const colors = [[0, 0, 0], [0, 0, 0], [8, 20, 90], [0, 0, 0]];
   const ids: string[] = [];
@@ -482,11 +484,11 @@ it('keeps visual hypotheses separate from exact duplicates and persists a direct
   }
   try {
     for (let i = 0; i < 4; i++) {
-      const sourcePath = path.join(root, 'version-' + i + '.fla');
+      const sourcePath = file(i);
       const bytes = Buffer.from('different source ' + i); await writeFile(sourcePath, bytes);
       const result = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
         sourcePath, sourceVersion: 'v' + i, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
-        libraryItemName: '同名/演员', archiveEntry: undefined, code: 'ABCDEF0' + i, frameCount: 1, frameIndex: 0,
+        libraryItemName: i === 2 ? '异名/另装' : '同名/演员', archiveEntry: undefined, code: 'ABCDEF0' + i, frameCount: 1, frameIndex: 0,
         originalSize: { width: i === 1 ? 400 : i === 0 ? 200 : 100, height: i === 1 ? 400 : i === 0 ? 200 : 100 },
         partEvidence: i === 1 ? 'editable-parts-observed' : 'whole-image-observed', pngBase64: cover(i),
       }));
@@ -499,6 +501,17 @@ it('keeps visual hypotheses separate from exact duplicates and persists a direct
       basis: 'recorded-frame', members: [{id}],
     })), similarGroups: [{ basis: 'retained-cover-hypothesis', members: [0,1,2].map(i => ({id: ids[i]})),
       reasons: expect.arrayContaining(['appearance','recolor-possible','parts-variant-possible']), reason: 'whole-image-observed-size', preferredIds: [first] }] } });
+    const links = FlaLibraryResultSchema.parse(await groups('cover'));
+    if (links.kind !== 'shelf') throw Error('Expected actor comparison');
+    expect(links.variants?.actorLinks).toMatchObject({basis:'selected-historical-records',comparedPairs:6,rows:expect.arrayContaining([
+      expect.objectContaining({status:'hypothesis', name:'same-authored-name', structure:'different-recorded-class',
+        visual:'similar-retained-cover',members:[expect.objectContaining({id:first,sourceSha256:createHash('sha256').update('different source 0').digest('hex')}),
+          expect.objectContaining({id:second})]}),
+      expect.objectContaining({status:'hypothesis', name:'different-name', visual:'similar-retained-cover',
+        members:[expect.objectContaining({id:first}),expect.objectContaining({id:ids[2]})]}),
+      expect.objectContaining({status:'name-visual-conflict', name:'same-authored-name', visual:'different-retained-cover',
+        members:[expect.objectContaining({id:first}),expect.objectContaining({id:ids[3]})]}),
+    ])});
     expect(await groups('edit')).toMatchObject({ variants: { similarGroups: [{
       reason: 'editable-parts-observed', preferredIds: [second],
     }] } });
@@ -510,7 +523,38 @@ it('keeps visual hypotheses separate from exact duplicates and persists a direct
     expect(split.variants.similarGroups!.every(group => ![first,second].every(id => group.members.some(member => member.id === id)))).toBe(true);
     await shelf.run(root, {type: 'variant-separate', ids: [first, second], separated: false}, 'director');
     expect(await groups('edit')).toMatchObject({ variants: { separated: [], similarGroups: [{preferredIds: [second]}] } });
-    for (let i = 0; i < 4; i++) expect(await readFile(path.join(root, 'version-' + i + '.fla'), 'utf8')).toBe('different source ' + i);
+    const editActor = (id: string, before: string | null, after: string, actorReason: string) =>
+      shelf.run(root,{type:'edit',id,change:{actor:after},expected:{actor:before},actorReason},'director');
+    await editActor(first,null,'甲','不公开的个人确认');
+    await editActor(second,null,'乙','不公开的分组原因');
+    await editActor(ids[2]!,null,'甲','不公开的异名演员关联');
+    shelf.close(); shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const corrected = await groups('cover');
+    if (corrected.kind !== 'shelf') throw Error('Expected corrected links');
+    expect(corrected.variants?.actorLinks?.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({status:'recorded-conflict',members:[expect.objectContaining({id:first,actor:'甲'}),expect.objectContaining({id:second,actor:'乙'})]}),
+      expect.objectContaining({status:'recorded-same-assignment',name:'different-name',members:[expect.objectContaining({id:first,actor:'甲'}),expect.objectContaining({id:ids[2],actor:'甲'})]}),
+    ]));
+    expect(JSON.stringify(corrected)).not.toContain('不公开');
+    await shelf.setAgentPreview(path.join(root,'private'),false);
+    const restricted = await shelf.run(root,{type:'variant-groups',ids,purpose:'cover'},'agent');
+    expect(JSON.stringify(restricted)).not.toContain('version-1.fla');
+    expect(JSON.stringify(restricted)).not.toContain('不公开');
+    for (let i = 0; i < 4; i++) expect(await readFile(file(i), 'utf8')).toBe('different source ' + i);
+    const replacementBytes = Buffer.from('replacement bytes');
+    await writeFile(file(0),replacementBytes);
+    const replacement = await shelf.run(root,{type:'keep',jobId:randomUUID(),previewId:randomUUID()},'director',() => ({
+      sourcePath:file(0),sourceVersion:'v-replaced',sourceDigest:createHash('sha256').update(replacementBytes).digest('hex'),
+      libraryItemName:'同名/演员',archiveEntry:undefined,code:'ABCDEF00',frameCount:1,frameIndex:0,
+      originalSize:{width:200,height:200},partEvidence:'whole-image-observed',pngBase64:cover(0),
+    }));
+    if (replacement.kind !== 'shelf') throw Error('Expected replacement card');
+    expect(replacement.items[0]!.actor).toBeUndefined();
+    const changed = await shelf.run(root,{type:'variant-groups',ids:[replacement.items[0]!.id,ids[2]!],purpose:'cover'},'director');
+    if (changed.kind !== 'shelf') throw Error('Expected changed comparison');
+    expect(changed.variants?.actorLinks?.rows).toMatchObject([{status:'hypothesis',members:[
+      {candidate:{sourceVersion:'v-replaced'},sourceSha256:createHash('sha256').update(replacementBytes).digest('hex')},{actor:'甲'}
+    ]}]);
   } finally { shelf.close(); await rm(dir, {recursive: true, force: true}); }
 });
 
