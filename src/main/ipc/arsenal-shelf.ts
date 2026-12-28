@@ -2,14 +2,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
+import { runArsenalBundle } from './arsenal-bundle';
+import { permissionRecords, type KnowledgeGuard, type StoreProof } from '../services/arsenal-knowledge-witness';
+import { ActorTrialRecordSchema, ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { libraryTargetCode, openLibraryRoot, resolveLibrarySource, type SymbolSource, type LibrarySourceEvidence } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
-import { splitSelectedSourceVersion } from '../services/selected-source-version';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
-import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actorTargetKey, actorHistory, appendActorHistory, compareRecordedFrames, keyFor, sameActorSource, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { actorKey, actorIdentity, actorIdentityKey, actorTargetExpression, actorTargetKey, actorHistory, appendActorHistory, compareRecordedFrames, compareSimilarRecordedFrames, recordedVariantKey, keyFor, sameActorSource, sameSymbol, savedDigest, ShelfNotice, symbolExpression, supportsSingleContainerActorProof } from './arsenal-shelf-records';
+import { outerZipVersion } from '../services/fla-library-zip';
 import { runArsenalCollections, literalShelfFilter } from './arsenal-collections';
 import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
@@ -23,6 +26,12 @@ export { actorKey, ShelfNotice };
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
 type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'collections' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' | 'actor-work' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
+export function storeOwner(db: DatabaseSync): string {
+  const owner = db.prepare('SELECT owner FROM arsenal_store_identity WHERE singleton=1').get()?.owner;
+  if (typeof owner !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(owner))
+    throw Error('本机知识资料归属凭证无效。');
+  return owner;
+}
 
 
 function approvalChange(current: ArsenalCard, source: ArsenalCard['source'], approved?: boolean) {
@@ -50,8 +59,17 @@ async function reduce(pngBase64: string) {
 // Unlike the search indexes these records are user choices. Keep them in a
 // separate, durable database. No directory is created alongside source files.
 export function createArsenalShelf(userData: string, thumbnail = reduce,
-  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier) {
+  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier, assertDirectory: KnowledgeGuard = () => undefined) {
   let handle: DatabaseSync | undefined;
+  // Capture the actual SQLite file after initialization. Directory/marker
+  // ownership alone cannot authorize a detached or replaced native handle.
+  let handleFileIdentity: string | undefined, permissionFileVersion: string | undefined, handleStoreOwner: string | undefined;
+  const databaseFile = path.join(userData, 'arsenal-choices-v1.sqlite');
+  const databaseWitness = () => {
+    const info = lstatSync(databaseFile, { bigint: true, throwIfNoEntry: false });
+    if (!info?.isFile() || info.nlink !== 1n || info.size < 100n) throw Error('本机知识资料不完整。');
+    return { identity: [info.dev, info.ino, info.birthtimeNs].join(':'), size: info.size, version: [info.size, info.mtimeNs, info.ctimeNs].join(':') };
+  };
   // The existing single-step shelf Undo needs only a short-lived Main-owned
   // receipt of the exact peer labels. Never accept caller-supplied old labels.
   // Actor history remains the durable record of every forward/reverse change.
@@ -72,8 +90,21 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   type ActorChange = { target: string; identity: string; before: (string | null)[]; after: string };
   const actorUndo = new Map<string, { root: string; groups: ActorChange[] }>();
 
-  function database() {
-    if (handle) return handle;
+  function database(expectedOwner?: string) {
+    assertDirectory();
+    if (handle) {
+      if (expectedOwner && storeOwner(handle) !== expectedOwner) throw Error('本机知识资料归属不符。');
+      if (assertDirectory.verifyPermissions) {
+        const current = databaseWitness();
+        if (current.identity !== handleFileIdentity) throw Error('本机知识资料归属不符。');
+        if (permissionFileVersion !== current.version) {
+          if (storeOwner(handle) !== handleStoreOwner) throw Error('本机知识资料归属不符。');
+          assertDirectory.verifyPermissions(handle);
+          permissionFileVersion = current.version;
+        }
+      }
+      return handle;
+    }
     const file = path.join(userData, 'arsenal-choices-v1.sqlite');
     const stat = lstatSync(file, { throwIfNoEntry: false });
     const sqlite = process.getBuiltinModule('node:sqlite');
@@ -81,6 +112,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const db = new sqlite.DatabaseSync(file);
     try {
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;');
+      if (expectedOwner && storeOwner(db) !== expectedOwner) throw Error('本机知识资料归属不符。');
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arsenal_store_identity'").get()) {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          db.exec('CREATE TABLE arsenal_store_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL) STRICT;');
+          db.prepare('INSERT INTO arsenal_store_identity(singleton,owner) VALUES(1,?)').run(randomUUID());
+          db.exec('COMMIT;');
+        } catch (error) { db.exec('ROLLBACK;'); throw error; }
+      }
+      const owner = storeOwner(db);
       // Keep full commit durability for director choices. A local WAL avoids
       // creating and deleting a rollback journal for each retained frame.
       if (!file.startsWith('\\\\')) {
@@ -91,9 +132,17 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
           image BLOB NOT NULL, actor_history TEXT, UNIQUE(root,identity)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS variant_separations (
+          root TEXT NOT NULL, first_id TEXT NOT NULL, second_id TEXT NOT NULL,
+          first_identity TEXT NOT NULL, second_identity TEXT NOT NULL,
+          PRIMARY KEY(root,first_id,second_id)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS agent_visual_budget (root TEXT PRIMARY KEY, remaining INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS agent_access (root TEXT PRIMARY KEY, level INTEGER NOT NULL, project TEXT) STRICT;
         CREATE TABLE IF NOT EXISTS agent_preview_blocks (root TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE IF NOT EXISTS agent_source_preferences (
+          root TEXT PRIMARY KEY, priority INTEGER, external_analysis INTEGER
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS material_links (
           root TEXT NOT NULL, source TEXT NOT NULL, companion TEXT NOT NULL, source_digest TEXT NOT NULL, companion_digest TEXT NOT NULL,
           detached INTEGER NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(root,source,companion,source_digest,companion_digest)
@@ -122,6 +171,14 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           project_id TEXT NOT NULL, character_id TEXT NOT NULL, source_version TEXT NOT NULL, source_digest TEXT NOT NULL,
           UNIQUE(root,source_key,project_root,project_id)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS arsenal_receipts (
+          root TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(root,digest)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS arsenal_received_roles (
+          root TEXT NOT NULL, source_key TEXT NOT NULL, source_digest TEXT NOT NULL,
+          seal TEXT NOT NULL, character TEXT NOT NULL, summary TEXT NOT NULL,
+          PRIMARY KEY(root,source_key,source_digest,seal,character)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS actor_trials (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, record TEXT NOT NULL
         ) STRICT;
@@ -143,13 +200,21 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       // shelf with thousands of cards. Browsing still works without the index.
       try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor')); CREATE INDEX IF NOT EXISTS choices_actor_source ON choices(root, ${actorTargetExpression}, ${actorIdentity});`); }
       catch { /* Fall back to scanning existing records. */ }
+      const fileWitness = databaseWitness();
+      handleFileIdentity = fileWitness.identity;
+      permissionFileVersion = fileWitness.version;
+      handleStoreOwner = owner;
+      assertDirectory.verifyPermissions?.(db);
       handle = db;
       return db;
     } catch (e) { db.close(); throw e; }
   }
 
-  const hasStore = () => !!handle || !!lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false });
-  const access = createAgentAccess(database, hasStore);
+  const hasStore = () => {
+    assertDirectory();
+    return !!handle || !!lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false });
+  };
+  const access = createAgentAccess(database, hasStore, assertDirectory);
   // Local director settings stay outside portable cards and backups. Roots are
   // canonical; a nested directory cannot grant access denied by its parent.
   function previewBlocks() {
@@ -157,7 +222,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     return database().prepare('SELECT root FROM agent_preview_blocks').all().map(row => String(row.root));
   }
   function previewAccess(file: string) {
+    assertDirectory.assertPermission?.(file);
     const blocked = previewBlocks();
+    assertDirectory.assertPermission?.(file);
     if (blocked.some(root => isLibraryDescendant(root, file))) return 'inherited' as const;
     return blocked.some(root => !path.relative(root, file)) ? 'blocked' as const : 'allowed' as const;
   }
@@ -169,19 +236,80 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const root = await openLibraryRoot(directory);
     if (previewAccess(root) === 'inherited') throw new ShelfNotice('请在上级素材目录调整助手预览。');
     const db = database();
-    db.prepare(allowed ? 'DELETE FROM agent_preview_blocks WHERE root=?'
-      : 'INSERT OR IGNORE INTO agent_preview_blocks(root) VALUES(?)').run(root);
+    access.mutatePermissions(db, [root], () => db.prepare(allowed ? 'DELETE FROM agent_preview_blocks WHERE root=?'
+      : 'INSERT OR IGNORE INTO agent_preview_blocks(root) VALUES(?)').run(root));
     return previewAccess(root);
   }
   function mayPreviewPath(input: string, includeDescendants = false, lexicalOnly = false) {
     try {
+      assertDirectory.assertPermission?.(path.resolve(input), includeDescendants);
       const blocks = previewBlocks();
-      if (!blocks.length) return true;
       let file = path.resolve(input);
       if (!lexicalOnly) try { file = realpathSync.native(file); } catch { /* Check the stored path when offline. */ }
+      assertDirectory.assertPermission?.(file, includeDescendants);
+      if (!blocks.length) return true;
       return !blocks.some(root => !path.relative(root, file) || isLibraryDescendant(root, file)
         || (includeDescendants && isLibraryDescendant(file, root)));
     } catch { return false; }
+  }
+
+  /** Bounded, read-only receipt lookup for an already walked source. Never
+   * hash/open a media leaf or infer actor identity from a similar name. */
+  function sourceEvidence(source: SymbolSource, enteredBy: 'agent' | 'director', deadline = performance.now() + 100): LibrarySourceEvidence | undefined {
+    const { root, relativePath, sourcePath, sourceVersion, archiveEntry } = source;
+    try {
+      if (performance.now() >= deadline || !isLibraryDescendant(root, sourcePath) || !supportsSingleContainerActorProof(source) ||
+          (enteredBy === 'agent' && [root, sourcePath].some(file => !mayPreview(file) || !access.canOperateLexical(file, 2))) ||
+          !matchesSelectedSourceSync(sourcePath, archiveEntry ? outerZipVersion(sourceVersion) : sourceVersion, sourcePath)) return;
+      const evidence = { visualObserved: false, recognized: false, actorTrialRecorded: false };
+      if (!hasStore()) return performance.now() < deadline ? evidence : undefined;
+      // Both existing identity indexes begin with root and the encoded
+      // relative path. Restrict reads to just this source, without loading
+      // cover blobs, other directory records or private annotations.
+      const prefix = JSON.stringify([relativePath]).slice(0, -1);
+      const start = prefix + ',', end = prefix + '-';
+      const db = database();
+      const actorGroups = new Map<string, Set<string>>();
+      const rowLimit = 256;
+      let checked = 0;
+      const cards = db.prepare('SELECT identity,card,length(image) AS imageBytes FROM choices WHERE root=? AND identity>=? AND identity<? LIMIT ?')
+        .iterate(root, start, end, rowLimit + 1);
+      for (const row of cards) {
+        if (++checked > rowLimit || performance.now() >= deadline) return;
+        const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+        if (card.candidate.relativePath !== relativePath || card.candidate.archiveEntry !== archiveEntry ||
+            card.candidate.sourceVersion !== sourceVersion) continue;
+        const digest = savedDigest(card, String(row.identity));
+        if (digest && Number(row.imageBytes)) evidence.visualObserved = true;
+        if (card.candidate.sourceTimelineIndex !== undefined) continue;
+        const key = actorTargetKey(card.candidate);
+        const group = actorGroups.get(key) ?? new Set<string>();
+        group.add(JSON.stringify([digest ?? null, card.actor ?? null]));
+        actorGroups.set(key, group);
+      }
+      // Multiple frames must agree about the assigned actor and byte identity.
+      evidence.recognized = [...actorGroups.values()].some(group => {
+        if (group.size !== 1) return false;
+        const [digest, actor] = JSON.parse(group.values().next().value!);
+        return typeof digest === 'string' && typeof actor === 'string';
+      });
+      if (performance.now() >= deadline) return;
+      const trials = db.prepare('SELECT record FROM actor_trials WHERE root=? AND source_key>=? AND source_key<? LIMIT ?')
+        .iterate(root, start, end, rowLimit - checked + 1);
+      for (const row of trials) {
+        if (++checked > rowLimit || performance.now() >= deadline) return;
+        const trial = ActorTrialRecordSchema.parse(JSON.parse(String(row.record)));
+        if (trial.source.relativePath !== relativePath || trial.source.archiveEntry !== archiveEntry ||
+            trial.source.sourceVersion !== sourceVersion || trial.importedFrom || trial.outcome !== 'rendered') continue;
+        evidence.actorTrialRecorded = true;
+        evidence.visualObserved = true;
+        break;
+      }
+      return performance.now() < deadline ? evidence : undefined;
+    } catch {
+      // Missing/malformed private evidence is not absence of verification.
+      return undefined;
+    }
   }
 
   function actors(root: string) {
@@ -216,13 +344,13 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return runArsenalCollections(db, directory, action, file => source === 'director' || (mayPreview(file) && access.canOperateLexical(file, 2)));
     if (action.type === 'actor-work' || action.type === 'actor-work-bind' || action.type === 'actor-work-detach')
       return runActorWork(db, directory, action, file => source === 'director' ||
-        (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select);
+        (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select, source === 'director');
     if (action.type === 'actor-trials' || action.type === 'actor-trial-feedback') return runActorTrials(db, directory, action, source,
       file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
         action.type === 'material-detach' || action.type === 'material-attach' ||
         action.type === 'material-author' || action.type === 'material-author-record' ||
-        action.type === 'material-related' || action.type === 'material-related-target' ||
+        action.type === 'material-related' || action.type === 'material-related-discover' || action.type === 'material-related-target' ||
         action.type === 'material-related-add' || action.type === 'material-related-reject' ||
         action.type === 'material-dossier' || action.type === 'material-dossier-record') {
       return runMaterialLinks(db, await openLibraryRoot(directory), ArsenalMaterialActionSchema.parse(action),
@@ -288,23 +416,50 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
         ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), taxonomy, actors: Array.from(names, ([label, count]) => ({ label, count })) }), ...(mapped ? { expansions } : {}), next: rows.length > 48 ? offset + 48 : null };
     }
-    if (action.type === 'variant-groups') {
-      const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
+    if (action.type === 'variant-groups' || action.type === 'variant-separate') {
+      const lookup = db.prepare('SELECT card,identity,length(image) AS image_bytes FROM choices WHERE root=? AND id=?');
+      const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?');
       const skipped: string[] = [];
       const records = [...new Set(action.ids)].flatMap(id => {
         const row = lookup.get(root, id);
         if (!row) { skipped.push(id); return []; }
         const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
         const canonical = path.resolve(root, card.candidate.relativePath), lexical = path.resolve(directory, card.candidate.relativePath);
-        // This is a stored catalog read, not permission to reveal an inspected
-        // digest for a source with preview access disabled.
+        // Stored cover read: no original source read or model invocation.
         if (!isLibraryDescendant(root, canonical) || (source === 'agent' &&
             (!mayPreview(canonical) || !mayPreview(lexical) || !access.canOperateLexical(canonical, 2) || !access.canOperateLexical(lexical, 2)))) {
           skipped.push(id); return [];
         }
-        return [{ card, digest: savedDigest(card, String(row.identity)) }];
+        const identity = String(row.identity), digest = savedDigest(card, identity);
+        const cover = action.type === 'variant-groups' && digest && Number(row.image_bytes) <= 1024 * 1024
+          ? image.get(root, id, row.card!, row.identity!)?.image : undefined;
+        return [{ card, identity, digest, cover: cover instanceof Uint8Array ? cover : undefined }];
       });
-      return { kind: 'shelf', items: [], next: null, variants: compareRecordedFrames(records, action.purpose), skipped };
+      if (action.type === 'variant-separate') {
+        if (source !== 'director') throw new ShelfNotice('相似版本拆组由导演确认。');
+        if (records.length !== 2 || records.some(record => !record.digest)) throw new ShelfNotice('版本已变化，请刷新选集。');
+        if (recordedVariantKey(records[0]!) === recordedVariantKey(records[1]!)) throw new ShelfNotice('只能拆分不同原件或帧的相似候选。');
+        const [first, second] = [...records].sort((a, b) => a.card.id < b.card.id ? -1 : 1);
+        if (action.separated) db.prepare('INSERT OR REPLACE INTO variant_separations VALUES(?,?,?,?,?)')
+          .run(root, first!.card.id, second!.card.id, first!.identity, second!.identity);
+        else db.prepare('DELETE FROM variant_separations WHERE root=? AND first_id=? AND second_id=? AND first_identity=? AND second_identity=?')
+          .run(root, first!.card.id, second!.card.id, first!.identity, second!.identity);
+        return { kind: 'shelf', items: [], next: null };
+      }
+      const separated: [string, string][] = [];
+      const selected = new Map(records.map(record => [record.card.id, record.identity]));
+      // Bounded lookup restricted to selected, permitted cards.
+      const pairRows = db.prepare('SELECT * FROM variant_separations WHERE root=? AND first_id IN (SELECT value FROM json_each(?)) AND second_id IN (SELECT value FROM json_each(?))')
+        .all(root, JSON.stringify([...selected.keys()]), JSON.stringify([...selected.keys()]));
+      for (const row of pairRows) {
+        const first = String(row.first_id), second = String(row.second_id);
+        if (selected.get(first) === row.first_identity && selected.get(second) === row.second_identity)
+          separated.push([first, second]);
+      }
+      const variants = { ...compareRecordedFrames(records, action.purpose),
+        ...compareSimilarRecordedFrames(records, action.purpose, new Set(separated.map(pair => JSON.stringify(pair)))),
+        separated };
+      return { kind: 'shelf', items: [], next: null, variants, skipped };
     }
     if (action.type === 'actor-impact') {
       const lookup = db.prepare('SELECT card,identity,actor_history FROM choices WHERE root=? AND id=?');
@@ -465,7 +620,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (source === 'agent' && (!mayPreview(item.sourcePath) || (keepAllowed && !keepAllowed(item.sourcePath)))) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
     checkWrite(item.sourcePath);
     const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
-    const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
+    const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize, partEvidence } = item;
     const candidate = { relativePath, sourceVersion, archiveEntry, libraryItemName, code,
       ...(item.sourceTimelineIndex !== undefined ? { sourceTimelineIndex: item.sourceTimelineIndex } : {}) };
     const identity = keyFor(candidate, frameIndex, item.sourceDigest);
@@ -490,7 +645,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       const labels = new Set(siblings.map(row => ArsenalCardSchema.parse(JSON.parse(String(row.card))).actor ?? null));
       const existing = labels.size === 1 ? siblings[0] : undefined;
       const actor = existing ? ArsenalCardSchema.parse(JSON.parse(String(existing.card))).actor : undefined;
-      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, originalSize, actor, decision: 'keep',
+      const card = ArsenalCardSchema.parse({ id: randomUUID(), source, frameIndex, frameCount, originalSize, ...(item.sourceDigest && partEvidence ? { partEvidence } : {}), actor, decision: 'keep',
         favorite: false, approved: false, note: '', tags: [], candidate });
       db.prepare('INSERT INTO choices(id,root,identity,card,image,actor_history) VALUES(?,?,?,?,?,?) ON CONFLICT(root,identity) DO NOTHING')
         .run(card.id, root, identity, JSON.stringify(card), image, typeof existing?.actor_history === 'string' ? existing.actor_history : null);
@@ -499,8 +654,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const card = ArsenalCardSchema.parse(JSON.parse(String(row?.card)));
     // A repeated recommendation must not reverse the director's decision.
     const restore = source === 'director' && card.decision === 'none';
-    if (restore || !card.originalSize || card.candidate.sourceVersion !== sourceVersion) {
+    if (restore || !card.originalSize || card.candidate.sourceVersion !== sourceVersion || (item.sourceDigest && partEvidence && card.partEvidence !== partEvidence)) {
       card.originalSize = originalSize;
+      if (item.sourceDigest && partEvidence) card.partEvidence = partEvidence;
       if (restore) card.decision = 'keep';
       card.candidate = candidate;
       db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?').run(JSON.stringify(card), root, card.id);
@@ -549,20 +705,45 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
     return Buffer.from(row.image).toString('base64');
   }
-  const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal,
-    source: 'agent' | 'director' = 'director') =>
-    transferShelf(database(), root, action, signal, source === 'agent' && (action.apply || action.includeKnowledge)
+  const transfer = async (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal,
+    source: 'agent' | 'director' = 'director') => {
+    const db = database();
+    let minimumBytes = 0n;
+    const assertStore = () => {
+      try {
+        assertDirectory();
+        const current = databaseWitness();
+        if (handle !== db || handleFileIdentity !== current.identity || current.size < minimumBytes)
+          throw Error('本机知识资料已变化。');
+        minimumBytes = current.size;
+      } catch { throw new ShelfNotice('本机知识资料位置或文件已变化，操作停止；请找回原资料后重新核对。'); }
+    };
+    assertStore();
+    return transferShelf(db, root, action, signal, source === 'agent' && (action.apply || action.includeKnowledge)
       ? (file, covers, subtree) => {
         // Check the lexical and separately resolved canonical names supplied
         // by the transfer owner; never resolve a cloud leaf just for permission.
         if (!access.canOperateLexical(file, 5, undefined, subtree) ||
             covers && !mayPreviewPath(file, subtree, true))
           throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
-      } : undefined);
-  return { ...access, run, actors, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
+      } : undefined, assertStore);
+  };
+  const bundle = (action: Parameters<typeof runArsenalBundle>[1]) => {
+    const db = database();
+    return runArsenalBundle(db, action, transfer, root => {
+      // A new receiving library has no cross-work grant. Keep any narrower
+      // local restriction or explicit project binding, never copy the sender's.
+      const prior = access.agentAccess(root);
+      if (prior.level > 3 && !prior.projectId) access.mutatePermissions(db, [root], () =>
+        db.prepare('INSERT OR IGNORE INTO agent_access(root,level,project) VALUES(?,3,NULL)').run(root));
+    }, () => {
+      if (database() !== db) throw new ShelfNotice('资料库已变化，请重新预览。');
+    });
+  };
+  return { ...access, bundle, openDatabase: (expectedOwner?: string, additionalRoots: string[] = []): StoreProof => { const db = database(expectedOwner); return { owner: storeOwner(db), permissions: permissionRecords(db, additionalRoots) }; }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
       materialDetached(database(), await openLibraryRoot(directory), source, companion),
-    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { actorUndo.clear(); handle?.close(); handle = undefined; } };
+    mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { actorUndo.clear(); handle?.close(); handle = undefined; handleFileIdentity = undefined; } };
 }

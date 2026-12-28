@@ -40,7 +40,7 @@ it('traces recorded image derivation and same-parent branches via the guarded na
     const result = await readDesktopPartSource(request, request.command, { readCanvasImage: input => reader.read(input) });
     expect(result).toMatchObject({ ok: true, data: { fileVerified: true, lineage: {
       chain: [{ assetId: IDS.assetChar, parentLink: 'recorded-version-matches', references: expect.any(Array) },
-        { assetId: IDS.assetBg, version: sha(pngA), catalogDecision: 'allowed', catalogEvidence: { basis: '原画核对记录' } }],
+        { assetId: IDS.assetBg, version: sha(pngA), directShotReferences: expect.any(Array), catalogDecision: 'allowed', catalogEvidence: { basis: '原画核对记录' } }],
       siblingVersions: [{ assetId: IDS.assetChar2, derivedSource: { origin: 'skin-recolor' } }], terminal: 'no-further-recorded-parent' } } });
     expect(traceImageDerivation(project, IDS.assetChar, 'project-use').chain[0]!.references.length).toBeGreaterThan(0);
     const changed = ProjectSchema.parse({ ...project, assets: project.assets.map(asset => asset.id === IDS.assetBg ? { ...asset, sha256: sha(pngB) } : asset) });

@@ -4,7 +4,7 @@ import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { DesktopAutomationRendererRequestSchema, DesktopRehearsalOperationSchema } from '../../src/shared/desktop-automation-api';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -17,6 +17,9 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { DesktopSeriesCommandSchema, WorkbenchPerformanceRequestSchema } from '../../src/shared/desktop-automation-series-api';
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
+import { createArsenalStorage } from '../../src/main/services/arsenal-storage';
+import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
+import * as windowsVolume from '../../src/main/services/windows-volume';
 
 it('reopens real native office/restaurant assemblies, scopes retries, retains history on withdrawal, and never updates either work', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-muse-assembly-'));
@@ -355,4 +358,178 @@ it('returns to the exact saved stand-in, rechecks legal files after reopen and a
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.find(event => event.id === raw.attachmentEventId))
       .toMatchObject({ attachment: { visual: { source: { assetId: raw.replacementAssetId } } } });
   } finally { editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
+});
+
+it('rejects a hand retired in the migrated library during actual series hand repair', async () => {
+  const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-series-directory-')));
+  const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockResolvedValue('local');
+  try {
+
+  const service = new ProjectService();
+  const userData = path.join(directory, 'profile');
+  const root = path.join(directory, 'episode.pandastage');
+  await mkdir(userData);
+  const created = await service.create(root, { name: '借手补拍' });
+  const fixture = assemblyHandRepairFixture();
+  const { project: source, guard: raw } = fixture;
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const assets = await Promise.all(source.assets.map(async asset => {
+    if (asset.kind !== 'image') throw Error('fixture image');
+    const buffer = encodeRgbaPng({ width: asset.width, height: asset.height, data:
+      new Uint8Array(asset.width * asset.height * 4).fill(asset.id === raw.replacementAssetId ? 180 : 255) });
+    const relativePath = 'assets/' + asset.id + '.png';
+    await writeFile(path.join(root, relativePath), buffer);
+    return { ...asset, relativePath, sha256: hash(buffer) };
+  }));
+  const audioId = randomUUID(), clipId = randomUUID();
+  const recording = Buffer.alloc(44 + 16000);
+  recording.write('RIFF'); recording.writeUInt32LE(recording.length - 8, 4); recording.write('WAVEfmt ', 8);
+  recording.writeUInt32LE(16, 16); recording.writeUInt16LE(1, 20); recording.writeUInt16LE(1, 22);
+  recording.writeUInt32LE(8000, 24); recording.writeUInt32LE(16000, 28); recording.writeUInt16LE(2, 32);
+  recording.writeUInt16LE(16, 34); recording.write('data', 36); recording.writeUInt32LE(16000, 40);
+  await writeFile(path.join(root, 'assets/voice.wav'), recording);
+  let project = ProjectSchema.parse({ ...source, id: created.project.id, partSourceEvidence: [],
+    assets: [...assets, { id: audioId, name: '原声', kind: 'audio', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav', durationMs: 1000, sha256: hash(recording) }],
+    shots: source.shots.map(shot => shot.id === fixture.shotId ? { ...shot,
+      dialogues: shot.dialogues.map(line => ({ ...line, audioClipId: clipId })),
+      audioClips: [{ id: clipId, assetId: audioId, name: '原声', role: 'dialogue', startMs: 0, endMs: 667, offsetMs: 0, volume: 1 }],
+    } : shot) });
+  for (const asset of assets) project = recordPartSourceEvidence(project, asset.id, asset.sha256,
+    { use: 'project-use', decision: 'allowed', basis: '获准本地合成验收素材' });
+  const catalog = path.join(directory, 'catalog'), destination = path.join(directory, 'moved');
+  await mkdir(destination);
+  await mkdir(path.join(catalog, '.panda-resources'), {recursive: true});
+  const entryId = randomUUID(), versionId = randomUUID(), sourceId = randomUUID();
+  await writeFile(path.join(catalog, '.panda-resources', 'project.json'), JSON.stringify({ format: 'panda-resource-library-v1',
+    entries: [{ id: entryId, kind: 'image', name: '手势', category: '', tags: [], favorite: false,
+      sourceProjectId: randomUUID(), definitionId: sourceId, versions: [{ id: versionId, publishedAt: new Date().toISOString() }] }] }));
+  project = ProjectSchema.parse({ ...project, libraryInstallations: [{ id: randomUUID(), entryId, versionId,
+    mode: 'follow', kind: 'image', sourceId, targetId: raw.replacementAssetId, installedSignature: 'a'.repeat(64) }] });
+  const storage = await createArsenalStorage(userData);
+  const old = new LocalResourceLibraryService(service, undefined, undefined, undefined, userData, storage.resultDirectory);
+  await old.rememberDirectory(catalog);
+  expect(await old.list(catalog)).toHaveLength(1);
+  await service.save(root, project);
+  const reopen = async () => { editorProjectStore.clear(); editorProjectStore.open(root, (await service.openReadOnly(root)).project); };
+  await reopen();
+  const make = (resourceLibrary?: LocalResourceLibraryService) => createDesktopAutomationSeries({ userData, projectService: service, resourceLibrary,
+    readLiveOpeningSnapshot: () => { const current = editorProjectStore.getSnapshot(); return current && {
+      project: current.project, revision: current.revision, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: current.dirty };
+    } });
+  let run = make();
+  const base = { name: 'series.continuity', seriesId: 'repair' };
+  const submit = async (action: { action: string; [key: string]: unknown }, gui = false) => {
+    const command = DesktopSeriesCommandSchema.parse(DesktopAutomationSocketCommandSchema.parse({ ...base, ...(action.action !== 'link-episode' && { episodeId: 'episode' }), ...action }));
+    const current = editorProjectStore.getSnapshot()!;
+    return gui ? run(command, { projectRoot: root, projectId: current.project.id, revision: current.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId()!, episodeId: 'episode' }) : run(command);
+  };
+  const data = async (action: { action: string; [key: string]: unknown }, gui = false) => {
+    const result = await submit(action, gui);
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+    await data({ action: 'link-episode', episode: { episodeId: 'episode', projectId: project.id, projectRoot: root,
+      label: '本集', productionOrder: 1, story: { start: 0, end: 1 } } });
+    const inspected = await data({ action: 'inspect-assembly', selection: raw.selection }, true);
+    await data({ action: 'save-assembly', recordId: 'borrow', selection: raw.selection, reviewHash: inspected.reviewHash,
+      director: 'creator', reason: '缺正式手势，借手试演', conditions: '同一注册', approve: false, alternatives: [] }, true);
+    // A separate saved hand edit while waiting must survive, not invalidate the exact stand-in key.
+    const manual = ProjectSchema.parse({ ...editorProjectStore.getSnapshot()!.project, shots: editorProjectStore.getSnapshot()!.project.shots.map(shot =>
+      shot.id === fixture.shotId ? { ...shot, name: '完成无关手修' } : shot) });
+    await service.save(root, manual); await reopen(); run = make();
+    const initial = editorProjectStore.getSnapshot()!;
+    const request = { action: 'prepare-assembly-hand-repair', recordId: 'borrow', attachmentEventId: raw.attachmentEventId,
+      replacementAssetId: raw.replacementAssetId, expectedRevision: initial.revision };
+    expect(await submit(request, true)).toMatchObject({ ok: true });
+    const oldCatalog = await readFile(path.join(catalog, '.panda-resources', 'project.json'));
+    await storage.changeDurable('results', catalog, destination);
+    const moved = await createArsenalStorage(userData);
+    expect(path.dirname(moved.resultDirectory(catalog))).toBe(destination);
+    const library = new LocalResourceLibraryService(service, undefined, undefined, undefined, userData, moved.resultDirectory);
+    await library.editEntry(catalog, entryId, { retired: true });
+    expect(await library.list(catalog, { includeRetired: true })).toMatchObject([{ id: entryId, retired: true }]);
+    run = make();
+    expect(await submit(request, true)).toMatchObject({ ok: false, message: expect.stringContaining('已退役') });
+    expect(await submit(request)).toMatchObject({ ok: false, message: expect.stringContaining('已退役') });
+    run = make(library);
+    expect(await submit(request, true)).toMatchObject({ ok: false, message: expect.stringContaining('已退役') });
+    expect(await submit(request)).toMatchObject({ ok: false, message: expect.stringContaining('已退役') });
+    // The original catalog is kept, not a fallback authorization source.
+    expect(await readFile(path.join(catalog, '.panda-resources', 'project.json'))).toEqual(oldCatalog);
+    await expect(old.list(catalog, { includeRetired: true })).rejects.toThrow('制作成果位置不可用');
+    const publishRoot = path.join(directory, 'published.pandastage');
+    const fresh = (await service.create(publishRoot, { name: '正式手势库源' })).project;
+    const hand = assets.find(row => row.id === raw.replacementAssetId)!;
+    await writeFile(path.join(publishRoot, hand.relativePath), await readFile(path.join(root, hand.relativePath)));
+    await service.save(publishRoot, ProjectSchema.parse({ ...fresh, assets: [{ ...hand, usage: 'prop' }] }));
+    const published = await library.publishResource({ libraryDirectory: catalog, sourceProjectRoot: publishRoot,
+      resource: { kind: 'image', id: hand.id } });
+    expect(await library.list(catalog)).toMatchObject([{ id: published.entry.id, versions: [{ id: published.version.id }] }]);
+    const live = editorProjectStore.getSnapshot()!.project;
+    await service.save(root, ProjectSchema.parse({ ...live, libraryInstallations: live.libraryInstallations?.map(row =>
+      row.targetId === raw.replacementAssetId ? { ...row, entryId: published.entry.id, versionId: published.version.id,
+        sourceId: published.entry.definitionId } : row) }));
+    await reopen();
+    const currentRequest = { ...request, expectedRevision: editorProjectStore.getSnapshot()!.revision };
+    run = make();
+    const prepared = await data(currentRequest, true);
+    expect(await data(currentRequest)).toEqual(prepared);
+    run = make(library);
+    expect(await data(currentRequest, true)).toEqual(prepared);
+    expect(await data(currentRequest)).toEqual(prepared);
+    expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === fixture.shotId)?.name).toBe('完成无关手修');
+    expect(await readFile(path.join(catalog, '.panda-resources', 'project.json'))).toEqual(oldCatalog);
+    // Pause the real catalog's locality read and invalidate its authority
+    // during that await. Both shared production-style and standalone owners
+    // must fail closed, including a changed selected library pointer.
+    const movedRoot = moved.resultDirectory(catalog);
+    const catalogFile = path.join(movedRoot, '.panda-resources', 'project.json');
+    const marker = path.join(movedRoot, '.panda-arsenal-data.json');
+    const settingsPath = path.join(userData, 'arsenal-cache-settings-v1.json');
+    const alternate = path.join(directory, 'other-catalog');
+    await mkdir(alternate);
+    for (const invalidation of [marker, settingsPath, 'selection']) {
+      for (const gui of [true, false]) {
+        const restarted = await createArsenalStorage(userData);
+        const selected = new LocalResourceLibraryService(service, undefined, undefined, undefined, userData, restarted.resultDirectory);
+        // Production style uses shared owner; the independent Agent instance
+        // must use the same verified placement without launching migrations.
+        run = make(gui ? selected : undefined);
+        let triggered = false;
+        probe.mockImplementation(async file => {
+          if (file === catalogFile && !triggered) {
+            triggered = true;
+            if (invalidation === 'selection') await selected.rememberDirectory(alternate);
+            else await rename(invalidation, invalidation + '.held');
+          }
+          return 'local';
+        });
+        try {
+          expect(await submit(currentRequest, gui)).toMatchObject({ ok: false });
+          expect(triggered).toBe(true);
+        } finally {
+          probe.mockResolvedValue('local');
+          if (triggered) {
+            if (invalidation === 'selection') await selected.rememberDirectory(catalog);
+            else await rename(invalidation + '.held', invalidation);
+          }
+          await restarted.close();
+        }
+      }
+    }
+    const recovered = await createArsenalStorage(userData);
+    const sameOwner = new LocalResourceLibraryService(service, undefined, undefined, undefined, userData, recovered.resultDirectory);
+    run = make(sameOwner);
+    expect(await data(currentRequest, true)).toEqual(prepared);
+    run = make();
+    expect(await data(currentRequest)).toEqual(prepared);
+    expect(await readFile(path.join(catalog, '.panda-resources', 'project.json'))).toEqual(oldCatalog);
+    await recovered.close();
+  } finally {
+    editorProjectStore.clear();
+    probe.mockRestore();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

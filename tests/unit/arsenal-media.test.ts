@@ -72,6 +72,9 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     })));
     await act(async () => button('展开百宝阁').click());
     await act(async () => button('影音').click());
+    const list = host.querySelector('[aria-label="影音列表"]')!;
+    expect(list.textContent).not.toContain('夜市');
+    expect(button('风车.gif').title).toBe('夜市/风车.gif');
     await act(async () => button('风车.gif').click());
     expect(host.querySelector('img')?.getAttribute('src')).toContain('AAAA');
     await act(async () => button('选段').click());
@@ -244,4 +247,53 @@ it('awaits a separate explicit cloud retrieval click while ordinary media stays 
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
+});
+
+it('opens a compared audio candidate with its exact pinned interval and distinguishes recorded usage from name clues', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const first = { kind: 'audio' as const, relativePath: '参考.wav', sourceVersion: 'v1' };
+  const second = { kind: 'audio' as const, relativePath: '落脚.wav', sourceVersion: 'v2' };
+  const cloud = { ...second, relativePath: '未到.wav', availability: 'cloud-only' as const };
+  const pin = (version: string) => version + ':sha256:' + 'a'.repeat(64);
+  const referenceRange = { startMs: 0, endMs: 250 };
+  const selectedRange = { startMs: 0, endMs: 150 };
+  const query = { search: '', filter: 'audio' as const };
+  const invoke = vi.fn<Parameters<typeof ArsenalMedia>[0]['invoke']>(async op => {
+    if (op.kind === 'media') return { kind: 'media', items: [first, second, cloud], skipped: 0, next: null };
+    if (op.kind === 'media-preview') return { kind: 'media-preview', audioBase64: 'AAAA', mimeType: 'audio/wav',
+      audioSourceVersion: op.relativePath === first.relativePath ? pin('v1') : pin('v2'),
+      previewRange: op.relativePath === first.relativePath ? referenceRange : selectedRange };
+    if (op.kind === 'audio-similar') return { kind: 'audio-similar', results: [{ item: second,
+      audioSourceVersion: pin('v2'), range: selectedRange, distance: 0.1 }], requested: 1, skipped: 0 };
+    if (op.kind === 'audio-purpose') return { kind: 'audio-purpose', results: [{ item: first, basis: 'recorded-usage',
+      usage: '湿泥落脚' }], requested: 2, skipped: 0 };
+    throw Error('Unexpected operation');
+  });
+  function Browser() {
+    const [chosen, setChosen] = useState<MediaItem>();
+    return createElement(ArsenalMedia, { query, invoke, chosen, setChosen, onSource: vi.fn(), libraryToken: 'token', locked: false, onBusy: vi.fn() });
+  }
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const button = (name: string) => Array.from(host.querySelectorAll('button')).find(row => row.textContent?.trim() === name)!;
+  try {
+    await act(async () => root.render(createElement(Browser)));
+    await act(async () => button('参考.wav').click());
+    await act(async () => button('查本页相似声音').click());
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'audio-similar', reference: { relativePath: first.relativePath,
+      sourceVersion: pin('v1'), range: referenceRange }, candidates: [{ relativePath: second.relativePath, sourceVersion: 'v2' }] });
+    await act(async () => button('落脚.wav · 0–0.15 秒 · 特征差值 0.10').click());
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: second.relativePath, sourceVersion: pin('v2'),
+      auditionRange: selectedRange, verifyAudio: true });
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="声音用途"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '落脚');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button('找声音用途').click());
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'audio-purpose', purpose: '落脚', candidates: [
+      { relativePath: first.relativePath, sourceVersion: 'v1' }, { relativePath: second.relativePath, sourceVersion: 'v2' },
+    ] });
+    expect(host.textContent).toContain('用途档案：湿泥落脚');
+    expect(host.textContent).toContain('许可另核');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

@@ -242,7 +242,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(sample.defaultPrevented).toBe(true);
     expect(button('搜全图')).toBeTruthy();
     const aspect = document.querySelector<HTMLSelectElement>('[aria-label="找图关注点"]')!;
-    expect(Array.from(aspect.options).map(o => o.textContent)).toEqual(['外观', '画风', '姿势', '服装', '颜色', '构图']);
+    expect(Array.from(aspect.options).map(o => o.textContent)).toEqual(['外观', '身份线索（推测）', '气质线索（推测）', '画风', '姿势', '服装', '颜色', '构图']);
     await act(async () => {
       aspect.value = 'pose';
       aspect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -866,5 +866,54 @@ it('opens the remembered offline shelf and shows the saved cover without a sourc
     host.remove();
     editorProjectStore.clear();
     vi.unstubAllGlobals();
+  }
+});
+
+it('P7 previews only the selected editable resource without publishing or conferring its permission', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const raw = buildProject();
+  editorProjectStore.open('D:/actor.pandastage', { ...raw, assets: raw.assets.map(asset => asset.id === IDS.assetBg && asset.kind === 'image'
+    ? { ...asset, usage: 'background' } : asset) });
+  const snapshot = editorProjectStore.getSnapshot()!;
+  let failed = false;
+  const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: 'Library', libraryToken: token, entries: [] };
+    if (request.kind === 'resource-preview' && failed) return { status: 'error', message: '正式预览失败' };
+    if (request.kind === 'resource-preview') return { status: 'resource-preview', resourcePreview: { resource: request.resource,
+      name: '背景', sourceName: '测试项目', metadataBytes: 100, availableAssetBytes: 0, total: 1, missing: 1, unverified: 0,
+      restricted: 1, offset: 0, assets: [{ assetId: IDS.assetBg, name: '背景', relativePath: 'bg.png', availability: 'missing',
+        distribution: 'restricted' }] } };
+    return { status: 'error', message: 'unexpected request' };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: submit } });
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose: vi.fn(), onSelect: vi.fn() })));
+    const form = [...document.querySelectorAll('form')].find(form => form.textContent?.includes('发布所选资源'))!;
+    const select = form.querySelector('select')!;
+    await act(async () => { select.value = 'image:' + IDS.assetBg; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    const inspect = [...form.querySelectorAll('button')].find(button => button.textContent === '核对资源包内容与授权')!;
+    await act(async () => inspect.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'resource-preview', resource: { kind: 'image', id: IDS.assetBg }, offset: 0 }));
+    expect(form.textContent).toContain('缺件 1');
+    expect(form.textContent).toContain('限制转交');
+    expect(form.textContent).toContain('接收方需另行核对使用权');
+    expect(submit.mock.calls.some(([request]) => request.kind === 'publish-resource' || request.kind === 'publish')).toBe(false);
+    failed = true;
+    await act(async () => inspect.click());
+    expect(document.body.textContent).toContain('正式预览失败');
+    expect(form.textContent).not.toContain('缺件 1');
+    failed = false;
+    await act(async () => inspect.click());
+    expect(form.textContent).toContain('缺件 1');
+    const oldInstance = editorProjectStore.getProjectInstanceId();
+    editorProjectStore.open(snapshot.projectRoot, snapshot.project);
+    const reopened = editorProjectStore.getSnapshot()!;
+    expect(reopened.revision).toBe(snapshot.revision);
+    expect(editorProjectStore.getProjectInstanceId()).not.toBe(oldInstance);
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot: reopened, onClose: vi.fn(), onSelect: vi.fn() })));
+    expect(form.textContent).not.toContain('缺件 1');
+  } finally {
+    await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals();
   }
 });

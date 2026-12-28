@@ -5189,10 +5189,10 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
   const created = await projects.create(root, { name: '群演换装' });
   const fixture = buildProject(), actor = fixture.characters[0]!;
   if (actor.mode !== 'single-image') throw Error('fixture');
-  const skinIds = [randomUUID(), randomUUID()], altIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const skinIds = [randomUUID(), randomUUID()], altIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
   const portraitIds = new Set<string>([IDS.assetChar, ...altIds.slice(0, 2)]);
   const assets = await Promise.all([...fixture.assets, ...altIds.map((id, i) => ({
-    ...fixture.assets[0]!, id, name: '素材' + i, relativePath: 'variant-' + i + '.png',
+    ...fixture.assets[0]!, id, name: '素材' + i, relativePath: 'variant-' + i + '.png', ...(i >= 4 && { usage: 'background' as const }),
   }))].map(async (asset, index) => {
     const size = portraitIds.has(asset.id) ? 640 : 1;
     const pixels=new Uint8Array(size*size*4);
@@ -5254,9 +5254,11 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
     return {setId, revision, rows, advanced};
   };
   try {
+    const sceneAxis = {kind:'artwork-source',label:'背景',shotId:IDS.shot,layerId:IDS.layerBg,sceneBackground:true,
+      originalAssetId:IDS.assetBg,values:altIds.slice(4)};
     const first = await start([axis(IDS.layerChar), {kind:'artwork-source',label:'场景陈设',shotId:IDS.shot,layerId:IDS.layerAsset,
-      originalAssetId:IDS.assetBg,values:altIds.slice(2)}]);
-    expect(first.advanced, JSON.stringify(first.advanced)).toMatchObject({ok:true,data:{ready:4}});
+      originalAssetId:IDS.assetBg,values:altIds.slice(2,4)}, sceneAxis]);
+    expect(first.advanced, JSON.stringify(first.advanced)).toMatchObject({ok:true,data:{ready:8}});
     const firstStatus = await run({kind:'batch-status',setId:first.setId});
     if (!firstStatus.ok) throw Error(firstStatus.message);
     const beforeReleased = (firstStatus.data.rows as {id:string;producerVersion:string;gridRow:unknown}[])[0]!;
@@ -5277,16 +5279,21 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
     expect(layer(shown!,second)).toEqual(layer(initial.project,second));
     expect(layer(shown!,third)).toEqual(layer(initial.project,third));
     expect(shown!.characters).toEqual(initial.project.characters);
+    expect(assetAt(shown!,IDS.layerBg)).toBe(altIds[4]);
+    expect(shown!.shots[0]!.camera).toEqual(initial.project.shots[0]!.camera);
+    expect(layer(shown!,IDS.layerBg)).toEqual({...layer(initial.project,IDS.layerBg),source:{kind:'asset',assetId:altIds[4]}});
     expect(editorProjectStore.getSnapshot()).toBe(initial);
-    const selectedFile = path.join(root,assets.find(row=>row.id===altIds[0])!.relativePath), bytes = await readFile(selectedFile);
-    await writeFile(selectedFile, encodeRgbaPng({width:1,height:1,data:Uint8Array.of(250,1,2,255)}));
-    expect(await run({kind:'confirm',setId:first.setId,candidateId:picked.id,expectedRevision:first.revision})).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
-    expect(editorProjectStore.getSnapshot()).toBe(initial);
-    await writeFile(selectedFile,bytes);
+    for (const selectedAssetId of [altIds[0], altIds[4]]) {
+      const selectedFile = path.join(root,assets.find(row=>row.id===selectedAssetId)!.relativePath), bytes = await readFile(selectedFile);
+      await writeFile(selectedFile, encodeRgbaPng({width:1,height:1,data:Uint8Array.of(250,1,2,255)}));
+      expect(await run({kind:'confirm',setId:first.setId,candidateId:picked.id,expectedRevision:first.revision})).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+      expect(editorProjectStore.getSnapshot()).toBe(initial);
+      await writeFile(selectedFile,bytes);
+    }
     expect(await run({kind:'confirm',setId:first.setId,candidateId:picked.id,expectedRevision:first.revision})).toMatchObject({ok:true,data:{changed:true}});
     const accepted = editorProjectStore.getSnapshot()!;
     await run({kind:'release',setId:first.setId});
-    const next = await start([axis(second)],[lock(IDS.layerChar),lock(IDS.layerAsset)]);
+    const next = await start([axis(second)],[lock(IDS.layerChar),lock(IDS.layerAsset),lock(IDS.layerBg)]);
     expect(next.advanced, JSON.stringify(next.advanced)).toMatchObject({ok:true,data:{ready:2}});
     const pickedNext = next.rows[1]!;
     const ready = await run({kind:'batch-status',setId:next.setId});
@@ -5294,6 +5301,8 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
     expect(await run({kind:'preview',setId:next.setId,candidateId:pickedNext.id,shotId:IDS.shot})).toMatchObject({ok:true});
     expect(layer(shown!,IDS.layerChar)).toEqual(layer(accepted.project,IDS.layerChar));
     expect(layer(shown!,IDS.layerAsset)).toEqual(layer(accepted.project,IDS.layerAsset));
+    expect(layer(shown!,IDS.layerBg)).toEqual(layer(accepted.project,IDS.layerBg));
+    expect(assetAt(shown!,IDS.layerBg)).toBe(altIds[4]);
     expect(layer(shown!,second).characterAppearance?.skinId).toBe(skinIds[1]);
     expect(assetAt(shown!,second)).toBe(altIds[1]);
     expect(assetAt(shown!,IDS.layerChar)).toBe(altIds[0]);
@@ -5324,6 +5333,13 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
     const blocked = await start([axis(IDS.layerChar)],[lock(IDS.layerChar)]);
     expect(blocked.advanced).toMatchObject({ok:true,data:{failed:1}});
     await run({kind:'release',setId:blocked.setId});
+    const sceneLocked = await start([{...sceneAxis,originalAssetId:altIds[4],values:[altIds[5],IDS.assetBg]}],[lock(IDS.layerBg)]);
+    expect(sceneLocked.advanced).toMatchObject({ok:true,data:{failed:2}});
+    await run({kind:'release',setId:sceneLocked.setId});
+    const wrongTarget = await start([{...sceneAxis,layerId:IDS.layerAsset,originalAssetId:altIds[2]}]);
+    expect(wrongTarget.advanced).toMatchObject({ok:true,data:{failed:2}});
+    await run({kind:'release',setId:wrongTarget.setId});
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(final.shots);
     for(const row of assets) expect(createHash('sha256').update(await readFile(path.join(root,row.relativePath))).digest('hex')).toBe(row.sha256);
   } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir,{recursive:true,force:true}); }
 });

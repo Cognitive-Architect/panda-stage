@@ -1747,6 +1747,9 @@ it('compares two exact retained native new-shot plans on the same revision witho
   expect(result.a.trial?.camera).toEqual({ centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0 });
   expect(result.a.trial?.overlaps).toEqual([{ foreground: '李四', behind: '张三' }]);
   expect(result.b.trial?.overlaps).toEqual([]);
+  expect(result.a.workEvidence).toMatchObject({basis:'retained-plan', elapsed:'unknown', totalWork:'unknown',
+    steps: expect.arrayContaining([{kind:'overlap', subject:'李四 / 张三', evidence:'开场轮廓相交，复查实际遮挡'}])});
+  expect(result.b.workEvidence?.steps.some(row => row.kind === 'overlap')).toBe(false);
   const gap = result.a.slots.find(row => row.kind === 'prop')!;
   expect(gap.alternatives?.basis).toBe('registered-candidates');
   expect(gap.alternatives?.options.map(row => row.kind)).toEqual(['borrow', 'adapt', 'supply']);
@@ -1776,6 +1779,13 @@ it('compares two exact retained native new-shot plans on the same revision witho
   if (!different.ok) throw Error(different.message);
   expect(scripts.compare({ ...original, tokenA: a.token, tokenB: different.token, blockIndex: 1 }).ok).toBe(false);
   // Native retained-owner capacity is four tokens; losing A does not replan it.
+  const skipped = scripts.plan({ ...original, script, scene: {1:{included:false}} });
+  if (!skipped.ok) throw Error(skipped.message);
+  const skippedComparison = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...original, tokenA:b.token, tokenB:skipped.token, blockIndex:1 }));
+  if (!skippedComparison.ok) throw Error(skippedComparison.message);
+  expect(skippedComparison.b.included).toBe(false);
+  expect(skippedComparison.b.workEvidence).toMatchObject({steps:[], omitted:0, totalWork:'unknown'});
+  expect(skippedComparison.b.slots.every(row => row.workState === 'not-applicable' && !row.alternatives)).toBe(true);
   const c = scripts.plan({ ...original, script }), d = scripts.plan({ ...original, script });
   if (!c.ok || !d.ok) throw Error('Expected more retained candidates');
   expect(scripts.compare({ ...original, tokenA: a.token, tokenB: b.token, blockIndex: 1 }).ok).toBe(false);
@@ -1816,22 +1826,35 @@ it('compares actual work to replace a missing bowl against a placed donor and le
   const { root, editor, scripts, capture, sync } = await harness();
   const controller = new GenesisActorCreationController(editor);
   const initial = capture();
-  const seed = scripts.plan({ ...initial, script: '镜头：原镜\n出场：张三\n道具：圆凳' });
+  const seed = scripts.plan({ ...initial, script: '镜头：原镜\n背景：排练室\n出场：张三\n道具：圆凳' });
   if (!seed.ok) throw Error(seed.message);
   const saved = await controller.startScript({ ...initial, token: seed.token, allowPartialConfirm: true },
     sync, request => scripts.commit(request), '借用素材存档', () => true);
   if (!saved.ok) throw Error(saved.message);
   const donor = saved.project.assets.find(row => row.name === '圆凳' && row.kind === 'image')!;
   if (donor.kind !== 'image') throw Error('Missing image donor');
+  const background = saved.project.assets.find(row => row.kind === 'image' && row.name === '排练室');
+  if (!background) throw Error('Missing background donor');
   const input = capture(), snapshot = editor.getSnapshot(), bytes = await readFile(path.join(root, 'project.json'));
   const history = editor.history.getSnapshot();
-  const script = '镜头：端碗\n出场：张三\n道具：缺碗\n时长：2s\n表演：镜头时间=100ms｜移动｜目标=道具1｜x=202.5｜y=300';
+  const script = '镜头：端碗\n背景：缺酒楼\n出场：张三\n道具：缺碗\n时长：2s\n表演：镜头时间=100ms｜移动｜目标=道具1｜x=202.5｜y=300';
   const a = scripts.plan({ ...input, script, scene: { 1: { propPositions: { 0: { x: 400, y: 500 } } } } });
   const b = scripts.plan({ ...input, script, scene: { 1: { castPositions: { 0: { x: 400, y: 500 } },
-    props: { 0: { kind: 'image', assetId: donor.id } }, propPositions: { 0: { x: 400, y: 500 } } } } });
+    background: {kind:'image', assetId:background.id}, props: { 0: { kind: 'image', assetId: donor.id } }, propPositions: { 0: { x: 400, y: 500 } } } } });
   if (!a.ok || !b.ok) throw Error('Missing native comparison plans');
   const receipt = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...input, tokenA: a.token, tokenB: b.token, blockIndex: 1 }));
   if (!receipt.ok) throw Error(receipt.message);
+  const missingBackground = receipt.a.slots.find(row => row.kind === 'background')!;
+  expect(missingBackground.workState).toBe('missing');
+  expect(receipt.b.slots.find(row => row.kind === 'background')).toMatchObject({actualName:'排练室', placed:true});
+  expect(missingBackground.alternatives?.options).toEqual(expect.arrayContaining([
+    expect.objectContaining({kind:'borrow', basis:expect.stringContaining('排练室')}),
+    expect.objectContaining({kind:'stage', work:expect.stringContaining('镜头构图')}),
+  ]));
+  expect(receipt.a.workEvidence?.steps).toEqual(expect.arrayContaining([
+    expect.objectContaining({kind:'material', subject:expect.stringContaining('缺酒楼')}),
+    expect.objectContaining({kind:'material', subject:expect.stringContaining('缺碗')}),
+  ]));
   const missing = receipt.a.slots.find(row => row.kind === 'prop')!;
   const options = missing.alternatives!.options;
   expect(missing.placed).toBe(false);
@@ -1897,6 +1920,8 @@ it('keeps failed locked template replacements distinct from the actual selected 
   ]));
   const retained = comparison.b.slots.find(row => row.kind === 'prop' && row.index === 0)!;
   expect(retained.alternatives).toBeUndefined();
+  expect(retained.workState).toBe('locked');
+  expect(comparison.b.workEvidence?.steps.filter(row => row.kind === 'locked')).toHaveLength(2);
   expect(retained.message).toContain('解锁');
   expect(comparison.b.slots.find(row => row.kind === 'cast' && row.index === 0)?.alternatives).toBeUndefined();
   const accepted = await controller.startScript({ ...input, token: second.token, allowPartialConfirm: true },

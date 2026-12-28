@@ -23,7 +23,7 @@ import { ArsenalMaterialLinks } from './ArsenalMaterialLinks';
 import './arsenal-media.css';
 
 type Page = Extract<FlaLibraryResult, { kind: 'media' }>;
-export type MediaItem = Page['items'][number];
+export type MediaItem = Page['items'][number] & { audioMatch?: { sourceVersion: string; range: ReferenceMediaRange } };
 type Item = MediaItem;
 type Sample = Extract<FlaLibraryResult, { kind: 'media-preview' }>;
 type Selection = Pick<Item, 'relativePath' | 'sourceVersion'> & { referenceRange?: ReferenceMediaRange };
@@ -212,16 +212,48 @@ export function MotionPreview({ item, preview, range, invoke, locked, positionMs
   </>;
 }
 
-function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item; onSource(file: string): void }) {
+function Clip({ item, invoke, onSource, audioCandidates, onAudioMatch, ...scope }: MediaControls & { item: Item; onSource(file: string): void; audioCandidates: Item[]; onAudioMatch(item: Item): void }) {
   const { relativePath, sourceVersion, kind } = item;
   const [preview, setPreview] = useState<Sample>();
   const [error, setError] = useState('');
-  const [trim, setTrim] = useState(false);
-  const [start, setStart] = useState('0');
-  const [end, setEnd] = useState('1');
-  const [range, setRange] = useState<ReferenceMediaRange>();
+  const [trim, setTrim] = useState(!!item.audioMatch);
+  const [start, setStart] = useState(String((item.audioMatch?.range.startMs ?? 0) / 1000));
+  const [end, setEnd] = useState(String((item.audioMatch?.range.endMs ?? 1000) / 1000));
+  const [range, setRange] = useState<ReferenceMediaRange | undefined>(item.audioMatch?.range);
   const [previewKey, setPreviewKey] = useState('');
-  const requestedKey = JSON.stringify([relativePath, sourceVersion, range]);
+  const [cueResult, setCueResult] = useState<Sample>();
+  const [cueBusy, setCueBusy] = useState(false);
+  const [cueError, setCueError] = useState('');
+  const [cuePin, setCuePin] = useState<string | undefined>(item.audioMatch?.sourceVersion);
+  const [similar, setSimilar] = useState<{ key: string; result: Extract<FlaLibraryResult, { kind: 'audio-similar' }> }>();
+  const [similarBusy, setSimilarBusy] = useState(false);
+  const [similarError, setSimilarError] = useState('');
+  const similarCandidates = audioCandidates.filter(row => row.kind === 'audio' && !row.availability && row.relativePath !== relativePath).slice(0, 12);
+  async function findSimilar() {
+    if (!preview?.audioSourceVersion || !preview.previewRange || similarBusy || !similarCandidates.length) return;
+    setSimilarBusy(true); setSimilarError(''); setSimilar(undefined);
+    try {
+      const result = await invoke({ kind: 'audio-similar', reference: {
+        relativePath, sourceVersion: preview.audioSourceVersion, range: preview.previewRange,
+      }, candidates: similarCandidates.map(({ relativePath, sourceVersion }) => ({ relativePath, sourceVersion })) });
+      if (result?.kind !== 'audio-similar') throw Error('声音比较未完成。');
+      setSimilar({ key: requestedKey, result });
+    } catch (e) { setSimilarError(e instanceof Error ? e.message : '声音比较未完成。'); }
+    finally { setSimilarBusy(false); }
+  }
+  async function findCue(videoCue: 'movement' | 'shot-change') {
+    setCueBusy(true); setCueError(''); setCueResult(undefined);
+    try {
+      const result = await invoke({ kind: 'media-preview', relativePath, sourceVersion: preview?.videoSourceVersion ?? sourceVersion,
+        verifyVideo: true, videoCue });
+      if (result?.kind !== 'media-preview' || !result.videoCueResult || !result.videoSourceVersion) {
+        setCueError('无法确认原片中的变化。'); return;
+      }
+      setCueResult(result);
+    } catch (e) { setCueError(e instanceof Error ? e.message : '无法确认原片中的变化。'); }
+    finally { setCueBusy(false); }
+  }
+  const requestedKey = JSON.stringify([relativePath, cuePin ?? sourceVersion, range]);
   const parsed = ReferenceMediaRangeSchema.safeParse({ startMs: Math.round(Number(start) * 1000), endMs: Math.round(Number(end) * 1000) });
   const draft = start && end && parsed.success ? parsed.data : undefined;
   const changed = trim && (!draft || draft.startMs !== range?.startMs || draft.endMs !== range.endMs);
@@ -229,7 +261,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
     let gone = false;
     setError('');
     setPreview(undefined);
-    void invoke({ kind: 'media-preview', relativePath, sourceVersion,
+    void invoke({ kind: 'media-preview', relativePath, sourceVersion: cuePin ?? sourceVersion,
       ...(range ? kind === 'audio' ? { auditionRange: range } : { referenceRange: range } : {}), ...(kind === 'video' ? { verifyVideo: true } : kind === 'audio' ? { verifyAudio: true } : {}) })
       .then(value => {
         if (gone) return;
@@ -237,7 +269,7 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
         setPreview(value); setPreviewKey(requestedKey);
       }).catch(e => { if (!gone) setError(e instanceof Error ? e.message : '读取失败'); });
     return () => { gone = true; };
-  }, [invoke, relativePath, sourceVersion, kind, range, requestedKey]);
+  }, [invoke, relativePath, sourceVersion, cuePin, kind, range, requestedKey]);
   if (kind === 'psd') {
     if (preview?.psd && preview.width && preview.height) {
       return <><ArsenalPsd {...scope} item={item} psd={preview.psd} width={preview.width} height={preview.height} />
@@ -267,20 +299,49 @@ function Clip({ item, invoke, onSource, ...scope }: MediaControls & { item: Item
     </div>
     {kind === 'audio' && previewKey === requestedKey && preview?.audioSourceVersion && preview.previewRange &&
       <small>使用试听区间 {preview.previewRange.startMs / 1000}–{preview.previewRange.endMs / 1000} 秒 · 使用许可由创作者核对</small>}
+    {kind === 'audio' && previewKey === requestedKey && !changed && preview?.audioSourceVersion && preview.previewRange && <div>
+      <Button variant="secondary" disabled={scope.locked || similarBusy || !similarCandidates.length} onClick={() => void findSimilar()}>
+        查本页相似声音</Button>
+      {similarBusy && <small role="status">正在比较本地声音</small>}
+      {similarError && <small role="alert">{similarError}</small>}
+      {similar?.key === requestedKey && <>
+        <small>按响度、强弱变化、过零率及片段长度排序（本页最多 12 项，每项前段）。不是声音用途识别或许可核验。</small>
+        <small>已比较 {similar.result.results.length}/{similar.result.requested} 项；{similar.result.skipped} 项未能比较。</small>
+        {similar.result.results.map(row => <Button variant="secondary" key={row.item.relativePath} disabled={scope.locked || similarBusy}
+          title={row.item.relativePath} onClick={() => onAudioMatch({ ...row.item, audioMatch: { sourceVersion: row.audioSourceVersion, range: row.range } })}>
+          {leaf(row.item.relativePath)} · {row.range.startMs / 1000}–{row.range.endMs / 1000} 秒 · 特征差值 {row.distance.toFixed(2)}</Button>)}
+      </>}
+    </div>}
     {kind === 'video' && previewKey === requestedKey && preview?.videoEvidence && <small>
       原片 {preview.videoEvidence.range.startMs.toFixed(1)}–{preview.videoEvidence.range.endMs.toFixed(1)} ms
       {preview.videoEvidence.sample && (' · 首个可见画格：透明/半透明 ' +
         (preview.videoEvidence.sample.transparent + preview.videoEvidence.sample.translucent) + '/' +
         preview.videoEvidence.sample.pixels + ' 像素，绿色偏强 ' + preview.videoEvidence.sample.greenDominantOpaque + ' 像素')}
+      {!preview.videoEvidence.sample && ' · 未能确认透明或偏绿像素'}
+      {' · 首帧证据不是全段透明或抠像保证。'}
     </small>}
     <div className="fla-symbol-adopt">
+      {kind === 'video' && <div>
+        <Button variant="secondary" disabled={scope.locked || cueBusy} onClick={() => void findCue('movement')}>找画面运动</Button>
+        <Button variant="secondary" disabled={scope.locked || cueBusy} onClick={() => void findCue('shot-change')}>找镜头变化</Button>
+        <small>只核对可观察像素变化；不能确认人物动作、运镜方向或绿幕抠像效果。</small>
+        {cueBusy && <small role="status">正在核对原片</small>}
+        {cueError && <small role="alert">{cueError}</small>}
+        {cueResult?.videoCueResult?.status === 'unknown' && <small>素材无法完整核对（单段最多 60 秒、1200 帧）；可手动选段。</small>}
+        {cueResult?.videoCueResult?.status === 'no-observed-cue' && <small>未发现明显变化，不代表没有动作。</small>}
+        {cueResult?.videoCueResult?.candidates.map(({ range: found, changedFraction }) => <Button variant="secondary"
+          key={found.startMs} disabled={scope.locked || cueBusy} onClick={() => {
+            setCuePin(cueResult.videoSourceVersion); setTrim(true); setStart(String(found.startMs / 1000));
+            setEnd(String(found.endMs / 1000)); setRange(found);
+          }}>{found.startMs / 1000}–{found.endMs / 1000} 秒 · 相邻画格变化 {Math.round(changedFraction * 100)}%</Button>)}
+      </div>}
       {kind === 'video' && <ArsenalMaterialLinks anchor={{ relativePath, sourceVersion }} invoke={invoke}
         locked={scope.locked} onSource={onSource} />}
       {kind !== 'video' && <><ArsenalAuthorNotes anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />
         <ArsenalRelatedMaterials anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} />
         <ArsenalDossier anchor={{ relativePath, sourceVersion }} invoke={invoke} locked={scope.locked} /></>}
       <Button variant="secondary" aria-pressed={trim} disabled={scope.locked} onClick={() => {
-        if (trim) setRange(undefined);
+        if (trim) { setRange(undefined); if (kind !== 'audio') setCuePin(undefined); }
         else {
           setStart('0');
           setEnd(String(Math.min(preview?.durationMs ?? 1000, kind === 'audio' ? 20000 : 60000) / 1000));
@@ -314,11 +375,29 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
   const [loading, setLoading] = useState(false);
   const [issue, setIssue] = useState('');
   const sequence = useRef(0);
+  const [purpose, setPurpose] = useState('');
+  const [purposeResults, setPurposeResults] = useState<Extract<FlaLibraryResult, { kind: 'audio-purpose' }>>();
+  const [purposeBusy, setPurposeBusy] = useState(false);
+  const purposeGeneration = useRef(0);
+  const localAudio = items.filter(row => row.kind === 'audio' && !row.availability).slice(0, 12);
+  async function findPurpose() {
+    if (!purpose.trim() || !localAudio.length || purposeBusy) return;
+    const id = ++purposeGeneration.current;
+    setPurposeBusy(true); setPurposeResults(undefined);
+    try {
+      const result = await invoke({ kind: 'audio-purpose', purpose: purpose.trim(),
+        candidates: localAudio.map(({ relativePath, sourceVersion }) => ({ relativePath, sourceVersion })) });
+      if (id !== purposeGeneration.current) return;
+      if (result?.kind !== 'audio-purpose') throw Error('用途查找未完成。');
+      setPurposeResults(result);
+    } catch (e) { if (id === purposeGeneration.current) setIssue(e instanceof Error ? e.message : '用途查找未完成。'); }
+    finally { if (id === purposeGeneration.current) setPurposeBusy(false); }
+  }
   async function load(offset?: number) {
     const id = ++sequence.current;
     setLoading(true);
     setIssue('');
-    if (offset == null) { setItems([]); setChosen(undefined); setNext(null); }
+    if (offset == null) { purposeGeneration.current++; setPurposeResults(undefined); setPurposeBusy(false); setItems([]); setChosen(undefined); setNext(null); }
     try {
       const page = await invoke({ kind: 'media', ...query, ...(offset == null ? {} : { offset }) });
       if (id !== sequence.current || page?.kind !== 'media') return;
@@ -331,7 +410,7 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
   }
   useEffect(() => {
     void load();
-    return () => { sequence.current++; };
+    return () => { sequence.current++; purposeGeneration.current++; };
   }, [query, invoke]);
   async function retrieve(item: Item) {
     setIssue('');
@@ -347,6 +426,15 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
   }
   const layered = query.filter === 'psd';
   const numbered = query.filter === 'sequence';
+  const visibleName = (item: MediaItem) => (item.sequence ? sequenceTitle(item) : leaf(item.relativePath)).toLocaleLowerCase();
+  const parent = (item: MediaItem) => item.relativePath.includes('/') ? item.relativePath.slice(0, item.relativePath.lastIndexOf('/')) : '根目录';
+  const nameCounts = new Map<string, number>(), parentCounts = new Map<string, number>();
+  const parentKey = (item: MediaItem) => JSON.stringify([visibleName(item), parent(item)]);
+  for (const item of items) {
+    const name = visibleName(item), key = parentKey(item);
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    parentCounts.set(key, (parentCounts.get(key) ?? 0) + 1);
+  }
   return <div className="arsenal-media">
     <div className="fla-symbol-list" hidden={!!(docked && chosen)} aria-label={layered ? '分层列表' : numbered ? '序列列表' : '影音列表'} onKeyDown={event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -354,12 +442,23 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
       const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
       buttons[buttons.indexOf(event.target as HTMLButtonElement) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
     }}>
+      {query.filter === 'audio' && <form onSubmit={event => { event.preventDefault(); void findPurpose(); }}>
+        <input aria-label="声音用途" placeholder="本页用途或名称" value={purpose} maxLength={260} disabled={scope.locked || purposeBusy}
+          onChange={event => { setPurpose(event.target.value); setPurposeResults(undefined); }} />
+        <Button type="submit" variant="secondary" disabled={scope.locked || purposeBusy || !purpose.trim() || !localAudio.length}>找声音用途</Button>
+        {purposeBusy && <small role="status">正在核对本页用途</small>}
+        {purposeResults && <>
+          <small>本页 {purposeResults.requested} 项中找到 {purposeResults.results.length} 项；{purposeResults.skipped} 项未核对。名称与档案是线索，许可另核。</small>
+          {purposeResults.results.map(row => <Button key={row.item.relativePath} type="button" variant="secondary" disabled={scope.locked}
+            title={row.item.relativePath} onClick={() => setChosen(row.item)}>{leaf(row.item.relativePath)} · {row.basis === 'recorded-usage' ? '用途档案：' + row.usage : '名称线索'}</Button>)}
+        </>}
+      </form>}
       {items.map(item => <button key={item.relativePath + item.sourceVersion} type="button" disabled={scope.locked}
-        title={item.relativePath} aria-label={leaf(item.relativePath)} aria-pressed={chosen === item}
+        title={item.relativePath} aria-label={(nameCounts.get(visibleName(item)) ?? 0) > 1 ? item.relativePath : leaf(item.relativePath)} aria-pressed={chosen === item}
         onClick={() => setChosen(item)}>
         {item.sequence ? <span><Images size={15} />{sequenceTitle(item)} · {item.sequence.count} 帧</span>
           : <span>{item.kind === 'psd' ? <Layers size={15} /> : item.kind === 'video' ? <Film size={15} /> : <AudioLines size={15} />}{leaf(item.relativePath)}</span>}
-        {item.relativePath.includes('/') && <small>{item.relativePath.slice(0, item.relativePath.lastIndexOf('/'))}</small>}
+        {(nameCounts.get(visibleName(item)) ?? 0) > 1 && <small>{parent(item)}{(parentCounts.get(parentKey(item)) ?? 0) > 1 && ' · ' + leaf(item.relativePath)}</small>}
       </button>)}
       {issue && <small>{issue}</small>}
       {loading ? <span role="status">查找中</span> : next != null
@@ -373,7 +472,7 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
       {chosen.kind === 'sequence' && <small>仅取回首帧；其他未到件帧需在图片库单独选择。</small>}
       {issue && <span role="alert">{issue}</span>}
     </section> : chosen?.kind === 'sequence' ? <ArsenalSequence key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
-      : chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} onSource={onSource} invoke={invoke} {...scope} />
+      : chosen ? <Clip key={JSON.stringify([chosen.relativePath, chosen.sourceVersion, chosen.audioMatch])} item={chosen} onSource={onSource} invoke={invoke} audioCandidates={items} onAudioMatch={setChosen} {...scope} />
       : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : numbered ? <Images size={36} /> : <Film size={36} />}</div>}
   </div>;
 }

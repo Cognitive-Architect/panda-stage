@@ -44,3 +44,45 @@ export function summarizeAuthorDocuments(documents: AuthorDocument[], incomplete
   });
   return { kind: 'material-author', documents, fields, incomplete };
 }
+
+
+/** Read only explicit local filename tokens in author list/companion lines.
+ * The caller still resolves each permitted exact target, never a glob/URL. */
+export function authorCompanionTokens(text: string, isSupportedFile: (name: string) => boolean) {
+  const limit = 24;
+  const tokens = new Set<string>();
+  let incomplete = false;
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^\s*(?:[-*]\s+)?(?:清单|配套(?:素材)?|搭配(?:素材)?|关联素材|catalog|manifest|companions?|related)\s*[:：]\s*(.*?)\s*$/iu.exec(line);
+    if (!match) continue;
+    // Accept only a complete filename list. A mixed prose/negative/conditional
+    // line is evidence needing human interpretation, not a recommendation.
+    // Quoted tokens may contain spaces; publish only the exact filename.
+    const body = match[1]!;
+    const names: string[] = [];
+    const item = /“([^”]+)”|"([^"]+)"|'([^']+)'|[^\s"'“”‘’、，,：:；;（）()[\]{}<>]+/uy;
+    const separator = /[\s、，,；;]+/uy;
+    let offset = 0;
+    while (offset < body.length) {
+      item.lastIndex = offset;
+      const found = item.exec(body);
+      if (!found) break;
+      const token = found[1] ?? found[2] ?? found[3] ?? found[0];
+      if (!token || token.length > 400 || /[:\\\0]/u.test(token) || token.startsWith('/') ||
+          token.split('/').some(part => !part || part === '.' || part === '..') || !isSupportedFile(token)) break;
+      names.push(token);
+      offset = item.lastIndex;
+      if (offset === body.length) break;
+      separator.lastIndex = offset;
+      if (!separator.exec(body)) break;
+      offset = separator.lastIndex;
+    }
+    if (!names.length || offset !== body.length) { incomplete = true; continue; }
+    for (const token of names) {
+      if (tokens.has(token)) continue;
+      if (tokens.size === limit) return { tokens: [...tokens], incomplete: true };
+      tokens.add(token);
+    }
+  }
+  return { tokens: [...tokens], incomplete };
+}

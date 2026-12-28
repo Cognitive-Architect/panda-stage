@@ -64,3 +64,66 @@ it('requires exact target resolution and keeps proposed compatibility separate f
     expect(details?.textContent).toContain(used.target.sourceVersion);
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+
+it('discovers from the anchor only, then allows dismissal of author candidates without changing actual use', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const anchor = { relativePath: '酒楼.png', sourceVersion: 'source' };
+  const candidate = { id: '00000000-0000-4000-8000-000000000001', target: { relativePath: '桌椅.png', sourceVersion: 'v1' },
+    origin: 'author' as const, status: 'available' as const, author: { relativePath: '酒楼.txt', sourceVersion: 'txt-v1',
+      sha256: 'a'.repeat(64), quote: '桌椅.png' } };
+  let status: 'available' | 'rejected' = 'available', discovered = false;
+  const invoke = vi.fn(async (operation: FlaLibraryOperation): Promise<FlaLibraryResult> => {
+    if (operation.kind === 'shelf') {
+      if (operation.action.type === 'material-related-discover') discovered = true;
+      if (operation.action.type === 'material-related-reject') {
+        status = operation.action.rejected ? 'rejected' : 'available';
+        return { kind: 'material-related-recorded' };
+      }
+    }
+    return { kind: 'material-related', items: discovered ? [{ ...candidate, status }] : [], incomplete: false };
+  });
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+  try {
+    await act(async () => root.render(createElement(ArsenalRelatedMaterials, { anchor, invoke, locked: false })));
+    await act(async () => button('配套素材').click());
+    await act(async () => button('发现并保存配套线索').click());
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'material-related-discover', anchor } });
+    expect(host.textContent).toContain('作者原文列出');
+    expect(host.textContent).toContain('桌椅.png');
+    await act(async () => button('拒绝推荐').click());
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'material-related-reject', anchor, id: candidate.id, rejected: true } });
+    await act(async () => button('发现并保存配套线索').click());
+    expect(host.textContent).toContain('已拒绝推荐');
+    expect(button('拒绝推荐')).toBeUndefined();
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+
+it('never shows a late discovery from the previous source after a different anchor is selected', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const anchor = { relativePath: '旧酒楼.png', sourceVersion: 'before' };
+  const replacement = { relativePath: '新酒楼.png', sourceVersion: 'after' };
+  let complete!: (value: FlaLibraryResult) => void;
+  const pending = new Promise<FlaLibraryResult>(resolve => { complete = resolve; });
+  const invoke = vi.fn(async (operation: FlaLibraryOperation): Promise<FlaLibraryResult> => {
+    if (operation.kind === 'shelf' && operation.action.type === 'material-related-discover') return pending;
+    return { kind: 'material-related', items: [], incomplete: false };
+  });
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+  try {
+    await act(async () => root.render(createElement(ArsenalRelatedMaterials, { anchor, invoke, locked: false })));
+    await act(async () => button('配套素材').click());
+    await act(async () => button('发现并保存配套线索').click());
+    await act(async () => root.render(createElement(ArsenalRelatedMaterials, { anchor: replacement, invoke, locked: false })));
+    await act(async () => complete({ kind: 'material-related', incomplete: false, items: [{
+      id: '00000000-0000-4000-8000-000000000001', target: { relativePath: '旧桌椅.png', sourceVersion: 'v1' },
+      origin: 'suggestion', status: 'available', reason: '旧结果',
+    }] }));
+    expect(host.textContent).not.toContain('旧桌椅.png');
+    await act(async () => button('配套素材').click());
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'shelf', action: { type: 'material-related', anchor: replacement } });
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

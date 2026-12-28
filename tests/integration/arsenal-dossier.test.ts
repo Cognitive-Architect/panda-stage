@@ -58,3 +58,108 @@ it('keeps unknown typed fields, explicit observed/reported trial and versioned c
         note: record.note }) })]), fields: expect.arrayContaining([{ field: 'seatHeightPx', status: 'unknown', history: [] }]) });
   } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
 });
+
+it('writes only explicitly selected verified dossier chains to a redacted knowledge handoff, preserving personal backup and receiver edits', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-dossier-handoff-')));
+  const root = path.join(profile, 'materials'), dest = path.join(profile, 'recipient');
+  await mkdir(root); await mkdir(dest);
+  const privateNote = '私人样本，请勿交接';
+  const visibleFile = 'approved.png', excludedFile = 'ungranted.png', missingFile = 'missing.png';
+  const shelf = createArsenalShelf(profile);
+  const receiver = createArsenalShelf(dest);
+  const file = path.join(profile, 'share.arsenal');
+  const mode = { type: 'backup', file, includeKnowledge: true, knowledgeOnly: true, knowledgeHandoff: true } as const;
+  const identity = async (directory: string, relativePath: string) => ({ relativePath,
+    sourceVersion: selectedSourceVersion(await lstat(path.join(directory, relativePath), { bigint: true })) });
+  const record = async (relativePath: string, value: string) => {
+    await writeFile(path.join(root, relativePath), relativePath);
+    await shelf.run(root, { type: 'material-dossier-record', anchor: await identity(root, relativePath),
+      category: 'prop', entry: { field: 'usage', value }, note: privateNote, basis: 'observed' }, 'director');
+  };
+  try {
+    await record(visibleFile, '可交接用途');
+    await record(excludedFile, '未授资料内容');
+    await record(missingFile, '原件缺失');
+    await rm(path.join(root, missingFile));
+    const backup = path.join(profile, 'private.arsenal');
+    await shelf.transfer(root, { type: 'backup', file: backup, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    expect(await readFile(backup, 'utf8')).toContain(privateNote);
+    const inventory = await shelf.transfer(root, mode);
+    expect(inventory.knowledgeDossiers?.total).toBe(3);
+    expect(JSON.stringify(inventory)).not.toContain(privateNote);
+    expect(inventory.knowledge?.dossiers).toBe(0);
+    await expect(shelf.transfer(root, { ...mode, apply: true, expectedSourceVersion: inventory.sourceVersion })).rejects.toThrow(/先选定/u);
+    const sensitiveId = inventory.knowledgeDossiers!.samples.find(row => row.relativePath === excludedFile)!.id;
+    const sensitive = await shelf.transfer(root, { ...mode, knowledgeDossierIds: [sensitiveId] });
+    expect(sensitive.knowledgeDossiers?.samples).toMatchObject([{ handoffValues: [
+      { value: '未授资料内容', basis: 'observed', enteredBy: 'director', recordedAt: expect.any(Number) },
+    ] }]);
+    expect(JSON.stringify(sensitive)).not.toContain(privateNote);
+    const ids = inventory.knowledgeDossiers!.samples.filter(row => row.relativePath !== excludedFile).map(row => row.id);
+    const selected = { ...mode, knowledgeDossierIds: ids };
+    const preview = await shelf.transfer(root, selected);
+    expect(preview.knowledge).toMatchObject({ dossiers: 2, pending: 1 });
+    expect(preview.knowledgeDossiers?.samples).toMatchObject([
+      { relativePath: visibleFile, handoffValues: [{ value: '可交接用途', basis: 'observed', enteredBy: 'director' }] },
+      { relativePath: missingFile, handoffValues: [] },
+    ]);
+    await expect(shelf.transfer(root, { ...selected, apply: true, expectedSourceVersion: sensitive.sourceVersion }))
+      .rejects.toThrow(/重新预览/u);
+    expect(preview.knowledgeSources?.samples).toMatchObject([
+      { relativePath: visibleFile, availability: 'verified', rights: 'separate-authorization' },
+      { relativePath: missingFile, availability: 'pending', rights: 'separate-authorization' },
+    ]);
+    expect(JSON.stringify(preview)).not.toContain(excludedFile);
+    // Native picker binds purpose and selected chain IDs to the exact
+    // preview. A private backup request cannot reuse its handoff plan.
+    const { createShelfPicker } = await import('../../src/main/ipc/arsenal-shelf-picker');
+    const picker = createShelfPicker({ transfer: shelf.transfer, chooseFile: async () => file });
+    const request = { kind: 'shelf-transfer', mode: 'backup', libraryToken: randomUUID(), includeKnowledge: true,
+      knowledgeOnly: true, knowledgeHandoff: true } as const;
+    const window = {} as Parameters<typeof picker.start>[0], choose = async () => null;
+    const initial = await picker.start(window, root, choose, request);
+    if (initial.status !== 'shelf-transfer') throw Error('Expected handoff inventory');
+    await expect(picker.start(window, root, choose, { ...request, plan: initial.plan, apply: true }))
+      .resolves.toMatchObject({ status: 'error' });
+    const plan = { ...request, plan: initial.plan, knowledgeDossierIds: ids };
+    const chosen = await picker.start(window, root, choose, plan);
+    if (chosen.status !== 'shelf-transfer') throw Error('Expected selected handoff preview');
+    expect(chosen.report.sourceVersion).toBe(preview.sourceVersion);
+    await expect(picker.start(window, root, choose, { ...plan, knowledgeHandoff: undefined, knowledgeDossierIds: undefined }))
+      .resolves.toMatchObject({ status: 'error' });
+    await expect(picker.start(window, root, choose, { ...plan, knowledgeDossierIds: [ids[0]!], apply: true }))
+      .resolves.toMatchObject({ status: 'error' });
+    const applied = await picker.start(window, root, choose, { ...plan, apply: true });
+    if (applied.status !== 'shelf-transfer') throw Error('Expected saved handoff');
+    const saved = applied.report;
+    const packageText = await readFile(file, 'utf8');
+    expect(saved.bytes).toBe(preview.bytes);
+    expect(Buffer.byteLength(packageText)).toBe(preview.bytes);
+    expect(packageText).toContain('可交接用途');
+    expect(packageText).not.toContain(privateNote);
+    expect(packageText).not.toContain(excludedFile);
+    expect(packageText).not.toContain('未授资料内容');
+    expect(packageText).not.toContain(missingFile);
+    expect(packageText).not.toContain(root);
+    const restore = { type: 'restore', file, includeKnowledge: true, knowledgeOnly: true } as const;
+    expect(await receiver.transfer(dest, restore)).toMatchObject({ knowledge: { pending: 1 } });
+    await writeFile(path.join(dest, visibleFile), visibleFile);
+    // Separate receiving store, new original bytes, no automatic grant data.
+    await receiver.setAgentAccess(dest, { level: 1 });
+    const imported = await receiver.transfer(dest, { ...restore, apply: true });
+    expect(imported.knowledge).toMatchObject({ added: 1, conflicts: 0 });
+    expect(await receiver.transfer(dest, { ...restore, apply: true })).toMatchObject({ knowledge: { existing: 1, added: 0 } });
+    const query = { type: 'material-dossier', anchor: await identity(dest, visibleFile), category: 'prop' } as const;
+    const result = await receiver.run(dest, query, 'director');
+    if (result.kind !== 'material-dossier') throw Error('Expected dossier');
+    const current = result.fields.find(row => row.field === 'usage')!.current!;
+    expect(current.note).not.toBe(privateNote);
+    await receiver.run(dest, { ...query, type: 'material-dossier-record', entry: { field: 'usage', value: '目标已修正' },
+      priorId: current.id, note: '目标私人备注', basis: 'observed' }, 'director');
+    expect(await receiver.transfer(dest, { ...restore, apply: true })).toMatchObject({ knowledge: { conflicts: 1, added: 0 } });
+    expect(await receiver.run(dest, query, 'director')).toMatchObject({ fields: expect.arrayContaining([
+      expect.objectContaining({ current: expect.objectContaining({ note: '目标私人备注', entry: { field: 'usage', value: '目标已修正' } }) }),
+    ]) });
+    expect(await receiver.run(dest, { type: 'access' }, 'director')).toMatchObject({ agentAccess: { level: 1 } });
+  } finally { shelf.close(); receiver.close(); await rm(profile, { recursive: true, force: true }); }
+});

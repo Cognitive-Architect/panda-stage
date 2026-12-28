@@ -52,7 +52,7 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
     });
   }
   const recipes = useMemo(() => snapshot.project.shots.flatMap(shot => shot.layers.flatMap(item =>
-    (item.flaGraphicPaletteSteps ?? []).map((step, index) => ({
+    (item.flaGraphicPaletteSteps ?? []).filter(step => !step.extraction).map((step, index) => ({
       step, label: (step.recipeName || step.colors[0]?.to || '部件显隐') + ' · ' + shot.name + ' · ' + (index + 1),
       source: item.name,
     })))), [snapshot]);
@@ -168,7 +168,7 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
         const saved = chains[Number(event.target.value)];
         if (!saved) return;
         setChain(saved.steps); setChainIndex(0); setHex(undefined);
-      }}><option value="" disabled>套用整套加工（配色与显隐）</option>
+      }}><option value="" disabled>套用整套加工（配色、显隐、独立矢量拆件）</option>
         {chains.map((saved, index) => <option key={index} value={index}>{saved.label}</option>)}</select>}
       {!chain && <input type="text" aria-label="配色名称" placeholder="配色名称" value={name} maxLength={80}
         onChange={event => setName(event.target.value)} />}
@@ -191,10 +191,18 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
         </label>}
       </section>
       {chain && activeStep ? <section className="graphic-palette-tools" aria-label="整套加工步骤">
-        <p>仅从独立原样实例一次试算整套配色与显隐；不覆盖已完成的画稿。拆件、拼装和补绘仍须用原有编辑器处理。</p>
+        <p>仅从独立原样实例一次试算；不覆盖已完成的画稿。已记录的原单帧独立矢量拆件可移动拼装；复杂分组、补绘及其他手修仍须在原有编辑器处理。</p>
         <label>单独调整步骤<select aria-label="加工步骤" value={chainIndex} onChange={event => setChainIndex(Number(event.target.value))}>
-          {chain.map((step, index) => <option key={index} value={index}>{index + 1} · {step.recipeName ?? '配色与显隐'}</option>)}
+          {chain.map((step, index) => <option key={index} value={index}>{index + 1} · {step.recipeName ?? (step.extraction ? '提取 · ' + step.extraction.displayName : '配色与显隐')}</option>)}
         </select></label>
+        {activeStep.extraction && <div className="graphic-palette-edits">
+          <p>已记录拆件：{activeStep.extraction.displayName} · 原帧 {activeStep.extraction.frameOrdinal + 1}</p>
+          <p>仅可套用到相同原元件和未改变的原登记矢量。</p>
+          {(['offsetX', 'offsetY'] as const).map((axis, i) => <label key={axis}>{i ? '纵向位移' : '横向位移'}
+            <input aria-label={i ? '拆件纵向位移' : '拆件横向位移'} type="number" min={-10000} max={10000}
+              value={activeStep.extraction![axis]} onChange={event => changeStep({ ...activeStep, extraction: {
+                ...activeStep.extraction!, [axis]: Number(event.target.value) } })} /></label>)}
+        </div>}
         {activeStep.layerNames?.map((part, index) => <label key={index}>目标部件
           <select aria-label={'步骤目标部件 ' + (index + 1)} value={part} onChange={event => changeStep({ ...activeStep,
             layerNames: activeStep.layerNames!.map((name, i) => i === index ? event.target.value : name) })}>
@@ -222,6 +230,7 @@ function GraphicPaletteDialog({ snapshot, target, disabled, close }: Props & { c
           {row.missingLayers.length ? ' · 缺部件 ' + row.missingLayers.join('、') : ''}
           {row.missingColors.length ? ' · 缺原色 ' + row.missingColors.join('、') : ''}
           {row.skippedShapes ? ' · 复杂或缺失图形 ' + row.skippedShapes : ''}
+          {row.reason && ' · ' + row.reason}
         </li>)}</ol>
         <Button variant="secondary" onClick={() => setChain(undefined)}>退出整套试算</Button>
       </section> : <section className="graphic-palette-tools" aria-label="配色范围">

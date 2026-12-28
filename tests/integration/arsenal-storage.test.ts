@@ -220,8 +220,8 @@ it('suspends heavy visual work and persistent cache growth on simulated low disk
     expect((await projects.open(project.projectRoot)).project.name).toBe('继续创作');
     available = 2 * 1024 ** 3;
     await storage.resources.refresh(true);
-    await storage.change({ visualWorkload: 'light' });
-    expect(storage.status()).toMatchObject({ diskPressure: 'normal', visualWorkload: 'light', visualFileLimit: 100 });
+    await storage.change({ visualWorkload: 'light', visualDevicePreference: 'gpu-preferred' });
+    expect(storage.status()).toMatchObject({ diskPressure: 'normal', visualWorkload: 'light', visualFileLimit: 100, visualDevicePreference: 'gpu-preferred', visualDevice: 'unknown' });
     expect(await listing()).toMatchObject({ ok: true });
     expect((await stat(path.join(profile, 'desktop-library-index-v1.json'))).size).toBeGreaterThan(0);
     expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref],
@@ -233,7 +233,7 @@ it('suspends heavy visual work and persistent cache growth on simulated low disk
     expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref] }, signal))
       .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     const reopened = await createArsenalStorage(profile, async () => available);
-    expect(reopened.status()).toMatchObject({ visualWorkload: 'paused', visualFileLimit: 0 });
+    expect(reopened.status()).toMatchObject({ visualWorkload: 'paused', visualFileLimit: 0, visualDevicePreference: 'gpu-preferred' });
   } finally {
     await visual.close(); index.close(); await rm(root, { recursive: true, force: true });
   }
@@ -269,4 +269,88 @@ it('releases the current visual scratch before pausing further admissions and re
     await expect(stat(scratch[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(unknown, 'utf8')).toBe('unowned');
   } finally { await visual.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('moves durable knowledge separately from disposable caches and refuses stale fallback after a successful switch', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-knowledge-location-')));
+  const profile = path.join(root, 'profile'), source = path.join(root, 'source'), target = path.join(root, 'knowledge'), cache = path.join(root, 'cache');
+  await Promise.all([profile, source, target, cache].map(directory => mkdir(directory)));
+  const original = path.join(source, '角色.fla');
+  const bytes = 'real version';
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAO+jRZkAAAAASUVORK5CYII=';
+  let storage = await createArsenalStorage(profile);
+  let shelf = createArsenalShelf(storage.knowledgeDirectory, async data => Buffer.from(data, 'base64'), undefined, undefined, storage.assertKnowledgeDirectory);
+  try {
+    await writeFile(original, bytes);
+    const kept = await shelf.run(source, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
+      sourcePath: original, libraryItemName: '角色', sourceVersion: 'old', code: 'ABCDEF12',
+      sourceDigest: createHash('sha256').update(bytes).digest('hex'), frameIndex: 0, frameCount: 1, pngBase64: png, originalSize: { width: 1, height: 1 }, archiveEntry: undefined,
+    }));
+    if (kept.kind !== 'shelf') throw Error('Missing shelf');
+    const id = kept.items[0]!.id;
+    await shelf.run(source, { type: 'edit', id, change: { actor: '原始批注', note: '保留', approved: true } }, 'director');
+    await writeFile(path.join(profile, 'arsenal-inspection-queue-v1.json'), '{"version":1,"batches":[]}');
+    expect(storage.status(source)).toMatchObject({ knowledgeDirectory: profile, resultDirectory: source });
+    await storage.changeDurable('knowledge', source, target);
+    await storage.change({ directory: cache, clear: true });
+    expect(storage.status(source)).toMatchObject({ knowledgeDirectory: profile, knowledgePending: target, restartRequired: true });
+    // A replaced destination is not a valid selection. Source remains usable.
+    await rename(target, target + '-offline');
+    await mkdir(target);
+    shelf.close();
+    storage = await createArsenalStorage(profile);
+    expect(storage.status(source)).toMatchObject({ knowledgeDirectory: profile, knowledgePending: target, knowledgeUnavailable: true });
+    shelf = createArsenalShelf(storage.knowledgeDirectory, async data => Buffer.from(data, 'base64'), undefined, undefined, storage.assertKnowledgeDirectory);
+    expect(await shelf.run(source, { type: 'list' }, 'director')).toMatchObject({ kind: 'shelf', items: [{ id, actor: '原始批注', note: '保留' }] });
+    await storage.changeDurable('knowledge', source, target);
+    shelf.close();
+    storage = await createArsenalStorage(profile);
+    const moved = storage.knowledgeDirectory;
+    expect(path.dirname(moved)).toBe(target);
+    expect(storage.status(source)).toMatchObject({ knowledgeUnavailable: false, restartRequired: false });
+    expect(await readFile(path.join(moved, 'arsenal-inspection-queue-v1.json'), 'utf8')).toBe('{"version":1,"batches":[]}');
+    shelf = createArsenalShelf(moved, async data => Buffer.from(data, 'base64'), undefined, undefined, storage.assertKnowledgeDirectory);
+    expect(await shelf.run(source, { type: 'list' }, 'director')).toMatchObject({ kind: 'shelf', items: [{ id, actor: '原始批注', note: '保留' }] });
+    await shelf.run(source, { type: 'edit', id, change: { note: '新位置手调' } }, 'director');
+    shelf.close();
+    await storage.change({ clear: true });
+    storage = await createArsenalStorage(profile);
+    shelf = createArsenalShelf(storage.knowledgeDirectory, async data => Buffer.from(data, 'base64'), undefined, undefined, storage.assertKnowledgeDirectory);
+    expect(await shelf.run(source, { type: 'list' }, 'director')).toMatchObject({ kind: 'shelf', items: [{ id, actor: '原始批注', note: '新位置手调' }] });
+    expect(await readFile(original, 'utf8')).toBe(bytes);
+    shelf.close();
+    await rename(moved, moved + '-offline');
+    storage = await createArsenalStorage(profile);
+    expect(storage.status(source)).toMatchObject({ knowledgeDirectory: moved, knowledgeUnavailable: true });
+    expect(() => storage.assertKnowledgeDirectory()).toThrow('不可用');
+    expect(await readFile(path.join(profile, 'arsenal-choices-v1.sqlite'))).not.toHaveLength(0);
+  } finally { shelf.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('does not resume a partial durable copy as authoritative after an interrupted startup', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-interrupted-location-')));
+  const profile = path.join(root, 'profile'), target = path.join(root, 'target');
+  const staged = path.join(target, '.panda-arsenal-data-interrupted');
+  await mkdir(profile); await mkdir(staged, { recursive: true });
+  try {
+    const original = path.join(profile, 'arsenal-choices-v1.sqlite');
+    await writeFile(original, 'original');
+    await writeFile(path.join(staged, 'arsenal-choices-v1.sqlite'), 'partial');
+    const owner = randomUUID();
+    await writeFile(path.join(staged, '.panda-arsenal-data.json'), owner);
+    const storage = await createArsenalStorage(profile);
+    await storage.changeDurable('knowledge', undefined, target);
+    const config = path.join(profile, 'arsenal-cache-settings-v1.json');
+    const saved = JSON.parse(await readFile(config, 'utf8'));
+    const info = await stat(staged, { bigint: true });
+    saved.durable.knowledge.attempt = { directory: staged, identity: info.dev + ':' + info.ino, owner };
+    await writeFile(config, JSON.stringify(saved));
+    const reopened = await createArsenalStorage(profile);
+    expect(reopened.status()).toMatchObject({ knowledgeDirectory: profile, knowledgePending: target,
+      knowledgeUnavailable: true, knowledgeFailure: expect.stringContaining('中断'), knowledgeResidual: staged });
+    expect(await readFile(original, 'utf8')).toBe('original');
+    expect(await readFile(path.join(staged, 'arsenal-choices-v1.sqlite'), 'utf8')).toBe('partial');
+    await reopened.changeDurable('knowledge', undefined);
+    expect((await createArsenalStorage(profile)).status()).toMatchObject({ knowledgeDirectory: profile, knowledgeUnavailable: false, restartRequired: false });
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

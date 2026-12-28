@@ -8,7 +8,7 @@ export interface AnimationCurveDraft {
   shotId: string;
   layerId: string;
   timeMs: number;
-  /** Only the new private source amplitude competes directly with the docked preview. */
+  /** Private source curve changes (amplitude or root translation) compete directly with the docked preview. */
   owner?: 'character-source-amplitude' | 'native-amplitude';
 }
 
@@ -18,7 +18,7 @@ export const AnimationCurveDraftDispatch = createContext<((draft: AnimationCurve
 export const AnimationCurveDraftOwnership = createContext<{ current: AnimationCurveDraft | null; clearIfCurrent: (draft: AnimationCurveDraft) => void } | undefined>(undefined);
 
 /** Keep the established general source-over-dock precedence (template, arm,
- * etc.). Only private source amplitude participates in mutual replacement;
+ * etc.). Only private source curve editing participates in mutual replacement;
  * docked amplitude checks the actual effective canvas owner before adoption. */
 export function useExclusiveAnimationCurveDrafts() {
   const [drafts, setDrafts] = useState<{ source: AnimationCurveDraft | null; docked: AnimationCurveDraft | null }>({ source: null, docked: null });

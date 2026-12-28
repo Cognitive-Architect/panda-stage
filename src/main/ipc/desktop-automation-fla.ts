@@ -1,5 +1,6 @@
+import { summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
 import { randomUUID } from 'node:crypto';
-import type { ArsenalInspectionHandoff } from '../../shared/fla-library-api';
+import type { ArsenalHandoffPresentationPins, ArsenalInspectionHandoff } from '../../shared/fla-library-api';
 import { isDeepStrictEqual } from 'node:util';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
@@ -97,7 +98,7 @@ function visiblePartBounds({ bytes, width, height }: { bytes: Uint8Array; width:
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number };
+type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number; motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
 
 function matchesSelection(target: FlaRenderTarget, selection: SymbolSelection) {
   return selection.sourceTimelineIndex === undefined
@@ -162,7 +163,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   const jobs = new Map<string, Job>();
   let queueForegroundBlocked = false;
   let queueGate: ((blocked: boolean) => void) | undefined;
-  let queueReview: ((directory: string, batchId: string, signal: AbortSignal, coverId?: string) => Promise<ArsenalInspectionHandoff>) | undefined;
+  let queueReview: ((directory: string, batchId: string, signal: AbortSignal, coverId?: string, presentationPins?: ArsenalHandoffPresentationPins) => Promise<ArsenalInspectionHandoff>) | undefined;
   const MAX_RETAINED_PREVIEWS = 8;
   const ensureMetrics = (job: Job) => job.metrics ??= {
     operationCount: 0,
@@ -340,9 +341,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       gate(queueForegroundBlocked);
       return () => { if (queueGate === gate) { queueGate = undefined; queueReview = undefined; } };
     },
-    reviewInspectionHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string) {
+    reviewInspectionHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string, presentationPins?: ArsenalHandoffPresentationPins) {
       if (!queueReview) throw Error('助手精查批次不可用。');
-      return queueReview(directory, batchId, signal, coverId);
+      return queueReview(directory, batchId, signal, coverId, presentationPins);
     },
     hasActiveInspection() { return [...jobs.values()].some(job => !job.settled); },
     sourceForSession(sessionId: string) {
@@ -350,6 +351,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return undefined;
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
+    isMotionSelectionJob(id: string) { return !!jobs.get(id)?.symbol?.motionSelection; },
     start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string, reuse?: { jobId: string; resumeId: string; previewId: string }): DesktopAutomationResult {
       const prior = resumeId && [...jobs.values()].find(job => job.resume?.id === resumeId);
       if (prior) {
@@ -493,12 +495,13 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!result.ok || result.data?.status !== 'completed' || !shown) return result;
       const { snapshot } = shown;
       const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId: snapshot.target.renderTargetId,
-        startFrameIndex: 0, endFrameIndex: snapshot.target.frameCount - 1 });
+        startFrameIndex: job.symbol.motionSelection?.startFrameIndex ?? 0, endFrameIndex: job.symbol.motionSelection?.endFrameIndex ?? snapshot.target.frameCount - 1 });
+      const validBound = !job.symbol.motionSelection || job.symbol.motionSelection.endFrameIndex < snapshot.target.frameCount;
       const startFrameIndex = snapshot.target.selectedFrameIndex ?? 0;
       const actions = {
         snapshot: { name: 'fla.snapshot.import', params: { jobId: id, previewId, inspectionSessionId: job.result.sessionId, snapshot } },
-        ...(sequences && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
-        ...(sequences && !range.success ? { sequenceSample: { name: 'fla.inspect.sequence', params: { jobId: id, range: {
+        ...(sequences && validBound && range.success ? { sequence: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } } : {}),
+        ...(sequences && !job.symbol.motionSelection && !range.success ? { sequenceSample: { name: 'fla.inspect.sequence', params: { jobId: id, range: {
           renderTargetId: snapshot.target.renderTargetId, startFrameIndex,
           endFrameIndex: Math.min(startFrameIndex + 59, snapshot.target.frameCount - 1),
         } } } } : {}),
@@ -507,13 +510,17 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         ...(parts && job.targets?.has(snapshot.target.renderTargetId) ? { parts: { name: 'fla.inspect.parts',
           params: { jobId: id, candidateId: snapshot.target.renderTargetId,
             frameIndex: snapshot.target.selectedFrameIndex, purpose: 'parts' } } } : {}),
-        ...(job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
-          params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
+        ...(parts && snapshot.target.kind === 'scene' ? { graphic: { name: 'fla.inspect.parts',
+          params: { jobId: id, candidateId: snapshot.target.renderTargetId,
+            frameIndex: snapshot.target.selectedFrameIndex, purpose: 'graphic-instance' } } }
+          : job.symbol.sceneId ? { graphic: { name: 'fla.inspect.parts',
+            params: { jobId: id, candidateId: job.symbol.sceneId, purpose: 'graphic-instance' } } } : {}),
       };
       return ok({ ...result.data, code: job.symbol.code, actions });
     },
     shelfSelection(id: string, previewId: string) {
-      const job = live(id)?.job;
+      const current = live(id);
+      const job = current?.job;
       const symbol = job?.symbol;
       if (!job?.expectedSourceVersion || !symbol || symbol.previewId !== previewId) return;
       const shown = job.shown?.get(previewId)?.snapshot;
@@ -521,10 +528,25 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const result = this.previewStatus(id, previewId);
       if (!result.ok || result.data.status !== 'completed' || typeof result.data.pngBase64 !== 'string') return;
       const { metadata, digest } = splitSelectedSourceVersion(job.expectedSourceVersion);
+      const candidates = [...(job.parts?.values() ?? [])].filter(entry =>
+        entry.purpose === 'parts' && !entry.cancelled && !entry.failed &&
+        entry.target.renderTargetId === shown.target.renderTargetId &&
+        entry.target.selectedFrameIndex === (shown.target.selectedFrameIndex ?? 0));
+      const latest = candidates.sort((a, b) => b.generation - a.generation)[0];
+      const observed = latest?.response;
+      let partEvidence: 'editable-parts-observed' | 'whole-image-observed' | undefined;
+      if (digest && observed?.ok && latest) {
+        if (observed.capability === 'WHOLE_IMAGE_ONLY') partEvidence = 'whole-image-observed';
+        else if (observed.capability === 'EDITABLE_PARTS_READY') {
+          const units = parts?.getPreviewParts(observed.planId, current!.result.sessionId, latest.generation);
+          if (units && units.length > 1 && units.every(unit => !unit.partStatus || unit.partStatus === 'ready'))
+            partEvidence = 'editable-parts-observed';
+        }
+      }
       return { sourcePath: job.sourcePath, sourceVersion: metadata, ...(digest ? { sourceDigest: digest } : {}),
         libraryItemName: symbol.libraryItemName, code: symbol.code, archiveEntry: symbol.archiveEntry,
         ...(symbol.sourceTimelineIndex !== undefined ? { sourceTimelineIndex: symbol.sourceTimelineIndex } : {}),
-        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount,
+        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount, ...(partEvidence ? { partEvidence } : {}),
         originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },
     async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5, motionRange?: FlaSourceMotionRange,
@@ -537,6 +559,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!matchesSelection(shown.snapshot.target, selected)) return missing();
       const identity = selected.sourceTimelineIndex === undefined
         ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
+      if (selected.motionSelection) {
+        const { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName } = selected.motionSelection;
+        const bound = { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName };
+        if (motionRange && (motionRange.startFrameIndex !== bound.startFrameIndex || motionRange.endFrameIndex !== bound.endFrameIndex ||
+          motionRange.occurrenceSymbol !== bound.occurrenceSymbol || motionRange.sourceLayerName !== bound.sourceLayerName))
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Select a new motion candidate to change its occurrence or source interval.' };
+        motionRange = bound;
+      }
       if (motionRange) {
         const { sourcePath, expectedSourceVersion } = current.job;
         const valid = () => !!mayPreview?.(sourcePath) && live(id)?.job === current.job && current.job.symbol === selected && selected.previewId === previewId;
@@ -566,28 +596,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
           return unknownMotion('SOURCE_UNAVAILABLE_OR_CHANGED');
         const frameRate = current.result.details.document.frameRate;
         if (!(frameRate > 0) || !Number.isFinite(frameRate)) return unknownMotion('FRAME_RATE_UNKNOWN');
-        const { occurrence, samples } = observed.motionRangeEvidence;
-        const first = samples[0]!, last = samples.at(-1)!;
-        const steps = samples.slice(1).map((sample, index) => ({ dx: sample.x - samples[index]!.x, dy: sample.y - samples[index]!.y }));
-        const delta = { x: last.x - first.x, y: last.y - first.y }, epsilon = 1e-6;
-        const stationary = steps.every(step => Math.hypot(step.dx, step.dy) <= epsilon);
-        const horizontal = steps.every(step => Math.abs(step.dy) <= epsilon);
-        const vertical = steps.every(step => Math.abs(step.dx) <= epsilon);
-        const direction = stationary ? 'stationary' : horizontal && steps.every(step => step.dx >= -epsilon) ? 'right'
-          : horizontal && steps.every(step => step.dx <= epsilon) ? 'left'
-            : vertical && steps.every(step => step.dy >= -epsilon) ? 'down'
-              : vertical && steps.every(step => step.dy <= epsilon) ? 'up' : 'mixed';
-        const distances = steps.map(step => Math.hypot(step.dx, step.dy)), pathLength = distances.reduce((sum, distance) => sum + distance, 0);
-        const elapsedMs = steps.length * 1000 / frameRate;
-        if (![delta.x, delta.y, elapsedMs, pathLength * frameRate, ...distances.map(distance => distance * frameRate)].every(Number.isFinite))
-          return unknownMotion('MOTION_UNSUPPORTED');
+        const motion = summarizeFlaSourceMotion(observed.motionRangeEvidence, frameRate);
+        if (!motion) return unknownMotion('MOTION_UNSUPPORTED');
+        const first = motion.samples[0]!, last = motion.samples.at(-1)!;
         const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId, startFrameIndex: first.frameIndex, endFrameIndex: last.frameIndex });
         return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
-          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion: { status: 'measured', basis: 'source-origin-translation',
-            occurrence, samples, delta, direction, pathLength, elapsedMs,
-            speed: { unit: 'source-units-per-second', mean: pathLength * frameRate / steps.length,
-              min: Math.min(...distances) * frameRate, max: Math.max(...distances) * frameRate },
-            facing: 'unknown', footContact: 'unknown', loop: 'unknown', sound: 'unknown' },
+          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion,
           ...(range.success && sequences && { nextCommand: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } }) });
       }
       const response = await snapshots.catalog(current.result.sessionId, {
@@ -766,6 +780,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { job, result } = current;
       const target = job.targets?.get(range.renderTargetId);
       if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again before selecting the source range.' };
+      if (job.symbol?.motionSelection && (!matchesSelection(target, job.symbol) ||
+        range.startFrameIndex !== job.symbol.motionSelection.startFrameIndex || range.endFrameIndex !== job.symbol.motionSelection.endFrameIndex))
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select a new motion candidate to change its source interval.' };
       if (range.endFrameIndex >= target.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The range exceeds the source frame count.' };
       if (job.sequence?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current frame sequence first.' };
       if (job.sequence) sequences.store.releaseSequence(job.sequence.id);
@@ -966,9 +983,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { job, result } = current;
       const target = job.targets?.get(candidateId);
       if (!target) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again first.' };
-      const selectedFrameIndex = frameIndex ?? (purpose === 'graphic-instance' ? 0 : target.selectedFrameIndex ?? 0);
-      if (selectedFrameIndex >= target.frameCount || (purpose === 'graphic-instance' && (target.kind !== 'scene' || selectedFrameIndex !== 0))) {
-        return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a valid source frame; Graphic occurrences are prepared from the scene at frame zero.' };
+      const selectedFrameIndex = frameIndex ?? (purpose === 'graphic-instance' && candidateId === job.symbol?.sceneId ? 0 : target.selectedFrameIndex ?? 0);
+      if (selectedFrameIndex >= target.frameCount || (purpose === 'graphic-instance' && target.kind !== 'scene')) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Choose an exact Scene frame for source-addressed Graphic occurrences.' };
       }
       const idPreview = randomUUID();
       const generation = job.partGeneration = (job.partGeneration ?? 0) + 1;
@@ -995,7 +1012,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       retained.set(idPreview, preview);
       const shown = job.symbol?.previewId ? job.shown?.get(job.symbol.previewId)?.snapshot.target : undefined;
       const selectedSymbol = purpose === 'graphic-instance'
-        ? candidateId === job.symbol?.sceneId ? job.symbol.libraryItemName : undefined
+        ? candidateId === job.symbol?.sceneId && selectedFrameIndex === 0 ? job.symbol.libraryItemName : undefined
         : candidateId === shown?.renderTargetId && selectedFrameIndex === shown.selectedFrameIndex
           ? shown.sourceLibraryItemName ?? undefined : undefined;
       void parts.preview({
@@ -1041,15 +1058,18 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
       const symbol = current.job.symbol;
       const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
-      const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId
+      const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId &&
+        preview.target.selectedFrameIndex === 0
         ? plan?.units.filter(item => item.sourceKind === 'graphic-symbol-occurrence' &&
           item.sourceSymbolId === shown.snapshot.target.sourceLibraryItemName && item.occurrencePath.length === 1)
         : undefined;
       const selected = matching?.length === 1 ? matching[0] : undefined;
       const canPlace = selected && selected.sourceAddress && selected.selectedEffectiveChildFrameIndex === shown?.snapshot.target.selectedFrameIndex &&
         units.some(item => item.unitId === selected.unitId && item.sourceAddress === selected.sourceAddress && item.graphicInstanceImportable);
+      const explicitScene = preview.purpose === 'graphic-instance' && !matching;
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
         plan: identity,
+        ...(explicitScene ? { selectionIssue: 'EXPLICIT_OCCURRENCE_REQUIRED' } : {}),
         ...(canPlace ? { nextCommand: { name: 'fla.graphic.import',
           params: { jobId: id, previewId, plan: { ...identity, unitId: selected.unitId } } } } : {}),
         ...(matching && !canPlace ? { selectionIssue: matching.length > 1 ? 'AMBIGUOUS_OCCURRENCE'
@@ -1061,6 +1081,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         } } : {}),
         target: response.target, units: units.map(({ image, ...part }) => ({
           ...part, width: image.width, height: image.height,
+          ...(explicitScene && part.graphicInstanceImportable === true ? { nextCommand: { name: 'fla.graphic.import',
+            params: { jobId: id, previewId, plan: { ...identity, unitId: part.unitId } } } } : {}),
           ...(includeVisibleBounds && (part.partStatus === 'ready' || !part.partStatus)
             ? { visibleBounds: visiblePartBounds(image) } : {}),
         })),

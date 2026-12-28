@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,7 +30,7 @@ async function source(name: string) {
 it('returns exact original symbols and separately ranked pictures under the same explicit path, without substituting either', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-combined-search-')));
   const index = createDesktopLibraryDirectoryIndex(root);
-  const shelf = createArsenalShelf(root);
+  const shelf = createArsenalShelf(root, async () => Buffer.from([1]));
   const visual = createLibraryVisualSearch(root, index, async (_file, side) => Buffer.alloc(side * side * 4, 255));
   const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual });
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -90,6 +91,34 @@ it('returns exact original symbols and separately ranked pictures under the same
       expect.objectContaining({ relativePath: '机甲/甲.png' }),
     ]) });
     expect(await readFile(path.join(root, '机甲/甲.png'))).toEqual(png);
+    // Seed an exact retained record through the formal shelf and exercise
+    // both late-revoke and source-version changes during the independent
+    // visual operation. Name search itself must not publish earlier counts.
+    const candidate = result.candidates.find((row: { relativePath: string }) => row.relativePath === '机甲/甲.fla');
+    const sourcePath = path.join(root, candidate.relativePath);
+    const writeBytes = await readFile(sourcePath);
+    const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
+      () => ({ sourcePath, sourceVersion: candidate.sourceVersion, archiveEntry: candidate.archiveEntry, sourceDigest: createHash('sha256').update(writeBytes).digest('hex'),
+        libraryItemName: candidate.symbol.libraryItemName, code: candidate.code, frameCount: 1, frameIndex: 0,
+        originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
+
+    if (kept.kind !== 'shelf') throw Error('Missing retained card');
+    await shelf.run(root, { type: 'edit', id: kept.items[0]!.id, expected: { actor: null }, change: { actor: '甲' } }, 'director');
+    expect((await run('library.search', query)).data.coverage).toMatchObject({ discovered: 3, visualObserved: 1, recognized: 1, evidenceUnknown: 0 });
+    const originalVisual = visual.search.bind(visual);
+    const later = vi.spyOn(visual, 'search');
+    later.mockImplementationOnce(async (...args) => {
+      await shelf.setAgentPreview(root, false);
+      return originalVisual(...args);
+    });
+    expect((await run('library.search', query)).data.coverage).toMatchObject({ visualObserved: 0, recognized: 0, evidenceUnknown: 3 });
+    await shelf.setAgentPreview(root, true);
+    later.mockImplementationOnce(async (...args) => {
+      await writeFile(sourcePath, await source('甲/不同版本'));
+      return originalVisual(...args);
+    });
+    expect((await run('library.search', query)).data.coverage).toMatchObject({ visualObserved: 0, recognized: 0, evidenceUnknown: 1 });
+    later.mockRestore();
   } finally {
     browser.close(); close(); await visual.close(); index.close(); shelf.close(); await rm(root, { recursive: true, force: true });
   }

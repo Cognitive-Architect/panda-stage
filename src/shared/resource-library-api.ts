@@ -63,6 +63,17 @@ const TrialPreview = z.strictObject({ kind: z.literal('trial-preview'), characte
 const PublishResource = Publish.omit({ kind: true, characterId: true, pendingReview: true, trial: true }).extend({
   kind: z.literal('publish-resource'), resource: z.strictObject({ kind: ResourceLibraryResourceKindSchema, id: z.uuid() }),
 });
+const ResourcePreview = z.strictObject({ kind: z.literal('resource-preview'), resource: PublishResource.shape.resource,
+  offset: z.int().nonnegative().optional() });
+export const ResourcePackagePreviewSchema = z.strictObject({
+  resource: PublishResource.shape.resource, name: z.string(), sourceName: z.string(),
+  metadataBytes: z.int().nonnegative(), availableAssetBytes: z.int().nonnegative(),
+  total: z.int().nonnegative(), missing: z.int().nonnegative(), unverified: z.int().nonnegative(), restricted: z.int().nonnegative(),
+  offset: z.int().nonnegative(), assets: z.array(z.strictObject({ assetId: z.uuid(), name: z.string(), relativePath: z.string(),
+    availability: z.enum(['available','missing','unverified']), bytes: z.int().nonnegative().optional(),
+    distribution: z.enum(['allowed','restricted','unknown']) })).max(48),
+});
+export type ResourcePackagePreview = z.infer<typeof ResourcePackagePreviewSchema>;
 const DecideVersion = z.strictObject({ kind: z.literal('decide-version'), entryId: z.uuid(), versionId: z.uuid(),
   decision: z.enum(['approved', 'rejected']) });
 const Edit = z.strictObject({ kind: z.literal('edit'), entryId: z.uuid(), patch: ResourceLibraryPatchSchema });
@@ -119,20 +130,23 @@ export const ResourceLibraryPurgePlanSchema = z.strictObject({
   registryAvailable: z.boolean(), activeSelection: z.boolean(), unavailableProjectCount: z.number().int().nonnegative(), canPurge: z.boolean(),
   references: z.array(z.strictObject({ projectName: z.string(), characterName: z.string(), mode: z.enum(['follow', 'frozen']) })),
 });
-export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, TrialPreview, PublishResource, DecideVersion, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
+export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, TrialPreview, PublishResource, ResourcePreview, DecideVersion, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
 const NativeScope = { libraryToken: z.uuid() };
 const MediaScope = ProjectResourceImportChooseRequestSchema.pick({ projectRoot: true, openInstanceId: true, baseRevision: true })
   .required().extend({ projectId: z.uuid() });
 export const ArsenalVisualWorkloadSchema = z.enum(['normal', 'light', 'paused']);
 export type ArsenalVisualWorkload = z.infer<typeof ArsenalVisualWorkloadSchema>;
+export const ArsenalVisualDevicePreferenceSchema = z.enum(['cpu', 'gpu-preferred']);
+export type ArsenalVisualDevicePreference = z.infer<typeof ArsenalVisualDevicePreferenceSchema>;
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
-  z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear']),
-    budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional() }),
+  z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear', 'choose-knowledge', 'cancel-knowledge', 'initialize-knowledge-queue', 'recover-knowledge-queue', 'choose-results', 'cancel-results']),
+    budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.optional() }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
-    plan: z.uuid().optional(), apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
-    sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional() }),
+    plan: z.uuid().optional(), apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), knowledgeOnly: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
+    knowledgeHandoff: z.literal(true).optional(), knowledgeDossierIds: z.array(z.hash('sha256')).min(1).max(48).refine(ids => new Set(ids).size === ids.length).optional(),
+    sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional(), knowledgeSourceOffset: z.int().nonnegative().optional() }),
   LibraryMediaSelection.extend({ kind: z.literal('media-import'), ...NativeScope, scope: MediaScope,
     videoFrames: VideoFramesImport.optional(), videoAudio: VideoAudioImport.optional() }),
   z.strictObject({ kind: z.literal('sequence-import'), ...NativeScope, scope: MediaScope, imageSequence: ImageSequenceImport }),
@@ -145,6 +159,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   Publish.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   TrialPreview.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   PublishResource.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
+  ResourcePreview.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Edit.extend(NativeScope),
   DecideVersion.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   PurgePlan.extend(NativeScope),
@@ -158,16 +173,18 @@ export type ResourceLibraryOperation = z.infer<typeof ResourceLibraryOperationSc
 export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('error'), message: z.string().max(1000) }),
-  z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(), offline: z.literal(true).optional(),
+  z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(), offline: z.literal(true).optional(), resultsUnavailable: z.literal(true).optional(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
   z.strictObject({ status: z.literal('media-import'), result: AssetImportResponseSchema }),
   z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
   z.strictObject({ status: z.literal('shelf-transfer'), plan: z.uuid(), label: z.string(), report: ArsenalTransferReportSchema }),
   z.strictObject({ status: z.literal('arsenal-cache'), cacheDirectory: z.string(), activeDirectory: z.string(), knowledgeDirectory: z.string(),
+    knowledgeQueueInitializationAvailable: z.boolean().optional(), knowledgeQueueRecoveryAvailable: z.boolean().optional(), knowledgePending: z.string().optional(), knowledgeUnavailable: z.boolean().optional(), knowledgeFailure: z.string().optional(), knowledgeResidual: z.string().optional(), resultDirectory: z.string().optional(),
+    resultPending: z.string().optional(), resultUnavailable: z.boolean().optional(), resultFailure: z.string().optional(), resultResidual: z.string().optional(),
     budgetMiB: z.int(), activeBudgetMiB: z.int(), existingBytes: z.int().nonnegative().nullable(), overBudget: z.boolean(), unavailable: z.boolean(), restartRequired: z.boolean(), clearPending: z.boolean(), clearDirectory: z.string().optional(),
     diskPressure: z.enum(['normal', 'low', 'unknown']).optional(), diskAvailableBytes: z.int().nonnegative().nullable().optional(),
-    visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualFileLimit: z.int().nonnegative().optional(), visualDevice: z.literal('cpu').optional() }),
+    visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualFileLimit: z.int().nonnegative().optional(), visualDevice: z.enum(['cpu', 'unknown']).optional(), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.optional() }),
   z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-history-unavailable'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)
@@ -175,6 +192,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('muse-search'), museSearch: MuseSearchResultSchema }),
   z.strictObject({ status: z.literal('entry'), entry: ResourceLibraryEntrySchema }),
   z.strictObject({ status: z.literal('trial-preview'), trialPreview: TrialPublicationPreviewSchema }),
+  z.strictObject({ status: z.literal('resource-preview'), resourcePreview: ResourcePackagePreviewSchema }),
   z.strictObject({ status: z.literal('source'), selection: ProjectResourceImportChooseResponseSchema, sync: ResourceLibrarySyncPreviewSchema.optional() }),
   z.strictObject({ status: z.literal('installation'), installation: ResourceLibraryInstallationPreviewSchema }),
   z.strictObject({ status: z.literal('sync-plan'), sync: ResourceLibrarySyncPreviewSchema, retired: z.boolean().optional() }),

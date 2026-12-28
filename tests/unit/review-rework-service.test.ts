@@ -12,6 +12,8 @@ import {
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
 import { editReviewMarks } from '../../src/domain/services/ReviewMarkService';
+import { editArsenalNote, readArsenalNotes } from '../../src/domain/services/ArsenalNotes';
+import { captureShotInputs } from '../../src/domain/services/ShotFinalService';
 import { planEditorialCueRetime } from '../../src/domain/services/EditorialCueRetimeService';
 import {
   parseReworkDelayFrames,
@@ -787,4 +789,67 @@ it('blocks whole-cue adoption when parent motion shifts the landing point while 
   expect(plan.conflicts[0]?.independentAllowed).toBe(true);
   expect(plan.independentOptions.some((opt) => opt.standaloneAudioMove?.clipId === fixture.landingClipId)).toBe(true);
   expect(plan.independentOptions.every((opt) => Boolean(opt.standaloneAudioMove))).toBe(true);
+});
+
+
+it('records only an explicitly linked local repair on adoption of two actual cue edits, restores through Undo and save/reopen', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-linked-rework-'));
+  try {
+    const root = path.join(dir, 'repair.pandastage');
+    const projects = new ProjectService();
+    const { project: created } = await projects.create(root, { name: '修复场记' });
+    const fixture = buildDelayedBagProject();
+    const original = ProjectSchema.parse({ ...fixture.project, id: created.id });
+    const note = editArsenalNote(original, IDS.shot, { kind: 'add', category: 'repair',
+      text: '袋子落地穿插', layerId: fixture.bagId, timeMs: fixture.landMs }, 'director');
+    const other = editArsenalNote(note.project, IDS.shot, { kind: 'add', category: 'repair',
+      text: '无关问题', layerId: IDS.layerAsset, timeMs: fixture.landMs }, 'director');
+    editorProjectStore.open(root, other.project);
+    const sessionId = randomUUID();
+    const call = (name: 'review.rework.plan' | 'review.rework.apply', fields: object = {}) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+        command: { name, session: { sessionId, projectId: created.id, instanceId: editorProjectStore.getProjectInstanceId() },
+          expectedRevision: editorProjectStore.getSnapshot()!.revision, shotId: IDS.shot, markId: fixture.markId,
+          deltaFrames: 1, repairNoteId: note.value, ...fields },
+      }), () => true);
+    const base = editorProjectStore.getSnapshot()!;
+    expect(call('review.rework.plan')).toMatchObject({ ok:true, data: { repairRecording:'on-adoption' } });
+    expect(call('review.rework.apply', { repairNoteId: other.value })).toMatchObject({ ok:false });
+    expect(call('review.rework.apply', { deltaFrames: 240 })).toMatchObject({ ok:false });
+    expect(editorProjectStore.getSnapshot()).toBe(base);
+
+    const first = call('review.rework.apply');
+    expect(first).toMatchObject({ok:true,data:{repairNoteId:note.value,pictureEvidence:'locator-only'}});
+    const firstSaved=editorProjectStore.getSnapshot()!.project;
+    const firstRepair=firstSaved.arsenalNotes![0]!.repairHistory![0]!;
+    expect(firstRepair.before).toEqual(captureShotInputs(base.project,base.project.shots[0]!));
+    expect(firstRepair.after).toEqual(captureShotInputs(firstSaved,firstSaved.shots[0]!));
+    expect(firstRepair.nativeRework).toMatchObject({kind:'source-cue-retime',markId:fixture.markId,layerId:fixture.bagId,
+      fromMs:fixture.landMs,toMs:frameTimeMs(13),pictureEvidence:'locator-only'});
+    expect(firstRepair.outcome).toBe('unverified');
+    expect(firstSaved.arsenalNotes![1]).toEqual(other.project.arsenalNotes![1]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const second = call('review.rework.apply');
+    expect(second).toMatchObject({ok:true,data:{repairAttemptId:expect.any(String)}});
+    const secondSaved=editorProjectStore.getSnapshot()!.project;
+    const [a,b]=secondSaved.arsenalNotes![0]!.repairHistory!;
+    expect(b!.before).toEqual(a!.after);
+    expect(b!.nativeRework).toMatchObject({fromMs:frameTimeMs(13),toMs:frameTimeMs(14)});
+    expect(secondSaved.shots[1]).toEqual(base.project.shots[1]);
+    expect(secondSaved.shots[0]!.audioClips.find(c=>c.id===fixture.shellCrackClipId)?.startMs).toBe(900);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.arsenalNotes).toEqual(firstSaved.arsenalNotes);
+    expect(editorProjectStore.redo()).toBe(true);
+    await projects.save(root,editorProjectStore.getSnapshot()!.project);
+    const reopened=(await projects.openReadOnly(root)).project;
+    expect(reopened.arsenalNotes).toEqual(secondSaved.arsenalNotes);
+    expect(readArsenalNotes(reopened,reopened.shots[0]!)[0]!.repairHistory?.map(row=>row.currentInputs)).toEqual([false,true]);
+    expect(()=>editArsenalNote(reopened,IDS.shot,{kind:'judge-repair',id:note.value,attemptId:a!.id,outcome:'director-confirmed'},'director')).toThrow();
+    expect(()=>editArsenalNote(reopened,IDS.shot,{kind:'judge-repair',id:note.value,attemptId:b!.id,outcome:'director-confirmed'},'agent')).toThrow();
+    const judged=editArsenalNote(reopened,IDS.shot,{kind:'judge-repair',id:note.value,attemptId:b!.id,outcome:'director-confirmed',comment:'原速回看后确认'},'director').project;
+    expect(judged.arsenalNotes![0]!.repairHistory![1]).toMatchObject({outcome:'unverified',judgment:{source:'director',outcome:'director-confirmed'}});
+    expect(judged.shots).toEqual(reopened.shots);
+  } finally { editorProjectStore.clear(); await rm(dir,{recursive:true,force:true}); }
 });

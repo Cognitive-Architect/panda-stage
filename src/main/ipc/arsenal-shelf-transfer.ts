@@ -10,7 +10,7 @@ import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../servic
 import { actorHistory, actorIdentityKey, actorTargetKey, createTransferActorPlan, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, type TransferActorPlan, ShelfNotice } from './arsenal-shelf-records';
 import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
-import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, type PortableKnowledge } from './arsenal-shelf-knowledge';
+import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, knowledgeSourceInventory, selectDossierHandoff, type PortableKnowledge } from './arsenal-shelf-knowledge';
 import { identifyLibrarySource } from './desktop-automation-library-index';
 
 export type ShelfTransferAuthorization = (file: string, covers?: boolean, subtree?: boolean) => void;
@@ -38,7 +38,7 @@ function destinationVersion(requested: string, canonical: string) {
   } catch { throw destinationChanged(); }
 }
 
-function pinDestination(requested: string, canonical: string, expected?: string) {
+export function pinDestination(requested: string, canonical: string, expected?: string) {
   const version = destinationVersion(requested, canonical);
   if (expected && version !== expected) throw destinationChanged();
   return { version, check: () => {
@@ -75,7 +75,18 @@ async function locate(root: string, candidate: ArsenalCard['candidate'], hashes:
 // Each inserted row is independent and idempotent. A stopped copy can be
 // retried without deleting either shelf or overriding destination decisions.
 export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer,
-  signal = new AbortController().signal, authorize?: ShelfTransferAuthorization) {
+  signal = new AbortController().signal, authorize?: ShelfTransferAuthorization, assertStore?: () => void) {
+  if (action.knowledgeOnly && (!action.includeKnowledge || action.ids))
+    throw new ShelfNotice('仅辅助知识不能与所选卡片混合。');
+  if (action.type === 'backup' && ((action.knowledgeHandoff && (!action.includeKnowledge || !action.knowledgeOnly || action.ids)) ||
+      (action.knowledgeDossierIds && (!action.knowledgeHandoff || !action.knowledgeDossierIds.length ||
+        action.knowledgeDossierIds.length > 48 || new Set(action.knowledgeDossierIds).size !== action.knowledgeDossierIds.length)) ||
+      (action.knowledgeHandoff && action.apply && (!action.knowledgeDossierIds?.length || !action.expectedSourceVersion))))
+    throw new ShelfNotice('知识交接须先选定并预览完整档案，不能直接保存全部记录。');
+  if (action.type === 'restore' && action.knowledgeDossierIds &&
+      (!action.knowledgeOnly || !action.includeKnowledge || action.ids ||
+        (action.apply && (!action.expectedSourceVersion || !action.expectedDestinationVersion))))
+    throw new ShelfNotice('定向知识恢复须先预览仅辅助知识，并同时核对备份与目标版本。');
   // An explicit fresh transfer may revalidate from scratch. A confirmation
   // of an earlier preview must carry both pins; a legacy source-only request
   // cannot silently adopt a different directory under the selected pathname.
@@ -89,7 +100,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   let canonical = directory, destCanonical = action.type === 'relocate' ? action.destination : directory;
   let checkDestination: (() => void) | undefined;
   const check = () => {
-    signal.throwIfAborted();
+    signal.throwIfAborted(); assertStore?.();
     authorize?.(directory, sourceCovers, true);
     authorize?.(canonical, sourceCovers, true);
     if (action.type === 'relocate') {
@@ -113,15 +124,28 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   }
   if (action.type === 'restore') {
     const dest = destCanonical;
-    return restoreShelf(action, report, signal, (items, filters, checkSource, knowledge, actors) => copyShelf(db, dest, items, filters, knowledge, actors, action, signal, report, () => { check(); checkSource(); }, authorize),
-      authorize && ((file, covers) => { check(); authorize(file, covers); }));
+    const restored = await restoreShelf(action, report, signal, (items, filters, checkSource, knowledge, actors) => copyShelf(db, dest, items, filters, knowledge, actors, action, signal, report, () => { check(); checkSource(); }, authorize),
+      authorize && ((file, covers) => { check(); authorize(file, covers); }), assertStore);
+    check();
+    return restored;
   }
-  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }), action.includeKnowledge);
-  const knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
+  const records = await savedShelf(db, directory, action.ids, (authorize || assertStore) ? (root => { canonical = root; check(); }) : undefined, action.includeKnowledge, action.knowledgeOnly);
+  let knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root, action.type === 'backup' && action.knowledgeHandoff ? 'handoff' : 'backup') : [];
   if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
-  if (action.type === 'backup') return backupShelf(records, knowledge, action, report, signal,
-    authorize && ((file, covers) => { check(); authorize(file, covers); }));
+  if (action.type === 'backup') {
+    if (action.knowledgeHandoff) {
+      knowledge = await selectDossierHandoff(knowledge, records.root, action.knowledgeDossierIds, action.sampleOffset ?? 0,
+        action.knowledgeSourceOffset ?? 0, report, signal, check,
+        authorize && (file => { check(); authorize(file, true); }));
+      if (action.apply && !knowledge.length)
+        throw new ShelfNotice('所选档案没有已核对的原件，暂不能保存交接包。');
+    } else if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset);
+    const backedUp = await backupShelf(records, knowledge, action, report, signal,
+      authorize && ((file, covers) => { check(); authorize(file, covers); }), assertStore);
+    check();
+    return backedUp;
+  }
   report.sourceVersion = shelfSnapshotVersion(records, signal, knowledge);
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
     throw new ShelfNotice('选集已变化，请重新预览。');
@@ -129,12 +153,14 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
   const actors = createTransferActorPlan();
   for (const item of records.items) { signal.throwIfAborted(); actors.add(item); }
   await copyShelf(db, destCanonical, records.items, records.filters, knowledge, actors, action, signal, report, check, authorize);
+  check();
   return report;
 }
 
 async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
   filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], actors: TransferActorPlan, action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
   check: () => void, authorize?: ShelfTransferAuthorization) {
+  check();
   const offset = action.issueOffset ?? 0;
   let problems = 0;
   type Problem = ArsenalTransferReport['issues'][number];
@@ -271,6 +297,10 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     report.filters++;
   }
   check();
-  if (report.knowledge) await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget);
+  if (report.knowledge) {
+    const availability = new Map<string, 'verified' | 'pending'>();
+    await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget, availability);
+    report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset, availability);
+  }
   check();
 }

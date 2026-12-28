@@ -410,8 +410,8 @@ export function createDesktopExportJobs(
       captureProductionExport = false, canSealPackage?: () => boolean,
       captureProgress?: () => Promise<PortableProductionProgress>): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
-      if (command.name === 'project.save-as' && ((command.sourceOperationId && (!command.sealPackage || !captureProgress)) || (command.splitManifest && !command.sealPackage)))
-        return { ok: false, code: 'INVALID_REQUEST', message: 'Select a stopped source operation only when sealing a saved copy.' };
+      if (command.name === 'project.save-as' && ((command.sourceOperationId && (!command.sealPackage || !captureProgress)) || ((command.splitManifest || command.handoffNoteIds !== undefined) && !command.sealPackage)))
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select a stopped source operation, split manifest or specific handoff notes only when sealing a saved copy.' };
       if (command.name === 'export.start' || command.name === 'export.mode') {
         if (!existing || existing.projectId !== command.session.projectId ||
           existing.instanceId !== command.session.instanceId) return missing();
@@ -474,7 +474,8 @@ export function createDesktopExportJobs(
           }
         };
         job.copySettlement = projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
-          project: snapshot.project, revision: snapshot.revision, openInstanceId: job.instanceId }, assertOpenInstance, command.sealPackage ? async (root, project) => {
+          project: snapshot.project, revision: snapshot.revision, openInstanceId: job.instanceId,
+          ...(command.handoffNoteIds !== undefined && { handoffNoteIds: command.handoffNoteIds }) }, assertOpenInstance, command.sealPackage ? async (root, project) => {
             const progress = command.sourceOperationId ? await captureProgress!() : undefined;
             if (progress && (progress.operationId !== command.sourceOperationId || progress.originProjectId !== job.projectId ||
                 progress.sourceRevision !== job.revision)) throw Error('PRODUCTION_CHECKPOINT_CHANGED');

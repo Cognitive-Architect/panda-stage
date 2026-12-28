@@ -1,4 +1,4 @@
-import { multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
+import { affineRectViewportRelation, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { isSpatialLayerEffect } from '../layer-effect-stack';
 import { evaluatedLayerWorldMatrix, layerPoseMatrix } from '../layer-parent-space';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
@@ -17,21 +17,6 @@ export function hasVisibleMappedPalm(project: Project, shot: Shot, performer: Ev
     part.visible !== false && (part.opacity ?? 1) > 0);
 }
 
-/** Separating axes of an affine rectangular image and the viewport.
- * Keep the previous one-pixel safety margin and do not infer a result from
- * a degenerate or nonfinite projection. */
-function disjointFromViewport(matrix: AffineMatrix2D, width: number, height: number,
-  viewportWidth: number, viewportHeight: number) {
-  const { a, b, c, d, tx, ty } = matrix;
-  if (![a, b, c, d, tx, ty].every(Number.isFinite) || Math.abs(a * d - b * c) < 1e-12) return false;
-  const deltaX = tx - viewportWidth / 2, deltaY = ty - viewportHeight / 2;
-  return ([[1, 0], [0, 1], [-b, a], [-d, c]] as const).some(([nx, ny]) => {
-    const imageRadius = (width * Math.abs(a * nx + b * ny) + height * Math.abs(c * nx + d * ny)) / 2;
-    const frameRadius = (viewportWidth / 2 + 1) * Math.abs(nx) + (viewportHeight / 2 + 1) * Math.abs(ny);
-    return Math.abs(deltaX * nx + deltaY * ny) > imageRadius + frameRadius;
-  });
-}
-
 /** Only remove a prop from the proof when its entire drawn rectangle is
  * outside the formal viewport. Unknown/deformed or expanding effect bounds
  * still count. Project camera overrides, parents, rotation and depth matter. */
@@ -44,6 +29,21 @@ export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: numbe
     (legacy && (legacy.blur > 0 || legacy.glow.radius > 0 || legacy.outline.radius > 0 || legacy.feather > 0)) ||
     row.effectStack?.some(isSpatialLayerEffect) ||
     row.adjustments?.some(pass => pass.effects.some(isSpatialLayerEffect))) return false;
+  let rect = { x: -asset.width / 2, y: -asset.height / 2, width: asset.width, height: asset.height };
+  let imageTransform: AffineMatrix2D | undefined;
+  if (layer.source.artworkRegistration) {
+    // Registered artwork is drawn in source-pixel space with the exact
+    // affine from the native visual selector, not an ordinary centered box.
+    try {
+      const { parts } = resolveLayerVisualParts(project, shot, row, timeMs, undefined,
+        { collectCandidates: false, omitTemporalEffects: true });
+      const part = parts[0];
+      if (parts.length !== 1 || !part?.imageTransform || part.assetId !== asset.id ||
+          part.rotationDeg !== 0 || part.flipX) return false;
+      rect = part.localRect;
+      imageTransform = part.imageTransform;
+    } catch { return false; } // Unknown bounds must not exclude a prop.
+  }
   const cameraTime = outputFrame && (shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid')
     ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs;
   // Without an authored mode, the genuine export setting can request either
@@ -60,6 +60,8 @@ export function propCopyOutsideFrame(project: Project, shot: Shot, timeMs: numbe
       ...matrix, tx: matrix.tx - matrix.a * projection.offsetX - matrix.c * projection.offsetY,
       ty: matrix.ty - matrix.b * projection.offsetX - matrix.d * projection.offsetY,
     }, world);
-    return disjointFromViewport(projected, asset.width, asset.height, project.width, project.height);
+    // Preserve the original one-pixel margin and conservative unknown behavior.
+    return affineRectViewportRelation(imageTransform ? multiplyAffineMatrices(projected, imageTransform) : projected, rect,
+      project.width,project.height,1)==='outside';
   });
 }

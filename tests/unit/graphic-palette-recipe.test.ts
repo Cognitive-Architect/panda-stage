@@ -113,3 +113,65 @@ it('does not call a near-color rule compatible when the exact protected color ow
   expect(actual.value.chain?.status).toBe('ready');
   expect(actual.project).not.toBe(a.project);
 });
+
+it('records an exact native vector extraction in an ordered palette chain and replays only the independent adjustable offset', async () => {
+  const { project, shotId, definitionId: animationId } = buildSourceGraphicFixture();
+  const a = placeGraphicLayer(project, shotId, animationId);
+  const b = placeGraphicLayer(a.project, shotId, animationId);
+  const c = placeGraphicLayer(b.project, shotId, animationId);
+  const service = new LayerService(), read = async () => undefined;
+  const target = { shotId, animationId, layerId: a.layerId };
+  const first = await service.planGraphicPalette(c.project, { ...target, colors: [{ from: '#CC5533', to: '#81182B' }] }, read);
+  const extracted = service.extractFlaGraphicShapeRegion(first.project, { shotId, layerId: a.layerId, frameOrdinal: 0,
+    nodePath: SOURCE_RECT_PATH, regionRef: 'reg-rect', mode: 'instance', displayName: '独立袖口' });
+  const third = await service.planGraphicPalette(extracted.project, { ...target, visibility: [{name:'来源图层',visible:false}] }, read);
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(third.project)));
+  const layer = (p: Project, id: string) => p.shots[0]!.layers.find(row => row.id === id)!;
+  const steps = layer(saved,a.layerId).flaGraphicPaletteSteps!;
+  expect(steps).toHaveLength(3);
+  expect(steps[1]?.extraction).toMatchObject({ definitionId:animationId, frameOrdinal:0, nodePath:SOURCE_RECT_PATH,
+    regionRef:'reg-rect', displayName:'独立袖口', offsetX:0, offsetY:0, basisSha256:expect.stringMatching(/^[a-f0-9]{64}$/) });
+  const recipeSteps = [steps[0]!, {...steps[1]!, extraction:{...steps[1]!.extraction!,offsetX:25,offsetY:-7}}, steps[2]!];
+  const before = JSON.stringify(saved);
+  const replay = await service.planGraphicPalette(saved, {...target,layerId:b.layerId,recipeSteps}, read);
+  expect(replay.value.chain?.status).toBe('ready');
+  expect(replay.value.chain?.steps.map(row=>row.status)).toEqual(['ready','ready','ready']);
+  const next = layer(replay.project,b.layerId);
+  const drawing = resolveInstanceDrawings(next.flaGraphicInstanceShapeOverrides)!['0']![JSON.stringify(SOURCE_RECT_PATH)]!;
+  expect(drawing.excludedRegionRefs).toEqual(['reg-rect']);
+  expect(drawing.extractedRegions[0]!.region.fill.color).toBe('#81182B');
+  expect(next.flaGraphicInstanceTransformOverrides?.['0']?.[JSON.stringify(extracted.extractedNodePath)]).toMatchObject({ tx:145,ty:-7 });
+  expect(next.flaGraphicHiddenLayers).toEqual(['来源图层']);
+  expect(JSON.stringify(saved)).toBe(before);
+  expect(layer(replay.project,a.layerId)).toEqual(layer(saved,a.layerId));
+  expect(replay.project.animations).toEqual(saved.animations);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replay.project)));
+  expect(layer(reopened,b.layerId)).toEqual(next);
+  expect((await service.planGraphicPalette(reopened,{...target,layerId:b.layerId,recipeSteps},read)).project).toBe(reopened);
+  const adjusted = [{...recipeSteps[0]!, colors:[{from:'#CC5533',to:'#119944'}]}, recipeSteps[1]!, recipeSteps[2]!];
+  const recolored = await service.planGraphicPalette(reopened,{...target,layerId:c.layerId,recipeSteps:adjusted},read);
+  expect(recolored.value.chain?.status).toBe('ready');
+  expect(resolveInstanceDrawings(layer(recolored.project,c.layerId).flaGraphicInstanceShapeOverrides)!['0']![JSON.stringify(SOURCE_RECT_PATH)]!.extractedRegions[0]!.region.fill.color).toBe('#119944');
+  expect(layer(recolored.project,a.layerId)).toEqual(layer(reopened,a.layerId));
+  const invalid = [recipeSteps[0]!, {...recipeSteps[1]!, extraction:{...recipeSteps[1]!.extraction!,basisSha256:'f'.repeat(64)}}, recipeSteps[2]!];
+  const blocked = await service.planGraphicPalette(reopened,{...target,layerId:c.layerId,recipeSteps:invalid},read);
+  expect(blocked.project).toBe(reopened);
+  expect(blocked.value.chain?.steps.map(row=>row.status)).toEqual(['ready','blocked','not-run']);
+  expect(blocked.value.chain?.steps[1]?.reason).toContain('来源版本不一致');
+  expect(layer(blocked.project,c.layerId).flaGraphicPaletteSteps).toBeUndefined();
+  const changedShared = service.updateFlaGraphicShapeRegionFillOpacity(reopened, {
+    shotId, layerId: c.layerId, frameOrdinal:0, nodePath:SOURCE_RECT_PATH, regionRef:'reg-rect', mode:'definition', opacity:0.6,
+  });
+  const sharedBlocked = await service.planGraphicPalette(changedShared,{...target,layerId:c.layerId,recipeSteps:adjusted},read);
+  expect(sharedBlocked.project).toBe(changedShared);
+  expect(sharedBlocked.value.chain?.steps.map(row=>row.status)).toEqual(['ready','blocked','not-run']);
+  const manual = service.updateFlaGraphicShapeRegionFillColor(first.project, {
+    shotId, layerId:a.layerId, frameOrdinal:0, nodePath:SOURCE_RECT_PATH, regionRef:'reg-rect', mode:'instance', color:'#224466',
+  });
+  const manualExtract = service.extractFlaGraphicShapeRegion(manual, {
+    shotId, layerId:a.layerId, frameOrdinal:0, nodePath:SOURCE_RECT_PATH, regionRef:'reg-rect', mode:'instance',
+  });
+  expect(manualExtract.project).not.toBe(manual);
+  expect(layer(manualExtract.project,a.layerId).flaGraphicPaletteSteps).toHaveLength(1);
+  expect(manualExtract.region.fill.color).toBe('#224466');
+});

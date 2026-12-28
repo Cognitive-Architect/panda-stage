@@ -2,6 +2,7 @@ import type { SeriesHabitScope } from '../../shared/desktop-automation-series-ap
 
 export interface HabitContext {
   episodeId: string;
+  projectId?: string;
   shotId: string;
   storyTime: number;
   identityIds: ReadonlySet<string>;
@@ -14,6 +15,8 @@ export function habitScopeRank(scope: SeriesHabitScope, context: HabitContext): 
     case 'shot': return target.episodeId === context.episodeId && target.shotId === context.shotId ? 4 : 0;
     case 'work': return target.episodeId === context.episodeId ? 3 : 0;
     case 'character': return context.identityIds.has(target.identityId) ? 2 : 0;
+    case 'genre':
+    case 'studio': return target.members.some(row=>row.episodeId===context.episodeId && row.projectId===context.projectId) ? 1.5 : 0;
     case 'series': return 1;
   }
 }

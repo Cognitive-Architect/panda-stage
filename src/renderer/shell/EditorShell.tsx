@@ -4714,7 +4714,7 @@ export function EditorShell(): React.JSX.Element {
       {newProjectDialogOpen ? (projectTemplateMode?.kind === 'handoff' ? (
         <ProjectHandoffDialog recovery={handoffRecovery.current} source={projectSnapshot && openInstanceId !== null ? {
           name: projectSnapshot.project.name, projectId: projectSnapshot.project.id, instanceId: openInstanceId,
-          revision: projectSnapshot.revision, dirty: projectSnapshot.dirty,
+          revision: projectSnapshot.revision, dirty: projectSnapshot.dirty, notes: projectSnapshot.project.arsenalNotes ?? [], shots: projectSnapshot.project.shots,
         } : null} opener={newProjectOpener.current} onClose={cancelNewProject} />
       ) : (
         <NewProjectDialog

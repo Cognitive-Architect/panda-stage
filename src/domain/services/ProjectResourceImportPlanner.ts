@@ -321,7 +321,7 @@ export function findProvablyReusableTargetAssets(
 ): Asset[] {
   const sourceHash = verifiedSourceSha256 ?? sourceAsset.sha256;
   if (!sourceHash) return [];
-  if (sourceAsset.kind === 'image' && (sourceAsset.flaGraphicFrame || sourceAsset.derivedSource?.origin === 'expression-tone')) {
+  if (sourceAsset.kind === 'image' && (sourceAsset.flaGraphicFrame || sourceAsset.derivedSource?.origin === 'expression-tone' || sourceAsset.derivedSource?.skinRecolor)) {
     return [];
   }
   const matches: Asset[] = [];
@@ -335,7 +335,7 @@ export function findProvablyReusableTargetAssets(
       continue;
     }
     if (candidate.kind === 'image' && sourceAsset.kind === 'image') {
-      if (candidate.flaGraphicFrame || candidate.derivedSource?.origin === 'expression-tone') continue;
+      if (candidate.flaGraphicFrame || candidate.derivedSource?.origin === 'expression-tone' || candidate.derivedSource?.skinRecolor) continue;
       if (
         candidate.width !== sourceAsset.width ||
         candidate.height !== sourceAsset.height

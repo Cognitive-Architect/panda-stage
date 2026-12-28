@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryScanCoverageSchema, LibraryVisualProgressSchema, LibraryVisualExecutionSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -17,8 +17,9 @@ import type { ThumbnailGenerator } from '../services/ThumbnailService';
 import { castDesktopLibrary } from './desktop-library-casting';
 import { HashService } from '../services/HashService';
 import { matchesSelectedSource, selectedSourceVersion } from '../services/selected-source-version';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { libraryPictureCover, prepareLibraryHistoryCheck, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
+import { compareDesktopLibraryAudio, libraryPictureCover, prepareLibraryHistoryCheck, previewFailureMessage, readLibrarySvg, resolveLibrarySource, openLibraryRoot, inspectDesktopLibrary, searchDesktopLibrary, isPairedPreview, previewDesktopLibrary } from './desktop-automation-library';
 
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
 export type FlaSymbolBrowser = {
@@ -33,7 +34,7 @@ const Page = z.object({
     symbol: FlaLibrarySymbolSchema.optional(),
     scene: z.object({ name: z.string(), sourceTimelineIndex: z.int().nonnegative() }).optional(),
   })),
-  nextOffset: z.int().nullable(), diagnosticCount: z.int(),
+  nextOffset: z.int().nullable(), diagnosticCount: z.int(), coverage: LibraryScanCoverageSchema.optional(),
   diagnostics: z.array(z.object({ relativePath: z.string().optional(), code: z.string(), sourceVersion: z.string().optional() })).optional(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
@@ -54,10 +55,12 @@ const Pictures = z.object({
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
+  execution: LibraryVisualExecutionSchema.optional(), elapsedMs: z.int().nonnegative().optional(),
   limitations: z.array(LibraryVisualLimitationSchema).optional(),
+  visualProgress: LibraryVisualProgressSchema.optional(),
   partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
-  scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
+  scan: z.object({ filesScanned: z.int(), reusedFiles: z.int().nonnegative().optional(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
     unavailableDirectories: z.int() }).optional(),
 });
 async function findPictures(visual: PictureServices['visual'], directory: string,
@@ -79,7 +82,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
         expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect, access)
     : await visual.browse(directory, fileOffset, signal);
-  const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const { candidates, method, modelVersion, textModelVersion, execution, elapsedMs, limitations, partSuggestions, scan, nextOffset, diagnosticCount, visualProgress } = Pictures.parse(data(result));
   const key = ({ relativePath, sourceVersion }: { relativePath: string; sourceVersion: string }) => JSON.stringify([relativePath, sourceVersion]);
   const items = [];
   for (const { root, ...candidate } of candidates) {
@@ -102,8 +105,9 @@ async function findPictures(visual: PictureServices['visual'], directory: string
     ? { ...part, candidate: null } : part) : partSuggestions;
   const visibleItems = current ? items.filter(item => current.has(key(item))) : items;
   return { kind: 'pictures', method: method ?? 'browse',
+    ...(execution ? { execution, elapsedMs, reusedFiles: scan?.reusedFiles } : {}),
     ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
-    ...(visibleParts ? { partSuggestions: visibleParts } : {}), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
+    ...(visibleParts ? { partSuggestions: visibleParts } : {}), ...(visualProgress && !current && { visualProgress }), items: visibleItems, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
 }
@@ -229,15 +233,21 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       return { kind: 'rehearsal-progress', done: completedFrameCount, total: totalFrameCount };
     }
     if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
+    if (operation.kind === 'motion-compare') {
+      if (controller || !pictures.motion || !pictures.shelf) return null;
+      return pictures.motion.compare(directory, operation,
+        source => pictures.shelf!.mayPreview(source) && pictures.shelf!.canOperateLexical(source, 2));
+    }
     if (operation.kind === 'motion') {
       if (controller || !pictures.motion) return null;
       if (operation.expectedDigest && !pictures.shelf) return null;
       return pictures.motion.sample(directory, operation, operation.expectedDigest && pictures.shelf
         ? source => pictures.shelf!.mayPreview(source) && pictures.shelf!.canOperateLexical(source, 2) : undefined);
     }
-    if (operation.kind === 'agent-access') {
+    if (operation.kind === 'agent-access' || operation.kind === 'agent-source-preferences') {
       if (!pictures.shelf) throw Error('选集服务暂不可用。');
-      const agentAccess = await pictures.shelf.setAgentAccess(directory, operation.scope);
+      const agentAccess = operation.kind === 'agent-access' ? await pictures.shelf.setAgentAccess(directory, operation.scope)
+        : await pictures.shelf.setSourcePreferences(directory, operation.preferences);
       return { kind: 'shelf', items: [], next: null, agentAccess };
     }
     if (operation.kind === 'agent-preview') {
@@ -274,7 +284,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (!jobs) throw Error('助手精查批次不可用。');
       const request = new AbortController();
       thumbnails.add(request);
-      try { return await jobs.reviewInspectionHandoff(directory, operation.batchId, request.signal, operation.coverId); }
+      try { return await jobs.reviewInspectionHandoff(directory, operation.batchId, request.signal, operation.coverId, operation.presentationPins); }
       finally { thumbnails.delete(request); }
     }
     if (operation.kind === 'history-check') {
@@ -312,7 +322,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (controller) throw Error('当前预览正在处理，稍后再查找。');
     } else if (operation.kind === 'search' || operation.kind === 'inspect') resetSelection();
     else if (operation.kind !== 'visual' && operation.kind !== 'profile' && operation.kind !== 'media' &&
-        operation.kind !== 'media-preview' && (active?.id !== operation.jobId || active.directory !== directory)) {
+        operation.kind !== 'media-preview' && operation.kind !== 'audio-similar' && operation.kind !== 'audio-purpose' && (active?.id !== operation.jobId || active.directory !== directory)) {
       throw Error('请选择当前目录中的元件。');
     }
     pictures.motion?.clear();
@@ -340,10 +350,42 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         return { kind: 'media', items,
           skipped: z.int().parse(page.diagnosticCount), next: z.int().nullable().parse(page.nextOffset) };
       }
+      if (operation.kind === 'audio-purpose') {
+        const root = await openLibraryRoot(directory);
+        const query = operation.purpose.toLowerCase().normalize('NFC');
+        const matches = (value: string) => value.toLowerCase().normalize('NFC').includes(query);
+        const rows: Array<{ item: z.infer<typeof LibraryMediaItem>; basis?: 'filename' | 'recorded-usage';
+          usage?: string; canonical: string }> = [];
+        for (const item of operation.candidates) {
+          signal.throwIfAborted();
+          try {
+            // Do not inspect audio or dossiers for cloud, invalid or stale files.
+            const source = await resolveLibrarySource({ root, relativePath: item.relativePath, expectedSource: item.sourceVersion },
+              false, new HashService(), signal);
+            if (source.reason || source.kind !== 'audio') continue;
+            const report = await pictures.shelf?.run(root, { type: 'material-dossier', anchor: item, category: 'audio' }, 'director');
+            signal.throwIfAborted();
+            const usage = report?.kind === 'material-dossier' ? report.fields.find(row => row.field === 'usage')?.current?.entry.value : undefined;
+            const text = typeof usage === 'string' ? usage : undefined;
+            const basis = text && matches(text) ? 'recorded-usage' : matches(item.relativePath) ? 'filename' : undefined;
+            rows.push({ item: { ...item, kind: 'audio' }, basis, usage: text, canonical: source.source });
+          } catch { signal.throwIfAborted(); }
+        }
+        const local = await Promise.all(rows.map(row => queryWindowsFileAvailability(row.canonical, signal)));
+        signal.throwIfAborted();
+        const current = rows.filter((row, i) => local[i] === 'local' &&
+          matchesSelectedSourceSync(path.join(root, row.item.relativePath), row.item.sourceVersion, row.canonical));
+        return { kind: 'audio-purpose', requested: operation.candidates.length, skipped: operation.candidates.length - current.length,
+          results: current.flatMap(({ item, basis, usage }) => basis ? [{ item, basis, ...(usage && { usage }) }] : []) };
+      }
+      if (operation.kind === 'audio-similar') {
+        if (!pictures.media) throw Error('声音解码服务暂不可用。');
+        return compareDesktopLibraryAudio(directory, operation, signal, pictures.media);
+      }
       if (operation.kind === 'media-preview') {
-        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence, verifyVideo, verifyAudio } = operation;
+        const { relativePath, sourceVersion, referenceRange, auditionRange, motion, sequence, verifyVideo, verifyAudio, videoCue } = operation;
         const reply = data(await previewDesktopLibrary({ name: 'library.preview',
-          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence, ...(verifyVideo && { verifyVideo }), ...(verifyAudio && { verifyAudio }),
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion, referenceRange, auditionRange, motion, sequence, ...(verifyVideo && { verifyVideo }), ...(verifyAudio && { verifyAudio }), ...(videoCue && { videoCue }),
             layerImages: /\.psd$/iu.test(relativePath) || undefined }] },
         getGenerator?.() ?? pictures.thumbnail, signal, pictures.media, undefined, pictures.media));
         const [preview] = z.array(z.looseObject({ status: z.string() })).parse(reply.results);
@@ -388,14 +430,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
           scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
-          search: operation.search, file: operation.file, pathFilter: operation.pathFilter, exactName: operation.exactName, limit: 24, ...operation.cursor }, signal, index)));
+          search: operation.search, file: operation.file, pathFilter: operation.pathFilter, exactName: operation.exactName, limit: 24, ...operation.cursor }, signal, index, undefined, undefined,
+          pictures.shelf ? (source, deadline) => pictures.shelf!.sourceEvidence(source, 'director', deadline) : undefined)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         const pendingSources = page.diagnostics?.flatMap(row => ['CLOUD_SOURCE_PENDING', 'SOURCE_AVAILABILITY_UNKNOWN'].includes(row.code) && row.relativePath && row.sourceVersion
           ? [{ relativePath: row.relativePath, sourceVersion: row.sourceVersion,
             availability: row.code === 'CLOUD_SOURCE_PENDING' ? 'cloud-only' as const : 'unknown' as const }] : []);
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
-          ...(pendingSources?.length && { pendingSources }),
+          ...(pendingSources?.length && { pendingSources }), ...(page.coverage && { coverage: page.coverage }),
           items: page.candidates.map(({ symbol, scene, ...file }) => {
             if (symbol) return { ...file, ...symbol };
             if (!scene) throw Error('找不到场景。');

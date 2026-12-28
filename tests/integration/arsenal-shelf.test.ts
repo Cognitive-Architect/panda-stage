@@ -1,12 +1,47 @@
-import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, lstat, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { HashService } from '../../src/main/services/HashService';
 import { resolveLibrarySource } from '../../src/main/ipc/desktop-automation-library';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
+import { keyFor } from '../../src/main/ipc/arsenal-shelf-records';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
+
+it('leaves oversized or deadline-exhausted retained source evidence explicitly unknown without another scan', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-coverage-budget-')));
+  const file = path.join(root, 'actor.fla'), bytes = Buffer.from('source');
+  let shelf = createArsenalShelf(root, async png => Buffer.from(png, 'base64'));
+  try {
+    await writeFile(file, bytes);
+    const sourceVersion = selectedSourceVersion(await lstat(file, { bigint: true }));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const source = { root, relativePath: 'actor.fla', sourcePath: file, sourceVersion };
+    const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () =>
+      ({ sourcePath: file, sourceVersion, archiveEntry: undefined, sourceDigest: digest, libraryItemName: '演员', code: '12345678',
+        frameCount: 300, frameIndex: 0, originalSize: { width: 1, height: 1 }, pngBase64: 'AAAA' }));
+    if (kept.kind !== 'shelf') throw Error('Missing retained record');
+    expect(shelf.sourceEvidence(source, 'director', performance.now() + 1000)).toMatchObject({ visualObserved: true });
+    expect(shelf.sourceEvidence(source, 'director', performance.now() - 1)).toBeUndefined();
+    shelf.close();
+    // Simulate a long existing local observation history, not 257 new
+    // expensive parser runs. The count query must remain bounded.
+    const db = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(root, 'arsenal-choices-v1.sqlite'));
+    try {
+      const insert = db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
+      for (let frameIndex = 1; frameIndex <= 256; frameIndex++) {
+        const card = { ...kept.items[0]!, id: randomUUID(), frameIndex };
+        insert.run(card.id, root, keyFor(card.candidate, frameIndex, digest), JSON.stringify(card), Buffer.from([1]));
+      }
+    } finally { db.close(); }
+    shelf = createArsenalShelf(root);
+    expect(shelf.sourceEvidence(source, 'director', performance.now() + 1000)).toBeUndefined();
+  } finally { shelf.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 it('passes the inspected frame between agent and director, preserves separate feedback and keeps the library untouched', async () => {
   const profile = await mkdtemp(path.join(tmpdir(), 'panda-shelf-'));
@@ -88,6 +123,48 @@ it('passes the inspected frame between agent and director, preserves separate fe
     db.close();
     await rm(profile, { recursive: true, force: true });
   }
+});
+
+it('persists independent external analysis scopes and priorities without broadening an ancestor denial', async () => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'panda-source-policy-'));
+  const a = path.join(profile, 'work'), b = path.join(profile, 'reference'), child = path.join(b, 'nested');
+  await Promise.all([mkdir(a), mkdir(child, { recursive: true })]);
+  const canonical = await realpath(profile), sourceA = path.join(canonical, 'work', 'a.png');
+  const sourceB = path.join(canonical, 'reference', 'b.png'), sourceChild = path.join(canonical, 'reference', 'nested', 'c.png');
+  let shelf = createArsenalShelf(profile);
+  try {
+    expect(shelf.mayExternalAnalyze(sourceA)).toBe(false);
+    await shelf.setAgentAccess(a, { level: 4, projectId: randomUUID(), sourcePriority: -10 });
+    const targetProject = randomUUID();
+    await shelf.setAgentAccess(b, { level: 4, projectId: targetProject, visualRemaining: 7, sourcePriority: 20, externalAnalysis: true });
+    expect(await shelf.orderRoots([a, b, child])).toEqual([b, child, a]);
+    expect(shelf.mayExternalAnalyze(sourceB)).toBe(true);
+    expect(shelf.mayExternalAnalyze(sourceChild)).toBe(true);
+    await expect(shelf.setAgentAccess(child, { level: 5, externalAnalysis: false })).rejects.toThrow('上级');
+    expect(await shelf.setSourcePreferences(child, { sourcePriority: 30, externalAnalysis: false })).toMatchObject({
+      inherited: true, level: 4, projectId: targetProject, visualRemaining: 7, sourcePriority: 30, externalAnalysis: false,
+    });
+    expect(shelf.canOperate(sourceChild, 4, targetProject)).toBe(true);
+    expect(shelf.canOperate(sourceChild, 4, randomUUID())).toBe(false);
+    expect(shelf.canOperate(sourceChild, 5)).toBe(false);
+    expect(await shelf.orderRoots([a, b, child])).toEqual([child, b, a]);
+    expect(shelf.mayExternalAnalyze(sourceChild)).toBe(false);
+    expect(shelf.mayExternalAnalyze(sourceB)).toBe(true);
+    await shelf.setSourcePreferences(b, { externalAnalysis: false });
+    await expect(shelf.setSourcePreferences(child, { externalAnalysis: true })).rejects.toThrow('上级');
+    expect(shelf.agentAccess(await realpath(child))).toMatchObject({ level: 4, visualRemaining: 7 });
+    shelf.close();
+    shelf = createArsenalShelf(profile);
+    expect(await shelf.run(b, { type: 'access' }, 'agent')).toMatchObject({
+      agentAccess: { level: 4, projectId: targetProject, visualRemaining: 7, sourcePriority: 20, externalAnalysis: false },
+    });
+    expect(shelf.mayExternalAnalyze(sourceB)).toBe(false);
+    expect(shelf.mayExternalAnalyze(sourceChild)).toBe(false);
+    expect(shelf.mayPreview(sourceB)).toBe(true);
+    expect(await shelf.orderRoots([a, b])).toEqual([b, a]);
+    // The source directory and mappings remain independent of lookup requests.
+    expect(await readdir(b)).toEqual(['nested']);
+  } finally { shelf.close(); await rm(profile, { recursive: true, force: true }); }
 });
 
 it('reconnects only the same inspected contents after a change of timestamp or file name', async () => {
@@ -388,6 +465,97 @@ it('groups only recorded equal-source bytes and exact target frames without merg
     expect(kept).toMatchObject({ items: expect.arrayContaining(ids.map(id => expect.objectContaining({ id }))) });
     expect(await readdir(root)).toEqual(expect.arrayContaining(names.filter(n => !n.includes('/'))));
   } finally { shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('keeps visual hypotheses separate from exact duplicates and persists a director pair correction', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-similar-variants-')));
+  const root = path.join(dir, 'source'); await mkdir(path.join(root,'private'),{recursive:true});
+  const file = (i: number) => path.join(root,i === 1 ? 'private' : '', 'version-' + i + '.fla');
+  let shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const colors = [[0, 0, 0], [0, 0, 0], [8, 20, 90], [0, 0, 0]];
+  const ids: string[] = [];
+  function cover(index: number) {
+    const data = new Uint8Array(32 * 32 * 4);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+      const visible = index === 3 ? x > 20 && y < 10 : (x >= 4 && x < 26 && y >= 6 && y < 27);
+      data.set([...(visible ? colors[index]! : [255,255,255]), 255], (y * 32 + x) * 4);
+    }
+    return Buffer.from(encodeRgbaPng({ width: 32, height: 32, data })).toString('base64');
+  }
+  try {
+    for (let i = 0; i < 4; i++) {
+      const sourcePath = file(i);
+      const bytes = Buffer.from('different source ' + i); await writeFile(sourcePath, bytes);
+      const result = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath, sourceVersion: 'v' + i, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
+        libraryItemName: i === 2 ? '异名/另装' : '同名/演员', archiveEntry: undefined, code: 'ABCDEF0' + i, frameCount: 1, frameIndex: 0,
+        originalSize: { width: i === 1 ? 400 : i === 0 ? 200 : 100, height: i === 1 ? 400 : i === 0 ? 200 : 100 },
+        partEvidence: i === 1 ? 'editable-parts-observed' : 'whole-image-observed', pngBase64: cover(i),
+      }));
+      if (result.kind !== 'shelf') throw Error('Expected retained card');
+      ids.push(result.items[0]!.id);
+    }
+    const first = ids[0]!, second = ids[1]!;
+    const groups = (purpose: 'cover' | 'edit') => shelf.run(root, {type: 'variant-groups', ids, purpose}, 'director');
+    expect(await groups('cover')).toMatchObject({ variants: { groups: ids.map(id => ({
+      basis: 'recorded-frame', members: [{id}],
+    })), similarGroups: [{ basis: 'retained-cover-hypothesis', members: [0,1,2].map(i => ({id: ids[i]})),
+      reasons: expect.arrayContaining(['appearance','recolor-possible','parts-variant-possible']), reason: 'whole-image-observed-size', preferredIds: [first] }] } });
+    const links = FlaLibraryResultSchema.parse(await groups('cover'));
+    if (links.kind !== 'shelf') throw Error('Expected actor comparison');
+    expect(links.variants?.actorLinks).toMatchObject({basis:'selected-historical-records',comparedPairs:6,rows:expect.arrayContaining([
+      expect.objectContaining({status:'hypothesis', name:'same-authored-name', structure:'different-recorded-class',
+        visual:'similar-retained-cover',members:[expect.objectContaining({id:first,sourceSha256:createHash('sha256').update('different source 0').digest('hex')}),
+          expect.objectContaining({id:second})]}),
+      expect.objectContaining({status:'hypothesis', name:'different-name', visual:'similar-retained-cover',
+        members:[expect.objectContaining({id:first}),expect.objectContaining({id:ids[2]})]}),
+      expect.objectContaining({status:'name-visual-conflict', name:'same-authored-name', visual:'different-retained-cover',
+        members:[expect.objectContaining({id:first}),expect.objectContaining({id:ids[3]})]}),
+    ])});
+    expect(await groups('edit')).toMatchObject({ variants: { similarGroups: [{
+      reason: 'editable-parts-observed', preferredIds: [second],
+    }] } });
+    await shelf.run(root, {type: 'variant-separate', ids: [first, second], separated: true}, 'director');
+    shelf.close(); shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const split = await groups('cover');
+    if (split.kind !== 'shelf' || !split.variants) throw Error('Expected comparison');
+    expect(split.variants.separated).toContainEqual([first, second].sort());
+    expect(split.variants.similarGroups!.every(group => ![first,second].every(id => group.members.some(member => member.id === id)))).toBe(true);
+    await shelf.run(root, {type: 'variant-separate', ids: [first, second], separated: false}, 'director');
+    expect(await groups('edit')).toMatchObject({ variants: { separated: [], similarGroups: [{preferredIds: [second]}] } });
+    const editActor = (id: string, before: string | null, after: string, actorReason: string) =>
+      shelf.run(root,{type:'edit',id,change:{actor:after},expected:{actor:before},actorReason},'director');
+    await editActor(first,null,'甲','不公开的个人确认');
+    await editActor(second,null,'乙','不公开的分组原因');
+    await editActor(ids[2]!,null,'甲','不公开的异名演员关联');
+    shelf.close(); shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const corrected = await groups('cover');
+    if (corrected.kind !== 'shelf') throw Error('Expected corrected links');
+    expect(corrected.variants?.actorLinks?.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({status:'recorded-conflict',members:[expect.objectContaining({id:first,actor:'甲'}),expect.objectContaining({id:second,actor:'乙'})]}),
+      expect.objectContaining({status:'recorded-same-assignment',name:'different-name',members:[expect.objectContaining({id:first,actor:'甲'}),expect.objectContaining({id:ids[2],actor:'甲'})]}),
+    ]));
+    expect(JSON.stringify(corrected)).not.toContain('不公开');
+    await shelf.setAgentPreview(path.join(root,'private'),false);
+    const restricted = await shelf.run(root,{type:'variant-groups',ids,purpose:'cover'},'agent');
+    expect(JSON.stringify(restricted)).not.toContain('version-1.fla');
+    expect(JSON.stringify(restricted)).not.toContain('不公开');
+    for (let i = 0; i < 4; i++) expect(await readFile(file(i), 'utf8')).toBe('different source ' + i);
+    const replacementBytes = Buffer.from('replacement bytes');
+    await writeFile(file(0),replacementBytes);
+    const replacement = await shelf.run(root,{type:'keep',jobId:randomUUID(),previewId:randomUUID()},'director',() => ({
+      sourcePath:file(0),sourceVersion:'v-replaced',sourceDigest:createHash('sha256').update(replacementBytes).digest('hex'),
+      libraryItemName:'同名/演员',archiveEntry:undefined,code:'ABCDEF00',frameCount:1,frameIndex:0,
+      originalSize:{width:200,height:200},partEvidence:'whole-image-observed',pngBase64:cover(0),
+    }));
+    if (replacement.kind !== 'shelf') throw Error('Expected replacement card');
+    expect(replacement.items[0]!.actor).toBeUndefined();
+    const changed = await shelf.run(root,{type:'variant-groups',ids:[replacement.items[0]!.id,ids[2]!],purpose:'cover'},'director');
+    if (changed.kind !== 'shelf') throw Error('Expected changed comparison');
+    expect(changed.variants?.actorLinks?.rows).toMatchObject([{status:'hypothesis',members:[
+      {candidate:{sourceVersion:'v-replaced'},sourceSha256:createHash('sha256').update(replacementBytes).digest('hex')},{actor:'甲'}
+    ]}]);
+  } finally { shelf.close(); await rm(dir, {recursive: true, force: true}); }
 });
 
 it('retains manual actor corrections across reopen and keeps colliding source metadata independent', async () => {

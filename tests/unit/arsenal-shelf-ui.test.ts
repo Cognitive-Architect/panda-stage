@@ -6,11 +6,36 @@ import { buildProjectWithAnimation, IDS } from './domain/testProject';
 import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
 import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
+import { ArsenalAccess } from '../../src/renderer/features/assets/ArsenalAccess';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
 import { ArsenalShelfTransfer } from '../../src/renderer/features/assets/ArsenalShelfTransfer';
 import { ArsenalActor } from '../../src/renderer/features/assets/ArsenalActor';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
+
+it('allows source-only preferences on inherited permission scopes without sending new cap values', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const onSave = vi.fn(async () => true), onSavePreferences = vi.fn(async () => true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(ArsenalAccess, {
+      scope: { level: 4, inherited: true, projectId: crypto.randomUUID(), visualRemaining: 7, externalAnalysis: true },
+      disabled: false, onSave, onSavePreferences,
+    })));
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label=助手权限]')!.click());
+    expect(host.querySelector<HTMLSelectElement>('[aria-label=助手操作上限]')!.disabled).toBe(true);
+    expect(host.querySelector<HTMLSelectElement>('[aria-label=入镜工程]')!.disabled).toBe(true);
+    expect(host.querySelector<HTMLInputElement>('[aria-label=视觉查找剩余件数]')!.disabled).toBe(true);
+    const priority = host.querySelector<HTMLInputElement>('[aria-label=来源优先级]')!;
+    priority.value = '12';
+    host.querySelector<HTMLInputElement>('input[name=externalAnalysis]')!.checked = false;
+    await act(async () => priority.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onSavePreferences).toHaveBeenCalledWith({ sourcePriority: 12, externalAnalysis: false });
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
 
 it('traces only the original symbol to current still and animated layers without touching the project', async () => {
   const project = buildProjectWithAnimation();
@@ -160,6 +185,13 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     await act(async () => limit.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1, visualRemaining: 12 } });
     expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('仅查找');
+    await click('助手权限');
+    const priority = el.querySelector<HTMLInputElement>('[aria-label=来源优先级]')!;
+    priority.value = '25';
+    el.querySelector<HTMLInputElement>('input[name=externalAnalysis]')!.checked = true;
+    await act(async () => priority.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1, sourcePriority: 25, externalAnalysis: true } });
+    expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('来源优先级 25');
     await click('关闭此目录的助手预览');
     expect(invoke).toHaveBeenCalledWith({ kind: 'agent-preview', allowed: false });
     await click('刷新选集');
@@ -383,6 +415,69 @@ it('compares recorded duplicate frames by selected purpose and opens an independ
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
+it('lets the director split and restore a visual hypothesis without reconnecting a source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = ['whole.fla','same.zip','same.zip'].map((relativePath, i) => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { relativePath, libraryItemName: '演员',
+      sourceVersion: 'v' + i, ...(i ? {archiveEntry: 'actor-' + i + '.fla'} : {}), code: '1122334' + i }, frameIndex: 0, frameCount: 1, note: '',
+    decision: 'keep', approved: false, tags: [], favorite: false, originalSize: { width: 100, height: 100 },
+  }));
+  let split = false;
+  const invoke: Invoke = vi.fn<Invoke>(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'cover') return { kind: 'thumbnail', pngBase64: 'AQID' };
+    if (op.action.type === 'variant-separate') {
+      split = op.action.separated;
+      return {kind: 'shelf', items: [], next: null};
+    }
+    if (op.action.type === 'variant-groups') return {kind: 'shelf', items: [], next: null, variants: {
+      purpose: op.action.purpose,
+      groups: cards.map((card, i) => ({basis:'recorded-frame' as const, sourceSha256: String(i).repeat(64),
+        members:[card], reason:'recorded-size' as const, preferredIds:[card.id]})),
+      similarGroups: split ? [] : [{basis:'retained-cover-hypothesis' as const, members:cards,
+        reasons:['appearance' as const,'parts-variant-possible' as const], reason:'recorded-size' as const, preferredIds:[cards[0]!.id]}],
+      separated: split ? [[cards[1]!.id,cards[2]!.id]] : [],
+      actorLinks:{basis:'selected-historical-records',comparedPairs:3,unknownPairs:0,omitted:0,rows:[{
+        members:[{...cards[1]!,sourceSha256:'1'.repeat(64),actor:'甲'},{...cards[2]!,sourceSha256:'2'.repeat(64),actor:'乙'}],
+        status:'recorded-conflict',name:'same-authored-name',structure:'different-recorded-class',visual:'similar-retained-cover',
+        variantSeparated:split,
+      }]},
+
+    }};
+    return {kind: 'shelf', items: cards, next: null};
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    for (const button of el.querySelectorAll<HTMLButtonElement>('[aria-label="加入对比"]')) await act(async () => button.click());
+    await act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === '核对重复版本')!.click());
+    const section = el.querySelector('[aria-label="重复版本核对"]')!;
+    expect(section.textContent).toContain('可能是整图与分件版');
+    expect(section.textContent).toContain('演员归属冲突');
+    expect(section.textContent).toContain('历史留图布局相近');
+    expect(section.textContent).toContain('不等于身份确认');
+
+    const similar = section.querySelector('[aria-label="疑似相似版本组"]')!;
+    const picker = [...similar.querySelectorAll<HTMLSelectElement>('select')].find(select => select.getAttribute('aria-label')?.includes('actor-1.fla'))!;
+    picker.value = cards[2]!.id;
+    await act(async () => picker.dispatchEvent(new Event('change', {bubbles:true})));
+    const button = picker.closest('div')!.querySelector('button')!;
+    expect(similar.textContent).toContain('actor-1.fla');
+    expect(similar.textContent).toContain('版本 v1');
+    expect(similar.textContent).toContain('actor-2.fla');
+    expect(similar.textContent).toContain('版本 v2');
+    await act(async () => button.click());
+    expect(invoke).toHaveBeenCalledWith({kind:'shelf', action:{type:'variant-separate',ids:[cards[1]!.id,cards[2]!.id],separated:true}});
+    expect(section.textContent).not.toContain('疑似相似版本（3）');
+    expect(section.textContent).toContain('已分开 same.zip / actor-1.fla');
+    expect(section.textContent).toContain('版本 v2');
+    await act(async () => [...section.querySelectorAll('button')].find(b => b.textContent === '恢复相似核对')!.click());
+    expect(section.textContent).toContain('疑似相似版本（3）');
+    expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
 it('keeps exact-collision actor corrections separately selectable, shows the reason and recorded evidence', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const cards: ArsenalCard[] = [0, 1].map(() => ({
@@ -486,6 +581,8 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
     expect(view.querySelector('[data-compare="true"] article')).not.toBeNull();
     expect(view.querySelectorAll('[data-compare="true"] article')).toHaveLength(2);
     expect(view.textContent).toContain('缺段');
+    expect(view.querySelector('p')?.textContent).not.toContain(batchId);
+    expect(view.querySelector('details:not([open])')?.textContent).toContain(batchId);
     expect(view.textContent).not.toContain('旧查找');
     const button = (label: string) => [...view.querySelectorAll('button')].find(node => node.textContent === label)!;
     await act(async () => button('核对该候选帧').click());
@@ -499,6 +596,109 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
     expect(el.textContent).toContain('旧查找');
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '原筛选' } });
     expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([op]) => op.kind === 'shelf' && ['edit', 'batch', 'keep'].includes(op.action.type))).toBe(false);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('changes the purpose and bounded handoff groups with fresh source checks, preserving real gaps', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const batchId = crypto.randomUUID();
+  const cards: ArsenalCard[] = ['演员原件', '整图', '可编辑侧面', '第一个场'].map((libraryItemName, i) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + i,
+      relativePath: 'folder/a.fla', sourceVersion: 'v' + i, ...(i === 3 && { sourceTimelineIndex: 0 }) },
+    frameIndex: i, frameCount: 4, decision: 'keep', approved: false, favorite: false, note: '',
+    tags: i === 2 ? ['侧面'] : [], ...(i === 0 && { actor: '甲' }),
+    ...(i === 1 && { partEvidence: 'whole-image-observed' as const }),
+    ...(i === 2 && { partEvidence: 'editable-parts-observed' as const, originalSize: { width: 80, height: 90 } }),
+    ...(i === 3 && { originalSize: { width: 160, height: 100 } }),
+  }));
+  const digests = cards.map((_, i) => String(i + 1).repeat(64));
+  const batchRows = cards.map(() => crypto.randomUUID());
+  const failed = { id: crypto.randomUUID(), status: 'failed' as const, reason: 'inspection-failed' as const,
+    candidate: { ...cards[0]!.candidate, libraryItemName: '失败画格' }, frameIndex: 1, sourceDigest: 'a'.repeat(64) };
+  let revoked = false;
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'inspection-handoff') {
+      const allowed = cards.filter((_, i) => !revoked || i !== 2);
+      const cover = op.coverId && allowed.find(card => card.id === op.coverId);
+      return { kind: 'inspection-handoff' as const, batchId,
+        ...(op.presentationPins && { presentationBasis: 'retained-receipt-metadata-only' as const }),
+        ...(cover ? { cover: { cardId: cover.id, pngBase64: 'AQID' } } : {}),
+        ...(!op.coverId && !revoked && { surveyRequirements: {
+          evidenceBasis: 'name-window-observation' as const,
+          items: [{ requirement: '转身', status: 'name-observed' as const },
+            { requirement: '接物', status: 'not-found-in-name-scope' as const },
+            { requirement: '放回', status: 'unknown' as const }],
+        } }),
+        rows: [...cards.map((card, i) => revoked && i === 2 ?
+          { id: batchRows[i]!, status: 'unavailable' as const, reason: 'restricted-or-outside' as const } :
+          { id: batchRows[i]!, status: 'retained' as const, card, candidate: card.candidate, frameIndex: card.frameIndex, sourceDigest: digests[i]! }), failed] };
+    }
+    if (op.kind === 'shelf' && op.action.type === 'list') return { kind: 'shelf' as const, items: [], next: null };
+    return null;
+  });
+  const onPick = vi.fn(), onGap = vi.fn();
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const view = () => el.querySelector('[aria-label="助手候选对比"]')!;
+  const observed = () => [...view().querySelectorAll('.arsenal-observation')].map(node => node.textContent);
+  const titles = () => [...view().querySelectorAll('.arsenal-shelf-item')].map(node => node.getAttribute('aria-label'));
+  const select = async (label: string, value: string) => act(async () => {
+    const field = view().querySelector<HTMLSelectElement>('[aria-label="' + label + '"]')!;
+    field.value = value; field.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const button = (label: string) => [...view().querySelectorAll('button')].find(node => node.textContent === label)!;
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, {
+      invoke, query: '', onPick, onGap, isSelected: () => false, locked: false, revision: 0,
+    })));
+    const field = el.querySelector<HTMLInputElement>('[aria-label="助手精查批次 ID"]')!;
+    field.value = batchId;
+    await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(titles()).toHaveLength(4);
+    const calls = () => (invoke as ReturnType<typeof vi.fn>).mock.calls.flatMap(([op]) => op.kind === 'inspection-handoff' ? [op] : []);
+    const covers = calls().filter(op => op.coverId).length;
+    await select('观察目的', 'actor');
+    expect(view().textContent).toContain('本次仅核对权限与元数据');
+    expect(observed()[0]).toBe('演员归组：甲');
+    expect(calls().filter(op => op.coverId)).toHaveLength(covers);
+    expect(calls().filter(op => op.presentationPins).at(-1)?.presentationPins).toHaveLength(5);
+    await select('每组候选数量', '2');
+    await select('观察目的', 'parts');
+    expect(titles()).toEqual(['选集 可编辑侧面 第 3 帧', '选集 整图 第 2 帧']);
+    expect(observed()).toEqual(['已观察到可编辑部件', '仅整图证据']);
+    await act(async () => button('下一组').click());
+    expect(titles()).toHaveLength(2);
+    expect(observed()).toEqual(['部件未查', '部件未查']);
+    await select('观察目的', 'ratio');
+    expect(observed()).toEqual(['原图 80 × 90', '原图 160 × 100']);
+    expect(view().querySelector('[aria-label="原图比例"]')?.textContent).toBe('原图比例');
+    await select('观察目的', 'orientation');
+    const search = view().querySelector<HTMLInputElement>('[aria-label="图板原名、演员或标签"]')!;
+    search.value = '侧面';
+    await act(async () => search.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(titles()).toEqual(['选集 可编辑侧面 第 3 帧']);
+    expect(observed()).toEqual(['标签：侧面 · 朝向未核实']);
+    await act(async () => view().querySelector<HTMLButtonElement>('.arsenal-shelf-item')!.click());
+    expect(onPick).toHaveBeenCalledWith(cards[2], expect.any(Function), digests[2]);
+    await act(async () => button('核对该候选帧').click());
+    expect(onGap).toHaveBeenCalledWith(failed.candidate, 1, failed.sourceDigest);
+    await select('观察目的', 'trial');
+    expect(view().textContent).toContain('缺失动作段未核实');
+    expect(view().textContent).toContain('转身 · 有名称线索');
+    expect(view().textContent).toContain('接物 · 当时查找范围未发现');
+    expect(view().textContent).toContain('放回 · 未知');
+    expect(view().textContent).toContain('失败画格');
+    revoked = true;
+    await select('每组候选数量', '4');
+    expect(titles()).toHaveLength(0);
+    expect(view().textContent).not.toContain('转身');
+    expect(view().textContent).not.toContain('可编辑侧面');
+    expect(view().textContent).toContain('非当前目录、受限或无法核实');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId, coverId: cards[2]!.id });
+    expect(calls().filter(op => !op.coverId && !op.presentationPins)).toHaveLength(1);
+    expect(calls().filter(op => op.presentationPins)).toHaveLength(9);
+    await act(async () => button('重新核对批次').click());
+    expect(calls().filter(op => !op.coverId && !op.presentationPins)).toHaveLength(2);
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
@@ -694,5 +894,181 @@ it('displays both ambiguous actor frames before confirming a mixed transfer', as
     ]);
     expect([...el.querySelectorAll('button')].find(button => button.textContent === '迁移全部')?.disabled).toBe(true);
     expect(el.querySelector('summary')?.textContent).toBe('待处理 · 2');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('previews standalone knowledge before confirming it and displays bounded source inventory', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID(), id = crypto.randomUUID();
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    return { status: 'shelf-transfer', label: '知识.arsenal', plan, report: {
+      total: request.knowledgeOnly ? 0 : 1, matched: request.knowledgeOnly ? 0 : 1,
+      added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0,
+      filters: 0, detached: 0, damaged: 0, bytes: 123, next: null, issues: [],
+      samples: request.knowledgeOnly ? [] : [{ id, relativePath: '原卡.fla', name: '角色', frameIndex: 1 }],
+      ...(request.includeKnowledge ? { knowledge: { actorHistory: 0, taxonomy: 1, links: 0,
+        trials: 0, suggestions: 0, dossiers: 1, authorNotes: 1, added: request.apply ? 3 : 0,
+        existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+      knowledgeSources: { total: 1, samples: [{ relativePath: '用途素材.png' }] } } : {}),
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const press = async (name: string) => act(async () =>
+    [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, {
+      libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn(),
+    })));
+    await press('备份选集');
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=仅辅助知识]')!.click());
+    expect([...el.querySelectorAll('button')].some(button => button.textContent === '备份辅助知识')).toBe(false);
+    await press('预览仅辅助知识');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'shelf-transfer',
+      mode: 'backup', plan, apply: false, includeKnowledge: true, knowledgeOnly: true }));
+    expect(el.querySelector('.arsenal-transfer-samples')).toBeNull();
+    expect(el.textContent).toContain('用途素材.png');
+    expect(el.textContent).toContain('使用权须另核');
+    await press('备份辅助知识');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'shelf-transfer',
+      mode: 'backup', plan, apply: true, includeKnowledge: true, knowledgeOnly: true }));
+    expect(el.textContent).toContain('已备份 3 条辅助知识');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('B05 selects complete dossier chains across inventory pages and never restores a deselected scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const rows = Array.from({ length: 49 }, (_, i) => ({ id: (i + 1).toString(16).padStart(64, '0'),
+    relativePath: '素材' + i + '.png', sourceDigest: 'a'.repeat(64), category: 'prop', field: 'usage', records: 2 }));
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    const selected = request.knowledgeDossierIds ? rows.filter(row => request.knowledgeDossierIds!.includes(row.id)) : rows;
+    const offset = request.sampleOffset ?? 0;
+    return { status: 'shelf-transfer', plan, label: '旧档案.arsenal', report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0,
+      unverified: 0, filters: 0, detached: 0, damaged: 0, bytes: 10, next: null, issues: [], samples: [],
+      ...(request.knowledgeOnly && { knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0,
+        suggestions: 0, dossiers: selected.length * 2, authorNotes: 0, added: request.apply ? selected.length * 2 : 0,
+        existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+        knowledgeDossiers: { total: selected.length, samples: selected.slice(offset, offset + 48) } }),
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const button = (name: string) => [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!;
+  const press = async (name: string) => act(async () => button(name).click());
+  const check = async (index: number) => act(async () => el.querySelectorAll<HTMLInputElement>('.arsenal-transfer-samples input')[index]!.click());
+  const onRestore = vi.fn();
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore })));
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=仅辅助知识]')!.click());
+    await press('恢复选集');
+    await press('只恢复选中的用途档案');
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    expect(button('恢复辅助知识')).toBeUndefined();
+    expect(el.textContent).toContain('道具 · 用途 · 2 条历史');
+    await check(0);
+    await press('下一页');
+    expect(el.textContent).toContain('素材48.png');
+    await check(0);
+    await press('上一页');
+    await check(0); // first page row explicitly deselected
+    await press('预览所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, libraryToken, mode: 'restore', apply: false, knowledgeDossierIds: [rows[48]!.id] }));
+    await check(0);
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    expect(button('恢复辅助知识')).toBeUndefined();
+    await check(0);
+    await press('恢复所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, libraryToken, mode: 'restore', apply: true, knowledgeDossierIds: [rows[48]!.id] }));
+    expect(onRestore).toHaveBeenCalledOnce();
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('P7 pages every knowledge source without changing selected transfer scope and describes local-only package boundaries', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const sources = Array.from({ length: 49 }, (_, i) => ({ relativePath: '来源' + i + '.png',
+    availability: 'not-checked', rights: 'separate-authorization' }));
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    const offset = 'knowledgeSourceOffset' in request ? Number(request.knowledgeSourceOffset ?? 0) : 0;
+    return { status: 'shelf-transfer', label: '知识.arsenal', plan, report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0,
+      filters: 0, detached: 0, damaged: 0, bytes: 123, next: null, issues: [], samples: [],
+      knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: 49,
+        added: 0, existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+      knowledgeSources: { total: sources.length, samples: sources.slice(offset, offset + 48) },
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const press = async (name: string) => act(async () =>
+    [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn() })));
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=仅辅助知识]')!.click());
+    await press('备份选集');
+    expect(el.textContent).toContain('仅供本机恢复');
+    expect(el.textContent).toContain('来源47.png');
+    expect(el.textContent).not.toContain('来源48.png');
+    await press('下一批知识来源');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, mode: 'backup', apply: false,
+      includeKnowledge: true, knowledgeOnly: true, knowledgeSourceOffset: 48 }));
+    expect(el.textContent).toContain('来源48.png');
+    expect(el.textContent).toContain('原件待核对');
+    expect(el.textContent).toContain('使用权须另核');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('P7 requires a fresh, explicitly selected redacted handoff preview before saving and keeps private backup separate', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const rows = ['allowed.png', 'ungranted.png'].map((relativePath, i) => ({ id: (i + 1).toString(16).padStart(64, '0'),
+    relativePath, sourceDigest: 'a'.repeat(64), category: 'prop', field: 'usage', records: 1 }));
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    const selected = request.knowledgeDossierIds ? rows.filter(row => request.knowledgeDossierIds!.includes(row.id)) : [];
+    return { status: 'shelf-transfer', label: '交接.arsenal', plan, report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0,
+      filters: 0, detached: 0, damaged: 0, bytes: 100, next: null, issues: [], samples: [],
+      knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: selected.length,
+        authorNotes: 0, added: request.apply ? selected.length : 0, existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+      knowledgeDossiers: { total: selected.length || rows.length, samples: selected.length ? selected.map(row => ({ ...row, handoffValues: [{
+        value: row.relativePath === 'allowed.png' ? '可交接用途' : '不可交接私人语义', basis: 'observed', enteredBy: 'director', recordedAt: 123,
+      }] })) : rows },
+      knowledgeSources: { total: selected.length, samples: selected.map(row => ({ relativePath: row.relativePath,
+        availability: 'verified', rights: 'separate-authorization' })) },
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const button = (name: string) => [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!;
+  const press = async (name: string) => act(async () => button(name).click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn() })));
+    expect(button('备份选集')).toBeDefined();
+    await press('知识交接包');
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    expect(button('确认并保存交接辅助知识')).toBeUndefined();
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+    await press('预览所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'backup', includeKnowledge: true, knowledgeOnly: true,
+      knowledgeHandoff: true, apply: false, knowledgeDossierIds: [rows[0]!.id] }));
+    expect(el.textContent).not.toContain('ungranted.png');
+    expect(el.textContent).toContain('隐藏私人备注');
+    expect(el.textContent).toContain('可交接用途');
+    expect(el.textContent).not.toContain('不可交接私人语义');
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+    expect(button('预览所选 0 组档案').disabled).toBe(true);
+    await act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+    await press('确认并保存交接所选 1 组档案');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'backup', knowledgeHandoff: true, apply: true,
+      knowledgeDossierIds: [rows[0]!.id] }));
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

@@ -37,6 +37,7 @@ import {
   type CharacterPart,
 } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
+import { authoredHandMotionEvidence, type AuthoredHandMotionEvidence } from './AuthoredPartMotionEvidence';
 
 /**
  * V1｜Split-Part Character AutoRig Planner & Transaction Commit (Q08–Q18, U01).
@@ -81,6 +82,8 @@ export interface AutoRigPartMatch {
   readonly bounds: AutoRigRect;
   readonly candidates: readonly AutoRigPartCandidate[];
   readonly skippedReason?: string;
+  /** Retained source co-motion clue only; not used to choose or bind a bone. */
+  readonly motionEvidence?: AuthoredHandMotionEvidence;
 }
 
 export interface AutoRigPartAmbiguity {
@@ -874,6 +877,7 @@ export function planPartAutoRig(
     }
   }
 
+  const motionEvidence = authoredHandMotionEvidence(project, character);
   return {
     characterId: character.id,
     template,
@@ -881,7 +885,10 @@ export function planPartAutoRig(
     facing,
     detectedChibi,
     loosePartsDetected,
-    parts: rawMatches,
+    parts: rawMatches.map(match => {
+      const evidence = motionEvidence.get(match.partId);
+      return evidence && !match.skippedReason ? { ...match, motionEvidence: evidence } : match;
+    }),
     ambiguities,
     bones: plannedBones,
     preservedBoneIds,

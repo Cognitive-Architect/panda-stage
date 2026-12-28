@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { HashService } from '../../src/main/services/HashService';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopPartSource } from '../../src/renderer/shell/desktopAutomationPartSource';
@@ -4896,4 +4896,111 @@ it('imports only a verified handoff item through two isolated continuity stores,
   expect(await call(receiverSeries, { action: 'query', resourceRecordId: 'private-stride' })).toMatchObject({ resources: [] });
   expect(await call(receiverSeries, { action: 'query', episodeId: 'new', resourceRecordId: 'private-stride' })).toMatchObject({ resources: [] });
   phase('reopen-edit-and-source-integrity');
+});
+
+it('relocates one source library’s actual published result while keeping exact version and project identities', async () => {
+  const { createArsenalStorage } = await import('../../src/main/services/arsenal-storage');
+  const dir = await makeTempDir('arsenal-result-location-');
+  const { sourceRoot, characterId } = await createSourceFixture(dir);
+  const catalog = await realpath(await makeTempDir('arsenal-result-catalog-'));
+  const other = await realpath(await makeTempDir('arsenal-other-catalog-'));
+  const profile = await realpath(await makeTempDir('arsenal-result-profile-'));
+  const destination = await realpath(await makeTempDir('arsenal-result-target-'));
+  const windowsVolume = await import('../../src/main/services/windows-volume');
+  // These freshly-created local fixture roots contain only files written by
+  // this test. The Windows helper's separate native lifecycle tests cover
+  // provider observations; this case checks the real migration, published
+  // package bytes and exact application decisions across repeat probes.
+  const fixtureLocal = async (file: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    expect([catalog, destination].some(root => {
+      const relative = path.relative(root, file);
+      return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+    })).toBe(true);
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    return info && !info.isSymbolicLink() && (info.isFile() || info.isDirectory()) ? 'local' as const : 'unknown' as const;
+  };
+  const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockImplementation(fixtureLocal);
+  try {
+    const service = new ProjectService();
+    const publication = { libraryDirectory: catalog, sourceProjectRoot: sourceRoot, characterId };
+    let storage = await createArsenalStorage(profile);
+    let library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
+    const published = await library.publishCharacter(publication);
+    const independent = await library.publishCharacter({ ...publication, libraryDirectory: other });
+    const previous = await library.resolveVersion(catalog, published.entry.id, published.version.id);
+    const original = await readFile(path.join(previous.projectRoot, 'project.json'));
+    await storage.changeDurable('results', catalog, destination);
+    expect(storage.resultDirectory(catalog)).toBe(catalog);
+    storage = await createArsenalStorage(profile);
+    library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
+    const moved = storage.resultDirectory(catalog);
+    expect(path.dirname(moved)).toBe(destination);
+    expect(locality).toHaveBeenCalledWith(path.join(catalog, '.panda-resources', 'project.json'));
+    expect(locality).toHaveBeenCalledWith(path.join(moved, '.panda-arsenal-data.json'));
+    expect(storage.resultDirectory(other)).toBe(other);
+    expect(await library.list(other)).toEqual([independent.entry]);
+    expect(await library.list(catalog)).toEqual([published.entry]);
+    const resolved = await library.resolveVersion(catalog, published.entry.id, published.version.id);
+    expect(resolved.projectRoot).toContain(moved);
+    expect(await readFile(path.join(resolved.projectRoot, 'project.json'))).toEqual(original);
+    const movedProject = (await service.openReadOnly(resolved.projectRoot)).project;
+    expect(movedProject.id).toBe(published.version.id);
+    const indexFile = path.join(moved, '.panda-resources', 'project.json');
+    const open = vi.spyOn(service, 'openReadOnly');
+    try {
+      locality.mockImplementation(async file => file === indexFile ? 'cloud-only' : fixtureLocal(file));
+      await expect(library.list(catalog)).rejects.toThrow('不可用');
+      expect(await library.list(other)).toEqual([independent.entry]);
+      locality.mockImplementation(async file => file === path.join(resolved.projectRoot, 'project.json') ? 'unknown' : fixtureLocal(file));
+      await expect(library.resolveVersion(catalog, published.entry.id, published.version.id)).rejects.toThrow('不可用');
+      expect(open).not.toHaveBeenCalled();
+      const asset = path.resolve(resolved.projectRoot, movedProject.assets[0]!.relativePath);
+      locality.mockImplementation(async file => file === asset ? 'cloud-only' : fixtureLocal(file));
+      await expect(library.resolveVersion(catalog, published.entry.id, published.version.id)).rejects.toThrow('不可用');
+      expect(locality).toHaveBeenCalledWith(asset);
+    } finally { locality.mockImplementation(fixtureLocal); open.mockRestore(); }
+    expect(await library.knownProjectRoots(published.entry.id)).toEqual([await realpath(sourceRoot)]);
+    await library.editEntry(catalog, published.entry.id, { name: '新位置成果', favorite: true });
+    const updated = await library.publishCharacter({ ...publication, entryId: published.entry.id });
+    expect(updated.entry.versions).toHaveLength(2);
+    expect(await new LocalResourceLibraryService(service).list(catalog)).toEqual([published.entry]);
+    await storage.change({ clear: true });
+    storage = await createArsenalStorage(profile);
+    library = new LocalResourceLibraryService(service, undefined, undefined, undefined, profile, storage.resultDirectory);
+    expect(await library.list(catalog)).toEqual([updated.entry]);
+    await rename(moved, moved + '-offline');
+    expect(storage.status(catalog)).toMatchObject({ resultDirectory: moved, resultUnavailable: true });
+    await expect(library.list(catalog)).rejects.toThrow('不可用');
+  } finally { locality.mockRestore(); }
+});
+
+it('P7 previews a single native resource with exact dependencies, missing bytes and separate distribution rights without writing a package', async () => {
+  const dir = await makeTempDir('panda-native-package-preview-');
+  const fixture = await createSourceFixture(dir);
+  const folder = path.join(dir, 'library'); await mkdir(folder);
+  const asset = fixture.sourceProject.assets.find(row => row.id === fixture.propAssetId)!;
+  if (asset.kind !== 'image') throw Error('expected artwork');
+  const updated = recordPartSourceEvidence(fixture.sourceProject, asset.id, asset.sha256!, {
+    use: 'external-distribution', decision: 'restricted', basis: 'PRIVATE restrictive reason',
+  });
+  await writeFile(path.join(fixture.sourceRoot, 'project.json'), JSON.stringify(updated));
+  const projects = new ProjectService();
+  const project = (await projects.openReadOnly(fixture.sourceRoot)).project;
+  const library = new LocalResourceLibraryService(projects);
+  const scope = { projectRoot: fixture.sourceRoot, project, baseRevision: 1, openInstanceId: 9 };
+  const access = { library, resources: { selectSourceProject: vi.fn() }, readSnapshot: () => ({ projectRoot: fixture.sourceRoot,
+    project, revision: 1, openInstanceId: 9, dirty: false }) };
+  const operation = { kind: 'resource-preview', resource: { kind: 'image', id: asset.id } } as const;
+  const preview = await runLibraryOperation(access, folder, operation, scope);
+  expect(preview).toMatchObject({ resourcePreview: { total: 1, missing: 0, restricted: 1, assets: [{
+    assetId: asset.id, relativePath: asset.relativePath, availability: 'available', distribution: 'restricted',
+  }] } });
+  expect(JSON.stringify(preview)).not.toContain('PRIVATE restrictive reason');
+  expect(await readdir(folder)).toEqual([]);
+  await rm(path.join(fixture.sourceRoot, asset.relativePath));
+  const missing = await runLibraryOperation(access, folder, operation, scope);
+  expect(missing).toMatchObject({ resourcePreview: { total: 1, missing: 1, availableAssetBytes: 0,
+    assets: [{ assetId: asset.id, availability: 'missing', distribution: 'restricted' }] } });
+  expect(await readdir(folder)).toEqual([]);
 });

@@ -1,3 +1,7 @@
+import { audioAuditionDistance, describeAudioAudition } from '../services/library-audio-comparison';
+import { discoverLibraryVideoCues } from '../services/library-video-cues';
+import { prepareFlaStaticSnapshotDisplaySource } from '../services/fla-static-snapshot-svg-builder';
+import { discoverFlaSourceMotionRanges } from '../services/fla-source-motion-range';
 import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -5,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { hash } from 'node:crypto';
 import path from 'node:path';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
-import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource } from '../../shared/fla-library-api';
+import { LibraryMediaPreview, type LibraryHistoryCheck, type LibraryHistorySource, type LibraryScanCoverage, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
@@ -183,18 +187,25 @@ function availabilityReason(availability: WindowsFileAvailability) {
 
 export type SymbolSource = { root: string; relativePath: string; sourcePath: string; sourceVersion: string; archiveEntry?: string };
 export type SymbolRow = StageSymbol | LibrarySymbol;
+export type LibrarySourceEvidence = { visualObserved: boolean; recognized: boolean; actorTrialRecorded: boolean };
+type CoverageSource = { state: 'parsed' | 'partial' | 'parseFailed' | 'unavailable'; sources: SymbolSource[] };
+type ReadSourceEvidence = (source: SymbolSource, deadline: number) => LibrarySourceEvidence | undefined;
 export async function searchDesktopLibrary(
   command: Search,
   signal: AbortSignal,
   directoryIndex = inMemoryDirectoryIndex,
   visitSymbols?: (source: SymbolSource, rows: readonly SymbolRow[]) => void,
   profileFiles?: ReadonlySet<string>,
+  readSourceEvidence?: ReadSourceEvidence,
+  deferCoverage?: (read: () => LibraryScanCoverage) => void,
+  mayRead?: (file: string) => boolean,
 ): Promise<DesktopAutomationResult> {
   const diagnostics: Diagnostic[] = [];
   let diagnosticCount = 0;
   const report = (item: Diagnostic) => {
     diagnosticCount++;
     if (diagnostics.length < 100) diagnostics.push(item);
+    if (['ROOT_UNAVAILABLE', 'ENTRY_UNAVAILABLE', 'DOWNLOAD_PENDING', 'ZIP_UNAVAILABLE', 'ZIP_INCOMPLETE', 'ZIP_NESTED_UNSUPPORTED'].includes(item.code)) unknownScope = true;
   };
   if (command.queries && (new Set(command.queries.map(query => query.id)).size !== command.queries.length ||
     [command.search, command.extensions, command.offset, command.limit].some(value => value !== undefined))) {
@@ -219,6 +230,19 @@ export async function searchDesktopLibrary(
   const fileOffset = command.fileOffset ?? 0;
   const scan = { fileOffset, filesScanned: 0, reusedFiles: 0, nextFileOffset: null as number | null };
   let fileIndex = 0;
+  const covered = new Map<string, CoverageSource>();
+  let unknownScope = false;
+  const coverageKey = (sourcePath: string, archiveEntry?: string) =>
+    JSON.stringify([sourcePath, archiveEntry ?? null]);
+  const updateCoverage = (key: string, state: CoverageSource['state'], source?: SymbolSource) => {
+    if (!stage) return;
+    const previous = covered.get(key);
+    const sources = previous?.sources ?? [];
+    if (!source) sources.length = 0;
+    else if (previous?.sources.some(row => row.sourceVersion !== source.sourceVersion)) sources.length = 0;
+    if (source && !sources.some(row => row.root === source.root)) sources.push(source);
+    covered.set(key, { state, sources });
+  };
   const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
     code: /^#([a-f0-9]{8})$/iu.exec(query.search?.trim() ?? '')?.[1]?.toUpperCase(),
     id: query.id, query: fold(query.search ?? ''), exactQuery: (query.search ?? '').normalize('NFC').trim(), symbolMatches: stageSymbolMatcher(query.search ?? ''), offset: query.offset ?? 0,
@@ -229,6 +253,7 @@ export async function searchDesktopLibrary(
 
   source: for (const requested of command.roots) {
     signal.throwIfAborted();
+    if (mayRead && !mayRead(requested)) { unknownScope = true; continue; }
     let root: string;
     try {
       root = await openLibraryRoot(requested);
@@ -236,6 +261,7 @@ export async function searchDesktopLibrary(
       report({ root: requested, code: 'ROOT_UNAVAILABLE' });
       continue;
     }
+    if (mayRead && !mayRead(root)) { unknownScope = true; continue; }
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
     for await (const { directory, relativePath, searchable, name, extension, kind, pairedPaths, member, metadata, sequence } of entries(root, root, '')) {
@@ -257,15 +283,20 @@ export async function searchDesktopLibrary(
         matchesFormat(group) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
+      if (mayRead && !mayRead(sourcePath)) { unknownScope = true; continue; }
+      const key = coverageKey(sourcePath, member?.archiveEntry);
+      if (!covered.has(key)) updateCoverage(key, 'unavailable');
       let stats, sourceVersion, availability: WindowsFileAvailability;
       try {
         const checked = await (metadata ?? checkedFile(root, sourcePath, signal));
         if (!checked) throw new Error('Not a contained file.');
         ({ stat: stats, availability } = checked);
+        if (mayRead && !mayRead(sourcePath)) { unknownScope = true; continue; }
         const unavailable = availabilityReason(availability);
         if (stage && unavailable) {
           // The internal names are still unknown. Even when the filename
           // does not match, this source could contain a matching symbol.
+          updateCoverage(key, 'unavailable');
           report({ root, relativePath, code: unavailable, sourceVersion: selectedSourceVersion(stats) });
           continue;
         }
@@ -273,6 +304,7 @@ export async function searchDesktopLibrary(
         sourceVersion = member?.sourceVersion ??
           (extension === 'xfl' && !unavailable ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats));
       } catch {
+        updateCoverage(key, 'unavailable');
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
@@ -291,14 +323,17 @@ export async function searchDesktopLibrary(
           kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } : { status: 'unverified', next: 'library.preview' },
         ...(availability === 'cloud-only' && { nextCommand: { name: 'library.preview', params: { mode: 'retrieve',
           candidates: [{ root, relativePath, expectedSource: sourceVersion }] } } }) };
+      const evidenceSource: SymbolSource = { root, relativePath, sourcePath, sourceVersion, ...archive };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       let legacyVersion: string | undefined;
       const scenes: StageScene[] | undefined = sceneScope ? [] : undefined;
       if (scenes) {
         try {
-          await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, false, member?.sourceVersion, scenes);
+          const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, false, member?.sourceVersion, scenes);
+          updateCoverage(key, result.incomplete ? 'partial' : 'parsed', evidenceSource);
         } catch (error) {
           signal.throwIfAborted();
+          updateCoverage(key, 'parseFailed', evidenceSource);
           report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
           continue;
         }
@@ -315,16 +350,18 @@ export async function searchDesktopLibrary(
           const codes = onlyCodes ? entry.codes(legacyVersion) : undefined;
           if (codes !== undefined && !eligible.some(group => codes.includes(group.code!))) {
             scan.reusedFiles++;
+            updateCoverage(key, 'parsed', evidenceSource);
             continue;
           }
           const filter = !command.exactName && !visitSymbols && eligible.every(group => group.query && !group.code);
           symbols = entry.read(filter ? names => eligible.some(group => group.symbolMatches.maybeIn(names)) : undefined);
-          if (symbols) scan.reusedFiles++;
+          if (symbols) { scan.reusedFiles++; updateCoverage(key, 'parsed', evidenceSource); }
           else {
             const result = await readFlaStageSymbols(sourcePath, selectedSourceVersion(stats), signal, deep, member?.sourceVersion);
             if (result.incomplete) report({ root, relativePath, ...archive, code: 'FLA_LIBRARY_INCOMPLETE' });
             else entry.write(result.rows);
             symbols = result.rows;
+            updateCoverage(key, result.incomplete ? 'partial' : 'parsed', evidenceSource);
           }
           if (onlyCodes && codes === undefined) {
             // Build once on the first short-label lookup. Regular name
@@ -335,11 +372,13 @@ export async function searchDesktopLibrary(
           }
         } catch (error) {
           signal.throwIfAborted();
+          updateCoverage(key, 'parseFailed', evidenceSource);
           report({ root, relativePath, ...archive, code: error instanceof StageDocumentTooLarge ? 'FLA_STAGE_TOO_LARGE' : 'FLA_STAGE_UNAVAILABLE' });
           continue;
         }
       }
       if (visitSymbols && symbols) {
+        if (mayRead && !mayRead(sourcePath)) { unknownScope = true; continue; }
         visitSymbols(candidate, symbols);
         continue;
       }
@@ -398,10 +437,33 @@ export async function searchDesktopLibrary(
   signal.throwIfAborted();
   await directoryIndex.flush();
   signal.throwIfAborted();
+  // Freeze the already walked window and its metadata identities. A caller
+  // that still has awaited work (combined visual search or continuity query)
+  // can defer the private evidence lookup until its final publication. No
+  // second traversal/parse, and neither stale permission nor stale source
+  // metadata can authorize the receipt lookup.
+  function readCoverage(includeEvidence: boolean): LibraryScanCoverage {
+    const coverage: LibraryScanCoverage = { unit: 'source-window', discovered: covered.size, parsed: 0, partial: 0,
+      parseFailed: 0, unavailable: 0, visualObserved: 0, recognized: 0, actorTrialRecorded: 0, evidenceUnknown: 0,
+      outsideWindow: fileOffset || scan.nextFileOffset !== null || unknownScope ? 'unknown' : 'none',
+      evidenceBasis: 'retained-version-records', currentActorVerification: 'not-measured' };
+    for (const row of covered.values()) {
+      coverage[row.state]++;
+      const evidence = row.sources.map(source =>
+        includeEvidence && performance.now() < deadline ? readSourceEvidence?.(source, deadline) : undefined);
+      if (!evidence.length || evidence.some(value => !value)) coverage.evidenceUnknown++;
+      if (evidence.some(value => value?.visualObserved)) coverage.visualObserved++;
+      if (evidence.some(value => value?.recognized)) coverage.recognized++;
+      if (evidence.some(value => value?.actorTrialRecorded)) coverage.actorTrialRecorded++;
+    }
+    return coverage;
+  }
+  if (stage && deferCoverage) deferCoverage(() => readCoverage(true));
+  const coverage = stage ? readCoverage(!deferCoverage) : undefined;
   const { candidates, nextOffset } = groups[0]!;
   const offerScenes = command.file && stage && !sceneScope && !command.queries && !command.search?.trim() &&
     !fileOffset && !command.offset && !candidates.length && scan.filesScanned && scan.nextFileOffset === null;
-  return { ok: true, data: { ...(stage ? { scan } : {}),
+  return { ok: true, data: { ...(stage ? { scan, coverage } : {}),
     ...(offerScenes ? { nextCommand: { name: 'library.search', params: {
       roots: command.roots, file: command.file, scope: 'fla-scenes',
     } } } : {}), ...(command.queries ? { groups: groups.map(({ id, candidates, nextOffset }) =>
@@ -411,6 +473,7 @@ export async function searchDesktopLibrary(
     directory: string; relativePath: string; searchable: string; name: string; extension: string; kind: LibraryKind; pairedPaths?: string[]; member?: ZipFlaMember;
     metadata?: ReturnType<typeof checkedFile>; sequence?: ImageSequenceSummary;
   }> {
+    if (mayRead && !mayRead(directory)) { unknownScope = true; return; }
     let listing;
     const ancestor = refresh && refresh !== '.' && (!prefix || refresh.startsWith(prefix + '/'));
     try {
@@ -440,10 +503,11 @@ export async function searchDesktopLibrary(
     const rows = prepareSearchEntries(listing, prefix);
     const sequences = command.scope === 'image-sequences' ? siblingSequences(rows) : undefined;
     const ahead = new Map<string, ReturnType<typeof checkedFile>>();
-    const batch = stage && !pathFilter && !command.file && !profileFiles &&
+    const batch = !mayRead && stage && !pathFilter && !command.file && !profileFiles &&
       groups.some(group => !group.extensions.size || group.extensions.has('fla'));
     for (const [i, entry] of rows.entries()) {
       signal.throwIfAborted();
+      if (mayRead && (!mayRead(path.join(directory, entry.name)) || entry.directory === false && entry.extension === 'xfl')) { unknownScope = true; continue; }
       if (profileFiles && (entry.directory
         ? !Array.from(profileFiles).some(name => name.startsWith(entry.relativePath + '/'))
         : !profileFiles.has(entry.relativePath))) continue;
@@ -465,9 +529,13 @@ export async function searchDesktopLibrary(
         try {
           const checked = await checkedFile(root, source, signal);
           if (!checked) throw Error('Invalid ZIP.');
+          if (mayRead && !mayRead(source)) { unknownScope = true; continue; }
           if (checked.availability !== 'local') {
             // An unavailable outer ZIP could contain an FLA. Preserve it as
             // one potential source in the same staged scan/file window.
+            // Its unenumerated member count must stay unknown even when the
+            // ordinary file cursor reaches the end of the directory.
+            if (stage) unknownScope = true;
             yield { directory, relativePath, name: entry.name, extension: entry.extension, kind: 'fla',
               searchable: entry.searchable, metadata: Promise.resolve(checked) };
             continue;
@@ -636,7 +704,7 @@ async function matchesLibraryVersion(source: string, version: string, signal: Ab
 
 type Inspect = Extract<DesktopLibraryCommand, { name: 'library.inspect' }>;
 export async function inspectDesktopLibrary(command: Inspect, signal: AbortSignal,
-  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry'> & { code: string; libraryItemName: string }, resumeId?: string, reuse?: NonNullable<Inspect['resume']>['reuse']) => DesktopAutomationResult,
+  start: (source: string, version: string, target: Pick<Inspect, 'sourceTimelineIndex' | 'frameIndex' | 'archiveEntry' | 'motionSelection'> & { code: string; libraryItemName: string }, resumeId?: string, reuse?: NonNullable<Inspect['resume']>['reuse']) => DesktopAutomationResult,
   mayPreview?: (source: string) => boolean,
 ): Promise<DesktopAutomationResult> {
   const resolved = await resolveLibrarySource(command, true, new HashService(), signal, mayPreview);
@@ -651,11 +719,12 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
   const { sourceTimelineIndex } = command;
   const libraryItemName = command.libraryItemName ?? '第 ' + (sourceTimelineIndex! + 1) + ' 场';
   if (mayPreview && !mayPreview(resolved.source)) return { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' };
-  if (command.resume?.sourceVersion && command.resume.sourceVersion !== resolved.selectedVersion) {
+  if (command.motionSelection && splitSelectedSourceVersion(resolved.selectedVersion).digest !== command.motionSelection.digest ||
+    command.resume?.sourceVersion && command.resume.sourceVersion !== resolved.selectedVersion) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
   }
   const target = { code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
-    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex,
+    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex, ...(command.motionSelection && { motionSelection: command.motionSelection }),
     ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
   };
   if (!command.resume) return start(resolved.source, resolved.selectedVersion, target);
@@ -893,7 +962,22 @@ function previewLevels(row: {
 export async function previewDesktopLibrary(command: Preview, generator: ThumbnailGenerator | undefined,
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
-  video?: LibraryVideoReader, mayPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  video?: LibraryVideoReader, localPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean,
+  externalAnalysis?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  if (command.candidates.some(item => item.videoCue && (!item.verifyVideo || item.referenceRange || item.motion || item.sequence || item.flaJobId || command.purpose))) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Search cues only in a pinned local video.' };
+  }
+  const external = command.purpose === 'external-analysis';
+  if (external && (command.mode === 'select' || command.mode === 'retrieve' ||
+      command.candidates.some(item => !item.expectedSource || item.sequence || item.flaJobId))) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'External analysis requires pinned, single-source previews.' };
+  }
+  // The preparation endpoint does not upload. It merely allows the same
+  // bounded preview to be prepared for an independently authorized purpose.
+  // Reuse every existing live check (including the final whole-page sweep).
+  const mayPreview = external
+    ? (source: string) => (!localPreview || localPreview(source)) && !!externalAnalysis?.(source)
+    : localPreview;
   if (command.candidates.some(item => item.verifyVideo || item.verifyAudio) && (command.candidates.length !== 1 ||
       (command.candidates[0]?.verifyVideo && command.candidates[0]?.verifyAudio) ||
       command.mode === 'retrieve' || command.mode === 'select' || !command.candidates[0]?.expectedSource)) {
@@ -904,6 +988,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     return { ok: false, code: 'INVALID_REQUEST', message: 'Retrieve only one explicitly selected source.' };
   }
   const checkedSources: string[] = [];
+  const externalPins: Array<{ lexical: string; canonical: string; metadata: string } | undefined> = [];
   type AtlasPin = { lexical: string; canonical: string; version: string; digest: string; grid: ImageSequencePage };
   const atlasPins: Array<AtlasPin | undefined> = [];
   const allowedAtlas = (lexical: string, canonical: string) =>
@@ -950,6 +1035,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       const candidate: Preview['candidates'][number] = command.candidates[index]!;
       let resolvedSource = false;
       atlasPins[index] = undefined;
+      externalPins[index] = undefined;
       try {
         if (command.mode === 'retrieve') return await retrieveLibrarySource(candidate, hashes, signal, mayPreview);
         const verify = candidate.verifyVideo || candidate.verifyAudio;
@@ -966,6 +1052,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           return { ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' };
         resolvedSource = true;
         checkedSources[index] = source;
+        if (external) externalPins[index] = {
+          lexical: path.resolve(candidate.root, candidate.relativePath), canonical: source,
+          metadata: selectedSourceVersion(before),
+        };
         const nextCommand = formalNext(kind, source, selectedVersion, candidate.referenceRange);
         const assertSameSource = async () => {
           signal.throwIfAborted();
@@ -1111,11 +1201,15 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           const cover = mime === 'image/gif' && !candidate.verifyVideo && !candidate.referenceRange && !candidate.motion && video?.readAnimatedImage
             ? await gifCover(source, sourceVersion, video.readAnimatedImage, signal).catch(() => { signal.throwIfAborted(); return undefined; })
             : undefined;
+          const videoCueResult = candidate.videoCue && (video
+            ? await discoverLibraryVideoCues(source, candidate.videoCue, video, signal)
+            : { cue: candidate.videoCue, status: 'unknown', candidates: [] });
           const frame = cover ?? (generator && video
             ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion, candidate.verifyVideo).catch(() => undefined)
             : undefined);
           await assertSameSource();
           return { ...candidate, sourceVersion, sourceMimeType: mime, nextCommand,
+            ...(videoCueResult && { videoCueResult, videoSourceVersion: selectedVersion }),
             ...(frame ? { ...frame, status: 'ready', ...videoActions(frame.hasAudio),
               ...(candidate.verifyVideo && { videoSourceVersion: selectedVersion }) } : { status: 'metadata-only',
               reason: generator && video ? 'VIDEO_PREVIEW_UNAVAILABLE' : 'VIDEO_PROCESSOR_UNAVAILABLE' }),
@@ -1246,12 +1340,36 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     try { return (await readAtlas(pin.lexical, pin.canonical, pin.version)).digest === pin.digest; }
     catch { signal.throwIfAborted(); return false; }
   }));
+  // Probe locality only for presently allowed, already-pinned sources.
+  // Once all asynchronous checks settle, match the original metadata and
+  // canonical parent again synchronously in the publisher.
+  const externalLocality = await Promise.all(externalPins.map(async pin => {
+    if (!pin || !mayPreview?.(pin.canonical) ||
+        !matchesSelectedSourceSync(pin.lexical, pin.metadata, pin.canonical)) return undefined;
+    try { return await queryWindowsFileAvailability(pin.canonical, signal); }
+    catch { signal.throwIfAborted(); return 'unknown' as const; }
+  }));
   signal.throwIfAborted();
   return { ok: true, data: { results: results.map((row, i) => {
     const source = checkedSources[i];
     if (source && mayPreview && !mayPreview(source)) {
-      const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
+      const denied = { ...command.candidates[i], status: 'unavailable', reason: external ? 'AGENT_EXTERNAL_ANALYSIS_DISABLED' : 'AGENT_PREVIEW_DISABLED' };
       return { ...denied, levels: previewLevels(denied) };
+    }
+    if (external && 'reason' in row && row.reason === 'AGENT_PREVIEW_DISABLED') {
+      const denied = { ...command.candidates[i], status: 'unavailable', reason: 'AGENT_EXTERNAL_ANALYSIS_DISABLED' };
+      return { ...denied, levels: previewLevels(denied) };
+    }
+    const externalPin = externalPins[i];
+    if (externalPin) {
+      const locality = externalLocality[i];
+      const reason = !matchesSelectedSourceSync(externalPin.lexical, externalPin.metadata, externalPin.canonical)
+        ? 'SOURCE_CHANGED' : locality !== 'local'
+          ? availabilityReason(locality ?? 'unknown') : undefined;
+      if (reason) {
+        const denied = { ...command.candidates[i], status: 'unavailable', reason };
+        return { ...denied, levels: previewLevels(denied) };
+      }
     }
     const pin = atlasPins[i];
     if (pin && row.status === 'ready' && 'sequence' in row && (!validAtlas[i] || !allowedAtlas(pin.lexical, pin.canonical) ||
@@ -1263,4 +1381,128 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
     const recovery = 'reason' in row && previewRecovery(row.reason, command.candidates[i]!, command.mode);
     return { ...row, ...(recovery && { recovery }), levels: previewLevels(row) };
   }) } };
+}
+
+
+/** Compare a bounded set of explicitly requested local audition windows.
+ * Do not enumerate the library, hydrate cloud files or return audition bytes. */
+export async function compareDesktopLibraryAudio(root: string, command: Extract<FlaLibraryOperation, {kind: 'audio-similar'}>,
+  signal: AbortSignal, media: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
+  mayPreview?: (source: string) => boolean): Promise<Extract<FlaLibraryResult, {kind: 'audio-similar'}>> {
+  const canonical = await openLibraryRoot(root);
+  const allowed = (file: string) => !mayPreview || mayPreview(file);
+  async function sample(item: typeof command.reference | typeof command.candidates[number], range: ReferenceMediaRange) {
+    const lexical = path.resolve(root, item.relativePath);
+    if (!allowed(lexical)) return;
+    try {
+      const pin = await resolveLibraryContainedMetadata({ root, relativePath: item.relativePath }, mayPreview);
+      // Explicit comparison is bounded in both source bytes and decoded duration.
+      if (pin.reason || pin.before.size > 64n * 1024n * 1024n || !allowed(pin.source) ||
+          !/\.(mp3|wav)$/iu.test(item.relativePath)) return;
+      const response = await previewDesktopLibrary({ name: 'library.preview', candidates: [{
+        root, relativePath: item.relativePath, expectedSource: item.sourceVersion,
+        verifyAudio: true, auditionRange: range,
+      }] }, undefined, signal, media, undefined, undefined, mayPreview);
+      if (!response.ok) return;
+      const row = LibraryMediaPreview.safeParse((response.data.results as unknown[])[0]);
+      if (!row.success || !row.data.audioBase64 || !row.data.audioSourceVersion || !row.data.previewRange ||
+          !splitSelectedSourceVersion(row.data.audioSourceVersion).digest) return;
+      const features = describeAudioAudition(Buffer.from(row.data.audioBase64, 'base64'));
+      if (!features) return;
+      const sourceVersion = row.data.audioSourceVersion;
+      if (!matchesSelectedSourceSync(lexical, sourceVersion, pin.source) || !allowed(pin.source)) return;
+      return { item: { kind: 'audio' as const, relativePath: item.relativePath, sourceVersion: splitSelectedSourceVersion(sourceVersion).metadata },
+        audioSourceVersion: sourceVersion, range: row.data.previewRange, features, lexical, canonical: pin.source };
+    } catch { signal.throwIfAborted(); return; }
+  }
+  const reference = await sample(command.reference, command.reference.range);
+  if (!reference) throw Error('参考声音当前不可核对（静音、离线、版本变化或超过范围）。');
+  const rows = [];
+  const length = reference.range.endMs - reference.range.startMs;
+  for (const item of command.candidates) {
+    signal.throwIfAborted();
+    const found = await sample(item, { startMs: 0, endMs: length });
+    if (found) rows.push(found);
+  }
+  // After the last decoder, prove the sources are still local and exact.
+  const valid = await Promise.all([reference, ...rows].map(async row => {
+    if (!allowed(row.lexical) || !allowed(row.canonical) ||
+        !matchesSelectedSourceSync(row.lexical, row.audioSourceVersion, row.canonical) ||
+        await queryWindowsFileAvailability(row.canonical, signal) !== 'local') return false;
+    try {
+      signal.throwIfAborted();
+      if (!allowed(row.lexical) || !allowed(row.canonical) ||
+          !matchesSelectedSourceSync(row.lexical, row.audioSourceVersion, row.canonical)) return false;
+      await new HashService().hashFile(row.canonical, signal, row.audioSourceVersion);
+      return allowed(row.lexical) && allowed(row.canonical) &&
+        await queryWindowsFileAvailability(row.canonical, signal) === 'local';
+    } catch { signal.throwIfAborted(); return false; }
+  }));
+  signal.throwIfAborted();
+  function current(row: NonNullable<Awaited<ReturnType<typeof sample>>>) {
+    return allowed(row.lexical) && allowed(row.canonical) && isLibraryDescendant(canonical, row.canonical) &&
+      matchesSelectedSourceSync(row.lexical, row.audioSourceVersion, row.canonical);
+  }
+  if (!valid[0] || !current(reference)) throw Error('参考声音已变化，请重新试听。');
+  const results = rows.flatMap((row, i) => valid[i + 1] && current(row) ? [{
+    item: row.item, audioSourceVersion: row.audioSourceVersion, range: row.range, distance: audioAuditionDistance(reference.features, row.features),
+  }] : []).sort((a,b) => a.distance - b.distance);
+  return { kind: 'audio-similar', results, requested: command.candidates.length, skipped: command.candidates.length - results.length };
+}
+
+/** Bounded content search over current, authorized, ordinary FLA sources only. */
+export async function searchDesktopLibraryMotion(command: Extract<DesktopLibraryCommand, {name:'library.motion'}>,
+  signal: AbortSignal, directoryIndex: typeof inMemoryDirectoryIndex, mayPreview: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  const found = await searchDesktopLibrary({ name: 'library.search', roots: command.roots, extensions: ['fla'],
+    offset: command.offset, limit: command.limit ?? 3 }, signal, directoryIndex);
+  if (!found.ok) return found;
+  const files = found.data.candidates as {root: string; relativePath: string; sourcePath: string; sourceVersion: string; bytes: number}[];
+  const deadline = Date.now() + 8_000;
+  const results: { row: object; lexical: string; canonical: string; version: string }[] = [];
+  let sourcesObserved = 0, sourcesUnknown = 0, rangesUnknown = 0, budgetLimited = false;
+  for (const file of files) {
+    if (signal.aborted || Date.now() >= deadline) { budgetLimited = true; sourcesUnknown++; continue; }
+    if (!mayPreview(file.sourcePath) || file.bytes > 64 * 1024 * 1024) { sourcesUnknown++; continue; }
+    try {
+      const resolved = await resolveLibrarySource({ root: file.root, relativePath: file.relativePath, expectedSource: file.sourceVersion },
+        false, new HashService(), signal, mayPreview);
+      if (resolved.reason || resolved.kind !== 'fla' || Number(resolved.before.size) > 64 * 1024 * 1024) { sourcesUnknown++; continue; }
+      const execution = { shouldContinue: () => !signal.aborted && Date.now() < deadline && mayPreview(resolved.source),
+        yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
+      if (!execution.shouldContinue()) { sourcesUnknown++; continue; }
+      const raw = await readFlaSourceBytes(resolved.source, signal, resolved.sourceVersion);
+      if (!execution.shouldContinue()) { sourcesUnknown++; continue; }
+      const prepared = await prepareFlaStaticSnapshotDisplaySource(raw.bytes, 'catalog', execution);
+      if (!prepared.ok) { sourcesUnknown++; continue; }
+      const observed = await discoverFlaSourceMotionRanges(prepared.source, execution);
+      const local = await queryWindowsFileAvailability(resolved.source, signal);
+      if (!execution.shouldContinue() || local !== 'local' ||
+        !matchesSelectedSourceSync(file.sourcePath, resolved.sourceVersion, resolved.source)) { sourcesUnknown++; continue; }
+      sourcesObserved++;
+      rangesUnknown += observed.unknownRanges;
+      budgetLimited ||= observed.truncated;
+      for (const {query, motion} of observed.rows) {
+        const displacement = Math.hypot(motion.delta.x, motion.delta.y);
+        if (command.direction && motion.direction !== command.direction ||
+          displacement < (command.minDisplacement ?? 0) || displacement > (command.maxDisplacement ?? Infinity) ||
+          motion.speed.mean < (command.minSpeed ?? 0) || motion.speed.mean > (command.maxSpeed ?? Infinity)) continue;
+        const {startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName} = query;
+        if (!occurrenceSymbol || occurrenceSymbol.length > 500 || !sourceLayerName || sourceLayerName.length > 500) { rangesUnknown++; continue; }
+        const identity = 'sourceLibraryItemName' in query ? {libraryItemName: query.sourceLibraryItemName} : {sourceTimelineIndex: query.sourceTimelineIndex};
+        results.push({ lexical: file.sourcePath, canonical: resolved.source, version: resolved.sourceVersion, row: { root: file.root, relativePath: file.relativePath, sourceVersion: file.sourceVersion, sourceDigest: raw.sha256,
+          range: query, motion: {...motion, startPose: 'unknown', endPose: 'unknown', contact: 'unknown'},
+          nextCommand: { name: 'library.inspect', params: { root: file.root, relativePath: file.relativePath, expectedSource: file.sourceVersion,
+            ...identity, frameIndex: startFrameIndex, motionSelection: {digest: raw.sha256, startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName} } } } });
+      }
+    } catch { sourcesUnknown++; }
+  }
+  const localPaths = new Set<string>();
+  for (const canonical of new Set(results.map(entry => entry.canonical))) {
+    if (mayPreview(canonical) && await queryWindowsFileAvailability(canonical, signal).catch(() => 'unknown') === 'local') localPaths.add(canonical);
+  }
+  const candidates = results.filter(entry => !signal.aborted && localPaths.has(entry.canonical) && mayPreview(entry.canonical) &&
+    matchesSelectedSourceSync(entry.lexical, entry.version, entry.canonical)).map(entry => entry.row);
+  return {ok: true, data: { candidates, nextOffset: found.data.nextOffset, coverage: {
+    sourcesObserved, sourcesUnknown, rangesUnknown, budgetLimited, complete: false,
+    scope: 'ordinary-local-fla-authored-spans', unknown: ['startPose','endPose','contact','loop','sound','untested-spans'] } }};
 }

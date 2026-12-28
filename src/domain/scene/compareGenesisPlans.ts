@@ -33,7 +33,7 @@ function buildGenesisPlanBlock(plan: ScriptPerformancePlan, base: Project, block
     const image = assetId ? candidate?.assets.find(row => row.id === assetId && row.kind === 'image') : undefined;
     const usable = match.candidates.filter(row => row.usable);
     // A retained layer may need a different selection, but it is not a missing part.
-    const alternatives: Slot['alternatives'] = match.queryName && unresolved && !layer ? {
+    const alternatives: Slot['alternatives'] = scene.included && match.queryName && unresolved && !layer ? {
       basis: 'registered-candidates', message, candidateCount: usable.length,
       candidates: usable.slice(0, 6).map(row => ({ name: row.name, ref: row.ref })),
       options: [
@@ -45,7 +45,9 @@ function buildGenesisPlanBlock(plan: ScriptPerformancePlan, base: Project, block
           work: '制作或获取缺件，登记来源并复查尺寸、布置及动作', risk: '未到件前该槽位未解决，补件工时与画面质量未知' },
       ],
     } : undefined;
-    return { kind, index, name: match.queryName, selectedName, status, basis, selected: ref, actualName, actualAppearanceName, placed, unresolved, message,
+    const workState: Slot['workState'] = !scene.included ? 'not-applicable' : unresolved ? layer?.locked ? 'locked' :
+      !layer && status === 'missing' ? 'missing' : 'unverified' : placed ? 'placed' : 'intentionally-empty';
+    return { kind, index, name: match.queryName, selectedName, status, basis, selected: ref, actualName, actualAppearanceName, placed, unresolved, message, workState,
       provisional, layerId: layer?.id ?? null, ...(alternatives && { alternatives }),
       layout: layer ? { x: layer.x, y: layer.y, scaleX: layer.scaleX, scaleY: layer.scaleY,
         rotationDeg: layer.rotationDeg, flipX: layer.flipX, zIndex: layer.zIndex } : null,
@@ -107,6 +109,31 @@ function buildGenesisPlanBlock(plan: ScriptPerformancePlan, base: Project, block
       if (index !== undefined) propFacts.get(index)?.actions.add(row.actionLabel);
     }
   }
+  // Observed outstanding obligations from this exact retained plan; a line
+  // is a review/repair item, never an estimate of work hours or a promise
+  // that one edit resolves it. The original global cost stays unknown.
+  const steps: NonNullable<Side['workEvidence']>['steps'] = [];
+  if (scene.included) {
+    for (const material of side.slots) if (material.unresolved) steps.push({
+      kind: material.workState === 'locked' ? 'locked' : 'material',
+      subject: material.kind + ' ' + (material.index + 1) + ' · ' + (material.name ?? '未登记'),
+      evidence: material.message ?? (material.workState === 'missing' ? '缺少实际布置原件' : '拟选与实际布置尚未核实'),
+    });
+    for (const issue of side.parseIssues) steps.push({ kind: 'parse', subject: issue.code, evidence: issue.message });
+    for (const issue of side.sceneIssues) {
+      const covered = side.slots.some(row => row.unresolved && row.kind === issue.scope &&
+        (row.kind === 'background' || row.index === issue.itemIndex) && row.message?.includes(issue.message));
+      if (!covered) steps.push({ kind: 'scene', subject: issue.scope, evidence: issue.message });
+    }
+    for (const issue of side.dialogueIssues) steps.push({ kind: 'dialogue', subject: '台词 ' + issue.ordinal, evidence: issue.issueCode ?? issue.status });
+    for (const issue of side.performanceIssues) steps.push({ kind: 'performance', subject: issue.action ?? '未识别动作', evidence: issue.issueCode ?? issue.status });
+    for (const overlap of trial?.overlaps ?? []) steps.push({ kind: 'overlap',
+      subject: overlap.foreground + ' / ' + overlap.behind, evidence: '开场轮廓相交，复查实际遮挡' });
+    if (!trial || trial.geometryIncomplete) steps.push({ kind: 'geometry', subject: '开场试摆',
+      evidence: '没有完整几何证据，不能据此推算适配步骤或工时' });
+  }
+  side.workEvidence = { basis: 'retained-plan', steps: steps.slice(0, 64), omitted: Math.max(0, steps.length - 64),
+    elapsed: 'unknown', totalWork: 'unknown' };
   return { side, propFacts };
 }
 
@@ -162,10 +189,39 @@ function comparePropWork(current: ComparisonBlock, other: ComparisonBlock) {
   }
 }
 
+/** Non-prop gaps use the same exact declared slot in a matching template
+ * context. A placed counterpart is a trial reference only, not an approval
+ * to borrow source or change the script's role. */
+function compareNonPropWork(current: ComparisonBlock, other: ComparisonBlock) {
+  for (const slot of current.side.slots) {
+    if (slot.kind === 'prop' || !slot.alternatives) continue;
+    const peer = current.side.templateId === other.side.templateId && other.side.slots.find(row =>
+      row.kind === slot.kind && row.index === slot.index && row.name === slot.name && row.placed && !!row.actualName);
+    const donor = peer || undefined;
+    const basis = donor ? '另一方案实际布置「' + donor.actualName + '」' +
+      (donor.provisional ? '（临时候选）' : '（来源及权限仍须核对）') :
+      '另一方案未证明有同一槽位的已布置候选；不得将缺件视作已经解决';
+    const sourceSize = donor?.sourceSize ? '登记原图 ' + donor.sourceSize.width + '×' + donor.sourceSize.height : '登记原图尺寸未知';
+    const layout = donor?.layout ? '另一方案位置 ' + donor.layout.x + ', ' + donor.layout.y +
+      '；' + (donor.layout.flipX ? '已翻转' : '未翻转') : '位置与朝向待核对';
+    const role = slot.kind === 'cast' ? '核对角色身份、造型、朝向及动作依赖' : '核对布景位置、景深与剧情所需空间';
+    const risk = '不得删减「' + slot.name + '」所需剧情信息；是否适配、实际像素及连续表演未知';
+    slot.alternatives.options = [
+      { kind: 'borrow', basis, work: sourceSize + '；' + layout + '；' + role + '；同机位复查', risk },
+      { kind: 'adapt', basis, work: '核对可编辑及授权来源；以独立副本检查隐藏部件与可组合外形，' + role + '，不覆盖原素材', risk },
+      { kind: 'stage', basis, work: slot.kind === 'cast' ? '仅在身份仍成立时比较摆姿、换角和构图；重新验证动作及视线' :
+        '比较获准借用布景、镜头构图与分层组合；重新核对空间和角色落点', risk },
+      { kind: 'supply', basis: '「' + slot.name + '」尚未满足', work: '制作或取得获准新件，再登记来源和尺寸；' + role, risk },
+    ];
+  }
+}
+
 export function compareGenesisPlans(first: ScriptPerformancePlan, second: ScriptPerformancePlan, base: Project, blockIndex: number) {
   const a = buildGenesisPlanBlock(first, base, blockIndex), b = buildGenesisPlanBlock(second, base, blockIndex);
   if (!a || !b) return;
   comparePropWork(a, b);
   comparePropWork(b, a);
+  compareNonPropWork(a, b);
+  compareNonPropWork(b, a);
   return { a: a.side, b: b.side };
 }

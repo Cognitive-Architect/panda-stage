@@ -1,4 +1,6 @@
 import { castingChoiceAssets, castingGridAlternatives, castingSkinChoiceAssets } from '../../shared/rehearsal-casting-grid';
+import { planGenesisVisual } from '../../domain/services/GenesisVisualService';
+import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareObservedAssetReplacement } from './desktopAutomationAssetReplacement';
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
@@ -324,6 +326,43 @@ function gridStep(axis: Exclude<Grid['axes'][number], { kind: 'casting-role' }>,
     case 'artwork-source': return { ...shot, name: 'shot.artwork-return',
       input: { originalAssetId: axis.originalAssetId, replacementAssetId: axis.values[index]!, targets: [{ layerId: axis.layerId }] } };
   }
+}
+
+/** Only an explicitly declared background axis may invoke the existing
+ * ordinary visual-source planner. Generic artwork return still rejects a
+ * background and the batch retains the same exact before/after byte bindings. */
+function gridSceneBackground(grid: Grid | undefined, operation: Variant['operations'][number]) {
+  if (operation.name !== 'shot.artwork-return' || operation.input.targets?.length !== 1 ||
+      operation.input.targets[0]?.partId || operation.input.calibration || operation.input.comicChoice) return;
+  const { originalAssetId, replacementAssetId } = operation.input, layerId = operation.input.targets[0]!.layerId;
+  const axis = grid?.axes.find(row => row.kind === 'artwork-source' && row.sceneBackground &&
+    row.shotId === operation.shotId && row.layerId === layerId && row.originalAssetId === originalAssetId &&
+    row.values.includes(replacementAssetId));
+  if (axis?.kind === 'artwork-source') return { axis, replacementAssetId };
+}
+function applyGridSceneBackground(project: Project, selected: NonNullable<ReturnType<typeof gridSceneBackground>>) {
+  const { axis, replacementAssetId } = selected;
+  const shot = project.shots.find(row => row.id === axis.shotId);
+  const layer = shot?.layers.find(row => row.id === axis.layerId);
+  const original = project.assets.find(row => row.id === axis.originalAssetId);
+  const replacement = project.assets.find(row => row.id === replacementAssetId);
+  if (!shot || artworkReturnShotBlock(project, shot) || shot.backgroundLayerId !== axis.layerId ||
+      !layer || layer.locked || layer.source.kind !== 'asset' || layer.source.assetId !== axis.originalAssetId ||
+      layer.source.artworkRegistration || layer.visualPlaceholder || layer.localProp || layer.pinWarp || layer.compositionCrop ||
+      layer.parentLayerId || layer.parentAttachment || layer.parentSpaceOffset || layer.parentKeys?.length ||
+      layer.shotMotion || layer.proceduralMotion?.length || layer.visualEffects || layer.effectStack?.length ||
+      layer.maskTargets?.length || layer.particleEmitter || layer.adjustment || layer.contactMarks?.length ||
+      layer.contactPasses?.length || shot.layers.some(row => row.parentLayerId === layer.id ||
+        row.parentKeys?.some(key => key.parentLayerId === layer.id) || row.maskTargets?.includes(layer.id)) ||
+      shot.timelineEvents.some(event => event.layerId === layer.id) || shot.effectCues?.some(cue=>cue.layerIds.includes(layer.id)) ||
+      original?.kind !== 'image' || replacement?.kind !== 'image' || replacement.usage !== 'background' ||
+      !original.sha256 || !replacement.sha256 || original.sha256 === replacement.sha256 ||
+      original.width !== replacement.width || original.height !== replacement.height ||
+      readImageSourceEvidence(project, replacement.id, 'project-use').status === 'restricted')
+    throw Error('布景轴仅接受未锁定的独立普通背景、用途已登记的同尺寸画稿；保留复杂登记、受限画稿和原场景。');
+  editorProjectStore.assertAssetNotDeleting(original.id);
+  editorProjectStore.assertAssetNotDeleting(replacement.id);
+  return planGenesisVisual(project, { kind: 'replace', shotId: shot.id, layerId: layer.id, assetId: replacement.id }).project;
 }
 
 function gridSkinAssignment(grid: Grid | undefined, operation: Variant['operations'][number]) {
@@ -1039,7 +1078,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const skin = gridSkinAssignment(set.batch?.grid, operation);
         if (skin && castingSkinChoiceAssets(next, skin.axis, skin.skinId).unavailable)
           throw Error('当前角色、具名造型或保护的换肤事件不适合整段换装。');
-        const updated = operation.name === 'character.part.instance.edit' && operation.edit.kind === 'attachment-key' &&
+        const sceneBackground = gridSceneBackground(set.batch?.grid, operation);
+        const updated = sceneBackground ? applyGridSceneBackground(next, sceneBackground) : operation.name === 'character.part.instance.edit' && operation.edit.kind === 'attachment-key' &&
           operation.edit.mode === 'source' && operation.edit.assemblyRepair
           ? applyDesktopCharacterEdit(next, operation, id => editorProjectStore.assertAssetNotDeleting(id), true).project
           : editor.edit(next, operation);

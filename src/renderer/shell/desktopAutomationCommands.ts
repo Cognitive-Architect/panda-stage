@@ -64,7 +64,7 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
   sequencesReferencingShot, switchEditorialSequence, planEditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
-import { editArsenalNote } from '../../domain/services/ArsenalNotes';
+import { editArsenalNote, linkedReworkNotes, recordLinkedRework } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { backupDirectorPreference, editDirectorPreference, saveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
@@ -2334,14 +2334,19 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
           : undefined,
       });
       const { project: candidate, ...receipt } = plan;
+      const linkedNote = command.repairNoteId && plan.status === 'ready' && linkedReworkNotes(current.project, plan).find(note => note.id === command.repairNoteId);
+      if (command.repairNoteId && plan.status === 'ready' && !linkedNote)
+        return fail('INVALID_REQUEST', '请选中同镜头、同图层、同时点的修复场记。');
       if (command.name === 'review.rework.apply') {
         if (plan.status !== 'ready') {
           return fail('COMMAND_FAILED', plan.conflicts[0]?.message ?? '批注返工存在冲突，未写入工程。');
         }
+        const retained = linkedNote ? recordLinkedRework(current.project, plan, linkedNote.id, 'agent') : undefined;
         if (candidate !== current.project) {
-          editorProjectStore.editProject(() => candidate, '按批注采纳局部改时');
+          editorProjectStore.editProject(() => retained?.project ?? candidate, '按批注采纳局部改时');
         }
-        return outcome(current.revision, { command: command.name, ...receipt, changed: candidate !== current.project });
+        return outcome(current.revision, { command: command.name, ...receipt, changed: candidate !== current.project,
+          ...(retained && { repairNoteId: linkedNote && linkedNote.id, repairAttemptId: retained.attempt.id, pictureEvidence: 'locator-only' }) });
       }
       const fullProject = plan.adjacentContext.fullProjectPreview;
       const previewed = command.previewInEditor && plan.status === 'ready'
@@ -2351,6 +2356,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         })
         : undefined;
       return outcome(current.revision, { command: command.name, ...receipt, wouldChange: candidate !== current.project,
+        ...(linkedNote && { repairNoteId: linkedNote.id, repairRecording: 'on-adoption' }),
         ...(previewed !== undefined ? { previewed } : {}) });
     }
     if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {

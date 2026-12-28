@@ -50,6 +50,9 @@ import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
 import {
   checkSavedFlaImageAsset,
+  pinSavedFlaImageAsset,
+  savedFlaImagePinsStillCurrent,
+  savedFlaImagePinsAreLocal,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
   flaTargetName,
@@ -258,6 +261,48 @@ export class FlaStaticSnapshotCommitService {
     }
 
     const sha256 = this.hashService.hashBytes(Buffer.from(bytes)).hex;
+    const reserved = request.placement?.requestedLayerId;
+    const placementSource = { sourceSha256: confirmed.source.originalSourceSha256 ?? confirmed.source.sha256,
+      renderTargetId: request.target.renderTargetId, selectedFrameIndex: request.target.selectedFrameIndex ?? 0, previewSha256: sha256 };
+    if (reserved) {
+      const shotId = request.placement!.shotId;
+      const layer = current.project.shots.find(row => row.id === shotId)?.layers.find(row => row.id === reserved);
+      if (layer) {
+        const savedLayer = transaction.existingDocument.project.shots.find(row => row.id === shotId)?.layers.find(row => row.id === reserved);
+        const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
+        const asset = current.project.assets.find(row => row.id === assetId);
+        // Historical placements used asset provenance, while new reserved placements also pin the exact source even if the raster asset was deduplicated.
+        const proof = layer.source.kind === 'asset' && (layer.source.flaSnapshotPlacement ?? (asset?.kind === 'image' ? asset.flaSnapshot : undefined));
+        const savedAsset = transaction.existingDocument.project.assets.find(row => row.id === assetId);
+        const savedProof = savedLayer?.source.kind === 'asset' && (savedLayer.source.flaSnapshotPlacement ?? (savedAsset?.kind === 'image' ? savedAsset.flaSnapshot : undefined));
+        const matches = (value: typeof proof) => value && value.sourceSha256 === placementSource.sourceSha256 &&
+          value.renderTargetId === placementSource.renderTargetId && value.selectedFrameIndex === placementSource.selectedFrameIndex &&
+          value.previewSha256 === placementSource.previewSha256;
+        if (JSON.stringify(transaction.existingDocument.project) !== JSON.stringify(current.project) ||
+            !asset || asset.kind !== 'image' || asset.sha256 !== sha256 ||
+            !matches(proof) || !matches(savedProof) ||
+            savedLayer?.source.kind !== 'asset' || savedLayer.source.assetId !== asset.id) {
+          return this.failure('IMPORT_COLLISION', transaction.projectRoot, 'The reserved Layer exists but its saved snapshot identity cannot be verified. Check the original placement; no write was made.');
+        }
+        const pin = await pinSavedFlaImageAsset(transaction.projectRoot, transaction.existingDocument.project,
+          { assetId: asset.id, sha256, relativePath: asset.relativePath }, this.hashService);
+        const local = pin && await savedFlaImagePinsAreLocal([pin]);
+        this.assertCurrentRevision(transaction.projectRoot, request.project, request.baseRevision);
+        if (!pin || !local || !savedFlaImagePinsStillCurrent([pin])) return this.failure('IMPORT_COLLISION', transaction.projectRoot,
+          'The saved snapshot bytes cannot be verified. No write was made.');
+        this.previewStore.releasePreview(request.confirmedPreviewRequestId);
+        return FlaStaticSnapshotCommitResponseSchema.parse({
+          ok: true, status: 'completed', project: current.project, baseRevision: current.revision, savedRevision: current.revision,
+          projectChanged: false, placement: { shotId, layerId: reserved },
+          result: { assetId: asset.id, sourceName: flaTargetName(request.target), width: asset.width, height: asset.height,
+            status: 'duplicate', sha256, asset, duplicateOfAssetId: asset.id, targetFileName: path.basename(asset.relativePath),
+            renamed: false, message: 'Recovered the exact saved snapshot placement.' },
+        });
+      }
+      if (request.placement?.recoverOnly) {
+        return this.failure('IMPORT_COLLISION', transaction.projectRoot, 'The reserved Layer is absent; the earlier placement may have been undone. Check the saved Project before choosing a new placement.');
+      }
+    }
     const occupiedNames = collectFlaAssetFileNameIndex(current.project);
     const existing = findMatchingFlaSnapshotAsset(current.project,
       confirmed.source.originalSourceSha256 ?? confirmed.source.sha256, request.target, sha256)
@@ -355,7 +400,7 @@ export class FlaStaticSnapshotCommitService {
       updatedAt: this.now().toISOString(),
     }) : current.project;
     const placed = request.placement && placeLayerWithOptions(imported, request.placement.shotId,
-      { kind: 'image', assetId: asset.id }, fitImportedLayer(imported, validatedPng, request.placement), id => {
+      { kind: 'image', assetId: asset.id, ...(reserved ? { snapshotPlacement: placementSource } : {}) }, fitImportedLayer(imported, validatedPng, request.placement), id => {
         if (id !== asset.id) throw Error('The selected snapshot is not available.');
       }, undefined, request.placement.requestedLayerId);
     const nextProject = placed?.project ?? imported;

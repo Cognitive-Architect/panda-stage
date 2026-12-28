@@ -7,7 +7,7 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
 import { buildProject } from './domain/testProject';
 
-it('keeps earlier pictures and their model identity when a continuation uses changed weights', async () => {
+it.each(['model', 'provider'] as const)('keeps earlier pictures when a continuation changes the %s', async changed => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const oldVersion = 'a'.repeat(64), newVersion = 'b'.repeat(64);
   const old = { relativePath: 'first.png', sourceVersion: 'v1', score: 0.5, related: [] };
@@ -17,7 +17,9 @@ it('keeps earlier pictures and their model identity when a continuation uses cha
     const op = request.operation;
     if (op.kind === 'visual') return { status: 'fla-symbols', result: {
       kind: 'pictures', method: 'chinese-clip-vit-b-16', scanned: 1, skipped: 0,
-      modelVersion: op.fileOffset ? newVersion : oldVersion,
+      modelVersion: op.fileOffset && changed === 'model' ? newVersion : oldVersion,
+      execution: { requestedDevice: 'gpu-preferred', configuredProvider: op.fileOffset && changed === 'provider' ? 'cpu' : 'dml', physicalDeviceVerified: false, gpuFallback: false },
+      elapsedMs: 112, reusedFiles: 1,
       next: op.fileOffset ? null : 1, items: [op.fileOffset ? more : old],
     } };
     return { status: 'fla-symbols', result: { kind: 'page', items: [], next: null, scanned: 0, skipped: 0 } };
@@ -37,6 +39,8 @@ it('keeps earlier pictures and their model identity when a continuation uses cha
     await act(async () => button('浏览图片')!.click());
     expect(button('first.png')).toBeTruthy();
     expect(host.querySelector('[aria-label="图片结果"] .arsenal-method')?.getAttribute('title')).toContain(oldVersion);
+    expect(host.querySelector('[aria-label="图片结果"] .arsenal-method')?.textContent).toContain('实际显卡未核对');
+    expect(host.querySelector('[aria-label="图片结果"] .arsenal-method')?.textContent).toContain('本批 112 ms');
     await act(async () => button('继续查找')!.click());
     expect(button('first.png')).toBeTruthy();
     expect(button('next.png')).toBeUndefined();

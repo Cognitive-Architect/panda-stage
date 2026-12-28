@@ -13,11 +13,20 @@ it('lists only the registered hidden PNG and requires explicit inferred provenan
   if (original?.kind !== 'image') throw Error('fixture');
   const a = { ...original, sha256: 'a'.repeat(64), mimeType: 'image/png' };
   const donor = { ...a, id: crypto.randomUUID(), name: '隐藏原件', sha256: 'b'.repeat(64) };
-  const head = { ...base, assets: [...base.assets.filter(row => row.id !== a.id), a, donor] };
+  const other = {...a,id:crypto.randomUUID(),name:'源画格二',sha256:'c'.repeat(64)};
+  const animationId=crypto.randomUUID(),animationSha256='d'.repeat(64),width=a.width,height=a.height;
+  const head = { ...base, assets: [...base.assets.filter(row => row.id !== a.id), a, donor, other],
+    animations:[...base.animations,{id:animationId,name:'序列原画',source:{frameNames:['a.png','b.png'],basename:'frames',sha256:animationSha256,
+      renderTargetId:'frames',targetKind:'image-sequence' as const,targetName:'frames',startFrameIndex:0,endFrameIndex:1,
+      sourceFps:10,canvas:{width,height},anchor:{x:0,y:0},documentCanvas:{width,height}},durationMs:200,
+      frames:[donor,other].map((asset,i)=>({ordinal:i,sourceFrameIndex:i,assetId:asset.id,sha256:asset.sha256,
+        sourceViewport:{x:0,y:0,width,height},offset:{x:0,y:0},startMs:i*100,durationMs:100,createdBySequenceImport:true}))}] };
   const service = new LayerService();
   const placed = service.createFromAsset(head, IDS.shot, { type: 'asset-image', version: 2, assetId: a.id, position: { x: 500, y: 400 } });
   const hidden = service.createFromAsset(placed.project, IDS.shot, { type: 'asset-image', version: 2, assetId: donor.id, position: { x: 500, y: 400 } });
-  const project = service.updateLayerAppearance(hidden.project, IDS.shot, hidden.layer.id, { visible: false });
+  const hiddenProject = service.updateLayerAppearance(hidden.project, IDS.shot, hidden.layer.id, { visible: false });
+  const sequence=service.createFromAnimation(hiddenProject,IDS.shot,{animationId,position:{x:500,y:400},startTimeMs:0});
+  const project=service.updateLayerAppearance(sequence.project,IDS.shot,sequence.layer.id,{visible:false});
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
   const preview = vi.fn();
@@ -40,6 +49,11 @@ it('lists only the registered hidden PNG and requires explicit inferred provenan
     await act(async () => button('预演独立缺口补片').click());
     expect(GenesisVisualEditSchema.parse(preview.mock.calls.at(-1)?.[0])).toMatchObject({ kind: 'gap-patch',
       fill: { kind: 'registered-hidden', layerId: hidden.layer.id, sourceSha256: donor.sha256 } });
+    await act(async()=>{select('登记序列源画格').value=select('登记序列源画格').options[2]!.value;select('登记序列源画格').dispatchEvent(new Event('change',{bubbles:true}));});
+    await act(async()=>{select('补片依据').value='registered-frame';select('补片依据').dispatchEvent(new Event('change',{bubbles:true}));});
+    await act(async()=>button('预演独立缺口补片').click());
+    expect(GenesisVisualEditSchema.parse(preview.mock.calls.at(-1)?.[0])).toMatchObject({kind:'gap-patch',
+      fill:{kind:'registered-frame',layerId:sequence.layer.id,animationId,animationSha256,sourceFrameIndex:1,sourceSha256:other.sha256}});
     await act(async () => { select('补片依据').value = 'inferred-color'; select('补片依据').dispatchEvent(new Event('change', { bubbles: true })); });
     expect(button('预演独立缺口补片').disabled).toBe(true);
     await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());

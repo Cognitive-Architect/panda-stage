@@ -49,6 +49,7 @@
 
 import path from 'node:path';
 import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
+import { LayerService } from '../../domain/services/LayerService';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { randomUUID } from 'node:crypto';
 import {
@@ -62,6 +63,7 @@ import {
 } from '../../shared/fla-frame-sequence-api';
 import {
   AnimationDefinitionSchema,
+  isFlaGraphicDefinition,
   ImageAssetSchema,
   ProjectSchema,
   type AnimationDefinition,
@@ -78,6 +80,10 @@ import {
   allocateUniqueAnimationName,
   reconcileExplicitFlaShotEdit,
   checkSavedFlaImageAsset,
+  pinSavedFlaImageAsset,
+  savedFlaImagePinsStillCurrent,
+  savedFlaImagePinsAreLocal,
+  type FlaSavedImagePin,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
   flaTargetName,
@@ -337,6 +343,58 @@ export class FlaFrameSequenceCommitService {
       if (!shot || startTimeMs > shot.durationMs || request.placement.timelineInsert && startTimeMs >= shot.durationMs) {
         return this.failure('INVALID_REQUEST', transaction.projectRoot, 'Choose a valid shot and time for this animation.');
       }
+      const { requestedLayerId: reserved, recoverOnly } = request.placement;
+      if (reserved) {
+        const layer = shot.layers.find(row => row.id === reserved);
+        if (layer) {
+          const sourceId = layer.source.kind === 'animation' ? layer.source.animationId : undefined;
+          const animation = current.project.animations.find(row => row.id === sourceId);
+          const saved = transaction.existingDocument.project;
+          const savedLayer = saved.shots.find(row => row.id === shotId)?.layers.find(row => row.id === reserved);
+          const savedAnimation = saved.animations.find(row => row.id === sourceId);
+          if (JSON.stringify(saved) !== JSON.stringify(current.project) ||
+              !animation || !savedAnimation || isFlaGraphicDefinition(animation) || savedLayer?.source.kind !== 'animation' || savedLayer.source.animationId !== sourceId ||
+              animation.source.sha256 !== (animationContext.originalSourceSha256 ?? animationContext.source.sha256) ||
+              animation.source.renderTargetId !== request.range.renderTargetId ||
+              animation.source.startFrameIndex !== request.range.startFrameIndex || animation.source.endFrameIndex !== request.range.endFrameIndex ||
+              animation.frames.length !== confirmed.length || JSON.stringify(savedAnimation.source) !== JSON.stringify(animation.source) ||
+              JSON.stringify(savedAnimation.frames) !== JSON.stringify(animation.frames)) {
+            return this.failure('IMPORT_COLLISION', transaction.projectRoot, 'The saved animation placement does not match the reserved source/range. No write was made.');
+          }
+          const items: FlaFrameSequenceCommitItem[] = [];
+          const pins = new Map<string, FlaSavedImagePin>();
+          for (let index = 0; index < confirmed.length; index++) {
+            const pinned = confirmed[index]!;
+            const frame = animation.frames[index]!;
+            const asset = saved.assets.find(a => a.id === frame.assetId);
+            if (!asset || asset.kind !== 'image' || frame.sourceFrameIndex !== pinned.frameIndex ||
+                frame.sha256 !== pinned.sha256 || asset.sha256 !== pinned.sha256 || asset.width !== pinned.width || asset.height !== pinned.height) {
+              return this.failure('IMPORT_COLLISION', transaction.projectRoot, 'A saved animation frame cannot be verified. No write was made.');
+            }
+            if (!pins.has(asset.id)) {
+              const pin = await pinSavedFlaImageAsset(transaction.projectRoot, saved, { assetId: asset.id, sha256: pinned.sha256 }, this.hashService);
+              if (!pin) return this.failure('IMPORT_COLLISION', transaction.projectRoot, 'A saved animation frame cannot be verified. No write was made.');
+              pins.set(asset.id, pin);
+            }
+            items.push({ frameIndex: pinned.frameIndex, sequenceOrdinal: index, assetId: asset.id, sourceName: asset.name,
+              width: asset.width, height: asset.height, sha256: pinned.sha256, status: 'duplicate', asset, duplicateOfAssetId: asset.id,
+              targetFileName: path.basename(asset.relativePath), renamed: false });
+          }
+          const selectedPins = [...pins.values()];
+          const local = await savedFlaImagePinsAreLocal(selectedPins);
+          this.assertCurrentRevision(transaction.projectRoot, request.project, request.baseRevision);
+          if (!local || !savedFlaImagePinsStillCurrent(selectedPins)) return this.failure('IMPORT_COLLISION', transaction.projectRoot,
+            'Saved animation bytes changed during recovery. No write was made.');
+          this.sequenceStore.releaseSequence(request.confirmedSequenceRequestId);
+          return FlaFrameSequenceCommitResponseSchema.parse({ ok: true, status: 'completed', project: current.project,
+            baseRevision: current.revision, savedRevision: current.revision, projectChanged: false,
+            placement: { shotId, layerId: reserved }, result: { items, summary: { requestedFrameCount: items.length,
+              importedCount: 0, duplicateCount: items.length, renamedCount: 0, netNewImageAssetCount: 0 } } });
+        }
+        if (recoverOnly || !new LayerService().isLayerIdAvailable(current.project, reserved)) {
+          return this.failure('IMPORT_COLLISION', transaction.projectRoot, 'The reserved Layer cannot be verified in this Shot. Check the saved Project; no write was made.');
+        }
+      }
       assertShotEditable(current.project, shotId);
     }
 
@@ -549,7 +607,7 @@ export class FlaFrameSequenceCommitService {
     const placed = request.placement && animation && placeLayerWithOptions(nextProject, request.placement.shotId,
       { kind: 'animation', animationId: animation.id, startTimeMs: request.placement.startTimeMs ?? 0 },
       fitImportedLayer(nextProject, animation.source.canvas, request.placement),
-      () => { throw Error('Expected an animation, not a single image.'); });
+      () => { throw Error('Expected an animation, not a single image.'); }, undefined, request.placement.requestedLayerId);
     if (placed) nextProject = request.placement?.timelineInsert
       ? reconcileExplicitFlaShotEdit(current.project, placed.project) : placed.project;
     // An all-duplicate PNG animation still changes the formal Project by

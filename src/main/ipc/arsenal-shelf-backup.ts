@@ -12,11 +12,11 @@ import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import { createTransferActorPlan, ShelfNotice, type ShelfRecord, type ShelfRecords, type TransferActorPlan } from './arsenal-shelf-records';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import type { ShelfTransferAuthorization } from './arsenal-shelf-transfer';
-import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
+import { MAX_PORTABLE_KNOWLEDGE_RECORDS, PortableKnowledgeSchema, dossierChainManifest, dossierChainSelection, portableKnowledgeBudget, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
 
 const Header = z.strictObject({
   format: z.enum(['panda-arsenal-shelf-v1', 'panda-arsenal-shelf-v2']), count: z.int().nonnegative(),
-  filters: z.array(ArsenalFilterSchema.omit({ id: true })), knowledgeCount: z.int().nonnegative().optional(),
+  filters: z.array(ArsenalFilterSchema.omit({ id: true })), knowledgeCount: z.int().nonnegative().optional(), dossierChains: z.array(z.hash('sha256')).max(MAX_PORTABLE_KNOWLEDGE_RECORDS).optional(),
 });
 const HistorySchema = z.strictObject({ entries: z.array(ArsenalActorCorrectionSchema).max(16), omitted: z.int().nonnegative() });
 const RecordSchema = z.strictObject({
@@ -32,6 +32,23 @@ export function sample(report: ArsenalTransferReport, card: ArsenalCard, index: 
   report.samples.push({ id: card.id, name, relativePath, frameIndex: card.frameIndex });
 }
 
+// Build the receiver's preview from the checksummed rows restore will use.
+export function readBundleShelf(bytes: Buffer) {
+  const lines = bytes.toString('utf8').trimEnd().split('\n');
+  const header = Header.parse(JSON.parse(lines.shift()!));
+  if (header.filters.length || lines.length > MAX_PORTABLE_KNOWLEDGE_RECORDS) throw new ShelfNotice('完整包不能包含私人筛选。');
+  const items: ShelfRecord[] = [], knowledge: PortableKnowledge[] = [];
+  for (const line of lines) {
+    const row = checkedRecord(JSON.parse(line));
+    if ('knowledge' in row) knowledge.push(PortableKnowledgeSchema.parse(row.knowledge));
+    else items.push(parseRecord(row, true));
+  }
+  if (header.count !== items.length || (header.knowledgeCount ?? 0) !== knowledge.length ||
+      JSON.stringify(header.dossierChains ?? []) !== JSON.stringify(dossierChainManifest(knowledge)))
+    throw new ShelfNotice('交接包记录与清单不符。');
+  return { items, knowledge };
+}
+
 function checkFile(file: string) {
   if (!path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.arsenal')
     throw new ShelfNotice('请选择 .arsenal 选集文件。');
@@ -42,13 +59,30 @@ function checkFile(file: string) {
 // saved-card identity guard, not from the original FLA or cache.
 const headerLine = (records: ShelfRecords, knowledge: readonly PortableKnowledge[]) =>
   JSON.stringify({ format: knowledge.length || records.items.some(item => item.history) ? 'panda-arsenal-shelf-v2' : 'panda-arsenal-shelf-v1', count: records.items.length, filters: records.filters,
-    ...(knowledge.length ? { knowledgeCount: knowledge.length } : {}) }) + '\n';
+    ...(knowledge.length ? { knowledgeCount: knowledge.length, dossierChains: dossierChainManifest(knowledge) } : {}) }) + '\n';
 const knowledgeLine = (record: PortableKnowledge) => appendCheck({ knowledge: record });
 function recordLine(item: ShelfRecord): string | undefined {
   const image = item.cover();
   if (!image) return undefined;
   const record = { card: item.card, digest: item.digest, cover: Buffer.from(image).toString('base64'), ...(item.history ? { history: item.history } : {}) };
   return appendCheck(record);
+}
+// The combined folder uses the same checksummed rows as a normal restore.
+export function bundleShelfBytes(records: ShelfRecords, knowledge: PortableKnowledge[]) {
+  const lines = [headerLine(records, knowledge)];
+  const budget = portableKnowledgeBudget();
+  for (const item of records.items) {
+    const line = recordLine(item);
+    if (!line) throw new ShelfNotice('所选卡片已变化，请重新核对。');
+    budget(line);
+    lines.push(line);
+  }
+  for (const row of knowledge) {
+    const line = knowledgeLine(row);
+    budget(line);
+    lines.push(line);
+  }
+  return Buffer.from(lines.join(''));
 }
 export function shelfSnapshotVersion(records: ShelfRecords, signal: AbortSignal, knowledge: readonly PortableKnowledge[] = []): string {
   signal.throwIfAborted();
@@ -65,7 +99,8 @@ export function shelfSnapshotVersion(records: ShelfRecords, signal: AbortSignal,
 // A line holds one independent choice and its small PNG. A partial write
 // leaves every preceding complete record readable. No database or source paths.
 export async function backupShelf(records: ShelfRecords, knowledge: readonly PortableKnowledge[], action: Extract<ArsenalTransfer, { type: 'backup' }>,
-  report: ArsenalTransferReport, signal: AbortSignal, authorize?: ShelfTransferAuthorization): Promise<ArsenalTransferReport> {
+  report: ArsenalTransferReport, signal: AbortSignal, authorize?: ShelfTransferAuthorization, assertStore?: () => void): Promise<ArsenalTransferReport> {
+  assertStore?.();
   checkFile(action.file);
   authorize?.(action.file);
   // Resolve only the containing directory of a new backup; the exclusive
@@ -73,7 +108,7 @@ export async function backupShelf(records: ShelfRecords, knowledge: readonly Por
   const parent = authorize ? await realpath(path.dirname(action.file)) : undefined;
   const outputPath = parent ? path.join(parent, path.basename(action.file)) : action.file;
   const check = () => {
-    signal.throwIfAborted(); authorize?.(action.file); authorize?.(outputPath);
+    signal.throwIfAborted(); assertStore?.(); authorize?.(action.file); authorize?.(outputPath);
     if (parent && realpathSync.native(path.dirname(action.file)) !== parent)
       throw new ShelfNotice('保存位置已变化，停止备份；已完成记录可保留。');
   };
@@ -118,7 +153,7 @@ export async function backupShelf(records: ShelfRecords, knowledge: readonly Por
       check();
       await write(knowledgeLine(record));
       if (report.knowledge) {
-        report.knowledge[record.kind]++;
+        report.knowledge[record.kind] = (report.knowledge[record.kind] ?? 0) + 1;
         if (output) report.knowledge.added++;
       }
     }
@@ -185,7 +220,8 @@ function parseRecord(raw: object, includeHistory: boolean, report?: NonNullable<
 
 export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'restore' }>, report: ArsenalTransferReport,
   signal: AbortSignal, copy: (items: AsyncIterable<ShelfRecord>, filters: ShelfRecords['filters'], checkSource: () => void, knowledge: PortableKnowledge[], actors: TransferActorPlan) => Promise<void>,
-  authorize?: ShelfTransferAuthorization) {
+  authorize?: ShelfTransferAuthorization, assertStore?: () => void) {
+  assertStore?.();
   checkFile(action.file);
   authorize?.(action.file, true);
   // Reading a backup may hydrate a cloud placeholder even in read-only
@@ -194,7 +230,7 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     throw new ShelfNotice('备份文件尚未确认本地可用，请先手动取回。');
   authorize?.(action.file, true);
   const canonical = await realpath(action.file);
-  const check = () => { signal.throwIfAborted(); authorize?.(action.file, true); authorize?.(canonical, true); };
+  const check = () => { signal.throwIfAborted(); assertStore?.(); authorize?.(action.file, true); authorize?.(canonical, true); };
   check();
   if (await queryWindowsFileAvailability(canonical, signal) !== 'local')
     throw new ShelfNotice('备份文件尚未确认本地可用，请先手动取回。');
@@ -245,7 +281,7 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
         if (decoded?.knowledge && action.includeKnowledge && !selected) {
           preflightBudget(line);
           linePins.set(index, { digest: lineDigest(line) });
-        } else if (typeof id === 'string' && (!selected || selected.has(id))) {
+        } else if (!action.knowledgeOnly && typeof id === 'string' && (!selected || selected.has(id))) {
           const pin: { digest: string; coverVerified?: true } = { digest: lineDigest(line) };
           linePins.set(index, pin);
           try {
@@ -271,11 +307,14 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
     try { data = line && JSON.parse(line); } catch { throw new ShelfNotice('备份文件头已损坏。'); }
     const header = Header.safeParse(data);
     if (!header.success) throw new ShelfNotice('无法读取选集备份。');
-    const hasKnowledge = header.data.format === 'panda-arsenal-shelf-v2';
-    const count = header.data.count, knowledgeCount = hasKnowledge ? header.data.knowledgeCount ?? 0 : 0;
+    const headerData = header.data;
+    const hasKnowledge = headerData.format === 'panda-arsenal-shelf-v2';
+    const count = headerData.count, knowledgeCount = hasKnowledge ? headerData.knowledgeCount ?? 0 : 0;
     if (action.includeKnowledge && !selected && knowledgeCount > MAX_PORTABLE_KNOWLEDGE_RECORDS)
       throw new ShelfNotice('辅助知识超过本次安全处理容量，请缩小范围后重新预览。');
-    const knowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
+    const knowledge: PortableKnowledge[] = [], damagedKnowledge: PortableKnowledge[] = [], budget = portableKnowledgeBudget();
+    let unidentifiedKnowledgeDamage = false;
+    let verifiedDigest: string | undefined;
     async function* rows() {
       let read = 0, knowledgeRead = 0, index = 0;
       for await (const value of reader) {
@@ -289,15 +328,28 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
           if (!action.includeKnowledge || selected || !report.knowledge) continue;
           budget(value);
           let raw: object;
-          try { raw = checkedRecord(decoded); } catch { report.knowledge.damaged++; continue; }
+          try { raw = checkedRecord(decoded); } catch {
+            report.knowledge.damaged++;
+            // Only a schema-valid identity can localize damage; its contents
+            // are never supplied to the writer or returned as evidence.
+            const damaged = PortableKnowledgeSchema.safeParse(decoded.knowledge);
+            if (damaged.success) damagedKnowledge.push(damaged.data);
+            else unidentifiedKnowledgeDamage = true;
+            continue;
+          }
           const parsed = z.strictObject({ knowledge: PortableKnowledgeSchema }).safeParse(raw);
-          if (!parsed.success || knowledgeRead > knowledgeCount) { report.knowledge.damaged++; continue; }
+          if (!parsed.success || knowledgeRead > knowledgeCount) {
+            report.knowledge.damaged++;
+            unidentifiedKnowledgeDamage = true;
+            continue;
+          }
           if (linePins.get(index)?.digest !== lineDigest(value)) throw new ShelfNotice('备份记录已变化，请重新预览。');
           if (action.apply) await assertStable();
           knowledge.push(parsed.data.knowledge);
           continue;
         }
         read++;
+        if (action.knowledgeOnly) continue;
         const pin = linePins.get(index);
         // A selected row changed since planning: do not let its newly
         // supplied metadata participate in the older actor decisions.
@@ -313,14 +365,29 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
         }
       }
       report.damaged += Math.max(0, count - read);
-      if (report.knowledge && !selected) report.knowledge.damaged += Math.max(0, knowledgeCount - knowledgeRead);
+      if (report.knowledge && !selected) {
+        const missing = Math.max(0, knowledgeCount - knowledgeRead);
+        report.knowledge.damaged += missing;
+        unidentifiedKnowledgeDamage ||= missing > 0;
+      }
+      if (action.knowledgeOnly) {
+        // No card writes are possible in this mode. Finish authenticating the
+        // package before handing any selected correction chain to the writer.
+        await assertStable();
+        verifiedDigest = digest.digest('hex');
+        if (verifiedDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览。');
+      }
+      if (report.knowledge && !selected) {
+        const chosen = dossierChainSelection(knowledge, action.knowledgeDossierIds, action.sampleOffset ?? 0, report, damagedKnowledge, unidentifiedKnowledgeDamage, headerData.dossierChains);
+        knowledge.splice(0, knowledge.length, ...chosen);
+      }
     }
     check();
-    await copy(rows(), selected ? [] : header.data.filters, check, knowledge, actors);
+    await copy(rows(), selected || action.knowledgeOnly ? [] : headerData.filters, check, knowledge, actors);
     check();
-    if (!selected) report.total += report.damaged;
+    if (!selected && !action.knowledgeOnly) report.total += report.damaged;
     await assertStable();
-    const actualDigest = digest.digest('hex');
+    const actualDigest = verifiedDigest ?? digest.digest('hex');
     if (actualDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览；已处理的完整记录可保留。');
     report.sourceVersion = withSelectedSourceDigest(metadata, actualDigest);
     if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)

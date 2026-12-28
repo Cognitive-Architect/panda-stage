@@ -8,7 +8,7 @@ import {
   resetCharacterActionEventSourceMapping, revertCharacterActionForInstance,
   characterActionInstanceTargetKeyValues, resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
   deleteCharacterActionInstanceKeyAtSourceFrame, setCharacterActionInstanceKeyEasingAtSourceFrame,
-  retimeCharacterActionInstanceSourceKeys, retimeCharacterActionInstanceSourceGroup, pasteCharacterActionInstancePose, refineCharacterActionInstanceSourceAmplitude,
+  retimeCharacterActionInstanceSourceKeys, retimeCharacterActionInstanceSourceGroup, pasteCharacterActionInstancePose, refineCharacterActionInstanceSourceAmplitude, planCharacterActionRootBorrow,
 } from '../../domain/services/CharacterActionCopyService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -88,6 +88,7 @@ export function applyDesktopActionSource(project: Project, command: Write) {
   const address = { shotId, layerId, eventId };
   if (sourceAt(project, address).action.id !== expectedActionId) throw new Error('The action reference changed. Query action-source again.');
   let updated: Project;
+  let rootBorrow: ReturnType<typeof planCharacterActionRootBorrow>['receipt'] | undefined;
   switch (edit.kind) {
     case 'mapping.set':
       updated = applyCharacterActionEventSourceMapping(project, { ...address, expectedActionId }, edit);
@@ -101,6 +102,15 @@ export function applyDesktopActionSource(project: Project, command: Write) {
     case 'instance.restore':
       updated = revertCharacterActionForInstance(project, address);
       break;
+    case 'keys.borrow-root-translation': {
+      const { event } = sourceAt(project, address);
+      const context = resolveCharacterActionInstanceEditForInput(project, { shotId, layerId, timeMs: event.startMs,
+        actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs: 0, localTimeMs: 0 } });
+      if (!context) throw Error('请选择独立动作副本。');
+      const plan = planCharacterActionRootBorrow(project, context, edit);
+      updated = plan.project; rootBorrow = plan.receipt;
+      break;
+    }
     case 'keys.refine-amplitude': {
       const { event } = sourceAt(project, address);
       const sourceTimeMs = edit.entries[0]!.expectedKeys[0]!.timeMs;
@@ -175,7 +185,8 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       break;
     }
   }
-  return { project: edit.kind === 'keys.refine-amplitude' && edit.preview ? project : updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
+  return { project: (edit.kind === 'keys.refine-amplitude' || edit.kind === 'keys.borrow-root-translation') && edit.preview ? project : updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
     ...(edit.kind === 'keys.refine-amplitude' && { preview: !!edit.preview }),
+    ...(edit.kind === 'keys.borrow-root-translation' && { preview: !!edit.preview, rootBorrow }),
     ...(edit.kind === 'keys.group-move-shot' && { clock: 'shot-local', ...(edit.occurrence && { occurrence: edit.occurrence }) }) } };
 }

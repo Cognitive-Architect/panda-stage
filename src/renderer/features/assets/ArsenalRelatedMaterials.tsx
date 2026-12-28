@@ -22,24 +22,41 @@ export function ArsenalRelatedMaterials({ anchor, invoke, locked }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const alive = useRef(true);
+  const anchorKey = JSON.stringify(fileOf(anchor));
+  const context = useRef({ anchorKey, invoke });
+  if (context.current.anchorKey !== anchorKey || context.current.invoke !== invoke) context.current = { anchorKey, invoke };
+  const entered = context.current;
+  const active = () => alive.current && context.current === entered;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => {
+    setReport(undefined); setDocs(undefined); setTarget(undefined); setPath('');
+    setBusy(false); setError('');
+  }, [anchorKey, invoke]);
   const request = (action: Extract<FlaLibraryOperation, { kind: 'shelf' }>['action']) => invoke({ kind: 'shelf', action });
   async function load() {
+    if (!active()) return;
+    setReport(undefined);
     const result = await request({ type: 'material-related', anchor: fileOf(anchor) });
     if (result?.kind !== 'material-related') throw Error('配套记录暂不可核对。');
-    if (alive.current) setReport(result);
+    if (active()) setReport(result);
   }
   async function perform(task: () => Promise<void>) {
     if (locked || busy) return;
     setBusy(true); setError('');
     try { await task(); }
-    catch (e) { if (alive.current) setError(e instanceof Error ? e.message : '配套资料暂不可用。'); }
-    finally { if (alive.current) setBusy(false); }
+    catch (e) { if (active()) setError(e instanceof Error ? e.message : '配套资料暂不可用。'); }
+    finally { if (active()) setBusy(false); }
   }
   return <div className="arsenal-material-links">
     <Button variant="secondary" aria-expanded={!!report} disabled={locked || busy}
       onClick={() => report ? setReport(undefined) : void perform(load)}>配套素材</Button>
     {report && <>
+      <Button variant="secondary" title="按同名作者说明中的明确名单核对，不自动采用" disabled={locked || busy} onClick={() => void perform(async () => {
+        setReport(undefined);
+        const result = await request({ type: 'material-related-discover', anchor: fileOf(anchor) });
+        if (result?.kind !== 'material-related') throw Error('自动发现配套暂不可用。');
+        if (active()) setReport(result);
+      })}>发现并保存配套线索</Button>
       {report.items.map(row => <div key={row.id} className="arsenal-material-link">
         <strong>{leaf(row.target.relativePath)}</strong>
         <small>{labels[row.origin]} · {row.status === 'available' ? '已核对来源' : row.status === 'rejected' ? '已拒绝推荐' : '来源待找回或换版'}</small>
@@ -52,7 +69,7 @@ export function ArsenalRelatedMaterials({ anchor, invoke, locked }: {
           {row.author && <small>{row.author.relativePath} · 说明版本：{row.author.sourceVersion}</small>}
           {row.use && <small>工程 {row.use.projectId} · 镜头 {row.use.shotId} · 修订 {row.use.revision}</small>}
         </details>
-        {row.origin === 'suggestion' && row.status !== 'unavailable' && <Button variant="secondary" disabled={locked || busy}
+        {row.origin !== 'used' && row.status !== 'unavailable' && <Button variant="secondary" disabled={locked || busy}
           onClick={() => void perform(async () => {
             const result = await request({ type: 'material-related-reject', anchor: fileOf(anchor), id: row.id, rejected: row.status !== 'rejected' });
             if (result?.kind !== 'material-related-recorded') throw Error('配套更正未确认。');
@@ -67,7 +84,7 @@ export function ArsenalRelatedMaterials({ anchor, invoke, locked }: {
         setTarget(undefined);
         const result = await request({ type: 'material-related-target', anchor: fileOf(anchor), relativePath: relativePath.trim() });
         if (result?.kind !== 'material-related-target') throw Error('配套原件不可用。');
-        if (alive.current) setTarget(result.target);
+        if (active()) setTarget(result.target);
       })}>核对配套原件</Button>
       {target && <form onSubmit={event => {
         event.preventDefault();
@@ -89,7 +106,7 @@ export function ArsenalRelatedMaterials({ anchor, invoke, locked }: {
           }
           const result = await request({ type: 'material-related-add', anchor: fileOf(anchor), target: fileOf(target), origin });
           if (result?.kind !== 'material-related-recorded') throw Error('配套记录未确认保存。');
-          if (alive.current) { setTarget(undefined); setPath(''); await load(); }
+          if (active()) { setTarget(undefined); setPath(''); await load(); }
         });
       }}>
         <strong>{target.relativePath}（版本已核对）</strong>
@@ -98,7 +115,7 @@ export function ArsenalRelatedMaterials({ anchor, invoke, locked }: {
           if (next === 'author') void perform(async () => {
             const result = await request({ type: 'material-author', anchor: fileOf(anchor) });
             if (result?.kind !== 'material-author') throw Error('未能读取作者说明。');
-            if (alive.current) setDocs(result);
+            if (active()) setDocs(result);
           });
         }}>{Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         {kind === 'author' && <><label>作者说明<select name="document" disabled={locked || busy} required>

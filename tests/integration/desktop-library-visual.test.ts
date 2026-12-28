@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { previewDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 
 it('filters filename fallback by both text and relative path before paging', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
@@ -54,6 +55,7 @@ it('previews and ranks mislabeled WebP covers without promising direct import of
     expect(generate).toHaveBeenCalledTimes(1);
     const result = await engine.search({ name: 'library.visual', roots: [root], references: [candidate] }, signal);
     expect(result).toMatchObject({ data: { scan: { filesScanned: 3, unreadable: 1 },
+      visualProgress: { unit: 'picture-window', discovered: 3, compared: 2, semanticCompared: 0, notCompared: 1, verificationUnknown: 0, outsideWindow: 'none' },
       candidates: expect.arrayContaining([expect.objectContaining({ relativePath: 'pose.png' }),
         expect.objectContaining({ relativePath: 'other.webp' })]) } });
     expect(decode).toHaveBeenCalledTimes(2);
@@ -136,6 +138,18 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     expect(await engine.search(frame, signal, pixels, 'composition')).toMatchObject({ data: { framing: 'full' } });
     expect(await engine.search({ ...frame, framing: 'full' }, signal, pixels, 'pose')).toMatchObject({ data: { framing: 'full' } });
     expect(decode).not.toHaveBeenCalled();
+    // Expire only the final progress re-pin budget after normal comparisons.
+    // Existing top results remain usable, and unexplored evidence stays unknown.
+    const flush = index.flush.bind(index), now = performance.now.bind(performance);
+    let expired = false;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + (expired ? 10_000 : 0));
+    const flushSpy = vi.spyOn(index, 'flush').mockImplementationOnce(async () => { await flush(); expired = true; });
+    try {
+      expect(await engine.search(command, signal)).toMatchObject({ ok: true, data: {
+        candidates: [{ relativePath: 'red.png' }, { relativePath: 'blue.png' }],
+        visualProgress: { discovered: 3, compared: 0, semanticCompared: 0, notCompared: 1, verificationUnknown: 2 },
+      } });
+    } finally { clock.mockRestore(); flushSpy.mockRestore(); }
     const cache = await readFile(path.join(root, 'desktop-library-visual-v1.sqlite'));
     expect(cache.includes(Buffer.from('red.png'))).toBe(false);
     await writeFile(path.join(root, 'red.png'), 'now broken');
@@ -144,6 +158,41 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     expect((await engine.search({ ...command, references: [{ ...reference, relativePath: 'blue.png', expectedSource: 'stale' }] }, signal)).ok).toBe(false);
     expect(await engine.search({ name: 'library.visual', roots: [root], text: 'blue' }, signal)).toMatchObject({
       data: { method: 'filename', candidates: [{ relativePath: 'blue.png' }] } });
+  } finally { await engine.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('reports separate identity and subjective mood comparison cues with exact source and weight, not an actor verdict', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-visual-dimensions-')));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  const decode = vi.fn(async (source: string, side: number) => {
+    const bitmap = Buffer.alloc(side * side * 4, 255);
+    for (let i = 0; i < side * side; i++) {
+      const bright = (i % side >= side / 2) !== source.endsWith('different.png');
+      bitmap.fill(bright ? 200 : 50, i * 4, i * 4 + 3);
+    }
+    return bitmap;
+  });
+  const engine = createLibraryVisualSearch(root, index, decode);
+  try {
+    const fixture = 'tests/fixtures/fla-object-motion/animate-5.png';
+    for (const name of ['reference.png', 'different.png']) await copyFile(fixture, path.join(root, name));
+    const crop = { x: 0, y: 0, width: .5, height: .5 };
+    const expectedSource = selectedSourceVersion(await lstat(path.join(root, 'reference.png'), { bigint: true }));
+    const command = DesktopLibraryCommandSchema.parse({ name: 'library.visual', roots: [root], references: [
+      { root, relativePath: 'reference.png', expectedSource, aspect: 'identity', region: crop, candidateRegion: crop, weight: 3 },
+      { root, relativePath: 'reference.png', aspect: 'mood', weight: 1 },
+      { root, relativePath: 'different.png', aspect: 'outfit', avoid: true, weight: .5 },
+    ] });
+    if (command.name !== 'library.visual') throw Error('unexpected command');
+    const result = await engine.search(command, new AbortController().signal);
+    expect(result).toMatchObject({ ok: true, data: {
+      evidence: expect.arrayContaining([expect.objectContaining({ kind: 'reference', index: 0, aspect: 'identity', region: crop, weight: 3 })]),
+      candidates: [expect.objectContaining({ relativePath: 'reference.png', comparisons: [
+        expect.objectContaining({ aspect: 'identity', basis: 'identity-luminance-hypothesis', weight: 3, region: crop, similarity: 1 }),
+        expect.objectContaining({ aspect: 'mood', basis: 'mood-visual-hypothesis', weight: 1 }),
+        expect.objectContaining({ aspect: 'outfit', avoid: true, weight: .5 }),
+      ] }), expect.objectContaining({ relativePath: 'different.png' })],
+    } });
   } finally { await engine.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
 

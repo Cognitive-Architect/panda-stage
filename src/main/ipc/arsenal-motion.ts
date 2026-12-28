@@ -14,6 +14,8 @@ import {
 import { resolveLibrarySource } from './desktop-automation-library';
 
 type Target = Extract<FlaLibraryOperation, { kind: 'motion' }>;
+type Compare = Extract<FlaLibraryOperation, { kind: 'motion-compare' }>;
+type Compared = Extract<FlaLibraryResult, { kind: 'motion-compare' }>;
 type Sample = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Painter = Pick<FlaStaticSnapshotRasterizer, 'rasterize' | 'cancel'> & { isBusy(): boolean };
 
@@ -49,15 +51,18 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
   }
   let cached: Awaited<ReturnType<typeof prepare>>;
   let current: AbortController | undefined;
+  let comparing: AbortController | undefined;
   let timer: NodeJS.Timeout | undefined;
   function clear() {
     current?.abort();
+    comparing?.abort();
+    comparing = undefined;
     current = undefined;
     cached = undefined;
     clearTimeout(timer);
   }
-  async function sample(root: string, request: Target, mayPreview?: (source: string) => boolean): Promise<Sample | null> {
-    if (painter.isBusy()) return null;
+  async function sample(root: string, request: Target, mayPreview?: (source: string) => boolean, comparison?: AbortSignal): Promise<Sample | null> {
+    if (comparing && comparison !== comparing.signal || comparison?.aborted || painter.isBusy()) return null;
     current?.abort();
     const controller = current = new AbortController();
     const { signal } = controller;
@@ -127,7 +132,9 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
           if (signal.aborted || final.reason || final.source !== file.source ||
               splitSelectedSourceVersion(final.selectedVersion).digest !== expectedDigest || !authorized()) return null;
         }
+        const fps = source.sourceFrameRate;
         return remember(key, { kind: 'motion', frameIndex, frameCount: target.frameCount,
+          ...(fps && Number.isFinite(fps) && fps > 0 && { fps }),
           originalSize: { width: result.width, height: result.height }, pngBase64: Buffer.from(image.pngBytes).toString('base64') });
       } finally { signal.removeEventListener('abort', cancel); }
     } catch {
@@ -141,5 +148,44 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       }
     }
   }
-  return { sample, clear };
+  // A pair is a single explicit sampling operation. Each native raster must
+  // match the requested source range. A failed render remains an absent frame,
+  // while a changed or revoked source invalidates the *entire* result.
+  async function compare(root: string, request: Compare, mayPreview: (source: string) => boolean): Promise<Compared | null> {
+    clear();
+    if (painter.isBusy()) return null;
+    const operation = comparing = new AbortController(), { signal } = operation;
+    const results: [Sample | null, Sample | null] = [null, null];
+    try {
+      for (const [index, target] of request.candidates.entries()) {
+        if (signal.aborted || target.archiveEntry || !/\.fla$/iu.test(target.relativePath) ||
+            !mayPreview(path.resolve(root, target.relativePath))) return null;
+        const { frameIndex, frameCount, ...identity } = target;
+        const result = await sample(root, { kind: 'motion', ...identity,
+          position: frameCount === 1 ? 0 : frameIndex / (frameCount - 1) }, mayPreview, signal);
+        if (signal.aborted) return null;
+        if (result?.frameIndex === frameIndex && result.frameCount === frameCount) results[index] = result;
+      }
+      const pins = new Map<string, { lexical: string; source: string; version: string }>();
+      for (const target of request.candidates) {
+        const lexical = path.resolve(root, target.relativePath);
+        if (signal.aborted || !mayPreview(lexical)) return null;
+        const key = JSON.stringify([lexical, target.sourceVersion, target.expectedDigest]);
+        if (pins.has(key)) continue;
+        const result = await resolveLibrarySource({ root, relativePath: target.relativePath,
+          expectedSource: target.sourceVersion }, true, hashes, signal, mayPreview);
+        if (signal.aborted || result.reason || result.kind !== 'fla' ||
+          splitSelectedSourceVersion(result.selectedVersion).digest !== target.expectedDigest) return null;
+        pins.set(key, { lexical, source: result.source, version: result.sourceVersion });
+      }
+      if (signal.aborted || [...pins.values()].some(row => !mayPreview(row.lexical) || !mayPreview(row.source) ||
+          !matchesSelectedSourceSync(row.lexical, row.version, row.source))) return null;
+      return { kind: 'motion-compare', samples: results };
+    } catch {
+      return null;
+    } finally {
+      if (comparing === operation) comparing = undefined;
+    }
+  }
+  return { sample, compare, clear };
 }

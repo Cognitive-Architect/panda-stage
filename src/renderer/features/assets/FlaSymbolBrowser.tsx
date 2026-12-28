@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
-import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect } from '../../../shared/fla-library-api';
+import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect, LibraryScanCoverage } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, IconButton } from '../../ui';
@@ -35,9 +35,10 @@ const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧
 const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
 type RoundChoice = 'keep' | 'exclude';
 type ReferenceGroup = NonNullable<PictureRequest['references']>;
-type PictureRound = { id: number; token: string; directory: string; request: PictureRequest; references: ReferenceGroup;
+type TemporaryReference = { label: string; replayable: boolean; instance: number | null; revision: number; region?: { x: number; y: number; width: number; height: number } };
+type PictureRound = { temporary?: TemporaryReference; id: number; token: string; directory: string; request: PictureRequest; references: ReferenceGroup;
   candidates: FlaLibraryPicture[]; choices: Record<string, RoundChoice>; truncated: boolean; };
-const MAX_ROUNDS = 8, MAX_ROUND_CANDIDATES = 96;
+const VISIBLE_ROUNDS = 8, MAX_TEMPORARY_SAMPLES = 16, MAX_ROUND_CANDIDATES = 96;
 const historyNames = { current: '当前可读', changed: '版本已变化', restricted: '预览权限已撤回',
   'cloud-only': '仅云端', unknown: '到件待核对', unavailable: '来源不可用' };
 const refKey = (row: ReferenceGroup[number]) => row.aspect + ':' + !!row.avoid;
@@ -74,6 +75,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [expanded, setExpanded] = useState(false);
   const [view, setView] = useState(initialView);
   const [leftWidth, setLeftWidth] = useState(14);
+  const [shelfNavigation, setShelfNavigation] = useState<HTMLDivElement | null>(null);
+  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 900px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 900px)');
+    const sync = () => setNarrow(media.matches);
+    media.addEventListener('change', sync);
+    sync();
+    return () => media.removeEventListener('change', sync);
+  }, []);
   const [rightWidth, setRightWidth] = useState(29);
   const [shelf, setShelf] = useState(!!initialShelf);
   const [savedStill, setSavedStill] = useState<string>();
@@ -98,13 +108,20 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [description, setDescription] = useState('');
   const [referenceGroup, setReferenceGroup] = useState<NonNullable<PictureRequest['references']>>([]);
   const [rounds, setRounds] = useState<PictureRound[]>([]);
+  const temporarySamples = useRef(new Map<number, Uint8Array<ArrayBuffer>>());
+  const temporaryBasis = useRef<TemporaryReference | undefined>(undefined);
+  const quickBasis = useRef<TemporaryReference | undefined>(undefined);
+  const basisCurrent = (basis: TemporaryReference | undefined) => !!basis && basis.instance !== null &&
+    basis.instance === editorProjectStore.getProjectInstanceId() && basis.revision === editorProjectStore.getSnapshot()?.revision;
+  const temporaryCurrent = (round: PictureRound) => !!round.temporary?.replayable &&
+    temporarySamples.current.has(round.id) && basisCurrent(round.temporary);
   const [choices, setChoices] = useState<Record<string, RoundChoice>>({});
   const [restored, setRestored] = useState<{ round: PictureRound; checks: Record<string, LibraryHistoryCheck['status']> }>();
   const [historyAspect, setHistoryAspect] = useState<LibraryAspect>('appearance');
   const roundCounter = useRef(0), activeRound = useRef<number | undefined>(undefined);
   useEffect(() => {
-    ++generation.current; setActivity(undefined); setReferenceGroup([]); setRounds([]); setChoices({}); setRestored(undefined); activeRound.current = undefined;
-    setGallery(undefined); setChosen(undefined); setCover(undefined); pictureRequest.current = { kind: 'visual' }; setGalleryEpoch(n => n + 1);
+    ++generation.current; setActivity(undefined); setReferenceGroup([]); setRounds([]); temporarySamples.current.clear(); temporaryBasis.current = undefined; quickBasis.current = undefined; setChoices({}); setRestored(undefined); activeRound.current = undefined;
+    setGallery(undefined); setChosen(undefined); setCover(undefined); setQuick(undefined); setReference(undefined); pictureRequest.current = { kind: 'visual' }; setGalleryEpoch(n => n + 1);
   }, [libraryToken, directory]);
   function markPicture(item: FlaLibraryPicture, choice: RoundChoice) {
     if (activity) return;
@@ -145,6 +162,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [pendingSources, setPendingSources] = useState<(Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'> & { availability?: 'cloud-only' | 'unknown' })[]>([]);
   const [next, setNext] = useState<FlaLibraryCursor | null>(null);
   const [skipped, setSkipped] = useState(0);
+  const [coverage, setCoverage] = useState<LibraryScanCoverage>();
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
   const [paired, setPaired] = useState<Companion>();
@@ -190,8 +208,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     const id = restart('search');
     const references = [...round.references, ...queryReferences(round.request)];
     const sources = [...new Map([...round.candidates, ...references].map(row => [pictureKey(row), pictureFile(row)])).values()];
-    // Unmount the old gallery immediately. History never contains pixels or
-    // automatically loads covers; even current rows need a fresh guarded query.
+    // Unmount the old gallery immediately. History never automatically loads
+    // covers; even current rows need a fresh guarded query.
     setGallery(undefined); setChosen(undefined); setCover(undefined); setRestored(undefined); setGalleryEpoch(n => n + 1);
     try {
       const result = await invoke({ kind: 'history-check', sources });
@@ -208,10 +226,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   async function look(request: PictureRequest) {
-    if ((restored || pictureRequest.current.historyGuard) && !request.pixels && (request.reference || request.references || request.text)) {
+    if ((restored || pictureRequest.current.historyGuard) && (request.pixels || request.reference || request.references || request.text)) {
       request = { ...request, historyGuard: true, pathFilter: request.pathFilter ?? pictureRequest.current.pathFilter };
     }
+    const basis = temporaryBasis.current;
+    if (request.pixels && !basisCurrent(basis)) {
+      setError('临时取样已失效，请重新截帧。');
+      setGallery(previous => previous ? { ...previous, next: null } : previous);
+      return;
+    }
     const id = restart('search');
+    if (!request.pixels) temporaryBasis.current = undefined;
     pictureRequest.current = request;
     if (!request.fileOffset) {
       setRestored(undefined);
@@ -224,12 +249,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     try {
       const page = await invoke(request);
       if (id !== generation.current || page?.kind !== 'pictures') return;
+      if (request.pixels && !basisCurrent(basis)) { setError('临时取样已失效，请重新截帧。'); return; }
       // Scores from different methods or installed model identities are not
       // comparable. Keep the previous choices visible and ask for a new search.
       if (request.fileOffset && gallery && (gallery.method !== page.method ||
-          gallery.modelVersion !== page.modelVersion || gallery.textModelVersion !== page.textModelVersion)) {
+          gallery.modelVersion !== page.modelVersion || gallery.textModelVersion !== page.textModelVersion ||
+          gallery.execution?.configuredProvider !== page.execution?.configuredProvider || gallery.execution?.requestedDevice !== page.execution?.requestedDevice)) {
         setGallery({ ...gallery, next: null });
-        setError('查找方式或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
+        setError('查找方式、识图设备或模型版本已变化。保留原结果，请重新搜索以比较新版结果。');
         return;
       }
       let updated: Pictures = { ...page, aspect: request.aspect };
@@ -244,16 +271,23 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       // its source through the native guarded thumbnail route.
       if (request.historyGuard && request.fileOffset) setGalleryEpoch(n => n + 1);
       setGallery(updated);
-      if (!request.pixels) {
-        const previousId = request.fileOffset ? activeRound.current : undefined;
-        const roundId = previousId ?? ++roundCounter.current;
-        activeRound.current = roundId;
-        const conditions = { ...request }; delete conditions.fileOffset;
-        const round: PictureRound = { id: roundId, token: libraryToken, directory, request: conditions,
-          references: [...referenceGroup], candidates: updated.items.slice(0, MAX_ROUND_CANDIDATES).map(row => ({ ...row })),
-          choices: { ...choices }, truncated: updated.items.length > MAX_ROUND_CANDIDATES || updated.next !== null };
-        setRounds(previous => [...previous.filter(row => row.id !== roundId), round].slice(-MAX_ROUNDS));
+      const previousId = request.fileOffset ? activeRound.current : undefined;
+      const roundId = previousId ?? ++roundCounter.current;
+      activeRound.current = roundId;
+      // Keep only bounded, reduced in-memory samples. The source image and full
+      // project screenshot are never placed in a persistent history or shelf.
+      const conditions = { ...request }; delete conditions.fileOffset; delete conditions.pixels;
+      const pixels = request.pixels;
+      if (pixels && basis?.replayable) {
+        temporarySamples.current.set(roundId, new Uint8Array(pixels));
+        while (temporarySamples.current.size > MAX_TEMPORARY_SAMPLES)
+          temporarySamples.current.delete(temporarySamples.current.keys().next().value!);
       }
+      const round: PictureRound = { id: roundId, token: libraryToken, directory, request: conditions,
+        ...(pixels && basis ? { temporary: basis } : {}),
+        references: [...referenceGroup], candidates: updated.items.slice(0, MAX_ROUND_CANDIDATES).map(row => ({ ...row })),
+        choices: { ...choices }, truncated: updated.items.length > MAX_ROUND_CANDIDATES || updated.next !== null };
+      setRounds(previous => [...previous.filter(row => row.id !== roundId), round]);
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -362,6 +396,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       setItems([]);
       setPendingSources([]);
       setSkipped(0);
+      setCoverage(undefined);
       if (results.current) results.current.scrollTop = 0;
     }
     setSelected(undefined);
@@ -377,6 +412,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
+        setCoverage(page.coverage);
         setNext(page.next);
         if (page.pendingSources?.length) setPendingSources(previous =>
           [...new Map([...previous, ...page.pendingSources!].map(row => [row.relativePath, row])).values()]);
@@ -395,6 +431,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         setScenes(true);
         setDeep(false);
         setSkipped(0);
+        setCoverage(undefined);
         lastSearch.current = { phrase, deep: false, scenes: true };
       }
       if (hybrid && !cursor && id === generation.current) await loadSimilar(hybrid, id);
@@ -595,12 +632,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const viewingSymbols = !viewingPictures && !viewingShelf && !media;
   const openQuick = (kind: 'view' | 'crop' = 'view', frame?: ReferenceFrame) => {
     setReference(frame);
+    quickBasis.current = { label: frame?.label ?? '当前元件预览', replayable: !!frame,
+      instance: editorProjectStore.getProjectInstanceId(), revision: editorProjectStore.getSnapshot()?.revision ?? -1 };
     previousFocus.current = document.activeElement as HTMLElement | null;
     setQuick(kind);
   };
   const closeQuick = () => {
     setQuick(undefined);
     setReference(undefined);
+    quickBasis.current = undefined;
     if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
     else input.current?.focus();
   };
@@ -772,8 +812,13 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {wide && !media && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
     {viewingPictures && !!rounds.length && <div className="arsenal-method" role="group" aria-label="本次查找历史">
-      <strong>本次查找历史 · 最近 {MAX_ROUNDS} 轮</strong>
-      {rounds.map(round => <Button key={round.id} type="button" variant="secondary" disabled={!!activity || locked}
+      <strong>本次查找历史 · {rounds.length} 轮</strong>
+      {rounds.length > VISIBLE_ROUNDS && <select aria-label="较早的查找轮次" value="" disabled={!!activity || locked}
+        onChange={event => { const round = rounds.find(row => row.id === Number(event.currentTarget.value)); if (round) void restoreRound(round); }}>
+        <option value="">回到较早轮次</option>
+        {rounds.slice(0, -VISIBLE_ROUNDS).map(round => <option key={round.id} value={round.id}>第 {round.id} 轮</option>)}
+      </select>}
+      {rounds.slice(-VISIBLE_ROUNDS).map(round => <Button key={round.id} type="button" variant="secondary" disabled={!!activity || locked}
         onClick={() => void restoreRound(round)}>回到第 {round.id} 轮</Button>)}
     </div>}
     {viewingPictures && restored && <section aria-label="已恢复查询与候选" className="arsenal-method">
@@ -782,8 +827,18 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {referenceGroup.map(ref => <div key={refKey(ref)} title={ref.relativePath + ' · ' + ref.sourceVersion}>{ref.avoid ? '反例' : '正例'} · {focusNames[ref.aspect]} · {leaf(ref.relativePath)} ·
         {historyNames[restored.checks[pictureKey(ref)] ?? 'unavailable']}{ref.region && ' · 选区 ' + [ref.region.x, ref.region.y, ref.region.width, ref.region.height].join(',')}{ref.weight && ' · 权重 ' + ref.weight}</div>)}
       {restored.round.truncated && <div>只保存当时最多 {MAX_ROUND_CANDIDATES} 项候选记录，更多范围需重新查找。</div>}
-      <Button type="button" disabled={!!activity || queryReferences(restored.round.request).some(ref => restored.checks[pictureKey(ref)] !== 'current')}
-        onClick={() => void look({ ...restored.round.request, historyGuard: true })}>按原条件重新查找</Button>
+      {restored.round.temporary && <div>临时截帧 · {restored.round.temporary.label} ·
+        {temporaryCurrent(restored.round) ? '本次会话取样可用' : restored.round.temporary.replayable ? '取样已失效，请重新截帧' : '原元件未固定可核对来源，请重新打开并截帧'}
+        {restored.round.temporary.region && ' · 选区 ' + Object.values(restored.round.temporary.region).join(',')}</div>}
+      <Button type="button" disabled={!!activity || (restored.round.temporary && !temporaryCurrent(restored.round)) ||
+        queryReferences(restored.round.request).some(ref => restored.checks[pictureKey(ref)] !== 'current')}
+        onClick={() => {
+          if (restored.round.temporary) {
+            if (!temporaryCurrent(restored.round)) return;
+            temporaryBasis.current = restored.round.temporary;
+            void look({ ...restored.round.request, pixels: temporarySamples.current.get(restored.round.id)!, historyGuard: true });
+          } else void look({ ...restored.round.request, historyGuard: true });
+        }}>按原条件重新查找</Button>
       <select aria-label="历史候选关注点" value={historyAspect} onChange={event => setHistoryAspect(event.currentTarget.value as LibraryAspect)}>
         {Object.entries(focusNames).map(([aspect, label]) => <option key={aspect} value={aspect}>{label}</option>)}
       </select>
@@ -823,6 +878,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           onClick={() => { if (viewingPictures) { setDescription(''); void look({ kind: 'visual' }); } else scopeTo(); }}>
           <Folder size={16} /><span>{directory}</span>
         </Button>
+        {!viewingShelf && <Button variant="secondary" disabled={scopeLocked} onClick={() => selectScope('shelf')}><ListChecks size={16} /><span>选集与集合</span></Button>}
+        {viewingShelf && <div className="arsenal-source-collections" ref={setShelfNavigation} />}
         {!!recent.length && <small>最近查看</small>}
         {recent.map(item => <Button key={item.code} title={item.libraryItemName}
           aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
@@ -831,14 +888,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {wide && view.left && <ResourceBrowserDivider label="调整来源栏宽度" value={leftWidth} initial={14}
         min={10} max={25} onChange={setLeftWidth} />}
       <div className="arsenal-center" onDoubleClick={event => {
-        if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
+        if (!locked && (event.target as HTMLElement).closest('button[data-cover-index], button[data-trial-candidate], button.arsenal-shelf-item')) openQuick();
       }}>
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           workScope={!snapshot.dirty && editorProjectStore.getProjectInstanceId() !== null ? { projectRoot: snapshot.projectRoot,
             projectId: snapshot.project.id, openInstanceId: editorProjectStore.getProjectInstanceId()!, revision: snapshot.revision } : undefined}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
-        {viewingShelf && <ArsenalShelf project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+        {viewingShelf && <ArsenalShelf navigationTarget={wide && view.left && !narrow ? shelfNavigation : undefined} project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           onGap={(candidate, frameIndex, digest) => void show(candidate, undefined, frameIndex, undefined, digest)}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={(card, resolve, digest) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve, digest)
@@ -872,9 +929,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             title={item.relativePath} disabled={!!activity || locked} onClick={() => void retrieve(item)}>
             取回云端素材（内名待查） · {leaf(item.relativePath)}
           </Button>)}
-        {!activity && !items.length && !pendingSources.length && !error && <span>{hybridResult && next ? '本窗口没有原名命中，仍有未查来源' : hybridResult ? (lastSearch.current.phrase.trim() ? '没有原名命中' : '未指定原名') : scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {!activity && !items.length && !pendingSources.length && !error && <span>{next || (coverage && (coverage.outsideWindow === 'unknown' || coverage.partial || coverage.parseFailed || coverage.unavailable)) ? '本窗口没有命中，仍有未查或未能读取的来源' : hybridResult ? (lastSearch.current.phrase.trim() ? '没有原名命中' : '未指定原名') : scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {coverage && <small title="本次来源窗口，按原件或 ZIP 成员去重；留存证据仅匹配记录版本，未重新验证媒体字节，非整库识图或验片。">
+          本窗口已发现 {coverage.discovered} · 已解析 {coverage.parsed} · 解析未全 {coverage.partial} · 解析失败 {coverage.parseFailed} · 未能读取 {coverage.unavailable}
+          <br />有留存画面 {coverage.visualObserved} · 有演员归认记录 {coverage.recognized} · 有原生试演成功记录 {coverage.actorTrialRecorded}
+          {coverage.evidenceUnknown > 0 && ` · ${coverage.evidenceUnknown} 项证据待核对`}
+          {coverage.outsideWindow === 'unknown' && ' · 窗口外范围待查'}
+        </small>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
-        {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
+        {skipped > 0 && <small>{coverage ? '累计读取提示 ' + skipped + ' 条' : '有 ' + skipped + ' 项未能读取'}</small>}
         {hybridResult && (hybridResult.text || hybridResult.reference) && <section aria-label="单列相似图片">
           <strong>相似图片（独立方案）</strong>
           {similarGallery ? <FlaPictureGrid page={similarGallery} invoke={invoke} view={{ ...view, size: Math.min(view.size, 104) }}
@@ -1048,6 +1111,13 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         const request: PictureRequest = viewingPictures && chosen && !reference
           ? { kind: 'visual', aspect, reference: { ...pictureFile(chosen), region } }
           : { kind: 'visual', aspect, pixels: framePixels(image, region, aspect) };
+        if (request.pixels) {
+          const basis = quickBasis.current;
+          if (!basisCurrent(basis)) { setError('临时取样已失效，请重新截帧。'); return; }
+          // FLA preview samples lack a native revalidatable history pin. Keep
+          // their query/candidate record, but never replay the cached pixels.
+          temporaryBasis.current = { ...basis!, region };
+        }
         closeQuick();
         setDescription('');
         setActor(undefined);

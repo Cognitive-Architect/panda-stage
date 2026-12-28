@@ -42,8 +42,11 @@ import {
   type ShapeMorphFailureCode,
   type StaticArrayOrientationMode,
 } from '../geometry';
-import { planInstanceColors, type GraphicPaletteInput, type PaletteDrawingCache, type ReadDrawing } from './GraphicPaletteService';
-import { GraphicPaletteChainSchema, GraphicPaletteRecipeSchema, type GraphicPaletteRecipe } from '../graphic-palette';
+import { planInstanceColors, recordedPaletteDrawing, type GraphicPaletteInput, type PaletteDrawingCache, type ReadDrawing } from './GraphicPaletteService';
+import { GraphicPaletteChainSchema, GraphicPaletteRecipeSchema, type GraphicPaletteRecipe, type GraphicExtractionStep } from '../graphic-palette';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { evaluateAnimationEase } from '../evaluate-animation-core';
 import {
   FLA_GRAPHIC_IDENTITY_ALIAS_ID_PATTERN,
@@ -519,6 +522,7 @@ export interface CreateAnimationLayerInput {
     flipX?: boolean;
   };
   flaOccurrence?: Extract<Layer['source'], { kind: 'animation' }>['flaOccurrence'];
+  requestedLayerId?: string;
 }
 
 export type SaveAnimationSegmentInput = Omit<ReusableAnimationSegment, 'id'> & { replaceId?: string };
@@ -639,10 +643,11 @@ export class LayerService {
     shotId: string,
     input: CreateLayerInput,
     requestedId?: string,
+    snapshotPlacement?: Extract<Layer['source'], { kind: 'asset' }>['flaSnapshotPlacement'],
   ): CreateLayerResult {
     const shot = this.shot(project, shotId);
     const position = clampLayerPosition(input.position);
-    if (requestedId && input.type !== 'asset-image') throw new Error('A requested image Layer ID is only for ordinary images.');
+    if ((requestedId || snapshotPlacement) && input.type !== 'asset-image') throw new Error('A requested image Layer ID is only for ordinary images.');
     if (input.type === 'animation') {
       if (input.startTimeMs === undefined) {
         throw new LayerServiceError(
@@ -726,7 +731,7 @@ export class LayerService {
             characterId: character!.id,
             expressionId: expression!.id,
           }
-        : { kind: 'asset', assetId: asset.id },
+        : { kind: 'asset', assetId: asset.id, ...(snapshotPlacement ? { flaSnapshotPlacement: snapshotPlacement } : {}) },
       position,
       scale,
       input.type === 'character-expression' ? character!.defaultFlipX : false,
@@ -800,8 +805,9 @@ export class LayerService {
     }
     const transform = input.transform ?? {};
     const usedIds = this.projectIds(project);
+    if (input.requestedLayerId && usedIds.has(input.requestedLayerId)) throw Error('The requested Layer ID already exists.');
     const layer: Layer = {
-      id: this.nextUniqueId(usedIds),
+      id: input.requestedLayerId ?? this.nextUniqueId(usedIds),
       name: animation.name,
       source: {
         kind: 'animation',
@@ -1673,7 +1679,7 @@ export class LayerService {
       recipes: GraphicPaletteRecipe[];
       chain?: { status: 'ready' | 'blocked' | 'already-recorded'; reason?: string; steps: {
         index: number; status: 'ready' | 'blocked' | 'not-run'; missingLayers: string[]; missingColors: string[];
-        skippedShapes: number; changedFrames: number;
+        skippedShapes: number; changedFrames: number; reason?: string;
       }[] };
     };
   }> {
@@ -1690,18 +1696,32 @@ export class LayerService {
       hiddenLayers: [...(layer.flaGraphicHiddenLayers ?? [])], missingLayers: [] as string[], colors: [] as Awaited<ReturnType<typeof planInstanceColors>>['report']['colors'],
       changedRegions: 0, changedFrames: 0, skippedShapes: 0, recipes };
     type ChainRow = { index: number; status: 'ready' | 'blocked' | 'not-run'; missingLayers: string[]; missingColors: string[];
-      skippedShapes: number; changedFrames: number };
+      skippedShapes: number; changedFrames: number; reason?: string };
     const steps: ChainRow[] = chain.map((_, index) => ({ index, status: 'not-run', missingLayers: [], missingColors: [], skippedShapes: 0, changedFrames: 0 }));
     if (recipes.length === chain.length && recipes.every((step, index) => sameStep(step, chain[index]!)))
       return { project, changedOrdinals: [], value: { ...initial, chain: { status: 'already-recorded', steps,
         reason: '目标已有同一配方记录；不重复加工，也不宣称当前画面未经后来手修。' } } };
-    if (recipes.length || layer.flaGraphicInstanceShapeOverrides || layer.flaGraphicHiddenLayers?.length)
+    if (recipes.length || layer.flaGraphicInstanceShapeOverrides || layer.flaGraphicHiddenLayers?.length ||
+      (chain.some(step => step.extraction) && layer.flaGraphicInstanceTransformOverrides))
       return { project, changedOrdinals: [], value: { ...initial, chain: { status: 'blocked', steps,
         reason: '目标已有配色、显隐或局部画稿修正；请选择独立兼容的原样实例，保留已完成作品。' } } };
     let draft = project, changedRegions = 0;
     const changed = new Set<number>();
     let last = initial;
     for (const [index, step] of chain.entries()) {
+      if (step.extraction) {
+        try {
+          draft = this.replayGraphicExtraction(draft, input, step);
+          steps[index] = { index, status: 'ready', missingLayers: [], missingColors: [], skippedShapes: 0, changedFrames: 1 };
+          changed.add(step.extraction.frameOrdinal);
+          continue;
+        } catch (error) {
+          steps[index] = { index, status: 'blocked', missingLayers: [], missingColors: [], skippedShapes: 0, changedFrames: 0,
+            reason: error instanceof Error ? error.message : '拆件来源未能核对。' };
+          return { project, changedOrdinals: [], value: { ...initial, chain: { status: 'blocked', steps,
+            reason: '有不可复现的拆件步骤；未写入任何加工。' } } };
+        }
+      }
       const plan = await this.planGraphicPaletteStep(draft, { shotId: input.shotId, layerId: input.layerId,
         animationId: input.animationId, ...step }, read, cache);
       const { value } = plan;
@@ -1718,7 +1738,8 @@ export class LayerService {
       plan.changedOrdinals.forEach(ordinal => changed.add(ordinal));
       last = value;
     }
-    return { project: draft, changedOrdinals: [...changed], value: { ...last,
+    const { layer: finalLayer } = this.resolveEditableFlaGraphicContext(draft, input.shotId, input.layerId);
+    return { project: draft, changedOrdinals: [...changed], value: { ...last, recipes: finalLayer.flaGraphicPaletteSteps ?? [],
       changedFrames: changed.size, changedRegions, chain: { status: 'ready', steps } } };
   }
 
@@ -1791,6 +1812,80 @@ export class LayerService {
       flaGraphicInstanceShapeOverrides: storeEditedInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides, nextInstance),
     };
     return this.replaceShot(project, { ...context.shot, layers });
+  }
+
+  /** This recipe subset uses one exact, static, directly addressable vector Shape.
+   * A normal hand extraction remains allowed even if it cannot be recorded. */
+  private extractionBasis(
+    project: Project,
+    context: ReturnType<LayerService['resolveEditableFlaGraphicContext']>,
+    frameOrdinal: number, nodePath: readonly string[], drawing: FlaGraphicShapeNodeOverride,
+  ): string | undefined {
+    const { definition, layer } = context;
+    const structure = definition.structure!;
+    if (frameOrdinal !== 0 || nodePath.length !== 1 || structure.frames.length !== 1 ||
+        structure.frames[0]?.holdFromOrdinal !== undefined || structure.timeline?.tracks.length ||
+        structure.shapeTweenTracks?.length || layer.flaGraphicInstanceTextOverrides) return;
+    const node = findFlaGraphicStructureNodeAtPath(structure, frameOrdinal, nodePath);
+    if (!node || !isFlaGraphicEditableSubtreeShapeNode(node) ||
+        getFlaGraphicInstanceTransformOverride(layer.flaGraphicInstanceTransformOverrides, frameOrdinal, nodePath)) return;
+    // Replaying an unmaterialized SVG would require a fresh native source
+    // proof at adoption, outside the existing palette's read/preview scope.
+    // Use only the exact persisted shared vector, without claiming live bytes.
+    const sharedDrawing = definition.flaGraphicSharedShapeOverrides?.[String(frameOrdinal)]?.[flaGraphicInstanceNodePathKey(nodePath)];
+    if (!sharedDrawing) return;
+    const owner = structure.frames[0]?.layers.find(part => part.nodes.some(row => row.id === node.id));
+    if (!owner) return;
+    let expected: FlaGraphicShapeNodeOverride | undefined;
+    try {
+      expected = recordedPaletteDrawing(sharedDrawing, owner.name, nodePath, layer.flaGraphicPaletteSteps ?? []);
+    } catch {
+      return; // An incompatible historical recipe must not break the native one-off extraction.
+    }
+    // Compare the entire actual vector to the exact output of preceding recorded
+    // color steps. Changes to geometry or unrecorded manual color remain unsafe.
+    if (!expected || stableReceiptJson(cloneFlaGraphicShapeNodeOverride(expected)) !== stableReceiptJson(drawing)) return;
+    const sourceAsset = project.assets.find(row => row.id === node.fallbackAssetId);
+    return bytesToHex(sha256(stableReceiptJson([
+      definition.id, definition.source, node, sharedDrawing, sourceAsset?.sha256,
+    ])));
+  }
+
+  private replayGraphicExtraction(project: Project, input: GraphicPaletteInput, step: GraphicPaletteRecipe) {
+    const extraction = step.extraction!;
+    const context = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
+    if (context.definition.id !== extraction.definitionId) throw Error('拆件仅支持原确切元件的独立实例。');
+    const pathKey = flaGraphicInstanceNodePathKey(extraction.nodePath);
+    const frame = String(extraction.frameOrdinal);
+    const existing = resolveInstanceDrawings(context.layer.flaGraphicInstanceShapeOverrides)?.[frame]?.[pathKey] ??
+      context.definition.flaGraphicSharedShapeOverrides?.[frame]?.[pathKey];
+    const node = findFlaGraphicStructureNodeAtPath(context.definition.structure!, extraction.frameOrdinal, extraction.nodePath);
+    if (!node || !isFlaGraphicEditableSubtreeShapeNode(node)) throw Error('原帧节点已不存在或不可编辑。');
+    if (!existing) throw Error('未登记可重放的原矢量；请使用独立编辑器。');
+    const drawing = this.resolveOrSeedShapeNodeOverride({ existingOverride: existing });
+    if (this.extractionBasis(project, context, extraction.frameOrdinal, extraction.nodePath, drawing) !== extraction.basisSha256)
+      throw Error('原帧、矢量区域或来源版本不一致，不能套用拆件。');
+    const result = this.extractFlaGraphicShapeRegion(project, { ...input, frameOrdinal: extraction.frameOrdinal,
+      nodePath: extraction.nodePath, regionRef: extraction.regionRef, displayName: extraction.displayName, mode: 'instance' });
+    if (result.project === project) throw Error('该区域已提取，不能重复加工。');
+    const after = this.resolveEditableFlaGraphicContext(result.project, input.shotId, input.layerId);
+    const recorded = after.layer.flaGraphicPaletteSteps;
+    if (recorded?.length !== (context.layer.flaGraphicPaletteSteps?.length ?? 0) + 1 ||
+        recorded.at(-1)?.extraction?.basisSha256 !== extraction.basisSha256) throw Error('未能确认拆件记录。');
+    let draft = result.project;
+    if (extraction.offsetX || extraction.offsetY) {
+      const entry = findFlaExtractedShapeRegionByPath(
+        resolveInstanceDrawings(after.layer.flaGraphicInstanceShapeOverrides)?.[frame], result.extractedNodePath)?.entry;
+      if (!entry) throw Error('已提取区域无法重新定位。');
+      draft = this.updateFlaGraphicInstanceTransform(draft, input.shotId, input.layerId,
+        extraction.frameOrdinal, result.extractedNodePath, { ...entry.localTransform,
+          tx: entry.localTransform.tx + extraction.offsetX, ty: entry.localTransform.ty + extraction.offsetY });
+      if (draft === result.project) throw Error('拆件位移没有实际应用。');
+    }
+    const updated = this.resolveEditableFlaGraphicContext(draft, input.shotId, input.layerId);
+    const layers = [...updated.shot.layers];
+    layers[updated.layerIndex] = { ...updated.layer, flaGraphicPaletteSteps: [...recorded.slice(0, -1), step] };
+    return this.replaceShot(draft, { ...updated.shot, layers });
   }
 
   extractFlaGraphicShapeRegion(
@@ -1908,18 +2003,23 @@ export class LayerService {
         : [...nodeOverride.excludedRegionRefs, region.regionRef],
       extractedRegions: [...nodeOverride.extractedRegions, entry],
     };
-    return {
-      project: this.commitShapeOverrides(
-        project,
-        context,
-        input.mode,
-        frameKey,
-        ownerPathKey,
-        nextNodeOverride,
-      ),
-      extractedNodePath: [...parentPath, entry.id],
-      region: entry.region,
-    };
+    let result = this.commitShapeOverrides(
+      project, context, input.mode, frameKey, ownerPathKey, nextNodeOverride,
+    );
+    if (input.mode === 'instance' && (context.layer.flaGraphicPaletteSteps?.length ?? 0) < 16) {
+      const basisSha256 = this.extractionBasis(project, context, input.frameOrdinal, input.nodePath, nodeOverride);
+      if (basisSha256) {
+        const next = this.resolveEditableFlaGraphicContext(result, input.shotId, input.layerId);
+        const extraction: GraphicExtractionStep = { definitionId: context.definition.id, frameOrdinal: input.frameOrdinal,
+          nodePath: [input.nodePath[0]!], regionRef: input.regionRef, basisSha256, displayName: entry.displayName,
+          offsetX: 0, offsetY: 0 };
+        const step = GraphicPaletteRecipeSchema.parse({ colors: [], extraction });
+        const layers = [...next.shot.layers];
+        layers[next.layerIndex] = { ...next.layer, flaGraphicPaletteSteps: [...(context.layer.flaGraphicPaletteSteps ?? []), step] };
+        result = this.replaceShot(result, { ...next.shot, layers });
+      }
+    }
+    return { project: result, extractedNodePath: [...parentPath, entry.id], region: entry.region };
   }
 
   private mutateFlaGraphicShapeRegion(

@@ -3,15 +3,17 @@ import { lstat, mkdir, mkdtemp, realpath, statfs, writeFile } from 'node:fs/prom
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { ArsenalVisualWorkloadSchema, type ArsenalVisualWorkload } from '../../shared/resource-library-api';
+import { ArsenalVisualDevicePreferenceSchema, ArsenalVisualWorkloadSchema, type ArsenalVisualDevicePreference, type ArsenalVisualWorkload } from '../../shared/resource-library-api';
 import { LOW_IDLE_DISK_BYTES } from './IdleRenderService';
 import { z } from 'zod';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { privateArsenalCacheFile } from './arsenal-cache-path';
+import { claimLocalProfileLease } from './local-profile-lease';
+import { ArsenalDurablePlacements, ArsenalResultLocationUnavailable, bindReadOnlyArsenalResultDirectory, openArsenalDurablePlacements, type ArsenalPlacementKind } from './arsenal-durable-placements';
 
 const Location = z.strictObject({ directory: z.string().min(1).max(32767), owner: z.uuid().optional(),
   directoryId: z.string().regex(/^\d+:\d+$/).optional() }).refine(x => !!x.owner === !!x.directoryId);
-const Settings = z.strictObject({ location: Location, cacheMiB: z.int().min(16).max(192), visualWorkload: ArsenalVisualWorkloadSchema.default('normal'), clear: Location.optional() });
+const Settings = z.strictObject({ location: Location, cacheMiB: z.int().min(16).max(192), visualWorkload: ArsenalVisualWorkloadSchema.default('normal'), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.default('cpu'), clear: Location.optional(), durable: ArsenalDurablePlacements.optional() });
 const maxBytes = 128 * 1024;
 const marker = '.panda-arsenal-cache.json';
 const cacheNames = ['desktop-library-index-v1.json', 'desktop-library-symbols-v1.sqlite', 'desktop-library-visual-v1.sqlite'];
@@ -48,7 +50,7 @@ function valid(location: Location, profile: string) {
 // Knowledge, original files and project outputs never resolve through here.
 type ResourceSample = { diskPressure: 'normal' | 'low' | 'unknown'; diskAvailableBytes: number | null };
 export type ArsenalResourcePolicy = {
-  refresh(force?: boolean): Promise<ResourceSample & { visualFileLimit: number; visualWorkload: ArsenalVisualWorkload }>;
+  refresh(force?: boolean): Promise<ResourceSample & { visualFileLimit: number; visualWorkload: ArsenalVisualWorkload; visualDevicePreference: ArsenalVisualDevicePreference }>;
   canWrite(): boolean;
 };
 async function freeDisk(directory: string) {
@@ -56,28 +58,83 @@ async function freeDisk(directory: string) {
   return volume.bavail * volume.bsize;
 }
 
-export async function createArsenalStorage(userData: string, diskBytes = freeDisk) {
+function settingsVersion(targetPath: string) {
+  const info = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isFile() || info.nlink !== 1n || realpathSync(targetPath) !== targetPath) throw Error('资料位置设置不安全。');
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+}
+
+/** Standalone continuity reads must resolve the same saved placement without
+ * starting another storage owner (which could migrate or empty cache data). */
+export async function bindSavedArsenalResultDirectory(userData: string, source: string) {
+  try {
+    const profile = await realpath(userData);
+    const targetPath = path.join(profile, 'arsenal-cache-settings-v1.json');
+    const expectedVersion = settingsVersion(targetPath);
+    const settings = await readBoundedJsonFile(targetPath, maxBytes, Settings, 'Arsenal cache settings');
+    const assertCurrent = () => {
+      if (settingsVersion(targetPath) !== expectedVersion) throw new ArsenalResultLocationUnavailable();
+    };
+    assertCurrent();
+    return await bindReadOnlyArsenalResultDirectory(settings?.durable, source, assertCurrent);
+  } catch { throw new ArsenalResultLocationUnavailable(); }
+}
+
+export async function createArsenalStorage(userData: string, diskBytes = freeDisk, exclusiveProfile = false) {
   const profile = await realpath(await mkdir(userData, { recursive: true }).then(() => userData));
   const targetPath = path.join(profile, 'arsenal-cache-settings-v1.json');
   const fallback: Location = { directory: profile };
-  let settings: z.infer<typeof Settings> = { location: fallback, cacheMiB: 192, visualWorkload: 'normal' };
-  let warning = false;
-  try { settings = await readBoundedJsonFile(targetPath, maxBytes, Settings, 'Arsenal cache settings') ?? settings; }
-  catch { warning = true; }
-
-  async function save(next: typeof settings) {
+  let settings: z.infer<typeof Settings> = { location: fallback, cacheMiB: 192, visualWorkload: 'normal', visualDevicePreference: 'cpu' };
+  let warning = false, settingsUnreadable = false, closed = false;
+  // The installed app keeps the same OS lease for the lifetime of all native
+  // shelf/result/queue owners. The kernel releases it on a normal exit/crash.
+  let releaseOwner: Awaited<ReturnType<typeof claimLocalProfileLease>> | undefined;
+  if (exclusiveProfile) {
+    try { releaseOwner = await claimLocalProfileLease('arsenal-owner', profile.toLowerCase()); }
+    catch { warning = true; settingsUnreadable = true; }
+  }
+  function version() { return settingsVersion(targetPath); }
+  let expectedVersion: string | undefined;
+  try {
+    expectedVersion = version();
+    settings = await readBoundedJsonFile(targetPath, maxBytes, Settings, 'Arsenal cache settings') ?? settings;
+    if (version() !== expectedVersion) throw Error('资料位置已由另一实例修改。');
+  } catch { warning = true; settingsUnreadable = true; }
+  function assertCurrent() {
+    if (closed || settingsUnreadable) throw Error('资料位置设置不可用，暂不使用旧副本。');
+    if (version() !== expectedVersion) throw Error('资料位置已由另一实例修改，请重启后再试。');
+  }
+  async function close() {
+    closed = true;
+    const release = releaseOwner;
+    releaseOwner = undefined;
+    await release?.();
+  }
+  async function save(next: typeof settings, guard?: { prepare(): Promise<void>; verify(): void }) {
+    assertCurrent();
     await writeDurableJsonFile(next, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
-      maxBytes, label: 'Arsenal cache settings' });
+      maxBytes, label: 'Arsenal cache settings', beforeWrite: assertCurrent, afterSync: guard?.prepare,
+      // All final witnesses and the atomic settings rename happen without an
+      // asynchronous continuation between them. Production additionally holds
+      // the OS owner lease so a second editor cannot race its live operations.
+      beforePublish: () => { assertCurrent(); guard?.verify(); } });
+    expectedVersion = version();
     settings = next;
   }
 
+  const durable = await openArsenalDurablePlacements(profile, settings.durable, (next, guard) => save({ ...settings, durable: next }, guard),
+    !settingsUnreadable, assertCurrent);
+
   // No open cache handles or jobs exist at this point. Never recursively
   // delete the selected directory, unknown content or an aliased file.
-  if (settings.clear) {
+  if (settings.clear && !settingsUnreadable) {
     try {
+      assertCurrent();
       if (!valid(settings.clear, profile)) throw Error('Cache location unavailable.');
       const directoryIdentity = lstatSync(settings.clear.directory, { bigint: true });
       for (const name of cacheNames) {
+        assertCurrent();
         const file = path.join(settings.clear.directory, name);
         if (!valid(settings.clear, profile)) throw Error('Cache location unavailable.');
         const currentDirectory = lstatSync(settings.clear.directory, { bigint: true });
@@ -98,6 +155,7 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
         if (!stat && !liveFile) continue;
         if (!stat || !liveFile || !stat.isFile() || stat.nlink !== 1n || liveFile.dev !== stat.dev || liveFile.ino !== stat.ino ||
             !liveFile.isFile() || liveFile.nlink !== 1n) throw Error('Cache file changed.');
+        assertCurrent();
         unlinkSync(file);
       }
       await save({ ...settings, clear: undefined });
@@ -154,13 +212,14 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
         }).finally(() => { checking = undefined; });
       }
       await checking;
-      return { ...pressure, visualFileLimit: visualFileLimit(), visualWorkload: settings.visualWorkload };
+      return { ...pressure, visualFileLimit: visualFileLimit(), visualWorkload: settings.visualWorkload, visualDevicePreference: settings.visualDevicePreference };
     },
     canWrite: () => pressure.diskPressure !== 'low',
   };
   await resources.refresh(true);
 
   function allowFile(file: string) {
+    if (closed || settingsUnreadable) return false;
     return path.dirname(file) === active.directory && cacheNames.includes(path.basename(file)) && bound.check();
   }
   function cacheSize() {
@@ -182,24 +241,26 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
     return { bytes, overBudget };
   }
 
-  function status() {
+  function status(source?: string) {
     const { bytes: existingBytes, overBudget } = cacheSize();
     return { cacheDirectory: settings.location.directory, activeDirectory: active.directory, budgetMiB: settings.cacheMiB,
       activeBudgetMiB: active.cacheMiB, existingBytes,
       overBudget,
       unavailable: !configured || warning || existingBytes === null,
-      restartRequired: settings.location.directory !== active.directory || settings.cacheMiB !== active.cacheMiB || !!settings.clear,
+      restartRequired: durable.restartRequired(source) || settings.location.directory !== active.directory || settings.cacheMiB !== active.cacheMiB || !!settings.clear,
       clearPending: !!settings.clear, clearDirectory: settings.clear?.directory,
-      knowledgeDirectory: profile, ...pressure, visualWorkload: settings.visualWorkload,
-      visualFileLimit: visualFileLimit(), visualDevice: 'cpu' as const,
+      ...durable.status(source), ...pressure, visualWorkload: settings.visualWorkload,
+      visualFileLimit: visualFileLimit(), visualDevicePreference: settings.visualDevicePreference,
+      visualDevice: settings.visualDevicePreference === 'cpu' ? 'cpu' as const : 'unknown' as const,
     };
   }
 
   let changing = false;
-  async function change(request: { directory?: string; cacheMiB?: number; visualWorkload?: ArsenalVisualWorkload; clear?: boolean; cancelClear?: boolean }) {
+  async function change(request: { directory?: string; cacheMiB?: number; visualWorkload?: ArsenalVisualWorkload; visualDevicePreference?: ArsenalVisualDevicePreference; clear?: boolean; cancelClear?: boolean }) {
     if (changing) throw Error('正在保存缓存设置，请稍后重试。');
     changing = true;
     try {
+      assertCurrent();
       let location = settings.location;
       if (request.directory !== undefined) {
         if (!path.isAbsolute(request.directory)) throw Error('请选择缓存目录。');
@@ -210,11 +271,34 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
         await writeFile(path.join(created, marker), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
         location = { directory: await realpath(created), owner, directoryId: directoryId(created) };
       }
-      await save(Settings.parse({ location, cacheMiB: request.cacheMiB ?? settings.cacheMiB, visualWorkload: request.visualWorkload ?? settings.visualWorkload,
+      await save(Settings.parse({ ...settings, location, cacheMiB: request.cacheMiB ?? settings.cacheMiB, visualWorkload: request.visualWorkload ?? settings.visualWorkload, visualDevicePreference: request.visualDevicePreference ?? settings.visualDevicePreference,
         clear: request.cancelClear ? undefined : request.clear ? bound.location : settings.clear }));
       await resources.refresh(true);
       return status();
     } finally { changing = false; }
   }
-  return { active, status, change, allowFile, resources };
+  async function changeDurable(kind: ArsenalPlacementKind, source: string | undefined, directory?: string) {
+    if (changing) throw Error('正在保存素材设置，请稍后重试。');
+    changing = true;
+    try {
+      await durable.change(kind, source, directory);
+      return status(source);
+    } finally { changing = false; }
+  }
+  async function initializeKnowledgeQueue() {
+    if (changing) throw Error('正在保存素材设置，请稍后重试。');
+    changing = true;
+    try { await durable.initializeKnowledgeQueue(); }
+    finally { changing = false; }
+  }
+  async function recoverKnowledgeQueue() {
+    if (changing) throw Error('正在保存素材设置，请稍后重试。');
+    changing = true;
+    try { await durable.recoverKnowledgeQueue(); }
+    finally { changing = false; }
+  }
+  return { active, status, change, changeDurable, initializeKnowledgeQueue, recoverKnowledgeQueue, allowFile, resources, close,
+    knowledgeDirectory: durable.knowledgeDirectory, assertKnowledgeDirectory: durable.assertKnowledgeDirectory,
+    bindKnowledgeDatabase: durable.bindKnowledgeDatabase, readKnowledgeQueue: durable.readKnowledgeQueue, queueOwner: durable.queueOwner,
+    resultDirectory: durable.resultDirectory };
 }

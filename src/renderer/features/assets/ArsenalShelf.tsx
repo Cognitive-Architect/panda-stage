@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
 import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
 import { shelfApproval, type ArsenalCard, type ArsenalCollectionAction, type ArsenalCollectionResult, type ArsenalInspectionHandoff, type FlaLibraryCandidate, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
-import { comparisonIdentity, panComparison, useComparison } from './ArsenalCompare';
+import { comparisonIdentity, handoffCandidates, handoffObservation, handoffPurposes, panComparison, useComparison, type HandoffPurpose } from './ArsenalCompare';
 import { trialCandidateIdentity } from './arsenalDrag';
-import { useArsenalMotion } from './useArsenalMotion';
+import { useArsenalMotion, type GuardedMotionItem } from './useArsenalMotion';
+import { ArsenalFrameCompare } from './ArsenalFrameCompare';
 import { ArsenalSource } from './ArsenalSource';
 import { ArsenalAccess, type Scope } from './ArsenalAccess';
 import { ArsenalVariants } from './ArsenalVariants';
@@ -22,7 +24,8 @@ const groups = { active: '本轮保留', favorites: '收藏', 'director-approved
 
 const detached = (card: ArsenalCard) => card.candidate.sourceVersion.startsWith('shelf:');
 
-export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen, onGap }: {
+export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen, onGap, navigationTarget }: {
+  navigationTarget?: HTMLElement | null;
   project?: Project; libraryToken?: string; onOpen?(plan: string): void; onGap?(candidate: FlaLibraryCandidate, frameIndex: number, digest: string): void;
   invoke: Invoke; onPick(card: ArsenalCard, resolve?: () => Promise<ArsenalCard['candidate']>, digest?: string): void; isSelected(card: ArsenalCard): boolean;
   locked: boolean; query: string; revision: number; draggable?: boolean; onQuery?(value: string): void;
@@ -32,6 +35,12 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [handoffError, setHandoffError] = useState('');
   const handoffGeneration = useRef(0);
+  const presentationRead = useRef(0);
+  const [handoffPresenting, setHandoffPresenting] = useState(false);
+  const [handoffPurpose, setHandoffPurpose] = useState<HandoffPurpose>('all');
+  const [handoffSearch, setHandoffSearch] = useState('');
+  const [handoffPageSize, setHandoffPageSize] = useState(12);
+  const [handoffPage, setHandoffPage] = useState(0);
   const [group, setGroup] = useState<Group>('active');
   const [items, setItems] = useState<ArsenalCard[]>([]);
   const [next, setNext] = useState<number | null>(null);
@@ -83,7 +92,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   }
 
   const invalidateHandoff = useCallback(() => {
-    ++handoffGeneration.current; setHandoffBusy(false); setHandoff(undefined); setHandoffError('助手候选或预览权限已变化，请重新核对批次。');
+    ++handoffGeneration.current; setHandoffBusy(false); setHandoffPresenting(false); setHandoff(undefined); setHandoffError('助手候选或预览权限已变化，请重新核对批次。');
   }, []);
   const motion = useArsenalMotion(invoke, busy || locked || offline || transfer, invalidateHandoff);
   useEffect(() => motion.stop, [motion.stop, pair, query, items]);
@@ -171,7 +180,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     finally { setBusy(false); }
   }
 
-  async function updateAccess(operation: Extract<Parameters<Invoke>[0], { kind: 'agent-preview' | 'agent-access' }>) {
+  async function updateAccess(operation: Extract<Parameters<Invoke>[0], { kind: 'agent-preview' | 'agent-access' | 'agent-source-preferences' }>) {
     const id = ++ticket.current;
     setBusy(true);
     setError('');
@@ -261,14 +270,19 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   useEffect(() => { setUndo(undefined); }, [libraryToken, invoke]);
 
   useEffect(() => {
-    setHandoff(undefined); setBatchId(''); setHandoffError(''); setHandoffBusy(false);
+    setHandoff(undefined); setBatchId(''); setHandoffError(''); setHandoffBusy(false); setHandoffPresenting(false);
     return () => { handoffGeneration.current++; };
   }, [invoke, libraryToken]);
 
   async function openHandoff(requested = batchId) {
     if (handoffBusy || locked || busy) return;
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(requested.trim())) { setHandoffError('请输入有效的助手批次 ID。'); return; }
-    motion.stop(); if (!handoff) resetGrounds(); setBatchId(requested.trim());
+    motion.stop();
+    if (!handoff || handoff.batchId !== requested.trim()) {
+      resetGrounds(); comparison.setOriginal(false);
+      setHandoffPurpose('all'); setHandoffSearch(''); setHandoffPageSize(12); setHandoffPage(0);
+    }
+    setBatchId(requested.trim());
     const id = ++handoffGeneration.current;
     setHandoffBusy(true); setHandoffError('');
     try {
@@ -280,11 +294,33 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       if (id === handoffGeneration.current) { setHandoff(undefined); setHandoffError(e instanceof Error ? e.message : '无法接手助手批次。'); }
     } finally { if (id === handoffGeneration.current) setHandoffBusy(false); }
   }
+  async function refreshPresentation(applyView: () => void) {
+    if (!handoff || handoffBusy || locked || busy) return;
+    motion.stop();
+    const generation = handoffGeneration.current, read = ++presentationRead.current;
+    const current = () => generation === handoffGeneration.current && read === presentationRead.current;
+    setHandoffBusy(true); setHandoffPresenting(true); setHandoffError('');
+    try {
+      const response = await invoke({ kind: 'inspection-handoff', batchId: handoff.batchId,
+        presentationPins: handoff.rows.flatMap(row => row.candidate && row.sourceDigest && row.frameIndex !== undefined
+          ? [{ id: row.id, sourceVersion: row.candidate.sourceVersion, sourceDigest: row.sourceDigest,
+            frameIndex: row.frameIndex, ...(row.card && { cardId: row.card.id }) }] : []) });
+      if (!current()) return;
+      if (response?.kind !== 'inspection-handoff' || response.presentationBasis !== 'retained-receipt-metadata-only' ||
+        response.batchId !== handoff.batchId) throw Error('助手批次不可用。');
+      setHandoff(response); applyView();
+    } catch (e) {
+      if (current()) { setHandoff(undefined); setHandoffError(e instanceof Error ? e.message : '无法核对助手批次。'); }
+    } finally { if (current()) { setHandoffBusy(false); setHandoffPresenting(false); } }
+  }
+  const handoffBatchId = handoff?.batchId;
+  // The same authorized retained card stays mounted during a presentation
+  // check. Do not force another exact cover read just for ordering or scale.
   const handoffInvoke: Invoke = useCallback(async operation => {
-    if (handoff && operation.kind === 'shelf' && operation.action.type === 'cover') {
+    if (handoffBatchId && operation.kind === 'shelf' && operation.action.type === 'cover') {
       const generation = handoffGeneration.current;
       try {
-        const result = await invoke({ kind: 'inspection-handoff', batchId: handoff.batchId, coverId: operation.action.id });
+        const result = await invoke({ kind: 'inspection-handoff', batchId: handoffBatchId, coverId: operation.action.id });
         if (generation !== handoffGeneration.current) return null;
         if (result?.kind === 'inspection-handoff' && result.cover?.cardId === operation.action.id)
           return { kind: 'thumbnail', pngBase64: result.cover.pngBase64 };
@@ -293,7 +329,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       return null;
     }
     return invoke(operation);
-  }, [handoff, invoke, invalidateHandoff]);
+  }, [handoffBatchId, invoke, invalidateHandoff]);
   if (collectionsOpen) {
     const membership = (data: FormData) => data.get('membership') === 'explicit'
       ? { mode: 'explicit' as const, ids: compared.filter(id => items.some(card => card.id === id)) }
@@ -329,8 +365,14 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         <Button type="submit" variant="secondary" disabled={collectionBusy || locked}>加入当前目录</Button>
       </form>
       {collectionError && <span role="alert">{collectionError}</span>}
-      {collections?.collections.map(item => <Button key={item.id} variant="secondary" disabled={collectionBusy || locked}
-        onClick={() => void collectionAction({ type: 'collection-read', id: item.id })}>{item.name} · {groups[item.group]} {item.query}</Button>)}
+      {(() => {
+        const navigation = <div className="arsenal-source-collections" aria-label="跨库集合选择">
+          {collections?.collections.map(item => <Button key={item.id} variant="secondary" disabled={collectionBusy || locked}
+        title={item.name + ' · ' + groups[item.group] + ' ' + item.query} onClick={() => void collectionAction({ type: 'collection-read', id: item.id })} aria-pressed={collections.selected?.id === item.id}>
+          <span>{item.name} · {groups[item.group]} {item.query}</span></Button>)}
+        </div>;
+        return navigationTarget ? createPortal(navigation, navigationTarget) : navigation;
+      })()}
       {collections?.selected && <>
         <p>{collections.selected.name} · 助手接续 ID：<code>{collections.selected.id}</code></p>
         {collections.rows.map(row => <div key={row.root + ':' + row.card.id}>
@@ -347,28 +389,90 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   }
   if (handoff) {
     const retained = handoff.rows.flatMap(row => row.card ? [row.card] : []);
-    const cards = [...new Map(retained.map(card => [card.id, card])).values()];
+    const unique = [...new Map(retained.map(card => [card.id, card])).values()];
+    const ordered = handoffCandidates(unique, handoffPurpose, handoffSearch);
+    const page = Math.min(handoffPage, Math.max(0, Math.ceil(ordered.length / handoffPageSize) - 1));
+    const cards = ordered.slice(page * handoffPageSize, (page + 1) * handoffPageSize);
+    const boardLocked = busy || locked || handoffBusy;
+    const motionPairs: [GuardedMotionItem, GuardedMotionItem][] = [];
+    for (let i = 0; i + 1 < cards.length; i += 2) {
+      const pair = cards.slice(i, i + 2).flatMap(card => {
+        const expectedDigest = handoff.rows.find(row => row.card?.id === card.id)?.sourceDigest;
+        return expectedDigest && !card.candidate.archiveEntry && /\.fla$/iu.test(card.candidate.relativePath)
+          ? [{ id: card.id, candidate: card.candidate, frameCount: card.frameCount, expectedDigest }] : [];
+      });
+      if (pair.length === 2 && pair.some(row => row.frameCount > 1)) motionPairs.push([pair[0]!, pair[1]!]);
+    }
     const reasons = { 'not-started': '尚未完成', checking: '检查中', 'inspection-failed': '精查未通过',
       'retain-unverified': '保留回执未核实', 'source-unverified': '来源未核实或批次已变化',
       'restricted-or-outside': '非当前目录、受限或无法核实', 'no-consumers': '已无镜头需要，不再备料' };
     return <div className="arsenal-shelf" aria-label="助手候选对比">
       <div className="arsenal-shelf-bar">
-        <Button variant="secondary" onClick={() => { ++handoffGeneration.current; motion.stop(); resetGrounds(); setHandoffBusy(false); setHandoff(undefined); }}>返回原选集</Button>
+        <Button variant="secondary" onClick={() => { ++handoffGeneration.current; motion.stop(); resetGrounds(); setHandoffBusy(false); setHandoffPresenting(false); setHandoff(undefined); }}>返回原选集</Button>
         <Button variant="secondary" disabled={handoffBusy || locked || busy} onClick={() => void openHandoff()}>重新核对批次</Button>
         <IconButton aria-label="悬停试播" aria-pressed={motion.enabled} title={motion.enabled ? '关闭悬停试播' : '开启悬停试播'}
           icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
         {comparison.tools(cards.some((item, index) => index % 2 === 0 && !!item.originalSize && !!cards[index + 1]?.originalSize), motion.stop)}
+        <select aria-label="观察目的" value={handoffPurpose} disabled={boardLocked} onChange={event => {
+          const purpose = event.target.value as HandoffPurpose;
+          void refreshPresentation(() => {
+            setHandoffPurpose(purpose); setHandoffPage(0); comparison.setOriginal(purpose === 'ratio');
+          });
+        }}>
+          {Object.entries(handoffPurposes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        <select aria-label="每组候选数量" value={handoffPageSize} disabled={boardLocked} onChange={event => {
+          const count = Number(event.target.value);
+          void refreshPresentation(() => { setHandoffPageSize(count); setHandoffPage(0); });
+        }}>
+          {[2, 4, 8, 12].map(count => <option key={count} value={count}>{count} 件/组</option>)}
+        </select>
+        <form className="arsenal-shelf-bar-search" onSubmit={event => {
+          event.preventDefault();
+          const search = String(new FormData(event.currentTarget).get('query') ?? '').trim();
+          void refreshPresentation(() => { setHandoffSearch(search); setHandoffPage(0); });
+        }}>
+          <input name="query" aria-label="图板原名、演员或标签" placeholder="原名、演员或标签" maxLength={80}
+            key={handoff.batchId} defaultValue={handoffSearch} disabled={boardLocked} />
+          <Button type="submit" variant="secondary" disabled={boardLocked}>筛选</Button>
+        </form>
       </div>
-      <p>助手精查批次 {handoff.batchId} · 已核实条目 {retained.length} / {handoff.rows.length} · 独立候选 {cards.length}。仅是原件帧证据，不代表整段动作或导演认可。</p>
+      {handoffBusy ? <p role="status">正在核对助手候选…</p> : <>
+      <p>已核实条目 {retained.length} / {handoff.rows.length} · 独立候选 {unique.length}。仅是原件帧证据，不代表整段动作或导演认可。{
+        handoff.presentationBasis && '本次仅核对权限与元数据。'
+      }</p>
+      {unique.length !== cards.length && <div className="arsenal-shelf-bar-search">
+        <small>{cards.length ? page * handoffPageSize + 1 : 0}–{page * handoffPageSize + cards.length} / {ordered.length} 件</small>
+        <Button variant="secondary" disabled={boardLocked || page === 0} onClick={() => {
+          void refreshPresentation(() => setHandoffPage(page - 1));
+        }}>上一组</Button>
+        <Button variant="secondary" disabled={boardLocked || (page + 1) * handoffPageSize >= ordered.length} onClick={() => {
+          void refreshPresentation(() => setHandoffPage(page + 1));
+        }}>下一组</Button>
+      </div>}
+      {!!handoffSearch && !ordered.length && <span>没有匹配的候选</span>}
+      {handoffPurpose === 'trial' && <>
+        <small>缺失动作段未核实。失败与待查画格见下方。</small>
+        {handoff.surveyRequirements && <div aria-label="助手名称查找要求">
+          <small>已绑定的名称查找范围（非动作识别）</small>
+          <ul>{handoff.surveyRequirements.items.map(row => <li key={row.requirement}>{row.requirement} · {
+            row.status === 'name-observed' ? '有名称线索' : row.status === 'not-found-in-name-scope' ? '当时查找范围未发现' : '未知'
+          }</li>)}</ul>
+        </div>}
+      </>}
+      <details><summary>来源与诊断</summary><small>助手精查批次 {handoff.batchId}</small></details>
       {handoffError && <span role="alert">{handoffError}</span>}
       {handoff.rows.filter(row => !row.card).map(row => <div key={row.id}>
         <span>{row.candidate?.libraryItemName ?? '未核实候选'} · {row.reason ? reasons[row.reason] : '待核对'}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'}</span>
         {row.candidate && row.frameIndex !== undefined && row.sourceDigest && onGap && <Button variant="secondary" disabled={locked || busy || handoffBusy}
           onClick={() => { motion.stop(); onGap(row.candidate!, row.frameIndex!, row.sourceDigest!); }}>核对该候选帧</Button>}
       </div>)}
-      {!handoffBusy && <div className="arsenal-shelf-list" data-compare={true}>
+      </>}
+      {!!motionPairs.length && !handoffBusy && <ArsenalFrameCompare key={JSON.stringify(motionPairs)}
+        pairs={motionPairs} motion={motion} disabled={locked || busy} pauseGroundPicking={comparison.pauseGroundPicking} onLocate={onGap} />}
+      {(!handoffBusy || handoffPresenting) && <div className="arsenal-shelf-list" data-compare={true} hidden={handoffBusy}>
         {cards.map((card, index) => <ShelfItem key={card.id} card={card} invoke={handoffInvoke} readOnly
-          comparison={comparison} peer={cards[index % 2 ? index - 1 : index + 1]}
+          observation={handoffObservation(card, handoffPurpose)} comparison={comparison} peer={cards[index % 2 ? index - 1 : index + 1]}
           showSource={() => undefined} edit={() => undefined} compare={() => undefined}
           motion={motion} hover={() => {
             const pair = cards.slice(index - index % 2, index - index % 2 + 2).flatMap(item => {
@@ -381,7 +485,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
             const digest = handoff.rows.find(row => row.card?.id === card.id)?.sourceDigest;
             if (digest) onPick(card, async () => card.candidate, digest);
           }} selected={isSelected(card)} checked={false}
-          locked={busy || locked || handoffBusy} />)}
+          locked={boardLocked} />)}
       </div>}
     </div>;
   }
@@ -392,17 +496,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     <ArsenalShelfTransfer libraryToken={libraryToken} offline={offline} onOpen={onOpen}
       onRestore={() => { setPair(false); setCompared([]); void read(); }} onClose={() => setTransfer(false)} />
   </div>;
-  return <div className="arsenal-shelf">
+  const navigation = <div className="arsenal-source-collections" aria-label="选集与集合导航">
     <Button variant="secondary" disabled={busy || locked || offline || handoffBusy}
       onClick={() => { motion.stop(); setCollectionsOpen(true); void collectionAction({ type: 'collections' }); }}>跨库集合</Button>
-    <form className="arsenal-shelf-bar" onSubmit={event => { event.preventDefault(); void openHandoff(String(new FormData(event.currentTarget).get('batchId') ?? '')); }}>
-      <input name="batchId" aria-label="助手精查批次 ID" defaultValue={batchId} maxLength={36} required
-        placeholder="助手精查批次 ID" disabled={busy || locked || handoffBusy} />
-      <Button type="submit" variant="secondary" disabled={busy || locked || handoffBusy}>接手助手候选</Button>
-      {handoffError && <span role="alert">{handoffError}</span>}
-    </form>
-    <div className="arsenal-shelf-bar">
-      <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
+    <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
         const filter = filters.find(item => item.id === e.target.value);
         if (filter) { setLookup('literal'); setGroup(filter.group); onQuery?.(filter.query); }
         else {
@@ -415,15 +512,26 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
           {filters.map(filter => <option key={filter.id} value={filter.id}>{filter.query} · {groups[filter.group]}</option>)}
         </optgroup>}
       </select>
+  </div>;
+  return <div className="arsenal-shelf">
+    {navigationTarget ? createPortal(navigation, navigationTarget) : navigation}
+    <form className="arsenal-shelf-bar" onSubmit={event => { event.preventDefault(); void openHandoff(String(new FormData(event.currentTarget).get('batchId') ?? '')); }}>
+      <input name="batchId" aria-label="助手精查批次 ID" defaultValue={batchId} maxLength={36} required
+        placeholder="助手精查批次 ID" disabled={busy || locked || handoffBusy} />
+      <Button type="submit" variant="secondary" disabled={busy || locked || handoffBusy}>接手助手候选</Button>
+      {handoffError && <span role="alert">{handoffError}</span>}
+    </form>
+    <div className="arsenal-shelf-bar">
       {!!query.trim() && lookup === 'literal' && <IconButton aria-label={saved ? '移除智能集合' : '保存智能集合'}
         title={saved ? '移除智能集合' : '保存智能集合'} variant="secondary" disabled={busy}
         icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}
       {preview && <IconButton aria-label={previewLabel} title={previewLabel} variant="secondary"
         disabled={busy || locked || offline || preview === 'inherited'}
         icon={preview === 'allowed' ? <Eye size={16} /> : <EyeOff size={16} />} onClick={() => void updateAccess({ kind: 'agent-preview', allowed: preview === 'blocked' })} />}
-      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited, scope.visualRemaining].join('/')}
+      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited, scope.visualRemaining, scope.sourcePriority, scope.externalAnalysis].join('/')}
         scope={scope} projectId={project?.id} disabled={busy || locked || offline}
-        onSave={value => updateAccess({ kind: 'agent-access', scope: value })} />}
+        onSave={value => updateAccess({ kind: 'agent-access', scope: value })}
+        onSavePreferences={preferences => updateAccess({ kind: 'agent-source-preferences', preferences })} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
       {libraryToken && <IconButton aria-label="备份与迁移" title="备份与迁移" variant="secondary" disabled={busy || locked}
@@ -498,8 +606,21 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   </div>;
 }
 
-function ShelfItem({ card, showSource, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer, readOnly }: {
-  comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard; readOnly?: boolean;
+// A peer's expected motion observation can be compared before React's layout
+// effects run; a missing or pending sample has no display identity. Hover
+// may reuse geometry on identical bytes+size, while manual sampling pins the
+// explicitly requested frame even when its PNG repeats.
+function comparisonMediaKey(card: ArsenalCard, motion: ReturnType<typeof useArsenalMotion>) {
+  const sample = motion.samples?.get(card.id);
+  const manual = motion.manual?.cards.some(item => item.id === card.id);
+  if (manual && !sample) return;
+  const size = sample?.originalSize ?? card.originalSize;
+  return sample ? JSON.stringify([comparisonIdentity(card), 'motion', manual ? sample.frameIndex : null,
+    size?.width, size?.height, sample.pngBase64]) : JSON.stringify([comparisonIdentity(card), 'still']);
+}
+
+function ShelfItem({ card, showSource, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer, readOnly, observation }: {
+  comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard; readOnly?: boolean; observation?: string;
   draggable?: boolean; motion: ReturnType<typeof useArsenalMotion>; hover(): void;
   card: ArsenalCard; showSource(): void; invoke: Invoke; selected: boolean; press(): void;
   relink?(): void; checked: boolean; compare(): void; edit(patch: Edit['change']): void; locked: boolean;
@@ -529,13 +650,19 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
   const name = sourceTimelineIndex === undefined ? libraryItemName
     : [fileCaption(archiveEntry ?? relativePath), libraryItemName].filter(Boolean).join(' · ');
   const sample = motion.samples?.get(card.id);
+  const manual = motion.manual?.cards.some(item => item.id === card.id);
   const pictureSize = sample?.originalSize ?? card.originalSize;
-  // Identical thumbnail bytes may be emitted for differently sized source
-  // frames. Remeasure original-space scale as well as still/motion mode.
-  const measurementKey = JSON.stringify([identity, !!sample, pictureSize?.width, pictureSize?.height]);
-  const movingPair = !!sample || !!(peer && motion.samples?.has(peer.id));
-  const line = comparison?.groundLine(card, peer, movingPair);
-  const picture = sample?.pngBase64 ?? (loadedCover?.identity === identity ? loadedCover.pngBase64 : undefined);
+  const movingPair = !!manual || !!sample || !!(peer && motion.samples?.has(peer.id));
+  const picture = sample?.pngBase64 ?? (!manual && loadedCover?.identity === identity ? loadedCover.pngBase64 : undefined);
+  const mediaKey = comparisonMediaKey(card, motion);
+  const measurementKey = picture && mediaKey ? (sample ? mediaKey : JSON.stringify([mediaKey, picture])) : undefined;
+  const peerMediaKey = peer ? comparisonMediaKey(peer, motion) : undefined;
+  const display = comparison?.display;
+  useLayoutEffect(() => {
+    display?.(card.id, identity, mediaKey, measurementKey);
+    return () => display?.(card.id, identity);
+  }, [display, card.id, identity, mediaKey, measurementKey]);
+  const line = comparison?.groundLine(card, peer, movingPair, measurementKey, peerMediaKey);
   const voted = shelfApproval(card, 'director');
   const endorsement = !card.approved ? '' : card.approvedBy === 'both' ? '导演认可 · 助手推荐'
     : voted ? '导演认可' : card.approvedBy === 'agent' ? '助手推荐' : '认可人未知';
@@ -544,9 +671,10 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
     <button draggable={draggable && !locked && !comparison?.groundPicking} className="arsenal-shelf-item" title={[name, frame, card.actor, endorsement, relativePath, card.note].filter(Boolean).join('\n')}
       data-trial-candidate={trialCandidateIdentity(card.candidate)} data-trial-frame={card.frameIndex}
       aria-label={'选集 ' + name + ' ' + frame} aria-pressed={selected} disabled={locked}
-      onPointerEnter={comparison?.zoom || comparison?.groundPicking ? undefined : hover}
-      onPointerMove={comparison?.groundPicking ? undefined : comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.stop} onPointerCancel={motion.stop}
+      onPointerEnter={motion.manual || comparison?.zoom || comparison?.groundPicking ? undefined : hover}
+      onPointerMove={comparison?.groundPicking ? undefined : comparison?.zoom ? panComparison : motion.move} onPointerLeave={motion.manual ? undefined : motion.stop} onPointerCancel={motion.manual ? undefined : motion.stop}
       onClick={event => {
+        if (motion.manual) return;
         motion.stop();
         if (comparison?.groundPicking) {
           const image = event.currentTarget.querySelector('img');
@@ -558,15 +686,16 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
       <span className="arsenal-shelf-art" data-bg={comparison?.background}>
         <span className="arsenal-shelf-view" data-zoom={comparison?.zoom}>
           {picture && <img key={comparison ? measurementKey : 'cover'} src={'data:image/png;base64,' + picture}
-            style={comparison?.style(card, peer, movingPair)} alt="" draggable={false}
-            onLoad={event => comparison?.measure(card, event.currentTarget, pictureSize, !!sample)} />}
+            style={comparison?.style(card, peer, movingPair, measurementKey, peerMediaKey)} alt="" draggable={false}
+            onLoad={event => { if (measurementKey) comparison?.measure(card, event.currentTarget, measurementKey, pictureSize, !!sample); }} />}
           {line !== undefined && <span className="arsenal-shelf-ground-line" aria-hidden="true" style={{ top: line + '%' }} />}
         </span>
         {card.decision === 'locked' && <Lock size={16} />}
       </span>
       <span className="arsenal-caption">{name}</span>
-      <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
+      <small>{relink && '仅封面 · '}{sample ? (manual ? '抽查 · 第 ' : '试播 · 第 ') + (sample.frameIndex + 1) + ' 帧' : manual ? '抽查帧未显示' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
     </button>
+    {observation && <small className="arsenal-observation" title={observation}>{observation}</small>}
     {comparison?.groundPicking && !movingPair && comparison.groundValue(card) !== undefined && <label>地面位置
       <input type="range" aria-label={'地面位置 ' + name} min={0} max={100} step={1} disabled={locked}
         value={Math.round(comparison.groundValue(card)! * 100)} onChange={event => comparison.adjustGround(card, Number(event.target.value) / 100)} />

@@ -33,10 +33,23 @@ export function traceImageDerivation(project: Project, assetId: string, use: Par
   const selected = images.get(assetId);
   if (!selected) throw new Error('找不到派生图片。');
   const references = indexProjectAssetReferences(project);
+  const finalShots = new Set((project.shotFinals ?? []).map(record => record.shotId));
   function row(asset: ImageAsset) {
     const refs = (references.get(asset.id) ?? []).filter(ref => ref.kind !== 'expression-tone-source');
     const evidence = imageSourceEvidence(project, asset, use);
+    // Directory references only, including an exact direct Shot path.
+    // No inference that a skin/animation reference appears in finished pixels.
+    const directShotIndices = [...new Set(refs.flatMap(ref => {
+      const index = /^shots\[(\d+)\]\./u.exec(ref.path)?.[1];
+      return index === undefined ? [] : [Number(index)];
+    }))];
+    const directShotReferences = directShotIndices.slice(0, 24).flatMap(index => {
+      const shot = project.shots[index];
+      return shot ? [{ shotId: shot.id, name: shot.name,
+        finalRecordPresent: finalShots.has(shot.id) }] : [];
+    });
     return { assetId: asset.id, name: asset.name, version: asset.sha256, derivedSource: asset.derivedSource,
+      directShotReferences, omittedDirectShots: Math.max(0, directShotIndices.length - 24),
       catalogDecision: evidence.status, catalogEvidence: evidence.evidence?.declaration,
       references: refs.slice(0, 8), omittedReferences: Math.max(0, refs.length - 8) };
   }
@@ -55,7 +68,7 @@ export function traceImageDerivation(project: Project, assetId: string, use: Par
     if (chain.length >= 16) { terminal = 'limit'; break; }
     const parent = images.get(parentId);
     if (!parent) { terminal = 'parent-missing'; break; }
-    const pinned = current.derivedSource?.expressionTone?.sourceSha256 ?? current.derivedSource?.gapPatch?.sourceSha256;
+    const pinned = current.derivedSource?.expressionTone?.sourceSha256 ?? current.derivedSource?.gapPatch?.sourceSha256 ?? current.derivedSource?.skinRecolor?.sourceSha256;
     if (pinned && parent.sha256 !== pinned) {
       record.parentLink = 'recorded-version-changed';
       terminal = 'recorded-parent-version-changed';

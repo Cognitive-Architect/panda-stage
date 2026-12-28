@@ -5,6 +5,7 @@ import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../.
 import { deliveryProject } from '../../src/shared/export-delivery';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { buildDialogueSubtitleCues } from '../../src/shared/preview/dialogue-subtitle';
+import { freezeDeliveryProvenance, sealedPerformanceRange } from '../../src/main/services/delivery-provenance';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
 import { asExpressionCharacter } from '../helpers/characterAssertions';
@@ -745,7 +746,13 @@ it('prepares export with a missing Adaptive Parts expression file and includes i
   project = service.setMouthOpenAsset(project, characterId, IDS.assetChar2);
   const layer = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, characterId, { x: 900, y: 500 });
   project = upsertMouthCueEventAtTime(layer.project, IDS.shot, layer.layer.id, 'open', 800);
+  const sequenceId = randomUUID();
+  project = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '整片', occurrences: [{ id: randomUUID(), shotId: IDS.shot,
+      sourceInMs: 0, sourceOutMs: project.shots[0]!.durationMs }] }] });
   const fixture = await harness({ project, reader: new MainProjectAssetReader() });
+  fixture.setCurrent({ ...fixture.getCurrent(), dirty: false });
+  const archives: NonNullable<ReturnType<typeof freezeDeliveryProvenance>>[] = [];
   for (const asset of fixture.project.assets) {
     if (asset.id !== expressionId) await writeFile(path.join(fixture.projectRoot, asset.relativePath), png);
   }
@@ -755,6 +762,9 @@ it('prepares export with a missing Adaptive Parts expression file and includes i
     expect(result.status).toBe('PREPARATION_READY');
     if (result.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(result));
     const candidate = result.candidate;
+    const archive = freezeDeliveryProvenance(randomUUID(), candidate, false)!;
+    expect(archive).toBeDefined();
+    archives.push(archive);
     const shot = candidate.project.shots[0]!;
     const urls = Object.fromEntries(candidate.mediaManifest.map(({ assetId }) => [assetId, `blob:${assetId}`]));
     const model = buildStageRenderModel(candidate.project, evaluateShotAtTime(shot, 0, candidate.project), urls);
@@ -766,6 +776,10 @@ it('prepares export with a missing Adaptive Parts expression file and includes i
   expect(await prepare('corrupt.mp4')).toBe(IDS.assetChar);
   await writeFile(path.join(fixture.projectRoot, 'assets/expression.png'), png);
   expect(await prepare('repaired.mp4')).toBe(expressionId);
+  const range = { shotId: IDS.shot, startMs: 0, endMs: 250 };
+  expect(sealedPerformanceRange(archives[0]!, project, range, 1000)).toBeUndefined();
+  expect(sealedPerformanceRange(archives[1]!, project, range, 1000)).toBeUndefined();
+  expect(sealedPerformanceRange(archives[2]!, project, range, 1000)).toMatchObject({ startFrame: 0, endFrame: 6 });
   await fixture.service.dispose();
 });
 

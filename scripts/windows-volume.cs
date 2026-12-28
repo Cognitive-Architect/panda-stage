@@ -29,7 +29,9 @@ public static class PandaVolume {
       throw new InvalidOperationException("Expected one file");
     FindData data;
     IntPtr handle = FindFirstFile(file, out data);
-    if (handle == new IntPtr(-1)) throw new InvalidOperationException("File attributes unavailable");
+    // Missing/denied files are a normal unknown metadata result, not a
+    // broken transport requiring a helper restart. Do not open the leaf.
+    if (handle == new IntPtr(-1)) return UInt32.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture);
     try {
       return data.attributes.ToString(System.Globalization.CultureInfo.InvariantCulture);
     } finally { FindClose(handle); }

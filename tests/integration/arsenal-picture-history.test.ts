@@ -7,7 +7,7 @@ import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-vi
 import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
-import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema, LIBRARY_FRAME_SIDE } from '../../src/shared/fla-library-api';
 
 const cloud = vi.hoisted(() => ({ filename: '' }));
 vi.mock('../../src/main/services/windows-volume', async importOriginal => {
@@ -50,6 +50,12 @@ it('revalidates old metadata without decoding or reviving denied pixels; guarded
     ] });
     expect(searched).toMatchObject({ kind: 'pictures', items: [{ relativePath: 'good.png' }] });
     expect(decode.mock.calls.every(([file]) => file.endsWith('good.png'))).toBe(true);
+    const guardedSample = FlaLibraryOperationSchema.parse({ kind: 'visual', historyGuard: true,
+      pixels: new Uint8Array(LIBRARY_FRAME_SIDE ** 2 * 4).fill(255), aspect: 'appearance' });
+    decode.mockClear();
+    const pixelSearch = await browser.read(root, guardedSample);
+    expect(pixelSearch).toMatchObject({ kind: 'pictures', items: expect.arrayContaining([expect.objectContaining({ relativePath: 'good.png' })]) });
+    expect(decode.mock.calls.every(([file]) => !file.includes('denied.png') && !file.includes('cloud.png'))).toBe(true);
     // Guarded browse has no reference and needs asynchronous related-source
     // decoration on each image. Revocation during that await must be seen by
     // the final publication check, not after its supposedly current row escapes.

@@ -38,6 +38,9 @@ async function executeGuardedFlaImport(
   };
   const invalid = check();
   if (invalid) return invalid;
+  if ((command.name === 'fla.sequence.import' || command.name === 'fla.snapshot.import') && command.placement?.recoverOnly && before.dirty) {
+    return fail('UNAVAILABLE', 'Save or reopen the intended Project before checking this placement. No import started.');
+  }
   let lease: ReturnType<typeof editorProjectStore.acquireProjectOperationLease> | undefined;
   let started = false;
   try {
@@ -163,19 +166,21 @@ export function executeDesktopFlaSnapshot(
         ok: false, code: 'COMMAND_FAILED', message,
         recovery: { reason: 'rollback', ...(residualPaths?.length ? { residualPaths } : {}) },
       };
+      if (command.placement?.recoverOnly) return { ok: false, code: 'COMMAND_FAILED', message, outcomeUnknown: true, recovery: { reason: 'unknown' } };
       return fail(code === 'STALE_PROJECT_REVISION' ? 'REVISION_CONFLICT'
         : code === 'SESSION_NOT_FOUND' || code === 'STALE_PREVIEW' ? 'NOT_FOUND' : 'COMMAND_FAILED', message);
     }
     const sameInstance = editorProjectStore.getProjectInstanceId() === command.session.instanceId;
     if (response.placement) {
       if (!sameInstance || editorProjectStore.getSnapshot()?.revision !== response.baseRevision) return uncertainSnapshotCommit();
-      editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '放入 FLA 静帧');
+      if (response.projectChanged) editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '放入 FLA 静帧');
     }
     const editorSynced = sameInstance && (Boolean(response.placement) || !response.projectChanged ||
       applyFlaStaticSnapshotCommitResponse(response, editorProjectStore).applied);
     return { ok: true, data: { changed: response.projectChanged, editorSynced, savedRevision: response.savedRevision,
       revision: sameInstance ? editorProjectStore.getSnapshot()?.revision ?? null : null,
       ...response.placement,
+      ...(!response.projectChanged && response.placement ? { recovered: true } : {}),
       assetId: response.result.assetId, status: response.result.status, targetFileName: response.result.targetFileName } };
   });
 }
@@ -210,20 +215,22 @@ export function executeDesktopFlaSequence(
         ok: false, code: 'COMMAND_FAILED', message,
         recovery: { reason: 'rollback', ...(residualPaths?.length ? { residualPaths } : {}) },
       };
+      if (command.placement?.recoverOnly) return { ok: false, code: 'COMMAND_FAILED', message, outcomeUnknown: true, recovery: { reason: 'unknown' } };
       return fail(code === 'STALE_PROJECT_REVISION' ? 'REVISION_CONFLICT'
         : code === 'SESSION_NOT_FOUND' || code === 'STALE_SEQUENCE' ? 'NOT_FOUND' : 'COMMAND_FAILED', message);
     }
     if (editorProjectStore.getProjectInstanceId() !== command.session.instanceId ||
         editorProjectStore.getSnapshot()?.revision !== response.baseRevision) return uncertainSequenceCommit();
-    if (response.placement) {
+    if (response.placement && response.projectChanged) {
       editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '放入 FLA 逐帧动画');
-    } else applyFlaFrameSequenceCommitResponse(response, editorProjectStore);
+    } else if (response.projectChanged) applyFlaFrameSequenceCommitResponse(response, editorProjectStore);
     const priorIds = new Set(before.project.animations.map(animation => animation.id));
-    const animationId = command.mode === 'animation'
+    const recoveredLayer = response.placement && !response.projectChanged ? response.project.shots.find(s => s.id === response.placement?.shotId)?.layers.find(l => l.id === response.placement?.layerId) : undefined;
+    const animationId = recoveredLayer?.source.kind === 'animation' ? recoveredLayer.source.animationId : command.mode === 'animation'
       ? response.project.animations.find(animation => !priorIds.has(animation.id))?.id : undefined;
     return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
       editorSynced: editorProjectStore.getSnapshot()?.revision === response.savedRevision,
-      ...response.placement, ...(animationId ? { animationId } : {}), summary: response.result.summary,
+      ...response.placement, ...(!response.projectChanged && response.placement ? { recovered: true } : {}), ...(animationId ? { animationId } : {}), summary: response.result.summary,
       frames: response.result.items.map(({ frameIndex, assetId, status }) => ({ frameIndex, assetId, status })),
     } };
   });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
 import { evaluateShotAtTime, prepareShotCamera, projectShotDialogueVisual, type Character, type ImageAsset, type Project, type Shot } from '../../../domain';
 import {
@@ -8,6 +8,15 @@ import {
 } from '../../../domain/services/CharacterAppearanceService';
 import { effectiveRigGeometry, activeRiglessAppearance, projectCharacterAppearance, resolveEffectiveRig, resolveLayerCharacter } from '../../../domain/selectors/layerCharacterAppearance';
 import { isBundledGenesisFace } from '../../../domain/services/genesis-face-art';
+import { evaluateFormalExportFrame } from '../../../export-renderer/evaluateExportShotAtTime';
+import { resolveLayerCameraTransform } from '../../../domain/shot-camera';
+import { resolveLayerVisualParts, visualHeadGroupRenderTransform, visualPartRenderTransform } from '../../../domain/selectors/visualParts';
+import { isDrawableStageLayer } from '../../../domain/selectors/coverageMaskGeometry';
+import { resolveVisualWorldMatrix } from '../../../domain/layout/layerAlignDistribute';
+import { konvaTransformToMatrix } from '../../../domain/services/StagePickService';
+import { affineRectViewportRelation, multiplyAffineMatrices } from '../../../shared/affine-matrix';
+import { DEFAULT_FORMAL_EXPORT_DRAW_MODE } from '../../../shared/export-draw-mode';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime } from '../../../domain/timeline/frame-grid';
 import { resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import { resolveCharacterPartVisualSource } from '../../../domain/models/character';
 import type { ProjectResourceImportChooseResponse } from '../../../shared/project-resource-import-api';
@@ -28,20 +37,83 @@ function slotKey({ slot }: Slot): string {
   return slot.kind === 'part' ? slot.partId : 'whole';
 }
 
+// The native canvas and the viewport-eligibility check consume the same
+// formal sample and camera, including rounded manual/hybrid authoring time.
+function formalAppearanceSample(project: Project, shot: Shot, timeMs: number) {
+  const evaluated = evaluateFormalExportFrame(project, shot, timeMs, []).evaluatedShot;
+  const cameraTime = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
+    ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : timeMs;
+  return { evaluated, camera: prepareShotCamera(project, shot, 'static')(cameraTime) };
+}
+type FormalAppearanceSample = ReturnType<typeof formalAppearanceSample>;
+
+function targetEntersViewport(project: Project, shot: Shot | undefined, sample: FormalAppearanceSample | undefined, id: string) {
+  if (!shot || !sample) return false;
+  const layer = sample.evaluated.layers.find(row => row.id === id);
+  if (!layer?.visible || !isDrawableStageLayer(layer) || layer.opacity <= 0 || layer.parentSpaceUnavailable || layer.parentAttachmentFallback) return false;
+  try {
+    const projection = resolveLayerCameraTransform(layer, sample.camera, project.width, project.height);
+    if (!projection) return false;
+    const visual = resolveLayerVisualParts(project, shot, layer, sample.evaluated.timeMs, undefined, { collectCandidates: false });
+    if (!visual.ownerTransform.visible || visual.ownerTransform.opacity <= 0) return false;
+    const display = multiplyAffineMatrices(konvaTransformToMatrix(projection), resolveVisualWorldMatrix(layer, visual));
+    if (!Object.values(display).every(Number.isFinite) || Math.abs(display.a * display.d - display.b * display.c) < 1e-12) return false;
+    // Project each actual affine Part rectangle, including the Head Group
+    // transform, not the axis-aligned union (or an AABB of a rotated strip).
+    // A mesh has no single affine rendered rectangle: do not let its
+    // conservative rest bounds establish visibility. This is geometric
+    // support only, not a rendered alpha/occlusion claim.
+    const head = visual.headGroup && konvaTransformToMatrix(visualHeadGroupRenderTransform(visual.headGroup));
+    return visual.parts.some(part => {
+      if (part.visible === false || (part.opacity ?? 1) <= 0 || part.vectorSkin?.fallback || part.bitmapSkinStatus?.fallback ||
+          part.source.kind === 'adaptive-part-fla-graphic' && !part.flaGraphic) return false;
+      if (part.bitmapSkin || layer.pinWarp) return false;
+      const owner = head && visual.headGroup?.partIds.includes(part.partId) ? multiplyAffineMatrices(display,head) : display;
+      const partDisplay = multiplyAffineMatrices(owner,konvaTransformToMatrix(visualPartRenderTransform(part)));
+      // Same image-local rectangle as native stage picking.
+      const rect = part.imageTransform ? part.localRect : {x:0,y:0,width:part.localRect.width,height:part.localRect.height};
+      return affineRectViewportRelation(partDisplay,rect,project.width,project.height)==='overlap';
+    });
+  } catch { return false; } // Missing/invalid geometry never establishes eligibility.
+}
+
 function CharacterAppearanceFrame({
-  project, shot, timeMs, root, readCanvasImage,
-}: { project: Project; shot: Shot; timeMs: number; root: string; readCanvasImage?: Reader }): React.JSX.Element {
-  const evaluated = useMemo(() => projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project)),
-    [project, shot, timeMs]);
+  project, shot, timeMs, root, readCanvasImage, formal = false, formalSample, onFrameReady,
+}: { project: Project; shot: Shot; timeMs: number; root: string; readCanvasImage?: Reader;
+  formal?: boolean; formalSample?: FormalAppearanceSample; onFrameReady?: (ready: boolean) => void }): React.JSX.Element {
+  const evaluated = useMemo(() => {
+    if (!formal) return projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project));
+    return formalSample?.evaluated ?? evaluateFormalExportFrame(project, shot, timeMs, []).evaluatedShot;
+  }, [project, shot, timeMs, formal, formalSample]);
   const plan = useMemo(() => buildProductPreviewImagePlan(project, shot, evaluated), [evaluated, project, shot]);
   const images = useProductPreviewImages(root, project, { requiredAssetIds: plan.requiredAssetIds }, [], readCanvasImage);
-  const camera = useMemo(() => prepareShotCamera(project, shot, 'static'), [project, shot]);
-  const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, buildProductPreviewCues(shot), timeMs, shot, project.characters);
+  const camera = useMemo(() => formalSample ? undefined : prepareShotCamera(project, shot, 'static'), [project, shot, formalSample]);
+  const cameraTime = formal && (shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid')
+    ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : timeMs;
+  const captions = useMemo(() => resolveActiveSubtitleCaptions(project.subtitleStyles, buildProductPreviewCues(shot),
+    formal ? evaluated.timeMs : timeMs, shot, project.characters), [project, shot, formal, evaluated.timeMs, timeMs]);
+  const cameraView = useMemo(() => formalSample ? formalSample.camera : camera?.(cameraTime), [formalSample, camera, cameraTime]);
+  // A receipt is valid only for the exact evaluated frame and its resolved image URLs.
+  const imageIdentity = JSON.stringify(plan.requiredAssetIds.map(id => [id, images.urls[id]]));
+  const identity = useMemo(() => ({ evaluated, imageIdentity, root, readCanvasImage, status: images.status }),
+    [evaluated, imageIdentity, root, readCanvasImage, images.status]);
+  const [drawn, setDrawn] = useState<typeof identity>();
+  const [failed, setFailed] = useState<typeof identity>();
+  const current = useRef(identity);
+  useLayoutEffect(() => { current.current = identity; }, [identity]);
+  const invalidate = useCallback(() => { if (current.current === identity) { setFailed(identity); setDrawn(undefined); } }, [identity]);
+  const acknowledge = useCallback(() => { if (current.current === identity) setDrawn(identity); }, [identity]);
+  const ready = formal && images.status === 'ready' && drawn === identity && failed !== identity;
+  useLayoutEffect(() => { onFrameReady?.(ready); }, [onFrameReady, ready]);
   return (
     <div className="character-appearance-render" style={{ aspectRatio: project.width / project.height }}>
-      <CanvasStage assetUrls={images.urls} camera={camera(timeMs)} caption={null} captions={captions}
-        evaluatedShot={evaluated} project={project} showStageLabel={false} />
-      {images.status === 'error' ? <small role="alert">当前画面有素材无法读取。</small> : null}
+      <CanvasStage assetUrls={images.urls} camera={cameraView} caption={null} captions={captions}
+        evaluatedShot={evaluated} project={project} showStageLabel={false}
+        degraded={formal && images.status !== 'ready'}
+        drawMode={formal ? DEFAULT_FORMAL_EXPORT_DRAW_MODE : undefined}
+        onReady={formal ? acknowledge : undefined}
+        onError={formal ? invalidate : undefined} onImageResourceFailure={formal ? invalidate : undefined} />
+      {images.status === 'error' || failed === identity ? <small role="alert">当前画面有素材无法读取或绘制失败。</small> : null}
     </div>
   );
 }
@@ -106,6 +178,56 @@ function CharacterAppearanceComparison({
         max={durationMs - 1} min={0} onChange={(event) => { setPlaying(false); setTime(event.currentTarget.valueAsNumber); }} />
     </>
   );
+}
+
+type FormalAppearanceObservation = { before: Project; after: Project; shotId: string; layerId: string | undefined; frame: number };
+
+export function FormalAppearanceComparison({ before, after, root, shotIds, initialShotId, targetLayerIds, readCanvasImage, onObservation }: {
+  before: Project; after: Project; root: string; shotIds: readonly string[]; initialShotId: string | null;
+  targetLayerIds: readonly string[]; readCanvasImage?: Reader; onObservation: (value: FormalAppearanceObservation | undefined) => void;
+}): React.JSX.Element {
+  const [shotId, setShotId] = useState(() => initialShotId && shotIds.includes(initialShotId) ? initialShotId : shotIds[0] ?? '');
+  const oldShot = before.shots.find(shot => shot.id === shotId);
+  const newShot = after.shots.find(shot => shot.id === shotId);
+  const [frame, setFrame] = useState(0);
+  const maxFrame = Math.max(0, exportFrameIndexAtOrAfter(Math.min(oldShot?.durationMs ?? 0, newShot?.durationMs ?? 0), before.fps) - 1);
+  const sample = Math.min(frame, maxFrame);
+  const timeMs = exportFrameTimeMs(sample, before.fps);
+  // Use the formal frame actually passed to each canvas. A draw receipt for
+  // another actor, an invisible layer or a different occurrence is not proof.
+  const oldFrame = useMemo(() => oldShot && formalAppearanceSample(before, oldShot, timeMs), [before, oldShot, timeMs]);
+  const newFrame = useMemo(() => newShot && formalAppearanceSample(after, newShot, timeMs), [after, newShot, timeMs]);
+  const layerId = useMemo(() => targetLayerIds.find(id => targetEntersViewport(before, oldShot, oldFrame, id) &&
+    targetEntersViewport(after, newShot, newFrame, id)), [before, after, oldShot, newShot, oldFrame, newFrame, targetLayerIds]);
+  const observation = useMemo(() => ({ before, after, shotId, layerId, frame: sample }), [before, after, shotId, layerId, sample]);
+  const [left, setLeft] = useState<FormalAppearanceObservation>();
+  const [right, setRight] = useState<FormalAppearanceObservation>();
+  const readyLeft = useCallback((ready: boolean) => setLeft(ready ? observation : undefined), [observation]);
+  const readyRight = useCallback((ready: boolean) => setRight(ready ? observation : undefined), [observation]);
+  const ready = !!layerId && left === observation && right === observation;
+  useLayoutEffect(() => { onObservation(ready ? observation : undefined); }, [onObservation, observation, ready]);
+
+  if (!oldShot || !newShot) return <small role="alert">没有可以核对的共同镜头，不能确认完整换角。</small>;
+  return <>
+    <div className="character-appearance-controls">
+      {shotIds.length > 1 ? <select aria-label="核画镜头" value={shotId} onChange={event => {
+        onObservation(undefined); setFrame(0); setShotId(event.currentTarget.value);
+      }}>
+        {shotIds.map(id => <option key={id} value={id}>{before.shots.find(shot => shot.id === id)?.name}</option>)}
+      </select> : null}
+      <span>同一镜头 · 第 {sample + 1} 帧（{timeMs} ms）</span>
+    </div>
+    <div className="character-appearance-formal-compare">
+      <figure><figcaption>原表演</figcaption><CharacterAppearanceFrame formal project={before} shot={oldShot}
+        root={root} timeMs={timeMs} readCanvasImage={readCanvasImage} formalSample={oldFrame} onFrameReady={readyLeft} /></figure>
+      <figure><figcaption>待采用表演</figcaption><CharacterAppearanceFrame formal project={after} shot={newShot}
+        root={root} timeMs={timeMs} readCanvasImage={readCanvasImage} formalSample={newFrame} onFrameReady={readyRight} /></figure>
+    </div>
+    <input aria-label="正式画面对比帧" className="character-appearance-time" type="range" value={sample}
+      min={0} max={maxFrame} onChange={event => { onObservation(undefined); setFrame(event.currentTarget.valueAsNumber); }} />
+    <small role="status">{!layerId ? '当前帧未核实双方目标演员进入画幅，请切换镜头或拖动到目标演员可见帧。' : ready ? '目标演员几何进入画幅，前后画面均已绘制，请人工核对后确认。' : '等待当前前后画面完整绘制，暂不能确认。'}
+      {' '}仅核对当前静帧的几何范围和画面；沿用镜头相机（无指定时静态），不证明像素未被遮挡或整段已看片试听。</small>
+  </>;
 }
 
 export function CharacterAppearanceSwapDialog({
@@ -205,6 +327,8 @@ export function CharacterAppearanceSwapDialog({
   const [legacyFaceChoices, setLegacyFaceChoices] = useState<Readonly<Record<string, string>>>({});
   const [promote, setPromote] = useState(false);
   const [requireCompletePerformance, setRequireCompletePerformance] = useState(false);
+  const [visualObservation, setVisualObservation] = useState<FormalAppearanceObservation>();
+  const [verifyAssemblyPicture, setVerifyAssemblyPicture] = useState(false);
   const strictAvailable = scope.kind === 'instance' && !!rigDonor && !rigSupplement && currentAppearance.mode === 'adaptive-parts';
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -316,8 +440,11 @@ export function CharacterAppearanceSwapDialog({
   })() : [];
   const unresolvedFaces = after?.legacyFaces.some(row => !row.selection) ?? false;
   const incompletePerformance = !!after?.completePerformanceProblems?.length;
+  const needsFormalComparison = !!input.requireCompletePerformance || (!!input.rigSupplement && verifyAssemblyPicture);
+  const picturePending = needsFormalComparison &&
+    (visualObservation?.before !== project || visualObservation?.after !== after?.project);
   const confirm = async () => {
-    if (!after || after.project === sourceProject || unresolvedFaces || incompletePerformance || busyRef.current) return;
+    if (!after || after.project === sourceProject || unresolvedFaces || incompletePerformance || picturePending || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -343,7 +470,7 @@ export function CharacterAppearanceSwapDialog({
       onThumbnailError={onThumbnailError}
       allowSameValueConfirm
       confirmLabel={busy ? '检查素材…' : structure === 'restore' ? '确认恢复' : '确认换源'}
-      confirmDisabled={busy || !after || after.project === sourceProject || unresolvedFaces || incompletePerformance}
+      confirmDisabled={busy || !after || after.project === sourceProject || unresolvedFaces || incompletePerformance || picturePending}
       restoreFocusOnConfirm={false}
       returnFocusTo={returnFocusTo}
       onCancel={onCancel}
@@ -449,7 +576,10 @@ export function CharacterAppearanceSwapDialog({
           </select></label> : null}
           {strictAvailable ? <label><input type="checkbox" checked={requireCompletePerformance} disabled={busy}
             onChange={event => setRequireCompletePerformance(event.currentTarget.checked)} />
-            仅完整表演时换角（任何未迁移内容均不采用，保留原演法）</label> : null}
+            仅完整表演时换角（核对前后正式画面，任何未迁移内容均不采用）</label> : null}
+          {input.rigSupplement ? <label><input type="checkbox" checked={verifyAssemblyPicture} disabled={busy}
+            onChange={event => { setVisualObservation(undefined); setVerifyAssemblyPicture(event.currentTarget.checked); }} />
+            核对本次局部装配的正式画面后采用（不等于完整换角）</label> : null}
           {after?.completePerformanceProblems?.length ? <small>完整换角未通过：{after.completePerformanceProblems.join('；')}</small> :
             after?.completePerformanceProblems ? <small>完整迁移的工程合同通过，可回镜核对表演。</small> : null}
           {after?.performance ? <small>保留整体运动和对白。{structure === 'whole' ?
@@ -540,7 +670,10 @@ export function CharacterAppearanceSwapDialog({
               </div>
             </details>
           ) : null}
-          {after?.shotIds.length ? <CharacterAppearanceComparison key={after.shotIds.join(',')} before={project} after={after.project} root={snapshot.projectRoot}
+          {after?.shotIds.length && needsFormalComparison ? <FormalAppearanceComparison key={after.shotIds.join(',')}
+            before={project} after={after.project} root={snapshot.projectRoot} shotIds={after.shotIds}
+            initialShotId={initialShotId} targetLayerIds={after.layerIds} readCanvasImage={external ? readCanvasImage : undefined}
+            onObservation={setVisualObservation} /> : after?.shotIds.length ? <CharacterAppearanceComparison key={after.shotIds.join(',')} before={project} after={after.project} root={snapshot.projectRoot}
             shotIds={after.shotIds} initialShotId={initialShotId} readCanvasImage={external ? readCanvasImage : undefined} /> : oldAsset && chosenAsset ? (
             <div className="character-appearance-source-compare">
               <figure><figcaption>原素材</figcaption>

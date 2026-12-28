@@ -11,9 +11,11 @@ import {
   isFlaGraphicNodeTransformable,
   reconstructFlaGraphicStructure,
   ShotService,
+  LayerService,
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { isGeneratedFlaSvgAsset } from '../../src/domain/selectors/isGeneratedFlaSvgAsset';
 import { FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGraphicInstanceCommitService';
 import type { FlaImportService } from '../../src/main/services/FlaImportService';
@@ -24,6 +26,8 @@ import {
   stableRenderTargetId,
 } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { renderSvgPng } from '../../src/main/services/SafeImageConversionService';
+import { decodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../src/shared/fla-graphic-instance-api';
 import { evaluateFlaGraphicFrame } from '../../src/shared/fla-graphic-playback';
 import { FlaPartPreviewRequestSchema } from '../../src/shared/fla-part-preview-api';
@@ -860,4 +864,199 @@ it('retains direct authored-hidden and local held-start Shape Tween evidence thr
     expect(recovered.sourceLayerEvidence).toEqual(saved.sourceLayerEvidence);
     expect(recovered.structure).toEqual(saved.structure);
   } finally { ctx.cleanup(); }
+});
+
+
+it('records the exact first and last direct source frames skipped by a failing mask dependency without claiming pixel parity', async () => {
+  const rect = (color: string) => makeRectShapeXml(color, 0, 0, 30, 30);
+  const frame = (index: number, duration: number, content: string) =>
+    '<DOMFrame index="' + index + '" duration="' + duration + '"><elements>' + content + '</elements></DOMFrame>';
+  const symbol = '<DOMSymbolItem name="MaskEvidence" symbolType="graphic"><timeline><DOMTimeline name="MaskEvidence"><layers>' +
+    '<DOMLayer name="Mask" layerType="mask"><frames>' + frame(0, 1, rect('#000000')) +
+    frame(1, 2, '<DOMSymbolInstance libraryItemName="MissingWindow" symbolType="graphic"/>') +
+    frame(3, 1, rect('#000000')) +
+    frame(4, 2, '<DOMSymbolInstance libraryItemName="MissingWindow" symbolType="graphic"/>') +
+    frame(6, 1, rect('#000000')) + '</frames></DOMLayer>' +
+    '<DOMLayer name="Masked ink" layerType="masked" parentLayerIndex="0"><frames>' +
+    frame(0, 7, rect('#ffaa00')) + '</frames></DOMLayer>' +
+    '<DOMLayer name="Healthy"><frames>' + frame(0, 7, makeRectShapeXml('#00ff00', 60, 0, 30, 30)) +
+    '</frames></DOMLayer>' +
+    '<DOMLayer name="Masked ink" visible="false"><frames>' + frame(0, 7, rect('#ff00ff')) +
+    '</frames></DOMLayer>' +
+    '</layers></DOMTimeline></timeline></DOMSymbolItem>';
+  const doc = '<DOMDocument width="300" height="200" frameRate="24"><symbols><Include href="MaskEvidence.xml"/></symbols>' +
+    '<timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="Main"><frames><DOMFrame index="0"><elements>' +
+    '<DOMSymbolInstance libraryItemName="MaskEvidence" symbolType="graphic" loop="single frame" firstFrame="0"/>' +
+    '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>';
+  const ctx = await setupCommitPipeline(await buildFlaBytes(doc, [{ name: 'LIBRARY/MaskEvidence.xml', xml: symbol }]));
+  try {
+    const result = await ctx.commitUnit(0);
+    if (!result.ok) throw Error(result.error.message);
+    const definition = result.project.animations.find((row): row is FlaGraphicDefinition =>
+      'kind' in row && row.kind === 'fla-graphic' && row.id === result.animationId)!;
+    expect(definition.sourceLayerEvidence).toMatchObject({ rows: [
+      { kind: 'authored-hidden', layerIndex: 3, layerName: 'Masked ink', startFrame: 0, endFrameExclusive: 7 },
+      { kind: 'mask-dependency-skipped', layerIndex: 1, layerName: 'Masked ink', startFrame: 1, endFrameExclusive: 3 },
+      { kind: 'mask-dependency-skipped', layerIndex: 1, layerName: 'Masked ink', startFrame: 4, endFrameExclusive: 6 },
+    ], omitted: 0 });
+    const readFrame = async (ordinal: number) => {
+      const asset = result.project.assets.find(row => row.id === definition.frames[ordinal]!.assetId)!;
+      return fs.readFile(path.join(ctx.projectRoot, asset.relativePath), 'utf8');
+    };
+    for (const ordinal of [0, 1, 2, 3, 4, 5, 6]) {
+      const svg = await readFrame(ordinal);
+      expect(svg).toContain('#00ff00');
+      expect(svg).not.toContain('#ff00ff');
+      if (ordinal === 0 || ordinal === 3 || ordinal === 6) expect(svg).toContain('#ffaa00');
+      else expect(svg).not.toContain('#ffaa00');
+    }
+    const reopened = await ctx.projectService.open(ctx.projectRoot);
+    expect(reopened.project.animations.find(row => row.id === definition.id)).toMatchObject({
+      sourceLayerEvidence: definition.sourceLayerEvidence,
+    });
+    // An explicitly corrected original is a new source, never a silent write
+    // to the old import. Compare at the exact previously failing source time.
+    const correctedXml = symbol.replaceAll(
+      '<DOMSymbolInstance libraryItemName="MissingWindow" symbolType="graphic"/>', rect('#000000'));
+    const corrected = await setupCommitPipeline(await buildFlaBytes(doc,
+      [{name:'LIBRARY/MaskEvidence.xml', xml:correctedXml}]));
+    try {
+      const repair = await corrected.commitUnit(0);
+      if (!repair.ok) throw Error(repair.error.message);
+      const newDefinition = repair.project.animations.find((row): row is FlaGraphicDefinition =>
+        'kind' in row && row.kind === 'fla-graphic' && row.id === repair.animationId)!;
+      expect(newDefinition.source.sha256).not.toBe(definition.source.sha256);
+      expect(newDefinition.sourceLayerEvidence?.rows).toMatchObject([
+        {kind:'authored-hidden', layerIndex:3, startFrame:0, endFrameExclusive:7},
+      ]);
+      for (const oldFrame of [1, 4]) {
+        const newFrame = newDefinition.frames.find(row => row.sourceFrameIndex === oldFrame)!;
+        const asset = repair.project.assets.find(row => row.id === newFrame.assetId)!;
+        const correctedSvg = await fs.readFile(path.join(corrected.projectRoot, asset.relativePath), 'utf8');
+        expect(correctedSvg).toContain('#ffaa00');
+        expect(correctedSvg).toContain('#00ff00');
+        expect(correctedSvg).not.toContain('#ff00ff');
+        expect(await readFrame(oldFrame)).not.toContain('#ffaa00'); // original unchanged
+      }
+    } finally { corrected.cleanup(); }
+  } finally { ctx.cleanup(); }
+});
+
+describe('B37 closed masked frame-effect layer', () => {
+  it.each([false, true])('retains only a closed animated clipped layer effect (backdrop blend: %s)', async (backdropBlend) => {
+    const core = '<DOMSymbolItem name="Effect" symbolType="graphic"><timeline><DOMTimeline name="Effect"><layers>' +
+      '<DOMLayer name="Core"><frames><DOMFrame index="0"><elements>' +
+      makeRectShapeXml('#00ff00', 0, 0, 60, 60) +
+      '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>';
+    const frame = (index: number, tx: number, radius: number, start: boolean) =>
+      '<DOMFrame index="' + index + '"' + (start ? ' duration="2" tweenType="motion" keyMode="22017"' : ' keyMode="9728"') +
+      '><elements><DOMSymbolInstance libraryItemName="Effect" symbolType="graphic"' + (backdropBlend ? ' blendMode="multiply"' : '') + '>' +
+      '<matrix><Matrix tx="' + tx + '" ty="10"/></matrix></DOMSymbolInstance></elements>' +
+      '<frameFilters><GlowFilter blurX="' + radius + '" blurY="10" color="#ffaa00"/></frameFilters></DOMFrame>';
+    const graphic = '<DOMSymbolItem name="MaskedEffect" symbolType="graphic"><timeline><DOMTimeline name="MaskedEffect"><layers>' +
+      '<DOMLayer name="Mask" layerType="mask"><frames><DOMFrame index="0" duration="3"><elements>' +
+      makeRectShapeXml('#ffffff', 50, 0, 40, 100) + '</elements></DOMFrame></frames></DOMLayer>' +
+      '<DOMLayer name="ClippedEffect" parentLayerIndex="0"><frames>' + frame(0, 40, 10, true) + frame(2, 60, 20, false) +
+      '</frames></DOMLayer>' +
+      '<DOMLayer name="Editable"><frames><DOMFrame index="0" duration="3"><elements>' +
+      makeRectShapeXml('#ff0000', 150, 0, 30, 30) + '</elements></DOMFrame></frames></DOMLayer>' +
+      '</layers></DOMTimeline></timeline></DOMSymbolItem>';
+    const doc = '<DOMDocument width="300" height="200" frameRate="24"><symbols><Include href="Effect.xml"/><Include href="MaskedEffect.xml"/></symbols><timelines>' +
+      '<DOMTimeline name="Scene 1"><layers><DOMLayer name="Main"><frames><DOMFrame index="0"><elements>' +
+      '<DOMSymbolInstance libraryItemName="MaskedEffect" symbolType="graphic" loop="loop" firstFrame="0"/>' +
+      '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>';
+    const bytes = await buildFlaBytes(doc, [
+      { name: 'LIBRARY/Effect.xml', xml: core }, { name: 'LIBRARY/MaskedEffect.xml', xml: graphic },
+    ]);
+    const ctx = await setupCommitPipeline(bytes);
+    try {
+      const response = await ctx.commitUnit(0);
+      if (!response.ok) throw Error(response.error.message);
+      const reopened = await ctx.projectService.openReadOnly(ctx.projectRoot);
+      const def = reopened.project.animations.find((row): row is FlaGraphicDefinition => row.id === response.animationId && 'kind' in row && row.kind === 'fla-graphic')!;
+      if (backdropBlend) {
+        expect(def.structure).toBeUndefined();
+        expect(def.frames).toHaveLength(3);
+        return; // A backdrop-dependent layer still uses the existing complete-frame path.
+      }
+      expect(def.structure?.frames).toHaveLength(3);
+      const effectIds: string[] = [];
+      const neighborIds: string[] = [];
+      for (let ordinal = 0; ordinal < 3; ordinal++) {
+        const visual = evaluateFlaGraphicVisual({ definition: def, frameOrdinal: ordinal, mode: 'instance' });
+        const nodes = reconstructFlaGraphicStructure(def.structure!, ordinal).map(row => row.node);
+        const effect = nodes.find(node => node.type === 'opaque' && node.opaqueKind === 'filter');
+        const neighbor = nodes.find(node => isFlaGraphicEditableSubtreeShapeNode(node));
+        if (effect?.type !== 'opaque' || neighbor?.type !== 'opaque' || !effect.fallbackAssetId || !neighbor.fallbackAssetId) throw Error('Missing isolated effect or editable neighbor');
+        expect(effect.fallbackScope).toBe('subtree');
+        expect(effect.clipPaths).toBeUndefined(); // source clip is already applied before layer filter inside the local SVG.
+        expect(visual?.layers?.some(layer => layer.nodes.some(node => node.source.id === effect.id && node.renderable))).toBe(true);
+        const asset = reopened.project.assets.find(row => row.id === effect.fallbackAssetId)!;
+        const svg = await fs.readFile(path.join(ctx.projectRoot, asset.relativePath), 'utf8');
+        expect(svg).toContain('<clipPath ');
+        expect(svg).toContain('clip-path="url(#');
+        expect(svg).toContain('stdDeviation="' + ((10 + ordinal * 5) / 2) + ' 5"');
+        expect(svg).not.toContain('#ff0000');
+        expect(effect.reason).toContain('逐帧局部画面');
+        const sourceFrame = def.frames[ordinal]!;
+        const frameAsset = reopened.project.assets.find(row => row.id === sourceFrame.assetId)!;
+        const render = async (relativePath: string, name: string) => {
+          const out = path.join(path.dirname(ctx.projectRoot), name + ordinal + '.png');
+          await renderSvgPng(path.join(ctx.projectRoot, relativePath), out, 1024);
+          return decodeRgbaPng(await fs.readFile(out));
+        };
+        const local = await render(asset.relativePath, 'local');
+        const full = await render(frameAsset.relativePath, 'full');
+        type Viewport = { x: number; y: number; width: number; height: number };
+        const pixel = (image: ReturnType<typeof decodeRgbaPng>, vb: Viewport, x: number, y: number) => {
+          const ix = Math.floor((x - vb.x) / vb.width * image.width);
+          const iy = Math.floor((y - vb.y) / vb.height * image.height);
+          if (ix < 0 || iy < 0 || ix >= image.width || iy >= image.height) return [0, 0, 0, 0];
+          return [...image.data.subarray((iy * image.width + ix) * 4, (iy * image.width + ix) * 4 + 4)];
+        };
+        for (const x of [75, 95]) {
+          const localPixel = pixel(local, effect.fallbackViewBox!, x, 30);
+          const fullPixel = pixel(full, sourceFrame.sourceViewport, x, 30);
+          // Independent SVG viewports round raster sizes separately. Compare
+          // known interior and clipped-edge pixels, not a claim of complete parity.
+          expect(localPixel.every((value, i) => Math.abs(value - fullPixel[i]!) <= 16)).toBe(true);
+          if (x === 75) expect(localPixel[1]).toBeGreaterThan(220);
+          if (x === 95) expect(localPixel[0]).toBeGreaterThan(100); // glow, not the unmasked green core
+        }
+        effectIds.push(effect.fallbackAssetId);
+        neighborIds.push(neighbor.fallbackAssetId);
+      }
+      expect(new Set(effectIds).size).toBe(3);
+      expect(new Set(neighborIds).size).toBe(1);
+      const loop = evaluateFlaGraphicFrame('loop', 0, undefined, 3, 3);
+      expect(loop).toMatchObject({ ok: true, frameIndex: 0 });
+
+      // Actual existing editing owner: only the healthy sibling may be
+      // transformed. Undo restores the original, redo and save/reopen preserve
+      // the edit without modifying the effect assets or source FLA.
+      const neighbor = reconstructFlaGraphicStructure(def.structure!, 0).find(row => isFlaGraphicEditableSubtreeShapeNode(row.node))!.node;
+      const store = new EditorProjectStore();
+      store.open(ctx.projectRoot, reopened.project);
+      const original = store.getSnapshot()!.project;
+      const shot = original.shots[0]!;
+      const layer = shot.layers.find(row => row.id === response.layerId)!;
+      const moved = { ...neighbor.localTransform, tx: neighbor.localTransform.tx + 12 };
+      store.updateProject(new LayerService().updateFlaGraphicInstanceTransform(
+        original, shot.id, layer.id, 0, [neighbor.id], moved,
+      ), 'Move editable neighbor');
+      const currentLayer = () => store.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === layer.id)!;
+      expect(currentLayer().flaGraphicInstanceTransformOverrides?.['0']?.[JSON.stringify([neighbor.id])]).toEqual(moved);
+      expect(store.undo()).toBe(true);
+      expect(currentLayer().flaGraphicInstanceTransformOverrides).toBeUndefined();
+      expect(store.redo()).toBe(true);
+      const final = store.getSnapshot()!.project;
+      expect(final.animations.find(row => row.id === def.id)).toEqual(def);
+      await ctx.replaceCurrentProject(final);
+      const edited = await ctx.projectService.openReadOnly(ctx.projectRoot);
+      expect(edited.project.shots[0]!.layers.find(row => row.id === layer.id)?.flaGraphicInstanceTransformOverrides?.['0']?.[JSON.stringify([neighbor.id])]).toEqual(moved);
+      expect(await fs.readFile(path.join(path.dirname(ctx.projectRoot), 'sample.fla'))).toEqual(Buffer.from(bytes));
+    } finally {
+      ctx.cleanup();
+    }
+  });
 });

@@ -218,3 +218,124 @@ it('uses the shared numeric editing gestures for step count and returns a cleare
     vi.unstubAllGlobals();
   }
 });
+
+it('observes compatible explicitly mapped walking geometry in a read-only actor calibration, not foot contact', async () => {
+  const { project, layer, character, parts } = fixture();
+  if (character.mode !== 'adaptive-parts') throw Error('fixture actor missing');
+  const roles = { [parts.left.thigh]: 'upperLeg.L', [parts.left.shin]: 'lowerLeg.L', [parts.left.foot]: 'foot.L',
+    [parts.right.thigh]: 'upperLeg.R', [parts.right.shin]: 'lowerLeg.R', [parts.right.foot]: 'foot.R' } as const;
+  const mapped = ProjectSchema.parse({ ...project, characters: project.characters.map(row =>
+    row.id === character.id ? { ...character, semanticSlotRoles: roles } : row) });
+  const { planActorCalibration } = await import('../../../src/domain/services/ActorCalibrationService');
+  const original = JSON.stringify(mapped);
+  const plan = planActorCalibration(mapped, mapped.shots[0]!, mapped.shots[0]!.layers.find(row => row.id === layer.id)!,
+    0, { kind: 'walk' });
+  expect(plan).toMatchObject({ basis: { status: 'sampled-geometry', contactVerified: false },
+    trial: { receipt: { status: 'native-preview-required', bodyTravel: false, coordinateSpace: 'character-local', sampling: 'five-native-frames', parts } } });
+  expect(plan.trial?.candidate?.shots[0]!.timelineEvents).toContainEqual(expect.objectContaining({
+    layerId: layer.id, type: 'character-action',
+  }));
+  expect(JSON.stringify(mapped)).toBe(original);
+  expect(planActorCalibration(project, project.shots[0]!, layer, 0, { kind: 'walk' })).toMatchObject({
+    trial: { receipt: { status: 'unavailable', reason: expect.stringContaining('明确绑定') } },
+  });
+});
+
+it('uses the existing preview owner for a sampled calibration candidate and cancels without writing', async () => {
+  const { project, character, parts, layer } = fixture();
+  if (character.mode !== 'adaptive-parts') throw Error('fixture actor missing');
+  const roles = { [parts.left.thigh]: 'upperLeg.L', [parts.left.shin]: 'lowerLeg.L', [parts.left.foot]: 'foot.L',
+    [parts.right.thigh]: 'upperLeg.R', [parts.right.shin]: 'lowerLeg.R', [parts.right.foot]: 'foot.R' } as const;
+  const mapped = ProjectSchema.parse({ ...project, characters: project.characters.map(row =>
+    row.id === character.id ? { ...character, semanticSlotRoles: roles } : row) });
+  const { ActorPerformanceOptions } = await import('../../../src/renderer/features/properties/ActorPerformanceOptions');
+  const { editorProjectStore: editor } = await import('../../../src/renderer/stores/EditorProjectStore');
+  const { shotStore } = await import('../../../src/renderer/stores/shotStore');
+  const { selectionStore } = await import('../../../src/renderer/stores/selectionStore');
+  const { timelineUiStore } = await import('../../../src/renderer/features/timeline/timelineUiStore');
+  editor.open('/calibration-test', mapped); shotStore.select(IDS.shot); selectionStore.select(layer.id);
+  timelineUiStore.returnToStart(mapped.shots[0]!.durationMs);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host), preview = vi.fn();
+  const before = editor.getSnapshot()!;
+  try {
+    await act(async () => root.render(createElement(ActorPerformanceOptions, { snapshot: before, shot: mapped.shots[0]!,
+      layer: mapped.shots[0]!.layers.find(row => row.id === layer.id)!, suspended: false, onPreview: preview })));
+    const details = host.querySelector('details')!;
+    await act(async () => { details.open = true; details.dispatchEvent(new Event('toggle')); });
+    const click = (label: string) => act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === label)!.click());
+    await click('核对当前装配');
+    expect(host.textContent).toContain('实际遮挡与接触尚未验证');
+    await click('走路核对');
+    // Walking is bilateral, so the side selector doesn't invalidate this candidate.
+    const select = [...host.querySelectorAll('label')].find(row => row.textContent?.includes('试演侧'))!.querySelector('select')!;
+    await act(async () => { select.value = 'R'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await click('试看当前装配候选');
+    expect(preview).toHaveBeenCalledOnce();
+    expect(preview.mock.calls[0]![0].shots[0]!.timelineEvents).toContainEqual(expect.objectContaining({
+      type: 'character-action', layerId: layer.id }));
+    await click('结束装配核对');
+    expect(host.textContent).not.toContain('试看当前装配候选');
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});
+
+it('discards a sided calibration trial when the side changes, retaining the basis and requiring a fresh opposite-side trial', async () => {
+  const fixture = (await import('../../helpers/boneTreeFixtures')).buildLegPairFixture();
+  const { LEG_PAIR_BONE_IDS: ids, adaptiveCharacterOf } = await import('../../helpers/boneTreeFixtures');
+  const actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
+  const roles: Record<string, Partial<NonNullable<typeof actor.bones>[number]>> = {
+    [ids.leftThigh]: { semanticSlot: 'upperLeg.L', partId: fixture.partIds[0] },
+    [ids.leftShin]: { semanticSlot: 'lowerLeg.L', partId: fixture.partIds[2] },
+    [ids.rightThigh]: { semanticSlot: 'upperLeg.R', partId: fixture.partIds[1] },
+    [ids.rightShin]: { semanticSlot: 'lowerLeg.R', partId: fixture.partIds[3] },
+  };
+  const project = ProjectSchema.parse({ ...fixture.project, characters: fixture.project.characters.map(row => row.id !== actor.id ? row : {
+    ...actor, bones: actor.bones!.map(bone => roles[bone.id] ? { ...bone, ...roles[bone.id] }
+      : { ...bone, partId: undefined }),
+  }) });
+  const { ActorPerformanceOptions } = await import('../../../src/renderer/features/properties/ActorPerformanceOptions');
+  const { editorProjectStore: editor } = await import('../../../src/renderer/stores/EditorProjectStore');
+  const { shotStore } = await import('../../../src/renderer/stores/shotStore');
+  const { selectionStore } = await import('../../../src/renderer/stores/selectionStore');
+  const { timelineUiStore } = await import('../../../src/renderer/features/timeline/timelineUiStore');
+  const { frameTimeMs } = await import('../../../src/domain/timeline/frame-grid');
+  const shot = project.shots.find(row => row.id === fixture.shotId)!;
+  const layer = shot.layers.find(row => row.id === fixture.layerId)!;
+  editor.open('/calibration-side-test', project); shotStore.select(shot.id); selectionStore.select(layer.id);
+  timelineUiStore.seek(frameTimeMs(10), shot.durationMs);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host), preview = vi.fn();
+  const before = editor.getSnapshot()!;
+  try {
+    await act(async () => root.render(createElement(ActorPerformanceOptions, {
+      snapshot: before, shot, layer, suspended: false, onPreview: preview,
+    })));
+    const details = host.querySelector('details')!;
+    await act(async () => { details.open = true; details.dispatchEvent(new Event('toggle')); });
+    const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label);
+    const click = (label: string) => act(async () => button(label)!.click());
+    await click('核对当前装配');
+    await click('屈膝核对');
+    await click('试看当前装配候选');
+    expect(preview).toHaveBeenCalledOnce();
+    const left: typeof project = preview.mock.calls[0]![0];
+    expect(left.shots.find(row => row.id === shot.id)!.layers.find(row => row.id === layer.id)!.shotMotion?.tracks)
+      .toContainEqual(expect.objectContaining({ target: { kind: 'character-bone', layerId: layer.id, boneId: ids.leftShin } }));
+    const select = [...host.querySelectorAll('label')].find(row => row.textContent?.includes('试演侧'))!.querySelector('select')!;
+    await act(async () => { select.value = 'R'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(host.textContent).toContain('实际遮挡与接触尚未验证');
+    expect(button('试看当前装配候选')).toBeUndefined();
+    await click('屈膝核对');
+    await click('试看当前装配候选');
+    expect(preview).toHaveBeenCalledTimes(2);
+    const right: typeof project = preview.mock.calls[1]![0];
+    expect(right.shots.find(row => row.id === shot.id)!.layers.find(row => row.id === layer.id)!.shotMotion?.tracks)
+      .toContainEqual(expect.objectContaining({ target: { kind: 'character-bone', layerId: layer.id, boneId: ids.rightShin } }));
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+  } finally { await act(async () => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});

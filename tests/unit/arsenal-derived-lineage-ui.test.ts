@@ -59,3 +59,24 @@ it('labels a missing selected image as unverified even when its catalog has an a
     expect(reopened.textContent).not.toContain('旧记录');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('shows exact recolor crop and recorded source version without claiming current parent bytes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const seed=buildProject();
+  const project=ProjectSchema.parse({...seed,assets:seed.assets.map(asset=>({...asset,sha256:'a'.repeat(64),
+    ...(asset.id === IDS.assetChar ? {derivedSource:{ origin:'skin-recolor',originalFormat:'png',sourceAssetId:IDS.assetBg,
+      skinRecolor:{sourceSha256:'a'.repeat(64),crop:{x:0,y:0,width:1,height:1},sourceColor:'#112233',targetColor:'#445566',tolerance:3}}}: {})}))});
+  const reader=vi.fn(async()=>({ok:true}));
+  vi.stubGlobal('pandaStage',{assets:{readCanvasImage:reader}});
+  const el=document.body.appendChild(document.createElement('div'));const root=createRoot(el);
+  try {
+    await act(async()=>root.render(createElement(PartSourceEvidenceDetails,{project,projectRoot:'/test',source:{kind:'image',assetId:IDS.assetChar}})));
+    const outer=el.querySelector<HTMLDetailsElement>('details')!;
+    await act(async()=>{outer.open=true;outer.dispatchEvent(new Event('toggle'));});
+    const detail=[...el.querySelectorAll('details')].find(node=>node.querySelector('summary')?.textContent==='追查派生版本与引用')!;
+    await act(async()=>{detail.open=true;detail.dispatchEvent(new Event('toggle'));});
+    expect(detail.textContent).toContain('#112233 → #445566');
+    expect(detail.textContent).toContain('记录的上游摘要与当前目录一致');
+    expect(detail.textContent).toContain('不能据此确认旧原件字节');
+  }finally{await act(async()=>root.unmount());el.remove();vi.unstubAllGlobals();}
+});

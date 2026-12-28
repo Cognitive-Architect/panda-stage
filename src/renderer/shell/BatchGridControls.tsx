@@ -93,6 +93,15 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const approvedSkins = skinActor && skinActor.mode !== 'composite' ? skinActor.skins?.filter(skin => skins.includes(skin.id)).map(skin => skin.id) ?? [] : [];
   const [lockedLayerIds, setLockedLayerIds] = useState<string[]>([]);
   const exactLocks = lockedLayerIds.filter(id => shot.layers.some(layer => layer.id === id));
+  const [sceneEnabled, setSceneEnabled] = useState(false);
+  const [sceneAssets, setSceneAssets] = useState<string[]>([]);
+  const sceneLayer = shot.layers.find(layer => layer.id === shot.backgroundLayerId && !layer.locked && layer.source.kind === 'asset');
+  const sceneSourceId = sceneLayer?.source.kind === 'asset' ? sceneLayer.source.assetId : undefined;
+  const sceneSource = assets.find(asset => asset.kind === 'image' && asset.id === sceneSourceId);
+  const sceneOptions = sceneSource?.kind === 'image' && sceneSource.sha256 ? assets.filter(asset =>
+    asset.kind === 'image' && asset.usage === 'background' && !!asset.sha256 && asset.sha256 !== sceneSource.sha256 &&
+    asset.width === sceneSource.width && asset.height === sceneSource.height) : [];
+  const approvedScenes = sceneOptions.filter(asset => sceneAssets.includes(asset.id)).map(asset => asset.id);
   const [propEnabled, setPropEnabled] = useState(false);
   const approvedActors = Object.keys(actors).flatMap(id => characters.some(actor => actor.id === id && actor.appearanceStatus !== 'placeholder') ? [id] : []);
   const source = layers.find(layer => layer.id === layerId)?.source;
@@ -170,9 +179,10 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           ...(actors[id] && { action: { actionId: actors[id], startMs: timeMs, endMs: actionEndMs } }) })) }] : []),
       ...(skinEnabled ? [{ kind: 'casting-skin', label: '衣着', shotId: shot.id, layerId: skinLayer?.id,
         characterId: skinActor?.id, values: approvedSkins }] : []),
+      ...(sceneEnabled ? [{ kind: 'artwork-source', label: '背景', shotId: shot.id, layerId: sceneLayer?.id, originalAssetId: sceneSourceId, sceneBackground: true, values: approvedScenes }] : []),
       ...(propEnabled ? [{ kind: 'artwork-source', label: '道具', shotId: shot.id, layerId,
         originalAssetId: propSource, values: approvedProps }] : []),
-      ...((!(castEnabled || skinEnabled) || x.trim()) && layers.some(layer => layer.id === layerId) ? [{ kind: 'layer-root-key', label: '横向偏移',
+      ...((!(castEnabled || skinEnabled || sceneEnabled) || x.trim()) && layers.some(layer => layer.id === layerId) ? [{ kind: 'layer-root-key', label: '横向偏移',
         shotId: shot.id, layerId, timeMs, property: 'transform.offsetX', values: values(x) }] : []),
       ...(y.trim() && layers.some(layer => layer.id === layerId) ? [{ kind: 'layer-root-key', label: '纵向偏移',
         shotId: shot.id, layerId, timeMs, property: 'transform.offsetY', values: values(y) }] : []),
@@ -181,10 +191,10 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
     (!castEnabled || roleLayers.some(layer => layer.id === roleLayer) &&
       (!approvedActors.some(id => !!actors[id]) || actionEndMs > timeMs && actionEndMs <= shot.durationMs)) &&
     (!skinEnabled || !!skinLayer && !!skinActor && approvedSkins.length >= 2) &&
-    (castEnabled || skinEnabled || layers.some(layer => layer.id === layerId)) &&
+    (castEnabled || skinEnabled || sceneEnabled || layers.some(layer => layer.id === layerId)) &&
     exactLocks.length === lockedLayerIds.length && exactLocks.length <= 29 &&
     !grid.data.axes.some(axis => 'layerId' in axis && exactLocks.includes(axis.layerId)) &&
-    (!propEnabled || !!propSource) && (mode === 'all' || count.trim() && (mode === 'uniform' || seed.trim()) &&
+    (!propEnabled || !!propSource) && (!sceneEnabled || !!sceneLayer && approvedScenes.length >= 2) && (mode === 'all' || count.trim() && (mode === 'uniform' || seed.trim()) &&
       (mode !== 'focus' || focusRow.trim()));
 
   async function read(run: Run, setId: string, nextOffset: number) {
@@ -199,7 +209,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       if (registering.current || owned.current || !alive.current) return;
       registering.current = true;
       try {
-        const admitted = await run({ kind: 'start-batch', planId, expectedRevision: revision, goal: skinEnabled ? '批准具名造型与场景陈设网格' : castEnabled ? '批准角色道具配方网格' : '普通图片位移网格', shotIds: [shot.id], grid: grid.data,
+        const admitted = await run({ kind: 'start-batch', planId, expectedRevision: revision, goal: (skinEnabled || sceneEnabled) ? '批准具名造型与场景陈设网格' : castEnabled ? '批准角色道具配方网格' : '普通图片位移网格', shotIds: [shot.id], grid: grid.data,
           lockedPaths: [...['audioClips', ...(!castEnabled ? ['dialogues'] : []), ...(shot.camera ? ['camera'] : [])].map(field => [{ field: 'shots' }, { id: shot.id }, { field }]),
             ...exactLocks.map(id => [{ field: 'shots' }, { id: shot.id }, { field: 'layers' }, { id }])] });
         if (admitted.status !== 'batch-registered' || admitted.setId !== planId) throw Error('批量登记回执不匹配。');
@@ -512,11 +522,21 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           <small>只换当前实例的已登记具名皮肤；已有局部覆盖仍然保留，不替换角色或共享原件。已有换肤时间事件的成员不参与整段换装。</small>
         </>}
       </details>}
-      {(skinEnabled || lockedLayerIds.length > 0) && <details><summary>锁住本轮不改的已选成员和陈设</summary>
+      {(skinEnabled || sceneEnabled || lockedLayerIds.length > 0) && <details><summary>锁住本轮不改的已选成员和陈设</summary>
         {shot.layers.map(layer => <label key={layer.id}><input type="checkbox" checked={lockedLayerIds.includes(layer.id)}
           disabled={!lockedLayerIds.includes(layer.id) && lockedLayerIds.length >= 29}
           onChange={event => { const checked = event.currentTarget.checked; setLockedLayerIds(current => checked ? [...current, layer.id] : current.filter(id => id !== layer.id)); }}
           />{layer.name}</label>)}
+      </details>}
+      {(!!shot.backgroundLayerId || sceneEnabled) && <details><summary>批准场景背景</summary>
+        <label><input type="checkbox" checked={sceneEnabled} onChange={event => setSceneEnabled(event.currentTarget.checked)} />加入背景轴</label>
+        {sceneEnabled && <>
+          {!sceneLayer && <small>背景未登记为普通图片或已锁定；请先由导演明确解锁符合条件的背景。</small>}
+          {sceneOptions.map(asset => <label key={asset.id}><input type="checkbox" checked={approvedScenes.includes(asset.id)}
+            onChange={event => { const checked = event.currentTarget.checked; setSceneAssets(current => checked ?
+              [...current, asset.id] : current.filter(id => id !== asset.id)); }} />{asset.name}</label>)}
+          <small>只比较当前镜头已登记同尺寸背景画稿及明确选择的演员造型；原定位、机位及其他图层不改。画风、阵营适配由导演看片核对。</small>
+        </>}
       </details>}
       {layers.length > 0 && <details><summary>批准道具画稿</summary>
         <label><input type="checkbox" checked={propEnabled} onChange={event => setPropEnabled(event.currentTarget.checked)} />加入道具轴</label>

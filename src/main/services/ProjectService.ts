@@ -395,6 +395,7 @@ export class ProjectService {
     project: Project;
     revision: number;
     openInstanceId: number;
+    handoffNoteIds?: readonly string[];
   }, assertOpenInstance: () => void, verifyCopiedAssets?: (root: string, project: Project) => Promise<void>,
   allowMissingAsset?: (relativePath: string) => boolean): Promise<ProjectDocument> {
     const source = this.resolveProjectRoot(request.projectRoot);
@@ -419,7 +420,17 @@ export class ProjectService {
           }
         };
         check();
-        return await this.writeNewProject(destination, () => this.createCopySnapshot(project, request.projectName),
+        // The formal snapshot still pins the entire source. Filter only the new
+        // copy, including the separately sealed project.json; never edit the source.
+        let scopedProject = project;
+        if (request.handoffNoteIds !== undefined) {
+          const selected = new Set(request.handoffNoteIds);
+          const notes = (project.arsenalNotes ?? []).filter(note => selected.has(note.id));
+          if (selected.size !== request.handoffNoteIds.length || notes.length !== selected.size)
+            throw Error('所选交接场记已变化，请重新核对。');
+          scopedProject = { ...project, arsenalNotes: notes.length ? notes : undefined };
+        }
+        return await this.writeNewProject(destination, () => this.createCopySnapshot(scopedProject, request.projectName),
           source, { requireAllAssets: true, commitGuard: check, allowMissingAsset,
             ...(verifyCopiedAssets && { verifyCopy: (snapshot: Project) => verifyCopiedAssets(destination, snapshot) }) });
       } catch (error) {

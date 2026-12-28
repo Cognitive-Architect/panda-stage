@@ -71,7 +71,7 @@ import { AssetImportResponseSchema, type AssetImportResponse } from '../../share
 import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary } from './desktop-automation-library';
+import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary, searchDesktopLibraryMotion } from './desktop-automation-library';
 import { castDesktopLibrary } from './desktop-library-casting';
 import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
@@ -260,7 +260,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
   if (name.startsWith('library.inspect') && !flaAvailable) return { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
-  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' || name === 'library.cast' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
+  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.motion' || name === 'library.search' || name === 'library.cast' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -365,13 +365,19 @@ function commandExamples(name: string, schema: z.ZodType) {
     ] }, note: 'Scan once for multiple needs. Name evidence cannot establish appearance or movement. Inspect before use.' },
     { parameters: { roots: ['C:/素材库'], roles: [{ id: '连续表演', performanceBeats: [
       { phrase: '起步', orientation: 'front' }, { phrase: '落脚', orientation: 'front' }, { phrase: '坐下', orientation: 'front' },
-    ] }] }, note: 'Compare name-declared orientation per step; missing name, contradictory or unknown orientation remain distinct. Inspect exact candidates. Continuity, missing frames and repair cost are still unverified.' },
+    ] }] }, note: 'Compare name-declared orientation per step. Optionally set observePerformanceJoins:true to sample bounded exact native previews of adjacent end/start frames in top groups. Preview equality/difference does not prove physical continuity, contact or repair frames.' },
   ] : name === 'library.visual' ? [
     { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
       note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },
     { parameters: { roots: ['C:/素材库'], references: [{ root: 'C:/参考图', relativePath: '角色.png',
       region: { x: 0.2, y: 0, width: 0.6, height: 0.5 } }] },
       note: 'Use only user-authorized roots and references. Open related files to inspect individual symbols.' },
+    { parameters: { roots: ['C:/素材库'], flaDiscovery: {}, fileLimit: 4,
+      references: [{ root: 'C:/参考图', relativePath: '角色.png' }] },
+      note: 'Discover a bounded source page of stage, nested and unused FLA symbols without names. Compare first frames locally; continue with discovery.nextCursor verbatim. Unseen frames/sources remain unknown.' },
+  ] : name === 'library.motion' ? [
+    { parameters: { roots: ['C:/素材库'], direction: 'right', minDisplacement: 20, limit: 3 },
+      note: 'Bounded measured translation of local FLA spans, independent of labels. Use nextOffset for sources and nextCommand for the exact interval. Pose/contact/sound/loop are not verified.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
     { parameters: { roots: ['C:/素材库'], scope: 'image-sequences', search: '风车' },
@@ -457,6 +463,7 @@ export async function startDesktopAutomation(options: {
   libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
   libraryVisualSearch?: ReturnType<typeof createLibraryVisualSearch>;
   libraryShelf?: ArsenalShelf;
+  libraryKnowledge?: { directory: string; assertDirectory: (scope?: 'queue' | 'queue-missing') => void; readQueue?: (file: string) => Promise<Buffer>; queueOwner?: () => string | undefined };
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
@@ -466,7 +473,7 @@ export async function startDesktopAutomation(options: {
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'>>;
   queueReady?: Promise<void>;
-  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
+  exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance' | 'performanceDeliveryEvidence'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
   cliLauncherFile?: string;
@@ -497,6 +504,10 @@ export async function startDesktopAutomation(options: {
   const sessionId = randomUUID();
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const seriesContinuity = options.seriesContinuity ?? createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
+    performanceDeliveryEvidence: async (...args) => {
+      await options.queueReady;
+      return options.exportQueue?.worker.performanceDeliveryEvidence?.(...args);
+    },
     exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveProjectSnapshot });
   const directorReviews = options.directorReviews ?? createDirectorReviewStore(options.userData);
   type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
@@ -752,7 +763,7 @@ export async function startDesktopAutomation(options: {
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const inspectionQueue = options.flaInspection?.hasSnapshotPreview && typeof options.flaInspection.attachInspectionQueue === 'function'
-    ? createDesktopLibraryInspectionQueue(options.userData, options.flaInspection, libraryShelf) : undefined;
+    ? createDesktopLibraryInspectionQueue(options.libraryKnowledge?.directory ?? options.userData, options.flaInspection, libraryShelf, options.libraryKnowledge?.assertDirectory, options.libraryKnowledge?.readQueue, libraryDirectoryIndex, options.libraryKnowledge?.queueOwner) : undefined;
   const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked, inspectionQueue.reviewHandoff);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
@@ -2016,7 +2027,16 @@ export async function startDesktopAutomation(options: {
           !command.name.endsWith('.cancel') && 'jobId' in command && typeof command.jobId === 'string'
           ? options.flaInspection?.sourceForJob(command.jobId) : undefined;
       const previewDisabled = () => failure('UNAVAILABLE', 'AGENT_PREVIEW_DISABLED');
+      const motionJob = !!inspectSource && 'jobId' in command && typeof command.jobId === 'string' &&
+        options.flaInspection?.isMotionSelectionJob(command.jobId);
+      const mayReadMotion = (source: string) => libraryShelf.mayPreviewPath(source) && libraryShelf.canOperateLexical(source, 2);
+      const motionAccessDenied = () => failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L2');
       const reply = (result: DesktopAutomationResult) => {
+        if (result.ok && motionJob && inspectSource && !mayReadMotion(inspectSource)) result = motionAccessDenied();
+        if (result.ok && command.name === 'library.inspect' && command.motionSelection && typeof result.data.jobId === 'string') {
+          const selectedSource = options.flaInspection?.sourceForJob(result.data.jobId);
+          if (!selectedSource || !mayReadMotion(selectedSource)) result = motionAccessDenied();
+        }
         if (result.ok && inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) result = previewDisabled();
         activeRequestId = undefined;
         if (socket.destroyed) return;
@@ -2069,6 +2089,7 @@ export async function startDesktopAutomation(options: {
           return;
         }
       }
+      if (motionJob && inspectSource && !mayReadMotion(inspectSource)) { reply(motionAccessDenied()); return; }
       const trial = /^fla\.inspect\.(?:parts|sequence|video)(?:\.|$)/u.test(command.name);
       if (inspectSource && trial && !libraryShelf.canOperate(inspectSource, 3)) {
         reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L3'));
@@ -2204,7 +2225,7 @@ export async function startDesktopAutomation(options: {
         else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId, command.board));
         return;
       }
-      if (command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
+      if (command.name === 'library.motion' || command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
         const jobs = options.flaInspection;
         if (command.name === 'library.inspect' && !jobs?.hasSnapshotPreview) {
           reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
@@ -2214,26 +2235,34 @@ export async function startDesktopAutomation(options: {
         const cancel = () => controller.abort();
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
-        const result = command.name === 'library.search' ? (async (): Promise<DesktopAutomationResult> => {
-          if (!command.semantic) return searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex);
-          const { semantic, ...original } = command;
-          const exact = original.search?.trim()
-            ? await searchDesktopLibrary({ ...original, exactName: true }, controller.signal, libraryDirectoryIndex)
-            : { ok: true as const, data: { candidates: [], nextOffset: null, diagnosticCount: 0, diagnostics: [],
-              scan: { fileOffset: 0, filesScanned: 0, reusedFiles: 0, nextFileOffset: null } } };
-          if (!exact.ok) return exact;
-          // Do not mix the symbol identity receipt with image-ranking scores.
-          // The existing visual owner performs every permission and budget check.
-          const similar = await visualSearch.search({ name: 'library.visual', roots: original.roots,
-            search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
-            .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
-          return { ok: true, data: { ...exact.data, exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
-        })()
-          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity)
-          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf, jobs)
-          : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview,
-            source => libraryShelf.canOperateLexical(source, 2));
+        const result = (async (): Promise<DesktopAutomationResult> => {
+          if (command.name === 'library.motion') return searchDesktopLibraryMotion({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2));
+          if (command.name === 'library.search') {
+            const ordered = { ...command, roots: await libraryShelf.orderRoots(command.roots) };
+            if (!ordered.semantic) return searchDesktopLibrary(ordered, controller.signal, libraryDirectoryIndex, undefined, undefined,
+              (source, deadline) => libraryShelf.sourceEvidence(source, 'agent', deadline));
+            const { semantic, ...original } = ordered;
+            const deferred: { read?: () => import('../../shared/fla-library-api').LibraryScanCoverage } = {};
+            const exact = original.search?.trim()
+              ? await searchDesktopLibrary({ ...original, exactName: true }, controller.signal, libraryDirectoryIndex, undefined, undefined,
+                (source, deadline) => libraryShelf.sourceEvidence(source, 'agent', deadline), read => { deferred.read = read; })
+              : { ok: true as const, data: { candidates: [], nextOffset: null, diagnosticCount: 0, diagnostics: [],
+                scan: { fileOffset: 0, filesScanned: 0, reusedFiles: 0, nextFileOffset: null } } };
+            if (!exact.ok) return exact;
+            // Do not mix the symbol identity receipt with image-ranking scores.
+            // The existing visual owner performs every permission and budget check.
+            const similar = await visualSearch.search({ name: 'library.visual', roots: original.roots,
+              search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
+              .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
+            return { ok: true, data: { ...exact.data, ...(deferred.read && { coverage: deferred.read() }), exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
+          }
+          if (command.name === 'library.cast') return castDesktopLibrary({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity, jobs);
+          if (command.name === 'library.visual') return visualSearch.search({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, undefined, undefined, libraryShelf, jobs);
+          if (command.name === 'library.inspect') return inspectDesktopLibrary(command, controller.signal, jobs!.start,
+            command.motionSelection ? source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2) : libraryShelf.mayPreview);
+          return previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo, libraryShelf.mayPreview,
+            source => libraryShelf.canOperateLexical(source, 2), libraryShelf.mayExternalAnalyze);
+        })();
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -6304,6 +6333,11 @@ export async function startDesktopAutomation(options: {
     if (!trustedSender(event) || !request.success) return failure('INVALID_REQUEST', '本机工程交接请求无效。');
     if (!await ready(event)) return failure('UNAVAILABLE', '本机工程交接暂不可用。');
     const data = request.data;
+    if (data.kind === 'arsenal-bundle') {
+      try { return { ok: true, data: await libraryShelf.bundle(data.action) }; }
+      catch (error) { return failure('COMMAND_FAILED', error instanceof ShelfNotice
+        ? error.message : '交接包、原件或目录无法核实，请检查摘要及缺件后重新预览。'); }
+    }
     if (data.kind === 'handoff' || data.kind === 'receive-status') {
       const service = options.seriesTemplates?.projects;
       // Both authorized workbench and Agent claims share the native reservation.

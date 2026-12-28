@@ -92,7 +92,7 @@ import { AnimationSourceRangeSchema } from '../domain/models/animationSourceRang
 import { ManualCameraPoseSchema, ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
 import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
-import { GenesisVisualEditSchema } from './genesis-visual-api';
+import { GenesisVisualEditSchema, LocalTrialBudget } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
@@ -356,6 +356,12 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     ]) }),
   z.strictObject({ kind: z.literal('actor-performance'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema,
     localPoint: ArrayPoint.optional(),
+    calibration: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('basis') }),
+      z.strictObject({ kind: z.literal('knee'), side: z.enum(['L', 'R']) }),
+      z.strictObject({ kind: z.literal('raise-hand'), side: z.enum(['L', 'R']) }),
+      z.strictObject({ kind: z.literal('walk') }),
+    ]).optional(),
     grip: z.strictObject({ propLayerId: z.uuid(), handBoneId: z.uuid(), markId: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('layer-visual'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
@@ -393,11 +399,13 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
-const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(), ...GraphicPaletteRecipeSchema.shape,
+const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
+  recipeName: GraphicPaletteRecipeSchema.shape.recipeName, layerNames: GraphicPaletteRecipeSchema.shape.layerNames,
+  visibility: GraphicPaletteRecipeSchema.shape.visibility,
   colors: GraphicPaletteRecipeSchema.shape.colors.optional(), recipeSteps: GraphicPaletteChainSchema.optional() };
 const paletteSelectionExclusive = (step: { recipeSteps?: unknown; colors?: unknown[]; layerNames?: unknown; visibility?: unknown[]; recipeName?: unknown }) =>
   !step.recipeSteps || (!step.colors?.length && !step.layerNames && !step.visibility?.length && !step.recipeName);
-const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
+const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(), repairNoteId: z.uuid().optional(),
   textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
   cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),
   standaloneAudioMove: z.strictObject({ clipId: z.uuid(), startMs: TimeMsSchema }).optional(),
@@ -1951,6 +1959,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         sourceTimeMs: TimeMsSchema, conflictPolicy: z.enum(['preserve', 'replace']).optional() }),
       z.strictObject({ kind: z.literal('key.easing'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), sourceTimeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
       z.strictObject({ kind: z.literal('keys.refine-amplitude'), entries: PrivateCharacterSourceAmplitudeSchema, preview: z.boolean().optional() }),
+      z.strictObject({ kind: z.literal('keys.borrow-root-translation'), sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
+        translationScale: z.number().positive().max(4), preview: z.boolean().optional() }),
       z.strictObject({ kind: z.literal('keys.group-move-shot'), targets: z.array(z.strictObject({
         partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
       }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64),
@@ -2066,7 +2076,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };
 const DesktopSaveAsCommandSchema = z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),
-  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional() });
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional(),
+  // Absent preserves the ordinary/legacy full copy. An explicit empty set excludes all local notes.
+  handoffNoteIds: z.array(z.uuid()).max(4096).refine(ids => new Set(ids).size === ids.length).optional() });
 export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('export.prepare'), ...ExportRequestShape, target: ExportTargetSchema,
     estimateReuse: z.boolean().optional(), checkProduction: z.boolean().optional() }),
@@ -2110,12 +2122,12 @@ const CastRole = z.strictObject({
 
 // A renderer can only request a native picker. Absolute destinations stay
 // on the trusted desktop command boundary.
-const TransferOptions = { apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
-  issueOffset: z.int().nonnegative().optional(), sampleOffset: z.int().nonnegative().optional() };
+const TransferOptions = { apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), knowledgeOnly: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
+  issueOffset: z.int().nonnegative().optional(), sampleOffset: z.int().nonnegative().optional(), knowledgeSourceOffset: z.int().nonnegative().optional() };
 export const ArsenalTransferSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('relocate'), destination: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional(), expectedDestinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
-  z.strictObject({ type: z.literal('backup'), file: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional() }),
-  z.strictObject({ type: z.literal('restore'), file: ProjectPathSchema, ...TransferOptions, expectedSourceVersion: z.string().min(1).max(256).optional(), expectedDestinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
+  z.strictObject({ type: z.literal('backup'), file: ProjectPathSchema, ...TransferOptions, knowledgeHandoff: z.literal(true).optional(), knowledgeDossierIds: z.array(z.hash('sha256')).min(1).max(48).refine(ids => new Set(ids).size === ids.length).optional(), expectedSourceVersion: z.string().min(1).max(256).optional() }),
+  z.strictObject({ type: z.literal('restore'), file: ProjectPathSchema, ...TransferOptions, knowledgeDossierIds: z.array(z.hash('sha256')).min(1).max(48).refine(ids => new Set(ids).size === ids.length).optional(), expectedSourceVersion: z.string().min(1).max(256).optional(), expectedDestinationVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
 ]);
 export type ArsenalTransfer = z.infer<typeof ArsenalTransferSchema>;
 
@@ -2132,7 +2144,23 @@ export const LibraryInspectionCandidateSchema = z.strictObject(LibraryInspectFie
 export const LibraryInspectionConsumerIdsSchema = z.array(z.uuid()).min(1).max(12)
   .refine(ids => new Set(ids).size === ids.length, 'Consumer IDs must be unique.');
 const LibraryInspectionBudget = z.strictObject({ root: ProjectPathSchema, limit: z.int().min(0).max(12) });
+// Survey commands discover a bounded FLA stage-name window; they never imply
+// full-library rendering or charge more than the existing native item limits.
+export const LibrarySurveyScopeSchema = z.strictObject({
+  root: ProjectPathSchema, fileOffset: z.int().nonnegative().optional(),
+  fileLimit: z.int().min(1).max(12), limit: z.int().min(0).max(12),
+});
+export const LibrarySurveyRequestSchema = z.strictObject({
+  sources: z.array(LibrarySurveyScopeSchema).min(1).max(4),
+  requirements: z.array(LibrarySearchPhrase.min(1)).min(1).max(12).optional(),
+}).refine(row => row.sources.reduce((n, source) => n + source.fileLimit, 0) <= 12 &&
+  new Set(row.sources.map(source => source.root)).size === row.sources.length &&
+  (!row.requirements || new Set(row.requirements).size === row.requirements.length),
+'Survey one bounded, non-repeating source window (at most twelve files per batch).');
 export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('survey-estimate'), survey: LibrarySurveyRequestSchema }),
+  z.strictObject({ type: z.literal('survey-submit'), survey: LibrarySurveyRequestSchema, batchId: z.uuid(), retain: z.literal(true) }),
+  z.strictObject({ type: z.literal('survey-refresh'), batchId: z.uuid(), retain: z.literal(true) }),
   z.strictObject({ type: z.literal('estimate'), candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
   z.strictObject({ type: z.literal('submit'), batchId: z.uuid(), retain: z.literal(true),
     candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12), budgets: z.array(LibraryInspectionBudget).min(1).max(12).optional(),
@@ -2175,18 +2203,36 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.shelf'), root: ProjectPathSchema, action: z.union([ArsenalShelfActionSchema, ArsenalTransferSchema]) }),
   z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
     scope: z.enum(['fla-stage', 'fla-library']).optional(), file: z.string().trim().min(1).max(32_767).optional(),
+    observePerformanceJoins: z.literal(true).optional(),
     roles: z.array(CastRole).min(1).max(16), limit: z.int().min(1).max(12).optional(),
     continuityContext: z.strictObject({ seriesId: z.string().min(1).max(128), episodeId: z.string().min(1).max(128),
       openingShotId: z.string().min(1).max(128), storyTime: TimeMsSchema, priorStoryTime: TimeMsSchema.optional(),
+      styleScope: z.enum(['shot', 'episode', 'series']).optional(),
     }).refine(context => context.priorStoryTime === undefined || context.priorStoryTime < context.storyTime).optional(),
     detail: z.enum(['summary', 'standard', 'full']).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
   }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length &&
-    !!c.continuityContext === c.roles.some(role => role.purpose === 'continue'), 'Use unique role labels and explicit context only for continuation.'),
+    !!c.continuityContext === c.roles.some(role => role.purpose === 'continue'), 'Use unique role labels and explicit context only for continuation.')
+    .refine(c => !c.observePerformanceJoins || c.roles.some(role => (role.performanceBeats?.length ?? 0) >= 2), 'Observed joins require ordered performance steps.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
     flaCandidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12).optional(),
+    // An optional discovery window uses the existing deep symbol catalog, not
+    // arbitrary text-to-actor inference. One source's bounded page at a time.
+    flaDiscovery: z.strictObject({
+      fileOffset: z.int().nonnegative().max(1_000_000).optional(),
+      symbolOffset: z.int().nonnegative().max(1_000_000).optional(),
+      sourcePin: z.strictObject({ root: ProjectPathSchema, relativePath: LibraryInspectFields.relativePath,
+        archiveEntry: LibraryInspectFields.archiveEntry, expectedSource: LibraryInspectFields.expectedSource }).optional(),
+    }).refine(c => !!c.symbolOffset === !!c.sourcePin, 'A continued symbol page requires its original source identity.').optional(),
     search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,
-  }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.'),
+  }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.')
+    .refine(c => !c.flaDiscovery || (!c.flaCandidates && c.fileOffset === undefined), 'Choose either explicit frames or the discovery cursor.'),
+  z.strictObject({ name: z.literal('library.motion'), roots: z.array(ProjectPathSchema).min(1).max(16),
+    offset: TimeMsSchema.max(1_000_000).optional(), limit: z.int().min(1).max(4).optional(),
+    direction: z.enum(['left', 'right', 'up', 'down', 'mixed', 'stationary']).optional(),
+    minDisplacement: z.number().nonnegative().optional(), maxDisplacement: z.number().nonnegative().optional(),
+    minSpeed: z.number().nonnegative().optional(), maxSpeed: z.number().nonnegative().optional(),
+  }).refine(c => (c.minDisplacement ?? 0) <= (c.maxDisplacement ?? Infinity) && (c.minSpeed ?? 0) <= (c.maxSpeed ?? Infinity)),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
     refreshSubtree: z.string().min(1).max(32_767).refine(value => value === '.' ||
       value.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:\0]/u.test(part))).optional(),
@@ -2203,10 +2249,13 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     (c.scope === undefined || c.scope === 'fla-stage' || c.scope === 'fla-library') &&
     (!!c.search?.trim() || !!c.semantic)), 'Combined search requires one original symbol name or a visual condition.'),
   z.strictObject({ name: z.literal('library.inspect'), ...LibraryInspectFields,
+    motionSelection: z.strictObject({ digest: z.string().regex(/^[0-9a-f]{64}$/u), startFrameIndex: TimeMsSchema.max(99_999), endFrameIndex: TimeMsSchema.max(99_999),
+      occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500) })
+      .refine(r => r.endFrameIndex > r.startFrameIndex && r.endFrameIndex - r.startFrameIndex < 24).optional(),
     resume: z.strictObject({ id: z.uuid(), sourceVersion: z.string().min(1).max(512).optional(),
       reuse: z.strictObject({ jobId: z.uuid(), resumeId: z.uuid(), previewId: z.uuid() }).optional(),
     }).optional(),
-  }).refine(oneLibraryTarget, 'Select a library symbol by full name or a document scene by timeline index.'),
+  }).refine(c => oneLibraryTarget(c) && (!c.motionSelection || c.frameIndex === c.motionSelection.startFrameIndex), 'Select an exact target and motion start frame.'),
   z.strictObject({ name: z.literal('library.inspect.queue'), action: LibraryInspectionQueueActionSchema }),
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.inspect.frames'), jobId: z.uuid(), previewId: z.uuid(),
@@ -2216,8 +2265,9 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     frameIndex: TimeMsSchema.max(99_999) }),
   z.strictObject({ name: z.literal('library.inspect.cancel'), jobId: z.uuid(),
     board: z.strictObject({ resumeId: z.uuid(), sourceVersion: z.string().min(1).max(512), previewId: z.uuid().optional() }).optional() }),
-  z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select', 'retrieve']).optional(), candidates: z.array(z.strictObject({
-    flaJobId: z.uuid().optional(), verifyVideo: z.literal(true).optional(), verifyAudio: z.literal(true).optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
+  z.strictObject({ name: z.literal('library.preview'), mode: z.enum(['preview', 'select', 'retrieve']).optional(),
+    purpose: z.literal('external-analysis').optional(), candidates: z.array(z.strictObject({
+    flaJobId: z.uuid().optional(), verifyVideo: z.literal(true).optional(), videoCue: z.enum(['movement', 'shot-change']).optional(), verifyAudio: z.literal(true).optional(), referenceRange: ReferenceMediaRangeSchema.optional(),
     auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional(), layerImages: z.boolean().optional(), sequence: ImageSequenceWindow.optional(),
     root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
     expectedSource: z.string().min(1).max(256).optional(),
@@ -2228,7 +2278,12 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
       !command.candidates.some(item => item.verifyVideo || item.verifyAudio) || (command.candidates.length === 1 &&
         !(command.candidates[0]?.verifyVideo && command.candidates[0]?.verifyAudio) &&
         command.mode !== 'retrieve' && command.mode !== 'select' && !!command.candidates[0]?.expectedSource),
-    'Verify only one explicitly selected media preview.'),
+    'Verify only one explicitly selected media preview.').refine(command =>
+      command.candidates.every(item => !item.videoCue || (item.verifyVideo && !item.referenceRange && !item.motion && !item.sequence && !item.flaJobId && !command.purpose)),
+    'Search cues only in a pinned local video.').refine(command =>
+      command.purpose !== 'external-analysis' || ((command.mode === undefined || command.mode === 'preview') &&
+        command.candidates.every(item => !!item.expectedSource && !item.sequence && !item.flaJobId)),
+    'External-analysis preparation requires explicitly selected versions and ordinary single-source previews.'),
 ]);
 export type DesktopLibraryCommand = z.infer<typeof DesktopLibraryCommandSchema>;
 export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.literal('effects.foot-contact.reference'), ...GuardedScene,
@@ -2267,6 +2322,7 @@ export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
 export type PortableProjectHandoffAction = z.infer<typeof PortableProjectHandoffActionSchema>;
 const DesktopSealCommandSchema = DesktopSaveAsCommandSchema.extend({ sealPackage: z.literal(true) });
 export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('arsenal-bundle'), action: BundleAction }),
   z.strictObject({ kind: z.literal('seal'), command: DesktopSealCommandSchema, authorize: z.literal('local-copy') }),
   z.strictObject({ kind: z.literal('seal-status'), command: DesktopSealCommandSchema }),
   z.strictObject({ kind: z.literal('receive-status'), command: PortableReceiveSchema, receiveId: z.uuid() }),
@@ -2465,7 +2521,7 @@ export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
     'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED', 'BUDGET_EXHAUSTED',
-  ]), message: z.string(), recovery: ProjectResourceImportRecoverySchema.extend({
+  ]), message: z.string(), localTrialBudget: LocalTrialBudget.optional(), recovery: ProjectResourceImportRecoverySchema.extend({
     residualPaths: z.union([ProjectResourceImportRecoverySchema.shape.residualPaths, AssetImportErrorSchema.shape.residualPaths]),
   }).optional(), outcomeUnknown: z.boolean().optional(),
   screeningAdmission: z.strictObject({ jobId: z.uuid(), status: z.literal('not-admitted') }).optional(),
@@ -2488,3 +2544,4 @@ export type DesktopAutomationRendererResponse = z.infer<typeof DesktopAutomation
 export type DesktopAutomationResult = z.infer<typeof DesktopAutomationResultSchema>;
 export type DesktopAutomationStatus = z.infer<typeof DesktopAutomationStatusSchema>;
 export type DesktopAutomationEdit = z.infer<typeof EditSchema>;
+import { BundleAction } from './arsenal-bundle';

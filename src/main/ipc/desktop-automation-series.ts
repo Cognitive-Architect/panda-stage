@@ -1,3 +1,4 @@
+import { savedDeliveryProjectDigest } from '../services/delivery-provenance';
 import { resolveCharacterPartAttachmentAtTime } from '../../domain/character-part-instance';
 import { planAssemblyHandRepair } from '../../domain/services/AssemblyHandRepairService';
 import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
@@ -18,14 +19,15 @@ import type { CharacterAction, CharacterActionEvent, Project } from '../../domai
 import { borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
 import { collectPerformanceAppearanceSources, collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { collectPerformanceActionMix } from '../../domain/services/CharacterPerformanceEvidence';
-import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
+import { evaluatePreparedShotAtTime, evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
+import { prepareShot } from '../../domain/prepared-shot';
 import { evaluateManualCamera } from '../../domain/shot-camera';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesRecommendationEcho, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesRecommendationEcho, type SeriesRecommendationAdjustmentCost, type SeriesRecommendationTarget, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -34,8 +36,9 @@ import { inspectGenesisAsset, type GenesisAssetHealth } from '../services/genesi
 import { ProjectService } from '../services/ProjectService';
 import { createSavedProjectAssetGraph } from '../services/saved-project-asset-graph';
 import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type SeriesVoiceAuditionRenderer } from './desktop-automation-series-voice';
-import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
+import { openingShotFacts, observePairContinuity, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
+import { bindSavedArsenalResultDirectory } from '../services/arsenal-storage';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
 import { assemblyHash, compareAssembly, inspectSavedAssembly, locateSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
 import { matchingCharacterBindings } from './desktop-automation-series-identity';
@@ -71,6 +74,12 @@ const SeriesStoreSchema = z.strictObject({
     })).optional(),
   })),
 });
+// Local continuity backup, deliberately not an export/handoff or a new approval owner.
+const StyleBackupStoreSchema = z.strictObject({ version: z.literal(1), backups: z.array(z.strictObject({
+  id: z.uuid(), seriesId: z.string(), episode: SeriesEpisodeSchema,
+  decisions: z.array(SeriesStyleDecisionSchema).min(1).max(24),
+  titles: z.array(z.string().trim().min(1).max(80)).min(1).max(24).optional(),
+}).refine(row => !row.titles || (row.titles.length === row.decisions.length && new Set(row.titles).size === row.titles.length))).max(16) });
 type Store = z.infer<typeof SeriesStoreSchema>;
 type Series = Store['series'][number];
 type Binding = Series['bindings'][number];
@@ -79,7 +88,7 @@ type Episode = Series['episodes'][number];
 // Recipients retain their exact episode IDs; only display ambiguous names
 // with the already unique production order, across all three director entry
 // points (approval, packet preparation, withdrawal).
-function handoffRecipients(episodes: readonly Episode[], source: string) {
+function handoffRecipients(episodes: readonly Episode[], source?: string) {
   const recipients = episodes.filter(episode => episode.episodeId !== source);
   const counts = new Map<string, number>();
   for (const episode of recipients) counts.set(episode.label, (counts.get(episode.label) ?? 0) + 1);
@@ -187,6 +196,7 @@ function canonicalTopic(topic: string): string {
     case '比例': return 'scale';
     case 'attachment': case '父子关系': return 'parent';
     case '外观': return 'appearance';
+    case '画风': case '美术风格': case 'art-style': return 'visual-style';
     default: return normalized;
   }
 }
@@ -264,23 +274,158 @@ function withFact(series: Series, fact: Fact): void {
   else series.facts.push(fact);
 }
 
-function findResource(project: Project, record: Series['resources'][number]) {
+function findResource(project: Project, record: Pick<Series['resources'][number], 'kind' | 'resourceId'>) {
   const items = record.kind === 'recipe' ? project.actionRecipes : record.kind === 'animation-segment' ? project.animationSegments
     : record.kind === 'motion-preset' ? project.userMotionPresets : record.kind === 'whole-shot' ? project.shots
       : record.kind === 'character-action' ? project.characters.flatMap(character =>
-        (character.actions ?? []).filter(action => !('instanceScope' in action && action.instanceScope))) : project.shotTemplates;
+        (character.actions ?? []).filter(action => !('instanceScope' in action && action.instanceScope)))
+      : record.kind === 'character' ? project.characters
+      : record.kind === 'character-skin' ? project.characters.flatMap(character => character.mode === 'composite' ? [] : character.skins ?? [])
+      : record.kind === 'image' || record.kind === 'audio' ? project.assets.filter(asset => asset.kind === record.kind)
+      : record.kind === 'shared-scene' ? project.sharedScenes : project.shotTemplates;
   const matches = items?.filter(item => item.id === record.resourceId);
   return matches?.length === 1 ? matches[0] : undefined;
 }
 
 type Resource = Series['resources'][number];
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+type CloseoutPart = { kind: Resource['kind']; resourceId: string; name: string; shotId: string; timeMs: number; definitionHash: string };
+type CloseoutScan = { remaining: number; detailedRemaining: number; partial: boolean };
+const newCloseoutScan = (): CloseoutScan => ({ remaining: 1024, detailedRemaining: 256, partial: false });
+
+/** Probe actual formal Timeline frames, without enumerating an arbitrarily
+ * long Shot. Linear/standard ease opacity and fade windows first become
+ * positive at their first interior sample (step at its end); their authored
+ * boundaries, plus the following frame, suffice. Custom curve windows
+ * and source-release may expose other inputs mid-window: sample these within
+ * the review budget and explicitly leave any unexamined span unresolved. */
+function* closeoutVisualTimes(shot: Project['shots'][number], fps: number, scan: CloseoutScan) {
+  const firstFrame = (timeMs: number) => {
+    const index = frameIndexForTimeMs(timeMs, fps);
+    return frameTimeMs(index, fps) < timeMs ? index + 1 : index;
+  };
+  const lastFrame = firstFrame(shot.durationMs) - 1;
+  const frames = new Set<number>();
+  const detail: { first: number; last: number }[] = [];
+  const add = (frame: number) => {
+    if (frame < 0 || frame > lastFrame || frames.has(frame)) return true;
+    if (frames.size >= scan.remaining) { scan.partial = true; return false; }
+    frames.add(frame);
+    return true;
+  };
+  const sample = (time: number) => {
+    const frame = firstFrame(time);
+    add(frame);
+    // An event may start on a zero-opacity/weight sample; the first
+    // strictly later frame is the earliest possible visible sample.
+    if (frameTimeMs(frame, fps) === time) add(frame + 1);
+  };
+  const detailed = (start: number, end: number) => {
+    const first = firstFrame(start), last = Math.min(lastFrame, firstFrame(end));
+    if (first <= last) detail.push({ first, last });
+  };
+  add(0);
+  for (const event of shot.timelineEvents) {
+    if (event.type !== 'visibility' && event.type !== 'opacity' &&
+        event.type !== 'character-skin' && event.type !== 'character-action') continue;
+    sample(event.startMs); sample(event.endMs);
+    if (event.type === 'opacity' && event.from !== event.to && event.curveToNext)
+      detailed(event.startMs, event.endMs);
+    if (event.type === 'character-action') {
+      if (event.fadeInMs) {
+        const end = Math.min(event.endMs, event.startMs + event.fadeInMs);
+        sample(end);
+        if (event.fadeInCurve?.curve) detailed(event.startMs, end);
+      }
+      if (event.fadeOutMs) {
+        const start = Math.max(event.startMs, event.endMs - event.fadeOutMs);
+        sample(start);
+        if (event.fadeOutCurve?.curve) detailed(start, event.endMs);
+      }
+      if (event.sourceEndBehavior === 'release') detailed(event.startMs, event.endMs);
+    }
+  }
+  // Prioritize the event boundaries even after a long custom ramp. A later
+  // known clothing/action boundary must not vanish behind its prefix.
+  let scannedThrough = -1;
+  for (const range of detail.sort((a, b) => a.first - b.first)) {
+    const first = Math.max(scannedThrough + 1, range.first);
+    for (let frame = first; frame <= range.last; frame++) {
+      if (!frames.has(frame)) {
+        if (!scan.detailedRemaining || !add(frame)) { scan.partial = true; break; }
+        scan.detailedRemaining--;
+      }
+      scannedThrough = frame;
+    }
+  }
+  scan.remaining -= frames.size;
+  for (const frame of [...frames].sort((a, b) => a - b)) yield frameTimeMs(frame, fps);
+}
+
+/** Authoring inputs of approved final shots, never an assertion about
+ * composited pixels or audibility. One exact formal resource per episode. */
+function closeoutParts(project: Project, at?: { shotId: string; timeMs: number }, scan = newCloseoutScan()): CloseoutPart[] {
+  const parts = new Map<string, CloseoutPart>();
+  for (const shot of project.shots) {
+    if (at && shot.id !== at.shotId || !project.shotFinals?.some(row => row.shotId === shot.id) || shotApproval(project, shot.id)?.status !== 'approved') continue;
+    const include = (kind: Resource['kind'], resourceId: string, timeMs = 0) => {
+      if (timeMs < 0 || timeMs >= shot.durationMs || at && timeMs !== at.timeMs) return;
+      const key = JSON.stringify([kind, resourceId]);
+      if (parts.has(key)) return; // Definition is immutable within this snapshot.
+      const formal = findResource(project, { kind, resourceId });
+      if (!formal) return;
+      const definitionHash = fingerprint(formal);
+      parts.set(key, { kind, resourceId, name: formal.name, shotId: shot.id, timeMs, definitionHash });
+    };
+    if (shot.sharedSceneLink) include('shared-scene', shot.sharedSceneLink.sharedSceneId);
+    let prepared: ReturnType<typeof prepareShot> | undefined;
+    const layers = new Map(shot.layers.map(layer => [layer.id, layer]));
+    for (const time of at ? [at.timeMs] : closeoutVisualTimes(shot, project.fps, scan)) {
+      if (time < 0 || time >= shot.durationMs) continue;
+      const frame = evaluatePreparedShotAtTime(prepared ??= prepareShot(project, shot), time);
+      for (const visible of frame.layers) {
+        if (!visible.visible || visible.opacity <= 0 || visible.control || visible.coverageMask?.role === 'mask-layer') continue;
+        const layer = layers.get(visible.id);
+        if (!layer) continue;
+        const source = layer.source;
+        if (source.kind === 'asset') include('image', source.assetId, time);
+        if (source.kind !== 'character') continue;
+        include('character', source.characterId, time);
+        // Local appearance overrides remain in the whole-shot candidate,
+        // not a falsely reusable named skin.
+        if (!layer.characterAppearance || Object.keys(layer.characterAppearance).every(key => key === 'skinId')) {
+          if (visible.activeSkinId) include('character-skin', visible.activeSkinId, time);
+        }
+        if (visible.characterAction) include('character-action', visible.characterAction.id, time);
+        const layered = visible.layeredCharacterAction;
+        if (layered) {
+          for (const segment of layered.mix ?? [{ action: layered.action }])
+            include('character-action', segment.action.id, time);
+        }
+      }
+    }
+    for (const clip of shot.audioClips) if (clip.role === 'sfx' && !clip.muted && clip.volume > 0 && clip.endMs > clip.startMs) {
+      include('audio', clip.assetId, clip.startMs);
+    }
+  }
+  return [...parts.values()];
+}
+
 function resourceEvidence(project: Project, resource: Resource) {
   const found = findResource(project, resource);
   if (!found) return { status: 'stale' as const };
   const shot = resource.sourcePin?.location && project.shots.find(item => item.id === resource.sourcePin?.location?.shotId);
   if (resource.sourcePin && (resource.sourcePin.projectId !== project.id || resource.sourcePin.definitionHash !== fingerprint(found) ||
     (resource.sourcePin.location && (!shot || resource.sourcePin.location.timeMs >= shot.durationMs)))) return { status: 'stale' as const };
+  // A closeout part is evidence of an exact finalized use, not just the
+  // continued presence of a similarly named resource somewhere in the file.
+  // Keep the retained location; never silently repoint to a later occurrence.
+  if (resource.closeoutToken && resource.kind !== 'whole-shot') {
+    const location = resource.sourcePin?.location;
+    if (!location || !closeoutParts(project, location).some(part => part.kind === resource.kind &&
+        part.resourceId === resource.resourceId && part.definitionHash === resource.sourcePin?.definitionHash))
+      return { status: 'stale' as const };
+  }
   return { status: 'verified' as const, resource: found };
 }
 function matchingBorrow(project: Project, characterId: string, action: CharacterAction, source: Pick<Project, 'id'>,
@@ -309,6 +454,44 @@ function occurrencePlayback(event: CharacterActionEvent) {
   const { sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior } = event;
   return { basis: 'authored' as const, playbackRate: event.playbackRate ?? 1, reverse: event.reverse ?? false, loop: event.loop ?? false,
     sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior };
+}
+
+/** Compare only actual reviewed source and explicitly selected saved target
+ * occurrences. Count adjustment/review categories, never assert person-time,
+ * physical motion compatibility, zero work or a successful application. */
+function recommendationOccurrence(project: Project, selection: SeriesRecommendationTarget) {
+  const shot = project.shots.find(item => item.id === selection.shotId);
+  const layer = shot?.layers.find(item => item.id === selection.layerId);
+  if (!shot || layer?.source.kind !== 'character') return undefined;
+  const actorId = layer.source.characterId;
+  const actor = project.characters.find(item => item.id === actorId);
+  const event = shot?.timelineEvents.find(item => item.id === selection.eventId);
+  if (event?.type !== 'character-action' || event.layerId !== layer.id ||
+      selection.startMs < event.startMs || selection.endMs > event.endMs || !actor) return undefined;
+  const action = actor.actions?.find(item => item.id === event.actionId);
+  return action ? { actor, action, event, shot, layer, durationMs: selection.endMs - selection.startMs } : undefined;
+}
+function recommendAdjustment(source: Project, selection: SeriesRecommendationTarget,
+  target: Project, receiving: SeriesRecommendationTarget): SeriesRecommendationAdjustmentCost['estimate'] {
+  const from = recommendationOccurrence(source, selection), to = recommendationOccurrence(target, receiving);
+  if (!from || !to) return { status: 'unknown' };
+  const steps: Extract<SeriesRecommendationAdjustmentCost['estimate'], { status: 'estimated' }>['steps'] = [{ kind: 'review-conditions' }];
+  if (from.durationMs !== to.durationMs) steps.push({ kind: 'fit-duration', differenceMs: to.durationMs - from.durationMs });
+  if (fingerprint(occurrencePlayback(from.event)) !== fingerprint(occurrencePlayback(to.event))) steps.push({ kind: 'review-playback' });
+  // The raw actor definition does not prove the selected occurrence's
+  // effective skin, rig, or mapping at this time. A different occurrence
+  // requires the native compatibility review; mapping workload stays unknown.
+  if (source.id !== target.id || from.actor.id !== to.actor.id ||
+      selection.shotId !== receiving.shotId || selection.layerId !== receiving.layerId ||
+      selection.eventId !== receiving.eventId ||
+      fingerprint(collectPerformanceAppearanceSources(source, from.actor, from.shot, from.layer, selection.startMs, selection.endMs)
+        .schedule.map(row => ({ ...row, at: row.at - selection.startMs }))) !==
+      fingerprint(collectPerformanceAppearanceSources(target, to.actor, to.shot, to.layer, receiving.startMs, receiving.endMs)
+        .schedule.map(row => ({ ...row, at: row.at - receiving.startMs })))) {
+    steps.push({ kind: 'check-actor-compatibility', mapping: 'unknown' });
+  }
+  steps.push({ kind: 'rehearse' });
+  return { status: 'estimated', stepCount: steps.length, steps };
 }
 
 function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource, seriesId: string) {
@@ -423,6 +606,12 @@ function samePerformance(left: Resource['selection'], right: Resource['selection
 function reviewedSuitability(approval: Approval) {
   return approval.performance?.purpose ?? approval.performance?.conditions ?? '';
 }
+function visibleApprovalForWork<T extends Approval>(approval: T, sourceEpisodeId: string, receiverEpisodeId: string): T {
+  if (sourceEpisodeId === receiverEpisodeId) return approval;
+  const { finishedEvidence, ...visible } = approval;
+  void finishedEvidence;
+  return visible as T;
+}
 const approvalContent = (approval?: Approval) => {
   if (!approval?.performance) return approval ?? null;
   const { comparisonId, ...performance } = approval.performance;
@@ -504,7 +693,9 @@ function statusOf(resource: Resource): Resource['status'] {
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill' | 'readSavedFrameWindow' | 'readSavedSoundtrack'>>;
+  resourceLibrary?: Pick<LocalResourceLibraryService, 'readKnownEntries'>;
   exportUsesJobId?: (jobId: string) => boolean;
+  performanceDeliveryEvidence?: import('../services/ExportQueue').ExportQueue['performanceDeliveryEvidence'];
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   selectFlashback?: (...args: Parameters<ProjectResourceImportService['selectSourceProject']>) => ReturnType<ProjectResourceImportService['selectSourceProject']>;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
@@ -518,8 +709,19 @@ export function createDesktopAutomationSeries(options: {
 } {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
-  const library = new LocalResourceLibraryService(new ProjectService(), undefined, undefined, undefined, options.userData);
+  const libraryProjects = new ProjectService();
+  const library = options.resourceLibrary ?? {
+    readKnownEntries: async (filters: Parameters<LocalResourceLibraryService['readKnownEntries']>[0]) => {
+      const selection = new LocalResourceLibraryService(libraryProjects, undefined, undefined, undefined, options.userData);
+      const directory = await selection.knownDirectory();
+      if (!directory) return { entries: [], assertCurrent() {} };
+      const resolve = await bindSavedArsenalResultDirectory(options.userData, directory);
+      const reader = new LocalResourceLibraryService(libraryProjects, undefined, undefined, undefined, options.userData, resolve);
+      return reader.readKnownEntries(filters);
+    },
+  };
   const filename = path.join(options.userData, 'creative-studio-continuity.json');
+  const styleBackupFile = path.join(options.userData, 'creative-studio-continuity-style-backups.json');
   let tail: Promise<unknown> = Promise.resolve();
   const read = async () => await readBoundedJsonFile(filename, MAX_STORE_BYTES, SeriesStoreSchema, 'Series continuity') ??
     { version: 1 as const, series: [] };
@@ -745,7 +947,9 @@ export function createDesktopAutomationSeries(options: {
       const links = store.series.flatMap(row => row.episodes
         .filter(episode => episode.projectId === command.projectId && (!workbench || belongs(episode, workbench)))
         .map(episode => ({ seriesId: row.id, episodeId: episode.episodeId, label: episode.label,
-          ...(workbench && { handoffRecipients: handoffRecipients(row.episodes, episode.episodeId) }) }))).slice(0, 24);
+          ...(workbench && { handoffRecipients: handoffRecipients(row.episodes, episode.episodeId),
+            habitRecipients: handoffRecipients(row.episodes).map(recipient => ({ ...recipient,
+              projectId: row.episodes.find(member => member.episodeId === recipient.episodeId)!.projectId })) }) }))).slice(0, 24);
       return ok({ links, ...(workbench && !links.length && { seriesChoices: store.series.slice(0, 24).map(row => ({ seriesId: row.id })) }) });
     }
     let series = store.series.find(item => item.id === command.seriesId);
@@ -765,7 +969,8 @@ export function createDesktopAutomationSeries(options: {
           return { ok: false, code: 'REVISION_CONFLICT', message: '当前工程未绑定到所选分集，旧定位已失效。' };
         return reject('当前工程未绑定到所选分集。');
       }
-      const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision';
+      const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision' || command.action === 'backup-style-decisions' ||
+        command.action === 'list-style-decision-backups' || command.action === 'preview-style-decision-backup' || command.action === 'restore-style-decision-backup';
       const methodEvidence = command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence';
       const closeout = command.action === 'suggest-closeout' || command.action === 'decide-closeout';
       const forTarget = closeout || styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
@@ -882,11 +1087,15 @@ export function createDesktopAutomationSeries(options: {
         }
         return ok({ status: prior.status, historicalEvidenceRetained: true });
       }
-      const directory = await library.knownDirectory();
-      const entries = directory ? await library.list(directory, { includeRetired: true }).catch(() => []) : [];
-      const lookup = (id: string, versionId: string) => {
-        const entry = entries.find(row => row.id === id && row.versions.some(version => version.id === versionId));
-        return !entry ? 'unknown' as const : entry.retired ? 'retired' as const : 'available' as const;
+      const readLibraryLookup = async () => {
+        const read = await library.readKnownEntries({ includeRetired: true }).catch(() => ({ entries: [], assertCurrent() {} }));
+        return {
+          assertCurrent: read.assertCurrent,
+          lookup: (id: string, versionId: string) => {
+            const entry = read.entries.find(row => row.id === id && row.versions.some(version => version.id === versionId));
+            return !entry ? 'unknown' as const : entry.retired ? 'retired' as const : 'available' as const;
+          },
+        };
       };
       const readPinned = async (episode: Episode) => {
         const root = await realpath(episode.projectRoot).catch(() => undefined);
@@ -920,8 +1129,6 @@ export function createDesktopAutomationSeries(options: {
             prior.originalHand.sha256 !== original.sha256 || prior.originalHand.keyDigest !== assemblyHash(key))
           return reject('原借手换件已被手工修改；保留现有手修，不自动回填。');
         const sourceRights = readImageSourceEvidence(current.project, replacement.id, 'project-use');
-        if (sourceRights.library && lookup(sourceRights.library.entryId, sourceRights.library.versionId) !== 'available')
-          return reject('正式手势关联的资源库版本已退役或无法核对，未采用。');
         const guard = { selection: prior.selection, attachmentEventId: key.id, originalAssetId: original.id,
           replacementAssetId: replacement.id, originalSha256: original.sha256, replacementSha256: replacement.sha256 };
         let plan: ReturnType<typeof planAssemblyHandRepair>;
@@ -934,11 +1141,19 @@ export function createDesktopAutomationSeries(options: {
             sizeMode: 'original' as const, source, assemblyRepair: guard } };
         const digest = assemblyHash([prior.id, current.version, command.expectedRevision, operation, review]);
         if (command.expectedDigest && command.expectedDigest !== digest) return reject('原场记、素材或工程版本已变化，请重新核对。');
+        // The library is checked after the asynchronous managed-byte reads
+        // and synchronous plan, not against the catalog from the start of
+        // this command (which might have been retired or relocated meanwhile).
+        const libraryRead = sourceRights.library && await readLibraryLookup();
+        if (sourceRights.library && libraryRead?.lookup(sourceRights.library.entryId, sourceRights.library.versionId) !== 'available')
+          return reject('正式手势关联的资源库版本已退役或无法核对，未采用。');
         const latest = options.readLiveOpeningSnapshot?.(liveRoot);
         if (!latest || latest.dirty || latest.project.id !== live.project.id || latest.revision !== live.revision || latest.openInstanceId !== live.openInstanceId ||
             current.version !== await projectFileVersion(current.root).catch(() => undefined) ||
             workbench && !matchedEditor(workbench))
           return reject('核对期间工程已变化，请重试。');
+        try { libraryRead?.assertCurrent(); }
+        catch { return reject('正式手势关联的资源库已变化，未采用。'); }
         return ok({ recordId: prior.id, digest, revision: live.revision, shotId: target.shotId,
           operation: { ...operation, edit: { ...operation.edit, assemblyRepair: { ...guard, proof: {
             seriesId: command.seriesId, episodeId: command.episodeId, recordId: prior.id, digest,
@@ -964,6 +1179,7 @@ export function createDesktopAutomationSeries(options: {
           return reject('核对期间工程已变更，请重试。');
         return ok({ ...reference, locationStatus: 'located', location, evidenceStatus, requiresMatchingOpenProject: true });
       }
+      const { lookup } = await readLibraryLookup();
       if (command.action === 'observe-assembly') {
         const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
         const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
@@ -1098,6 +1314,62 @@ export function createDesktopAutomationSeries(options: {
     }
     if (command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence')
       return methodEvidence(store, series, command, workbench);
+    if (command.action === 'backup-style-decisions' || command.action === 'list-style-decision-backups' || command.action === 'preview-style-decision-backup' ||
+        command.action === 'restore-style-decision-backup') {
+      const episode = series.episodes.find(row => row.episodeId === command.episodeId);
+      const proof = episode && await pinnedPerformanceEpisode(episode);
+      if (!episode || proof?.status !== 'verified' || !samePath(proof.root, episode.projectRoot))
+        return reject('原决定所属作品身份无法核对。');
+      const verifyOwner = async () => {
+        const latest = await pinnedPerformanceEpisode(episode);
+        if (latest.status !== 'verified' || latest.root !== proof.root || !samePath(latest.root, episode.projectRoot) || latest.version !== proof.version ||
+            workbench && !matchedEditor(workbench)) throw Error('决定所属作品或编辑范围已变化。');
+      };
+      const backups = await readBoundedJsonFile(styleBackupFile, MAX_STORE_BYTES, StyleBackupStoreSchema, 'Local style backups') ??
+        { version: 1 as const, backups: [] };
+      if (command.action === 'backup-style-decisions') {
+        const decisions = command.decisionKeys.map(key => series.styleDecisions?.find(row => row.key === key && row.episodeId === episode.episodeId));
+        if (decisions.some(row => !row) || backups.backups.length >= 16) return reject('所选决定不存在或本地备份容量已满。');
+        const backup = { id: randomUUID(), seriesId: series.id, episode, decisions: decisions.filter(row => row !== undefined),
+          ...(command.titles && { titles: command.titles }) };
+        await writeDurableJsonFile({ ...backups, backups: [...backups.backups, backup] }, {
+          targetPath: styleBackupFile, temporaryPath: path.join(options.userData, `.continuity-backup-${randomUUID()}.tmp`),
+          maxBytes: MAX_STORE_BYTES, label: 'Local style backups', afterSync: verifyOwner,
+        });
+        return ok({ status: 'backed-up', backupId: backup.id, decisionKeys: command.decisionKeys, affectsSavedProjects: false });
+      }
+      const ownedBackups = backups.backups.filter(row => row.seriesId === series.id &&
+        row.episode.episodeId === episode.episodeId && row.episode.projectId === episode.projectId &&
+        samePath(row.episode.projectRoot, proof.root));
+      if (command.action === 'list-style-decision-backups') {
+        await verifyOwner();
+        return ok({ backups: ownedBackups.map((row, i) => ({ backupId: row.id, ordinal: i + 1, count: row.decisions.length })), affectsSavedProjects: false });
+      }
+      const backup = ownedBackups.find(row => row.id === command.backupId);
+      if (!backup) return reject('备份不属于当前作品或已不可用。');
+      const status = (row: SeriesStyleDecision) =>
+        row.episodeId !== episode.episodeId || row.state === 'discarded' || series.styleRejections?.some(rejection => rejection.key === row.key)
+          ? 'denied' : series.styleDecisions?.some(current => current.key === row.key && current.episodeId === episode.episodeId)
+            ? 'already-recorded' : 'held-only';
+      // Preview is metadata only; no source examples, private methods, or approval grants cross this boundary.
+      const rows = backup.decisions.map((row, index) => ({ key: row.key, style: row.style, originalState: row.state, restoreStatus: status(row),
+        ...(backup.titles && { title: backup.titles[index] }),
+        token: fingerprint([backup.id, episode.projectId, row, status(row), backup.titles?.[index] ?? null]) }));
+      await verifyOwner();
+      if (command.action === 'preview-style-decision-backup') return ok({ status: 'preview', backupId: backup.id, rows, affectsSavedProjects: false });
+      const selected = backup.decisions.find(row => row.key === command.decisionKey);
+      const receipt = rows.find(row => row.key === command.decisionKey);
+      if (!selected || receipt?.token !== command.expectedToken || status(selected) !== 'held-only' ||
+          (series.styleDecisions?.length ?? 0) >= 128) return reject('所选历史决定不可恢复，请重新核对。');
+      const { habit, ...historical } = selected;
+      const restored = SeriesStyleDecisionSchema.parse({ ...historical, state: 'held',
+        ...((habit || selected.hadHabit) && { hadHabit: true }) });
+      series.styleDecisions = [...(series.styleDecisions ?? []), restored];
+      // No scoped approval is inserted or updated: even a previously active habit
+      // returns only as an inert history decision, never as a recommendation.
+      await save(store, workbench, verifyOwner);
+      return ok({ status: 'restored-held', decisionKey: restored.key, affectsSavedProjects: false });
+    }
     if (command.action === 'withdraw-style-decision') {
       const decision = series.styleDecisions?.find(row => row.key === command.decisionKey &&
         row.episodeId === command.episodeId && row.reviewToken === command.expectedReviewToken && fingerprint(row) === command.expectedDispositionHash);
@@ -1253,10 +1525,10 @@ export function createDesktopAutomationSeries(options: {
         resources: [{ kind: resource.kind === 'recipe' ? 'action-recipe' : resource.kind, id: resource.resourceId }],
         historicalUseSource: { seriesId: command.seriesId, sourceProjectId: episode.projectId, sourceRoot: verified.root,
           sourceProjectUpdatedAt: verified.project.updatedAt, resourceRecordId: resource.id, episodeId: episode.episodeId,
-          ...(resource.kind === 'character-action' ? { requiresExplicitActionTarget: true } : {}) },
+          ...(resource.kind === 'character-action' || resource.kind === 'character-skin' ? { requiresExplicitActionTarget: true } : {}) },
         ...(resource.sourcePin?.location ? { sourceLocation: resource.sourcePin.location } : {}),
         ...(resource.sourcePin ? { sourceVersion: resource.sourcePin.projectUpdatedAt } : {}),
-        next: ['resource.source', 'resource.preview', 'resource.apply'],
+        next: resource.kind === 'character-skin' ? ['resource.source'] : ['resource.source', 'resource.preview', 'resource.apply'],
       });
     }
     if (command.action === 'suggest-closeout' || command.action === 'decide-closeout') {
@@ -1273,9 +1545,25 @@ export function createDesktopAutomationSeries(options: {
         const exact = existing.find(row => row.closeoutToken === token && row.sourcePin?.definitionHash === definitionHash && row.sourcePin.projectId === episode.projectId);
         const dismissed = currentSeries.closeoutDismissals?.some(row => row.token === token && row.episodeId === episode.episodeId && row.shotId === shot.id);
         const status = exact ? 'retained' : dismissed ? 'dismissed' : existing.length ? 'existing-other-version' : 'suggested';
-        return [{ shotId: shot.id, name: shot.name, token, definitionHash, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested',
+        return [{ shotId: shot.id, name: shot.name, token, definitionHash, kind: 'whole-shot' as const, resourceId: shot.id, timeMs: 0, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested',
           ...(exact ? { resourceRecordId: exact.id } : {}) }];
       });
+      const componentRows = (project: Project, scan: CloseoutScan) => closeoutParts(project, undefined, scan).map(part => {
+        const token = fingerprint([currentSeries.id, episode.episodeId, episode.projectId, part.kind, part.resourceId, part.definitionHash]);
+        const existing = currentSeries.resources.filter(row => row.episodeId === episode.episodeId && row.kind === part.kind && row.resourceId === part.resourceId);
+        const exact = existing.find(row => row.closeoutToken === token && row.sourcePin?.definitionHash === part.definitionHash && row.sourcePin.projectId === episode.projectId);
+        const dismissed = currentSeries.closeoutDismissals?.some(row => row.token === token && row.episodeId === episode.episodeId);
+        const status = exact ? 'retained' : dismissed ? 'dismissed' : existing.length ? 'existing-other-version' : 'suggested';
+        return { ...part, token, status: status as 'retained' | 'dismissed' | 'existing-other-version' | 'suggested', ...(exact ? { resourceRecordId: exact.id } : {}) };
+      });
+      const componentScan = newCloseoutScan();
+      const components = componentRows(saved.project, componentScan);
+      // Durable retain/dismiss identity deliberately deduplicates by resource
+      // definition. The decision token additionally binds the displayed use
+      // and finalized Shot, so a stale suggestion cannot adopt a new use.
+      const decisionToken = (row: { kind: Resource['kind']; token: string; shotId: string; timeMs: number }) =>
+        row.kind === 'whole-shot' ? row.token :
+          fingerprint([row.token, row.shotId, row.timeMs, rows.find(shot => shot.shotId === row.shotId)?.token]);
       const editorMatchesSaved = () => {
         if (!workbench) return true;
         const live = matchedEditor(workbench);
@@ -1287,7 +1575,10 @@ export function createDesktopAutomationSeries(options: {
           return final && shotApproval(live.project, shot.id)?.status === 'approved'
             ? [fingerprint([currentSeries.id, episode.episodeId, episode.projectId, final, fingerprint(shot)])] : [];
         }).sort();
-        return JSON.stringify(localTokens) === JSON.stringify(rows.map(row => row.token).sort());
+        const localScan = newCloseoutScan();
+        return JSON.stringify(localTokens) === JSON.stringify(rows.map(row => row.token).sort()) &&
+          JSON.stringify(componentRows(live.project, localScan).map(row => [row.token, row.shotId, row.timeMs])) ===
+          JSON.stringify(components.map(row => [row.token, row.shotId, row.timeMs])) && localScan.partial === componentScan.partial;
       };
       const stillCurrent = async () => await realpath(episode.projectRoot).catch(() => undefined) === saved.root &&
         await projectFileVersion(saved.root).catch(() => undefined) === saved.version && editorMatchesSaved();
@@ -1296,11 +1587,17 @@ export function createDesktopAutomationSeries(options: {
         // Existing and rejected entries are separately counted, not silently
         // promoted to approval. This is authored-input evidence, not film QA.
         const candidates = rows.filter(row => row.status === 'suggested');
+        const componentCandidates = components.filter(row => row.status === 'suggested');
         return ok({ scope: 'saved-finalized-shot-inputs', suggestions: candidates.slice(0, 8), omitted: Math.max(0, candidates.length - 8),
+          componentScan: componentScan.partial ? 'partial' : 'complete',
+          componentSuggestions: componentCandidates.slice(0, 12).map(row => ({ ...row, token: decisionToken(row) })), componentOmitted: Math.max(0, componentCandidates.length - 12),
+          componentRetained: components.filter(row => row.status === 'retained').length,
+          componentDismissed: components.filter(row => row.status === 'dismissed').length,
+          componentOtherVersion: components.filter(row => row.status === 'existing-other-version').length,
           retained: rows.filter(row => row.status === 'retained').length, dismissed: rows.filter(row => row.status === 'dismissed').length,
           otherVersion: rows.filter(row => row.status === 'existing-other-version').length });
       }
-      const row = rows.find(row => row.shotId === command.shotId && row.token === command.token);
+      const row = [...rows, ...components].find(row => row.shotId === command.shotId && decisionToken(row) === command.token);
       if (!row || !await stillCurrent()) return reject('收工建议来源已变化，请重新检查。');
       if (row.status !== 'suggested') return ok({ status: row.status, affectsSavedProjects: false, resourceRecordId: row.resourceRecordId });
       if (command.decision === 'dismiss') {
@@ -1310,11 +1607,11 @@ export function createDesktopAutomationSeries(options: {
       } else {
         const id = `closeout-${row.token.slice(0, 48)}`;
         if (currentSeries.resources.some(resource => resource.id === id)) return reject('已有同名资源记录，请重新核对。');
-        currentSeries.resources.push(SeriesResourceSchema.parse({ id, episodeId: episode.episodeId, resourceId: row.shotId,
-          kind: 'whole-shot', status: 'unused-candidate', recordedBy: command.recordedBy, closeoutToken: row.token,
-          suitability: '已定稿镜头的目录留存候选；未确认成片观感或对外授权。',
+        currentSeries.resources.push(SeriesResourceSchema.parse({ id, episodeId: episode.episodeId, resourceId: row.resourceId,
+          kind: row.kind, status: 'unused-candidate', recordedBy: command.recordedBy, closeoutToken: row.token,
+          suitability: '已定稿镜头的正式输入引用候选；未确认成片观感或对外授权。',
           sourcePin: { projectId: episode.projectId, projectUpdatedAt: saved.project.updatedAt, definitionHash: row.definitionHash,
-            location: { shotId: row.shotId, timeMs: 0 } } }));
+            location: { shotId: row.shotId, timeMs: row.timeMs } } }));
       }
       await save(store, workbench, async () => { if (!await stillCurrent()) throw Error('收工建议来源已变化，请重新检查。'); });
       return ok({ status: command.decision === 'keep' ? 'retained' : 'dismissed', affectsSavedProjects: false,
@@ -1424,6 +1721,10 @@ export function createDesktopAutomationSeries(options: {
           if ((target.kind === 'shot' || target.kind === 'work') && target.episodeId !== resource.episodeId ||
               target.kind === 'shot' && target.shotId !== reviewed.shotId)
             return reject('Habit local scope must identify the recorded occurrence or its episode.');
+          if ((target.kind === 'genre' || target.kind === 'studio') &&
+              (resource.kind !== 'character-action' || !target.members.every(member => series.episodes.some(ep =>
+                ep.episodeId === member.episodeId && ep.projectId === member.projectId))))
+            return reject('题材或工作室经验须明确列出此系列中已关联且身份一致的作品；不会按名称自动授权。');
           if (target.kind === 'character' && !exactHabitActor(saved.project, series.bindings, resource.episodeId, target.identityId, reviewed))
             return reject('Habit character must be the exact bound actor of the reviewed occurrence.');
         }
@@ -1431,13 +1732,26 @@ export function createDesktopAutomationSeries(options: {
         const shot = reviewed && saved.project.shots.find(row => row.id === reviewed.shotId);
         const sceneContextHash = shot && (command.action === 'review-performance' || command.expectedSceneContextHash)
           ? approvedSceneEvidence(saved.project, shot, saved.version) : undefined;
+        let finishedEvidence: Approval['finishedEvidence'];
+        if (command.finishedJobId) {
+          if (!reviewed || !resource.selection || !samePerformance(resource.selection, reviewed) ||
+              motionHandoffRestricted(resource) || (workbench && !matchedEditor(workbench)) ||
+              !await verifySavedAssemblyMedia(saved.project, saved.root, reviewed.shotId))
+            return reject('成片证据必须对应本集已保存、可验证的正式选段。');
+          finishedEvidence = await options.performanceDeliveryEvidence?.(command.finishedJobId, saved.root, saved.project, reviewed);
+          if (!finishedEvidence || saved.version !== await projectFileVersion(saved.root).catch(() => undefined) ||
+              (workbench && !matchedEditor(workbench)))
+            return reject('该成片没有可验证的相同版本及完整选段证据。');
+          if (command.action === 'approve-resource' && fingerprint(finishedEvidence) !== command.expectedFinishedEvidenceHash)
+            return reject('成片证据已变化，请重新查看后认可。');
+        }
         if (command.action === 'review-performance') {
           if (!performanceHash || !definitionHash) return reject('Record a formal saved occurrence before reviewing.');
           const { comparisonId, ...position } = reviewed!;
           const privateReview = motionHandoffRestricted(resource) &&
             !(workbench && workbench.episodeId === resource.episodeId && matchedEditor(workbench));
           return ok({ resourceRecordId: resource.id, selection: { ...position, ...(!privateReview && comparisonId && { comparisonId }) },
-            definitionHash, performanceHash, sceneContextHash });
+            definitionHash, performanceHash, sceneContextHash, ...(finishedEvidence && { finishedEvidence, finishedEvidenceHash: fingerprint(finishedEvidence) }) });
         }
         if ((command.expectedDefinitionHash && command.expectedDefinitionHash !== definitionHash) ||
           (reviewed && (command.expectedPerformanceHash !== performanceHash || command.expectedDefinitionHash !== definitionHash))) {
@@ -1445,7 +1759,7 @@ export function createDesktopAutomationSeries(options: {
         }
         if (command.expectedSceneContextHash && command.expectedSceneContextHash !== sceneContextHash)
           return reject('整镜上下文已变化，请重新查看后再允许回看。');
-        const approval = { ...command.approval, performanceHash, sceneContextHash: command.expectedSceneContextHash };
+        const approval = { ...command.approval, performanceHash, sceneContextHash: command.expectedSceneContextHash, ...(finishedEvidence && { finishedEvidence }) };
         const match = (row: Approval) => sameScope(row.scope, approval.scope) && row.performance?.usage === approval.performance?.usage;
         const prior = approval.performance ? resource.scopedApprovals?.find(match) : resource.approval;
         if (fingerprint(prior ?? null) !== fingerprint(approval)) {
@@ -2153,8 +2467,28 @@ export function createDesktopAutomationSeries(options: {
     const byEpisode = new Map(series.episodes.map(item => [item.episodeId, item]));
     const topic = command.topic && canonicalTopic(command.topic);
     const storyTime = command.storyTime ?? (command.openingShotId ? current?.story.start : undefined);
+    // A graphic-style declaration is authored evidence, not image recognition
+    // or a director pacing/composition preset. Shot scope is restricted to
+    // unambiguous actual cast bindings; episode scope to this work; series
+    // scope to linked declarations valid at this exact story time.
+    const castStyleScope = command.castStyleScope;
+    const castStyleSource = openingResult?.castStyleSource;
+    const castStyleBindings = new Set(series.bindings.filter(row => row.episodeId === current?.episodeId &&
+      identities.has(row.identityId)).map(row => row.identityId));
+    const castStyleShot = castStyleSource?.status === 'verified' && openingResult?.report.shotId === command.openingShotId;
+    const castStyleEvidence = castStyleScope && castStyleShot && storyTime !== undefined ? [...castStyleBindings].map(identityId => {
+      const applicable = (castStyleScope !== 'shot' || openingResult?.presentIdentityIds.includes(identityId)) ?
+        series.facts.filter(row => !row.identityReview && row.state.kind === 'story-declaration' &&
+          row.context.identityId === identityId && canonicalTopic(row.context.topic) === 'visual-style' &&
+          (castStyleScope === 'series' || row.context.episodeId === current?.episodeId) &&
+          row.context.story.start <= storyTime && storyTime < row.context.story.end) : [];
+      const values = [...new Set(applicable.flatMap(row => row.state.kind === 'story-declaration' ? [row.state.value] : []))];
+      // Conflicting style declarations do not rank a candidate.
+      return { identityId, status: values.length === 1 ? 'declared' : values.length > 1 ? 'conflicting' : 'unknown',
+        ...(values.length === 1 && { value: values[0], factIds: applicable.map(row => row.id).sort() }) };
+    }) : [];
     const relevant = series.facts.filter(({ context, identityReview }) =>
-      !identityReview && ((!current && !command.identityIds) || identities.has(context.identityId)) &&
+      !identityReview && (!command.pairContinuity || context.episodeId === current?.episodeId) && ((!current && !command.identityIds) || identities.has(context.identityId)) &&
       (!topic || canonicalTopic(context.topic) === topic) &&
       (storyTime === undefined || (context.story.start <= storyTime && storyTime < context.story.end))
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
@@ -2285,11 +2619,16 @@ export function createDesktopAutomationSeries(options: {
         if (receiving && restricted && !activeApprovals.length) continue;
         const displayApproval = <T extends Approval>(row: T, pinned = resource) => {
           if (pinned.kind !== 'character-action') return row;
+          const isActive = activeApprovals.includes(row);
+          const { finishedEvidence: evidence, ...withoutFinishedEvidence } = row;
+          if (receiving) row = withoutFinishedEvidence as T;
+          else if (evidence) row = { ...row, finishedEvidenceSource: verified.status === 'verified' &&
+            evidence.projectSha256 === savedDeliveryProjectDigest(verified.project) ? 'same-saved-version' : 'old-or-unavailable-version' };
           const range = row.performance;
           const inScope = matchesRecommendationScope(row.scope, command) || (row.scope.kind === 'habit' || row.scope.kind === 'work-motion') && !receiving;
           // A superseded reason can belong to a live review only while the
           // exact range, source version, scope and usage are still approved.
-          const reviewable = !('outcome' in row) ? activeApprovals.includes(row) : row.outcome === 'superseded' &&
+          const reviewable = !('outcome' in row) ? isActive : row.outcome === 'superseded' &&
             fingerprint(pinned.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null) &&
             activeApprovals.some(active => sameScope(active.scope, row.scope) &&
               samePerformance(active.performance, range) && active.performance?.usage === range?.usage &&
@@ -2345,10 +2684,24 @@ export function createDesktopAutomationSeries(options: {
     type Recommendation = { resourceRecordId: string; resourceId: string; episodeId: string;
       sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string };
       sourcePin: NonNullable<Resource['sourcePin']>; approval: Approval; excludedInCurrentWork?: boolean;
-      echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured' };
+      echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost };
     const intent = command.recommendationIntent;
     const usageSources = new Map<string, { resource: Resource; episode: Episode; source: Extract<Awaited<ReturnType<typeof pinnedPerformanceEpisode>>, { status: 'verified' }> }>();
-    const usageChecks = new Map<string, { recorded: number; proofs: PerformancePresentation[] }>();
+    const usageChecks = new Map<string, { recorded: number; proofs: PerformancePresentation[];
+      observations: { proof: PerformancePresentation; use: NonNullable<ReturnType<typeof savedActionUse>> }[] }>();
+    // Pin a selected saved target in the existing bounded source pool. GUI
+    // unsaved/stale selections keep the historical observations only.
+    const targetSelection = intent && command.recommendationTarget;
+    const targetEditor = workbench && matchedEditor(workbench);
+    let targetCheck: Extract<Awaited<ReturnType<typeof pinnedPerformanceEpisode>>, { status: 'verified' }> | undefined;
+    if (targetSelection && current && (!workbench || targetEditor && !targetEditor.dirty)) {
+      let check = examined.get(current.episodeId);
+      if (!check && examined.size < 24) examined.set(current.episodeId, check = pinnedPerformanceEpisode(current));
+      const target = await check;
+      if (target?.status === 'verified' && recommendationOccurrence(target.project, targetSelection) &&
+          (!workbench || targetEditor && fingerprint(targetEditor.project) === fingerprint(target.project))) targetCheck = target;
+    }
+    const targetProofs = new Map<string, PerformancePresentation>();
     let recommendationIncomplete = !!intent && !current;
     const recommendations: Recommendation[] = [];
     const counterexamples: Recommendation[] = [];
@@ -2466,9 +2819,13 @@ export function createDesktopAutomationSeries(options: {
             const shot = approval.performance && verified.project.shots.find(row => row.id === approval.performance!.shotId);
             const layer = shot && shot.layers.find(row => row.id === approval.performance!.layerId);
             const action = findResource(verified.project, resource);
-            if (ranked) usageSources.set(resource.id, { resource, episode, source: verified });
+            if (ranked) {
+              usageSources.set(resource.id, { resource, episode, source: verified });
+              if (targetCheck) targetProofs.set(resource.id, { seriesId: series.id, work: current, episode, resource,
+                saved: { root: targetCheck.root, version: targetCheck.version } });
+            }
             list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
-              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork,
+              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval: visibleApprovalForWork(approval, resource.episodeId, current.episodeId), excludedInCurrentWork,
               ...(ranked && { cost: 'unmeasured', ...(echoRef && { echoRef }),
                 ...(shot && layer && action && { sourceDetails: { episodeLabel: episode.label, shotName: shot.name, layerName: layer.name, actionName: action.name } }) }) });
           }
@@ -2480,6 +2837,7 @@ export function createDesktopAutomationSeries(options: {
         const uses = resource.actualUses ?? [];
         const distinct = new Map(uses.map(use => [JSON.stringify([use.episodeId, use.shotId, use.eventId]), use]));
         const proofs: PerformancePresentation[] = [];
+        const observations: { proof: PerformancePresentation; use: NonNullable<ReturnType<typeof savedActionUse>> }[] = [];
         for (const use of distinct.values()) {
           const targetEpisode = byEpisode.get(use.episodeId);
           if (!targetEpisode) continue;
@@ -2489,15 +2847,17 @@ export function createDesktopAutomationSeries(options: {
           const actual = target?.status === 'verified' && savedActionUse(target.project, source.project, resource,
             { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId }, series.id);
           if (!actual || target?.status !== 'verified' || actual.definitionHash !== use.definitionHash) continue;
-          proofs.push({ seriesId: series.id, work: targetEpisode, episode, resource, saved: { root: target.root, version: target.version } });
+          const proof = { seriesId: series.id, work: targetEpisode, episode, resource, saved: { root: target.root, version: target.version } };
+          proofs.push(proof);
+          observations.push({ proof, use: actual });
         }
-        usageChecks.set(resource.id, { recorded: uses.length, proofs });
+        usageChecks.set(resource.id, { recorded: uses.length, proofs, observations });
       }
     }
     const habitRows: { rank: number; usage: 'example' | 'counterexample'; verified: boolean; recommendation?: Recommendation }[] = [];
     if (command.habitKey && current && command.openingShotId && storyTime !== undefined && openingResult?.habitCastVerified && openingResult.report.currentSource &&
         openingResult.report.shotId === command.openingShotId) {
-      const context = { episodeId: current.episodeId, shotId: command.openingShotId, storyTime,
+      const context = { episodeId: current.episodeId, projectId: current.projectId, shotId: command.openingShotId, storyTime,
         identityIds: new Set(openingResult.habitIdentityIds) };
       for (const resource of series.resources) for (const approval of approvalsOf(resource)) {
         if (approval.scope.kind !== 'habit' || approval.scope.key !== command.habitKey || !approval.performance) continue;
@@ -2520,7 +2880,7 @@ export function createDesktopAutomationSeries(options: {
         const sourceLayer = sourceShot?.layers.find(layer => layer.id === approval.performance?.layerId);
         const action = findResource(saved.project, resource) as { name?: string } | undefined;
         row.recommendation = { resourceRecordId: resource.id, resourceId: resource.resourceId, episodeId: resource.episodeId,
-          sourcePin: resource.sourcePin, approval, sourceDetails: { episodeLabel: episode.label,
+          sourcePin: resource.sourcePin, approval: visibleApprovalForWork(approval, resource.episodeId, current.episodeId), sourceDetails: { episodeLabel: episode.label,
             shotName: sourceShot?.name ?? approval.performance.shotId, layerName: sourceLayer?.name ?? approval.performance.layerId,
             actionName: action?.name ?? resource.resourceId } };
       }
@@ -2583,7 +2943,7 @@ export function createDesktopAutomationSeries(options: {
     }
     // Rejection reconstruction already runs in the write queue. For a read, publish
     // only proofs that still match after all saved-source and retained-text reads.
-    const presentationProofs = [...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs)];
+    const presentationProofs = [...livePresentations.values(), ...retainedPresentations.values(), ...[...usageChecks.values()].flatMap(row => row.proofs), ...targetProofs.values()];
     const valid = rejectionCandidates ? undefined : await currentPresentations(presentationProofs);
     const live = ({ resourceRecordId }: { resourceRecordId: string }) =>
       !valid || valid.has(livePresentations.get(resourceRecordId)!);
@@ -2679,6 +3039,8 @@ export function createDesktopAutomationSeries(options: {
     // The opening actor binding is part of the recommendation context, not
     // just the saved source. Recheck after the source reads.
     let finalHabitSources: Set<PerformancePresentation> | undefined;
+    let finalRecommendationSources = valid;
+    let laterPresentationChecked = false;
     const habitContextCurrent = command.habitKey && current && command.openingShotId &&
         openingResult?.habitCastVerified && opening?.shotId === command.openingShotId
       ? await latestPerformanceSeries(series.id, async () => {
@@ -2690,12 +3052,13 @@ export function createDesktopAutomationSeries(options: {
         // Last awaited barrier checks the target file version and every
         // source version together. Read the live revision only afterwards.
         const [sources, targetVersion] = await Promise.all([
-          currentPresentations(habitRows.flatMap(row => {
+          currentPresentations([...presentationProofs, ...habitRows.flatMap(row => {
             const presentation = row.recommendation && livePresentations.get(row.recommendation.resourceRecordId);
             return presentation ? [presentation] : [];
-          })),
+          })]),
           realpath(current.projectRoot).then(root => root === checked.root ? projectFileVersion(root) : undefined).catch(() => undefined),
         ]);
+        if (!rejectionCandidates) { finalRecommendationSources = sources; laterPresentationChecked = true; }
         if (!targetVersion || targetVersion !== checked.version) return false;
         finalHabitSources = sources;
         if (liveOpening) {
@@ -2709,15 +3072,51 @@ export function createDesktopAutomationSeries(options: {
     const habit = command.habitKey ? resolveHabitPrecedence((habitContextCurrent ? habitRows : []).map(row => ({
       ...row, verified: row.verified && !!row.recommendation && !!finalHabitSources?.has(livePresentations.get(row.recommendation.resourceRecordId)!),
     }))) : undefined;
-    const visibleRecommendations = recommendations.filter(live);
+    // Combined habit reads have a later barrier. Do not surface observations
+    // verified only before that await. A failed later check leaves cost unknown.
+    const habitBarrierNeeded = !!(command.habitKey && current && command.openingShotId &&
+      openingResult?.habitCastVerified && opening?.shotId === command.openingShotId);
+    if (habitBarrierNeeded && !laterPresentationChecked && !rejectionCandidates)
+      finalRecommendationSources = await currentPresentations(presentationProofs);
+    // All combined branches (including already-built style history and
+    // retained private text) share the last presentation barrier. Do not
+    // return a stale partial result if any initially authorized proof is lost.
+    if (valid && finalRecommendationSources && [...valid].some(row => !finalRecommendationSources!.has(row)))
+      return { ok: false, code: 'REVISION_CONFLICT', message: 'Recommendation evidence changed; query again.' };
+    const currentRecommendation = ({ resourceRecordId }: { resourceRecordId: string }) =>
+      !finalRecommendationSources || finalRecommendationSources.has(livePresentations.get(resourceRecordId)!);
+    const visibleRecommendations = recommendations.filter(intent ? currentRecommendation : live);
     const rankedRecommendations = intent ? visibleRecommendations.map(row => {
       const checked = usageChecks.get(row.resourceRecordId)!;
-      const verifiedCount = checked.proofs.filter(proof => !valid || valid.has(proof)).length;
+      const verifiedCount = checked.proofs.filter(proof => !finalRecommendationSources || finalRecommendationSources.has(proof)).length;
       // Receipt coverage is not a scan of all historical films. Zero checked
       // uses is never evidence that the action has never been used.
       const status = !checked.recorded ? 'not-recorded' as const :
         verifiedCount === checked.recorded && checked.recorded < 64 ? 'recorded-checked' as const : 'partial' as const;
-      return { ...row, usageEvidence: { scope: 'action-resource' as const, verifiedCount, status } };
+      const from = usageSources.get(row.resourceRecordId);
+      const span = row.approval.performance;
+      const occurrence = from && span && recommendationOccurrence(from.source.project, span);
+      const observed = checked.observations.filter(sample => !finalRecommendationSources || finalRecommendationSources.has(sample.proof));
+      // Whole saved action occurrences, not the selected subrange's edit time.
+      // Count only actual current use proofs, and leave missing evidence unknown.
+      const adjustmentCost: SeriesRecommendationAdjustmentCost = {
+        observed: occurrence && observed.length ? {
+          status: status === 'recorded-checked' ? 'measured' : 'partial',
+          sampleCount: observed.length,
+          changedDuration: observed.filter(({ use }) => use.endMs - use.startMs !== occurrence.event.endMs - occurrence.event.startMs).length,
+          changedPlayback: observed.filter(({ use }) => fingerprint(use.playback) !== fingerprint(occurrencePlayback(occurrence.event))).length,
+          ...observed.some(({ use }) => 'adaptation' in use && !!use.adaptation) && {
+            modifiedBorrow: observed.filter(({ use }) => 'adaptation' in use && use.adaptation === 'modified').length,
+            asImportedBorrow: observed.filter(({ use }) => 'adaptation' in use && use.adaptation === 'as-imported').length,
+          },
+          borrowEvidenceUnknown: observed.filter(({ use }) => !('adaptation' in use) || !use.adaptation).length,
+        } : { status: 'unknown' },
+        estimate: from && span && targetCheck && targetSelection && (!finalRecommendationSources || finalRecommendationSources.has(targetProofs.get(row.resourceRecordId)!)) &&
+          (!workbench || matchedEditor(workbench) && !matchedEditor(workbench)?.dirty)
+            ? recommendAdjustment(from.source.project, span, targetCheck.project, targetSelection) : { status: 'unknown' },
+        elapsed: 'unknown',
+      };
+      return { ...row, adjustmentCost, usageEvidence: { scope: 'action-resource' as const, verifiedCount, status } };
     }) : [];
     if (intent && visibleRecommendations.length !== recommendations.length) recommendationIncomplete = true;
     const scopeRank = (row: Recommendation) => row.approval.scope.kind === 'work' ? 2 : row.approval.scope.kind === 'style' ? 1 : 0;
@@ -2729,8 +3128,13 @@ export function createDesktopAutomationSeries(options: {
       b.usageEvidence.verifiedCount - a.usageEvidence.verifiedCount || Number(known(b)) - Number(known(a));
     const exploreOrder = (a: typeof rankedRecommendations[number], b: typeof rankedRecommendations[number]) =>
       Number(known(b)) - Number(known(a)) || (known(a) && known(b) ? a.usageEvidence.verifiedCount - b.usageEvidence.verifiedCount : 0);
+    const adjustmentOrder = (a: typeof rankedRecommendations[number], b: typeof rankedRecommendations[number]) => {
+      const estimateA = a.adjustmentCost.estimate, estimateB = b.adjustmentCost.estimate;
+      return estimateA.status === 'estimated' && estimateB.status === 'estimated'
+        ? estimateA.stepCount - estimateB.stepCount : Number(estimateB.status === 'estimated') - Number(estimateA.status === 'estimated');
+    };
     rankedRecommendations.sort((a,b) => (intent === 'stable' ? stableOrder(a,b) || scopeOrder(a,b) :
-      intent === 'explore' ? exploreOrder(a,b) || scopeOrder(a,b) : scopeOrder(a,b) || stableOrder(a,b)) || sourceOrder(a,b));
+      intent === 'explore' ? exploreOrder(a,b) || scopeOrder(a,b) : scopeOrder(a,b) || stableOrder(a,b)) || adjustmentOrder(a,b) || sourceOrder(a,b));
     // The same reviewed range can be approved in several scopes. Keep only
     // one recommendation for that range (the closest approved scope wins).
     const ranked = new Map<string, typeof rankedRecommendations[number]>();
@@ -2774,16 +3178,21 @@ export function createDesktopAutomationSeries(options: {
       // against one final store snapshot and its saved-source versions, rather
       // than relying on the older presentation barrier. No new media is read.
       const habitRoot = habitContextCurrent && current ? openingResult?.habitOpeningRoot : undefined;
-      const final = await currentPresentationSnapshot(presentationProofs, habitRoot ? [habitRoot] : []);
+      const styleRoot = castStyleSource?.status === 'verified' ? castStyleSource.root : undefined;
+      const pairSource = openingResult?.pairSource;
+      const pairRoot = pairSource?.status === 'verified' ? pairSource.root : undefined;
+      const final = await currentPresentationSnapshot(presentationProofs, [...new Set([habitRoot, styleRoot, pairRoot].filter((root): root is string => !!root))]);
       const latest = final?.latest.series.find(row => row.id === series.id);
-      const lostProof = valid?.size && [...valid].some(row => !final?.valid.has(row));
+      const lostProof = [...(valid ?? []), ...(finalRecommendationSources ?? [])].some(row => !final?.valid.has(row));
       const liveOpening = habitRoot && command.openingSession;
       const editor = liveOpening && habitRoot ? options.readLiveOpeningSnapshot?.(habitRoot) : undefined;
       const staleHabit = habitRoot && (!final?.versions.get(habitRoot) ||
         final.versions.get(habitRoot) !== opening?.habitOpeningVersion ||
         (liveOpening && (!editor || editor.project.id !== liveOpening.projectId || editor.revision !== liveOpening.expectedRevision ||
           editor.openInstanceId !== liveOpening.instanceId)));
-      if (!latest || proof(latest) !== captured || lostProof || staleHabit || (habitContextCurrent &&
+      const staleCastStyle = castStyleSource?.status === 'verified' && final?.versions.get(castStyleSource.root) !== castStyleSource.version;
+      const stalePair = pairSource?.status === 'verified' && final?.versions.get(pairSource.root) !== pairSource.version;
+      if (!latest || proof(latest) !== captured || lostProof || staleHabit || staleCastStyle || stalePair || (habitContextCurrent &&
           (fingerprint(latest.bindings) !== fingerprint(series.bindings) || fingerprint(latest.resources) !== fingerprint(series.resources))) ||
           (style && (fingerprint(latest.styleDecisions ?? []) !== fingerprint(series.styleDecisions ?? []) ||
             fingerprint(latest.styleRejections ?? []) !== fingerprint(series.styleRejections ?? []))))
@@ -2792,13 +3201,31 @@ export function createDesktopAutomationSeries(options: {
       boundIdentityIds = [...new Set(series.bindings.filter(row => row.episodeId === command.episodeId && requested.has(row.identityId))
         .map(row => row.identityId))];
     }
+    // A classified habit is an advisory experience, not a motion handoff.
+    // For a different receiving work expose only the explicitly approved
+    // category and outcome; never the source shot, raw performance pin,
+    // reason/conditions, other recipients or the private record locator.
+    function classifiedHint(row: {recommendation?: Recommendation}, yielded: boolean) {
+      const recommendation=row.recommendation;
+      const scope=recommendation?.approval.scope;
+      if (recommendation && current && recommendation.episodeId!==current.episodeId && scope?.kind==='habit' &&
+          (scope.target.kind==='genre' || scope.target.kind==='studio')) return {
+        kind:scope.target.kind,label:scope.target.label,usage:recommendation.approval.performance?.usage,yielded,
+        motionAccess:'not-granted' as const,
+      };
+    }
     return ok({
       ...(storyEvidenceToken && { storyEvidenceToken, boundIdentityIds }),
+      ...(castStyleScope && { castStyle: { scope: castStyleScope, status: castStyleShot ? 'checked' : 'source-unavailable', evidence: castStyleEvidence } }),
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
       ...(habit && { habit: { key: command.habitKey, status: habitContextCurrent ? habit.status : 'opening-unverified',
-        candidates: habit.candidates.map(row => row.recommendation),
-        yielded: habit.lower.map(row => ({ recommendation: row.recommendation, reason: 'higher-scope' })) } }),
+        candidates: habit.candidates.filter(row=>!classifiedHint(row,false)).map(row => row.recommendation),
+        yielded: habit.lower.filter(row=>!classifiedHint(row,true)).map(row => ({ recommendation: row.recommendation, reason: 'higher-scope' })),
+        classifiedHints: [...habit.candidates.flatMap(row=>classifiedHint(row,false) ?? []),
+          ...habit.lower.flatMap(row=>classifiedHint(row,true) ?? [])] } }),
+      ...(command.pairContinuity && { pairContinuity: openingResult?.report,
+        storyFactScope: 'selected-episode-and-story-time', storyFactsSeparateFromShotObservation: true }),
       facts, resources: visibleResources, ...(command.recommendResources ? {
         recommendations: intent ? rankedPage : visibleRecommendations, counterexamples: counterexamples.filter(live),
         ...(intent && { recommendationIntent: intent, recommendationEvidenceStatus: recommendationIncomplete ? 'incomplete' : 'checked-scope',
@@ -2806,7 +3233,7 @@ export function createDesktopAutomationSeries(options: {
         excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
       } : {}),
       ...(style ? { styleSuggestions, styleDecisions: historicalStyleDecisions.map(row => ({ ...historicalDecisionView(row, styleSuggestions.find(item => item.disposition?.key === row.key)?.reviewToken),
-        dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })), ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+        dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })), ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), ...(!command.pairContinuity && { opening }), resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 
@@ -2815,8 +3242,10 @@ export function createDesktopAutomationSeries(options: {
     let habitIdentityIds: string[] = [];
     let habitCastVerified = false;
     let habitOpeningRoot: string | undefined;
-    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds, habitIdentityIds, habitCastVerified, habitOpeningRoot });
-    const saved = command.habitKey ? await pinnedPerformanceEpisode(current) : await verify(current);
+    const styleSource = command.castStyleScope ? await pinnedPerformanceEpisode(current) : undefined;
+    const pairSource = command.pairContinuity ? await pinnedPerformanceEpisode(current) : undefined;
+    const wrap = (report: Record<string, unknown>, presentIdentityIds: string[] = []) => ({ report, presentIdentityIds, habitIdentityIds, habitCastVerified, habitOpeningRoot, castStyleSource: styleSource, pairSource });
+    const saved = pairSource ?? styleSource ?? (command.habitKey ? await pinnedPerformanceEpisode(current) : await verify(current));
     if (saved.status !== 'verified') return wrap({ status: saved.status });
     if (command.habitKey) habitOpeningRoot = saved.root;
     const live = command.openingSession;
@@ -2832,6 +3261,26 @@ export function createDesktopAutomationSeries(options: {
     const index = targetProject.shots.findIndex(item => item.id === shotId);
     if (index < 0) return wrap({ status: 'shot-unavailable', currentSource });
     const shot = targetProject.shots[index]!;
+    if (command.pairContinuity) {
+      const { timeMs } = command.pairContinuity;
+      const requested = command.identityIds!;
+      if (timeMs >= shot.durationMs) return wrap({ status: 'shot-time-unavailable', shotId, timeMs });
+      const pair = requested.map(identityId => {
+        const layers = shot.layers.filter(layer => layer.source.kind === 'character' &&
+          matchingLayerBindings(targetProject, series.bindings, current.episodeId, shot, layer)
+            .some(binding => binding.identityId === identityId));
+        const layer = layers.length === 1 ? layers[0] : undefined;
+        // Both identity and occurrence must be unambiguous.
+        const confirmed = layer && exactHabitActor(targetProject, series.bindings, current.episodeId,
+          identityId, { shotId, layerId: layer.id });
+        return { identityId, layerId: confirmed ? layer.id : undefined };
+      });
+      const report = { shotId, timeMs, storyTime: command.storyTime, currentSource };
+      if (pair.some(row => !row.layerId) || pair[0]!.layerId === pair[1]!.layerId)
+        return wrap({ ...report, status: 'missing-or-ambiguous-appearance', identities: requested });
+      return wrap({ ...report, ...observePairContinuity(targetProject, shot, timeMs,
+        pair.map(row => ({ identityId: row.identityId, layerId: row.layerId! }))) }, requested);
+    }
     if (command.habitKey) {
       const actorBindings = shot.layers.filter(layer => layer.source.kind === 'character')
         .map(layer => [...new Set(matchingLayerBindings(targetProject, series.bindings, current.episodeId, shot, layer)

@@ -21,7 +21,9 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') {
       return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [
-        { episodeId: 'e2', label: '开场 · 制作顺序 2' }, { episodeId: 'e3', label: '开场 · 制作顺序 3' }] }] } };
+        { episodeId: 'e2', label: '开场 · 制作顺序 2' }, { episodeId: 'e3', label: '开场 · 制作顺序 3' }],
+        habitRecipients: [{ episodeId: 'e2', projectId:'project-2', label: '开场 · 制作顺序 2' },
+          { episodeId: 'e3', projectId:'project-3', label: '开场 · 制作顺序 3' }] }] } };
     }
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'query') return { ok: true, data: {
@@ -161,7 +163,36 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     const directed = calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1);
     expect(directed).toMatchObject({ approval: { scope: { kind: 'work-motion', episodeId: 'e3' } } });
     expect(directed).not.toHaveProperty('expectedSceneContextHash');
+    await select('范围', 'habit');
+    await select('适用范围', 'genre');
+    await setText('习惯键（试演和开镜查询用同一键）', '共同节奏');
+    await setText('题材名称', '喜剧');
+    await setText('故事时间起（含）', '0');
+    await setText('故事时间止（不含）', '100');
+    const classifiedChecks = () => [...host.querySelectorAll('fieldset label')].filter(label => label.textContent?.includes('开场'));
+    const approvalButton = () => [...host.querySelectorAll('button')].find(item => item.textContent === '认可本段')!;
+    expect(classifiedChecks().map(label => label.textContent?.trim())).toEqual(['开场 · 制作顺序 2', '开场 · 制作顺序 3']);
+    expect(classifiedChecks().every(label => !label.querySelector('input')!.checked)).toBe(true);
+    expect(approvalButton().disabled).toBe(true);
+    await act(async () => classifiedChecks()[1]!.querySelector('input')!.click());
+    await press('认可本段');
+    const classified = calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1);
+    expect(classified).toMatchObject({ approval: { scope: { kind: 'habit', target: {
+      kind: 'genre', label: '喜剧', members: [{ episodeId: 'e3', projectId: 'project-3' }],
+    } } } });
+    expect(classified).not.toHaveProperty('expectedSceneContextHash');
+    expect(classified).not.toHaveProperty('approval.retainMethodText');
+    await select('适用范围', 'studio');
+    await setText('工作室名称', '工作室');
+    expect(approvalButton().disabled).toBe(true);
+    await act(async () => classifiedChecks()[0]!.querySelector('input')!.click());
+    await press('认可本段');
+    expect(calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1))
+      .toMatchObject({ approval: { scope: { kind: 'habit', target: {
+        kind: 'studio', label: '工作室', members: [{ episodeId: 'e2', projectId: 'project-2' }],
+      } } } });
     await render('action-a', 3);
+    expect(classifiedChecks().every(label => !label.querySelector('input')!.checked)).toBe(true);
     expect(host.textContent).toContain('保留 A 的场记');
   } finally {
     await act(async () => root.unmount());
@@ -468,13 +499,15 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const seed = graphicFaceProject();
   const project = { ...seed, shotFinals: [{ shotId: IDS.shot, shot: 'a'.repeat(64), assets: 'b'.repeat(64), cast: 'c'.repeat(64), dialogue: 'd'.repeat(64), scene: 'e'.repeat(64) }] };
-  let kept = false;
+  let kept = false, dismissed = false;
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
     if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
-    if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0 } };
-    if (command.action === 'decide-closeout') { kept = true; return { ok: true, data: { status: 'retained' } }; }
+    if (command.action === 'suggest-closeout') return { ok: true, data: { suggestions: kept ? [] : [{ shotId: IDS.shot, token: 'f'.repeat(64), name: '本次定稿' }], retained: kept ? 1 : 0, dismissed: 0, otherVersion: 0, omitted: 0,
+      componentScan: 'partial', componentSuggestions: dismissed ? [] : [{ shotId: IDS.shot, token: 'e'.repeat(64), name: '街声', kind: 'audio', timeMs: 100 }],
+      componentRetained: 0, componentDismissed: dismissed ? 1 : 0, componentOtherVersion: 0, componentOmitted: 0 } };
+    if (command.action === 'decide-closeout') { if (command.token === 'e'.repeat(64)) { dismissed = true; return { ok: true, data: { status: 'dismissed' } }; } kept = true; return { ok: true, data: { status: 'retained' } }; }
     return { ok: true, data: {} };
   });
   vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
@@ -494,17 +527,30 @@ it('proposes finalized-shot retention only after explicit closeout check and kee
     expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', episodeId: 'e1', shotId: IDS.shot, token: 'f'.repeat(64), decision: 'keep', recordedBy: '导演' }));
     expect(section.textContent).toContain('待选素材记录');
     expect(section.textContent).not.toContain('本次定稿');
+    expect(section.textContent).toContain('街声');
+    expect(section.textContent).toContain('不代表其他素材未登场');
+    await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === '不留存')!.click());
+    expect(calls.mock.calls.map(([args]) => args.command)).toContainEqual(expect.objectContaining({ action: 'decide-closeout', token: 'e'.repeat(64), decision: 'dismiss' }));
+    expect(section.textContent).not.toContain('街声');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
 it('changes recommendation intent through the existing query and keeps an unavailable exact echo without a substitute', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const project = graphicFaceProject();
+  const seed = graphicFaceProject();
+  const target = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: 'cost-event', startMs: 0, endMs: 500 };
+  const actor = seed.characters[0]!;
+  const action = { id: 'cost-action', name: 'A', animationId: FACE_GRAPHIC_ID, placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+  const project = { ...seed, characters: [{ ...actor, actions: [action] }, ...seed.characters.slice(1)],
+    shots: seed.shots.map(shot => ({ ...shot, timelineEvents: [{ ...target, type: 'character-action' as const, id: target.eventId, actionId: action.id }] })) };
   const ref = { resourceRecordId: 'signature', version: 'e'.repeat(64) };
   const row = { ...{ resourceRecordId: ref.resourceRecordId }, echoRef: ref, cost: 'unmeasured',
     sourceDetails: { episodeLabel: '第一集', shotName: '门口', layerName: '演员', actionName: '招牌动作' },
     approval: { note: '导演认可', director: '导演', performance: { startMs: 100, endMs: 300, conditions: '进门' } },
-    usageEvidence: { scope: 'action-resource', status: 'recorded-checked', verifiedCount: 2 } };
+    usageEvidence: { scope: 'action-resource', status: 'recorded-checked', verifiedCount: 2 },
+    adjustmentCost: { elapsed: 'unknown', observed: { status: 'measured', sampleCount: 2, changedDuration: 1,
+      changedPlayback: 0, borrowEvidenceUnknown: 2 }, estimate: { status: 'estimated', stepCount: 3,
+      steps: [{ kind: 'review-conditions' }, { kind: 'fit-duration', differenceMs: 50 }, { kind: 'rehearse' }] } } };
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
     WorkbenchPerformanceCommandSchema.parse(command);
@@ -519,13 +565,27 @@ it('changes recommendation intent through the existing query and keeps an unavai
     await act(async () => root.render(createElement(PerformanceNotesDialog, {
       snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 }, shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
     })));
+    await act(async () => {
+      const label = [...host.querySelectorAll('label')].find(row =>
+        [...row.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim() === '动作'))!;
+      const input = label.querySelector('select')!;
+      input.value = target.eventId;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', recommendationTarget: target,
+    }));
     const mode = host.querySelector<HTMLSelectElement>('section[aria-label="推荐意图"] select')!;
     expect(mode.value).toBe('balanced');
     await act(async () => { mode.value = 'stable'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'stable' }));
     expect(host.textContent).toContain('第一集 · 门口 · 演员 · 招牌动作 · 100–300 ms');
     expect(host.textContent).toContain('已核对动作使用 2 次');
-    expect(host.textContent).toContain('制作成本未测');
+    expect(host.textContent).not.toContain('制作成本未测');
+    expect(host.textContent).toContain('估计需核对 3 类步骤');
+    expect(host.textContent).toContain('目标区间相差 50 ms');
+    expect(host.textContent).toContain('时长不同 1 次');
+    expect(host.textContent).toContain('实际制作耗时未知');
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '指定刻意呼应')!.click());
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
       action: 'query', recommendationIntent: 'intentional-echo', recommendationEcho: ref,
@@ -612,4 +672,171 @@ it('links each freshly saved work from the director dialog, then refreshes the r
     expect(link()).toBeUndefined();
     expect(host.textContent).toContain('跨设备表演交接清单');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('B54 selects only eligible completed files and rejects a late receipt after the reviewed choice changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject(), actor = project.characters[0]!;
+  const action = { id: 'action-a', name: 'A', animationId: FACE_GRAPHIC_ID,
+    placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+  const event = { type: 'character-action' as const, id: 'same-event', actionId: action.id, layerId: IDS.layerChar, startMs: 0, endMs: 500 };
+  const source = { ...project, characters: [{ ...actor, actions: [action] }, ...project.characters.slice(1)],
+    shots: project.shots.map(shot => ({ ...shot, timelineEvents: [event] })) };
+  const first = '91000000-0000-4000-8000-000000000011', second = '91000000-0000-4000-8000-000000000012';
+  const fileRow = { projectId: project.id, state: 'completed', canReview: true, dirty: false, format: 'mp4',
+    deliverySpec: { scope: { kind: 'project' } }, capturedAt: '2026-01-01T00:00:00.000Z' };
+  const queue = vi.fn(async () => ({ ok: true, data: { offset: 0, total: 4, items: [
+    { ...fileRow, jobId: first, outputPath: 'C:\\output\\first.mp4' },
+    { ...fileRow, jobId: second, outputPath: '/output/second.mp4' },
+    { ...fileRow, projectId: 'other', jobId: 'excluded-project', outputPath: '/output/private.mp4' },
+    { ...fileRow, format: 'gif', jobId: 'excluded-gif', outputPath: '/output/silent.gif' },
+  ] } }));
+  const answer = (jobId?: string) => ({ ok: true, data: {
+    definitionHash: 'd'.repeat(64), performanceHash: 'e'.repeat(64),
+    ...(jobId && { finishedEvidence: { jobId, projectSha256: 'a'.repeat(64), occurrenceId: '91000000-0000-4000-8000-000000000013',
+      startFrame: 2, endFrame: 6, capturedAt: '2026-01-01T00:00:00.000Z', cameraMode: 'static' }, finishedEvidenceHash: 'b'.repeat(64) }),
+  } });
+  let finish!: (value: ReturnType<typeof answer>) => void;
+  const delayed = new Promise<ReturnType<typeof answer>>(resolve => { finish = resolve; });
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [{ episodeId: 'e2', label: 'E2' }] }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [], retainedMethods: [] } };
+    if (command.action === 'review-performance') return command.finishedJobId === first ? delayed : answer(command.finishedJobId);
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls }, exportPreparation: { queue } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const label = (name: string) => [...host.querySelectorAll('label')].find(row => row.firstChild?.textContent?.trim() === name)!;
+  const choice = () => label('正式成片（选填）').querySelector('select')!;
+  const button = (name: string) => [...host.querySelectorAll('button')].find(row => row.textContent === name)!;
+  const setText = async (name: string, value: string) => act(async () => {
+    const input = label(name).querySelector('input')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const select = async (node: HTMLSelectElement, value: string) => act(async () => {
+    node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project: source, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    await select(label('动作').querySelector('select')!, event.id);
+    await setText('记录人', '导演'); await setText('理由', '理由'); await setText('适用条件', '条件');
+    await act(async () => button('查看已完成成片').click());
+    expect([...choice().options].map(row => row.value)).toEqual(['', first, second]);
+    expect(choice().textContent).toContain('first.mp4');
+    expect(choice().textContent).not.toContain('private.mp4');
+    await select(choice(), first);
+    await act(async () => button('确认评审此已保存片段').click());
+    expect(choice().disabled).toBe(true);
+    // Scope can change to a motion-only review while the queue proof is in
+    // flight; the previously selected film may no longer authorize anything.
+    await select(label('范围').querySelector('select')!, 'work-motion');
+    await act(async () => finish(answer(first)));
+    await select(label('范围').querySelector('select')!, 'series');
+    expect(button('认可本段').disabled).toBe(true);
+    expect(host.textContent).not.toContain('已核对成片帧');
+    await select(choice(), second);
+    await act(async () => button('确认评审此已保存片段').click());
+    expect(button('认可本段').disabled).toBe(false);
+    expect(host.textContent).toContain('已核对成片帧 2–6');
+    await act(async () => button('认可本段').click());
+    const approvals = () => calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource');
+    expect(approvals()).toEqual([expect.objectContaining({ finishedJobId: second, expectedFinishedEvidenceHash: 'b'.repeat(64) })]);
+    await select(choice(), '');
+    expect(button('认可本段').disabled).toBe(true);
+    await act(async () => button('确认评审此已保存片段').click());
+    await act(async () => button('认可本段').click());
+    expect(approvals().at(-1)).not.toHaveProperty('finishedJobId');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('backs up selected saved decisions and restores only explicitly selected eligible history', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const backupId = 'b893cf57-d180-4df1-99ad-57be4e7e574e';
+  const key = 'a'.repeat(64), token = 'b'.repeat(64), secondKey = 'c'.repeat(64), secondToken = 'd'.repeat(64);
+  let finishRestore: (() => void) | undefined;
+  let deferRestore = true;
+  const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+      styleDecisions: [{ key, style: '慢', method: '保存的表演决定', director: '导演', state: 'held', examples: [], counterexamples: [], constraints: [] },
+        { key: secondKey, style: '慢', method: '另一个表演决定', director: '导演', state: 'held', examples: [], counterexamples: [], constraints: [] }] } };
+    if (command.action === 'list-style-decision-backups') return { ok: true, data: { backups: [{ backupId, ordinal: 1, count: 3 }] } };
+    if (command.action === 'preview-style-decision-backup') return { ok: true, data: { rows: [
+      { key, title: '开场停顿', style: '慢', originalState: 'activated', restoreStatus: 'held-only', token },
+      { key: secondKey, title: '离场停顿', style: '慢', originalState: 'activated', restoreStatus: 'held-only', token: secondToken },
+      { key: 'e'.repeat(64), title: '旧试验', style: '快', originalState: 'held', restoreStatus: 'denied', token: 'f'.repeat(64) },
+    ] } };
+    if (command.action === 'restore-style-decision-backup') {
+      if (deferRestore) await new Promise<void>(resolve => { finishRestore = resolve; });
+      return { ok: true, data: { status: 'restored-held' } };
+    }
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: calls } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const render = (revision: number) => act(async () => root.render(createElement(PerformanceNotesDialog, {
+    snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision },
+    shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+  })));
+  const section = () => host.querySelector('[aria-label="本作品风格决定备份"]')!;
+  const button = (name: string) => [...section().querySelectorAll('button')].find(row => row.textContent === name)!;
+  try {
+    await render(1);
+    await act(async () => [...section().querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].forEach(row => row.click()));
+    expect(button('备份选中决定').disabled).toBe(true);
+    const titleInputs = [...section().querySelectorAll<HTMLInputElement>('input[maxlength="80"]')];
+    const setTitle = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    await act(async () => { setTitle(titleInputs[0]!, '开场停顿'); setTitle(titleInputs[1]!, '开场停顿'); });
+    expect(button('备份选中决定').disabled).toBe(true);
+    await act(async () => setTitle(titleInputs[1]!, '离场停顿'));
+    expect(button('备份选中决定').disabled).toBe(false);
+    await act(async () => button('备份选中决定').click());
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'backup-style-decisions', episodeId: 'e1', decisionKeys: [key, secondKey], titles: ['开场停顿', '离场停顿'],
+    }));
+    await act(async () => button('查看本地备份').click());
+    await act(async () => button('预览备份 1（3 条）').click());
+    const radios = [...section().querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    expect(radios).toHaveLength(3);
+    expect(radios[2]!.disabled).toBe(true);
+    expect(radios[0]!.parentElement?.textContent).toContain('开场停顿');
+    expect(radios[1]!.parentElement?.textContent).toContain('离场停顿');
+    expect(button('仅恢复选中历史决定').disabled).toBe(true);
+    expect(section().textContent).not.toContain(backupId);
+    await act(async () => radios[0]!.click());
+    expect(button('仅恢复选中历史决定').disabled).toBe(false);
+    await render(2);
+    expect(section().querySelector('input[type="radio"]')).toBeNull();
+    await act(async () => button('查看本地备份').click());
+    await act(async () => button('预览备份 1（3 条）').click());
+    await act(async () => [...section().querySelectorAll<HTMLInputElement>('input[type="radio"]')][1]!.click());
+    await act(async () => button('仅恢复选中历史决定').click());
+    await render(3);
+    const queryCount = calls.mock.calls.filter(([request]) => request.command.action === 'query').length;
+    await act(async () => finishRestore!());
+    expect(host.textContent).not.toContain('已仅恢复一条历史决定');
+    expect(calls.mock.calls.filter(([request]) => request.command.action === 'query')).toHaveLength(queryCount);
+    deferRestore = false;
+    await act(async () => button('查看本地备份').click());
+    await act(async () => button('预览备份 1（3 条）').click());
+    await act(async () => [...section().querySelectorAll<HTMLInputElement>('input[type="radio"]')][1]!.click());
+    await act(async () => button('仅恢复选中历史决定').click());
+    expect(calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'restore-style-decision-backup')).toEqual([
+      expect.objectContaining({ episodeId: 'e1', backupId, decisionKey: secondKey, expectedToken: secondToken }),
+      expect.objectContaining({ episodeId: 'e1', backupId, decisionKey: secondKey, expectedToken: secondToken }),
+    ]);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
 });

@@ -2,16 +2,18 @@ import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import type { DesktopSeriesCommand } from '../../shared/desktop-automation-series-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
-import { FlaLibrarySymbolSchema, type ArsenalProfile } from '../../shared/fla-library-api';
+import { FlaLibrarySymbolSchema, type ArsenalProfile, type LibraryScanCoverage } from '../../shared/fla-library-api';
 import { actorKey, type ArsenalShelf } from './arsenal-shelf';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
 import { librarySymbolCode, searchDesktopLibrary, type SymbolRow, type SymbolSource } from './desktop-automation-library';
 import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
+import type { FlaVisualJobs } from './desktop-library-fla-visual';
+import { createPerformanceJoinObservation } from './desktop-library-performance-joins';
 
 type Casting = Extract<DesktopLibraryCommand, { name: 'library.cast' }>;
 type Role = Casting['roles'][number];
 type Named = { row: SymbolRow; code: string; label: string; source: SymbolSource; recordedAssignment?: boolean };
-type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; beats: string[]; any: string[]; contextHint?: ContextHint };
+type Hit = Named & { matched: string[]; missing: string[]; preferred: string[]; beats: string[]; any: string[]; contextHint?: ContextHint; styleHint?: StyleHint };
 type SeriesQuery = (command: Extract<DesktopSeriesCommand, { action: 'query' }>) => Promise<DesktopAutomationResult>;
 const declaration = z.object({ id: z.string(), context: z.object({ identityId: z.string(), episodeId: z.string(), topic: z.string(),
   story: z.object({ start: z.number(), end: z.number() }) }),
@@ -20,6 +22,12 @@ const declaration = z.object({ id: z.string(), context: z.object({ identityId: z
 type Declaration = z.infer<typeof declaration>;
 type ContextHint = { status: 'name-support' | 'potential-name-conflict' | 'unknown'; matched: Declaration[];
   conflicting: Array<{ expected: Declaration; prior: Declaration }>; };
+const castStyle = z.object({ scope: z.enum(['shot', 'episode', 'series']), status: z.enum(['checked', 'source-unavailable']),
+  evidence: z.array(z.object({ identityId: z.string(), status: z.enum(['declared', 'conflicting', 'unknown']),
+    value: z.string().optional(), factIds: z.array(z.string()).optional() })) });
+type StyleHint = { status: 'declared-style-name-support' | 'unknown'; scope: NonNullable<Casting['continuityContext']>['styleScope'];
+  value?: string; factIds?: string[]; basis: 'authored-name-only' };
+const isVisualStyleTopic = (topic: string) => ['画风', '美术风格', 'visual-style', 'art-style'].includes(fold(topic.trim()));
 const fold = (name: string) => name.normalize('NFC').toLocaleLowerCase();
 const byPurpose = { same: 'exact-selected-first', explore: 'separate-source-name-groups-first',
   variant: 'different-author-name-first', continue: 'declared-story-name-hints-first' } as const;
@@ -29,12 +37,12 @@ async function castContext(command: Casting, query: SeriesQuery | undefined, sig
   if (!context) return undefined;
   const identityIds = [...new Set(command.roles.flatMap(role => role.continuityIdentityId ? [role.continuityIdentityId] : []))];
   const unavailable = { status: 'unavailable' as const, context, current: [] as Declaration[], prior: [] as Declaration[],
-    token: undefined, boundIdentityIds: [] as string[] };
+    token: undefined, boundIdentityIds: [] as string[], style: undefined };
   if (!query) return unavailable;
   const read = async (storyTime: number, openingShotId?: string) => {
     signal.throwIfAborted();
     const result = await query({ name: 'series.continuity', action: 'query', seriesId: context.seriesId, episodeId: context.episodeId,
-      storyTime, identityIds, ...(openingShotId && { openingShotId }), limit: 24, storyEvidencePin: true }).catch(() => undefined);
+      storyTime, identityIds, ...(openingShotId && { openingShotId, ...(context.styleScope && { castStyleScope: context.styleScope }) }), limit: 24, storyEvidencePin: true }).catch(() => undefined);
     signal.throwIfAborted();
     if (!result?.ok) return undefined;
     const proof = z.object({ storyEvidenceToken: z.hash('sha256'), boundIdentityIds: z.array(z.string()) }).safeParse(result.data);
@@ -45,7 +53,8 @@ async function castContext(command: Casting, query: SeriesQuery | undefined, sig
       return parsed.success && identityIds.includes(parsed.data.context.identityId) &&
         parsed.data.context.story.start <= storyTime && storyTime < parsed.data.context.story.end ? [parsed.data] : [];
     }) : [];
-    return { rows, opening: result.data.opening, partial: result.data.nextOffset !== null || !facts.success,
+    const style = castStyle.safeParse(result.data.castStyle);
+    return { rows, style: style.success && style.data.scope === context.styleScope ? style.data : undefined, opening: result.data.opening, partial: result.data.nextOffset !== null || !facts.success,
       token: proof.data.storyEvidenceToken, boundIdentityIds: proof.data.boundIdentityIds };
   };
   const current = await read(context.storyTime, context.openingShotId);
@@ -54,7 +63,7 @@ async function castContext(command: Casting, query: SeriesQuery | undefined, sig
   if (context.priorStoryTime !== undefined && (!prior || prior.token !== current.token)) return unavailable;
   return { status: current.partial || context.priorStoryTime !== undefined && (!prior || prior.partial) ? 'partial' as const :
     current.rows.length ? 'declared' as const : 'no-declarations' as const,
-    context, current: current.rows, prior: prior?.rows ?? [], opening: current.opening, token: current.token, boundIdentityIds: current.boundIdentityIds };
+    context, style: current.style, current: current.rows, prior: prior?.rows ?? [], opening: current.opening, token: current.token, boundIdentityIds: current.boundIdentityIds };
 }
 type CastContext = Awaited<ReturnType<typeof castContext>>;
 
@@ -65,6 +74,7 @@ function storyNameHint(item: Named, role: Role, evidence: CastContext): ContextH
   const name = fold(item.row.libraryItemName);
   const matched: Declaration[] = [], conflicting: ContextHint['conflicting'] = [];
   for (const expected of own) {
+    if (evidence?.context.styleScope && isVisualStyleTopic(expected.context.topic)) continue;
     // Never use contradictory or truncated declaration sets as ranking truth.
     if (evidence?.status !== 'declared' || !evidence.boundIdentityIds.includes(role.continuityIdentityId!) || expected.conflicts.length ||
       own.some(other => other.context.topic === expected.context.topic && other.state.value !== expected.state.value)) continue;
@@ -78,6 +88,20 @@ function storyNameHint(item: Named, role: Role, evidence: CastContext): ContextH
     else if (old && oldHit) conflicting.push({ expected, prior: old });
   }
   return { status: conflicting.length ? 'potential-name-conflict' : matched.length ? 'name-support' : 'unknown', matched, conflicting };
+}
+
+function styleNameHint(item: Named, role: Role, evidence: CastContext): StyleHint | undefined {
+  const scope = evidence?.context.styleScope;
+  if (!scope || role.purpose !== 'continue') return;
+  const basis = 'authored-name-only' as const;
+  const row = evidence.style?.evidence.find(row => row.identityId === role.continuityIdentityId);
+  const known = evidence.style?.status === 'checked' && row?.status === 'declared' &&
+    row.value && row.factIds?.length && evidence.boundIdentityIds.includes(role.continuityIdentityId!);
+  // Whole authored label segments only; e.g. 非写实 is not 写实.
+  const authoredLabels = item.row.libraryItemName.split(/[\s/_.·-]+/u).map(fold);
+  return known && authoredLabels.includes(fold(row.value!))
+    ? { status: 'declared-style-name-support', scope, basis, value: row.value, factIds: row.factIds }
+    : { status: 'unknown', scope, basis };
 }
 
 // Strip only recognized pose suffixes. An outfit, number, namespace or different
@@ -180,7 +204,7 @@ function roleMatcher(role: Role, context?: CastContext) {
       !((role.purpose === 'variant' || role.purpose === 'continue') && lock && !role.must && !role.any && !phrases.length)) return;
     const missing = (role.must ?? []).filter(term => !matched.includes(term));
     if (role.any && !any.length) missing.push(role.any.join(' / '));
-    return { ...item, matched, missing, any, beats, preferred: role.prefer?.filter(test) ?? [], contextHint: storyNameHint(item, role, context) };
+    return { ...item, matched, missing, any, beats, preferred: role.prefer?.filter(test) ?? [], contextHint: storyNameHint(item, role, context), styleHint: styleNameHint(item, role, context) };
   };
 }
 
@@ -194,8 +218,9 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
   if (!sameItem.length && !split && !locked) return;
   const authorDifference = (hit: Hit) => locked ? Number(hit.row.libraryItemName.normalize('NFC') !== locked.row.libraryItemName.normalize('NFC')) : 0;
   const contextScore = (hit?: Hit) => (hit?.contextHint?.matched.length ?? 0) - 2 * (hit?.contextHint?.conflicting.length ?? 0);
+  const styleScore = (hit?: Hit) => Number(hit?.styleHint?.status === 'declared-style-name-support');
   const ranked = (split ? hits : sameItem).sort((a, b) =>
-    (role.purpose === 'continue' ? contextScore(b) - contextScore(a) : 0) ||
+    (role.purpose === 'continue' ? contextScore(b) - contextScore(a) || styleScore(b) - styleScore(a) : 0) ||
     (role.purpose === 'variant' ? authorDifference(b) - authorDifference(a) || Number(a.code === lock) - Number(b.code === lock) : Number(b.code === lock) - Number(a.code === lock)) ||
     b.preferred.length - a.preferred.length || b.beats.length - a.beats.length ||
     a.missing.length - b.missing.length);
@@ -239,7 +264,7 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     const { row, code, preferred, matched, missing, any } = hit;
     const { root, relativePath, archiveEntry, sourceVersion } = hit.source;
     const libraryItemName = row.libraryItemName;
-    return { code, libraryItemName, preferred, missing, ...(hit.contextHint ? { storyNameHint: hit.contextHint } : {}), ...(detail === 'full' ? { matched, any, symbol: row } : {}),
+    return { code, libraryItemName, preferred, missing, ...(hit.contextHint ? { storyNameHint: hit.contextHint } : {}), ...(hit.styleHint ? { styleNameHint: hit.styleHint } : {}), ...(detail === 'full' ? { matched, any, symbol: row } : {}),
       ...(detail === 'summary' ? {} : { nextCommand: { name: 'library.inspect', params: {
         root, relativePath, archiveEntry, expectedSource: sourceVersion, libraryItemName,
       } } }),
@@ -254,13 +279,14 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
       distinctNamedCandidates: new Set(segments.flatMap(({ hit }) => hit ? [hit] : [])).size,
       segments: segments.map(({ receipt }) => receipt) } }),
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
-      2 * (beats.length - missingBeats.length) + (named ?? 0) + (ranked[0]?.preferred.length ?? 0) + (role.purpose === 'continue' ? contextScore(ranked[0]) : 0),
+      2 * (beats.length - missingBeats.length) + (named ?? 0) + (ranked[0]?.preferred.length ?? 0) + (role.purpose === 'continue' ? contextScore(ranked[0]) + 0.25 * styleScore(ranked[0]) : 0),
   };
 }
 
 export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   directoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>, shelf?: ArsenalShelf,
-  profileFiles?: ReadonlySet<string>, query?: SeriesQuery): Promise<DesktopAutomationResult> {
+  profileFiles?: ReadonlySet<string>, query?: SeriesQuery, jobs?: FlaVisualJobs): Promise<DesktopAutomationResult> {
+  const started = performance.now();
   const context = await castContext(command, query, signal);
   const limit = command.limit ?? 4;
   const roles = command.roles.map(role => ({ role, match: roleMatcher(role, context), groupCount: 0,
@@ -292,6 +318,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
       }
     }
   }
+  const deferred: { read?: () => LibraryScanCoverage } = {};
   const search = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
     file: command.file, scope: command.scope ?? 'fla-stage', fileOffset: command.fileOffset, fileLimit: command.fileLimit },
   signal, directoryIndex, (source, rows) => {
@@ -309,28 +336,39 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
       assigned.set(key, peers);
     }
     rank(automatic);
-  }, profileFiles);
+  }, profileFiles, shelf ? (source, deadline) => shelf.sourceEvidence(source, profileFiles ? 'director' : 'agent', deadline) : undefined,
+  read => { deferred.read = read; });
   for (const members of assigned.values()) rank(members);
   if (!search.ok) return search;
-  const { scan, diagnosticCount, diagnostics } = search.data;
+  const { scan, diagnosticCount, diagnostics, coverage: stageCoverage } = search.data;
   const partial = !!command.fileOffset || (scan as { nextFileOffset: number | null }).nextFileOffset !== null || !!diagnosticCount;
+  const observation = command.observePerformanceJoins ? createPerformanceJoinObservation(jobs, shelf, signal, Math.min(started + 14_000, performance.now() + 7_000)) : undefined;
+  if (observation) for (const { groups } of roles) {
+    for (const [index, group] of groups.entries()) if (group.performance) {
+      await observation.inspect(group, group.performance.segments.map(segment => ({
+        status: segment.status, candidate: 'candidate' in segment ? segment.candidate.nextCommand.params : undefined,
+      })), index === 0);
+    }
+  }
+  await observation?.preparePublication();
   const finalContext = context ? await castContext(command, query, signal) : undefined;
   // Names may have taken seconds to scan. Validate both declared story-time
   // windows against the same latest series proof before publishing any ranking,
   // and publish the fresh opening observation rather than a stale earlier one.
   if (context && (!finalContext || context.token !== finalContext.token || context.status !== finalContext.status ||
       !isDeepStrictEqual(context.boundIdentityIds, finalContext.boundIdentityIds) ||
-      !isDeepStrictEqual(context.current, finalContext.current) || !isDeepStrictEqual(context.prior, finalContext.prior) ||
+      !isDeepStrictEqual(context.style, finalContext.style) || !isDeepStrictEqual(context.current, finalContext.current) || !isDeepStrictEqual(context.prior, finalContext.prior) ||
       !isDeepStrictEqual('opening' in context ? context.opening : undefined, 'opening' in finalContext ? finalContext.opening : undefined))) {
     return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected story context changed; search again.' };
   }
   signal.throwIfAborted();
   return { ok: true, data: {
-    scan, symbolsScanned, diagnosticCount, diagnostics, scope: command.scope ?? 'fla-stage',
+    scan, symbolsScanned, diagnosticCount, diagnostics, stageCoverage: deferred.read?.() ?? stageCoverage, scope: command.scope ?? 'fla-stage',
     coverage: { names: partial ? 'partial' : 'scanned', visual: 'unverified', performance: 'unverified' },
     ...(finalContext ? { storyContext: finalContext, continuityEvidence: 'declared-facts-and-author-name-hints-only' } : {}),
     roles: roles.map(({ role, groupCount, groups }) => ({
-      id: role.id, groupCount, status: groups[0]?.status ?? (partial ? 'unsearched' : 'no-name-match'), groups,
+      id: role.id, groupCount, status: groups[0]?.status ?? (partial ? 'unsearched' : 'no-name-match'),
+      groups: observation ? groups.map(group => group.performance ? { ...group, performance: { ...group.performance, joins: observation.publish(group) } } : group) : groups,
     })),
   } };
 }

@@ -1,3 +1,5 @@
+import { BundleLinkSummary } from '../../shared/arsenal-bundle';
+import { readPortableReceiveReceipt } from '../services/portable-project-seal';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -18,7 +20,7 @@ type Mapping = { id: string; character_id: string; source_version: string; sourc
 /** Actor material is merely the director's casting reference. Identity,
  * injuries, wardrobe and voices remain the real saved Project/series owners. */
 export async function runActorWork(db: DatabaseSync, directory: string, action: Action,
-  allowed: (file: string) => boolean, verify?: ArsenalProjectVerifier, select?: Select) {
+  allowed: (file: string) => boolean, verify?: ArsenalProjectVerifier, select?: Select, director = false) {
   const { anchor, scope } = action;
   if (!verify || !allowed(path.resolve(directory))) throw new ShelfNotice('当前作品或素材不可读取。');
   const root = await openLibraryRoot(directory);
@@ -38,10 +40,12 @@ export async function runActorWork(db: DatabaseSync, directory: string, action: 
   const read = () => db.prepare('SELECT id,character_id,source_version,source_digest FROM actor_work_roles WHERE root=? AND source_key=? AND project_root=? AND project_id=?')
     .get(...identity) as Mapping | undefined;
   const prior = read();
+  const received = director && action.type === 'actor-work' ? db.prepare(
+    'SELECT seal,character,source_digest,summary FROM arsenal_received_roles WHERE root=? AND source_key=?').all(root,sourceKey) : [];
   // Resolve the single selected material, only if a link exists or is requested.
   // No scene/voice scan in any other Project and no guess from actor name.
   const signal = new AbortController().signal;
-  const pin = supportsBinding && (prior || action.type === 'actor-work-bind') ? await resolveLibrarySource({ root, ...anchor,
+  const pin = supportsBinding && (prior || received.length || action.type === 'actor-work-bind') ? await resolveLibrarySource({ root, ...anchor,
     expectedSource: anchor.sourceVersion }, true, new HashService(), signal, allowed).catch((error: unknown) => {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
@@ -66,6 +70,21 @@ export async function runActorWork(db: DatabaseSync, directory: string, action: 
     throw new ShelfNotice('作品或授权已变化，请重新选择。');
   const materialCurrent = !!digest && materialAvailability === 'local' && pin && !pin.reason &&
     matchesSelectedSourceSync(requested, selectedSourceVersion(pin.before), pin.source);
+  const handoffs = [];
+  if (materialCurrent && received.length) {
+    for (const row of received) {
+      if (row.source_digest !== digest || !project.characters.some(role => role.id === row.character)) continue;
+      const receipt = await readPortableReceiveReceipt(projectRoot,project.id,String(row.seal)).catch(() => undefined);
+      if (!receipt) continue;
+      const stored: unknown = JSON.parse(String(row.summary));
+      for (const value of Array.isArray(stored) ? stored : [stored]) {
+        const summary = BundleLinkSummary.safeParse(value);
+        if (summary.success) handoffs.push(summary.data);
+      }
+    }
+    if (!target.stillCurrent() || !access() || !matchesSelectedSourceSync(requested, selectedSourceVersion(pin.before), pin.source))
+      throw new ShelfNotice('接收工程或演员素材已变化，请重新打开。');
+  }
   const live = read();
   if (JSON.stringify(prior) !== JSON.stringify(live)) throw new ShelfNotice('映射已变化，请重新读取。');
   if (action.type === 'actor-work-bind') {
@@ -92,6 +111,7 @@ export async function runActorWork(db: DatabaseSync, directory: string, action: 
   const mapping = read();
   const bound = mapping && role(mapping.character_id);
   return { kind: 'actor-work' as const, projectId: project.id, projectName: project.name, supportsBinding,
+    ...(handoffs.length && { handoffs }),
     roles: project.characters.slice(offset, offset + 48).flatMap(character => role(character.id) ?? []),
     next: offset + 48 < project.characters.length ? offset + 48 : null,
     ...(mapping && { mapping: { id: mapping.id, characterId: mapping.character_id, role: bound,

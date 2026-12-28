@@ -68,6 +68,19 @@ function png(fill: number): Uint8Array {
   ]);
 }
 
+function posedPng(box: { x: number; y: number; width: number; height: number }, fill: number): Uint8Array {
+  const width = 64, height = 48, stride = 1 + width * 4;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4);
+  header[8] = 8; header[9] = 6;
+  const scanlines = Buffer.alloc(height * stride);
+  for (let y = box.y; y < box.y + box.height; y++) for (let x = box.x; x < box.x + box.width; x++) {
+    const offset = y * stride + 1 + x * 4;
+    scanlines[offset] = fill; scanlines[offset + 3] = 255;
+  }
+  return Buffer.concat([PNG_SIGNATURE, chunk('IHDR', header), chunk('IDAT', deflateSync(scanlines)), chunk('IEND', Buffer.alloc(0))]);
+}
+
 function id(prefix: string, index: number): string {
   return `${prefix}-0000-4000-8000-${String(index).padStart(12, '0')}`;
 }
@@ -128,9 +141,9 @@ function preparedBatch(rawPlan: FlaPartPlan, partsBytes: readonly Uint8Array[]):
       drawOrder: index,
       stageMapping: structuredClone(unit.stageMapping),
       image: {
-        width: 2,
-        height: 2,
-        pixelCount: 4,
+        width: rawPlan.stage.width,
+        height: rawPlan.stage.height,
+        pixelCount: rawPlan.stage.width * rawPlan.stage.height,
         sha256: new HashService().hashBytes(image).hex,
         byteLength: image.byteLength,
         bytes: Uint8Array.from(image),
@@ -388,6 +401,92 @@ describe('F1-03 FLA Part Character commit', () => {
     expect(conflicted.semanticSlotRoles).toEqual({ [conflicted.parts[1]!.partId]: 'hand.L' });
     const next = await commit(unrelated, 'Other structure', id('90830000',2));
     expect(next.project.characters.find(row => row.id === next.characterId)).not.toHaveProperty('semanticSlotRoles');
+  });
+
+  it('offers a weak hand co-motion clue from three retained native source PNG poses, without changing names or binding', async () => {
+    const h = await harness();
+    const names = ['躯干', '前臂', '前臂', '左手', '左手'];
+    function authored(frame: number, digest = 'a'.repeat(64)): FlaPartPlan {
+      const original = plan(names.length);
+      return { ...original, source: { ...original.source, rawSha256: digest },
+        target: { ...original.target, selectedFrameIndex: frame },
+        stage: { ...original.stage, width: 64, height: 48, pixelCount: 64 * 48 },
+        poseIdentity: String(frame).repeat(64),
+        units: original.units.map((unit, index) => ({ ...unit,
+          occurrenceId: `occ-${String(frame * 10 + index).padStart(24,'0')}`,
+          sourceKind: 'graphic-symbol-occurrence', sourceSymbolId: names[index]!, traceability: 'source-address-and-parent-chain',
+          layer: { ...unit.layer, name: names[index]! },
+          occurrencePath: [{ contextPath: 'scene:0', layerIndex: index, elementIndex: 0, sourceSymbolId: names[index]!,
+            sourceAddress: `scene:0/layer-${index}-frame-${frame}/0`, parentFrameIndex: frame, parentFrameSpanStart: 0,
+            parentSpanTweenType: 'motion', playbackMode: null, firstFrame: null, lastFrame: null }],
+        })) } as FlaPartPlan;
+    }
+    const commit = async (frame: number, digest = 'a'.repeat(64), serial = frame) => {
+      const source = authored(frame, digest);
+      // Real isolated alpha samples: all parts shift by one stage pixel per
+      // frame, while the right arm + mislabeled part travel 6 pixels relative
+      // to the torso; the identically labelled static near-body part does not.
+      const x = frame;
+      const boxes = [
+        { x: 26 + x, y: 18, width: 11, height: 20 },
+        { x: 18 + x, y: 22, width: 8, height: 5 },
+        { x: 36 + 7 * frame, y: 22, width: 8, height: 5 },
+        { x: 44 + 7 * frame, y: 22, width: 4, height: 4 },
+        { x: 21 + x, y: 27, width: 4, height: 4 },
+      ];
+      // Frame 3 still fits the source stage by using a smaller movement for
+      // the last pose; this frame is used only for corrected source reuse.
+      if (frame >= 3) { boxes[2]!.x = 48; boxes[3]!.x = 56; }
+      const batch = preparedBatch(source, boxes.map((box, i) => posedPng(box, 20 + i)));
+      const service = h.createService({ plan: source, batch });
+      const request = FlaCharacterCreateRequestSchema.parse(h.request({ name: 'Pose ' + serial, operationId: id('90840000', serial + 1) }));
+      const created = fullResult(await service.commit({ ...request, confirmation: { ...request.confirmation,
+        poseIdentity: source.poseIdentity, target: { ...request.confirmation.target, selectedFrameIndex: frame } } }));
+      const owner = created.project.characters.find(part => part.id === created.characterId);
+      if (owner?.mode !== 'adaptive-parts') throw Error('Expected editable parts');
+      return owner;
+    };
+
+    const first = await commit(0);
+    const withAnchors = setCharacterSemanticSlotRoles(h.current.project, first.id, {
+      [first.parts[0]!.partId]: 'torso', [first.parts[1]!.partId]: 'lowerArm.L', [first.parts[2]!.partId]: 'lowerArm.R',
+    });
+    await h.projectService.save(h.projectRoot, withAnchors, h.current.revision + 1);
+    await commit(1);
+    const two = planPartAutoRig(h.current.project, h.current.project.characters.at(-1)!.id);
+    expect(two.parts[3]?.motionEvidence).toMatchObject({ status: 'unknown' });
+    const third = await commit(2);
+    const reopened = (await h.projectService.open(h.projectRoot)).project;
+    const before = structuredClone(reopened);
+    const proposed = planPartAutoRig(reopened, third.id);
+    const target = proposed.parts[3]!;
+    // Wrong authored name is preserved in the existing suggestion; the
+    // co-motion clue is separate and cannot silently choose a hand bone.
+    expect(target).toMatchObject({ displayName: '左手 1', slot: 'hand.L', source: 'name',
+      motionEvidence: { status: 'co-motion-hypothesis', candidateSlot: 'hand.R', sourceFrames: [0,1,2],
+        anchorPartId: third.parts[2]!.partId, armMotionRelativeToTorsoPx: 12, relativeMotionResidualPx: 0, otherArmResidualPx: 12 } });
+    expect(proposed.parts[4]?.motionEvidence).toMatchObject({ status: 'unknown', sourceFrames: [0,1,2] });
+    expect(reopened).toEqual(before);
+    const missing = { ...reopened, characters: reopened.characters.filter(row => row.id !== first.id) };
+    expect(planPartAutoRig(missing, third.id).parts[3]?.motionEvidence).toMatchObject({ status: 'unknown' });
+    const wrong = setCharacterSemanticSlotRoles(reopened, third.id, { [third.parts[3]!.partId]: 'hand.L' });
+    expect(planPartAutoRig(wrong, third.id).parts[3]).toMatchObject({ slot: 'hand.L', source: 'semantic-role',
+      motionEvidence: { status: 'correction-conflict', candidateSlot: 'hand.R' } });
+    const accessory = setCharacterSemanticSlotRoles(reopened, third.id, { [third.parts[3]!.partId]: 'clothing' });
+    expect(planPartAutoRig(accessory, third.id).parts[3]?.motionEvidence).toMatchObject({ status: 'correction-conflict' });
+    const duplicate = { ...reopened, characters: [...reopened.characters, { ...first, id: id('90840001', 1) }] };
+    expect(planPartAutoRig(duplicate, third.id).parts[3]?.motionEvidence).toMatchObject({ status: 'unknown' });
+    const staleAssetId = third.parts[3]!.assetId;
+    const stale = { ...reopened, assets: reopened.assets.map(asset => asset.id === staleAssetId ? { ...asset, sha256: 'e'.repeat(64) } : asset) };
+    expect(planPartAutoRig(stale, third.id).parts[3]?.motionEvidence).toMatchObject({ status: 'unknown' });
+    const corrected = setCharacterSemanticSlotRoles(reopened, third.id, { [third.parts[3]!.partId]: 'hand.R' });
+    await h.projectService.save(h.projectRoot, corrected, h.current.revision + 1);
+    const later = await commit(3);
+    expect(later.semanticSlotRoles?.[later.parts[3]!.partId]).toBe('hand.R');
+    expect(later.parts[3]!.displayName).toBe('左手 1');
+    const other = await commit(2, 'd'.repeat(64), 9);
+    expect(other.semanticSlotRoles).toBeUndefined();
+    expect(planPartAutoRig(h.current.project, other.id).parts[3]?.motionEvidence).toMatchObject({ status: 'unknown' });
   });
 
   it('persists the Main-held batch once, deduplicates bytes, and returns the same outcome on retry', async () => {

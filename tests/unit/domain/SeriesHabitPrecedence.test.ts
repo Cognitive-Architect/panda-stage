@@ -3,7 +3,7 @@ import { habitScopeRank, resolveHabitPrecedence } from '../../../src/domain/serv
 import type { SeriesHabitScope } from '../../../src/shared/desktop-automation-series-api';
 
 describe('series habit precedence', () => {
-  const context = { episodeId: 'ep', shotId: 'shot', storyTime: 12, identityIds: new Set(['hero']) };
+  const context = { episodeId: 'ep', projectId:'exact-project', shotId: 'shot', storyTime: 12, identityIds: new Set(['hero']) };
   const rank = (target: SeriesHabitScope['target'], start = 0, end = 13) => habitScopeRank({
     kind: 'habit', key: 'pose', story: { start, end }, target,
   }, context);
@@ -13,6 +13,8 @@ describe('series habit precedence', () => {
     expect(rank({ kind: 'work', episodeId: 'ep' })).toBe(3);
     expect(rank({ kind: 'character', identityId: 'hero' })).toBe(2);
     expect(rank({ kind: 'character', identityId: 'same-name' })).toBe(0);
+    expect(rank({kind:'genre',label:'喜剧',members:[{episodeId:'ep',projectId:'exact-project'}]})).toBe(1.5);
+    expect(rank({kind:'studio',label:'工作室',members:[{episodeId:'ep',projectId:'same-title-other-id'}]})).toBe(0);
     expect(rank({ kind: 'series' }, 12)).toBe(1);
     expect(rank({ kind: 'series' }, 0, 12)).toBe(0);
   });

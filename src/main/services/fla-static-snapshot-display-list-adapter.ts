@@ -153,6 +153,7 @@ export interface FlaXflGraphicSymbolDescriptor extends FlaGraphicSymbolDefinitio
 }
 
 export interface FlaStaticSnapshotDisplaySource {
+  readonly sourceFrameRate?: number;
   readonly stageWidth: number;
   readonly stageHeight: number;
   readonly sceneTimelines: readonly FlaXflTimelineDescriptor[];
@@ -1265,6 +1266,7 @@ function buildFrameContext(
       : parentMaskIndex !== undefined ? `${scope}/mask-layer-${parentMaskIndex}` : undefined;
     resolvedLayers.push({
       name: layer.attributes.name?.trim() || `Layer ${layerIndex + 1}`,
+      sourceLayerIndex: layerIndex,
       visible,
       elements,
       ...(isMask ? { maskLayerId: `${scope}/mask-layer-${layerIndex}` } : {}),
@@ -3633,6 +3635,7 @@ function buildGraphicFrameContext(
       ? stageView.matrix : undefined;
     resolvedLayers.push({
       name: layer.attributes.name?.trim() || `Layer ${selection.layerIndex + 1}`,
+      sourceLayerIndex: selection.layerIndex,
       ...(stageProjection ? { stageProjection } : {}),
       ...(stageView ? { depth: stageView.depth } : {}),
       visible: selection.visible,
@@ -4257,6 +4260,7 @@ function* adaptFlaXflDisplaySourceSteps(
     ok: true,
     source: {
       stageWidth: sceneStage.width,
+      sourceFrameRate: state.sourceFps,
       stageHeight: sceneStage.height,
       sceneTimelines,
       graphicSymbols,

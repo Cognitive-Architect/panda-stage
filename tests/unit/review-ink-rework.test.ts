@@ -7,7 +7,9 @@ import { calculateViewportTransform, frameTimeMs, ProjectSchema } from '../../sr
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
 import { editReviewMarks } from '../../src/domain/services/ReviewMarkService';
+import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
 import { ReviewInk } from '../../src/renderer/features/canvas/ReviewInk';
+import { ArsenalNotesDialog } from '../../src/renderer/features/assets/ArsenalNotesDialog';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -70,6 +72,8 @@ it('cycles an annotation target to the occluded prop, previews 3-frame delay wit
   });
   const markId = annotated.shots[0]!.reviewMarks![0]!.id;
   annotated = editReviewMarks(annotated, IDS.shot, { action: 'text', id: markId, text: '袋子晚三帧落地' });
+  const repairNote=editArsenalNote(annotated,IDS.shot,{kind:'add',category:'repair',text:'穿插待修',layerId:bagId,timeMs:landMs},'director');
+  annotated=repairNote.project;
 
   const onPreviewRework = vi.fn();
   const transform = calculateViewportTransform({ width: 960, height: 540 }, 'fit');
@@ -112,6 +116,11 @@ it('cycles an annotation target to the occluded prop, previews 3-frame delay wit
     expect(panel.textContent).toContain('+125 ms');
     expect(panel.textContent).toContain('落地声');
     expect(panel.textContent).toContain('开壳声');
+    const pickNote=async()=>{
+      const select=host.querySelector<HTMLSelectElement>('select[aria-label="关联修复场记"]')!;
+      await act(async()=>{select.value=repairNote.value;select.dispatchEvent(new Event('change',{bubbles:true}));});
+    };
+    await pickNote();
 
     // Preview audition callback fires with candidate draft; store remains untouched.
     const preCancelSnap = editorProjectStore.getSnapshot()!;
@@ -130,12 +139,26 @@ it('cycles an annotation target to the occluded prop, previews 3-frame delay wit
 
     // Reopen and apply: commits one single history entry, keeps shell crack sound unchanged.
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="按批注试演"]')!.click());
+    await pickNote();
     const applyBtn = [...host.querySelectorAll<HTMLButtonElement>('[aria-label="批注改时试演"] button')].find(b => b.textContent?.trim() === '采纳这一拍')!;
     await act(async () => applyBtn.click());
     const afterShot = editorProjectStore.getSnapshot()!.project.shots[0]!;
     expect(afterShot.audioClips.find(c => c.id === landingClipId)?.startMs).toBe(delayedMs);
     expect(afterShot.audioClips.find(c => c.id === shellCrackClipId)?.startMs).toBe(900);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(preCancelUndo + 1);
+    expect(editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!.repairHistory).toMatchObject([{source:'director',outcome:'unverified',nativeRework:{fromMs:landMs,toMs:delayedMs,pictureEvidence:'locator-only'}}]);
+    const onJump=vi.fn();
+    await act(async()=>root.render(createElement(ArsenalNotesDialog,{onBack:vi.fn(),onJump})));
+    const dialog=document.querySelector('dialog')!;
+    expect(dialog.textContent).toContain('已采纳原生改时，未自动留图或验证改善');
+    const find=(title:string)=>[...dialog.querySelectorAll<HTMLButtonElement>('button')].find(button=>button.textContent===title)!;
+    await act(async()=>find('导演确认改善').click());
+    expect(editorProjectStore.getSnapshot()!.project.arsenalNotes![0]!.repairHistory![0]).toMatchObject({
+      outcome:'unverified', judgment:{source:'director',outcome:'director-confirmed'}});
+    await act(async()=>find('回看修后时点').click());
+    expect(onJump).toHaveBeenCalledOnce();
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(delayedMs);
+    expect(selectionStore.getSelectedLayerId()).toBe(bagId);
   } finally {
     await act(async () => root.unmount());
     host.remove();

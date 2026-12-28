@@ -375,8 +375,29 @@ describe('FlaStaticSnapshotCommitService', () => {
     expect(await readFile(path.join(h.projectRoot, asset.relativePath))).toEqual(Buffer.from(png));
     const duplicate = await h.createService({ previewStore: previewStore(confirmed) })
       .commit({ ...request(h, confirmed), placement });
-    expect(duplicate.ok).toBe(false);
+    expect(duplicate).toMatchObject({ ok: true, projectChanged: false, placement: { shotId, layerId: requestedLayerId }, savedRevision: 1 });
     expect((await h.projectService.open(h.projectRoot)).project).toEqual(reopened.project);
+  });
+
+  it('pins reserved source identity even if a different source already owns identical image bytes', async () => {
+    const h = await harness();
+    h.setCurrent(new ShotService().create(h.current.project, { name: 'Close-up', durationMs: 3000 }), 0);
+    const shotId = h.current.project.shots[0]!.id;
+    const { png, sha256 } = makePng(8, 8);
+    const first = confirmedPreview(png, sha256);
+    await h.createService({ previewStore: previewStore(first) }).commit(request(h, first));
+    const second = { ...first, source: { ...first.source, sha256: 'd'.repeat(64) } };
+    const service = h.createService({ previewStore: previewStore(second) });
+    const placement = { shotId, requestedLayerId: '27000000-0000-4000-8000-0000000000f1' };
+    expect(await service.commit({ ...request(h, second), placement })).toMatchObject({ ok: true, projectChanged: true });
+    const saved = (await h.projectService.open(h.projectRoot)).project;
+    expect(saved.assets).toHaveLength(1);
+    const recover = { ...placement, recoverOnly: true };
+    expect(await service.commit({ ...request(h, second), placement: recover })).toMatchObject({ ok: true, projectChanged: false });
+    expect((await h.createService({ previewStore: previewStore(first) }).commit({ ...request(h, first), placement: recover })).ok).toBe(false);
+    await writeFile(path.join(h.projectRoot, saved.assets[0]!.relativePath), 'changed');
+    expect((await service.commit({ ...request(h, second), placement: recover })).ok).toBe(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(saved);
   });
 
   it('saves a selected image and its layer together, reusing the image across placements', async () => {

@@ -212,6 +212,14 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
       canUpgrade, ...(reason ? { reason } : {}), sourceAvailable, name: target?.name ?? entry?.name ?? '已移除资源',
     } };
   }
+  if (operation.kind === 'resource-preview') {
+    const resourcePreview = await access.library.previewResource({ sourceProjectRoot: snapshot.projectRoot,
+      resource: operation.resource, expectedProject: snapshot.project, offset: operation.offset });
+    const latest = access.readSnapshot(scope.projectRoot);
+    if (!latest || latest.project.id !== snapshot.project.id || latest.openInstanceId !== snapshot.openInstanceId || latest.revision !== snapshot.revision)
+      throw Error('工程已变化，请重新核对资源包。');
+    return { resourcePreview };
+  }
   if (operation.kind === 'trial-preview') {
     const trialPreview = await access.library.previewTrial({ libraryDirectory: directory, sourceProjectRoot: snapshot.projectRoot,
       characterId: operation.characterId, selection: operation.selection, expectedProject: snapshot.project });

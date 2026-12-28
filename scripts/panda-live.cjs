@@ -1368,16 +1368,16 @@ async function writeLibraryBoard(directory, items, columns, progress = false, ve
 
 const libraryPlace = {
   name: 'library.place', modes: ['snapshot', 'sequence', 'graphic'],
-  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for new layers, startTimeMs for graphic/sequence. Snapshot only: save a new placementLayerId UUID before dispatch to identify the exact saved layer even if the receipt is lost.',
+  parameters: 'jobId, previewId from library.inspect.status, mode, session, expectedRevision, shotId. Optional position and initialScale for new layers, startTimeMs for graphic/sequence. Save a new placementLayerId UUID before dispatch to identify the exact saved layer in all three modes. Set recoverOnly:true with that ID after a lost receipt; missing or unverified layers never write.',
   writes: 'One guarded import into the specified shot. Preparation never writes. No automatic fallback.',
 };
 
 async function placeLibrarySymbol(descriptor, input) {
-  const { jobId, previewId, mode, session, expectedRevision, shotId, startTimeMs, position, initialScale, placementLayerId, ...extra } = input;
-  if (!libraryPlace.modes.includes(mode) || !session || !Number.isInteger(expectedRevision) || !shotId || !jobId || !previewId ||
+  const { jobId, previewId, mode, session, expectedRevision, shotId, startTimeMs, position, initialScale, placementLayerId, recoverOnly, ...extra } = input;
+  if ((recoverOnly !== undefined && (recoverOnly !== true || !placementLayerId)) || !libraryPlace.modes.includes(mode) || !session || !Number.isInteger(expectedRevision) || !shotId || !jobId || !previewId ||
       Object.keys(extra).length ||
       (mode === 'snapshot' && startTimeMs !== undefined) || (placementLayerId !== undefined &&
-        (mode !== 'snapshot' || typeof placementLayerId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(placementLayerId)))) {
+        (typeof placementLayerId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(placementLayerId)))) {
     return { ok: false, code: 'INVALID_REQUEST', message: libraryPlace.parameters };
   }
   const inspected = await command(descriptor, 'library.inspect.status', { jobId });
@@ -1417,16 +1417,18 @@ async function placeLibrarySymbol(descriptor, input) {
   const expected = { snapshot: 'fla.snapshot.import', sequence: 'fla.sequence.import', graphic: 'fla.graphic.import' }[mode];
   if (next.name !== expected || next.params.jobId !== jobId ||
       (mode === 'snapshot' && next.params.previewId !== previewId)) throw Error('Unexpected import for this selection.');
+  const reserved = placementLayerId ? { requestedLayerId: placementLayerId, ...(recoverOnly ? { recoverOnly: true } : {}) } : {};
   const placement = mode === 'graphic'
-    ? { shotId, startTimeMs, ...(position !== undefined || initialScale !== undefined ? { placement: { position, initialScale } } : {}) }
-    : { placement: { shotId, position, initialScale, startTimeMs, ...(placementLayerId && { requestedLayerId: placementLayerId }) } };
+    ? { shotId, startTimeMs, ...(position !== undefined || initialScale !== undefined || placementLayerId ? { placement: { position, initialScale, ...reserved } } : {}) }
+    : { placement: { shotId, position, initialScale, startTimeMs, ...reserved } };
   // Retain the caller's exact reserved layer before writing; the native owner
   // rejects an occupied ID rather than creating a duplicate after reopen.
   if (placementLayerId) process.stderr.write(JSON.stringify({ name: 'library.place', projectId: session.projectId,
-    shotId, layerId: placementLayerId, expectedRevision }) + '\n');
+    shotId, layerId: placementLayerId, expectedRevision, mode, ...(recoverOnly ? { recoverOnly: true } : {}) }) + '\n');
   try {
     const result = await command(descriptor, expected, { ...next.params, ...placement, session, expectedRevision });
     if (result.ok) result.data = { ...result.data, mode, jobId, previewId, shotId };
+    else if (recoverOnly) return { ...result, outcomeUnknown: true };
     return result;
   } catch (error) {
     return { ok: false, code: 'CLI_ERROR', outcomeUnknown: true, message: error.message + ' Check the saved shot before retrying.' +

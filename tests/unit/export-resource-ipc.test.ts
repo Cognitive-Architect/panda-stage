@@ -138,3 +138,16 @@ it('forwards trusted playback holds to the Arsenal queue even when idle renderin
       .resolves.toEqual({ kind: 'error', problem: 'UNAVAILABLE' });
   } finally { remove(); gate.stop(); vi.useRealTimers(); await service.dispose(); }
 });
+
+it('B54 wires the actual shared Main continuity owner to the late-opened production queue for both clients', () => {
+  const main = readFileSync('src/main/index.ts', 'utf8');
+  const owner = main.indexOf('const seriesContinuity = createDesktopAutomationSeries({');
+  const queue = main.indexOf('productionQueue = queue;');
+  expect(owner).toBeGreaterThan(0);
+  expect(queue).toBeGreaterThan(owner);
+  const creation = main.slice(owner, main.indexOf('let desktopExportJobs:', owner));
+  expect(creation).toContain('performanceDeliveryEvidence: async (...args) => { await queueReady; return productionQueue?.performanceDeliveryEvidence(...args); }');
+  expect(main).toMatch(/registerProjectIpcHandlers\(\{\s*seriesContinuity,/u);
+  expect(main).toMatch(/startDesktopAutomation\(\{[\s\S]*?seriesProduction,\s*seriesContinuity,\s*queueReady,\s*get seriesDelivery\(\) \{ return seriesDelivery; \},/u);
+  expect(main).toMatch(/get exportQueue\(\) \{\s*return productionQueue \? \{ worker: productionQueue,/u);
+});

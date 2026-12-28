@@ -11,7 +11,7 @@ import { listZipFlas, outerZipVersion } from '../services/fla-library-zip';
 import { matchesSelectedSourceSync, selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { identifyLibrarySource, isLibraryDescendant } from './desktop-automation-library-index';
 import { isPairedPreview, resolveLibrarySource } from './desktop-automation-library';
-import { authorClaims, directoryAuthorText, isAuthorText, sameAuthorStem, summarizeAuthorDocuments } from './arsenal-author-notes';
+import { authorClaims, authorCompanionTokens, directoryAuthorText, isAuthorText, sameAuthorStem, summarizeAuthorDocuments } from './arsenal-author-notes';
 import type { ArsenalRelatedUseProof } from './arsenal-related-use';
 import { ShelfNotice } from './arsenal-shelf-records';
 
@@ -34,6 +34,27 @@ function decodeMaterialIdentity(value: unknown) {
 
 export { identity as materialIdentityKey, decodeMaterialIdentity, paired as isArsenalMaterialPair };
 
+export function readPinnedAuthorText(target: string, version: string, sha256: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    const initial = lstatSync(target, { bigint: true });
+    if (!initial.isFile() || initial.size > 65_536n || selectedSourceVersion(initial) !== version) return undefined;
+    fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    if (selectedSourceVersion(fstatSync(fd, { bigint: true })) !== version) return undefined;
+    const bytes = Buffer.alloc(Number(initial.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!count) return undefined;
+      offset += count;
+    }
+    return selectedSourceVersion(fstatSync(fd, { bigint: true })) === version &&
+      selectedSourceVersion(lstatSync(target, { bigint: true })) === version &&
+      createHash('sha256').update(bytes).digest('hex') === sha256 ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : undefined;
+  } catch { return undefined; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 type Saved = { detached: boolean; comparisons: Comparison[] };
 function readStored(db: DatabaseSync, root: string, source: ArsenalMaterialFile, companion: ArsenalMaterialFile,
   sourceDigest: string, companionDigest: string): Saved {
@@ -53,7 +74,7 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
   allowedLexically: (file: string) => boolean = allowed,
   relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string, paths: string[]) => Promise<ArsenalRelatedUseProof | undefined> | undefined,
   mayReadUse?: (projectId: string, paths: string[], local: boolean) => boolean,
-  enteredBy: 'director' | 'agent' = 'director'): Promise<Result> {
+  enteredBy: 'director' | 'agent' = 'director', avoidRejected = false): Promise<Result> {
   const signal = new AbortController().signal;
   // All callers reach this only after local-availability and containment checks.
   // Re-read current permissions synchronously before exposing data or writing.
@@ -169,26 +190,7 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
   // The caller has just checked local availability without opening leaves.
   // No awaited work after these checks can expose an earlier stale report.
   function currentAuthorText(doc: ArsenalMaterialFile & { sha256: string }) {
-    const target = path.join(root, doc.relativePath);
-    if (!permittedNow(doc)) return false;
-    let fd: number | undefined;
-    try {
-      const initial = lstatSync(target, { bigint: true });
-      if (!initial.isFile() || initial.size > 65_536n || selectedSourceVersion(initial) !== doc.sourceVersion) return false;
-      fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-      if (selectedSourceVersion(fstatSync(fd, { bigint: true })) !== doc.sourceVersion) return false;
-      const bytes = Buffer.alloc(Number(initial.size));
-      let offset = 0;
-      while (offset < bytes.length) {
-        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-        if (!count) return false;
-        offset += count;
-      }
-      return selectedSourceVersion(fstatSync(fd, { bigint: true })) === doc.sourceVersion &&
-        selectedSourceVersion(lstatSync(target, { bigint: true })) === doc.sourceVersion &&
-        createHash('sha256').update(bytes).digest('hex') === doc.sha256 && permittedNow(doc);
-    } catch { return false; }
-    finally { if (fd !== undefined) closeSync(fd); }
+    return permittedNow(doc) && readPinnedAuthorText(path.join(root, doc.relativePath), doc.sourceVersion, doc.sha256) !== undefined && permittedNow(doc);
   }
   if (action.type === 'material-description') {
     if (!isDescription(action.file.relativePath)) throw new ShelfNotice('请选择 TXT 或 Markdown 说明。');
@@ -289,7 +291,7 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
         return { field, status: current?.basis ?? 'unknown', ...(current && { current }), history: older };
       }) });
   }
-  if (action.type === 'material-related' || action.type === 'material-related-target' ||
+  if (action.type === 'material-related' || action.type === 'material-related-discover' || action.type === 'material-related-target' ||
       action.type === 'material-related-add' || action.type === 'material-related-reject') {
     const { anchor } = action;
     const current = await verify(anchor);
@@ -308,10 +310,61 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
     const sourceDigest = await digest(anchor);
     const rows = () => db.prepare('SELECT * FROM material_related WHERE root=? AND source=? AND source_digest=? ORDER BY rowid LIMIT 49')
       .all(root, identity(anchor), sourceDigest);
+    const pairRejected = (target: ArsenalMaterialFile, targetDigest: string) => !!db.prepare(
+      "SELECT 1 FROM material_related WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin IN ('suggestion','author') AND rejected=1 LIMIT 1")
+      .get(root, identity(anchor), sourceDigest, identity(target), targetDigest);
+    if (action.type === 'material-related-discover') {
+      // Explicit discovery records exact author evidence via the same owner
+      // as manual related-add. No project write, inference, download or
+      // directory-wide rendering. A single ambiguous archive is not a match.
+      const execute = (next: ArsenalMaterialAction) => runMaterialLinks(db, root, next, allowed,
+        select, undefined, allowedLexically, relatedUse, mayReadUse, enteredBy, next.type === 'material-related-add');
+      const author = await execute({ type: 'material-author', anchor });
+      if (author.kind !== 'material-author') throw new ShelfNotice('作者说明暂不可核对。');
+      const existing = rows();
+      let incomplete = author.incomplete;
+      let attempted = 0;
+      const seen = new Set<string>();
+      discovery: for (const doc of author.documents) {
+        // Only a source-specific note is enough to associate a lone filename
+        // with this anchor. Directory notes and archive members require an
+        // explicit pair, which remain supported through manual related-add.
+        if (anchor.archiveEntry || !sameAuthorStem(anchor.relativePath, doc.relativePath)) { incomplete = true; continue; }
+        const { tokens, incomplete: truncated } = authorCompanionTokens(doc.text, token => !!identifyLibrarySource(token).kind);
+        incomplete ||= truncated;
+        for (const token of tokens) {
+          const relativePath = token.includes('/') ? token : path.posix.join(path.posix.dirname(doc.relativePath), token);
+          if (!mediaTarget(relativePath) || seen.has(relativePath)) continue;
+          seen.add(relativePath);
+          if (attempted >= 12) { incomplete = true; break discovery; }
+          attempted++;
+          try {
+            const target = await discovered(relativePath);
+            if (!target) { incomplete = true; continue; }
+            // A rejection remains authoritative for exactly this material
+            // pair, even if a later author note mentions it again. Old source
+            // or target versions must not silently approve a replacement.
+            if (existing.some(row => {
+              if (row.target !== identity(target)) return false;
+              if (row.rejected === 1) return true;
+              if (row.origin !== 'author') return false;
+              const evidence = JSON.parse(String(row.evidence)) as { relativePath?: string; sourceVersion?: string; sha256?: string };
+              return evidence.relativePath === doc.relativePath && evidence.sourceVersion === doc.sourceVersion && evidence.sha256 === doc.sha256;
+            })) continue;
+            await execute({ type: 'material-related-add', anchor, target,
+              origin: { kind: 'author', document: { relativePath: doc.relativePath, sourceVersion: doc.sourceVersion },
+                documentDigest: doc.sha256, quote: token } });
+          } catch { incomplete = true; }
+        }
+      }
+      const report = await execute({ type: 'material-related', anchor });
+      if (report.kind !== 'material-related') throw new ShelfNotice('配套记录暂不可核对。');
+      return { ...report, incomplete: report.incomplete || incomplete };
+    }
     if (action.type === 'material-related-reject') {
-      const row = db.prepare("SELECT * FROM material_related WHERE id=? AND root=? AND source=? AND source_digest=? AND origin='suggestion'")
+      const row = db.prepare("SELECT * FROM material_related WHERE id=? AND root=? AND source=? AND source_digest=? AND origin IN ('suggestion','author')")
         .get(action.id, root, identity(anchor), sourceDigest);
-      if (!row) throw new ShelfNotice('只可撤回当前版本的推测搭配。');
+      if (!row) throw new ShelfNotice('只可撤回当前版本的待选搭配，不改实拍共用证据。');
       const target = decodeMaterialIdentity(row.target);
       const targetInitial = await verify(target);
       const [sourceFinal, targetFinal] = await Promise.all([digest(anchor), digest(target)]);
@@ -320,7 +373,8 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
         throw new ShelfNotice('素材当前不可读取。');
       assertPermitted(anchor, target);
       assertCurrentPins(current, targetInitial);
-      db.prepare('UPDATE material_related SET rejected=? WHERE id=?').run(action.rejected ? 1 : 0, action.id);
+      db.prepare("UPDATE material_related SET rejected=? WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin IN ('suggestion','author')")
+        .run(action.rejected ? 1 : 0, root, identity(anchor), sourceDigest, identity(target), targetFinal);
       return { kind: 'material-related-recorded' };
     }
     if (action.type === 'material-related-add') {
@@ -379,12 +433,16 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
       }
       const serialized = JSON.stringify(evidence);
       if (!serialized) throw new ShelfNotice('尚无可保存的配套依据。');
+      // An explicit discovery must not append a new recommendation if the
+      // director rejected this exact pair during an earlier awaited proof.
+      const rejected = origin.kind !== 'used' && pairRejected(target, targetDigest);
+      if (avoidRejected && rejected) return { kind: 'material-related-recorded' };
       const duplicate = db.prepare('SELECT id FROM material_related WHERE root=? AND source=? AND source_digest=? AND target=? AND target_digest=? AND origin=? AND evidence=?')
         .get(root, identity(anchor), sourceDigest, identity(target), targetDigest, origin.kind, serialized);
       if (!duplicate) {
         if (rows().length >= 48) throw new ShelfNotice('此来源的配套记录已达上限。');
-        db.prepare('INSERT INTO material_related(id,root,source,source_digest,target,target_digest,origin,evidence,rejected) VALUES(?,?,?,?,?,?,?,?,0)')
-          .run(randomUUID(), root, identity(anchor), sourceDigest, identity(target), targetDigest, origin.kind, serialized);
+        db.prepare('INSERT INTO material_related(id,root,source,source_digest,target,target_digest,origin,evidence,rejected) VALUES(?,?,?,?,?,?,?,?,?)')
+          .run(randomUUID(), root, identity(anchor), sourceDigest, identity(target), targetDigest, origin.kind, serialized, Number(rejected));
       }
       return { kind: 'material-related-recorded' };
     }
@@ -439,13 +497,11 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
       }
       if (row.use && !mayReadUse?.(row.use.projectId, [current.target, path.join(root, row.target.relativePath)],
         row.status === 'available')) return false;
-      if (row.author && (!check.author || !currentAuthorText(row.author) ||
-          readStored(db, root, anchor, row.author, sourceDigest, row.author.sha256).detached)) {
-        row.author = undefined; row.status = 'unavailable';
-      }
+      if (row.origin === 'author' && (!row.author || !check.author || !currentAuthorText(row.author) ||
+          readStored(db, root, anchor, row.author, sourceDigest, row.author.sha256).detached)) return false;
       // Re-read the current rejection decision after any asynchronous hash.
-      const latest = db.prepare('SELECT rejected FROM material_related WHERE id=?').get(row.id);
-      if (latest?.rejected === 1) row.status = 'rejected';
+      const latest = db.prepare('SELECT target_digest FROM material_related WHERE id=?').get(row.id);
+      if (row.origin !== 'used' && latest && pairRejected(row.target, String(latest.target_digest))) row.status = 'rejected';
       return true;
     });
     incomplete ||= permitted.length !== results.length;

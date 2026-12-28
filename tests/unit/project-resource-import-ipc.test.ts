@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, lstat, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, lstat, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
@@ -23,6 +23,7 @@ import * as libraryOperations from '../../src/main/ipc/resource-library-access';
 import { buildProject } from './domain/testProject';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { registerProjectResourceImportIpcHandlers } from '../../src/main/ipc/register-project-resource-import-ipc-handlers';
+import { ArsenalResultLocationUnavailable } from '../../src/main/services/arsenal-durable-placements';
 import { createArsenalStorage } from '../../src/main/services/arsenal-storage';
 import type { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
 
@@ -63,12 +64,94 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
         status: 'arsenal-cache', visualWorkload: 'paused', visualFileLimit: 0, visualDevice: 'cpu',
       });
       await expect(handle(event, { ...request, action: 'configure', visualWorkload: 'gpu' })).rejects.toThrow();
+      await expect(handle(event, { ...request, action: 'configure', visualDevicePreference: 'gpu-preferred' })).resolves.toMatchObject({
+        status: 'arsenal-cache', visualDevicePreference: 'gpu-preferred', visualDevice: 'unknown', visualWorkload: 'paused', visualFileLimit: 0,
+      });
+      await expect(handle(event, { ...request, action: 'configure', visualDevicePreference: 'cuda' })).rejects.toThrow();
       await expect(handle(event, { ...request, action: 'choose' })).resolves.toMatchObject({ status: 'arsenal-cache', cacheDirectory: expect.stringContaining('panda-arsenal-cache-') });
       await handle(event, { kind: 'choose' });
       await expect(handle(event, { ...request, action: 'clear' })).resolves.toMatchObject({ status: 'error' });
       expect(confirmClear).toHaveBeenCalledTimes(2);
       const current = await handle(event, { kind: 'choose' }) as { libraryToken: string };
       await expect(handle(event, { kind: 'arsenal-cache', libraryToken: current.libraryToken, action: 'cancel-clear' })).resolves.toMatchObject({ status: 'arsenal-cache', clearPending: false });
+    } finally { dispose(); await rm(folder, { recursive: true, force: true }); }
+  });
+
+  it('schedules knowledge and per-source results only through native location grants', async () => {
+    const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-durable-grant-')));
+    const sender = { id: 42 };
+    const service = {} as ProjectResourceImportService;
+    const storage = await createArsenalStorage(folder);
+    const source = path.join(folder, 'source'), target = path.join(folder, 'target');
+    await Promise.all([source, target].map(directory => mkdir(directory)));
+    const choose = vi.fn().mockResolvedValue(target);
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
+      arsenalCache: { storage, confirmClear: vi.fn(), chooseDirectory: choose },
+      resourceLibrary: {
+        library: { list: vi.fn().mockRejectedValue(new ArsenalResultLocationUnavailable()), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory: vi.fn().mockResolvedValue(source),
+      },
+    });
+    try {
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const opened = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      expect(opened).toMatchObject({ status: 'catalog', resultsUnavailable: true, entries: [] });
+      const { libraryToken } = opened;
+      const request = { kind: 'arsenal-cache', libraryToken };
+      await expect(handle(event, { ...request, action: 'choose-knowledge', directory: target })).rejects.toThrow();
+      await expect(handle(event, { ...request, action: 'choose-knowledge' })).resolves.toMatchObject({
+        status: 'arsenal-cache', knowledgeDirectory: folder, knowledgePending: target, resultDirectory: source,
+      });
+      expect(choose).toHaveBeenLastCalledWith(expect.anything(), 'knowledge');
+      await expect(handle(event, { ...request, action: 'choose-results' })).resolves.toMatchObject({
+        status: 'arsenal-cache', knowledgePending: target, resultPending: target,
+      });
+      expect(choose).toHaveBeenLastCalledWith(expect.anything(), 'results');
+      await expect(handle(event, { ...request, action: 'cancel-results' })).resolves.toMatchObject({
+        status: 'arsenal-cache', knowledgePending: target, resultPending: undefined,
+      });
+      expect(choose).toHaveBeenCalledTimes(2);
+    } finally { dispose(); await rm(folder, { recursive: true, force: true }); }
+  });
+
+  it.each(['initialize', 'recover'] as const)('allows explicit legacy queue %s only with a current picker and native confirmation', async mode => {
+    const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-queue-grant-')));
+    const sender = { id: 42 };
+    const service = {} as ProjectResourceImportService;
+    const other = path.join(folder, 'other'); await mkdir(other);
+    const storage = await createArsenalStorage(folder);
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const initialize = vi.spyOn(storage, mode === 'initialize' ? 'initializeKnowledgeQueue' : 'recoverKnowledgeQueue').mockResolvedValue(undefined);
+    const flag = mode === 'initialize' ? 'knowledgeQueueInitializationAvailable' : 'knowledgeQueueRecoveryAvailable';
+    const getStatus = storage.status.bind(storage);
+    const status = vi.spyOn(storage, 'status').mockImplementation(root => ({ ...getStatus(root), [flag]: false }));
+    const dispose = registerProjectResourceImportIpcHandlers({
+      getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+      projectResourceImportService: service, selectSourceProjectDirectory: vi.fn(),
+      arsenalCache: { storage, confirmClear: vi.fn(), chooseDirectory: vi.fn(), ...(mode === 'initialize' ? { confirmInitializeKnowledgeQueue: confirm } : { confirmRecoverKnowledgeQueue: confirm }) },
+      resourceLibrary: {
+        library: { list: vi.fn().mockResolvedValue([]), rememberDirectory: vi.fn().mockResolvedValue(undefined) } as never,
+        resources: service, readSnapshot: vi.fn(), chooseDirectory: vi.fn().mockResolvedValueOnce(folder).mockResolvedValueOnce(other),
+      },
+    });
+    try {
+      const event = { sender } as unknown as IpcMainInvokeEvent;
+      const handle = handlers.get(IPC_CHANNELS.RESOURCE_LIBRARY_NATIVE)!;
+      const { libraryToken } = await handle(event, { kind: 'choose' }) as { libraryToken: string };
+      const request = { kind: 'arsenal-cache', libraryToken, action: mode + '-knowledge-queue' };
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'cancelled' });
+      expect(confirm).not.toHaveBeenCalled();
+      status.mockImplementation(root => ({ ...getStatus(root), [flag]: true }));
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'cancelled' });
+      expect(initialize).not.toHaveBeenCalled();
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'arsenal-cache' });
+      expect(initialize).toHaveBeenCalledTimes(1);
+      await handle(event, { kind: 'choose' });
+      await expect(handle(event, request)).resolves.toMatchObject({ status: 'error' });
+      expect(initialize).toHaveBeenCalledTimes(1);
     } finally { dispose(); await rm(folder, { recursive: true, force: true }); }
   });
 

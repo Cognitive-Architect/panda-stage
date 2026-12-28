@@ -1,6 +1,21 @@
 # 百宝阁 · 从选材到独立续拍的施工计划
 
-## 续建入口 · SPEC v1.1
+## 当前施工入口 · SPEC v1.2
+
+[母工单 #2497](https://github.com/Cognitive-Architect/panda-stage/issues/2497) 承接 [母 PR #2479](https://github.com/Cognitive-Architect/panda-stage/pull/2479) 和 [补丁 #2496](https://github.com/Cognitive-Architect/panda-stage/pull/2496)。原始 170 项决策中，87 项已有对应能力或交付物，7 项是持续约定，剩余 76 项分成 62 张施工票。各票保留原 Q 编号，前置依赖和进度见母工单下的子工单。
+
+先用独立安装版验证从查找到入镜重开（[#2498](https://github.com/Cognitive-Architect/panda-stage/issues/2498)），再核对入镜成功却没收到回复时能否安全续做（[#2499](https://github.com/Cognitive-Architect/panda-stage/issues/2499)）。尽早记录陌生库盲测（[#2512](https://github.com/Cognitive-Architect/panda-stage/issues/2512)）和同任务成本（[#2513](https://github.com/Cognitive-Architect/panda-stage/issues/2513)），方便改造前后对照。
+
+| 施工范围 | 票号 | 决策数 | 工单数 | 实施工单范围 |
+| --- | --- | ---: | ---: | --- |
+| 安装、恢复与库管理 | B01–B14 | 19 | 14 | [#2498](https://github.com/Cognitive-Architect/panda-stage/issues/2498)–[#2511](https://github.com/Cognitive-Architect/panda-stage/issues/2511) |
+| 实测基准与智能选材 | B15–B32 | 23 | 18 | [#2512](https://github.com/Cognitive-Architect/panda-stage/issues/2512)–[#2529](https://github.com/Cognitive-Architect/panda-stage/issues/2529) |
+| 导演操作、装配与加工 | B33–B52 | 23 | 20 | [#2530](https://github.com/Cognitive-Architect/panda-stage/issues/2530)–[#2549](https://github.com/Cognitive-Architect/panda-stage/issues/2549) |
+| 创作记忆与独立续拍 | B53–B62 | 11 | 10 | [#2550](https://github.com/Cognitive-Architect/panda-stage/issues/2550)–[#2559](https://github.com/Cognitive-Architect/panda-stage/issues/2559) |
+
+最后用同一次制作验收。新助手只靠获准工程和正式记录接拍夜戏（[#2558](https://github.com/Cognitive-Architect/panda-stage/issues/2558)），再核对从空工程、双人戏、定向返工到换人续拍的完整过程（[#2559](https://github.com/Cognitive-Architect/panda-stage/issues/2559)）。
+
+## 上一轮施工入口 · SPEC v1.1
 
 [母工单 #2403](https://github.com/Cognitive-Architect/panda-stage/issues/2403) 承接 [#2399](https://github.com/Cognitive-Architect/panda-stage/pull/2399) 合并后的 87 项需求，共 19 批、75 张实施单。施工前先查母工单下的验收标准、前置关系与当前状态。下方原计划保留编号，方便回查每项最初要解决的问题。
 

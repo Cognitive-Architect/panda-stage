@@ -8,7 +8,7 @@ import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind, type TrialPublicationPreview, type TrialPartSelection } from '../../../shared/resource-library-api';
+import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind, type ResourcePackagePreview, type TrialPublicationPreview, type TrialPartSelection } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
@@ -27,7 +27,7 @@ type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; n
 const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
   !!a && !!b && a.libraryToken === b.libraryToken && a.entryId === b.entryId && a.versionId === b.versionId;
 
-type Catalog = { offline?: true; libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
+type Catalog = { offline?: true; resultsUnavailable?: true; libraryToken: string; directoryName: string; entries: ResourceLibraryEntry[] };
 
 const resourceNames: Record<ResourceLibraryResourceKind, string> = {
   character: '角色', image: '图片', audio: '声音', animation: 'Graphic / 动画', 'whole-shot': '完整镜头', composition: '可编辑合成',
@@ -81,6 +81,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [characterId, setCharacterId] = useState(snapshot.project.characters[0]?.id ?? '');
   const [resourceChoice, setResourceChoice] = useState('');
+  const [packagePreview, setPackagePreview] = useState<{ preview: ResourcePackagePreview; revision: number; libraryToken: string }>();
   const [typeFilter, setTypeFilter] = useState('');
   const [pendingReview, setPendingReview] = useState(false);
   const [trialOccurrence, setTrialOccurrence] = useState('');
@@ -155,6 +156,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       ['action-recipe', project.actionRecipes], ['universal-motion', project.universalMotions],
     ] as const).flatMap(([kind, rows]) => (rows ?? []).map(({ id, name }) => ({ id, name, kind }))),
   ];
+  const chosenResource = typedSources.find(item => `${item.kind}:${item.id}` === resourceChoice);
   const query = search.normalize('NFKC').trim().toLowerCase();
   const entries = catalog?.entries.filter(item =>
     (!typeFilter || item.kind === typeFilter) && (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
@@ -208,6 +210,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
     setError('');
     try {
       const request = build();
+      if (request.kind === 'resource-preview') setPackagePreview(undefined);
       const generation = purgeGeneration.current;
       const target = request.kind === 'purge-plan' ? purgeSelection.current : undefined;
       if (request.kind === 'purge-plan' && (!target || request.libraryToken !== target.libraryToken ||
@@ -222,6 +225,12 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         setVersionId('');
         setCategory('');
         setTag('');
+      }
+      if (response.status === 'resource-preview' && request.kind === 'resource-preview') {
+        const latest = editorProjectStore.getSnapshot();
+        if (latest?.revision === request.scope.baseRevision && liveCatalog.current?.libraryToken === request.libraryToken &&
+            response.resourcePreview.resource.id === request.resource.id && response.resourcePreview.resource.kind === request.resource.kind)
+          setPackagePreview({ preview: response.resourcePreview, revision: latest.revision, libraryToken: request.libraryToken });
       }
       if (response.status === 'trial-preview' && request.kind === 'trial-preview') {
         const latest = editorProjectStore.getSnapshot();
@@ -337,6 +346,25 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         resource: { kind: current.kind, id: current.id }, category: resourceNames[current.kind], requestId };
     });
   };
+
+  function packageDetails(resource: { kind: ResourceLibraryResourceKind; id: string }) {
+    if (!catalog || !resource.id || !isCurrent()) return null;
+    const report = packagePreview?.revision === snapshot.revision && packagePreview.libraryToken === catalog.libraryToken &&
+      packagePreview.preview.resource.id === resource.id && packagePreview.preview.resource.kind === resource.kind ? packagePreview.preview : undefined;
+    const inspect = (offset = 0) => void operate(() => ({ kind: 'resource-preview', libraryToken: catalog.libraryToken, scope: scope(), resource: { kind: resource.kind, id: resource.id }, offset }));
+    return <section aria-label="单类资源包范围">
+      <Button type="button" variant="secondary" disabled={busy || snapshot.dirty} onClick={() => inspect()}>核对资源包内容与授权</Button>
+      {report && <details open>
+        <summary>{report.name} · {report.total} 项素材依赖</summary>
+        <p>来源工程：{report.sourceName} · 工程描述约 {report.metadataBytes} 字节 · 本次可查原件 {report.availableAssetBytes} 字节</p>
+        <p>缺件 {report.missing} · 待核对 {report.unverified} · 已记录限制转交 {report.restricted}。文件大小不是字节内容验证。</p>
+        <ul>{report.assets.map(row => <li key={row.assetId}>{row.name} · {row.relativePath} · {row.availability === 'available' ? row.bytes + ' 字节' : row.availability === 'missing' ? '缺件' : '原件待核对'} · {row.distribution === 'restricted' ? '限制转交' : row.distribution === 'allowed' ? '来源已记允许转交，接收端仍须另核' : '转交授权待核对'}</li>)}</ul>
+        {report.offset > 0 && <Button type="button" variant="secondary" disabled={busy} onClick={() => inspect(Math.max(0, report.offset - 48))}>上一批资源依赖</Button>}
+        {report.offset + report.assets.length < report.total && <Button type="button" variant="secondary" disabled={busy} onClick={() => inspect(report.offset + 48)}>下一批资源依赖</Button>}
+      </details>}
+      <small>仅所选可编辑资源及正式依赖，不附可重建缓存、私人许可理由或项目授权；接收方需另行核对使用权，不是完整迁移包。</small>
+    </section>;
+  }
 
   async function compareOldShotArtwork(row: OldShotImpactRow, part: OldShotImpactRow['parts'][number]) {
     const report = impact && occurrenceReport;
@@ -503,7 +531,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
               <span> {resourceNames[item.kind]}{item.category && item.category !== resourceNames[item.kind] ? ` · ${item.category}` : ''}</span>
             </li>)}
           </ul>
-          {entries.length === 0 && <p>没有匹配的资源。</p>}
+          {catalog.resultsUnavailable ? <p role="alert">制作成果位置不可用；原件查找不受影响。请在选集的备份与迁移中核对位置。</p>
+            : entries.length === 0 && <p>没有匹配的资源。</p>}
           {entry && <div className="animation-curve-fields">
             <label>版本<select value={activeVersion?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
               {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版{version.review && ({ pending: ' · 待认可', approved: ' · 已认可', rejected: ' · 未采用' })[version.review]}</option>)}
@@ -590,6 +619,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
               </>}
               <label><input type="checkbox" disabled={!!trialOccurrence} checked={pendingReview || !!trialOccurrence} onChange={event => setPendingReview(event.target.checked)} />
                 发布为待认可角色版本</label>
+              {!trialOccurrence && packageDetails({ kind: 'character', id: characterId })}
               <Button type="submit" disabled={busy || !characterId || snapshot.dirty || (!!trialOccurrence && !proofReady)}>发布新版本</Button>
               {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
             </form>
@@ -603,6 +633,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
                   {resourceNames[item.kind]} · {item.name}
                 </option>)}
               </select></label>
+              {chosenResource && packageDetails(chosenResource)}
               <Button type="submit" disabled={busy || !resourceChoice || snapshot.dirty}>发布所选资源</Button>
             </form>
           </details>}

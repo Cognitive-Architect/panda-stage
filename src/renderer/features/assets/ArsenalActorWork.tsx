@@ -49,6 +49,10 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
     {pending && <span role="status">核对已保存作品中</span>}
     {!busy && report && <>
       <p>{report.projectName}</p>
+      {report.handoffs?.map((link,i) => <details key={i}><summary>接收时的记录 · {link.name}</summary>
+        <ul>{link.details.map((item,j) => <li key={j}>{item}</li>)}</ul>
+        {link.packet && <label>在表演笔记中复核交接清单<textarea readOnly value={JSON.stringify(link.packet)}/></label>}
+      </details>)}
       {!report.supportsBinding && <p>此展开素材暂不能固定完整版本，请选用 FLA 原件；旧映射只供复查。</p>}
       {report.mapping ? <>
         <p>{report.mapping.role?.name ?? '原已保存角色缺失'} · {report.mapping.status === 'current' ? '当前映射'

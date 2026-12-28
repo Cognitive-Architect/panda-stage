@@ -1,6 +1,6 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryFrameClocks, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
+import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryFrameClocks, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, sealedPerformanceRange, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -563,6 +563,23 @@ export class ExportQueue {
       const [first, second] = await Promise.all([digest(a.outputPath), digest(b.outputPath)]);
       return first === second && await current(a) && await current(b);
     } catch { return false; }
+  }
+
+  async performanceDeliveryEvidence(jobId: string, root: string, project: unknown,
+    range: { shotId: string; startMs: number; endMs: number }) {
+    await this.pending;
+    const item = find(this.index, jobId);
+    if (!item || item.state !== 'completed' || !item.sourceIdentity || !item.media || !this.store.readDeliveryProvenance) return undefined;
+    const archive = await this.store.readDeliveryProvenance(jobId).catch(() => undefined);
+    if (!archive || archive.projectRoot !== root || archive.projectId !== item.projectId ||
+        archive.revision !== item.revision || archive.capturedAt !== item.capturedAt) return undefined;
+    const proof = sealedPerformanceRange(archive, project, range, item.media.frames);
+    if (!proof) return undefined;
+    const observed = await readDeliveryIdentity(item.outputPath).catch(() => null);
+    const current = find(this.index, jobId);
+    if (!sameTargetIdentity(item.sourceIdentity, observed) || current?.state !== 'completed' ||
+        !sameTargetIdentity(item.sourceIdentity, current.sourceIdentity ?? null)) return undefined;
+    return proof;
   }
 
   async provenance({ jobId, timeMs, reviewPoints, reviewRanges, includeStoredReviewRanges, expectedReviewRangeVersion, reviewRangePatch, reviewRangeOffset, inheritReviewFromJobId }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
