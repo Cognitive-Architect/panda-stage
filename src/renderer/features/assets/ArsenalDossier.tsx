@@ -4,9 +4,9 @@ import { Button } from '../../ui';
 
 type Report = Extract<FlaLibraryResult, { kind: 'material-dossier' }>;
 type Uses = Extract<FlaLibraryResult, { kind: 'material-related' }>['items'];
-import { categoryNames, names } from '../../../shared/arsenal-dossier-labels';
+import { categoryNames, names, orientations } from '../../../shared/arsenal-dossier-labels';
 export { categoryNames, names };
-const orientations = { front: '正面', back: '背面', left: '朝左', right: '朝右', other: '其他' };
+
 const fileOf = ({ relativePath, sourceVersion, archiveEntry }: ArsenalMaterialFile) =>
   ({ relativePath, sourceVersion, ...(archiveEntry ? { archiveEntry } : {}) });
 const describe = (record: NonNullable<Report['fields'][number]['current']>) =>

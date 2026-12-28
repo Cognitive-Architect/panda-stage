@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { createVerifiedSavedProject } from '../../src/main/ipc/arsenal-related-use';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { sealPortableProject } from '../../src/main/services/portable-project-seal';
@@ -56,8 +57,11 @@ it('reviews and transfers selected originals, trial, corrected actor and project
       new AbortController().signal)).toBe(true);
     await sourceShelf.run(sourceLibrary,{type:'material-dossier-record',anchor:{relativePath:anchor.relativePath,sourceVersion:anchor.sourceVersion},
       category:'action',entry:{field:'usage',value:'走夜路'},basis:'observed',note:'内部原因'},'director');
+    expect(await sourceShelf.recordActorTrial(sourceLibrary,{ ...anchor,libraryItemName:'另一演员',sourcePath,sourceDigest:digest('synthetic original not handed over') },
+      {jobId:randomUUID(),previewId:randomUUID(),sequenceId:randomUUID(),range:{startFrameIndex:0,endFrameIndex:1},outcome:'rendered',fps:24},
+      new AbortController().signal)).toBe(true);
     const choices=await sourceShelf.bundle({op:'list',library:sourceLibrary});
-    expect(choices.choices).toHaveLength(3);
+    expect(choices.choices).toHaveLength(4);
     const pack={op:'pack' as const,library:sourceLibrary,destination:sender,projects:[{packagePath,sha256:seal.sha256}],
       links:[{choice:choices.choices.find(row=>row.label.includes('过客'))!.id,project:seal.sha256,actor:IDS.character}],
       selections:choices.choices.map(row=>row.id)};
@@ -99,6 +103,9 @@ it('reviews and transfers selected originals, trial, corrected actor and project
       anchor:{relativePath:'夜戏.fla',sourceVersion:movedVersion}},'director'))
       .toMatchObject({fields:expect.arrayContaining([expect.objectContaining({current:expect.objectContaining({entry:{field:'usage',value:'走夜路'}})})])});
     expect(targetShelf.canOperate(path.join(library,'夜戏.fla'),4,randomUUID())).toBe(false);
+    await targetShelf.setAgentAccess(library,{level:5});
+    await restore();
+    expect(targetShelf.canOperate(path.join(library,'夜戏.fla'),4,randomUUID())).toBe(true);
     await targetShelf.setAgentAccess(library,{level:1});
     const list=await targetShelf.run(library,{type:'list'},'director');
     if(list.kind!=='shelf')throw Error('Missing card');
@@ -112,6 +119,17 @@ it('reviews and transfers selected originals, trial, corrected actor and project
     const received=await projects.receivePortableCopy({packagePath:preview.projects[0]!.packagePath,
       sha256:seal.sha256,parentDirectory:recipient,projectName:'续作'});
     expect((await projects.openReadOnly(received.projectRoot)).project.arsenalNotes).toHaveLength(1);
+    targetShelf.close();
+    const reopened=(await projects.openReadOnly(received.projectRoot)).project;
+    const verify=createVerifiedSavedProject(projects,()=>({project:reopened,revision:0,openInstanceId:1,dirty:false}));
+    const next=createArsenalShelf(targetProfile,undefined,undefined,verify);
+    try {
+      const scope={projectRoot:received.projectRoot,projectId:reopened.id,openInstanceId:1,revision:0};
+      const work=await next.run(library,{type:'actor-work',anchor:{...anchor,sourceVersion:movedVersion},scope},'director');
+      if(work.kind!=='actor-work') throw Error('Expected project handoff');
+      expect(work.handoffs).toEqual(preview.links);
+      expect(work.handoffs![0]!.details.join()).not.toContain('另一演员');
+    }finally{ next.close(); }
     await rm(path.join(library,'夜戏.fla'));
     expect((await targetShelf.bundle(open)).missing).toEqual(['夜戏.fla']);
   } finally {sourceShelf.close();targetShelf.close();await rm(folder,{recursive:true,force:true});}

@@ -8,7 +8,7 @@ import { BundleLinks, type BundleAction, type BundleSummary } from '../../shared
 import { canonicalPortableProjectRoot, readPortableFile, readVerifiedSeal } from '../services/portable-project-seal';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { pinDestination } from './arsenal-shelf-transfer';
-import { categoryNames, names } from '../../shared/arsenal-dossier-labels';
+import { categoryNames, names, orientations } from '../../shared/arsenal-dossier-labels';
 import { bundleShelfBytes, readBundleShelf } from './arsenal-shelf-backup';
 import { collectShelfKnowledge, dossierGroups, redactDossier, completeDossierChain, portableRelative, type PortableKnowledge } from './arsenal-shelf-knowledge';
 import { savedShelf, ShelfNotice, type ShelfRecord } from './arsenal-shelf-records';
@@ -37,12 +37,12 @@ function selections(items: ShelfRecord[], records: PortableKnowledge[]) {
     if (chain.length > 64 || !completeDossierChain(chain)) continue;
     const knowledge = chain.map(redactDossier);
     result.push({ choice: { id: pin(knowledge), source: first.source.relativePath,
-      label: categoryNames[first.category] + ' · ' + names[first.record.entry.field] + ' · ' + knowledge.map(row => row.record.entry.value).join(' → ') },
+      label: categoryNames[first.category] + ' · ' + names[first.record.entry.field] + ' · ' + knowledge.map(({record:{entry}}) => entry.field === 'orientation' ? orientations[entry.value as keyof typeof orientations] : entry.value).join(' → ') },
       hash: first.source.archiveEntry ? undefined : first.sourceDigest, knowledge });
   }
   for (const row of records) if (row.kind === 'trials') {
     const trial = { ...row, record: { ...row.record, feedback: [] } };
-    result.push({ choice: { id: pin(trial), source: trial.record.source.relativePath,
+    result.push({ choice: { id: pin(trial), actorItem: trial.record.source.libraryItemName, source: trial.record.source.relativePath,
       label: '试演 · ' + trial.record.source.libraryItemName + ' · ' + ({ rendered: '已试演', 'preview-failed': '预览失败', 'render-failed': '绘制失败' })[trial.record.outcome] + ' · ' + new Date(trial.record.recordedAt).toLocaleString('zh-CN') },
       hash: trial.record.source.archiveEntry ? undefined : trial.record.sourceDigest, knowledge: [trial] });
   }
@@ -55,8 +55,8 @@ function selections(items: ShelfRecord[], records: PortableKnowledge[]) {
       ({ before: entry.before, after: entry.after, source: entry.source, at: entry.at, frameIndex: entry.frameIndex,
         sourceSha256: entry.sourceSha256, candidate: entry.candidate })) };
     const changes = history?.entries.map(entry => (entry.before ?? '未命名') + ' → ' + (entry.after ?? '未命名')).join(' / ');
-    result.push({ choice: { id: pin([card, history, item.digest]), source: relativePath,
-      label: ['选集', libraryItemName, actor, '帧 ' + frameIndex, changes].filter(Boolean).join(' · ') },
+    result.push({ choice: { id: pin([card, history, item.digest]), actorItem: sourceTimelineIndex === undefined ? libraryItemName : undefined, source: relativePath,
+      label: ['选集', libraryItemName, actor, '第 ' + (frameIndex + 1) + ' 帧', changes].filter(Boolean).join(' · ') },
       hash: candidate.archiveEntry ? undefined : item.digest, card: { ...item, card, history } });
   }
   return result;
@@ -96,10 +96,13 @@ function linkedPerformances(links: z.infer<typeof BundleLinks>, works: Awaited<R
     const work = works.find(row => row.summary.sha256 === project);
     const character = work?.project.characters.find(row => row.id === actor);
     const anchor = rows.find(row => row.choice.id === choice);
-    if (!work || !character || !anchor) throw stale();
+    if (!work || !character || !anchor?.choice.actorItem) throw stale();
     const shots = work.project.shots.filter(shot => shot.layers.some(layer =>
       layer.source.kind === 'character' && layer.source.characterId === actor));
-    const details = rows.filter(row => row.choice.source === anchor.choice.source).map(row => row.choice.label);
+    const details = rows.filter(row => row.choice.source === anchor.choice.source &&
+      row.choice.actorItem === anchor.choice.actorItem && row.hash === anchor.hash).map(row => row.choice.label);
+    for (const row of rows) if (row.choice.source === anchor.choice.source && row.hash === anchor.hash &&
+      row.knowledge?.[0]?.kind === 'dossiers') details.push('原件档案 · ' + row.choice.label);
     for (const note of work.project.arsenalNotes ?? []) {
       const shot = shots.find(row => row.id === note.version.shotId);
       if (shot && (!note.layerId || shot.layers.some(layer => layer.id === note.layerId &&
@@ -116,7 +119,7 @@ function linkedPerformances(links: z.infer<typeof BundleLinks>, works: Awaited<R
             event.startMs === ref.startMs && event.endMs === ref.endMs)) throw new ShelfNotice('表演引用和选定演员或封存版本不符。');
       details.push(shot.name + ' · ' + action.name + ' · ' + ref.startMs + '–' + ref.endMs + ' ms · 需在本机复核授权');
     }
-    return { name: work.project.name + ' · ' + character.name + ' · ' + anchor.choice.source, details, packet };
+    return { name: work.project.name + ' · ' + character.name + ' · ' + anchor.choice.source + ' / ' + anchor.choice.actorItem, details, packet };
   });
 }
 
@@ -230,7 +233,10 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
       checked.reduce((n,row) => n + (row.knowledge?.length ?? 0),0) !== payload.knowledge.length ||
       payload.knowledge.some(row => row.kind === 'trials' ? row.record.feedback.length :
         row.kind !== 'dossiers' || row.record.note !== redactDossier(row).record.note) ||
-      payload.items.some(row => row.card.note || row.card.tags.length || row.card.approved || row.history?.entries.some(entry => entry.reason)))
+      payload.items.some((row,i) => {
+        const approved = checked[checked.length - payload.items.length + i]?.card;
+        return !approved || pin([row.card,row.history]) !== pin([approved.card,approved.history]);
+      }))
     throw stale();
   result.links = linkedPerformances(list.links, works, checked);
   result.choices = checked.map(row => row.choice);
@@ -242,16 +248,27 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
   if (!result.missing.length) result.preview = pin([directory, action.digest, reviewed]);
   check();
   if (action.confirm && action.confirm.preview !== result.preview) throw stale();
-  if (action.confirm) restrictNewLibrary(library);
+  if (action.confirm && !db.prepare('SELECT 1 FROM arsenal_receipts WHERE root=? AND digest=?').get(library, action.digest))
+    restrictNewLibrary(library);
   const report = action.confirm ? await transfer(library, { ...request, apply: true,
     expectedSourceVersion: reviewed.sourceVersion, expectedDestinationVersion: reviewed.destinationVersion }) : reviewed;
   const knowledge = report.knowledge;
-  const newCards = Math.max(0, report.total - report.existing - report.conflicts - report.damaged);
+  const newCards = report.matched + report.detached;
   const newRecords = knowledge ? Math.max(0, knowledge.actorHistory + knowledge.trials + (knowledge.dossiers ?? 0) -
     knowledge.conflicts - knowledge.existing - knowledge.pending - knowledge.damaged) : 0;
   result.restoration = { added: action.confirm ? report.added + (knowledge?.added ?? 0) : newCards + newRecords,
     existing: report.existing + (report.knowledge?.existing ?? 0),
     conflicts: report.conflicts + (report.knowledge?.conflicts ?? 0),
     pending: (knowledge?.damaged ?? 0) + report.damaged + report.unverified + report.missing + report.changed + (report.knowledge?.pending ?? 0) };
+  if (action.confirm) {
+    check();
+    const save = db.prepare('INSERT OR IGNORE INTO arsenal_received_roles(root,source_key,source_digest,seal,character,summary) VALUES(?,?,?,?,?,?)');
+    for (const [index, link] of list.links.entries()) {
+      const row = checked.find(item => item.choice.id === link.choice)!;
+      const key = JSON.stringify([row.choice.source, null, row.choice.actorItem]);
+      save.run(library, key, row.hash!, link.project, link.actor, JSON.stringify(result.links[index]));
+    }
+    db.prepare('INSERT OR IGNORE INTO arsenal_receipts(root,digest) VALUES(?,?)').run(library, action.digest);
+  }
   return result;
 }

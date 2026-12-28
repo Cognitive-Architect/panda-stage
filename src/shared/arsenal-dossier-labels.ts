@@ -1,4 +1,5 @@
 import type { ArsenalDossierCategory, ArsenalDossierField } from './fla-library-api';
+export const orientations = { front: '正面', back: '背面', left: '朝左', right: '朝右', other: '其他' };
 export const categoryNames: Record<ArsenalDossierCategory, string> = {
   scene: '场景', building: '建筑', prop: '道具', mount: '坐骑', effect: '特效', audio: '音效', action: '动作',
 };

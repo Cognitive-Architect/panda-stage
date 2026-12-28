@@ -171,6 +171,14 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           project_id TEXT NOT NULL, character_id TEXT NOT NULL, source_version TEXT NOT NULL, source_digest TEXT NOT NULL,
           UNIQUE(root,source_key,project_root,project_id)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS arsenal_receipts (
+          root TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(root,digest)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS arsenal_received_roles (
+          root TEXT NOT NULL, source_key TEXT NOT NULL, source_digest TEXT NOT NULL,
+          seal TEXT NOT NULL, character TEXT NOT NULL, summary TEXT NOT NULL,
+          PRIMARY KEY(root,source_key,source_digest,seal,character)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS actor_trials (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, source_key TEXT NOT NULL, record TEXT NOT NULL
         ) STRICT;
@@ -336,7 +344,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       return runArsenalCollections(db, directory, action, file => source === 'director' || (mayPreview(file) && access.canOperateLexical(file, 2)));
     if (action.type === 'actor-work' || action.type === 'actor-work-bind' || action.type === 'actor-work-detach')
       return runActorWork(db, directory, action, file => source === 'director' ||
-        (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select);
+        (access.canOperateLexical(file, 4, action.scope.projectId) && mayPreview(file)), verifyProject, select, source === 'director');
     if (action.type === 'actor-trials' || action.type === 'actor-trial-feedback') return runActorTrials(db, directory, action, source,
       file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||

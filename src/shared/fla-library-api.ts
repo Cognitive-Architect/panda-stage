@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { BundleLinkSummary } from './arsenal-bundle';
 import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './library-image-sequence-api';
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
 import { FlaFrameIntervalSchema, FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
@@ -299,6 +300,7 @@ const ActorWorkRole = z.strictObject({ id: z.uuid(), name: z.string(), voiceCoun
   id: z.uuid(), name: z.string(),
 })).max(24) });
 const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
+  handoffs: z.array(BundleLinkSummary).optional(),
   roles: z.array(ActorWorkRole).max(48), next: z.int().nonnegative().nullable(),
   mapping: z.strictObject({ id: z.uuid(), characterId: z.uuid(), role: ActorWorkRole.optional(), sourceVersion: FileIdentity.sourceVersion, sourceDigest: z.hash('sha256'),
     status: z.enum(['current','needs-recheck','missing-role']) }).optional(),

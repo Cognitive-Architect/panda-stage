@@ -81,7 +81,7 @@ export function ArsenalBundlePanel({ run, seed, receive }: {
         <ul>{project.contents.map((name,j) => <li key={j}>{name}</li>)}</ul>
         {opening && <Button onClick={() => receive(project)}>转到工程接收</Button>}</details>)}
       <ul>{summary.choices.map(row => <li key={row.id}>{row.source} · {row.label}
-        {!opening && !completed && summary.projects.length > 0 && <select value="" aria-label={'关联演员 ' + row.label} onChange={e => {
+        {!opening && !completed && row.actorItem && summary.projects.length > 0 && <select value="" aria-label={'关联演员 ' + row.label} onChange={e => {
           if (!e.target.value) return;
           const [project,actor] = e.target.value.split(':');
           if (project && actor) { reset(); setLinks([...links, {choice:row.id, project, actor, packet:''}]); }
