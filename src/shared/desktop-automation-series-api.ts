@@ -127,6 +127,8 @@ export type SeriesHabitScope = z.infer<typeof SeriesHabitScopeSchema>;
 const recommendationScope = z.discriminatedUnion('kind', [
   SeriesHabitScopeSchema,
   z.strictObject({ kind: z.literal('series') }), z.strictObject({ kind: z.literal('work'), episodeId: id }),
+  // A recipient may borrow an exact action without receiving its review or scene context.
+  z.strictObject({ kind: z.literal('work-motion'), episodeId: id }),
   z.strictObject({ kind: z.literal('style'), label }),
 ]);
 const reviewHash = z.string().regex(/^[0-9a-f]{64}$/u);
@@ -207,7 +209,7 @@ export const SeriesResourceSchema = z.strictObject({
   status: z.enum(['unused-candidate', 'used', 'director-approved']), recordedBy: label,
   suitability: z.string().trim().max(512), scope: label.optional(),
   sourcePin: sourcePin.optional(), actualUses: z.array(savedUse).max(64).optional(), approval: approval.optional(), scopedApprovals: z.array(approval).optional(), approvalHistory: z.array(approvalHistory).optional(),
-  selection: performanceRange.optional(), closeoutToken: reviewHash.optional(), recommendationExclusions: z.array(recommendationScope).max(32).optional(),
+  selection: performanceRange.optional(), closeoutToken: reviewHash.optional(), motionHandoffRestricted: z.literal(true).optional(), recommendationExclusions: z.array(recommendationScope).max(32).optional(),
 }).refine(item => item.status !== 'director-approved' || Boolean(item.scope), 'Director approval requires an explicit scope.');
 const suggestCloseout = z.strictObject({ ...base, action: z.literal('suggest-closeout'), episodeId: id });
 const decideCloseout = z.strictObject({ ...base, action: z.literal('decide-closeout'), episodeId: id,
@@ -226,6 +228,9 @@ const approve = z.strictObject({ ...base, action: z.literal('approve-resource'),
   'Only an explicitly endorsed example may retain its written method.')
   .refine(item => item.approval.scope.kind !== 'habit' || Boolean(item.approval.performance && !item.approval.retainMethodText),
     'Habit requires an exact selected performance and cannot grant detached text access.')
+  .refine(item => item.approval.scope.kind !== 'work-motion' || Boolean(item.approval.performance?.usage === 'example' &&
+    !item.approval.retainMethodText && !item.expectedSceneContextHash),
+    'Only a reviewed example can grant recipient-only action access, without detached notes or scene access.')
   .refine(item => !(item.approval.retainCounterexampleEvidence || item.approval.allowCounterexampleBorrow) ||
     Boolean(item.approval.note && item.approval.performance?.usage === 'counterexample' &&
       (item.approval.scope.kind === 'series' || item.approval.scope.kind === 'work')), 'Counterexample evidence/borrowing requires explicit scoped authorization.')

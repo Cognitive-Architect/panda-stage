@@ -957,6 +957,9 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 跨设备可先在「表演场记 → 跨设备表演交接清单」整理选中已认可表演的版本和身份。Agent 用 series.continuity / prepare-performance-handoff，传 episodeId、resourceRecordIds 与 shareMetadata:true；只纳入本集仍可核验、允许本系列复用且身份唯一的动作。清单不含素材、路径、私有理由或凭据。接收方用 preview-performance-handoff 传 episodeId、packet，核对本系列已关联的原工程、原认可、版本和角色身份，分别返回缺原件、失效/未批准、身份冲突或可走正式借用。此步不会复制动作、覆盖默认或修改任何工程；素材与动作采用仍用现有跨工程导入。
 
+**定向仅动作交接：** 导演在源作品的「表演场记 → 明确认可这段表演」选择另一部已关联接收作品；Agent 用 `approve-resource` 的 `approval.scope:{kind:"work-motion",episodeId}` 明确认可已评审的正例。这里不授权整镜回看、私人理由留存或普通查找/推荐/借用凭证；源端私人场记只能在当前源工程的可信导演界面读回，CLI 填写源分集号或省略分集号并不授予查看权限，清理历史也不授予原始资料许可。现有 `work` 是独立的完整作品认可，不会自动转换成仅动作认可；需要撤回完整认可时仍按原范围明确撤回。两端均有该接收范围的认可时，源端以 `prepare-performance-handoff` 的 `recipientEpisodeId` 整理引用，接收端独立核对并通过正式仅动作映射采用；不附理由、剧情说明、原件或保密名称。其他作品不能接收，撤回 `work-motion` 范围后既有清单和已准备未采用的借用失效；已经正式采用的动作不被静默回滚。
+
+
 `series.template` 用 `preview` 核对保留内容、依赖和待绑定槽位，用 `save` 写入新的带版本模板文件夹；不会写回试播集。同一系列各版本沿用 `seriesId` / `templateId`，每次新版本使用新的 `versionId`。`inspect` 列出模板来源、版本和该版本的槽位选项。先用 `episode.preview` 检查绑定，再用 `episode.create` 创建独立工程。制作顺序独立于剧情起止；分集保存剧情依据、上集身份及跟随／冻结／独立使用策略。旧项目和无版本旧模板沿用原流程。
 
 ### 批量分集生产

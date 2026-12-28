@@ -4556,6 +4556,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
   const { ProjectResourceImportSelectionSchema } = await import('../../src/shared/project-resource-import-api');
   const original = await createSourceFixture(await makeTempDir('panda-handoff-original-'));
   const receiving = await createSourceFixture(await makeTempDir('panda-handoff-receiver-'));
+  const third = await createSourceFixture(await makeTempDir('panda-handoff-other-receiver-'));
   phase('initialize');
   const projects = new ProjectService(), actor = original.sourceProject.characters[0]!, receiver = receiving.sourceProject.characters[0]!;
   if (actor.mode !== 'adaptive-parts' || receiver.mode !== 'adaptive-parts') throw Error('fixture actors');
@@ -4580,7 +4581,10 @@ it('imports only a verified handoff item through two isolated continuity stores,
   const targetRoot = await realpath(receiving.sourceRoot), readLive = (root: string) => root === targetRoot ? live : null;
   const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readLive });
   const senderData = await makeTempDir('panda-handoff-sender-data-'), receiverData = await makeTempDir('panda-handoff-receiver-data-');
-  const sender = createDesktopAutomationSeries({ userData: senderData, projectService: projects });
+  const sourceRoot = await realpath(original.sourceRoot);
+  const sourceLive = { project: sourceProject, revision: 0, openInstanceId: 11, dirty: false };
+  const sender = createDesktopAutomationSeries({ userData: senderData, projectService: projects,
+    readLiveOpeningSnapshot: root => root === sourceRoot ? sourceLive : null });
   const receiverApp = () => createDesktopAutomationSeries({ userData: receiverData, projectService: projects,
     readLiveOpeningSnapshot: readLive, selectFlashback: (...args) => importer.selectSourceProject(...args) });
   const receiverSeries = receiverApp();
@@ -4594,6 +4598,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
   const register = async (app: typeof sender, permitted: boolean) => {
     for (const [id, root, projectId, order] of [
       ['old', original.sourceRoot, sourceProject.id, 1], ['new', targetRoot, live.project.id, 2],
+      ['third', third.sourceRoot, third.sourceProject.id, 3],
     ] as const) await call(app, { action: 'link-episode', episode: { episodeId: id, projectRoot: root, projectId, label: id,
       productionOrder: order, story: { start: order * 1000, end: order * 1000 + 500 } } });
     await call(app, { action: 'bind', binding: { episodeId: 'old', identityId: 'actor', objectId: actor.id, label: '角色', kind: 'character' } });
@@ -4623,17 +4628,22 @@ it('imports only a verified handoff item through two isolated continuity stores,
   phase('independent-store-verification');
   // A different record of the same Actor/range is approved for this exact
   // receiving work only. A series-wide packet cannot substitute that permission.
-  const workRecord = async (service: typeof sender, grant: boolean) => {
+  const workRecord = async (service: typeof sender, grant: boolean, kind: 'work-motion' | 'work' = 'work-motion') => {
     await call(service, { action: 'save-resource', resource: { id: 'private-stride', episodeId: 'old', resourceId: actionId,
-      kind: 'character-action', status: 'unused-candidate', recordedBy: '私人批注', suitability: '保密剧情', selection: range } });
+      kind: 'character-action', status: 'unused-candidate', recordedBy: '私人批注', suitability: '保密剧情', selection: { ...range, comparisonId: '私密对照标签' } } });
     if (grant) {
       const reviewed = await call(service, { action: 'review-performance', resourceRecordId: 'private-stride' });
       await call(service, { action: 'approve-resource', resourceRecordId: 'private-stride', expectedDefinitionHash: reviewed.definitionHash as string,
-        expectedPerformanceHash: reviewed.performanceHash as string, approval: { director: '私人姓名', scope: { kind: 'work', episodeId: 'new' },
+        expectedPerformanceHash: reviewed.performanceHash as string, approval: { director: '私人姓名', scope: { kind, episodeId: 'new' },
           note: '隐藏剧情秘密', performance: { ...range, usage: 'example', conditions: '私人意见', reasonAuthor: '私人作者' } } });
     }
   };
-  await workRecord(sender, true); await workRecord(receiverSeries, false);
+  await workRecord(sender, true, 'work'); await workRecord(receiverSeries, false);
+  const onlyActionPacket = { action: 'prepare-performance-handoff' as const, episodeId: 'old', recipientEpisodeId: 'new',
+    resourceRecordIds: ['private-stride'], shareMetadata: true as const };
+  // Broad work access is not an independently opted-in action-only grant.
+  expect(await call(sender, onlyActionPacket)).toMatchObject({ packet: null, blocked: ['private-stride'] });
+  await workRecord(sender, true);
   expect(await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['private-stride'], shareMetadata: true }))
     .toMatchObject({ packet: null, blocked: ['private-stride'] });
   const workManifest = await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old',
@@ -4642,12 +4652,55 @@ it('imports only a verified handoff item through two isolated continuity stores,
   expect(workPacket.performances[0]!.recipientRef).toMatch(/^[0-9a-f]{64}$/);
   const workCheck = { action: 'preview-performance-handoff' as const, episodeId: 'new', packet: workPacket };
   expect(await call(receiverSeries, workCheck)).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
+  await workRecord(receiverSeries, true, 'work');
+  expect(await call(receiverSeries, workCheck)).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
   await workRecord(receiverSeries, true);
+  // The separate full approval still works, then withdrawing it leaves only
+  // the directed action permission, not the previously disclosed review.
+  expect(await call(receiverSeries, { action: 'search-performances', episodeId: 'new', terms: ['隐藏剧情秘密'] }))
+    .toMatchObject({ rows: [expect.objectContaining({ resourceRecordId: 'private-stride' })] });
+  await call(receiverSeries, { action: 'withdraw-approval', resourceRecordId: 'private-stride',
+    approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+  const ordinarySearch = await call(receiverSeries, { action: 'search-performances', episodeId: 'new', terms: ['角色'] });
+  expect(ordinarySearch.rows).not.toEqual(expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'private-stride' })]));
+  const ordinaryRecommendation = await call(receiverSeries, { action: 'query', episodeId: 'new', recommendResources: true, resourceRecordId: 'private-stride' });
+  expect(ordinaryRecommendation.recommendations).not.toEqual(expect.arrayContaining([expect.objectContaining({ resourceRecordId: 'private-stride' })]));
+  expect(ordinaryRecommendation.resources).toEqual([]);
+  // A known exact record ID and claimed ownership are not permission to
+  // publish the private source's review through a generic CLI record query.
+  for (const episodeId of [undefined, 'old']) {
+    const hidden = await call(receiverSeries, { action: 'query', episodeId, resourceRecordId: 'private-stride' });
+    expect(hidden.resources).toEqual([]);
+    for (const secret of ['保密动作标题', '私人批注', '保密剧情', '私人姓名', '隐藏剧情秘密', '私人意见', '私人作者'])
+      expect(JSON.stringify(hidden)).not.toContain(secret);
+  }
+  expect(await receiverSeries({ name: 'series.continuity', seriesId: 'handoff', action: 'query', episodeId: 'old',
+    resourceRecordId: 'private-stride', recommendResources: true },
+    { episodeId: 'old', projectRoot: targetRoot, projectId: live.project.id, revision: live.revision, openInstanceId: live.openInstanceId }))
+    .toMatchObject({ ok: false });
+  const restrictedReview = await call(receiverSeries, { action: 'review-performance', resourceRecordId: 'private-stride' });
+  expect(restrictedReview.selection).toEqual(range);
+  expect(JSON.stringify(restrictedReview)).not.toContain('私密对照标签');
+  expect(await sender({ name: 'series.continuity', seriesId: 'handoff', action: 'review-performance', resourceRecordId: 'private-stride' },
+    { episodeId: 'old', projectRoot: sourceRoot, projectId: sourceProject.id, revision: 0, openInstanceId: 11 }))
+    .toMatchObject({ ok: true, data: { selection: { ...range, comparisonId: '私密对照标签' } } });
+  expect(await sender({ name: 'series.continuity', seriesId: 'handoff', action: 'query', episodeId: 'old',
+    resourceRecordId: 'private-stride', recommendResources: true },
+    { episodeId: 'old', projectRoot: sourceRoot, projectId: sourceProject.id, revision: 0, openInstanceId: 11 }))
+    .toMatchObject({ ok: true, data: { resources: [{ id: 'private-stride',
+      scopedApprovals: expect.arrayContaining([expect.objectContaining({ note: '隐藏剧情秘密',
+        scope: { kind: 'work-motion', episodeId: 'new' } })]) }] } });
+  const ordinaryLocate = await call(receiverSeries, { action: 'locate-resource', resourceRecordId: 'private-stride',
+    target: { episodeId: 'new', characterId: receiver.id } });
+  expect(ordinaryLocate).toMatchObject({ evidenceStatus: 'not-approved' });
   const workPreview = await call(receiverSeries, workCheck);
   expect(workPreview).toMatchObject({ rows: [{ status: 'mapping-ready', editableAction: true }] });
   for (const secret of ['私人批注', '保密剧情', '私人姓名', '隐藏剧情秘密', '私人意见', '私人作者', original.sourceRoot])
     expect(JSON.stringify([workPacket, workPreview])).not.toContain(secret);
   expect(await call(receiverSeries, { ...workCheck, episodeId: 'old' })).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
+  expect(await call(receiverSeries, { ...workCheck, episodeId: 'third' })).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
+  expect(await call(receiverSeries, { action: 'query', episodeId: 'third', recommendResources: true, resourceRecordId: 'private-stride' }))
+    .toMatchObject({ resources: [], recommendations: [expect.objectContaining({ resourceRecordId: 'stride' })] });
   const downgraded = { ...workPacket, performances: workPacket.performances.map(({ recipientRef, ...rest }) => { void recipientRef; return rest; }) };
   expect(await call(receiverSeries, { ...workCheck, packet: downgraded })).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });
   const row = (workPreview.rows as { borrowOccurrence: Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence']; characterId: string }[])[0]!;
@@ -4662,8 +4715,10 @@ it('imports only a verified handoff item through two isolated continuity stores,
     occurrence: row.borrowOccurrence, currentCharacterId: row.characterId })).toMatchObject({ ok: false });
   const pending = await call(receiverSeries, prepare);
   await call(receiverSeries, { action: 'withdraw-approval', resourceRecordId: 'private-stride',
-    approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+    approvalScope: { kind: 'work-motion', episodeId: 'new' }, performanceUsage: 'example' });
   expect(await receiverSeries({ name: 'series.continuity', seriesId: 'handoff', ...prepare })).toMatchObject({ ok: false });
+  expect(await call(receiverSeries, { action: 'query', episodeId: 'new', recommendResources: true, resourceRecordId: 'private-stride' }))
+    .toMatchObject({ resources: [], recommendations: [expect.objectContaining({ resourceRecordId: 'stride' })] });
   const pendingSelection = ProjectResourceImportSelectionSchema.parse(pending.selection);
   await expect(importer.importResources({ projectRoot: targetRoot, project: live.project, baseRevision: live.revision,
     openInstanceId: live.openInstanceId, sourceToken: pending.sourceToken as string,
@@ -4682,7 +4737,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
       // The initial import check completed; withdraw during the final
       // native authorize media await, rather than before the operation.
       await call(receiverSeries, { action: 'withdraw-approval', resourceRecordId: 'private-stride',
-        approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+        approvalScope: { kind: 'work-motion', episodeId: 'new' }, performanceUsage: 'example' });
     }
     return digest;
   });
@@ -4744,5 +4799,11 @@ it('imports only a verified handoff item through two isolated continuity stores,
   expect(legacyImport.importedActions).toMatchObject([{ characterId: receiver.id }]);
   expect(legacyImport.project.shots).toEqual(final.shots);
   expect(await readFile(path.join(original.sourceRoot, 'project.json'))).toEqual(sourceBytes);
+  await call(receiverSeries, { action: 'withdraw-approval', resourceRecordId: 'private-stride' });
+  const impact = await call(receiverSeries, { action: 'preview-performance-removal', resourceRecordId: 'private-stride' });
+  await call(receiverSeries, { action: 'clear-performance-history', resourceRecordId: 'private-stride',
+    expectedHistoryHash: impact.historyHash as string });
+  expect(await call(receiverSeries, { action: 'query', resourceRecordId: 'private-stride' })).toMatchObject({ resources: [] });
+  expect(await call(receiverSeries, { action: 'query', episodeId: 'new', resourceRecordId: 'private-stride' })).toMatchObject({ resources: [] });
   phase('reopen-edit-and-source-integrity');
 });

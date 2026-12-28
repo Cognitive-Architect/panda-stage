@@ -22,7 +22,8 @@ import { useConfirmDialog } from '../ui/ConfirmDialog';
 import { formatTimecode } from '../features/timeline/timeGeometry';
 import './performance-notes-dialog.css';
 
-type Selection = { seriesId: string; episodeId: string; label: string };
+type HandoffRecipient = { episodeId: string; label: string };
+type Selection = { seriesId: string; episodeId: string; label: string; handoffRecipients?: HandoffRecipient[] };
 type Habit = { key: string; status: string; candidates: Recommendation[]; yielded: { recommendation: Recommendation; reason: string }[] };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
 type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured';
@@ -81,12 +82,12 @@ type HandoffOccurrence = Extract<DesktopSeriesCommand, { action: 'prepare-flashb
 type HandoffRow = { reference: SeriesPerformanceHandoffRef; status: string; reasonCode?: string; reason?: string; reasonAuthor?: string; conditions?: string;
   characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string; reasonCode?: string }[] };
 
-function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, recipientIds, disabled }: {
-  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; recipientIds: string[]; disabled: boolean;
+function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, recipients, disabled }: {
+  editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; recipients: HandoffRecipient[]; disabled: boolean;
 }) {
   const [output, setOutput] = useState('');
   const [recipientId, setRecipientId] = useState('');
-  const recipientValid = !recipientId || recipientIds.includes(recipientId);
+  const recipientValid = !recipientId || recipients.some(row => row.episodeId === recipientId);
   const [incoming, setIncoming] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -156,7 +157,7 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, recipient
     <label>交接范围<select value={recipientId} disabled={disabled || busy} onChange={event => { setRecipientId(event.target.value); setOutput(''); }}>
       <option value="">系列已认可范围</option>
       {!recipientValid && <option value={recipientId} disabled>原作品认可已失效，请重新选择</option>}
-      {recipientIds.map(id => <option key={id} value={id}>仅作品 {id} 的已认可动作</option>)}
+      {recipients.map(row => <option key={row.episodeId} value={row.episodeId}>仅作品 {row.label} 的已认可动作</option>)}
     </select></label>
     {recipientId && <p>只向该作品交接动作引用；不提供理由、作者意见、剧情说明或原件。</p>}
     <Button variant="secondary" disabled={disabled || busy || !selectedId || !recipientValid} onClick={() => void request(false)}>整理选中片段的交接清单</Button>
@@ -251,7 +252,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [retainCounterexample, setRetainCounterexample] = useState(false);
   const [allowCounterexampleBorrow, setAllowCounterexampleBorrow] = useState(false);
   const [usage, setUsage] = useState<'example' | 'counterexample'>('example');
-  const [scope, setScope] = useState<'series' | 'work' | 'style' | 'habit'>('series');
+  const [scope, setScope] = useState<'series' | 'work' | 'style' | 'habit' | 'work-motion'>('series');
+  const [motionRecipient, setMotionRecipient] = useState('');
   const [habitKey, setHabitKey] = useState('');
   const [habitTarget, setHabitTarget] = useState<'shot'|'work'|'character'|'series'>('shot');
   const [habitIdentity, setHabitIdentity] = useState('');
@@ -304,6 +306,9 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const reviewCurrent = reviewed?.resourceRecordId === resourceRecordId && reviewed?.revision === revision;
   const editorScope: WorkbenchPerformanceScope = { projectRoot, projectId, revision, openInstanceId, episodeId };
   const styleTag = scope === 'style' ? style.trim() : '';
+  const handoffRecipients = link?.handoffRecipients ?? [];
+  const recipientLabels = new Map(handoffRecipients.map(row => [row.episodeId, row.label]));
+  const motionRecipientValid = usage === 'example' && handoffRecipients.some(row => row.episodeId === motionRecipient);
   const receivingStyleTag = receivingStyle.trim();
   const habitTimeValid = !!storyTime.trim() && Number.isSafeInteger(Number(storyTime)) && Number(storyTime) >= 0;
   const habitBindingContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, layerId, refresh]);
@@ -462,7 +467,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         setShareScene(false);
         setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
       }
-      if (operation === 'approve' && reviewed && reviewCurrent) {
+      if (operation === 'approve' && reviewed && reviewCurrent && (scope !== 'work-motion' || motionRecipientValid)) {
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
           expectedPerformanceHash: reviewed.performanceHash,
           ...(shareScene && (scope === 'series' || scope === 'work') && reviewed.sceneContextHash
@@ -472,9 +477,9 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
               ...(retainCounterexample && { retainCounterexampleEvidence: true as const }),
               ...(allowCounterexampleBorrow && { allowCounterexampleBorrow: true as const }),
             }),
-            ...(retainMethod && scope !== 'habit' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint')
+            ...(retainMethod && scope !== 'habit' && scope !== 'work-motion' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint')
               ? { retainMethodText: true as const } : {}),
-            scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : scope === 'style' ? { kind: 'style', label: styleTag } :
+            scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : scope === 'work-motion' ? { kind: 'work-motion', episodeId: motionRecipient } : scope === 'style' ? { kind: 'style', label: styleTag } :
               { kind: 'habit', key: habitKey.trim(), story: { start: Number(habitStart), end: Number(habitEnd) },
                 target: habitTarget === 'shot' ? { kind: 'shot', episodeId, shotId: shot.id } :
                   habitTarget === 'work' ? { kind: 'work', episodeId } : habitTarget === 'character' ?
@@ -534,7 +539,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       onDraftState={setDraftState} />
     {links?.length === 0 && <p>当前工程尚未关联系列。请先关联分集，再记录表演。</p>}
     {link && <>
-      {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
+      {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setMotionRecipient(''); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
       <SeriesPerformanceSearchPanel key={JSON.stringify(['search', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} permissionEpoch={permissionEpoch}
@@ -547,11 +552,11 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       {!!snapshot.project.shotFinals?.length && <CloseoutSuggestions key={JSON.stringify(['closeout', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} disabled={busy || snapshot.dirty} />}
-      <PerformanceHandoff key={JSON.stringify([link.seriesId, link.episodeId, openInstanceId, current?.id, revision])}
+      <PerformanceHandoff key={JSON.stringify([link.seriesId, link.episodeId, openInstanceId, current?.id, revision, permissionEpoch])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} selectedId={current?.id}
-        recipientIds={[...new Set((current?.scopedApprovals ?? []).flatMap(approval =>
-          approval.scope.kind === 'work' && approval.scope.episodeId !== link.episodeId && approval.performance?.usage === 'example'
-            ? [approval.scope.episodeId] : []))]} disabled={busy || snapshot.dirty} />
+        recipients={handoffRecipients.filter(row => current?.scopedApprovals?.some(approval =>
+          approval.scope.kind === 'work-motion' && approval.scope.episodeId === row.episodeId && approval.performance?.usage === 'example'))}
+        disabled={busy || snapshot.dirty} />
       <label>本集查找的风格（选填）<input maxLength={256} value={receivingStyle}
         onChange={e => setReceivingStyle(e.target.value)} /></label>
       <h3>当前镜头 · {shot?.name}</h3>
@@ -582,9 +587,14 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>
             </select></label>
-            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
+            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'work-motion' ? 'work-motion' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setMotionRecipient(''); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option><option value="habit">定时表演习惯</option>
+              {handoffRecipients.length > 0 && <option value="work-motion">另一作品仅借动作</option>}
             </select></label>
+            {scope === 'work-motion' && <label>接收作品<select value={motionRecipient} onChange={e => setMotionRecipient(e.target.value)}>
+              <option value="">选择接收作品</option>{handoffRecipients.map(row =>
+                <option key={row.episodeId} value={row.episodeId}>{row.label}</option>)}
+            </select></label>}
             {scope === 'habit' && <>
               <label>习惯键（试演和开镜查询用同一键）<input maxLength={256} value={habitKey} onChange={e => setHabitKey(e.target.value)}/></label>
               <label>适用范围<select value={habitTarget} onChange={e => setHabitTarget(e.target.value as typeof habitTarget)}>
@@ -614,11 +624,11 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
               </select></label>
               {styleMotive && <label>例外<input maxLength={256} value={styleException} onChange={e => setStyleException(e.target.value)}/></label>}
             </>}
-            {scope !== 'habit' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint') && reviewCurrent &&
+            {scope !== 'habit' && scope !== 'work-motion' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint') && reviewCurrent &&
               <label><input type="checkbox" checked={retainMethod} onChange={e => setRetainMethod(e.target.checked)}/>
                 例片失效时仍可在所选范围阅读这条理由</label>}
             <Button variant="secondary" disabled={!named} onClick={() => void operate('review')}>确认评审此已保存片段</Button>
-            <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag) || (scope === 'habit' && !habitValid)}
+            <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag) || (scope === 'habit' && !habitValid) || (scope === 'work-motion' && !motionRecipientValid)}
               onClick={() => void operate('approve')}>认可本段</Button>
           </div>
         </details>
@@ -626,7 +636,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           {(current.scopedApprovals?.length ? current.scopedApprovals : current.approval ? [current.approval] : [])
             .map((approval, index) => <Button key={index} variant="secondary" disabled={!ready}
               onClick={() => void operate('withdraw', approval)}>撤认 · {
-                approval.scope.kind === 'habit' ? approval.scope.key + ' · ' + approval.scope.target.kind : approval.scope.kind === 'style' ? approval.scope.label : approval.scope.kind === 'series' ? '系列' : '本集'} · {
+                approval.scope.kind === 'habit' ? approval.scope.key + ' · ' + approval.scope.target.kind : approval.scope.kind === 'style' ? approval.scope.label : approval.scope.kind === 'series' ? '系列' : approval.scope.kind === 'work-motion' ? '仅借动作 · ' + (recipientLabels.get(approval.scope.episodeId) ?? '原接收作品') : '本集'} · {
                 approval.performance?.usage === 'counterexample' ? '反例' : '可复用'}</Button>)}
         </div>}
         {!!current?.approvalHistory?.length && <details><summary>历史认可</summary>

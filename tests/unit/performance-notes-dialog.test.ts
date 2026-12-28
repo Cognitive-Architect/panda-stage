@@ -16,11 +16,12 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
   const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: 'same-event', startMs: 0, endMs: 500 };
   const legacy = { kind: 'character-action', id: 'same-event:0:500', episodeId: 'e1', resourceId: 'action-a', selection,
     approvalHistory: [{ director: 'Director', note: '保留 A 的场记', scope: { kind: 'series' }, outcome: 'source-replaced' }],
-    scopedApprovals: [{ director: 'Director', note: '私有旧批注', scope: { kind: 'work', episodeId: 'e2' },
+    scopedApprovals: [{ director: 'Director', note: '私有旧批注', scope: { kind: 'work-motion', episodeId: 'e2' },
       performance: { ...selection, usage: 'example', conditions: '保密', reasonAuthor: 'Director' } }] };
   const calls = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     if (command.action === 'performance-context') {
-      return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1' }] } };
+      return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e1', label: 'E1', handoffRecipients: [
+        { episodeId: 'e2', label: '新作品甲' }, { episodeId: 'e3', label: '新作品乙' }] }] } };
     }
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'query') return { ok: true, data: {
@@ -133,6 +134,14 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(approved).toMatchObject({ approval: { scope: { kind: 'series' },
       performance: { purpose: '开门表演', conditions: '本场有效' } } });
     expect(approved).not.toHaveProperty('expectedSceneContextHash');
+    await select('范围', 'work-motion');
+    await select('接收作品', 'e3');
+    expect(share()).toBeUndefined();
+    expect(permission('例片失效时仍可在所选范围阅读这条理由')).toBeUndefined();
+    await press('认可本段');
+    const directed = calls.mock.calls.map(([request]) => request.command).filter(command => command.action === 'approve-resource').at(-1);
+    expect(directed).toMatchObject({ approval: { scope: { kind: 'work-motion', episodeId: 'e3' } } });
+    expect(directed).not.toHaveProperty('expectedSceneContextHash');
     await render('action-a', 3);
     expect(host.textContent).toContain('保留 A 的场记');
   } finally {
