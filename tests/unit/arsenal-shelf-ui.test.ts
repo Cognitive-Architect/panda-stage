@@ -422,7 +422,7 @@ it('lets the director split and restore a visual hypothesis without reconnecting
     decision: 'keep', approved: false, tags: [], favorite: false, originalSize: { width: 100, height: 100 },
   }));
   let split = false;
-  const invoke: Invoke = vi.fn(async op => {
+  const invoke: Invoke = vi.fn<Invoke>(async op => {
     if (op.kind !== 'shelf') return null;
     if (op.action.type === 'cover') return { kind: 'thumbnail', pngBase64: 'AQID' };
     if (op.action.type === 'variant-separate') {
