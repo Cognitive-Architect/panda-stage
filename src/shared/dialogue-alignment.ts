@@ -120,6 +120,18 @@ export function inspectDialogueAlignment(project: Project, command: Pick<Alignme
         !project.shotFinals?.some(item => item.shotId === span.shot.id) &&
         !project.shotSplitReceipts?.some(item => item.leftId === span.shot.id || item.rightId === span.shot.id) &&
         !!asset.sha256;
+      // Alignment can refine a time only after the independently recognized
+      // phrase matched the unique saved, editable line. Never create words.
+      const first = candidates[0];
+      const correction = linked && first && local?.aligned?.length === cues.length
+        ? local.aligned[first.chronologicalCandidateIndex - 1] : undefined;
+      if (correction && first && correction.text === first.text && correction.startMs >= startMs &&
+          correction.endMs <= endMs && correction.startMs < correction.endMs &&
+          overlaps(first, correction) && Math.abs(correction.startMs - first.startMs) <= 320 &&
+          Math.abs(correction.endMs - first.endMs) <= 250 &&
+          !cues.some(cue => cue !== first && overlaps(cue, correction))) {
+        candidates[0] = { ...first, startMs: correction.startMs, endMs: correction.endMs };
+      }
       const recordingReviewCandidate = linked && live ? {
         scriptSourceId: command.scriptSourceId!, shotId: span.shot.id, recordingAssetId,
         recordingSha256: asset.sha256, recordingEpisodeStartMs,
@@ -127,7 +139,9 @@ export function inspectDialogueAlignment(project: Project, command: Pick<Alignme
         row: { rowId: live.id, dialogueId: live.id, heard: { text: line.text, sourceStartMs: candidates[0]!.startMs,
           sourceEndMs: candidates[0]!.endMs, speaker: { kind: 'unknown' as const } } },
       } : undefined;
-      return { ...line, status, candidateCount: candidates.length, ...(recordingReviewCandidate && { recordingReviewCandidate }),
+      return { ...line, status, ...(first !== candidates[0] && {
+        alignmentEvidence: 'sherpa-onnx-fa-zh-aishell3-timing-only', aligned: true,
+      }), candidateCount: candidates.length, ...(recordingReviewCandidate && { recordingReviewCandidate }),
         candidates: candidates.slice(0, 8).map(cue => ({
           chronologicalCandidateIndex: cue.chronologicalCandidateIndex, text: cue.text, manualAudioAssetId: asset.id,
           sourceStartMs: cue.startMs, sourceEndMs: cue.endMs,

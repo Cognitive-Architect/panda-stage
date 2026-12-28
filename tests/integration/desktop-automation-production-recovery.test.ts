@@ -1239,6 +1239,14 @@ it('checks supplied local transcript against actual recording bytes without reco
         },
       }],
     } });
+    recognize.mockResolvedValueOnce({ ...recognized, aligned: [{ text: '继续', startMs: 230, endMs: 770 }] });
+    expect(await wire.run('dialogue.alignment.inspect', local)).toMatchObject({ data: {
+      recognized: true, rows: [{ aligned: true, alignmentEvidence: 'sherpa-onnx-fa-zh-aishell3-timing-only',
+        recordingReviewCandidate: { changesProject: false, row: { heard: {
+          text: '继续', speaker: { kind: 'unknown' }, sourceStartMs: 230, sourceEndMs: 770,
+        } } },
+      }],
+    } });
     recognize.mockResolvedValueOnce(recognized);
     expect(await wire.run('dialogue.alignment.inspect', { ...request, timing: local.timing,
       lines: [{ ordinal: 1, text: '继续' }, { ordinal: 2, text: '继续' }, { ordinal: 3, text: '遗漏' }] }))
