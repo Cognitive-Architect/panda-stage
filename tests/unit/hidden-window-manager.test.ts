@@ -127,6 +127,18 @@ describe('HiddenWindowManager frame failure correlation', () => {
     vi.useRealTimers();
   });
 
+  it('lets a probe supersede an unfinished idle warmup and ignores late warmups during the probe', async () => {
+    const manager = new HiddenWindowManager({ formalDrawMode: 'explicit-sync', formalPngMode: 'worker-png' });
+    const warming = manager.prewarmFormal().catch(() => undefined);
+    const probe = manager.prepareJob('probe');
+    expect(FakeBrowserWindow.instances[0]?.isDestroyed()).toBe(true);
+    manager.markReady(42);
+    await Promise.all([warming, probe, manager.prewarmFormal()]);
+    expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, drawMode: 'legacy-raf', pngMode: 'legacy-blob' });
+    expect(FakeBrowserWindow.instances).toHaveLength(2);
+    manager.releaseJob();
+  });
+
   it('uses the startup renderer for review and keeps a short replay window after the batch', async () => {
     vi.useFakeTimers();
     const manager = new HiddenWindowManager();

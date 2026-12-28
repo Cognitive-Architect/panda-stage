@@ -32,7 +32,7 @@ describe('Issue #488 Canvas empty-state visual pass', () => {
     expect(canvas).toContain('aria-hidden="true"');
     expect(emptyState).toContain('draggable={false}');
     expect(canvas).toContain(
-      "import canvasEmptyStateArt from './assets/canvas-empty-state.png';",
+      "import canvasEmptyStateArt from './assets/canvas-empty-state.webp';",
     );
     expect(canvas).not.toContain('CanvasEmptyStateIllustration');
     expect(canvas).not.toContain('canvas-empty-state-frame');

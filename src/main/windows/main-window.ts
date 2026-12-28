@@ -1,11 +1,13 @@
 import { BrowserWindow, screen } from 'electron';
 import path from 'node:path';
+import { preloadDir, rendererDir } from '../runtime-paths';
 import { PRODUCT_PREVIEW_DIRTY_RECTS_QUERY } from '../../shared/preview/dirty-rects';
 
 export interface MainWindowOptions {
   gateA?: boolean;
   issue816Acceptance?: boolean;
   show?: boolean;
+  onCreated?: (window: BrowserWindow) => void;
 }
 
 export async function createMainWindow(
@@ -20,7 +22,7 @@ export async function createMainWindow(
     minHeight: Math.min(560, workAreaHeight),
     show: false,
     webPreferences: {
-      preload: path.join(__dirname, '../../preload/index.js'),
+      preload: path.join(preloadDir, 'index.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -30,6 +32,7 @@ export async function createMainWindow(
     window.once('ready-to-show', () => window.show());
   }
 
+  options.onCreated?.(window);
   const displayThumbnails = process.env.PANDA_STAGE_PROTOCOL_THUMBNAILS === '1';
   const previewDirtyRects = process.env.PANDA_STAGE_PREVIEW_DIRTY_RECTS === '1';
   const developmentUrl = process.env.VITE_DEV_SERVER_URL;
@@ -50,7 +53,7 @@ export async function createMainWindow(
       ...(options.issue816Acceptance ? { issue816Acceptance: '1' } : {}),
     };
     await window.loadFile(
-      path.join(__dirname, '../../../dist/renderer/index.html'),
+      path.join(rendererDir, 'index.html'),
       Object.keys(query).length > 0 ? { query } : undefined,
     );
   }

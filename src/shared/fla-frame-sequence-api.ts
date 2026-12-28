@@ -44,7 +44,9 @@
  */
 
 import { z } from 'zod';
-import { ANIMATION_MAX_FRAMES, ImageAssetSchema, ProjectSchema } from '../domain';
+import { ANIMATION_MAX_FRAMES } from '../domain/models/animation';
+import { ImageAssetSchema } from '../domain/models/asset';
+import { ProjectSchema } from '../domain/models/project';
 import {
   FlaRenderTargetIdSchema,
   FlaShotPlacementSchema,

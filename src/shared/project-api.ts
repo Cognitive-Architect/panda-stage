@@ -1,6 +1,7 @@
 import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema, SeriesTemplateStateSchema } from '../domain/models/seriesTemplate';
 import { z } from 'zod';
-import { READABLE_PROJECT_SCHEMA_VERSIONS, ProjectSchema } from '../domain';
+import { READABLE_PROJECT_SCHEMA_VERSIONS } from '../domain/constants';
+import { ProjectSchema } from '../domain/models/project';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 

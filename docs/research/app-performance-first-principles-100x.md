@@ -13,7 +13,29 @@
 > **致接手 Agent（无缝续接指南）**
 > - **已完成合并**：[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398)（Phase A/B）与 Phase C（C1–C5 + 画布兼容修正）均已合入 `main`（`836ea08b`）。
 
-### 2026-12-28 · [#2488 联合验收](https://github.com/Cognitive-Architect/panda-stage/issues/2488)
+### 2026-12-28 · [#2495 联合复审与实测](https://github.com/Cognitive-Architect/panda-stage/issues/2495)
+
+[PR #2482](https://github.com/Cognitive-Architect/panda-stage/pull/2482) 的代码候选为 `857c6cd6`，文档提交 `72d8a0d8` 是 Phase E 起点。[PR #2561](https://github.com/Cognitive-Architect/panda-stage/pull/2561) 从 `perf/app-100x-phase-e` 提交到 `perf/app-100x-phase-cd`。两份 PR 均为草稿。
+
+两路独立复审覆盖 `72d8a0d8..95be7b4e` 及与 #2482 的交互。至 `010f7fa6` 已修复弹窗按键误清字幕、跨工程绑骨、蒙皮取消与超时、首次打开排练和 PSD 保存期间的取消反馈。三帧取图求值从 9 次降至 6 次。`e8fbdccc` 补齐自动化启动失败时排练与工程交接的不可用提示。
+
+**T1 最终代码 `6470a255`**　单帧 PNG 跳过用于去重的画面签名计算，13 项定向测试通过。可见 Windows 工作台，64 Hz、150% 缩放、软件渲染。两轮 **144/144 张画面正确，取图仍未稳定达到每笔 ≤25 ms**。下列时间为取图中位数 / 峰值，单位 ms。
+
+- **正式轮**　间隔组 12/12（14.806 / 22.276），密集组 11/12（14.406 / 26.688）。密集首笔超标。两组写入峰值另计 48.428 / 46.853 ms。
+- **倒序对照**　同一构建另启客户端，预热和计时方式不变。先测密集组 12/12（13.126 / 19.957），再测间隔组 12/12（15.146 / 18.904）。保留正式轮判定。
+
+**分版本实测**　除另注外，见 [`010f7fa6` 实测记录](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8152790257)。
+
+- **T1 此前慢样本**　`010f7fa6` 与 [`e751500f`](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8153182039) 密集组首笔分别为 27.735 / 28.530 ms。[`e8fbdccc` 复测](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8153467998) 间隔组第 8 笔 29.773 ms。
+- **T2 画质与回放**　预览与编辑器的 SSIM / PSNR 分别为 0.999983 / 57.74 dB、0.999999 / 72.76 dB，均达标。帧间隔 P95 分别为 31.3 / 93.8 ms，主线程 P95 为 4.76 / 27.58 ms，工作台回放未达 8 ms。
+- **T3 领域与读盘**　预处理后每帧求值 0.337 → 0.088 ms。打开 15 镜工程 35.9 ms，25 MB WAV 读头 0.40 ms。50 镜工程撤销、重做各 50 步正确，历史独占约 0.432 MiB。
+- **T4 启动与写入**　主预加载 771,506 字节，执行 528.3 ms，均未达标。关键帧与对白写入 P50 分别为 2.778 / 1.15 ms，仅对白达标。保存后读回修订 23。`e8fbdccc` 主窗口就绪 3587 ms，仍超 700 ms，首次点击响应 37.90 ms。
+- **[T4 图层菜单 `25514c43`](https://github.com/Cognitive-Architect/panda-stage/issues/2495#issuecomment-8153733740)**　菜单关闭时触发按钮的重复渲染从 3120 次降至 0 次。关键帧 / 对白写入 P50 为 2.032 / 16.718 ms。另做同条件前后对照，分别从 2.454 / 1.226 变为 2.273 / 2.936 ms，写入仍有卡顿。
+- **资源与导入**　隐藏窗口样式降至 710 字节，三张透明插图共 391,832 字节，均达标。双图 FLA 连续导入 900 → 468 ms。22.8 MB PSD 导入时主进程最慢响应 996 → 93 ms，导入总耗时从 1611 增至 1878 ms。
+- **T5 隔离安装**　`e8fbdccc` 外部首次观测窗口可见为 2817 ms。取图、字体、FLA / PSD 导入、独立线程绑骨、取消重试、跨工程保护和保存重开通过。恢复、字幕预览与三轮 MP4 导出沿用 `5285066c`，兼容路径导出 3 秒样片约需 166 秒。未覆盖正式签名、安装器升级和负责人手验。
+- **持续集成**　[`95be7b4e`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52305674296)、[`010f7fa6`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52309548281) 和 [`e8fbdccc`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52313834612) 均 20/20 通过。中间版 [`e751500f`](https://github.com/Cognitive-Architect/panda-stage/actions/runs/52311916624) 17 项通过，1 项超时，汇总失败。最终候选的检查结果另记于 #2495 和 PR #2561。
+
+### 2026-12-28 · [#2488 联合验收](https://github.com/Cognitive-Architect/panda-stage/issues/2488)（Phase E 前的历史结果）
 
 [草稿 PR #2482](https://github.com/Cognitive-Architect/panda-stage/pull/2482) 的累计范围为 `836ea08b..857c6cd6`，`f5fd3cda` 合入 main `d80f9d5c`。[两路独立初审](https://github.com/Cognitive-Architect/panda-stage/issues/2484#issuecomment-8148426894)覆盖 `836ea08b..d8bad551`。规范复审后修复了角色漏画、回退失效、字幕重画和长音频阻塞，移除了临时路径。规格复审后修正了字幕底色、跳键、拖动、静默尾段和索引。
 
@@ -44,7 +66,7 @@
 | **Phase B**：状态、校验、历史与合并刷新 | **已合入 main，以下为当时实测** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
 | **Phase C** · 编辑后取图 | 正式一轮达标 | `857c6cd6` | 复用已核对的画面，只补画受影响的帧。两组均 12/12，保留此前慢样本。 |
 | **Phase D** · 求值、WAV 和直绘 | 画质达标，回放仍慢 | `6324edde`、`8b3c44c7` | 领域与音频结果、预览和工作台的性能差距见上方 T2、T3。 |
-| **Phase E** · 启动、导入和打包 | 待开始 | #2488 文档提交 | 先减轻预加载与启动开销，再处理 FLA、PSD、自动绑骨、按需加载和生产打包，最后进行两路独立复审。 |
+| **Phase E** · 启动、导入和打包 | 已实施，部分指标未达 | `72d8a0d8..6470a255` | [草稿 PR #2561](https://github.com/Cognitive-Architect/panda-stage/pull/2561) 已实现按需加载、异步导入和生产打包。分版本结果见上方 #2495。 |
 
 ### 2026-12-28 接手进展
 

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Window } from 'happy-dom';
 import { CharacterService, DialogueService, evaluateShotAtTime, ProjectSchema, ShotService, saveActionRecipe, type Project } from '../../src/domain';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
-import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { executeDesktopAutomation, executeDesktopNativeGeometry } from '../../src/renderer/shell/desktopAutomationCommands';
 import { dialogueStore } from '../../src/renderer/stores/dialogueStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -18,9 +18,11 @@ const dialogueId = '12900000-0000-4000-8000-000000000003';
 const recipeStepId = '12900000-0000-4000-8000-000000000004';
 const preview = vi.fn<(project: Project, shotId: string) => boolean>(() => true);
 
-const command = (value: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+const requestFor = (value: unknown) => DesktopAutomationRendererRequestSchema.parse({
   requestId, sessionId, deadlineMs: Date.now() + 5_000, appVersion: '0.1.0', command: value,
-}), preview);
+});
+const command = (value: unknown) => executeDesktopAutomation(requestFor(value), preview);
+const geometry = (value: unknown) => executeDesktopNativeGeometry(requestFor(value), () => true, preview);
 
 afterEach(() => { editorProjectStore.clear(); preview.mockClear(); });
 
@@ -707,7 +709,26 @@ it('creates a blank native graphic and commits the first editable vector contour
   expect(editorProjectStore.getSnapshot()!.project.assets).toEqual(buildProject().assets);
 });
 
-it('places an editable grouped SVG at the requested time as one undo step', () => {
+it('discards an SVG import if editing pauses or the same project reopens while geometry loads', async () => {
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/svg.pandastage', project);
+  const state = command({ name: 'state' });
+  if (!state.ok) throw Error(state.message);
+  const request = requestFor({ name: 'graphic.native.svg.import', session: state.data.session,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    svg: '<svg width="20" height="20"><rect width="10" height="10"/></svg>' });
+  let active = true;
+  const paused = executeDesktopNativeGeometry(request, () => active, preview);
+  active = false;
+  expect(await paused).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+  const stale = executeDesktopNativeGeometry(request, () => true, preview);
+  editorProjectStore.open('C:/tmp/svg.pandastage', project);
+  const reopened = editorProjectStore.getSnapshot();
+  expect(await stale).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+  expect(editorProjectStore.getSnapshot()).toBe(reopened);
+});
+
+it('places an editable grouped SVG at the requested time as one undo step', async () => {
   vi.stubGlobal('DOMParser', new Window().DOMParser);
   try {
     const original = buildProject();
@@ -716,15 +737,15 @@ it('places an editable grouped SVG at the requested time as one undo step', () =
     if (!state.ok) throw Error(state.message);
     const args = { session: state.data.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
       svg: '<svg width="80" height="40"><g id="翼"><rect width="30" height="20" fill="#2288ee"/></g></svg>' };
-    expect(command({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
+    expect(await geometry({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
       ok: true, data: { groups: 1, elements: 1, warnings: [] },
     });
     const shotId = original.shots[0]!.id;
-    const place = (id: string) => command({ name: 'graphic.native.svg.import', ...args,
+    const place = (id: string) => geometry({ name: 'graphic.native.svg.import', ...args,
       placement: { shotId: id, startTimeMs: 375 } });
-    expect(place(crypto.randomUUID()).ok).toBe(false);
+    expect((await place(crypto.randomUUID())).ok).toBe(false);
     expect(editorProjectStore.getSnapshot()!.revision).toBe(args.expectedRevision);
-    const result = place(shotId);
+    const result = await place(shotId);
     if (!result.ok) throw Error(result.message);
     const changed = editorProjectStore.getSnapshot()!;
     expect(changed.revision).toBe(args.expectedRevision + 1);
@@ -738,7 +759,7 @@ it('places an editable grouped SVG at the requested time as one undo step', () =
   } finally { vi.unstubAllGlobals(); }
 });
 
-it('inspects, imports once and exports editable SVG through Animator with live revision checks', () => {
+it('inspects, imports once and exports editable SVG through Animator with live revision checks', async () => {
   vi.stubGlobal('DOMParser', new Window().DOMParser);
   try {
     editorProjectStore.open('C:/tmp/graphic-svg.pandastage', buildProject());
@@ -747,13 +768,13 @@ it('inspects, imports once and exports editable SVG through Animator with live r
     const revision = editorProjectStore.getSnapshot()!.revision;
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="30" height="20" fill="#2288ee"/><image/></svg>';
     const args = { session: state.data.session, expectedRevision: revision, svg };
-    expect(command({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
+    expect(await geometry({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
       ok: true, data: { width: 80, height: 40, elements: 1, warnings: [expect.objectContaining({ reason: expect.any(String) })] },
     });
     expect(editorProjectStore.getSnapshot()!.revision).toBe(revision);
-    const imported = command({ name: 'graphic.native.svg.import', ...args });
+    const imported = await geometry({ name: 'graphic.native.svg.import', ...args });
     if (!imported.ok) throw new Error(imported.message);
-    expect(command({ name: 'graphic.native.svg.import', ...args })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await geometry({ name: 'graphic.native.svg.import', ...args })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(command({ name: 'graphic.native.svg.export', session: args.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
       animationId: imported.data.animationId, frameOrdinal: 0 })).toMatchObject({
       ok: true, data: { elements: 1, svg: expect.stringContaining('fill="#2288ee"'), warnings: [] },

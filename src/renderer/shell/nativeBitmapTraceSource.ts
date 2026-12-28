@@ -1,5 +1,4 @@
 import { commandsToSvgPathD } from '../../domain/fla-shape-vector';
-import { traceBitmapToNativeGraphic } from '../../domain/native-bitmap-trace';
 import type { NativeBitmapTraceOptions } from '../../domain/models/nativeBitmapTrace';
 import { createNativeGraphicFromSvgPlan } from '../../domain/services/NativeGraphicDefinitionService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -22,6 +21,7 @@ export async function previewNativeBitmapTrace(snapshot: EditorProjectSnapshot, 
   const source = await createImageBitmap(new Blob([new Uint8Array(response.bytes).buffer], { type: response.mimeType }),
     { resizeWidth: width, resizeHeight: height, resizeQuality: 'high' });
   try {
+    const { traceBitmapToNativeGraphic } = await import('../../domain/native-bitmap-trace');
     const sample = document.createElement('canvas');
     sample.width = width;
     sample.height = height;

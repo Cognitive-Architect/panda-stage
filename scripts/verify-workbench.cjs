@@ -3045,6 +3045,13 @@ async function run() {
     console.log('SYNC-03 auto scene: real resource close, resume, playback confirm guard, pause, and cancel passed');
     return;
   }
+  async function openCurveMotion() {
+    await click('[data-testid="right-activity-rail-tools"]');
+    await click('[data-testid="project-tools-curve-motion"]');
+    // This fixture already has X/Y keys. Explicitly opt into a replacement preview.
+    await click('[data-testid="curve-motion-panel"] input[type="checkbox"]:not(:checked)');
+    await waitFor(() => document.querySelector('[data-testid="curve-motion-submit"]:enabled'));
+  }
   if (phase === 'tools-visibility') {
     await click('[data-testid="layer-list-row-' + curveLayerId + '"] > button');
     await visibleTab('属性检查器');
@@ -3055,13 +3062,13 @@ async function run() {
     const before = await editingState();
     const formal = await overlay();
     assert(formal, 'the formal stage has an overlay canvas');
-    await click('[data-testid="right-activity-rail-tools"]');
-    await click('[data-testid="project-tools-curve-motion"]');
-    await waitFor(() => document.querySelector('[data-testid="curve-motion-submit"]:enabled'));
+    await openCurveMotion();
     const draft = await overlay();
     assert.notEqual(draft, formal, 'curve-motion draws into the overlay canvas');
     await click('[aria-label="折叠属性检查器"]');
     assert.equal(await overlay(), formal, 'folded tools relinquish the overlay canvas');
+    await pressKey('Escape');
+    assert.notEqual(await js(() => document.activeElement?.dataset.testid), 'right-activity-rail-tools');
     await click('[aria-label="展开属性检查器"]');
     assert.equal(await overlay(), draft);
     await click('[data-testid="curve-motion-cancel"]');
@@ -3077,9 +3084,7 @@ async function run() {
     const previewPath = () => js(() => document.querySelector('[data-testid="curve-motion-preview"] path')?.getAttribute('d'));
     const before = await editingState();
     assert.equal(before.dirty, 'dirty', 'there is an unsaved edit for the close confirmation');
-    await click('[data-testid="right-activity-rail-tools"]');
-    await click('[data-testid="project-tools-curve-motion"]');
-    await waitFor(() => document.querySelector('[data-testid="curve-motion-submit"]:enabled'));
+    await openCurveMotion();
     const p1x = '[data-testid="curve-motion-p1-x"]';
     const initialPreview = await previewPath();
     const original = await js(selector => document.querySelector(selector).value, p1x);

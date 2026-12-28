@@ -1,8 +1,5 @@
-import {
-  DEFAULT_SUBTITLE_STROKE_COLOR,
-  PROJECT_HEIGHT,
-  type SubtitleStyle,
-} from '../../domain';
+import { DEFAULT_SUBTITLE_STROKE_COLOR, type SubtitleStyle } from '../../domain/models/subtitle';
+import { PROJECT_HEIGHT } from '../../domain/constants';
 import { STAGE_CAPTION_SAFE_AREA } from '../stage/layout';
 import { visibleExportSourceRectangle } from '../export-output-profile';
 import type { EditorialSequence } from '../../domain/models/editorialSequence';

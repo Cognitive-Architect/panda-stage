@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 const RevisionSchema = z.number().int().nonnegative();

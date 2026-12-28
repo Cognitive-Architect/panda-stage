@@ -28,7 +28,7 @@ import {
   visualHeadGroupRenderTransform,
   type LayerVisualHeadGroup,
   type VisualLocalRect,
-} from '../../domain';
+} from '../../domain/selectors/visualParts';
 import {
   buildStageRenderModel,
   splitCharacterHistory,

@@ -17,6 +17,7 @@
 
 import { BrowserWindow, type BrowserWindowConstructorOptions } from 'electron';
 import path from 'node:path';
+import { preloadDir, rendererDir } from '../runtime-paths';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
@@ -353,7 +354,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
       show: false,
       skipTaskbar: true,
       webPreferences: {
-        preload: path.join(__dirname, '../../preload/fla-static-snapshot.js'),
+        preload: path.join(preloadDir, 'fla-static-snapshot.js'),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -368,7 +369,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
       ? new URL(developmentUrl).origin
       : null;
     const allowedFileRoot = pathToFileURL(
-      path.join(__dirname, '../../../dist/renderer'),
+      rendererDir,
     ).toString();
     window.webContents.session.webRequest.onBeforeRequest(
       { urls: ['*://*/*', 'file://*/*'] },
@@ -420,7 +421,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
       if (developmentUrl) {
         await window.loadURL(new URL('fla-static-snapshot.html', developmentUrl).toString());
       } else {
-        await window.loadFile(path.join(__dirname, '../../../dist/renderer/fla-static-snapshot.html'));
+        await window.loadFile(path.join(rendererDir, 'fla-static-snapshot.html'));
       }
       // A close() during spawn must reject the caller instead of hanging on
       // the handshake forever.

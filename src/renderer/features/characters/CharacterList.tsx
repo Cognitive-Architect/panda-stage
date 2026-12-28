@@ -8,8 +8,8 @@ import type {
   ImageAsset,
 } from '../../../domain';
 import type { ThumbnailState } from '../assets/AssetCard';
-import characterEmptyAngry from './assets/character-empty-angry.png';
-import characterEmptyNormal from './assets/character-empty-normal.png';
+import characterEmptyAngry from './assets/character-empty-angry.webp';
+import characterEmptyNormal from './assets/character-empty-normal.webp';
 import {
   CharacterAvatar,
   getCharacterAvatarAssetId,

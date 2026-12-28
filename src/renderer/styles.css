@@ -46,7 +46,6 @@
 @import './styles/features/properties/position-background-base.css';
 @import './styles/features/properties/transform-order-base.css';
 @import './styles/features/properties/animation-playback-controls.css';
-@import './styles/compat/debug-preview/transport-hidden-stage.css';
 @import './styles/compat/mixed-conditions/responsive-1100.css';
 @import './styles/shell/project-entry/new-project-dialog.css';
 @import './styles/shell/product-preview/product-preview.css';

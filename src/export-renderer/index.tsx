@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ExportRendererApp } from './ExportRendererApp';
-import '../renderer/styles.css';
+import './hidden.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {

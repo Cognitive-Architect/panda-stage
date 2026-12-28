@@ -311,6 +311,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
     document.body.append(container);
     root = createRoot(container);
     await act(async () => { root!.render(createElement(EditorShell)); await flushMicrotasks(); });
+    await act(async () => vi.dynamicImportSettled());
     const byId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)!;
     const click = async (element: HTMLElement) => { expect(element).not.toBeNull(); await act(async () => { element.click(); await flushMicrotasks(12); }); };
     await click(byId('open-project'));
@@ -327,6 +328,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
       await flushMicrotasks();
     });
     await click(copyButton());
+    await act(async () => vi.dynamicImportSettled());
     await fill('Historic');
     await click(byId('new-project-confirm'));
     const first = pandaStage.recovery.copyProtected.mock.calls[0]![0];
@@ -337,6 +339,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
     // A different legal row remains independently writable while the first
     // exact operation is unknown.
     await click(copyButton(1));
+    await act(async () => vi.dynamicImportSettled());
     await fill('Other');
     await click(byId('new-project-confirm'));
     const second = pandaStage.recovery.copyProtected.mock.calls[1]![0];
@@ -379,6 +382,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
       root!.render(createElement(EditorShell));
       await flushMicrotasks();
     });
+    await act(async () => vi.dynamicImportSettled());
     const byTestId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
     const click = async (id: string) => {
       const element = byTestId(id);
@@ -467,6 +471,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
       root!.render(createElement(EditorShell));
       await flushMicrotasks();
     });
+    await act(async () => vi.dynamicImportSettled());
 
     // Open Project A through the real launcher "打开项目" button so EditorShell opens & detects candidateA1.
     const openBtn = container.querySelector(
@@ -608,6 +613,7 @@ describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () =
       root!.render(createElement(EditorShell));
       await flushMicrotasks();
     });
+    await act(async () => vi.dynamicImportSettled());
 
     const openBtn = container.querySelector(
       '[data-testid="open-project"]',

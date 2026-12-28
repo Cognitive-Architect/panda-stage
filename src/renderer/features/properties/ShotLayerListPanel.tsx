@@ -181,6 +181,9 @@ export function ShotLayerListPanel({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [openMenuLayerId, setOpenMenuLayerId] = useState<string | null>(null);
+  const onLayerMenuChange = useCallback((id: string, open: boolean) => {
+    setOpenMenuLayerId(current => open ? id : current === id ? null : current);
+  }, []);
   const [renameDraft, setRenameDraft] = useState<RenameDraftSession | null>(null);
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteSession | null>(null);
   const [parentPicker, setParentPicker] = useState<ParentPickerSession | null>(null);
@@ -1272,7 +1275,7 @@ export function ShotLayerListPanel({
                 depthLabel = Number(depth.toFixed(2));
               }
 
-              const commands = buildLayerObjectCommands({
+              const getCommands = () => buildLayerObjectCommands({
                 layer,
                 isBackground: row.isBackground,
                 isControl: row.isControl,
@@ -1366,11 +1369,9 @@ export function ShotLayerListPanel({
                   data-layer-item-id={layer.id}
                 >
                   <LayerObjectContextMenu
-                    commands={commands}
+                    getCommands={getCommands}
                     layerName={layer.name}
-                    onOpenChange={(open) =>
-                      setOpenMenuLayerId((cur) => (open ? layer.id : cur === layer.id ? null : cur))
-                    }
+                    onOpenChange={open => onLayerMenuChange(layer.id, open)}
                     onReturnFocus={() => focusRowButton(layer.id)}
                   >
                     <div
@@ -1512,11 +1513,9 @@ export function ShotLayerListPanel({
                         />
                         <span className="workbench-layer-more-slot">
                           <LayerObjectMenuTrigger
-                            commands={commands}
+                            layerId={layer.id}
                             layerName={layer.name}
-                            onOpenChange={(open) =>
-                              setOpenMenuLayerId((cur) => (open ? layer.id : cur === layer.id ? null : cur))
-                            }
+                            onOpenChange={onLayerMenuChange}
                           />
                         </span>
                       </span>

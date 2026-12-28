@@ -40,6 +40,7 @@ export function getNextRightActivity(
 
 export interface RightWorkspaceHandle {
   closeForPropertyFocus(): void;
+  focusToolsOnEscape(): boolean;
 }
 
 export interface RightWorkspaceProps {
@@ -81,12 +82,17 @@ export function RightWorkspace({
   }, [cancelDrag]);
 
   useImperativeHandle(ref, () => ({
+    focusToolsOnEscape() {
+      if (!panelVisible || activeActivity || hasVisibleModal()) return false;
+      triggerRefs.current.tools?.focus();
+      return true;
+    },
     closeForPropertyFocus() {
       if (!activeActivity) return;
       skipTriggerFocus.current = true;
       closeSurface();
     },
-  }), [activeActivity, closeSurface]);
+  }), [activeActivity, closeSurface, panelVisible]);
 
   useEffect(() => {
     if (!panelVisible) return;

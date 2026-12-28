@@ -1,3 +1,5 @@
+import { FLA_SNAPSHOT_CHANNELS } from './fla-snapshot-channels';
+
 export const IPC_CHANNELS = Object.freeze({
   APP_PING: 'app:ping',
   ARSENAL_ANIMATED_IMAGE: 'arsenal:decode-animated-image',
@@ -119,11 +121,7 @@ export const IPC_CHANNELS = Object.freeze({
   FLA_SNAPSHOT_PREVIEW: 'fla:snapshot-preview',
   FLA_SNAPSHOT_COMMIT: 'fla:snapshot-commit',
   FLA_SNAPSHOT_CANCEL: 'fla:snapshot-cancel',
-  FLA_SNAPSHOT_RENDERER_READY: 'fla:snapshot-renderer-ready',
-  FLA_SNAPSHOT_RENDER: 'fla:snapshot-render',
-  FLA_SNAPSHOT_RENDER_CANCEL: 'fla:snapshot-render-cancel',
-  FLA_SNAPSHOT_RENDER_RESULT: 'fla:snapshot-render-result',
-  FLA_SNAPSHOT_RENDER_ERROR: 'fla:snapshot-render-error',
+  ...FLA_SNAPSHOT_CHANNELS,
   FLA_PART_PREVIEW: 'fla:part-preview',
   FLA_PART_PREVIEW_CANCEL: 'fla:part-preview-cancel',
   FLA_PART_REFETCH: 'fla:part-refetch',

@@ -82,6 +82,7 @@ it('routes a packaged CLI request to the bundled client before initializing the 
   );
   expect(requirePackaged).not.toHaveBeenCalledWith('node:child_process');
   expect(requirePackaged).not.toHaveBeenCalledWith('../dist-electron/main/index.js');
+  expect(requirePackaged).not.toHaveBeenCalledWith('../dist-electron/main/bundle.js');
   await vi.waitFor(() => expect(app.exit).toHaveBeenCalledWith(1));
 });
 
@@ -128,13 +129,21 @@ it.each([
   }
 });
 
-it.each([[true, ['Panda Stage.exe']], [false, ['electron', '--panda-stage-cli', '--', 'sessions']]] as const)(
-  'uses ordinary startup outside packaged CLI mode (%s)',
-  (isPackaged, argv) => {
+it.each([
+  [true, ['Panda Stage.exe'], undefined, 'bundle.js'],
+  [true, ['Panda Stage.exe'], '0', 'bundle.js'],
+  [false, ['electron', '--panda-stage-cli', '--', 'sessions'], undefined, 'index.js'],
+  [false, ['electron'], '1', 'bundle.js'],
+] as const)(
+  'uses ordinary startup outside packaged CLI mode (%s, %j, bundle override=%s)',
+  (isPackaged, argv, override, entry) => {
     const requireBootstrap = vi.fn((id: string) => id === 'electron' ? { app: { isPackaged } } : path);
-    runInNewContext(readFileSync(pkg.main, 'utf8'), { require: requireBootstrap, process: { argv } });
+    runInNewContext(readFileSync(pkg.main, 'utf8'), {
+      require: requireBootstrap,
+      process: { argv, env: { PANDA_STAGE_MAIN_BUNDLE: override } },
+    });
     expect(requireBootstrap.mock.calls.map(([id]) => id)).toEqual([
-      'electron', 'node:path', '../dist-electron/main/index.js',
+      'electron', 'node:path', `../dist-electron/main/${entry}`,
     ]);
   },
 );

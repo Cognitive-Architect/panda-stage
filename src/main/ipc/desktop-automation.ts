@@ -422,6 +422,32 @@ function commandExamples(name: string, schema: z.ZodType) {
 
 const failure = (code: FailureCode, message: string): Extract<DesktopAutomationResult, { ok: false }> => ({ ok: false, code, message });
 
+function isTrustedAutomationSender(window: BrowserWindow | null, event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  return Boolean(window && !window.isDestroyed() && window.webContents.id === event.sender.id &&
+    event.senderFrame?.routingId === window.webContents.mainFrame.routingId);
+}
+
+export function registerUnavailableDesktopAutomation(ipcMain: IpcMain, getWindow: () => BrowserWindow | null) {
+  ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, () => null);
+  ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, (event, value: unknown) => {
+    if (!isTrustedAutomationSender(getWindow(), event) || !DesktopRehearsalWorkbenchCommandSchema.safeParse(value).success) {
+      return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    }
+    return failure('UNAVAILABLE', '排练暂不可用。');
+  });
+  ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, (event, value: unknown) => {
+    if (!isTrustedAutomationSender(getWindow(), event) || !DesktopProjectHandoffWorkbenchSchema.safeParse(value).success) {
+      return failure('INVALID_REQUEST', '本机工程交接请求无效。');
+    }
+    return failure('UNAVAILABLE', '本机工程交接暂不可用。');
+  });
+  return () => {
+    ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+    ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
+    ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF);
+  };
+}
+
 /** The local socket has only this set of typed commands and never calls IPC chosen by the client. */
 export async function startDesktopAutomation(options: {
   ipcMain: IpcMain;
@@ -439,6 +465,7 @@ export async function startDesktopAutomation(options: {
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'>>;
+  queueReady?: Promise<void>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -822,9 +849,7 @@ export async function startDesktopAutomation(options: {
         : action.kind === 'restore-dependency' ? service.restorePortableDependency(action) : service.receivePortableCopy(action, receiveId);
   }
   function trustedSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
-    const window = options.getWindow();
-    return Boolean(window && !window.isDestroyed() && window.webContents.id === event.sender.id &&
-      event.senderFrame?.routingId === window.webContents.mainFrame.routingId);
+    return isTrustedAutomationSender(options.getWindow(), event);
   }
 
   const onReply = (event: IpcMainEvent, value: unknown): void => {
@@ -2089,6 +2114,15 @@ export async function startDesktopAutomation(options: {
           changeSubscriptions: ['production.status', ...(options.exportJobs?.subscribe || options.frameObservation ? ['job.status'] : []),
             ...(options.projectChangeEvents ? ['production-context', 'shot', 'object'] : [])] } });
         return;
+      }
+      // Resolve only dependencies on restored production jobs. Snapshot,
+      // editor and session checks below still run against the live owners.
+      if (options.queueReady && (sessionExport(command.name) || command.name === 'export.enqueue' ||
+          command.name === 'export.deliver' || command.name === 'series.delivery' ||
+          command.name === 'capabilities' || command.name === 'help' ||
+          ((command.name === 'impact.rework.plan' || command.name === 'impact.rework.apply') && command.basis.kind === 'frozen'))) {
+        await options.queueReady;
+        if (socket.destroyed) return;
       }
       if (command.name === 'export.queue' || command.name === 'export.derive') {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
@@ -6140,7 +6174,7 @@ export async function startDesktopAutomation(options: {
   }
   server.maxConnections = 32;
 
-  try {
+  async function connect() {
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', () => {
@@ -6155,16 +6189,23 @@ export async function startDesktopAutomation(options: {
       credential: secret.toString('hex') }), { mode: 0o600, flag: 'wx' });
     status = { protocol: DESKTOP_AUTOMATION_PROTOCOL, appVersion: options.appVersion, sessionFile, cliFile: options.cliFile,
       ...(options.cliLauncherFile ? { cliLauncherFile: options.cliLauncherFile } : {}) };
-  } catch (error) {
-    server.close();
-    for (const socket of sockets) socket.destroy();
-    throw error;
   }
+
+  const connected = connect();
+  async function ready(event: IpcMainInvokeEvent) {
+    if (!trustedSender(event)) return false;
+    try { await connected; } catch { return false; }
+    return status !== null && trustedSender(event);
+  }
+  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, async (event, value: unknown) => {
+    return value === undefined && await ready(event) ? status : null;
+  });
 
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO, async (event, value: unknown) => {
     const parsed = RetainedRehearsalImageRequestSchema.safeParse(value);
     const missing = (assetId: string) => ({ ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED',
       assetId, message: 'This historical audio version is unavailable.' } });
+    if (!await ready(event)) return missing('unavailable');
     const window = options.getWindow();
     if (!trustedSender(event) || !parsed.success || !window || parsed.data.session.sessionId !== sessionId) {
       return missing('unavailable');
@@ -6181,6 +6222,7 @@ export async function startDesktopAutomation(options: {
     const parsed = RetainedRehearsalImageRequestSchema.safeParse(value);
     const missing = (assetId: string) => ({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING',
       assetId, message: 'This historical image version is unavailable.' } });
+    if (!await ready(event)) return missing('unavailable');
     const window = options.getWindow();
     if (!trustedSender(event) || !parsed.success || !window || parsed.data.session.sessionId !== sessionId) {
       return missing('unavailable');
@@ -6196,6 +6238,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    if (!await ready(event)) return failure('UNAVAILABLE', '排练暂不可用。');
     const museCommand = command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut' || command.data.name === 'query' && 'snapshot' in command.data
       ? command.data : undefined;
     if (museCommand) {
@@ -6259,6 +6302,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF, async (event, value: unknown) => {
     const request = DesktopProjectHandoffWorkbenchSchema.safeParse(value);
     if (!trustedSender(event) || !request.success) return failure('INVALID_REQUEST', '本机工程交接请求无效。');
+    if (!await ready(event)) return failure('UNAVAILABLE', '本机工程交接暂不可用。');
     const data = request.data;
     if (data.kind === 'handoff' || data.kind === 'receive-status') {
       const service = options.seriesTemplates?.projects;
@@ -6289,10 +6333,8 @@ export async function startDesktopAutomation(options: {
         await savedProductionProject(scope.root, command.session.projectId), command.expectedRevision,
         reviewId => directorReviews.get(command.session.projectId, scope.root, reviewId)) : undefined);
   });
-  options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS, (event, value: unknown) =>
-    value === undefined && trustedSender(event) ? status : null);
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT, async (event, value: unknown) => {
-    if (!trustedSender(event)) throw new Error('The desktop import sender is unavailable.');
+    if (!await ready(event)) throw new Error('The desktop import sender is unavailable.');
     const { requestId, projectRoot } = DesktopAutomationImportGrantSchema.parse(value);
     const request = pending.get(requestId);
     if (!request?.fileCommand || request.senderId !== event.sender.id ||
@@ -6312,6 +6354,7 @@ export async function startDesktopAutomation(options: {
     throw new Error('No active desktop asset import request.');
   });
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, async (event, value: unknown) => {
+    if (!await ready(event)) return failure('UNAVAILABLE', '排练观察暂不可用。');
     const window = options.getWindow();
     if (!window || !trustedSender(event)) return failure('UNAVAILABLE', '无法核实编辑器。');
     const request = RehearsalObservationControlSchema.safeParse(value);
@@ -6356,13 +6399,7 @@ export async function startDesktopAutomation(options: {
     options.frameObservation?.recordPlaybackOpened?.(jobId, scoped.root, requested, expectedRevision, file);
     return { ok: true, data: { opened: true } };
   });
-  const projectChanged = (event: IpcMainEvent) => { if (trustedSender(event)) projects.changed(); };
-  if (options.projectChangeEvents) options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, projectChanged);
-  const offExport = options.exportJobs?.subscribe?.(deliveries.changed);
-  const offObservation = options.frameObservation?.subscribe?.(deliveries.changed);
-  options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
-  return () => {
-    status = null;
+  function removeHandlers() {
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_PROJECT_HANDOFF);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL);
@@ -6370,6 +6407,23 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_AUDIO);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_IMPORT);
     options.ipcMain.removeHandler(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL);
+  }
+  try {
+    await connected;
+  } catch (error) {
+    removeHandlers();
+    server.close();
+    for (const socket of sockets) socket.destroy();
+    throw error;
+  }
+  const projectChanged = (event: IpcMainEvent) => { if (trustedSender(event)) projects.changed(); };
+  if (options.projectChangeEvents) options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, projectChanged);
+  const offExport = options.exportJobs?.subscribe?.(deliveries.changed);
+  const offObservation = options.frameObservation?.subscribe?.(deliveries.changed);
+  options.ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
+  return () => {
+    status = null;
+    removeHandlers();
     offExport?.();
     offObservation?.();
     if (options.projectChangeEvents) options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, projectChanged);

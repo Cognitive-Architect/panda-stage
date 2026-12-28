@@ -1,10 +1,7 @@
 import { z } from 'zod';
-import {
-  AudioAssetSchema,
-  LayerSchema,
-  ProjectSchema,
-  VideoAssetSchema,
-} from '../domain';
+import { AudioAssetSchema, VideoAssetSchema } from '../domain/models/asset';
+import { LayerSchema } from '../domain/models/layer';
+import { ProjectSchema } from '../domain/models/project';
 
 export const FLA_VIDEO_PREVIEW_MAX_BYTES = 24 * 1024 * 1024;
 

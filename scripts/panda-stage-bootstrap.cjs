@@ -11,6 +11,8 @@ if (app.isPackaged && process.argv[1] === '--panda-stage-cli') {
     console.error('Could not write the Panda Stage CLI result:', error.message);
     app.exit(1);
   });
+} else if (app.isPackaged || process.env.PANDA_STAGE_MAIN_BUNDLE === '1') {
+  require('../dist-electron/main/bundle.js');
 } else {
   require('../dist-electron/main/index.js');
 }

@@ -1,4 +1,4 @@
-import { Fragment, useRef, type ComponentType, type ReactNode } from 'react';
+import { createContext, Fragment, memo, useContext, useRef, type ComponentType, type ReactNode } from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { MoreHorizontal } from 'lucide-react';
@@ -15,17 +15,21 @@ interface LayerObjectMenuItemProps {
 const DropdownMenuItem = DropdownMenu.Item as unknown as ComponentType<LayerObjectMenuItemProps>;
 const ContextMenuItem = ContextMenu.Item as unknown as ComponentType<LayerObjectMenuItemProps>;
 
+// Only a mounted menu reads the row's current actions. Closed triggers can
+// keep their identity across edits without retaining old command closures.
+type ReadCommands = () => readonly LayerObjectCommand[];
+const RowCommands = createContext<ReadCommands>(() => []);
+
 interface LayerObjectMenuItemsProps {
-  readonly commands: readonly LayerObjectCommand[];
   readonly Item: ComponentType<LayerObjectMenuItemProps>;
   readonly onSelectCommand: (command: LayerObjectCommand) => void;
 }
 
 function LayerObjectMenuItems({
-  commands,
   Item,
   onSelectCommand,
 }: LayerObjectMenuItemsProps): React.JSX.Element {
+  const commands = useContext(RowCommands)();
   return (
     <>
       {commands.map((command, index) => {
@@ -60,19 +64,19 @@ function LayerObjectMenuItems({
 }
 
 export interface LayerObjectMenuTriggerProps {
+  readonly layerId: string;
   readonly layerName: string;
-  readonly commands: readonly LayerObjectCommand[];
-  readonly onOpenChange?: (open: boolean) => void;
+  readonly onOpenChange?: (layerId: string, open: boolean) => void;
 }
 
-export function LayerObjectMenuTrigger({
+export const LayerObjectMenuTrigger = memo(function LayerObjectMenuTrigger({
+  layerId,
   layerName,
-  commands,
   onOpenChange,
 }: LayerObjectMenuTriggerProps): React.JSX.Element {
   const handedOffRef = useRef(false);
   return (
-    <DropdownMenu.Root modal={false} onOpenChange={onOpenChange}>
+    <DropdownMenu.Root modal={false} onOpenChange={open => onOpenChange?.(layerId, open)}>
       <DropdownMenu.Trigger asChild>
         <IconButton
           variant="secondary"
@@ -99,7 +103,6 @@ export function LayerObjectMenuTrigger({
           sideOffset={4}
         >
           <LayerObjectMenuItems
-            commands={commands}
             Item={DropdownMenuItem}
             onSelectCommand={(command) => {
               const accepted = command.run();
@@ -111,11 +114,11 @@ export function LayerObjectMenuTrigger({
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   );
-}
+});
 
 export interface LayerObjectContextMenuProps {
   readonly layerName: string;
-  readonly commands: readonly LayerObjectCommand[];
+  readonly getCommands: ReadCommands;
   readonly children: ReactNode;
   readonly onOpenChange?: (open: boolean) => void;
   readonly onReturnFocus?: () => void;
@@ -123,42 +126,43 @@ export interface LayerObjectContextMenuProps {
 
 export function LayerObjectContextMenu({
   layerName,
-  commands,
+  getCommands,
   children,
   onOpenChange,
   onReturnFocus,
 }: LayerObjectContextMenuProps): React.JSX.Element {
   const handedOffRef = useRef(false);
   return (
-    <ContextMenu.Root modal={false} onOpenChange={onOpenChange}>
-      <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
-      <ContextMenu.Portal>
-        <ContextMenu.Content
-          aria-label={`图层操作 ${layerName}`}
-          className="workbench-menu workbench-layer-object-menu"
-          collisionPadding={8}
-          onCloseAutoFocus={(event) => {
-            if (handedOffRef.current) {
-              handedOffRef.current = false;
+    <RowCommands.Provider value={getCommands}>
+      <ContextMenu.Root modal={false} onOpenChange={onOpenChange}>
+        <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Content
+            aria-label={`图层操作 ${layerName}`}
+            className="workbench-menu workbench-layer-object-menu"
+            collisionPadding={8}
+            onCloseAutoFocus={(event) => {
+              if (handedOffRef.current) {
+                handedOffRef.current = false;
+                event.preventDefault();
+                return;
+              }
+              if (!onReturnFocus) return;
               event.preventDefault();
-              return;
-            }
-            if (!onReturnFocus) return;
-            event.preventDefault();
-            onReturnFocus();
-          }}
-        >
-          <LayerObjectMenuItems
-            commands={commands}
-            Item={ContextMenuItem}
-            onSelectCommand={(command) => {
-              const accepted = command.run();
-              handedOffRef.current =
-                Boolean(command.transfersFocus) && accepted !== false;
+              onReturnFocus();
             }}
-          />
-        </ContextMenu.Content>
-      </ContextMenu.Portal>
-    </ContextMenu.Root>
+          >
+            <LayerObjectMenuItems
+              Item={ContextMenuItem}
+              onSelectCommand={(command) => {
+                const accepted = command.run();
+                handedOffRef.current =
+                  Boolean(command.transfersFocus) && accepted !== false;
+              }}
+            />
+          </ContextMenu.Content>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
+    </RowCommands.Provider>
   );
 }

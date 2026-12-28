@@ -1,10 +1,8 @@
 import { z } from 'zod';
-import {
-  CharacterBitmapSkinSchema,
-  CharacterBoneRestLocalSchema,
-  CharacterSemanticSlotSchema,
-  ProjectSchema,
-} from '../../../domain';
+import { CharacterBitmapSkinSchema } from '../../../domain/models/characterBitmapSkin';
+import { CharacterBoneRestLocalSchema } from '../../../domain/models/character';
+import { CharacterSemanticSlotSchema } from '../../../domain/models/universalMotion';
+import { ProjectSchema } from '../../../domain/models/project';
 import { LibraryPsdSourceSchema, PsdLayerPathsSchema, SelectedSourceVersionSchema } from '../../asset-import-api';
 import { IPC_CHANNELS } from '../channels';
 import type { InvokeContract } from '../invoke-contract';
@@ -267,6 +265,7 @@ export const autorigInvoke = {
   generateBitmapSkin: {
     channel: IPC_CHANNELS.AUTORIG_GENERATE_BITMAP_SKIN,
     request: z.strictObject({
+      jobId: z.uuid().optional(),
       projectRoot: ProjectRootSchema,
       project: ProjectSchema,
       characterId: z.uuid(),

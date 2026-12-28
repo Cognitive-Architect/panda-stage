@@ -1,5 +1,6 @@
 import { accessSync, constants } from 'node:fs';
 import path from 'node:path';
+import { appRoot } from '../runtime-paths';
 
 export interface MediaToolPaths {
   ffmpegPath: string;
@@ -164,7 +165,7 @@ export function resolveMediaToolPaths(
     ),
     audioProbePath:
       environment.PANDA_STAGE_PROBE_AUDIO_PATH?.trim() ||
-      path.resolve('public/probe/preview-tone.wav'),
+      path.join(appRoot, 'public/probe/preview-tone.wav'),
     source: 'development-environment',
   };
 }

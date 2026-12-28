@@ -1,6 +1,6 @@
 import {
   selectH264LevelHex,
-  applyPngOffsets, type PngBatchMessage,
+  applyPngOffsets, type PngBatchMessage, type PngOffsetRequest,
   type ExportEncodePngBatchRequest,
   type ExportEncodePngBatchResult,
   type ExportEncodeVideoBatchRequest,
@@ -404,11 +404,11 @@ export class DirectBatchCoordinator {
       const request = isContinuation ? applyPngOffsets(this.pngMedia?.request, message) : message;
       if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
         error: 'The prior PNG batch is no longer resident.' };
-      return this.encodePngBatchInternal(request, isContinuation);
+      return this.encodePngBatchInternal(request, isContinuation ? message : undefined);
     });
   }
 
-  private async encodePngBatchInternal(request: ExportEncodePngBatchRequest, isContinuation = false): Promise<ExportEncodePngBatchResult> {
+  private async encodePngBatchInternal(request: ExportEncodePngBatchRequest, continuation?: PngOffsetRequest): Promise<ExportEncodePngBatchResult> {
     const { requestId, jobId, renderSettings, frames } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -467,10 +467,10 @@ export class DirectBatchCoordinator {
     const previous = this.pngMedia;
     this.pngMedia = undefined;
     const singleWarmContinuation =
-      isContinuation &&
+      continuation &&
       chunks.length === 1 &&
       pool.length === 1 &&
-      Boolean(previous && previous.projectId === request.project.id && previous.pool.has(pool[0]!));
+      previous?.projectId === request.project.id && previous.pool.has(pool[0]!);
     const retainIds: string[] = [];
     const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>();
     let changed: typeof workerMedia = workerMedia;
@@ -601,9 +601,8 @@ export class DirectBatchCoordinator {
             const task = chunks[nextQueueIndex++]!;
             worker.postMessage({
               type: 'encode-png-continuation',
-              jobId,
+              ...continuation,
               chunkId: task.chunkId,
-              project: request.project,
               width: renderSettings.width,
               height: renderSettings.height,
               frames: task.frames,
@@ -612,6 +611,7 @@ export class DirectBatchCoordinator {
             worker.postMessage({
               type: 'init',
               jobId,
+              requestId,
               project: request.project,
               cameraMode: request.cameraMode,
               renderSettings: request.renderSettings,

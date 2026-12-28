@@ -6,12 +6,9 @@ import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '..
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
 import { selectDeliveryImpactOccurrence, type ImpactReworkEntry } from './ImpactReworkControls';
-import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
-import { RehearsalWorkbench, type ActorStanceDraft, type SequenceRun } from './RehearsalWorkbench';
+import type { ActorStanceDraft, SequenceRun } from './RehearsalWorkbench';
 import { createDirectorReceiptChecks } from './directorReceiptChecks';
-import { SeriesBatchPanel } from './SeriesBatchPanel';
-import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
 import { SingleSeriesEpisodeFields, defaultSingleEpisodeDraft, type SingleEpisodeDraft } from './SingleSeriesEpisodeFields';
 import type { SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
@@ -23,11 +20,11 @@ import type { CompositionExportSelection } from '../../shared/composition-export
 import { CompositionWorkspaceControls } from './CompositionWorkspaceControls';
 import { exportFormatPreference } from './exportWorkbenchPreferences';
 import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
-import { CreativeToolsWorkspace, type CreativeToolSession } from '../features/tools/CreativeToolsWorkspace';
+import type { CreativeToolSession } from '../features/tools/CreativeToolsWorkspace';
 import type { CreativeToolId } from '../features/tools/creativeToolCatalog';
 import type { StaticArrayStageDraft } from '../features/canvas/StaticArrayStageOverlay';
-import { ActionWorkbenchContext, currentActionScope, type ActionWorkbench, type RequestStagePick } from '../features/actions/actionWorkbench';
-import { BuiltinActionWorkspace, actionExpressions, type BuiltinActionDraft } from '../features/actions/BuiltinActionWorkspace';
+import { actionExpressions, ActionWorkbenchContext, currentActionScope, type ActionWorkbench, type RequestStagePick } from '../features/actions/actionWorkbench';
+import type { BuiltinActionDraft } from '../features/actions/BuiltinActionWorkspace';
 import { actionPresetStore } from '../features/actions/actionPresetStore';
 import { getActionPreset, type ActionPresetId, type Shot } from '../../domain';
 import { CanvasPropertyPreviewProvider } from '../features/properties/CanvasPropertyPreview';
@@ -101,7 +98,6 @@ import { characterStore } from '../stores/characterStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { AnimationCurveDraftDispatch, AnimationCurveDraftOwnership, useExclusiveAnimationCurveDrafts } from '../features/timeline/AnimationCurveDraft';
 import { CharacterArmToolProvider } from '../features/canvas/CharacterArmTool';
-import { CharacterAssemblyWorkbench } from '../features/characters/CharacterAssemblyWorkbench';
 import {
   createAdaptiveCharacterFromFlaGraphic,
   type CreateAdaptiveCharacterFromGraphic,
@@ -140,8 +136,7 @@ import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDi
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
 import { CloseConfirmDialog } from './CloseConfirmDialog';
 import type { EditorDelivery } from '../../shared/export-delivery';
-import { ExportQueueDialog, type DeliveryDraftLocator } from './ExportQueueDialog';
-import { ExportOptionsDialog } from './ExportOptionsDialog';
+import type { DeliveryDraftLocator } from './ExportQueueDialog';
 import {
   ExportTaskSurface,
   type ExportTaskState,
@@ -158,17 +153,15 @@ import type { ApprovedArtworkShotPreview } from '../features/assets/approvedArtw
 import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { ResourceActivityDock } from './ResourceActivityDock';
-import { NewProjectDialog } from './NewProjectDialog';
 import { GenesisActorCreationController, type CreateGenesisActor } from '../features/characters/createGenesisActor';
 import { GenesisActorCreationFeedback } from '../features/characters/GenesisActorCreationFeedback';
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
 import { GenesisScriptContext, type EditorialPreviewGeometry, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
-import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
+import type { ProductPreviewMediaSource } from './ProductPreviewOverlay';
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
-import { ProjectCenterScreen } from './ProjectCenterScreen';
-import { ProjectHandoffDialog, type ProjectHandoffRecovery } from './ProjectHandoffDialog';
+import type { ProjectHandoffRecovery } from './ProjectHandoffDialog';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
 import { Button } from '../ui';
 import { bindBrowserWorkbenchReturnAddresses, captureRecoveryEditingContext, latestBrowserRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
@@ -200,6 +193,20 @@ import {
   type ProjectTemplateSummary,
 } from '../../shared/project-api';
 import { projectOpenErrorMessage } from './projectOpenFlow';
+import { lazySurface } from '../ui/lazySurface';
+import { CharacterAssemblyWorkbench, ProductPreviewOverlay } from './lazyWorkspaces';
+
+const ProjectCenterScreen = lazySurface(() => import('./ProjectCenterScreen').then(module => module.ProjectCenterScreen));
+const NewProjectDialog = lazySurface(() => import('./NewProjectDialog').then(module => module.NewProjectDialog), p => p.onCancel);
+const ProjectHandoffDialog = lazySurface(() => import('./ProjectHandoffDialog').then(module => module.ProjectHandoffDialog), p => p.onClose);
+const ExportOptionsDialog = lazySurface(() => import('./ExportOptionsDialog').then(module => module.ExportOptionsDialog), p => p.onCancel);
+const ExportQueueDialog = lazySurface(() => import('./ExportQueueDialog').then(module => module.ExportQueueDialog), p => p.onClose);
+const PerformanceNotesDialog = lazySurface(() => import('./PerformanceNotesDialog').then(module => module.PerformanceNotesDialog), p => p.onClose);
+const RehearsalWorkbench = lazySurface(() => import('./RehearsalWorkbench').then(module => module.RehearsalWorkbench), p => p.visible ? p.onClose : undefined);
+const SeriesTemplateSlots = lazySurface(() => import('./SeriesTemplateSlots').then(module => module.SeriesTemplateSlots));
+const SeriesBatchPanel = lazySurface(() => import('./SeriesBatchPanel').then(module => module.SeriesBatchPanel));
+const CreativeToolsWorkspace = lazySurface(() => import('../features/tools/CreativeToolsWorkspace').then(module => module.CreativeToolsWorkspace), p => p.onClose, 'inline');
+const BuiltinActionWorkspace = lazySurface(() => import('../features/actions/BuiltinActionWorkspace').then(module => module.BuiltinActionWorkspace), p => p.onClose, 'inline');
 
 export type EditorShellState = 'no-project' | 'editor';
 export type EditorShellSessionRegion =
@@ -3115,6 +3122,7 @@ export function EditorShell(): React.JSX.Element {
       pickSerial.current++;
       if (creativeStagePick) setCreativeStagePick(null);
       else {
+        if (creativeToolSuspended || !rightWorkspace.current?.focusToolsOnEscape()) return;
         setBuiltinActionDraft(null);
         setCreativeTool(null);
         setStaticArrayDraft(null);
@@ -3124,7 +3132,7 @@ export function EditorShell(): React.JSX.Element {
     };
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
-  }, [builtinActionDraft, creativeStagePick, creativeTool]);
+  }, [builtinActionDraft, creativeStagePick, creativeTool, creativeToolSuspended]);
   const timelinePick = creativeStagePick?.timelineTarget;
   const canUseCreativeStagePick = timelinePick
     ? !editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode &&
@@ -4301,7 +4309,7 @@ export function EditorShell(): React.JSX.Element {
           newProjectDialogOpen={newProjectDialogOpen}
           onOpenProjectFromChooser={openProjectFromChooser}
           onOpenRecentProject={switchToRecentProject}
-          onRequestNewProject={() => requestNewProject()}
+          onRequestNewProject={() => requestNewProject(document.activeElement instanceof HTMLButtonElement ? document.activeElement : null)}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
           onProjectHandoff={requestProjectHandoff}

@@ -1,4 +1,4 @@
-import { pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
+import { cancelLayeredPsdImport, runningLayeredPsdOperation, pendingLayeredPsdOperation, runLayeredPsdImport } from './layeredPsdImportFlow';
 import { shotStore } from '../../stores/shotStore';
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { createPortal } from 'react-dom';
@@ -377,6 +377,7 @@ export function AssetImportPanel({
   const [psdMessage, setPsdMessage] = useState('');
   const psdBridge = typeof window === 'undefined' ? undefined : window.pandaStage?.autorig;
   const pendingPsd = pendingLayeredPsdOperation(editorProjectStore.getProjectInstanceId());
+  const runningPsd = runningLayeredPsdOperation(editorProjectStore.getProjectInstanceId());
   const importPsd = async () => {
     if (!psdBridge) return;
     const live = editorProjectStore.getEditingSnapshot();
@@ -389,7 +390,7 @@ export function AssetImportPanel({
       const result = await runLayeredPsdImport(psdBridge.importLayeredPsd, { projectRoot: live.projectRoot,
         project: live.project, shotId, baseRevision: live.revision, openInstanceId,
         operationId: pendingPsd ?? crypto.randomUUID() });
-      if (!result) return;
+      if (!result || editorProjectStore.getProjectInstanceId() !== openInstanceId) return;
       setPsdMessage(result.ok ? ['已导入可编辑拆件，原 PSD 未改动。', ...result.warnings,
         ...result.omitted.map(row => row.name + '：' + row.reason)].join(' ') : result.message);
     } catch (cause) { setPsdMessage(cause instanceof Error ? cause.message : 'PSD 导入未完成。'); }
@@ -426,9 +427,11 @@ export function AssetImportPanel({
           })}>选择参考文件</button>
         </details>
         {psdBridge && <div className="asset-import-actions">
-          <button className="asset-import-fla-button" type="button" disabled={!snapshot || busy}
-            onClick={() => void importPsd()}><DecorativeIcon icon={FileArchive} size={18} />
-            <span>{pendingPsd ? '查询 PSD 导入结果' : '导入分层 PSD 角色'}</span></button>
+          <button className="asset-import-fla-button" type="button" disabled={!snapshot || (busy && !runningPsd)}
+            onClick={() => runningPsd
+              ? void cancelLayeredPsdImport(psdBridge.cancelJob, runningPsd, setPsdMessage)
+              : void importPsd()}><DecorativeIcon icon={FileArchive} size={18} />
+            <span>{runningPsd ? '取消 PSD 导入' : pendingPsd ? '查询 PSD 导入结果' : '导入分层 PSD 角色'}</span></button>
           {psdMessage && <p role="status">{psdMessage}</p>}
         </div>}
         {showFlaAction ? (

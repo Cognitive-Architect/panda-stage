@@ -18,7 +18,7 @@ export interface ActionRecipeTarget {
 /** A null binding explicitly skips this step for the current run. */
 export type ActionRecipeBindings = Readonly<Record<string, string | null>>;
 
-const motion = new LayerMotionService();
+let motion: LayerMotionService | undefined;
 
 export function saveActionRecipe(project: Project, input: Omit<ActionRecipe, 'id'>, replaceId?: string): Project {
   const recipes = project.actionRecipes ?? [];
@@ -165,7 +165,7 @@ export function applyActionRecipe(
         throw new Error('步骤超出当前镜头。');
       }
       if (step.kind === 'motion') {
-        draft = motion.applyUserMotionPreset(draft,
+        draft = (motion ??= new LayerMotionService()).applyUserMotionPreset(draft,
           { shotId: shot.id, layerId: layer.id, timeMs: snapToFrame(startMs) },
           step.presetId, { allowOrdinaryRoot: true });
         return;
