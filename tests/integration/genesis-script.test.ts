@@ -27,7 +27,7 @@ import { executeGenesisScriptCommand, reconcileGenesisProduction } from '../../s
 import { createHash, randomUUID } from 'node:crypto';
 import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
-import { GenesisScriptPlanRequestSchema } from '../../src/shared/genesis-script-api';
+import { GenesisScriptCompareResponseSchema, GenesisScriptPlanRequestSchema } from '../../src/shared/genesis-script-api';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 
 const TWO_SHOTS = `镜头：排练开场
@@ -1724,4 +1724,53 @@ it('plans the raw script without inherited stored camera and rhythm through the 
     expect(agentPlan.plan.candidateProject!.shots.find(row => row.id === agentPlan.plan.createdShotIds[0])?.direction).toBeUndefined();
     expect(editor.getSnapshot()).toBe(initial);
   } finally { editorProjectStore.clear(); }
+});
+
+it('compares two exact retained native new-shot plans on the same revision without regeneration or formal writes', async () => {
+  const { root, editor, scripts, capture, sync } = await harness(undefined, false, editorProjectStore);
+  const original = capture();
+  const script = '镜头：同机位试摆\n背景：排练室\n出场：张三\n道具：缺碗\n时长：2s';
+  const a = scripts.plan({ ...original, script, scene: { 1: { castPositions: { 0: { x: 500, y: 600 } } } } });
+  const b = scripts.plan({ ...original, script, scene: { 1: { castPositions: { 0: { x: 700, y: 650 } } } } });
+  if (!a.ok || !b.ok) throw Error('Expected two native candidate tokens');
+  const model = editor.getSnapshot(), bytes = await readFile(path.join(root, 'project.json'));
+  const plan = vi.spyOn(scripts, 'plan');
+  const result = GenesisScriptCompareResponseSchema.parse(scripts.compare({ ...original, tokenA: a.token, tokenB: b.token, blockIndex: 1 }));
+  if (!result.ok) throw Error(result.message);
+  expect(result).toMatchObject({ tokenA: a.token, tokenB: b.token, blockIndex: 1, risk: 'unknown', cost: 'unknown',
+    a: { slots: expect.arrayContaining([expect.objectContaining({ kind: 'cast', index: 0, layout: expect.objectContaining({ x: 500, y: 600 }) })]) },
+    b: { slots: expect.arrayContaining([expect.objectContaining({ kind: 'cast', index: 0, layout: expect.objectContaining({ x: 700, y: 650 }) })]) },
+  });
+  expect(result.a.slots.find(row => row.kind === 'cast')?.selected).toEqual(a.plan.blocks[0]!.scene.cast[0]!.match.selectedRef);
+  expect(result.b.slots.find(row => row.kind === 'cast')?.selected).toEqual(b.plan.blocks[0]!.scene.cast[0]!.match.selectedRef);
+  expect(result.a.slots.find(row => row.kind === 'prop')?.status).toBe(a.plan.blocks[0]!.scene.props[0]!.match.status);
+  expect(result.a.slots.find(row => row.kind === 'cast')?.layout?.x).not.toBe(result.b.slots.find(row => row.kind === 'cast')?.layout?.x);
+  const sessionId = randomUUID();
+  const command = DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+    command: { name: 'script.compare', session: { sessionId, projectId: original.project.id, instanceId: original.openInstanceId },
+      expectedRevision: original.baseRevision, tokenA: a.token, tokenB: b.token, blockIndex: 1 } });
+  const compare = vi.fn(async request => scripts.compare(request));
+  const commit = vi.fn(), preview = vi.fn();
+  const agent = await executeGenesisScriptCommand(command, { plan: vi.fn(), compare, commit, preview });
+  expect(agent).toMatchObject({ ok: true, data: { ...result, revision: original.baseRevision } });
+  expect(compare).toHaveBeenCalledOnce(); expect(commit).not.toHaveBeenCalled(); expect(preview).not.toHaveBeenCalled();
+  expect(plan).not.toHaveBeenCalled();
+  expect(editor.getSnapshot()).toBe(model);
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(bytes);
+  expect(scripts.compare({ ...original, tokenA: a.token, tokenB: a.token, blockIndex: 1 }).ok).toBe(false);
+  expect(scripts.compare({ ...original, tokenA: a.token, tokenB: b.token, blockIndex: 2 }).ok).toBe(false);
+  expect(scripts.compare({ ...original, tokenA: a.token, tokenB: b.token, blockIndex: 1, openInstanceId: original.openInstanceId + 1 }).ok).toBe(false);
+  const different = scripts.plan({ ...original, script: script.replace('缺碗', '杯') });
+  if (!different.ok) throw Error(different.message);
+  expect(scripts.compare({ ...original, tokenA: a.token, tokenB: different.token, blockIndex: 1 }).ok).toBe(false);
+  // Native retained-owner capacity is four tokens; losing A does not replan it.
+  const c = scripts.plan({ ...original, script }), d = scripts.plan({ ...original, script });
+  if (!c.ok || !d.ok) throw Error('Expected more retained candidates');
+  expect(scripts.compare({ ...original, tokenA: a.token, tokenB: b.token, blockIndex: 1 }).ok).toBe(false);
+  expect(scripts.compare({ ...original, tokenA: c.token, tokenB: d.token, blockIndex: 1 }).ok).toBe(true);
+  expect(scripts.compare({ ...original, tokenA: c.token, tokenB: d.token, blockIndex: 1, projectRoot: path.dirname(original.projectRoot) }).ok).toBe(false);
+  editor.updateProject({ ...original.project, name: '新修订' }, '改正式工程');
+  await sync();
+  expect(scripts.compare({ ...original, tokenA: c.token, tokenB: d.token, blockIndex: 1 }).ok).toBe(false);
+  editorProjectStore.clear();
 });

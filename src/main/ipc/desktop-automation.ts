@@ -302,6 +302,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   }
   if (name === 'production.submit' || name === 'edit.submit') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
   if (name === 'project.settings') return { status: 'conditional', reason: 'REVISION_REQUIRED' };
+  if (name === 'script.compare') return { status: 'conditional', reason: 'RETAINED_PLAN_TOKENS_AND_REVISION_REQUIRED' };
   if (name === 'fla.graphic.import' || name === 'fla.parts.import' || name === 'fla.parts.import.status') return flaAvailable
     ? { status: 'conditional', reason: 'FLA_GRAPHIC_PART_PLAN_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_PART_PREVIEW_UNAVAILABLE' };
@@ -329,7 +330,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
   if (name === 'series.continuity' || name === 'library.shelf') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.palette.plan' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'script.compare' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.palette.plan' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -392,6 +393,11 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
     expectedRevision: 0, script: { version: 1, shots: [{ name: '开场', durationMs: 3000 }] } },
     note: 'Replace session and expectedRevision with current state. Plan is read-only; apply the same script and planToken to commit.' },
+  ] : name === 'script.compare' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
+      expectedRevision: 0, tokenA: '550e8400-e29b-41d4-a716-446655440002', tokenB: '550e8400-e29b-41d4-a716-446655440003', blockIndex: 1 },
+      note: 'Compare two live retained script.plan tokens from the same Project revision and exact script; no rerender, apply or physical risk inference.' },
   ] : name === 'job.result.read' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },

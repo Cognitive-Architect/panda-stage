@@ -2920,6 +2920,10 @@ export function EditorShell(): React.JSX.Element {
       async plan(request) {
         return window.pandaStage.assets.planGenesisScript(request);
       },
+      async compare(request) {
+        session.assertNoControllerTransition();
+        return window.pandaStage.assets.compareGenesisScript(request);
+      },
       async commit(request, label, present, settled) {
         session.assertNoControllerTransition();
         return genesisCreate.startScript(request, async snapshot => {

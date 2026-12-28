@@ -186,7 +186,7 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeKneeAuditionApply(request, canCommit)
           : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
-          : genesisScript && (name === 'script.plan' || name === 'script.apply')
+          : genesisScript && (name === 'script.plan' || name === 'script.apply' || name === 'script.compare')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
             : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
               ? executeGenesisVisualCommand(request, genesisScript, canCommit)

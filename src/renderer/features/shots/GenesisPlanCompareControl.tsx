@@ -1,0 +1,79 @@
+import { useRef, useState } from 'react';
+import type { GenesisScriptCompareResponse } from '../../../shared/genesis-script-api';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { Button } from '../../ui/Button';
+import type { GenesisScriptActions } from './GenesisScriptContext';
+
+type Receipt = Extract<GenesisScriptCompareResponse, { ok: true }>;
+type Selection = { snapshot: EditorProjectSnapshot; scope: string; token: string };
+
+export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, blocks, compare, disabled }: {
+  snapshot: EditorProjectSnapshot; instanceId: number; scope: string; token?: string;
+  blocks: readonly number[]; compare: NonNullable<GenesisScriptActions['compare']>; disabled: boolean;
+}) {
+  const [retained, setRetained] = useState<Selection>();
+  const [blockIndex, setBlockIndex] = useState(1);
+  const [result, setResult] = useState<{ key: string; receipt: GenesisScriptCompareResponse }>();
+  const [pending, setPending] = useState<string>();
+  const a = retained?.snapshot === snapshot && retained.scope === scope ? retained.token : undefined;
+  const key = JSON.stringify([scope, a, token, blockIndex, snapshot.revision]);
+  const live = useRef({ key, snapshot }); live.current = { key, snapshot };
+  const ticket = useRef(0);
+  const receipt = result?.key === key ? result.receipt : undefined;
+  function clear() { ++ticket.current; setResult(undefined); setPending(undefined); }
+  async function run() {
+    if (!a || !token || a === token || !blocks.includes(blockIndex) || editorProjectStore.getSnapshot() !== snapshot) return;
+    const generation = ++ticket.current;
+    setPending(key); setResult(undefined);
+    try {
+      const response = await compare({ projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
+        openInstanceId: instanceId, tokenA: a, tokenB: token, blockIndex });
+      if (ticket.current !== generation || live.current.key !== key || live.current.snapshot !== snapshot ||
+          editorProjectStore.getSnapshot() !== snapshot) return;
+      if (response.ok && (response.tokenA !== a || response.tokenB !== token || response.blockIndex !== blockIndex)) {
+        setResult({ key, receipt: { ok: false, message: '比较回执不属于当前两方案与镜头。' } }); return;
+      }
+      setResult({ key, receipt: response });
+    } catch {
+      if (ticket.current === generation && live.current.key === key && live.current.snapshot === snapshot)
+        setResult({ key, receipt: { ok: false, message: '当前候选无法核对，请重新留存方案。' } });
+    } finally { if (ticket.current === generation) setPending(undefined); }
+  }
+  const side = (label: string, value: Receipt['a']) => <section aria-label={label}>
+    <strong>{label} · {value.shotName}</strong>
+    <p>{value.included ? '已纳入' : '已跳过'} · {value.applicable ? '本镜规划可生成' : '本镜规划未完成'} · {value.planHasIssues ? '整套仍有待核对问题' : '规划未报问题'} · {value.durationMs}ms · {value.directorStyle ?? '未登记导演风格'} · 相机键 {value.cameraKeys.length}</p>
+    <p>{value.templateId ? '含模板继承槽位' : '无模板继承'}</p>
+    <ul>{value.slots.map(row => <li key={row.kind + ':' + row.index}
+      title={row.selected ? JSON.stringify(row.selected) : undefined}>
+      {row.kind} {row.index + 1} · {row.name ?? '无名'} · {row.status} · {row.selectedName ?? '未选'}
+      {row.provisional && '（临时规划资源）'}
+      {row.layout && ` · 规划位置 ${row.layout.x}, ${row.layout.y} · 比例 ${row.layout.scaleX}, ${row.layout.scaleY} · ${row.layout.flipX ? '翻转' : '未翻转'}`}
+      {row.sourceSize ? ` · 登记原图 ${row.sourceSize.width}×${row.sourceSize.height}` : ' · 登记尺寸未知'}
+    </li>)}</ul>
+    {value.parseIssues.map((row, i) => <p key={'parse'+i}>{row.code} · {row.message}</p>)}
+    {value.sceneIssues.map((row, i) => <p key={i}>{row.severity} · {row.message}</p>)}
+    {value.dialogueIssues.map(row => <p key={'d' + row.ordinal}>台词 {row.ordinal} · {row.issueCode ?? row.status}</p>)}
+    {value.performanceIssues.map((row, i) => <p key={'p'+i}>动作 {row.action ?? '未识别'} · {row.issueCode ?? row.status}</p>)}
+  </section>;
+  return <details>
+    <summary>同剧本两方案核对</summary>
+    <Button variant="secondary" disabled={disabled || !token} onClick={() => {
+      if (!token || editorProjectStore.getSnapshot() !== snapshot) return;
+      clear(); setRetained({ snapshot, scope, token });
+    }}>留作方案 A</Button>
+    {a && <span>方案 A 已登记；修改选材或布置并等新候选生成，再比较。候选过期须重新留存。</span>}
+    {a && <Button variant="secondary" onClick={() => { clear(); setRetained(undefined); }}>放弃方案 A</Button>}
+    <label>核对镜头<select aria-label="两方案核对镜头" value={blockIndex} onChange={event => { clear(); setBlockIndex(Number(event.currentTarget.value)); }}>
+      {blocks.map(block => <option key={block} value={block}>{block}</option>)}
+    </select></label>
+    <Button variant="secondary" disabled={disabled || !a || !token || a === token || !blocks.includes(blockIndex) || pending === key}
+      onClick={() => void run()}>核对 A 与当前方案 B</Button>
+    {receipt && !receipt.ok && <p role="alert">{receipt.message}</p>}
+    {receipt?.ok && <div aria-label="两方案规划回执">
+      <p>只读规划对照：尺寸按登记原图，相机键仅比较时间、缩放和中心坐标；布局按候选参数。实际遮挡、画面风险、表演适配及补件工时未知；未核对媒体文件或像素，不会采用任何方案。</p>
+      <p>{JSON.stringify(receipt.a.cameraKeys) === JSON.stringify(receipt.b.cameraKeys) && receipt.a.cameraKeys.length
+        ? '登记相机键的时间、缩放和中心坐标相同；其他机位参数未核对，不能确认同机位' : '未证明同机位'}</p>
+      {side('方案 A', receipt.a)}{side('方案 B', receipt.b)}
+    </div>}
+  </details>;
+}

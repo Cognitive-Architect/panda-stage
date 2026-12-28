@@ -50,6 +50,7 @@ export const IPC_CHANNELS = Object.freeze({
   GENESIS_PLAN_VISUAL: 'genesis:plan-visual',
   GENESIS_COMMIT_VISUAL: 'genesis:commit-visual',
   GENESIS_PLAN_SCRIPT: 'genesis:plan-script',
+  GENESIS_COMPARE_SCRIPT: 'genesis:compare-script',
   GENESIS_COMMIT_SCRIPT: 'genesis:commit-script',
   ASSET_IMPORT_DROPPED: 'asset-import:dropped',
   RESOURCE_LIBRARY_PUBLISHED: 'project-resource-library:published',

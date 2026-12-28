@@ -54,7 +54,7 @@ async function executeGenesisScript(
   request: DesktopAutomationRendererRequest, actions: GenesisScriptActions, canCommit: () => boolean, recovery?: Recovery,
 ): Promise<DesktopAutomationResult> {
   const command = request.command;
-  if (command.name !== 'script.plan' && command.name !== 'script.apply') {
+  if (command.name !== 'script.plan' && command.name !== 'script.apply' && command.name !== 'script.compare') {
     return fail('COMMAND_FAILED', 'Expected a script planning command.');
   }
   const before = editorProjectStore.getSnapshot();
@@ -72,6 +72,16 @@ async function executeGenesisScript(
     editorProjectStore.assertProjectOperationIdle();
     const capture = { projectRoot: before.projectRoot, project: before.project,
       baseRevision: before.revision, openInstanceId: instanceId };
+    if (command.name === 'script.compare') {
+      if (!actions.compare) return fail('UNAVAILABLE', 'Native retained-plan comparison is unavailable.');
+      const { tokenA, tokenB, blockIndex } = command;
+      const result = await actions.compare({ ...capture, tokenA, tokenB, blockIndex });
+      if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
+      if (editorProjectStore.getProjectInstanceId() !== instanceId) return fail('STALE_SESSION', 'Original project session changed.');
+      if (editorProjectStore.getSnapshot() !== before) return fail('REVISION_CONFLICT', 'Project changed while comparing.');
+      if (!result.ok) return fail('COMMAND_FAILED', result.message);
+      return { ok: true, data: { ...result, revision: before.revision } };
+    }
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
     if (command.inheritDirectorPreferences === false && (existing || command.direction || command.update || command.directorPreview?.variant === 'alternate'))
       return fail('INVALID_REQUEST', '原稿排练须在不指定导演风格的新镜头计划中选择，确认已有令牌时不可另传。');

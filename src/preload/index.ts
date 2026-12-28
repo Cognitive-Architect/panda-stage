@@ -142,6 +142,7 @@ const pandaStageApi = {
     planGenesisVisual: invokeContract(assetsInvoke.planGenesisVisual),
     commitGenesisVisual: invokeContract(assetsInvoke.commitGenesisVisual),
     planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
+    compareGenesisScript: invokeContract(assetsInvoke.compareGenesisScript),
     commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
     choose: invokeContract(assetsInvoke.choose),
     /**

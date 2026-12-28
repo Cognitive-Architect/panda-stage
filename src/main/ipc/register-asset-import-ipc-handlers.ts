@@ -24,7 +24,7 @@ export interface AssetImportIpcHandlerDependencies {
   chooseRelinkFolder?: (window: BrowserWindow) => Promise<string | null>;
   genesisCompletion?: Pick<GenesisCompletionService, 'health' | 'restore'>;
   genesisVisual?: Pick<GenesisVisualService, 'plan' | 'commit'>;
-  genesisScript?: Pick<GenesisScriptService, 'plan' | 'commit'>;
+  genesisScript?: Pick<GenesisScriptService, 'plan' | 'commit' | 'compare'>;
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
@@ -141,6 +141,14 @@ export function registerAssetImportIpcHandlers(
       assertChannelTrustedSender(event, dependencies.getMainWindow(), plan.channel);
       const parsed = plan.request.safeParse(raw);
       return plan.response.parse(parsed.success ? script.plan(parsed.data) : { ok: false, message: '剧本请求无效。' });
+    });
+    const compare = assetsInvoke.compareGenesisScript;
+    ipc.handle(compare, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), compare.channel);
+      const parsed = compare.request.safeParse(raw);
+      if (!parsed.success) return compare.response.parse({ ok: false, message: '比较候选请求无效。' });
+      try { return compare.response.parse(script.compare(parsed.data)); }
+      catch { return compare.response.parse({ ok: false, message: '当前候选无法核对。' }); }
     });
     const commit = assetsInvoke.commitGenesisScript;
     ipc.handle(commit, async (event, raw: unknown) => {

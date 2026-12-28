@@ -90,6 +90,7 @@ export interface PandaStageBridge {
     planGenesisVisual: ContractInvoke<typeof assetsInvoke.planGenesisVisual>;
     commitGenesisVisual: ContractInvoke<typeof assetsInvoke.commitGenesisVisual>;
     planGenesisScript: ContractInvoke<typeof assetsInvoke.planGenesisScript>;
+    compareGenesisScript: ContractInvoke<typeof assetsInvoke.compareGenesisScript>;
     commitGenesisScript: ContractInvoke<typeof assetsInvoke.commitGenesisScript>;
     choose: ContractInvoke<typeof assetsInvoke.choose>;
     /**

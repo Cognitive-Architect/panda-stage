@@ -2009,6 +2009,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('script.rework.list'), ...Scene, sourceId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw.preview'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid(), expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('script.compare'), ...Scene, expectedRevision: TimeMsSchema,
+    tokenA: z.uuid(), tokenB: z.uuid(), blockIndex: z.int().min(1).max(4000) }).refine(row => row.tokenA !== row.tokenB),
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, inheritDirectorPreferences: z.literal(false).optional(), ...Scene }).strict(),
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, inheritDirectorPreferences: z.literal(false).optional(), planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),

@@ -1,3 +1,4 @@
+import { GenesisPlanCompareControl } from './GenesisPlanCompareControl';
 import { MuseAdaptationDraftControl } from './MuseAdaptationDraftControl';
 import type { MuseAdaptation } from '../../../domain/models/museAdaptation';
 import { ProductionMaterialNeedSchema, type ProductionMaterialNeed } from '../../../shared/production-material-needs';
@@ -1050,6 +1051,11 @@ export function AutoScenePanel({
             needCheck.result.needs.every(row => !['missing', 'unusable', 'ambiguous', 'placeholder', 'unverified'].includes(row.status)) && <li>未发现待选择素材。</li>}
         </ul>}
       </details>}
+      {genesis?.compare && snapshot && projectInstanceId !== null && !quick && !updateMode &&
+        <GenesisPlanCompareControl snapshot={snapshot} instanceId={projectInstanceId} scope={materialKey}
+          token={activePlan && pinnedEntry?.key === inputKey && pinnedEntry.revision === snapshot.revision ? pinnedEntry.token : undefined}
+          blocks={activePlan?.blocks.map(row => row.scene.blockIndex) ?? []} compare={genesis.compare}
+          disabled={workspaceSuspended || submitting} />}
       {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection} raw={rawDirector}
         change={(direction, rawScript) => { setDirectorDirection(direction); setRawDirector(rawScript === true); }} plan={activePlan} disabled={workspaceSuspended || submitting} />}
       <textarea

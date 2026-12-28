@@ -82,18 +82,18 @@ it('discovers a live session and describes real commands without a project or re
     });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
-      total: 13, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+      total: 14, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
     } });
     expect(filtered.data).not.toHaveProperty('cliFlaBatch');
     const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: filtered.data.nextOffset }));
-    expect(remaining).toMatchObject({ ok: true, data: { total: 13, nextOffset: 8 } });
+    expect(remaining).toMatchObject({ ok: true, data: { total: 14, nextOffset: 8 } });
     expect(remaining.data.commands).toHaveLength(7);
     const last = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: remaining.data.nextOffset }));
-    expect(last).toMatchObject({ ok: true, data: { total: 13, nextOffset: null } });
-    expect(last.data.commands).toHaveLength(5);
+    expect(last).toMatchObject({ ok: true, data: { total: 14, nextOffset: null } });
+    expect(last.data.commands).toHaveLength(6);
     const scriptCommands = [...filtered.data.commands, ...remaining.data.commands, ...last.data.commands];
     expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
-      'script.apply', 'script.causal-binding', 'script.causal-cut', 'script.plan', 'script.prop-revision', 'script.rework.list', 'script.rework.withdraw',
+      'script.apply', 'script.causal-binding', 'script.causal-cut', 'script.compare', 'script.plan', 'script.prop-revision', 'script.rework.list', 'script.rework.withdraw',
       'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.preferences.manage', 'script.style.preferences.save', 'script.style.save',
     ]);
     expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
@@ -125,6 +125,15 @@ it('discovers a live session and describes real commands without a project or re
     for (const name of ['project.create', 'batch', 'script.apply']) {
       expect(await run('help', name)).toMatchObject({ ok: true, data: { command: name, schema: { type: 'object' } } });
     }
+    const comparisonHelp = await run('help', 'script.compare');
+    expect(comparisonHelp).toMatchObject({ ok: true, data: { command: 'script.compare', category: 'read', requiresEditor: true, requiresProject: true,
+      schema: { type: 'object', required: expect.arrayContaining(['session','expectedRevision','tokenA','tokenB','blockIndex']) },
+      examples: [{ parameters: { tokenA: expect.any(String), tokenB: expect.any(String), blockIndex: 1 } }],
+    } });
+    expect(scriptCommands).toContainEqual({ name: 'script.compare', category: 'read', requiresProject: true, requiresEditor: true,
+      registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } });
+    for (const example of comparisonHelp.data.examples)
+      expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'script.compare', ...example.parameters }).success).toBe(true);
     const scriptHelp = await run('help', 'script.plan');
     expect(scriptHelp).toMatchObject({ ok: true, data: { command: 'script.plan', schema: { type: 'object' },
       examples: [{ parameters: { script: { version: 1, shots: [{ name: '开场' }] }, expectedRevision: 0 } }],
