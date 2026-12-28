@@ -233,8 +233,14 @@ describe('formal desktop frame observation', () => {
     expect(applyPngOffsets(base, { ...next, previousRequestId: secondJobId })).toBeUndefined();
     expect(applyPngOffsets(base, { ...next, offsets: [100] })).toBeUndefined();
     expect(base.project).toEqual(offset(0));
-    const same = unchangedOffsetFrames(a, b, id)!;
-    expect([0, 250, 500, 1000].map(same)).toEqual([false, false, true, true]);
+    const compare = unchangedOffsetFrames(a, b, id)!;
+    const samples = [0, 250, 500, 1000].map(compare);
+    expect(samples.map(sample => sample.unchanged)).toEqual([false, false, true, true]);
+    // Both the repaired frame and unchanged neighbours publish the current pose.
+    expect(samples.map(sample => sample.evaluated.layers.find(layer => layer.id === IDS.layerAsset)?.x))
+      .toEqual([600, 575, 550, 550]);
+    expect(compare(0).evaluated).toBe(samples[0]!.evaluated);
+    expect(compare(500).evaluated).toBe(samples[2]!.evaluated);
     const changed = structuredClone(b);
     changed.shots[0]!.layers[0]!.opacity = 0.4;
     expect(unchangedOffsetFrames(a, changed, id)).toBeUndefined();
@@ -245,7 +251,7 @@ describe('formal desktop frame observation', () => {
     const multiA = ProjectSchema.parse({ ...a, shots: [a.shots[0]!, sharedOther] });
     const multiB = { ...multiA, shots: [b.shots[0]!, multiA.shots[1]!] };
     const multiSame = unchangedOffsetFrames(multiA, multiB, id)!;
-    expect([0, 250, 500, 1000].map(multiSame)).toEqual([false, false, true, true]);
+    expect([0, 250, 500, 1000].map(time => multiSame(time).unchanged)).toEqual([false, false, true, true]);
     const otherMutated = { ...multiB, shots: [multiB.shots[0]!, { ...multiB.shots[1]!, name: 'Mutated' }] };
     expect(unchangedOffsetFrames(multiA, otherMutated, id)).toBeUndefined();
     const interpChanged = structuredClone(b);
