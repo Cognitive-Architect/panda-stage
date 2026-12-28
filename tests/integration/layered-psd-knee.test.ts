@@ -364,3 +364,84 @@ it('recomposes two overlapping PSD batches into the explicit pristine instance i
     expect(await readFile(sourcePath)).toEqual(bytes);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it('checks the exact imported current actor, previews independent native limb trials and preserves a saved local correction', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-actor-calibration-'));
+  try {
+    const service = new ProjectService();
+    const root = path.join(dir, '装配校准.pandastage');
+    const original = await service.create(root, { name: '装配校准' });
+    const scene = new ShotService().create(original.project, { name: '试演镜头', durationMs: 3000 });
+    const saved = await service.save(root, scene, 1);
+    const snapshot = { project: saved.project, revision: 1, openInstanceId: 3 };
+    const importer = new AssetImportService({ projectService: service, getCurrentProjectSnapshot: () => snapshot });
+    const autoRig = new AutoRigJobService({ disableWorkerThreads: true });
+    const sourcePath = path.join(dir, '人物原稿.psd');
+    const source = writePsdBuffer({ width: 200, height: 240, imageData: pixels(200, 240, 9), children: [
+      section('Torso', 80, 30, 38, 60, 80), section('Head', 86, 5, 24, 24, 110),
+      section('Left Upper Arm', 61, 42, 16, 34, 110), section('Left Forearm', 60, 72, 16, 33, 150),
+      section('Left Hand', 60, 102, 16, 16, 180), section('Right Upper Arm', 119, 42, 16, 34, 110),
+      section('Right Forearm', 119, 72, 16, 33, 150), section('Right Hand', 119, 102, 16, 16, 180),
+      section('Left Thigh', 83, 89, 14, 53, 122), section('Left Shin', 83, 140, 13, 52, 150),
+      section('Left Foot', 82, 190, 20, 14, 70), section('Right Thigh', 103, 89, 14, 53, 122),
+      section('Right Shin', 103, 140, 13, 52, 150), section('Right Foot', 102, 190, 20, 14, 70),
+    ] });
+    await writeFile(sourcePath, source);
+    const shotId = scene.shots[0]!.id;
+    const imported = await importLayeredPsd({ sourcePath, projectRoot: root, project: snapshot.project, shotId,
+      baseRevision: 1, openInstanceId: 3, operationId: randomUUID(), name: '待校准演员' },
+      importer, () => false, () => snapshot, autoRig);
+    const project = (await service.openReadOnly(root)).project;
+    const character = project.characters.find(row => row.id === imported.characterId);
+    if (character?.mode !== 'adaptive-parts') throw Error('expected imported character');
+    const shot = project.shots.find(row => row.id === shotId)!;
+    const layer = shot.layers.find(row => row.source.kind === 'character' && row.source.characterId === character.id)!;
+    const hand = character.bones?.find(row => row.semanticSlot === 'hand.L');
+    const upper = character.bones?.find(row => row.semanticSlot === 'upperArm.L');
+    if (!hand || !upper) throw Error('expected exact native arm');
+    const { editLayerContactMark } = await import('../../src/domain/services/LayerContactMarkService');
+    const otherUpper = character.bones?.find(row => row.semanticSlot === 'upperArm.R');
+    if (!otherUpper) throw Error('expected right arm');
+    const prepared = new CharacterBoneService().applyBonePose(project, { shotId, layerId: layer.id, boneId: otherUpper.id,
+      timeMs: frameTimeMs(10), autoKey: true }, { 'transform.rotationDeg': 10 });
+    const withMark = editLayerContactMark(prepared, shotId, layer.id, {
+      kind: 'contact.mark', timeMs: frameTimeMs(10), mark: { name: '手动握点', kind: 'grip', anchorBoneId: hand.id,
+        start: { x: 120, y: 120 } },
+    });
+    await service.save(root, withMark, imported.savedRevision + 1);
+    editor.open(root, (await service.openReadOnly(root)).project);
+    const before = editor.getSnapshot()!, sessionId = randomUUID();
+    const query = (calibration: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'query', target: { kind: 'actor-performance', shotId, layerId: layer.id,
+        timeMs: frameTimeMs(10), calibration } },
+    }), () => true);
+    const basis = query({ kind: 'basis' });
+    expect(basis).toMatchObject({ ok: true, data: { calibration: { basis: {
+      status: 'sampled-geometry', fileBytesVerified: false, contactVerified: false, occlusionVerified: false,
+      parts: expect.arrayContaining([expect.objectContaining({ partId: hand.partId, geometry: 'sampled', image: expect.objectContaining({ assetId: expect.any(String), recordedSha256: expect.stringMatching(/^[0-9a-f]{64}$/u), originalPsd: expect.objectContaining({sha256:createHash('sha256').update(source).digest('hex')}) }) })]),
+      hands: expect.arrayContaining([expect.objectContaining({ side: 'L', boneId: hand.id, marks: [expect.objectContaining({ name: '手动握点' })] })]),
+    } } } });
+    const knee = query({ kind: 'knee', side: 'L' }), raise = query({ kind: 'raise-hand', side: 'L' });
+    expect(knee).toMatchObject({ ok: true, data: { calibration: { trial: { status: 'native-preview-required', actualBendDeg: expect.any(Number) } } } });
+    expect(raise).toMatchObject({ ok: true, data: { calibration: { trial: { status: 'native-preview-required', raisedStagePx: expect.any(Number) } } } });
+    const walk = query({ kind: 'walk' });
+    // A fully bone-bound turn may suppress a part-based gait. Never claim observed
+    // movement if the formal evaluator cannot show it. The separate gait support
+    // fixture verifies a compatible part-based route.
+    expect(walk).toMatchObject({ ok: true, data: { calibration: { trial: { status: expect.stringMatching(/^(native-preview-required|unavailable)$/) } } } });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    const correction = new CharacterBoneService().applyBonePose(before.project, { shotId, layerId: layer.id,
+      boneId: upper.id, timeMs: frameTimeMs(10), autoKey: true }, { 'transform.rotationDeg': 12 });
+    editor.updateProject(correction, '单独校准上臂');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    await service.save(root, correction, imported.savedRevision + 2);
+    editor.clear();
+    const reopened = (await service.openReadOnly(root)).project;
+    const currentLayer = reopened.shots[0]!.layers.find(row => row.id === layer.id)!;
+    expect(currentLayer.shotMotion?.tracks).toEqual(correction.shots[0]!.layers.find(row => row.id === layer.id)!.shotMotion?.tracks);
+    expect(currentLayer.contactMarks).toEqual(withMark.shots[0]!.layers.find(row => row.id === layer.id)!.contactMarks);
+    expect(await readFile(sourcePath)).toEqual(source);
+  } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
+});

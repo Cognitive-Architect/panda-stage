@@ -356,6 +356,12 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
     ]) }),
   z.strictObject({ kind: z.literal('actor-performance'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema,
     localPoint: ArrayPoint.optional(),
+    calibration: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('basis') }),
+      z.strictObject({ kind: z.literal('knee'), side: z.enum(['L', 'R']) }),
+      z.strictObject({ kind: z.literal('raise-hand'), side: z.enum(['L', 'R']) }),
+      z.strictObject({ kind: z.literal('walk') }),
+    ]).optional(),
     grip: z.strictObject({ propLayerId: z.uuid(), handBoneId: z.uuid(), markId: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('layer-visual'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),

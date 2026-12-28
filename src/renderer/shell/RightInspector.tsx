@@ -1038,7 +1038,7 @@ export function RightInspector({
   const characterPerformanceTools = snapshot && currentShot && selection.layer?.source.kind === 'character' ? (
     <>
       <ActorPerformanceOptions key={`performance:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-        snapshot={snapshot} shot={currentShot} layer={selection.layer} suspended={editingSuspended} />
+        snapshot={snapshot} shot={currentShot} layer={selection.layer} suspended={editingSuspended} onPreview={onPreviewDraft} />
       <CharacterActionAtTimeControl
         key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         project={snapshot.project} shot={currentShot} layer={selection.layer} docked={dockedCharacter}
