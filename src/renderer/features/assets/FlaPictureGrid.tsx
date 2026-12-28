@@ -19,7 +19,8 @@ export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ 
 const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
 const methods = { browse: '', filename: '按文件名', 'color-layout': '按色彩和构图', 'chinese-clip-vit-b-16': '按画面' };
 const methodLimits = { IMAGE_MODEL_FAILED: '图像模型推理失败，已回退',
-  TEXT_MODEL_FAILED: '文本模型推理失败', TEXT_MODEL_UNAVAILABLE: '未使用文本模型' };
+  TEXT_MODEL_FAILED: '文本模型推理失败', TEXT_MODEL_UNAVAILABLE: '未使用文本模型',
+  LOW_DISK_VISUAL_PAUSED: '空间不足，识图暂缓', VISUAL_WORKLOAD_PAUSED: '识图已暂停' };
 const layouts = [
   ['grid', '网格', LayoutGrid], ['masonry', '瀑布流', GalleryVerticalEnd], ['list', '紧凑列表', List],
 ] as const;

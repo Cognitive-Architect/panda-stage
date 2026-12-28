@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, statfs, writeFile } from 'node:fs/promises';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { ArsenalVisualWorkloadSchema, type ArsenalVisualWorkload } from '../../shared/resource-library-api';
+import { LOW_IDLE_DISK_BYTES } from './IdleRenderService';
 import { z } from 'zod';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { privateArsenalCacheFile } from './arsenal-cache-path';
 
 const Location = z.strictObject({ directory: z.string().min(1).max(32767), owner: z.uuid().optional(),
   directoryId: z.string().regex(/^\d+:\d+$/).optional() }).refine(x => !!x.owner === !!x.directoryId);
-const Settings = z.strictObject({ location: Location, cacheMiB: z.int().min(16).max(192), clear: Location.optional() });
+const Settings = z.strictObject({ location: Location, cacheMiB: z.int().min(16).max(192), visualWorkload: ArsenalVisualWorkloadSchema.default('normal'), clear: Location.optional() });
 const maxBytes = 128 * 1024;
 const marker = '.panda-arsenal-cache.json';
 const cacheNames = ['desktop-library-index-v1.json', 'desktop-library-symbols-v1.sqlite', 'desktop-library-visual-v1.sqlite'];
@@ -43,11 +46,21 @@ function valid(location: Location, profile: string) {
 // Cache roots are picked by the trusted desktop dialog. A distinct owned
 // directory avoids collisions with source archives and other disk contents.
 // Knowledge, original files and project outputs never resolve through here.
-export async function createArsenalStorage(userData: string) {
+type ResourceSample = { diskPressure: 'normal' | 'low' | 'unknown'; diskAvailableBytes: number | null };
+export type ArsenalResourcePolicy = {
+  refresh(force?: boolean): Promise<ResourceSample & { visualFileLimit: number; visualWorkload: ArsenalVisualWorkload }>;
+  canWrite(): boolean;
+};
+async function freeDisk(directory: string) {
+  const volume = await statfs(directory);
+  return volume.bavail * volume.bsize;
+}
+
+export async function createArsenalStorage(userData: string, diskBytes = freeDisk) {
   const profile = await realpath(await mkdir(userData, { recursive: true }).then(() => userData));
   const targetPath = path.join(profile, 'arsenal-cache-settings-v1.json');
   const fallback: Location = { directory: profile };
-  let settings: z.infer<typeof Settings> = { location: fallback, cacheMiB: 192 };
+  let settings: z.infer<typeof Settings> = { location: fallback, cacheMiB: 192, visualWorkload: 'normal' };
   let warning = false;
   try { settings = await readBoundedJsonFile(targetPath, maxBytes, Settings, 'Arsenal cache settings') ?? settings; }
   catch { warning = true; }
@@ -113,6 +126,40 @@ export async function createArsenalStorage(userData: string) {
   if (!candidate) throw Error('本机配置目录不可用。');
   const bound = candidate;
   const active = { ...bound.location, cacheMiB: settings.cacheMiB };
+  // Cache and decoder scratch may reside on separate disks. Probe free space
+  // rather than allocating test files; ordinary lookup never depends on a
+  // successful probe. Reuse the existing idle-render reserve.
+  let pressure: ResourceSample = { diskPressure: 'unknown', diskAvailableBytes: null };
+  let checkedAt = -Infinity;
+  let checking: Promise<void> | undefined;
+  function visualFileLimit() {
+    return pressure.diskPressure === 'low' || settings.visualWorkload === 'paused' ? 0
+      : settings.visualWorkload === 'light' ? 100 : 1000;
+  }
+  const resources: ArsenalResourcePolicy = {
+    async refresh(force = false) {
+      if (!checking && (force || performance.now() - checkedAt >= 1000)) {
+        checking = Promise.all([...new Set([active.directory, tmpdir()])].map(async directory => {
+          try {
+            const bytes = await diskBytes(directory);
+            return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+          } catch { return null; }
+        })).then(samples => {
+          const known = samples.filter((bytes): bytes is number => bytes !== null);
+          const low = known.some(bytes => bytes < LOW_IDLE_DISK_BYTES);
+          const complete = known.length === samples.length;
+          pressure = { diskPressure: low ? 'low' : complete ? 'normal' : 'unknown',
+            diskAvailableBytes: complete ? Math.min(...known) : null };
+          checkedAt = performance.now();
+        }).finally(() => { checking = undefined; });
+      }
+      await checking;
+      return { ...pressure, visualFileLimit: visualFileLimit(), visualWorkload: settings.visualWorkload };
+    },
+    canWrite: () => pressure.diskPressure !== 'low',
+  };
+  await resources.refresh(true);
+
   function allowFile(file: string) {
     return path.dirname(file) === active.directory && cacheNames.includes(path.basename(file)) && bound.check();
   }
@@ -143,12 +190,13 @@ export async function createArsenalStorage(userData: string) {
       unavailable: !configured || warning || existingBytes === null,
       restartRequired: settings.location.directory !== active.directory || settings.cacheMiB !== active.cacheMiB || !!settings.clear,
       clearPending: !!settings.clear, clearDirectory: settings.clear?.directory,
-      knowledgeDirectory: profile,
+      knowledgeDirectory: profile, ...pressure, visualWorkload: settings.visualWorkload,
+      visualFileLimit: visualFileLimit(), visualDevice: 'cpu' as const,
     };
   }
 
   let changing = false;
-  async function change(request: { directory?: string; cacheMiB?: number; clear?: boolean; cancelClear?: boolean }) {
+  async function change(request: { directory?: string; cacheMiB?: number; visualWorkload?: ArsenalVisualWorkload; clear?: boolean; cancelClear?: boolean }) {
     if (changing) throw Error('正在保存缓存设置，请稍后重试。');
     changing = true;
     try {
@@ -162,10 +210,11 @@ export async function createArsenalStorage(userData: string) {
         await writeFile(path.join(created, marker), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
         location = { directory: await realpath(created), owner, directoryId: directoryId(created) };
       }
-      await save(Settings.parse({ location, cacheMiB: request.cacheMiB ?? settings.cacheMiB,
+      await save(Settings.parse({ location, cacheMiB: request.cacheMiB ?? settings.cacheMiB, visualWorkload: request.visualWorkload ?? settings.visualWorkload,
         clear: request.cancelClear ? undefined : request.clear ? bound.location : settings.clear }));
+      await resources.refresh(true);
       return status();
     } finally { changing = false; }
   }
-  return { active, status, change, allowFile };
+  return { active, status, change, allowFile, resources };
 }

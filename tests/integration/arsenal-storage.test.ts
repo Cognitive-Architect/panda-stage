@@ -8,6 +8,11 @@ import { createLibrarySymbolIndex } from '../../src/main/ipc/desktop-library-sym
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { createArsenalStorage } from '../../src/main/services/arsenal-storage';
+import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import { FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
 
 it('moves and clears only disposable Arsenal indexes at restart, preserving offline knowledge and formal outputs', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-storage-')));
@@ -165,4 +170,103 @@ it('reports an existing oversized index without claiming it shrank and can cance
     await storage.change({ cancelClear: true });
     expect(storage.status()).toMatchObject({ clearPending: false, restartRequired: false });
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('suspends heavy visual work and persistent cache growth on simulated low disk, retaining live names and resuming', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-workload-')));
+  const profile = path.join(root, 'profile'), sources = path.join(root, 'materials');
+  await mkdir(profile); await mkdir(sources);
+  const original = path.join(sources, 'actor.png');
+  const knowledge = path.join(profile, 'arsenal-choices-v1.sqlite'), output = path.join(root, 'formal.mp4');
+  const png = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  await Promise.all([writeFile(original, png), writeFile(knowledge, 'manual'), writeFile(output, 'formal')]);
+  let available = 8 * 1024 * 1024;
+  const storage = await createArsenalStorage(profile, async () => available);
+  const index = createDesktopLibraryDirectoryIndex(profile, 128, storage.allowFile, storage.resources);
+  let decoded = 0;
+  const visual = createLibraryVisualSearch(profile, index, async (_file, side) => {
+    decoded++;
+    return Buffer.alloc(side * side * 4, 255);
+  }, undefined, undefined, profile, 64, storage.allowFile, storage.resources);
+  const signal = new AbortController().signal;
+  const listing = () => searchDesktopLibrary({ name: 'library.search', roots: [sources], search: 'actor' }, signal, index);
+  try {
+    expect(storage.status()).toMatchObject({ diskPressure: 'low', visualDevice: 'cpu', visualFileLimit: 0 });
+    expect(await listing()).toMatchObject({ ok: true, data: { candidates: [{ relativePath: 'actor.png' }] } });
+    await expect(stat(path.join(profile, 'desktop-library-index-v1.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const ref = { root: sources, relativePath: 'actor.png' };
+    expect(await visual.search({ name: 'library.visual', roots: [sources], text: 'actor' }, signal))
+      .toMatchObject({ ok: true, data: { method: 'filename', limitations: ['LOW_DISK_VISUAL_PAUSED'] } });
+    const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual });
+    try {
+      expect(FlaLibraryResultSchema.parse(await browser.read(sources, { kind: 'visual', text: 'actor' })))
+        .toMatchObject({ kind: 'pictures', method: 'filename', limitations: ['LOW_DISK_VISUAL_PAUSED'],
+          items: [{ relativePath: 'actor.png' }] });
+      const found = await listing();
+      if (!found.ok) throw Error(found.message);
+      const sourceVersion = (found.data.candidates as { sourceVersion: string }[])[0]!.sourceVersion;
+      await expect(browser.read(sources, { kind: 'visual', reference: { relativePath: 'actor.png', sourceVersion } }))
+        .rejects.toThrow('可用空间不足');
+    } finally { browser.close(); }
+    expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref], method: 'color-layout' }, signal))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(decoded).toBe(0);
+    expect(await readFile(knowledge, 'utf8')).toBe('manual');
+    expect(await readFile(output, 'utf8')).toBe('formal');
+    expect(await readFile(original)).toEqual(png);
+    const projects = new ProjectService();
+    const project = await projects.createAt(root, '低空间模拟作品', { name: '低空间模拟作品' });
+    await projects.save(project.projectRoot, { ...project.project, name: '继续创作' }, 1);
+    expect((await projects.open(project.projectRoot)).project.name).toBe('继续创作');
+    available = 2 * 1024 ** 3;
+    await storage.resources.refresh(true);
+    await storage.change({ visualWorkload: 'light' });
+    expect(storage.status()).toMatchObject({ diskPressure: 'normal', visualWorkload: 'light', visualFileLimit: 100 });
+    expect(await listing()).toMatchObject({ ok: true });
+    expect((await stat(path.join(profile, 'desktop-library-index-v1.json'))).size).toBeGreaterThan(0);
+    expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref],
+      method: 'color-layout', fileLimit: 1000 }, signal)).toMatchObject({ ok: true, data: {
+      method: 'color-layout', budget: { fileLimit: 100 }, candidates: [{ relativePath: 'actor.png' }],
+    } });
+    expect(decoded).toBeGreaterThan(0);
+    await storage.change({ visualWorkload: 'paused' });
+    expect(await visual.search({ name: 'library.visual', roots: [sources], references: [ref] }, signal))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const reopened = await createArsenalStorage(profile, async () => available);
+    expect(reopened.status()).toMatchObject({ visualWorkload: 'paused', visualFileLimit: 0 });
+  } finally {
+    await visual.close(); index.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('releases the current visual scratch before pausing further admissions and retains unknown files', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-pressure-transition-')));
+  const profile = path.join(root, 'profile'), source = path.join(root, 'source');
+  await mkdir(profile); await mkdir(source);
+  const png = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>';
+  await writeFile(path.join(source, 'a.svg'), svg); await writeFile(path.join(source, 'b.svg'), svg);
+  await writeFile(path.join(source, 'reference.png'), png);
+  const unknown = path.join(profile, 'unknown.tmp'); await writeFile(unknown, 'unowned');
+  let free = 2 * 1024 ** 3;
+  const storage = await createArsenalStorage(profile, async () => free);
+  const index = createDesktopLibraryDirectoryIndex(profile, 128, storage.allowFile, storage.resources);
+  const scratch: string[] = [];
+  const visual = createLibraryVisualSearch(profile, index, async (file, side) => {
+    if (file !== path.join(source, 'reference.png')) {
+      scratch.push(path.dirname(file));
+      free = 1; await storage.resources.refresh(true);
+    }
+    return Buffer.alloc(side * side * 4, 255);
+  }, { generate: async (_file, output) => { await writeFile(output, png); } }, undefined,
+  profile, 64, storage.allowFile, storage.resources);
+  try {
+    const result = await visual.search({ name: 'library.visual', roots: [source], search: '.svg', method: 'color-layout',
+      references: [{ root: source, relativePath: 'reference.png' }] }, new AbortController().signal);
+    expect(result).toMatchObject({ ok: true, data: { limitations: ['LOW_DISK_VISUAL_PAUSED'],
+      scan: { filesScanned: 1, nextFileOffset: 1 }, budget: { stopReason: 'resource-paused' }, candidates: [{ relativePath: 'a.svg' }] } });
+    expect(scratch).toHaveLength(1);
+    await expect(stat(scratch[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(unknown, 'utf8')).toBe('unowned');
+  } finally { await visual.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });

@@ -900,13 +900,13 @@ async function initialize(): Promise<void> {
   const arsenalStorage = await createArsenalStorage(app.getPath('userData'));
   const cacheMiB = arsenalStorage.active.cacheMiB;
   const visualCacheMiB = Math.floor(cacheMiB / 3);
-  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(arsenalStorage.active.directory, cacheMiB - visualCacheMiB, arsenalStorage.allowFile);
+  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(arsenalStorage.active.directory, cacheMiB - visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
   const thumbnailGenerator = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath);
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
   const libraryShelf = createArsenalShelf(app.getPath('userData'));
   const comparisonPreview = new FFmpegThumbnailGenerator(mediaTools.ffmpegPath, 1024);
   const libraryVisualSearch = createLibraryVisualSearch(app.getPath('userData'), libraryDirectoryIndex, undefined, comparisonPreview, libraryMedia,
-    arsenalStorage.active.directory, visualCacheMiB, arsenalStorage.allowFile);
+    arsenalStorage.active.directory, visualCacheMiB, arsenalStorage.allowFile, arsenalStorage.resources);
   const resourceImportHandlers =
     registerProjectResourceImportIpcHandlers({
       importAssets,

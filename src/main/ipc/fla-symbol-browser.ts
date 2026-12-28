@@ -3,7 +3,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -53,7 +53,7 @@ const Pictures = z.object({
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
-  limitations: z.array(z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE'])).optional(),
+  limitations: z.array(LibraryVisualLimitationSchema).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
   scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
     unavailableDirectories: z.int() }).optional(),
@@ -127,6 +127,8 @@ const nativePlan = z.object({ nextCommand: z.object({
 function data(result: DesktopAutomationResult) {
   if (!result.ok) {
     if (result.message === 'SOURCE_CHANGED') throw Error('来源已更新，请重新搜索。');
+    if (result.message === 'LOW_DISK_VISUAL_PAUSED') throw Error('可用空间不足，识图暂缓；仍可按名称查找。');
+    if (result.message === 'VISUAL_WORKLOAD_PAUSED') throw Error('识图已暂停，可在素材缓存中恢复或按名称查找。');
     if (result.code === 'UNAVAILABLE') throw Error('正在处理另一项素材，请稍后重试。');
     throw Error('当前素材已失效，请重新选择。');
   }

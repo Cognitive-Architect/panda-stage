@@ -122,8 +122,10 @@ export function registerProjectResourceImportIpcHandlers(
           }
           if (action === 'clear' && (!await cache.confirmClear(window) || current !== chosen))
             return contract.response.parse({ status: 'cancelled' });
+          if (action === 'status') await cache.storage.resources.refresh(true);
           const status = action === 'status' ? cache.storage.status()
-            : await cache.storage.change({ directory, cacheMiB: request.budgetMiB, clear: action === 'clear', cancelClear: action === 'cancel-clear' });
+            : await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload,
+              clear: action === 'clear', cancelClear: action === 'cancel-clear' });
           return contract.response.parse({ status: 'arsenal-cache', ...status });
         }
         if (request.kind === 'sequence-import') {

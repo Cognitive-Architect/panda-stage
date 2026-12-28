@@ -76,12 +76,12 @@ function frameBitmap(rgba: Uint8Array, side: number) {
 }
 
 export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
-  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader, cacheDirectory = userData, cacheMiB?: number, guard?: ArsenalCacheFileGuard) {
+  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader, cacheDirectory = userData, cacheMiB?: number, guard?: ArsenalCacheFileGuard, resources?: import('../services/arsenal-storage').ArsenalResourcePolicy) {
   const settings = { model: 'chinese-clip-vit-b-16', defaultFileLimit: 1000, softDeadlineMs: 8000,
     fallback: { text: 'filename', image: 'color-layout' } };
   const model = createLibraryEncoder(path.join(userData, 'models', settings.model));
   const basic = createLibraryEncoder();
-  const cache = createVisualCache(cacheDirectory, cacheMiB, guard);
+  const cache = createVisualCache(cacheDirectory, cacheMiB, guard, resources?.canWrite);
   const inspect = new MediaInspectionService();
   const hashes = new HashService();
 
@@ -136,9 +136,22 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     frameAspect?: Reference['aspect'], access?: Pick<ArsenalShelf, 'mayPreview' | 'takeVisual'>): Promise<DesktopAutomationResult> {
     const mayPreview = access?.mayPreview;
     const started = performance.now(), deadline = started + settings.softDeadlineMs;
-    const fileLimit = command.fileLimit ?? settings.defaultFileLimit;
     signal.throwIfAborted();
+    const policy = await resources?.refresh();
+    signal.throwIfAborted();
+    const fileLimit = Math.min(command.fileLimit ?? settings.defaultFileLimit, policy?.visualWorkload === 'light' ? policy.visualFileLimit : Infinity);
     const text = command.text, references = command.references ?? [];
+    if (policy?.visualFileLimit === 0) {
+      const reason = policy.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED';
+      if (!text) return { ok: false, code: 'UNAVAILABLE', message: reason };
+      // Name lookup stays on the existing metadata-only path, no model or
+      // image decode is started while resource-intensive work is paused.
+      const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots, extensions: [...extensions],
+        search: text, pathFilter: command.search, limit: command.limit, offset: command.fileOffset }, signal, index);
+      if (!result.ok) return result;
+      return { ok: true, data: { ...result.data, method: 'filename', limitations: [reason], visualCoverage: 0,
+        nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
+    }
     const aspects = references.map(r => r.aspect);
     if (pixels) aspects.push(frameAspect);
     const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
@@ -254,6 +267,15 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         const { root, relativePath } = source;
         const file = path.join(root, relativePath);
         const wasAdmitted = admitted.has(file);
+        // Finish the admitted window (including a model-failure replay) but
+        // stop before charging or decoding an additional source.
+        const now = !replay ? await resources?.refresh() : undefined;
+        signal.throwIfAborted();
+        if (now?.visualFileLimit === 0) {
+          limitations.push(now.diskPressure === 'low' ? 'LOW_DISK_VISUAL_PAUSED' : 'VISUAL_WORKLOAD_PAUSED');
+          scan.nextFileOffset = fileOffset + visited.length;
+          break;
+        }
         if (!replay && (scan.filesScanned >= fileLimit || admitted.size >= fileLimit ||
           (visited.length > 0 && performance.now() > deadline))) {
           scan.nextFileOffset = fileOffset + visited.length;
@@ -299,7 +321,8 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       signal.throwIfAborted();
       const budget = { fileLimit, remainingFiles: fileLimit - Math.max(admitted.size, scan.filesScanned),
         stopReason: scan.nextFileOffset === null ? (scan.budgetSkipped ? 'scope-limit' : 'complete')
-          : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
+          : limitations.some(reason => reason.endsWith('VISUAL_PAUSED') || reason === 'VISUAL_WORKLOAD_PAUSED') ? 'resource-paused'
+            : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
       return { ok: true, data: { candidates, scan: { ...scan, ...directories }, budget, evidence, method: encoder.method, framing, limitations,
         ...(encoder.modelVersion ? { modelVersion: encoder.modelVersion } : {}),
         ...(encoder.textModelVersion && evidence.some(row => 'kind' in row && row.kind === 'text')
@@ -314,6 +337,6 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
   }
 
   async function close() { cache.close(); await model.close(); }
-  async function status() { return { ...settings, ...await model.status() }; }
+  async function status() { return { ...settings, ...await model.status(), ...await resources?.refresh() }; }
   return { search, browse, related, close, status };
 }

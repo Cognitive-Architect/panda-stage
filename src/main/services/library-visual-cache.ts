@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { arsenalCacheFileIdentity, privateArsenalCacheFile, type ArsenalCacheFileGuard } from './arsenal-cache-path';
 
 // Disposable CPU results only. Paths, prompts, raw image data and casting decisions stay out of this file.
-export function createVisualCache(userData: string, cacheMiB = 64, guard?: ArsenalCacheFileGuard) {
+export function createVisualCache(userData: string, cacheMiB = 64, guard?: ArsenalCacheFileGuard, canWrite = () => true) {
   let db: DatabaseSync | undefined, disabled = false;
   let openedIdentity: string | undefined;
 
@@ -26,6 +26,7 @@ export function createVisualCache(userData: string, cacheMiB = 64, guard?: Arsen
   function open() {
     if (!safe()) { close(); return; }
     if (db || disabled) return db;
+    if (!canWrite()) return;
     try {
       const sqlite = process.getBuiltinModule('node:sqlite');
       if (!sqlite) return;
@@ -61,7 +62,7 @@ export function createVisualCache(userData: string, cacheMiB = 64, guard?: Arsen
         } catch { return; }
       },
       write(values: Float32Array) {
-        if (!current(cache)) return;
+        if (!canWrite() || !current(cache)) return;
         try {
           cache?.prepare('INSERT OR REPLACE INTO features(source, version, vector) VALUES(?, ?, ?)')
             .run(key, version, Buffer.from(values.buffer, values.byteOffset, values.byteLength));

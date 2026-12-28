@@ -67,8 +67,8 @@ function isFresh(listing: Pick<Listing, 'indexedAtMs'>, now = Date.now()) {
 }
 
 /** A disposable search hint, never an authorization or import receipt. */
-export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCacheMiB?: number, guard?: ArsenalCacheFileGuard) {
-  const symbols = createLibrarySymbolIndex(userData, symbolCacheMiB, guard);
+export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCacheMiB?: number, guard?: ArsenalCacheFileGuard, resources?: import('../services/arsenal-storage').ArsenalResourcePolicy) {
+  const symbols = createLibrarySymbolIndex(userData, symbolCacheMiB, guard, resources?.canWrite);
   type Members = Awaited<ReturnType<typeof listZipFlas>>;
   const archives = new Map<string, { version: string; listing: Members; weight: number; indexedAtMs: number }>();
   let archiveSize = 0;
@@ -194,6 +194,7 @@ export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCach
 
   async function read(root: string, directory: string, refresh = false,
     onTransfer?: (name: string, target: string) => void): Promise<readonly Row[]> {
+    await resources?.refresh();
     await (loaded ??= load());
     const before = await lstat(directory, { bigint: true });
     if (!before.isDirectory() || before.isSymbolicLink()) throw new Error('Not a directory.');
@@ -257,9 +258,10 @@ export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCach
   }
 
   async function flush(): Promise<void> {
-    if (!targetPath || !changed || !privateArsenalCacheFile(targetPath, guard)) return;
+    await resources?.refresh();
+    if (!targetPath || !changed || resources?.canWrite() === false || !privateArsenalCacheFile(targetPath, guard)) return;
     while (writing) await writing;
-    if (!changed || !privateArsenalCacheFile(targetPath, guard)) return;
+    if (!changed || resources?.canWrite() === false || !privateArsenalCacheFile(targetPath, guard)) return;
     changed = false;
     const filePath = targetPath;
     const entries: Listing[] = [];
@@ -277,9 +279,9 @@ export function createDesktopLibraryDirectoryIndex(userData?: string, symbolCach
       temporaryPath: path.join(path.dirname(filePath), '.library-index-' + randomUUID() + '.tmp'),
       maxBytes: MAX_INDEX_BYTES,
       label: 'Desktop library index',
-      beforeWrite: () => { if (!privateArsenalCacheFile(filePath, guard)) throw Error('Cache location changed.'); },
-      afterSync: () => { if (!privateArsenalCacheFile(filePath, guard)) throw Error('Cache location changed.'); },
-    }).catch(() => undefined);
+      beforeWrite: () => { if (resources?.canWrite() === false || !privateArsenalCacheFile(filePath, guard)) throw Error('Cache write unavailable.'); },
+      afterSync: () => { if (resources?.canWrite() === false || !privateArsenalCacheFile(filePath, guard)) throw Error('Cache write unavailable.'); },
+    }).catch(() => { if (resources?.canWrite() === false) changed = true; });
     try { await writing; }
     finally { writing = undefined; }
   }

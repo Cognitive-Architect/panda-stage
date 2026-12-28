@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowLeft, ArchiveRestore, FolderSync, Save } from 'lucide-react';
-import type { ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
+import type { ArsenalVisualWorkload, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
 import { Button, IconButton } from '../../ui';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
@@ -45,11 +45,11 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       setError(e instanceof Error ? e.message : '请重新选择文件。');
     } finally { setBusy(false); }
   }
-  async function cacheOperation(action: 'status' | 'choose' | 'configure' | 'clear' | 'cancel-clear', budgetMiB?: number) {
+  async function cacheOperation(action: 'status' | 'choose' | 'configure' | 'clear' | 'cancel-clear', budgetMiB?: number, visualWorkload?: ArsenalVisualWorkload) {
     setBusy(true);
     setError('');
     try {
-      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'arsenal-cache', action, budgetMiB, libraryToken });
+      const reply = await window.pandaStage.projectResourceImport.library!({ kind: 'arsenal-cache', action, budgetMiB, libraryToken, ...(visualWorkload ? { visualWorkload } : {}) });
       if (reply.status === 'error') throw Error(reply.message);
       if (reply.status === 'arsenal-cache') setCache(reply);
     } catch (e) { setError(e instanceof Error ? e.message : '无法保存缓存设置。'); }
@@ -127,6 +127,18 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         {[...new Set([16, 32, 64, 128, 192, cache.budgetMiB])].sort((a, b) => a - b)
           .map(size => <option key={size} value={size}>{size} MiB</option>)}
       </select></label>
+      {cache.visualWorkload && <>
+        <label>识图工作量 <select value={cache.visualWorkload} disabled={busy}
+          onChange={e => void cacheOperation('configure', undefined, e.target.value as ArsenalVisualWorkload)}>
+          <option value="normal">正常（默认每批 1000 件）</option>
+          <option value="light">少量（每批最多 100 件）</option>
+          <option value="paused">暂停（仍可按名称查找）</option>
+        </select></label>
+        <div>当前设备：CPU（暂无受支持显卡后端）</div>
+        {cache.diskAvailableBytes !== undefined && cache.diskAvailableBytes !== null && <div>缓存与临时盘可用空间：{size(cache.diskAvailableBytes)}</div>}
+        {cache.diskPressure === 'low' ? <span role="status">可用空间不足，暂缓识图和新增缓存；名称查找仍可用。</span>
+          : cache.diskPressure === 'unknown' ? <span role="status">可用空间待核对。</span> : null}
+      </>}
       <div>现有 SQLite 索引：{cache.existingBytes === null ? '待核对' : size(cache.existingBytes)}</div>
       {cache.overBudget && <span role="status">已有索引超过单项预算；调低上限不释放旧空间，可在清理后重建。</span>}
       <div className="arsenal-transfer-tools">

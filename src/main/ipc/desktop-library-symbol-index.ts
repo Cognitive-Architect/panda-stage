@@ -42,7 +42,7 @@ function pack(json: string, size: number) {
 
 // A fresh file stat and containment check must precede every lookup. A hit
 // supplies names only. Inspection and placement always reopen the chosen source.
-export function createLibrarySymbolIndex(userData?: string, cacheMiB = 128, guard?: ArsenalCacheFileGuard) {
+export function createLibrarySymbolIndex(userData?: string, cacheMiB = 128, guard?: ArsenalCacheFileGuard, canWrite = () => true) {
   let database: DatabaseSync | undefined;
   let openedIdentity: string | undefined;
   let unavailable = false;
@@ -81,6 +81,7 @@ export function createLibrarySymbolIndex(userData?: string, cacheMiB = 128, guar
   function openIndex() {
     if (!safe()) { close(); return; }
     if (database || unavailable) return database;
+    if (!canWrite()) return;
     try {
       const sqlite = process.getBuiltinModule('node:sqlite');
       if (!sqlite) throw Error('No embedded SQLite.');
@@ -159,7 +160,7 @@ export function createLibrarySymbolIndex(userData?: string, cacheMiB = 128, guar
         } catch { /* Try the regular symbol list. */ }
       },
       saveCodes(value: string, previous?: string) {
-        if (!current(db)) return;
+        if (!canWrite() || !current(db)) return;
         try {
           const codes = (previous ?? '') + '\n' + value;
           if (value.length <= MAX_BYTES_PER_FILE && storeCodes?.run(codes, key, version).changes)
@@ -183,7 +184,7 @@ export function createLibrarySymbolIndex(userData?: string, cacheMiB = 128, guar
         } catch { return; }
       },
       write(rows: Rows) {
-        if (!db || !current(db)) return;
+        if (!canWrite() || !db || !current(db)) return;
         try {
           const payload = JSON.stringify(rows);
           const size = Buffer.byteLength(payload);
