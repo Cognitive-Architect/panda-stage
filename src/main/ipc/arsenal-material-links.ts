@@ -1,8 +1,9 @@
-import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { ArsenalMaterialResultSchema, type ArsenalMaterialAction, type ArsenalMaterialFile } from '../../shared/fla-library-api';
+import { ArsenalAuthorField, ArsenalMaterialResultSchema, type ArsenalMaterialAction, type ArsenalMaterialFile } from '../../shared/fla-library-api';
 import type { z } from 'zod';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { HashService } from '../services/HashService';
@@ -10,6 +11,7 @@ import { listZipFlas } from '../services/fla-library-zip';
 import { selectedSourceVersion, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 import { isPairedPreview, resolveLibrarySource } from './desktop-automation-library';
+import { authorClaims, directoryAuthorText, isAuthorText, sameAuthorStem, summarizeAuthorDocuments } from './arsenal-author-notes';
 import { ShelfNotice } from './arsenal-shelf-records';
 
 type Result = z.infer<typeof ArsenalMaterialResultSchema>;
@@ -116,12 +118,12 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
     return { detached: saved.detached, comparisons: saved.comparisons.slice(offset, offset + 8),
       ...(saved.comparisons.length > offset + 8 ? { nextComparisonOffset: offset + 8 } : {}) };
   }
-  if (action.type === 'material-description') {
-    if (!isDescription(action.file.relativePath)) throw new ShelfNotice('请选择 TXT 或 Markdown 说明。');
-    const current = await verify(action.file);
+  async function readDescription(file: ArsenalMaterialFile) {
+    if (!isAuthorText(file.relativePath)) throw new ShelfNotice('请选择 UTF-8 文本说明。');
+    const current = await verify(file);
     if (current.info.size > 65_536n) throw new ShelfNotice('说明太长，请直接查阅原件。');
     const handle = await open(current.target, 'r');
-    let text: string;
+    let text: string, sha256: string;
     try {
       const buffer = Buffer.alloc(Number(current.info.size));
       if (selectedSourceVersion(await handle.stat({ bigint: true })) !== current.sourceVersion ||
@@ -129,12 +131,145 @@ export async function runMaterialLinks(db: DatabaseSync, root: string, action: A
           selectedSourceVersion(await handle.stat({ bigint: true })) !== current.sourceVersion) {
         throw new ShelfNotice('说明版本已变化，请重新查看。');
       }
-      await verify(action.file);
+      await verify(file);
       // Plain data only, no markdown execution or external loading.
       text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+      sha256 = createHash('sha256').update(buffer).digest('hex');
     } finally { await handle.close(); }
+    assertPermitted(file);
+    return { text, sha256 };
+  }
+  // Final author report validation is bounded to at most eight 64 KiB files.
+  // The caller has just checked local availability without opening leaves.
+  // No awaited work after these checks can expose an earlier stale report.
+  function currentAuthorText(doc: ArsenalMaterialFile & { sha256: string }) {
+    const target = path.join(root, doc.relativePath);
+    if (!permittedNow(doc)) return false;
+    let fd: number | undefined;
+    try {
+      const initial = lstatSync(target, { bigint: true });
+      if (!initial.isFile() || initial.size > 65_536n || selectedSourceVersion(initial) !== doc.sourceVersion) return false;
+      fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+      if (selectedSourceVersion(fstatSync(fd, { bigint: true })) !== doc.sourceVersion) return false;
+      const bytes = Buffer.alloc(Number(initial.size));
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (!count) return false;
+        offset += count;
+      }
+      return selectedSourceVersion(fstatSync(fd, { bigint: true })) === doc.sourceVersion &&
+        selectedSourceVersion(lstatSync(target, { bigint: true })) === doc.sourceVersion &&
+        createHash('sha256').update(bytes).digest('hex') === doc.sha256 && permittedNow(doc);
+    } catch { return false; }
+    finally { if (fd !== undefined) closeSync(fd); }
+  }
+  if (action.type === 'material-description') {
+    if (!isDescription(action.file.relativePath)) throw new ShelfNotice('请选择 TXT 或 Markdown 说明。');
+    const { text } = await readDescription(action.file);
     assertPermitted(action.file);
     return { kind: 'material-description', text };
+  }
+  if (action.type === 'material-author' || action.type === 'material-author-record') {
+    const { anchor } = action;
+    const current = await verify(anchor);
+    const parent = path.posix.dirname(anchor.relativePath);
+    const docAllowed = (file: ArsenalMaterialFile) => path.posix.dirname(file.relativePath) === parent &&
+      file.relativePath !== anchor.relativePath && isAuthorText(file.relativePath);
+    if (action.type === 'material-author-record') {
+      const { document, documentDigest, field, value } = action;
+      if (!docAllowed(document)) throw new ShelfNotice('请选择当前素材同目录的原文说明。');
+      if ((await stored(anchor, document)).detached) throw new ShelfNotice('该说明已解除关联。');
+      const sourceDigest = await digest(anchor);
+      const first = await readDescription(document);
+      if (first.sha256 !== documentDigest || !first.text.includes(value)) throw new ShelfNotice('说明已变化或摘录不在原文，请重新核对。');
+      const [sourceFinal, docFinal] = await Promise.all([digest(anchor), readDescription(document)]);
+      if (sourceFinal !== sourceDigest || docFinal.sha256 !== documentDigest || !docFinal.text.includes(value)) {
+        throw new ShelfNotice('素材或说明已变化，请重新查看。');
+      }
+      assertPermitted(anchor, document);
+      const prior = readStored(db, root, anchor, document, sourceDigest, documentDigest);
+      if (prior.detached) throw new ShelfNotice('该说明已解除关联。');
+      if (db.prepare('SELECT 1 FROM material_author_notes WHERE root=? AND source=? AND source_digest=? AND document=? AND document_digest=? AND field=? AND value=?')
+        .get(root, identity(anchor), sourceDigest, identity(document), documentDigest, field, value)) return { kind: 'material-author-recorded' };
+      const count = db.prepare('SELECT count(*) AS n FROM material_author_notes WHERE root=? AND source=? AND source_digest=?')
+        .get(root, identity(anchor), sourceDigest);
+      if (Number(count?.n ?? 0) >= 64) throw new ShelfNotice('已达到当前素材人工摘录上限。');
+      db.prepare('INSERT OR IGNORE INTO material_author_notes(root,source,source_digest,document,document_digest,field,value) VALUES(?,?,?,?,?,?,?)')
+        .run(root, identity(anchor), sourceDigest, identity(document), documentDigest, field, value);
+      return { kind: 'material-author-recorded' };
+    }
+    type AuthorResult = Extract<Result, { kind: 'material-author' }>;
+    const documents: AuthorResult['documents'] = [];
+    const hasNotes = db.prepare('SELECT 1 FROM material_author_notes WHERE root=? AND source=? LIMIT 1').get(root, identity(anchor));
+    const sourceDigest = hasNotes ? await digest(anchor) : undefined;
+    const currentRows = sourceDigest ? db.prepare('SELECT document,document_digest,field,value FROM material_author_notes WHERE root=? AND source=? AND source_digest=? LIMIT 65')
+      .all(root, identity(anchor), sourceDigest) : [];
+    const explicitPaths = new Set(currentRows.flatMap(row => {
+      try {
+        const [relativePath] = JSON.parse(String(row.document));
+        return typeof relativePath === 'string' ? [relativePath] : [];
+      } catch { return []; }
+    }));
+    const names = (await readdir(path.dirname(current.target))).sort();
+    const candidates = names.map(name => parent === '.' ? name : parent + '/' + name)
+      .filter(relativePath => docAllowed({ relativePath, sourceVersion: '' }) &&
+        (sameAuthorStem(anchor.relativePath, relativePath) || directoryAuthorText(relativePath) || explicitPaths.has(relativePath)))
+      .sort((a, b) => Number(!sameAuthorStem(anchor.relativePath, a)) - Number(!sameAuthorStem(anchor.relativePath, b)));
+    let incomplete = candidates.length > 8 || currentRows.length > 64 || currentRows.some(row => {
+      try { return !candidates.includes(JSON.parse(String(row.document))[0]); } catch { return true; }
+    });
+    for (const relativePath of candidates.slice(0, 8)) {
+      const candidate = await discovered(relativePath).catch(() => undefined);
+      if (!candidate) { incomplete = true; continue; }
+      try {
+        if ((await stored(anchor, candidate)).detached) continue;
+        const doc = await readDescription(candidate);
+        const linked = !anchor.archiveEntry && sameAuthorStem(anchor.relativePath, relativePath);
+        const storedClaims = currentRows.filter(row => row.document === identity(candidate) && row.document_digest === doc.sha256);
+        const explicit = storedClaims.length > 0;
+        const parsed = linked ? authorClaims(doc.text) : { claims: [], incomplete: false };
+        incomplete ||= parsed.incomplete || (explicitPaths.has(relativePath) && !explicit);
+        const claims = [...parsed.claims];
+        for (const row of storedClaims) {
+          const field = ArsenalAuthorField.safeParse(row.field), value = String(row.value);
+          if (field.success && doc.text.includes(value) && !claims.some(claim => claim.field === field.data && claim.value === value)) {
+            if (claims.length >= 64) { incomplete = true; break; }
+            claims.push({ field: field.data, value, manual: true });
+          }
+        }
+        documents.push({ ...candidate, ...doc, scope: explicit ? 'confirmed' : linked ? 'same-stem' : 'directory', claims });
+      } catch { incomplete = true; }
+    }
+    // A correction may have been created while another document was read.
+    // Only hash the selected source when exact pair history or manual evidence
+    // exists; the final DB gate below also covers a newly created pair.
+    const hasPairHistory = (doc: ArsenalMaterialFile) => !!db.prepare(
+      'SELECT 1 FROM material_links WHERE root=? AND source=? AND companion=? LIMIT 1')
+      .get(root, identity(anchor), identity(doc));
+    const finalSourceDigest = sourceDigest !== undefined || documents.some(hasPairHistory) ? await digest(anchor) : undefined;
+    if (sourceDigest && finalSourceDigest !== sourceDigest) throw new ShelfNotice('素材版本已变化，请重新查看。');
+    const finalAnchor = await verify(anchor);
+    // Check availability after all earlier asynchronous text reads. Do not
+    // canonicalize or open a cloud-only / denied document during this pass.
+    const local = await Promise.all([anchor, ...documents].map(async doc => {
+      const target = path.join(root, doc.relativePath);
+      return allowedLexically(target) && await queryWindowsFileAvailability(target, signal) === 'local';
+    }));
+    if (!local[0]) throw new ShelfNotice('素材尚未到本机或当前不可读取。');
+    assertPermitted(anchor);
+    if (selectedSourceVersion(lstatSync(finalAnchor.target, { bigint: true })) !== finalAnchor.sourceVersion)
+      throw new ShelfNotice('素材版本已变化，请重新查看。');
+    const permitted = documents.filter((doc, index) => {
+      if (!local[index + 1] || !currentAuthorText(doc)) return false;
+      // These synchronous exact digest lookups are last: a concurrent detach
+      // during any earlier await must not expose the old claims. If a pair
+      // first appeared after the source digest check, conservatively omit it.
+      return !hasPairHistory(doc) || (!!finalSourceDigest &&
+        !readStored(db, root, anchor, doc, finalSourceDigest, doc.sha256).detached);
+    });
+    incomplete ||= permitted.length !== documents.length;
+    return ArsenalMaterialResultSchema.parse(summarizeAuthorDocuments(permitted, incomplete));
   }
   if (action.type === 'material-links') {
     const { anchor } = action;

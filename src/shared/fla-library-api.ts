@@ -89,6 +89,14 @@ const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expecte
 export const ArsenalMaterialIdentity = z.strictObject({ ...FileIdentity,
   archiveEntry: CandidateIdentity.archiveEntry });
 const MaterialCompanion = z.strictObject(FileIdentity);
+export const ArsenalAuthorField = z.enum(['author','source','license','rights','classification','structure','catalog']);
+export type ArsenalAuthorField = z.infer<typeof ArsenalAuthorField>;
+const AuthorValue = z.string().trim().min(1).max(400);
+const AuthorDigest = z.hash('sha256');
+const AuthorClaim = z.strictObject({ field: ArsenalAuthorField, value: AuthorValue, manual: z.boolean() });
+const AuthorDocument = MaterialCompanion.extend({ sha256: AuthorDigest, text: z.string().max(65_536),
+  scope: z.enum(['same-stem','directory','confirmed']), claims: z.array(AuthorClaim).max(64) });
+
 const ComparisonTarget = z.strictObject({ libraryItemName: CandidateIdentity.libraryItemName.optional(),
   sourceTimelineIndex: SceneIndex.optional(), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
 }).refine(t => oneTimeline(t) && t.frameIndex < t.frameCount);
@@ -98,6 +106,9 @@ export const ArsenalMaterialActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('material-links'), anchor: ArsenalMaterialIdentity, offset: z.int().nonnegative().optional(),
     comparisonOffset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('material-description'), file: MaterialCompanion }),
+  z.strictObject({ type: z.literal('material-author'), anchor: ArsenalMaterialIdentity }),
+  z.strictObject({ type: z.literal('material-author-record'), anchor: ArsenalMaterialIdentity, document: MaterialCompanion,
+    documentDigest: AuthorDigest, field: ArsenalAuthorField, value: AuthorValue }),
   z.strictObject({ type: z.literal('material-note'), source: ArsenalMaterialIdentity, companion: MaterialCompanion,
     ...Selection, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u), companionTimeMs: MaterialComparison.shape.companionTimeMs, text: MaterialComparison.shape.text }),
   z.strictObject({ type: z.literal('material-detach'), source: ArsenalMaterialIdentity, companion: MaterialCompanion }),
@@ -111,6 +122,10 @@ export const ArsenalMaterialResultSchema = z.discriminatedUnion('kind', [
     comparisons: z.array(MaterialComparison).max(8), nextComparisonOffset: z.int().nonnegative().optional(),
   })).max(48), next: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('material-description'), text: z.string().max(65_536) }),
+  z.strictObject({ kind: z.literal('material-author-recorded') }),
+  z.strictObject({ kind: z.literal('material-author'), documents: z.array(AuthorDocument).max(8), incomplete: z.boolean(),
+    fields: z.array(z.strictObject({ field: ArsenalAuthorField, status: z.enum(['reported','unknown']),
+      value: AuthorValue.optional(), reason: z.enum(['missing','conflict','incomplete']).optional() })).length(7) }),
 ]);
 export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   ...ArsenalMaterialActionSchema.options,

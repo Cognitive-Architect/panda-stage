@@ -17,7 +17,7 @@ import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
 
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
-type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' }>;
+type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
 const groups = {
   all: '',
@@ -88,6 +88,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, term TEXT NOT NULL, relation TEXT NOT NULL,
           UNIQUE(root,category,term,relation)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS material_author_notes (
+          root TEXT NOT NULL, source TEXT NOT NULL, source_digest TEXT NOT NULL, document TEXT NOT NULL,
+          document_digest TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL,
+          PRIMARY KEY(root,source,source_digest,document,document_digest,field,value)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
           UNIQUE(root,category,query)
@@ -152,7 +157,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
     const db = database();
     if (action.type === 'material-links' || action.type === 'material-description' || action.type === 'material-note' ||
-        action.type === 'material-detach' || action.type === 'material-attach') {
+        action.type === 'material-detach' || action.type === 'material-attach' ||
+        action.type === 'material-author' || action.type === 'material-author-record') {
       return runMaterialLinks(db, await openLibraryRoot(directory), ArsenalMaterialActionSchema.parse(action),
         file => source === 'director' || (access.canOperate(file, 2) && mayPreview(file)), select, undefined,
         file => source === 'director' || (access.canOperateLexical(file, 2) && mayPreview(file)));

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ArsenalMaterialFile, FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { ArsenalAuthorNotes } from './ArsenalAuthorNotes';
 import { Button } from '../../ui';
 
 type List = Extract<FlaLibraryResult, { kind: 'material-links' }>['materials'];
@@ -16,6 +17,7 @@ export function ArsenalMaterialLinks({ anchor, invoke, locked, onSource, onCompa
   onLinks?(rows: List): void;
 }) {
   const [rows, setRows] = useState<List>();
+  const [authorRevision, setAuthorRevision] = useState(0);
   const [offset, setOffset] = useState(0);
   const [comparisonOffset, setComparisonOffset] = useState(0);
   const [next, setNext] = useState<number>();
@@ -40,6 +42,7 @@ export function ArsenalMaterialLinks({ anchor, invoke, locked, onSource, onCompa
     }
   }
   return <div className="arsenal-material-links">
+    <ArsenalAuthorNotes key={authorRevision} anchor={anchor} invoke={invoke} locked={locked || busy} />
     <Button variant="secondary" disabled={locked || busy} aria-expanded={!!rows}
       onClick={() => rows ? (setRows(undefined), setDescription(undefined)) : void perform(() => load(0, 0))}>关联材料</Button>
     {rows && <>
@@ -57,8 +60,9 @@ export function ArsenalMaterialLinks({ anchor, invoke, locked, onSource, onCompa
           onClick={() => onCompare(pair(row))}>对照</Button>}
         <Button variant="secondary" disabled={locked || busy} onClick={() => void perform(async () => {
           const source = fileOf(row.kind === 'source' ? row : anchor), companion = pair(row.kind === 'source' ? anchor : row);
-          await invoke({ kind: 'shelf', action: { type: row.detached ? 'material-attach' : 'material-detach', source, companion } });
-          if (alive.current) { setDescription(undefined); await load(); }
+          const result = await invoke({ kind: 'shelf', action: { type: row.detached ? 'material-attach' : 'material-detach', source, companion } });
+          if (result?.kind !== 'material-links') throw Error('关联更正未确认。');
+          if (alive.current) { setAuthorRevision(value => value + 1); setDescription(undefined); await load(); }
         })}>{row.detached ? '恢复关联' : '解除关联'}</Button>
         {row.comparisons.map((note, index) => <small className="arsenal-material-note" key={index}>
           {note.target.libraryItemName ?? '场景 ' + ((note.target.sourceTimelineIndex ?? 0) + 1)} · 第 {note.target.frameIndex + 1}/{note.target.frameCount} 帧
