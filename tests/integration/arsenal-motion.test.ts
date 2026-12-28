@@ -1,10 +1,12 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import { createArsenalMotion } from '../../src/main/ipc/arsenal-motion';
 import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import * as versions from '../../src/main/services/selected-source-version';
 import type { FlaStaticSnapshotRasterizeInput } from '../../src/main/services/fla-static-snapshot-render-session';
 
 it('samples a real symbol at reduced size without preempting a formal render, accepting stale versions or substituting nearby names', async () => {
@@ -63,8 +65,40 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     const scene = { kind: 'motion' as const, relativePath: target.relativePath, sourceVersion, sourceTimelineIndex: 0, position: 0 };
     expect(await motion.sample(root, scene)).toMatchObject({ frameIndex: 0, originalSize: { width: 2400, height: 1800 } });
     expect(await motion.sample(root, { ...scene, sourceTimelineIndex: 1 })).toBeNull();
+    const expectedDigest = createHash('sha256').update(await readFile(source)).digest('hex');
+    const guarded = { ...target, expectedDigest };
+    let granted = true;
+    const permission = () => granted;
+    expect(await motion.sample(root, guarded, permission)).toMatchObject({ frameIndex: 0 });
+    granted = false;
+    expect(await motion.sample(root, guarded, permission)).toBeNull(); // even a previous exact cached frame
+    granted = true;
+    expect(await motion.sample(root, { ...guarded, expectedDigest: '0'.repeat(64) }, permission)).toBeNull();
+    rasterize.mockImplementationOnce(async input => {
+      granted = false;
+      return { width: input.width, height: input.height, pixelCount: input.pixelCount, pngBytes: new Uint8Array([1, 2, 3]) };
+    });
+    expect(await motion.sample(root, { ...guarded, position: 1 }, permission)).toBeNull();
+    granted = true;
+    expect(await motion.sample(root, { ...guarded, position: 1 }, permission)).toMatchObject({ frameIndex: 29 });
+    const rendered = rasterize.mock.calls.length;
+    // Some Windows filesystems preserve metadata during an in-place same-size
+    // rewrite. Emulate that identity collision while retaining real file hashing.
+    const original = await readFile(source), replacement = Buffer.from(original);
+    replacement[replacement.length - 1] ^= 1;
+    expect(replacement.length).toBe(original.length);
+    expect(createHash('sha256').update(replacement).digest('hex')).not.toBe(expectedDigest);
+    const metadata = vi.spyOn(versions, 'selectedSourceVersion').mockReturnValue(sourceVersion);
+    const asyncPin = vi.spyOn(versions, 'matchesSelectedSource').mockResolvedValue(true);
+    const syncPin = vi.spyOn(versions, 'matchesSelectedSourceSync').mockReturnValue(true);
+    try {
+      await writeFile(source, replacement);
+      expect(await motion.sample(root, guarded, permission)).toBeNull(); // old cache hit is refused
+      expect(await motion.sample(root, { ...guarded, position: .5 }, permission)).toBeNull(); // old prepared source is refused
+      expect(rasterize.mock.calls.length).toBe(rendered);
+    } finally { metadata.mockRestore(); asyncPin.mockRestore(); syncPin.mockRestore(); }
     await writeFile(source, 'updated');
     expect(await motion.sample(root, target)).toBeNull();
-    expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(rasterize).toHaveBeenCalledTimes(rendered);
   } finally { motion.clear(); await rm(root, { recursive: true, force: true }); }
 });

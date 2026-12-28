@@ -20,6 +20,7 @@ import type { Project } from '../../src/domain/models/project';
 import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
 import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import * as windowsVolume from '../../src/main/services/windows-volume';
+import * as selectedVersions from '../../src/main/services/selected-source-version';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
@@ -449,6 +450,28 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
     }, { timeout: 10_000 });
     expect((await session.run('library.shelf', { root: materials, action: { type: 'list' } })).data.items)
       .toContainEqual(expect.objectContaining({ id: first }));
+    // Director intake uses the same actual queue and shelf, never re-searches
+    // or starts another parser. Pending unpinned rows stay anonymous.
+    const handoffBrowser = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const handoff = FlaLibraryResultSchema.parse(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A }));
+      expect(handoff).toMatchObject({ kind: 'inspection-handoff', batchId: A, rows: [
+        { status: 'retained', card: { id: first }, sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+        { status: 'pending', candidate: { libraryItemName: '甲/背面' }, frameIndex: 0 },
+        { status: 'unavailable', reason: 'source-unverified' },
+      ] });
+      expect(checking).toHaveBeenCalledTimes(2);
+      expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: first }))
+        .toMatchObject({ cover: { cardId: first, pngBase64: expect.any(String) } });
+      expect(await handoffBrowser.read(materials, { kind: 'inspection-handoff', batchId: A, coverId: randomUUID() }))
+        .not.toHaveProperty('cover');
+      const unrelated = await handoffBrowser.read(dir, { kind: 'inspection-handoff', batchId: A });
+      expect(unrelated).toMatchObject({ kind: 'inspection-handoff', rows: [
+        { status: 'unavailable' }, { status: 'unavailable' }, { status: 'unavailable' },
+      ] });
+      expect(JSON.stringify(unrelated)).not.toContain('甲/背面');
+    } finally { handoffBrowser.close(); }
+
     await queue({ type: 'submit', batchId: B, retain: true, candidates: [urgent] });
     await queue({ type: 'move', batchId: B, beforeId: A });
     expect((await queue({ type: 'status' })).data.batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([B, A]);
@@ -502,10 +525,29 @@ it('queues two native inspection batches, drains one item, reorders and resumes 
     }, { timeout: 10_000 });
     expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
     expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2, pending: 1 });
+    const pinnedBrowser = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const result = await pinnedBrowser.read(materials, { kind: 'inspection-handoff', batchId: B });
+      if (result?.kind !== 'inspection-handoff' || !result.rows[0]?.candidate) throw Error('Missing exact retained row');
+      const { relativePath, sourceVersion, libraryItemName } = result.rows[0].candidate;
+      await expect(pinnedBrowser.read(materials, { kind: 'inspect', relativePath, sourceVersion, libraryItemName,
+        frameIndex: result.rows[0].frameIndex, expectedDigest: '0'.repeat(64) })).rejects.toThrow('来源已更新');
+      expect(checking).toHaveBeenCalledTimes(3);
+    } finally { pinnedBrowser.close(); }
+
     // The granted alias remains lexically outside the now-revoked canonical
     // directory. Status must not leak the historical preview or shelf card.
     await session.shelf.setAgentPreview(materials, false);
     expect(session.shelf.mayPreview(alias)).toBe(true);
+    const rejectedHandoff = createFlaSymbolBrowser(() => session!.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const redacted = await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B });
+      expect(redacted).toMatchObject({ kind: 'inspection-handoff', rows: [{ status: 'unavailable', reason: 'restricted-or-outside' }] });
+      expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].shelfId);
+      expect(await rejectedHandoff.read(alias, { kind: 'inspection-handoff', batchId: B, coverId: urgentDone.items[0].shelfId }))
+        .not.toHaveProperty('cover');
+    } finally { rejectedHandoff.close(); }
+
     const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
     try {
       const redacted = await status(B);
@@ -1273,6 +1315,7 @@ async function rehearsalFixture(duration: number, verifyProject?: ArsenalProject
   const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
   return { dir, jobs, browser, shelf, start, pngBytes, fail: (value: boolean) => { fail = value; },
     pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
+    resume: () => { hold = false; complete?.(); complete = undefined; },
     async close() {
       complete?.();
       browser.close();
@@ -1529,6 +1572,44 @@ it('records native actor trial success and failure and preserves the old evidenc
     await expect(shelf.run(dir, { type: 'actor-trials', anchor }, 'agent')).rejects.toThrow();
   } finally { await close(); }
 });
+
+it('withholds an exact handoff rehearsal when its grant is revoked during native frame rendering', async () => {
+  const { dir, jobs, shelf, pause, pending, resume, close } = await rehearsalFixture(3);
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
+  try {
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing exact source');
+    const { relativePath, libraryItemName, sourceVersion } = search.items[0];
+    const expectedDigest = createHash('sha256').update(await readFile(path.join(dir, relativePath))).digest('hex');
+    const item = await browser.read(dir, { kind: 'inspect', relativePath, libraryItemName, sourceVersion, expectedDigest });
+    if (item?.kind !== 'preview') throw Error('Missing exact preview');
+    pause(true);
+    const running = browser.read(dir, { kind: 'rehearse', jobId: item.jobId, previewId: item.previewId })
+      .then(value => ({ value }), error => ({ error: String(error) }));
+    await vi.waitFor(() => expect(pending()).toBe(true));
+    await shelf.setAgentPreview(dir, false);
+    resume();
+    expect(await running).toEqual({ error: expect.stringContaining('SOURCE_CHANGED_OR_RESTRICTED') });
+    await shelf.setAgentPreview(dir, true);
+    expect(await shelf.run(dir, { type: 'actor-trials', anchor: { relativePath, sourceVersion, libraryItemName } }, 'director')).toMatchObject({ items: [] });
+    // A stable-metadata in-place rewrite still must fail before a new native
+    // frame operation can use the old cached inspection source.
+    const file = path.join(dir, relativePath), bytes = await readFile(file), changed = Buffer.from(bytes);
+    changed[changed.length - 1] ^= 1;
+    expect(createHash('sha256').update(changed).digest('hex')).not.toBe(expectedDigest);
+    const metadata = vi.spyOn(selectedVersions, 'selectedSourceVersion').mockReturnValue(sourceVersion);
+    const asyncPin = vi.spyOn(selectedVersions, 'matchesSelectedSource').mockResolvedValue(true);
+    const syncPin = vi.spyOn(selectedVersions, 'matchesSelectedSourceSync').mockReturnValue(true);
+    const changeFrame = vi.spyOn(jobs, 'changeSymbolFrame');
+    try {
+      await writeFile(file, changed);
+      await expect(browser.read(dir, { kind: 'frame', jobId: item.jobId, previewId: item.previewId, frameIndex: 1 }))
+        .rejects.toThrow('SOURCE_CHANGED_OR_RESTRICTED');
+      expect(changeFrame).not.toHaveBeenCalled();
+    } finally { metadata.mockRestore(); asyncPin.mockRestore(); syncPin.mockRestore(); changeFrame.mockRestore(); }
+  } finally { resume(); browser.close(); await close(); }
+}, 15_000);
+
 
 it('lists and auditions loose media in the chosen folder without returning a root or desktop commands', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'arsenal-loose-media-'));

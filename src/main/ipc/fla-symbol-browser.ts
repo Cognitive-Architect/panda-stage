@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { splitSelectedSourceVersion } from '../services/selected-source-version';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -193,7 +193,7 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
-  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; jobs: Jobs; sequenceId?: string } | undefined;
+  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string; jobs: Jobs; sequenceId?: string } | undefined;
   let controller: AbortController | undefined;
   let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
   function close() {
@@ -231,7 +231,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     if (operation.kind === 'motion-stop') { pictures.motion?.clear(); return null; }
     if (operation.kind === 'motion') {
       if (controller || !pictures.motion) return null;
-      return pictures.motion.sample(directory, operation);
+      if (operation.expectedDigest && !pictures.shelf) return null;
+      return pictures.motion.sample(directory, operation, operation.expectedDigest && pictures.shelf
+        ? source => pictures.shelf!.mayPreview(source) && pictures.shelf!.canOperateLexical(source, 2) : undefined);
     }
     if (operation.kind === 'agent-access') {
       if (!pictures.shelf) throw Error('选集服务暂不可用。');
@@ -266,6 +268,14 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (request.signal.aborted) return null;
         throw error;
       } finally { thumbnails.delete(request); }
+    }
+    if (operation.kind === 'inspection-handoff') {
+      const jobs = getJobs();
+      if (!jobs) throw Error('助手精查批次不可用。');
+      const request = new AbortController();
+      thumbnails.add(request);
+      try { return await jobs.reviewInspectionHandoff(directory, operation.batchId, request.signal, operation.coverId); }
+      finally { thumbnails.delete(request); }
     }
     if (operation.kind === 'history-check') {
       if (!pictures.shelf) throw Error('历史来源授权无法核对。');
@@ -400,21 +410,52 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       }
       const jobs = getJobs();
       if (!jobs?.hasSnapshotPreview) throw Error('元件预览服务未就绪。');
+      const grant = (file: string) => !!pictures.shelf && pictures.shelf.mayPreview(file) && pictures.shelf.canOperateLexical(file, 2);
+      async function pinHandoff(session: NonNullable<typeof active>) {
+        const lexical = path.resolve(session.directory, session.relativePath);
+        const source = jobs!.sourceForJob(session.id);
+        if (!session.expectedDigest || !source || !grant(lexical) || !grant(source)) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        const ref = { root: session.directory, relativePath: session.relativePath, expectedSource: session.sourceVersion, archiveEntry: session.archiveEntry };
+        const pin = await resolveLibrarySource(ref, true, new HashService(), signal, grant);
+        if (pin.reason || pin.kind !== 'fla' || pin.source !== source || splitSelectedSourceVersion(pin.selectedVersion).digest !== session.expectedDigest)
+          throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        return () => {
+          signal.throwIfAborted();
+          if (active !== session || jobs!.sourceForJob(session.id) !== source || !grant(lexical) || !grant(source) ||
+              !matchesSelectedSourceSync(lexical, pin.sourceVersion, source)) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        };
+      }
       if (operation.kind === 'inspect') {
+        if (operation.expectedDigest && !pictures.shelf) throw Error('助手来源权限不可核对。');
         const { relativePath, sourceVersion, libraryItemName, archiveEntry } = operation;
         const started = data(await inspectDesktopLibrary({ name: 'library.inspect', root: directory, relativePath,
           archiveEntry, expectedSource: sourceVersion, libraryItemName, sourceTimelineIndex: operation.sourceTimelineIndex,
-          frameIndex: operation.frameIndex }, signal, jobs.start));
+          frameIndex: operation.frameIndex }, signal, (...args) => {
+            if (operation.expectedDigest && splitSelectedSourceVersion(args[1]).digest !== operation.expectedDigest)
+              return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
+            return jobs.start(...args);
+          }, operation.expectedDigest && pictures.shelf
+            ? source => [path.resolve(directory, relativePath), source].every(file =>
+              pictures.shelf!.mayPreview(file) && pictures.shelf!.canOperateLexical(file, 2)) : undefined));
         const id = z.uuid().parse(started.jobId);
         if (signal.aborted) { jobs.cancelSymbol(id); return null; }
-        active = { id, directory, relativePath, sourceVersion, archiveEntry, jobs };
+        active = { id, directory, relativePath, sourceVersion, archiveEntry, expectedDigest: operation.expectedDigest, jobs };
       } else if (operation.kind === 'frame') {
+        if (active?.expectedDigest) (await pinHandoff(active))();
         data(jobs.changeSymbolFrame(operation.jobId, operation.previewId, operation.frameIndex));
       }
       const id = active!.id;
       const selection = Selection.parse(await ready(() => jobs.symbolStatus(id), signal));
       const { actions, snapshot, previewId } = selection;
+      const guarded = active?.expectedDigest ? active : undefined;
+      if (guarded) {
+        if (snapshot.source.sha256 !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        (await pinHandoff(guarded))();
+      }
       if (operation.kind === 'companion') {
+        // Companion media was not an exact submitted handoff candidate.
+        // The director can explicitly open it through the ordinary source route.
+        if (guarded) throw Error('助手批次不核对配图，请从普通来源明确选择。');
         if (operation.previewId !== previewId || !active || !isPairedPreview(active.relativePath, operation.relativePath)) {
           throw Error('配图与当前来源不匹配。');
         }
@@ -464,7 +505,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         session.sequenceId = sequenceId;
         if (operation.kind === 'rehearse') {
           rehearsal = { previewId, sequenceId, signal };
-          const selected = jobs.shelfSelection(id, previewId);
+          const selected = guarded ? undefined : jobs.shelfSelection(id, previewId);
           if (selected && selected.sourceTimelineIndex === undefined) trialEvidence = { selected, jobId: id, previewId, sequenceId,
             range: { startFrameIndex: range.startFrameIndex, endFrameIndex: range.endFrameIndex }, failure: 'render-failed' };
         }
@@ -482,7 +523,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           ? '场景里有多个相同实例，请改用逐帧动画或静帧。' : '场景首帧没有匹配的可编辑实例，请换一种方式。');
         prepared = { mode, plan: native.data.nextCommand.params.plan };
       } else throw Error('该元件不支持所选方式。');
-      if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
+      if (guarded) (await pinHandoff(guarded))();
+      else if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
       signal.throwIfAborted();
       if (operation.kind === 'rehearse' && prepared.mode === 'sequence') {
         const sequenceId = prepared.manifest.sequence.requestId;
@@ -490,6 +532,12 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (!source || !pictures.shrink) throw Error('此动作的试播画面暂不可用。');
         const clip = await makeRehearsal(sequenceId, source, pictures.shrink, signal);
         signal.throwIfAborted();
+        if (guarded) {
+          // A handoff is a read-only, grant-bound trial. Ordinary director
+          // rehearsals retain their existing actor-trial history owner.
+          (await pinHandoff(guarded))();
+          return clip;
+        }
         const receipt = await retainTrial('rendered', clip.fps);
         signal.throwIfAborted();
         return pictures.shelf && trialEvidence ? { ...clip, receipt: receipt ? 'recorded' : 'unavailable' } : clip;

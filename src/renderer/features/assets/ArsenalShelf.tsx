@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
 import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
-import { shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
+import { shelfApproval, type ArsenalCard, type ArsenalInspectionHandoff, type FlaLibraryCandidate, type ArsenalFilter, type ArsenalShelfAction, type ArsenalTaxonomyMapping } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
@@ -21,11 +21,16 @@ const groups = { active: '本轮保留', favorites: '收藏', 'director-approved
 
 const detached = (card: ArsenalCard) => card.candidate.sourceVersion.startsWith('shelf:');
 
-export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen }: {
-  project?: Project; libraryToken?: string; onOpen?(plan: string): void;
-  invoke: Invoke; onPick(card: ArsenalCard, resolve?: () => Promise<ArsenalCard['candidate']>): void; isSelected(card: ArsenalCard): boolean;
+export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen, onGap }: {
+  project?: Project; libraryToken?: string; onOpen?(plan: string): void; onGap?(candidate: FlaLibraryCandidate, frameIndex: number, digest: string): void;
+  invoke: Invoke; onPick(card: ArsenalCard, resolve?: () => Promise<ArsenalCard['candidate']>, digest?: string): void; isSelected(card: ArsenalCard): boolean;
   locked: boolean; query: string; revision: number; draggable?: boolean; onQuery?(value: string): void;
 }) {
+  const [handoff, setHandoff] = useState<ArsenalInspectionHandoff>();
+  const [batchId, setBatchId] = useState('');
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffError, setHandoffError] = useState('');
+  const handoffGeneration = useRef(0);
   const [group, setGroup] = useState<Group>('active');
   const [items, setItems] = useState<ArsenalCard[]>([]);
   const [next, setNext] = useState<number | null>(null);
@@ -52,7 +57,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const previewLabel = preview === 'allowed' ? '关闭此目录的助手预览'
     : preview === 'blocked' ? '允许助手预览此目录' : '上级目录已关闭助手预览';
   const [transfer, setTransfer] = useState(false);
-  const motion = useArsenalMotion(invoke, busy || locked || offline || transfer);
+  const invalidateHandoff = useCallback(() => {
+    ++handoffGeneration.current; setHandoffBusy(false); setHandoff(undefined); setHandoffError('助手候选或预览权限已变化，请重新核对批次。');
+  }, []);
+  const motion = useArsenalMotion(invoke, busy || locked || offline || transfer, invalidateHandoff);
   useEffect(() => motion.stop, [motion.stop, pair, query, items]);
 
   async function read(offset = 0) {
@@ -196,6 +204,80 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     if (failure || skipped) setError(failure || (skipped + ' 件已变化，保留最新记录。'));
   }
 
+  useEffect(() => {
+    setHandoff(undefined); setBatchId(''); setHandoffError(''); setHandoffBusy(false);
+    return () => { handoffGeneration.current++; };
+  }, [invoke, libraryToken]);
+
+  async function openHandoff(requested = batchId) {
+    if (handoffBusy || locked || busy) return;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(requested.trim())) { setHandoffError('请输入有效的助手批次 ID。'); return; }
+    motion.stop(); setBatchId(requested.trim());
+    const id = ++handoffGeneration.current;
+    setHandoffBusy(true); setHandoffError('');
+    try {
+      const response = await invoke({ kind: 'inspection-handoff', batchId: requested.trim() });
+      if (id !== handoffGeneration.current) return;
+      if (response?.kind !== 'inspection-handoff') throw Error('助手批次不可用。');
+      motion.stop(); setHandoff(response);
+    } catch (e) {
+      if (id === handoffGeneration.current) { setHandoff(undefined); setHandoffError(e instanceof Error ? e.message : '无法接手助手批次。'); }
+    } finally { if (id === handoffGeneration.current) setHandoffBusy(false); }
+  }
+  const handoffInvoke: Invoke = useCallback(async operation => {
+    if (handoff && operation.kind === 'shelf' && operation.action.type === 'cover') {
+      const generation = handoffGeneration.current;
+      try {
+        const result = await invoke({ kind: 'inspection-handoff', batchId: handoff.batchId, coverId: operation.action.id });
+        if (generation !== handoffGeneration.current) return null;
+        if (result?.kind === 'inspection-handoff' && result.cover?.cardId === operation.action.id)
+          return { kind: 'thumbnail', pngBase64: result.cover.pngBase64 };
+      } catch { /* A stale or denied card must not keep showing cached art. */ }
+      if (generation === handoffGeneration.current) invalidateHandoff();
+      return null;
+    }
+    return invoke(operation);
+  }, [handoff, invoke, invalidateHandoff]);
+  if (handoff) {
+    const retained = handoff.rows.flatMap(row => row.card ? [row.card] : []);
+    const cards = [...new Map(retained.map(card => [card.id, card])).values()];
+    const reasons = { 'not-started': '尚未完成', checking: '检查中', 'inspection-failed': '精查未通过',
+      'retain-unverified': '保留回执未核实', 'source-unverified': '来源未核实或批次已变化',
+      'restricted-or-outside': '非当前目录、受限或无法核实' };
+    return <div className="arsenal-shelf" aria-label="助手候选对比">
+      <div className="arsenal-shelf-bar">
+        <Button variant="secondary" onClick={() => { ++handoffGeneration.current; motion.stop(); setHandoffBusy(false); setHandoff(undefined); }}>返回原选集</Button>
+        <Button variant="secondary" disabled={handoffBusy || locked || busy} onClick={() => void openHandoff()}>重新核对批次</Button>
+        <IconButton aria-label="悬停试播" aria-pressed={motion.enabled} title={motion.enabled ? '关闭悬停试播' : '开启悬停试播'}
+          icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
+        {comparison.tools(cards.some((item, index) => index % 2 === 0 && !!item.originalSize && !!cards[index + 1]?.originalSize))}
+      </div>
+      <p>助手精查批次 {handoff.batchId} · 已核实条目 {retained.length} / {handoff.rows.length} · 独立候选 {cards.length}。仅是原件帧证据，不代表整段动作或导演认可。</p>
+      {handoffError && <span role="alert">{handoffError}</span>}
+      {handoff.rows.filter(row => !row.card).map(row => <div key={row.id}>
+        <span>{row.candidate?.libraryItemName ?? '未核实候选'} · {row.reason ? reasons[row.reason] : '待核对'}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'}</span>
+        {row.candidate && row.frameIndex !== undefined && row.sourceDigest && onGap && <Button variant="secondary" disabled={locked || busy || handoffBusy}
+          onClick={() => { motion.stop(); onGap(row.candidate!, row.frameIndex!, row.sourceDigest!); }}>核对该候选帧</Button>}
+      </div>)}
+      {!handoffBusy && <div className="arsenal-shelf-list" data-compare={true}>
+        {cards.map((card, index) => <ShelfItem key={card.id} card={card} invoke={handoffInvoke} readOnly
+          comparison={comparison} peer={cards[index % 2 ? index - 1 : index + 1]}
+          showSource={() => undefined} edit={() => undefined} compare={() => undefined}
+          motion={motion} hover={() => {
+            const pair = cards.slice(index - index % 2, index - index % 2 + 2).flatMap(item => {
+              const expectedDigest = handoff.rows.find(row => row.card?.id === item.id)?.sourceDigest;
+              return expectedDigest ? [{ id: item.id, candidate: item.candidate, frameCount: item.frameCount, expectedDigest }] : [];
+            });
+            if (pair.length) motion.start(pair);
+          }}
+          press={() => {
+            const digest = handoff.rows.find(row => row.card?.id === card.id)?.sourceDigest;
+            if (digest) onPick(card, async () => card.candidate, digest);
+          }} selected={isSelected(card)} checked={false}
+          locked={busy || locked || handoffBusy} />)}
+      </div>}
+    </div>;
+  }
   const selection = items.filter(c => compared.includes(c.id));
   const matches = pair ? selection : items;
   const source = matches.find(card => card.id === sourceId);
@@ -204,6 +286,12 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       onRestore={() => { setPair(false); setCompared([]); void read(); }} onClose={() => setTransfer(false)} />
   </div>;
   return <div className="arsenal-shelf">
+    <form className="arsenal-shelf-bar" onSubmit={event => { event.preventDefault(); void openHandoff(String(new FormData(event.currentTarget).get('batchId') ?? '')); }}>
+      <input name="batchId" aria-label="助手精查批次 ID" defaultValue={batchId} maxLength={36} required
+        placeholder="助手精查批次 ID" disabled={busy || locked || handoffBusy} />
+      <Button type="submit" variant="secondary" disabled={busy || locked || handoffBusy}>接手助手候选</Button>
+      {handoffError && <span role="alert">{handoffError}</span>}
+    </form>
     <div className="arsenal-shelf-bar">
       <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
         const filter = filters.find(item => item.id === e.target.value);
@@ -298,8 +386,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   </div>;
 }
 
-function ShelfItem({ card, showSource, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer }: {
-  comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard;
+function ShelfItem({ card, showSource, invoke, selected, relink, press, checked, compare, edit, locked, motion, hover, draggable, comparison, peer, readOnly }: {
+  comparison?: ReturnType<typeof useComparison>; peer?: ArsenalCard; readOnly?: boolean;
   draggable?: boolean; motion: ReturnType<typeof useArsenalMotion>; hover(): void;
   card: ArsenalCard; showSource(): void; invoke: Invoke; selected: boolean; press(): void;
   relink?(): void; checked: boolean; compare(): void; edit(patch: Edit['change']): void; locked: boolean;
@@ -309,6 +397,7 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
   const element = useRef<HTMLElement>(null);
   useEffect(() => {
     let disposed = false;
+    setCover(undefined);
     const load = () => void invoke({ kind: 'shelf', action: { type: 'cover', id: card.id } }).then(response => {
       if (!disposed && response?.kind === 'thumbnail') setCover(response.pngBase64);
     }).catch(() => undefined);
@@ -349,7 +438,7 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
       <span className="arsenal-caption">{name}</span>
       <small>{relink && '仅封面 · '}{sample ? '试播 · 第 ' + (sample.frameIndex + 1) + ' 帧' : [frame, endorsement, card.preference === 'prefer' ? '长期优先' : card.preference === 'avoid' && '长期少用', card.actor || (!endorsement && card.source === 'agent' && 'Agent')].filter(Boolean).join(' · ')}</small>
     </button>
-    <div className="arsenal-card-tools">
+    {!readOnly && <div className="arsenal-card-tools">
       <IconButton aria-label="来源与使用记录" title="来源与使用记录" icon={<History size={15} />}
         variant="secondary" disabled={locked} onClick={showSource} />
       {relink && <IconButton aria-label="重连原件" title="重连原件" variant="secondary" icon={<Link2 size={15} />}
@@ -367,8 +456,8 @@ function ShelfItem({ card, showSource, invoke, selected, relink, press, checked,
       ] as const).map(([action, Icon, pressed, onClick]) =>
         <IconButton key={action} aria-label={action} title={action === '加入对比' ? '多选 · 对比或批量编辑' : action} aria-pressed={pressed}
           variant="secondary" icon={<Icon size={15} />} onClick={onClick} disabled={locked} />)}
-    </div>
-    {note && <form className="arsenal-card-note" onSubmit={event => {
+    </div>}
+    {!readOnly && note && <form className="arsenal-card-note" onSubmit={event => {
       event.preventDefault();
       const values = new FormData(event.currentTarget);
       const tags = parseTags(values.get('tags'));

@@ -427,7 +427,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number,
-    reconnect?: () => Promise<FlaLibraryCandidate>) {
+    reconnect?: () => Promise<FlaLibraryCandidate>, expectedDigest?: string) {
     const id = restart('preview');
     if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); setDetached(new Set()); }
     try {
@@ -442,7 +442,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         ? { kind: 'frame', jobId: preview.jobId, previewId: preview.previewId, frameIndex: index }
         : { kind: 'inspect', relativePath, sourceVersion,
           ...(sourceTimelineIndex === undefined ? { libraryItemName } : { sourceTimelineIndex }),
-          ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}) });
+          ...(archiveEntry ? { archiveEntry } : {}), ...(savedFrame !== undefined ? { frameIndex: savedFrame } : {}),
+          ...(expectedDigest && { expectedDigest }) });
       if (generation.current !== id || result?.kind !== 'preview') return;
       const sameTarget = sourceTimelineIndex === undefined ? result.target.sourceLibraryItemName === libraryItemName
         : result.target.kind === 'scene' && result.target.sourceTimelineIndex === sourceTimelineIndex;
@@ -826,8 +827,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
         {viewingShelf && <ArsenalShelf project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+          onGap={(candidate, frameIndex, digest) => void show(candidate, undefined, frameIndex, undefined, digest)}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
-          onPick={(card, resolve) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve)
+          onPick={(card, resolve, digest) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve, digest)
             : void showStored(card.candidate, card.id, card.frameIndex)} />}
         {viewingSymbols && source && <div className="arsenal-scope">
           <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}

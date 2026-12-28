@@ -402,3 +402,52 @@ it('labels name-based actor profiles as historical until the explicit original i
     expect(el.querySelector('.arsenal-caption')?.getAttribute('title')).toContain('所选原件已核对');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
+
+it('opens the exact assistant handoff in the existing comparison, jumps to pinned gaps and restores the prior search', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const batchId = crypto.randomUUID(), digest = 'a'.repeat(64);
+  const rows: ArsenalCard[] = ['甲', '乙', '旧查找'].map((libraryItemName, i) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + i, relativePath: 'a.fla', sourceVersion: 'v1' },
+    frameIndex: i, frameCount: 4, decision: 'keep', approved: false, favorite: false, note: '', tags: [],
+  }));
+  const gap = { ...rows[0]!.candidate, libraryItemName: '缺段' };
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'inspection-handoff') return { kind: 'inspection-handoff' as const, batchId: op.batchId,
+      ...(op.coverId && { cover: { cardId: op.coverId, pngBase64: 'AQID' } }), rows: [
+      ...rows.slice(0, 2).map(card => ({ id: crypto.randomUUID(), status: 'retained' as const, card, sourceDigest: digest })),
+      { id: crypto.randomUUID(), status: 'failed' as const, reason: 'inspection-failed' as const, candidate: gap, frameIndex: 2, sourceDigest: digest },
+      { id: crypto.randomUUID(), status: 'unavailable' as const, reason: 'restricted-or-outside' as const },
+    ] };
+    if (op.kind === 'shelf' && op.action.type === 'list') return { kind: 'shelf' as const, items: [rows[2]!], next: null };
+    return null;
+  });
+  const onPick = vi.fn(), onGap = vi.fn();
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { invoke, query: '原筛选', onPick, onGap,
+      isSelected: () => false, locked: false, revision: 0 })));
+    const field = el.querySelector<HTMLInputElement>('input[aria-label="助手精查批次 ID"]')!;
+    await act(async () => { field.value = batchId; field.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId });
+    const view = el.querySelector('[aria-label="助手候选对比"]')!;
+    expect(view.querySelector('[data-compare="true"] article')).not.toBeNull();
+    expect(view.querySelectorAll('[data-compare="true"] article')).toHaveLength(2);
+    expect(view.textContent).toContain('缺段');
+    expect(view.textContent).not.toContain('旧查找');
+    const button = (label: string) => [...view.querySelectorAll('button')].find(node => node.textContent === label)!;
+    await act(async () => button('核对该候选帧').click());
+    expect(onGap).toHaveBeenCalledWith(gap, 2, digest);
+    await act(async () => view.querySelector<HTMLButtonElement>('[aria-label="选集 甲 第 1 帧"]')!.click());
+    expect(onPick).toHaveBeenCalledWith(rows[0], expect.any(Function), digest);
+    expect(await onPick.mock.calls[0]![1]()).toEqual(rows[0]!.candidate);
+    expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId, coverId: rows[0]!.id });
+    await act(async () => button('返回原选集').click());
+    expect(el.querySelector('[aria-label="助手候选对比"]')).toBeNull();
+    expect(el.textContent).toContain('旧查找');
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '原筛选' } });
+    expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([op]) => op.kind === 'shelf' && ['edit', 'batch', 'keep'].includes(op.action.type))).toBe(false);
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});

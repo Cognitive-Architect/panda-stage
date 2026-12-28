@@ -370,15 +370,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       if (!changed.changes) throw new ShelfNotice('同一位置已有候选，原记录已保留。');
       return { kind: 'shelf', items: [updated], next: null };
     }
-    if (action.type === 'cover') {
-      const row = db.prepare('SELECT card,image FROM choices WHERE root=? AND id=?').get(root, action.id);
-      if (source === 'agent' && row) {
-        const { candidate } = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
-        if (!mayPreview(path.join(root, candidate.relativePath))) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
-      }
-      if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
-      return { kind: 'thumbnail', pngBase64: Buffer.from(row.image).toString('base64') };
-    }
+    if (action.type === 'cover') return { kind: 'thumbnail', pngBase64: readRetainedCover(root, action.id, source) };
     if (action.type === 'edit' || action.type === 'batch') {
       const read = db.prepare('SELECT card,identity,actor_history FROM choices WHERE root=? AND id=?');
       const save = db.prepare('UPDATE choices SET card=? WHERE root=? AND id=?');
@@ -477,6 +469,12 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (!allowed()) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
     const root = await openLibraryRoot(directory);
     if (!allowed() || !isLibraryDescendant(root, sourcePath)) throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
+    return currentRetainedInspection(root, sourcePath, selectedVersion, selection);
+  }
+  function currentRetainedInspection(root: string, sourcePath: string, selectedVersion: string,
+    selection: { libraryItemName?: string; sourceTimelineIndex?: number; archiveEntry?: string; frameIndex?: number }) {
+    if (!mayPreview(root) || !mayPreview(sourcePath) || !access.canOperateLexical(sourcePath, 2) || !isLibraryDescendant(root, sourcePath))
+      throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
     const { metadata, digest } = splitSelectedSourceVersion(selectedVersion);
     if (!digest) throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
     const libraryItemName = selection.libraryItemName ?? '第 ' + (selection.sourceTimelineIndex! + 1) + ' 场';
@@ -492,9 +490,20 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
         keyFor(card.candidate, card.frameIndex, digest) !== identity) throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
     return card;
   }
+  // The handoff caller has independently revalidated the exact retained
+  // identity and source in the same synchronous publication sweep.
+  function readRetainedCover(root: string, id: string, source: 'agent' | 'director') {
+    const row = database().prepare('SELECT card,image FROM choices WHERE root=? AND id=?').get(root, id);
+    if (source === 'agent' && row) {
+      const { candidate } = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+      if (!mayPreview(path.join(root, candidate.relativePath))) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
+    }
+    if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
+    return Buffer.from(row.image).toString('base64');
+  }
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
     transferShelf(database(), root, action, signal);
-  return { ...access, run, actors, transfer, retainedInspection, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, run, actors, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>

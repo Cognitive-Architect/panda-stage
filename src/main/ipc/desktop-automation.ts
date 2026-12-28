@@ -716,7 +716,7 @@ export async function startDesktopAutomation(options: {
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
   const inspectionQueue = options.flaInspection?.hasSnapshotPreview && options.flaInspection.attachInspectionQueue
     ? createDesktopLibraryInspectionQueue(options.userData, options.flaInspection, libraryShelf) : undefined;
-  const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked);
+  const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked, inspectionQueue.reviewHandoff);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
   const sockets = new Set<Socket>();

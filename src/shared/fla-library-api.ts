@@ -108,6 +108,16 @@ export const ArsenalCardSchema = z.strictObject({
   legacyApproval: z.literal(true).optional(),
   frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
 });
+export const ArsenalInspectionHandoffSchema = z.strictObject({
+  kind: z.literal('inspection-handoff'), batchId: z.uuid(),
+  cover: z.strictObject({ cardId: z.uuid(), pngBase64: z.base64() }).optional(),
+  rows: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['retained','pending','failed','unavailable']),
+    reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside']).optional(),
+    candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(),
+  }).refine(row => Boolean(row.card) === (row.status === 'retained') &&
+    (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card))).max(12),
+});
+export type ArsenalInspectionHandoff = z.infer<typeof ArsenalInspectionHandoffSchema>;
 const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'preferred', 'avoided', 'locked', 'all']);
 const FilterText = z.string().trim().max(1000);
 export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
@@ -354,9 +364,10 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
+  z.strictObject({ kind: z.literal('inspection-handoff'), batchId: z.uuid(), coverId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
     includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
-  z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1) }).refine(oneTimeline),
+  z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('motion-stop') }),
   z.strictObject({ kind: z.literal('visual'), pathFilter: z.string().trim().max(260).optional(), text: z.string().trim().min(1).max(260).optional(),
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
@@ -372,7 +383,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistorySourceSchema).max(112) }),
   z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), pathFilter: z.string().trim().max(260).optional(), exactName: z.literal(true).optional(), includeLibrary: z.boolean().optional(),
     preservePreview: z.literal(true).optional(), scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && (op.includeLibrary || op.exactName)) && (!op.exactName || !!op.search.trim())),
-  z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
+  z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional(), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: FlaFrameIntervalSchema.optional() }),
@@ -433,6 +444,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
   z.strictObject({ kind: z.literal('editable-svg'), svg: z.string().min(1).max(1_000_000), sourceVersion: FileIdentity.sourceVersion }),
   z.strictObject({ kind: z.literal('thumbnail'), ...CoverData }),
+  ArsenalInspectionHandoffSchema,
   z.strictObject({ kind: z.literal('history-check'), sources: z.array(LibraryHistoryCheckSchema).max(112) }),
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),

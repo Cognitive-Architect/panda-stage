@@ -5,7 +5,9 @@ import { z } from 'zod';
 import { LibraryInspectionCandidateSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { ArsenalShelf } from './arsenal-shelf';
-import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot } from './desktop-automation-library';
+import type { ArsenalInspectionHandoff } from '../../shared/fla-library-api';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
+import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot, libraryTargetCode } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
 import { isLibraryDescendant } from './desktop-automation-library-index';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
@@ -338,8 +340,82 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     return { resolved, roots };
   }
 
+  async function reviewHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string): Promise<ArsenalInspectionHandoff> {
+    const root = await openLibraryRoot(directory);
+    const snapshot = await read(current => current.batches.find(batch => batch.id === batchId));
+    if (!snapshot) throw Error('找不到指定助手批次。');
+    type Row = ArsenalInspectionHandoff['rows'][number];
+    type Pin = { item: InspectionItem; source: string; selectedVersion: string; candidate: NonNullable<Row['candidate']> };
+    const pins = new Map<string, Pin>();
+    const resolvedSources = new Map<string, Awaited<ReturnType<typeof resolveLibrarySource>>>();
+    const allowed = (file: string) => shelf.mayPreview(file) && shelf.canOperateLexical(file, 2);
+    const hidden = (id: string): Row => ({ id, status: 'unavailable', reason: 'restricted-or-outside' });
+    const selectedItems = coverId ? snapshot.items.filter(item => item.shelfId === coverId) : snapshot.items;
+    for (const item of selectedItems) {
+      signal.throwIfAborted();
+      const { candidate } = item;
+      const lexical = path.resolve(candidate.root, candidate.relativePath);
+      // Only source-pinned conventional FLA in this opened library. No cloud
+      // hydration, whole-directory search or trust in an unpinned failed row.
+      if (!item.sourcePath || !item.sourceVersion || candidate.archiveEntry ||
+          !/\.fla$/iu.test(candidate.relativePath) || !allowed(lexical) || !allowed(item.sourcePath) ||
+          !isLibraryDescendant(root, item.sourcePath)) continue;
+      try {
+        if (await openLibraryRoot(candidate.root) !== root || item.budgetRoot && item.budgetRoot !== root) continue;
+        const sourceKey = JSON.stringify([lexical, candidate.expectedSource]);
+        let resolved = resolvedSources.get(sourceKey);
+        if (!resolved) {
+          resolved = await resolveLibrarySource(candidate, true, hashes, signal, allowed);
+          resolvedSources.set(sourceKey, resolved);
+        }
+        if (resolved.reason || resolved.kind !== 'fla' || resolved.source !== item.sourcePath ||
+            resolved.selectedVersion !== item.sourceVersion || !allowed(lexical) || !allowed(resolved.source)) continue;
+        const { metadata, digest } = splitSelectedSourceVersion(resolved.selectedVersion);
+        if (!digest) continue;
+        const name = candidate.libraryItemName ?? '第 ' + (candidate.sourceTimelineIndex! + 1) + ' 场';
+        pins.set(item.id, { item, source: resolved.source, selectedVersion: resolved.selectedVersion,
+          candidate: { relativePath: path.relative(root, resolved.source).split(path.sep).join('/'), sourceVersion: metadata,
+            libraryItemName: name, code: libraryTargetCode(resolved.source, metadata, name, candidate.sourceTimelineIndex),
+            ...(candidate.sourceTimelineIndex !== undefined && { sourceTimelineIndex: candidate.sourceTimelineIndex }) } });
+      } catch { signal.throwIfAborted(); }
+    }
+    // The queue may progress during the reads. Publish only unchanged exact
+    // items, rechecking grants/metadata/shelf identity synchronously at the end.
+    return read<ArsenalInspectionHandoff>(current => {
+      signal.throwIfAborted();
+      const batch = current.batches.find(row => row.id === batchId);
+      if (!batch) throw Error('助手批次已移除。');
+      const rows = selectedItems.map((item): Row => {
+        const pin = pins.get(item.id);
+        if (!pin) return !item.sourcePath ? { id: item.id, status: 'unavailable', reason: 'source-unverified' } : hidden(item.id);
+        const lexical = path.resolve(item.candidate.root, item.candidate.relativePath);
+        const opened = path.resolve(directory, pin.candidate.relativePath);
+        if (!allowed(lexical) || !allowed(pin.source) || !allowed(opened)) return hidden(item.id);
+        if (!isDeepStrictEqual(batch.items.find(row => row.id === item.id), pin.item) ||
+            !matchesSelectedSourceSync(lexical, pin.selectedVersion, pin.source) ||
+            !matchesSelectedSourceSync(opened, pin.selectedVersion, pin.source))
+          return { id: item.id, status: 'unavailable', reason: 'source-unverified' };
+        const selection = { candidate: pin.candidate, frameIndex: item.candidate.frameIndex ?? 0,
+          sourceDigest: splitSelectedSourceVersion(pin.selectedVersion).digest };
+        if (item.state === 'completed') {
+          try {
+            const card = shelf.currentRetainedInspection(root, pin.source, pin.selectedVersion, item.candidate);
+            if (card?.id === item.shelfId) return { id: item.id, status: 'retained', ...selection, card };
+          } catch { /* The previously retained card is not currently verified. */ }
+          return { id: item.id, status: 'unavailable', reason: 'retain-unverified', ...selection };
+        }
+        return { id: item.id, status: item.state === 'failed' ? 'failed' : 'pending', ...selection,
+          reason: item.state === 'failed' ? 'inspection-failed' : item.phase === 'retaining' ? 'retain-unverified' :
+            item.state === 'checking' ? 'checking' : 'not-started' };
+      });
+      const card = coverId && rows.find(row => row.card?.id === coverId)?.card;
+      const cover = card ? { cardId: card.id, pngBase64: shelf.readRetainedCover(root, card.id, 'agent') } : undefined;
+      return { kind: 'inspection-handoff', batchId, rows, ...(cover && { cover }) };
+    });
+  }
+
   return {
-    setForegroundBlocked,
+    setForegroundBlocked, reviewHandoff,
     async command(action: LibraryInspectionQueueAction): Promise<DesktopAutomationResult> {
       try {
         if (closed) return failed('Inspection queue closed.');

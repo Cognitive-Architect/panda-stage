@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { ArsenalInspectionHandoff } from '../../shared/fla-library-api';
 import { isDeepStrictEqual } from 'node:util';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
@@ -161,6 +162,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   const jobs = new Map<string, Job>();
   let queueForegroundBlocked = false;
   let queueGate: ((blocked: boolean) => void) | undefined;
+  let queueReview: ((directory: string, batchId: string, signal: AbortSignal, coverId?: string) => Promise<ArsenalInspectionHandoff>) | undefined;
   const MAX_RETAINED_PREVIEWS = 8;
   const ensureMetrics = (job: Job) => job.metrics ??= {
     operationCount: 0,
@@ -333,10 +335,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       queueForegroundBlocked = blocked;
       queueGate?.(blocked);
     },
-    attachInspectionQueue(gate: (blocked: boolean) => void) {
-      queueGate = gate;
+    attachInspectionQueue(gate: (blocked: boolean) => void, review?: typeof queueReview) {
+      queueGate = gate; queueReview = review;
       gate(queueForegroundBlocked);
-      return () => { if (queueGate === gate) queueGate = undefined; };
+      return () => { if (queueGate === gate) { queueGate = undefined; queueReview = undefined; } };
+    },
+    reviewInspectionHandoff(directory: string, batchId: string, signal: AbortSignal, coverId?: string) {
+      if (!queueReview) throw Error('助手精查批次不可用。');
+      return queueReview(directory, batchId, signal, coverId);
     },
     hasActiveInspection() { return [...jobs.values()].some(job => !job.settled); },
     sourceForSession(sessionId: string) {
