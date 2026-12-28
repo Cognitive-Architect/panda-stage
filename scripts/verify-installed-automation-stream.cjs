@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { statSync } = require('node:fs');
+const { existsSync, statSync } = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
 
@@ -110,6 +110,19 @@ function packagedProbeEnvironment(source, launcher, sessionFile) {
     PANDA_STREAM_PROBE_LAUNCHER: launcher, ...(sessionFile && { PANDA_STREAM_PROBE_SESSION: sessionFile }) };
 }
 
+async function timedSessionInfo(launch) {
+  const start = performance.now();
+  return checkLauncher(launch(), 15000, 'Timed out waiting for session.info', async (reader, cleanExit) => {
+    const line = await reader.next();
+    const ms = +(performance.now() - start).toFixed(2);
+    assert(!line.done);
+    const result = JSON.parse(line.value);
+    assert.equal(result.ok, true);
+    await cleanExit();
+    return { result, ms };
+  });
+}
+
 async function main([installPath, sessionPath, ...extra]) {
   assert.equal(process.platform, 'win32', 'Use the installed Windows launcher for this check');
   assert(installPath && sessionPath && !extra.length,
@@ -124,14 +137,26 @@ async function main([installPath, sessionPath, ...extra]) {
   const env = packagedProbeEnvironment(process.env, launcher, sessionFile);
   const systemDirectory = env.PATH.split(';')[0];
   const launch = mode => {
-    const commands = { sessions: '""%PANDA_STREAM_PROBE_LAUNCHER%" sessions"',
+    const commands = {
+      info: '""%PANDA_STREAM_PROBE_LAUNCHER%" --session-file "%PANDA_STREAM_PROBE_SESSION%" session.info"',
+      sessions: '""%PANDA_STREAM_PROBE_LAUNCHER%" sessions"',
       stream: '""%PANDA_STREAM_PROBE_LAUNCHER%" stream"',
       warm: '""%PANDA_STREAM_PROBE_LAUNCHER%" --session-file "%PANDA_STREAM_PROBE_SESSION%" stream"' };
     return spawn(path.join(systemDirectory, 'cmd.exe'), ['/d', '/s', '/v:off', '/c', commands[mode]], {
       windowsHide: true, windowsVerbatimArguments: true, stdio: ['pipe', 'pipe', 'ignore'], cwd: systemDirectory, env,
     });
   };
-  console.log(JSON.stringify(cold ? await verifyColdStream(launch) : await verifyStream(launch('warm'))));
+  const mini = path.join(path.dirname(launcher), 'native', 'panda-live.exe');
+  let single;
+  if (sessionFile && existsSync(mini)) {
+    const cmd = await timedSessionInfo(() => launch('info'));
+    const exe = await timedSessionInfo(() => spawn(mini, ['--session-file', sessionFile, 'session.info'],
+      { windowsHide: true, cwd: systemDirectory, env }));
+    assert.deepEqual(exe.result, cmd.result);
+    single = { cmdMs: cmd.ms, exeMs: exe.ms, bytes: statSync(mini).size };
+  }
+  const result = cold ? await verifyColdStream(launch) : await verifyStream(launch('warm'));
+  console.log(JSON.stringify(single ? { ...result, single } : result));
 }
 
 if (require.main === module) void main(process.argv.slice(2)).catch(error => {

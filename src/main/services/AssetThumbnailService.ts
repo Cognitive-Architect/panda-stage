@@ -31,6 +31,9 @@ export interface AssetThumbnailServiceOptions {
   thumbnailService?: Pick<ThumbnailService, 'ensureThumbnail'>;
 }
 
+type ThumbnailBytes = Exclude<AssetThumbnailReadResponse, { status: 'ready' }> |
+  { ok: true; status: 'ready'; assetId: string; bytes: Buffer<ArrayBuffer> };
+
 export class AssetThumbnailService {
   private readonly getCurrentProjectSnapshot:
     | ((projectRoot: string) => { project: Project } | null)
@@ -73,16 +76,18 @@ export class AssetThumbnailService {
     const dedupeKey = `${request.projectRoot}\u0000${request.assetId}\u0000${request.sha256 ?? ''}`;
     const existing = this.activeReads.get(dedupeKey);
     if (existing) return existing;
-    const pending = this.readValidated(request).finally(() => {
+    const pending = this.readBytes(request).then((result): AssetThumbnailReadResponse =>
+      result.ok && result.status === 'ready'
+        ? { ok: true, status: 'ready', assetId: result.assetId, dataUrl: `data:image/png;base64,${result.bytes.toString('base64')}` }
+        : result,
+    ).finally(() => {
       this.activeReads.delete(dedupeKey);
     });
     this.activeReads.set(dedupeKey, pending);
     return pending;
   }
 
-  private async readValidated(
-    request: AssetThumbnailReadRequest,
-  ): Promise<AssetThumbnailReadResponse> {
+  async readBytes(request: AssetThumbnailReadRequest): Promise<ThumbnailBytes> {
     let project: Project;
     if (this.borrowValidatedProject) {
       let borrowed: Project | null;
@@ -181,13 +186,13 @@ export class AssetThumbnailService {
       const cacheKey = asset.sha256
         ? this.cache.thumbnailKey(asset.sha256)
         : null;
-      let dataUrl = cacheKey
+      let bytes = cacheKey
         ? await this.readCachedThumbnail(
             request.projectRoot,
             cacheKey,
           )
         : null;
-      if (!dataUrl && this.thumbnailService && asset.sha256 && cacheKey) {
+      if (!bytes && this.thumbnailService && asset.sha256 && cacheKey) {
         await this.cache.removeThumbnail(request.projectRoot, cacheKey);
         await this.thumbnailService.ensureThumbnail({
           projectRoot: request.projectRoot,
@@ -196,17 +201,17 @@ export class AssetThumbnailService {
           width: asset.width,
           height: asset.height,
         });
-        dataUrl = await this.readCachedThumbnail(
+        bytes = await this.readCachedThumbnail(
           request.projectRoot,
           cacheKey,
         );
       }
-      return dataUrl
+      return bytes
         ? {
             ok: true,
             status: 'ready',
             assetId: request.assetId,
-            dataUrl,
+            bytes,
           }
         : { ok: true, status: 'missing', assetId: request.assetId };
     } catch (error) {
@@ -222,7 +227,7 @@ export class AssetThumbnailService {
   private async readCachedThumbnail(
     projectRoot: string,
     cacheKey: string,
-  ): Promise<string | null> {
+  ): Promise<Buffer<ArrayBuffer> | null> {
     if (!(await this.cache.hasThumbnail(projectRoot, cacheKey))) {
       return null;
     }
@@ -235,7 +240,7 @@ export class AssetThumbnailService {
     ) {
       return null;
     }
-    return `data:image/png;base64,${bytes.toString('base64')}`;
+    return bytes;
   }
 
   private async resolveAssetPath(
@@ -318,7 +323,7 @@ export class AssetThumbnailService {
     assetId: string,
     message: string,
     relativePath?: string,
-  ): AssetThumbnailReadResponse {
+  ): Extract<AssetThumbnailReadResponse, { ok: false }> {
     return {
       ok: false,
       error: {

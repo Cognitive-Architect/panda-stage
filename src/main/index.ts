@@ -15,6 +15,8 @@ import {
   nativeImage,
   Menu,
   powerMonitor,
+  protocol,
+  session,
   safeStorage,
   shell,
   type BrowserWindow,
@@ -22,6 +24,8 @@ import {
 } from 'electron';
 import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { installAssetDisplay, type AssetDisplayProtocol } from './services/AssetDisplayProtocol';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
@@ -172,6 +176,8 @@ let removeFlaFrameSequenceIpcHandlers: (() => void) | null = null;
 let flaGraphicInstanceCommitService: FlaGraphicInstanceCommitService | null = null;
 let flaEmbeddedVideoService: FlaEmbeddedVideoService | null = null;
 let assetCanvasImageService: AssetCanvasImageService | null = null;
+let displayImage: AssetDisplayProtocol | undefined;
+
 let removeFlaGraphicInstanceIpcHandlers: (() => void) | null = null;
 let removeAutoRigIpcHandlers: (() => void) | null = null;
 let unsavedCloseController: UnsavedCloseController | null = null;
@@ -181,6 +187,7 @@ let removeNativeCloseSyncListener: (() => void) | null = null;
 const flaImportService = new FlaImportService();
 
 function disposeProjectVideoResources(): void {
+  displayImage?.clear();
   assetCanvasImageService?.clearActiveReads();
   void flaEmbeddedVideoService?.dispose();
 }
@@ -1019,6 +1026,31 @@ async function initialize(): Promise<void> {
   });
   const localDialogueRecognition = app.isPackaged
     ? new LocalDialogueRecognition(path.join(process.resourcesPath, 'local-asr'), mediaTools.ffmpegPath) : undefined;
+  const assetThumbnailService = new AssetThumbnailService({
+    borrowValidatedProject: (projectRoot) =>
+      autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
+    cache: thumbnailCache,
+    thumbnailService,
+  });
+  assetCanvasImageService = new AssetCanvasImageService({
+    onSourceChanges: publishCanvasImageSourceChanges,
+    borrowValidatedProject: (projectRoot) =>
+      autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
+    embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
+      flaImportService,
+      projectService,
+      getCurrentProjectSnapshot: (projectRoot) =>
+        autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
+      ffmpegAdapter,
+    })),
+  });
+  const editorUrl = process.env.VITE_DEV_SERVER_URL ? new URL(process.env.VITE_DEV_SERVER_URL)
+    : pathToFileURL(path.join(__dirname, '../../dist/renderer/index.html'));
+  displayImage = installAssetDisplay(session.defaultSession, () => mainWindow, editorUrl, {
+    borrow: root => autosaveService?.borrowProjectForCanvas(root)
+      ? autosaveService.borrowValidatedSnapshot(root) : null,
+    thumbnail: assetThumbnailService, canvas: assetCanvasImageService,
+  });
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
     readCandidateImage: request => genesisVisual.readCandidateImage(request) ?? genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,
@@ -1027,24 +1059,9 @@ async function initialize(): Promise<void> {
       getCurrentProjectSnapshot: (projectRoot) =>
         autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
     }),
-    assetThumbnailService: new AssetThumbnailService({
-      borrowValidatedProject: (projectRoot) =>
-        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
-      cache: thumbnailCache,
-      thumbnailService,
-    }),
-    assetCanvasImageService: (assetCanvasImageService = new AssetCanvasImageService({
-      onSourceChanges: publishCanvasImageSourceChanges,
-      borrowValidatedProject: (projectRoot) =>
-        autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
-      embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
-        flaImportService,
-        projectService,
-        getCurrentProjectSnapshot: (projectRoot) =>
-          autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
-        ffmpegAdapter,
-      })),
-    })),
+    displayImage,
+    assetThumbnailService,
+    assetCanvasImageService,
     assetPreviewAudioService: new AssetPreviewAudioService({
       localDialogueRecognition,
       getCurrentProjectSnapshot: (projectRoot) =>
@@ -1421,6 +1438,10 @@ async function initialize(): Promise<void> {
   await createApplicationWindows();
   void visualReuse.retryAfterWindowLoad();
 }
+
+protocol.registerSchemesAsPrivileged([{ scheme: 'panda-asset',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+}]);
 
 void app
   .whenReady()

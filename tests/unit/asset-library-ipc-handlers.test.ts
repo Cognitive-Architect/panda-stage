@@ -119,6 +119,7 @@ describe('asset library IPC handlers', () => {
     expect([...electronMocks.handlers.keys()]).toEqual([
       IPC_CHANNELS.ASSET_DELETE,
       IPC_CHANNELS.ASSET_DELETE_BATCH,
+      IPC_CHANNELS.ASSET_DISPLAY_IMAGE,
       IPC_CHANNELS.ASSET_THUMBNAIL_READ,
       IPC_CHANNELS.ASSET_CANVAS_IMAGE_READ,
       IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ,
@@ -128,10 +129,10 @@ describe('asset library IPC handlers', () => {
       IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS,
       IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL,
     ]);
-    expect(electronMocks.handle).toHaveBeenCalledTimes(10);
+    expect(electronMocks.handle).toHaveBeenCalledTimes(11);
     remove();
     expect(electronMocks.handlers.size).toBe(0);
-    expect(electronMocks.removeHandler).toHaveBeenCalledTimes(10);
+    expect(electronMocks.removeHandler).toHaveBeenCalledTimes(11);
   });
 
   it('validates one batch deletion receipt and never calls a service for rejected requests', async () => {

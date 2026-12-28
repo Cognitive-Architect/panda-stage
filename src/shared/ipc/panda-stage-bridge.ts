@@ -106,6 +106,7 @@ export interface PandaStageBridge {
     cancelMetadata(requestId: string): Promise<ContractResponse<typeof assetsInvoke.cancelMetadata>>;
     delete: ContractInvoke<typeof assetsInvoke.remove>;
     deleteBatch?: ContractInvoke<typeof assetsInvoke.removeBatch>;
+    displayImage?: ContractInvoke<typeof assetsInvoke.displayImage>;
     readThumbnail: ContractInvoke<typeof assetsInvoke.readThumbnail>;
     readCanvasImage: ContractInvoke<typeof assetsInvoke.readCanvasImage>;
     onCanvasImageSourceChanges?(callback: (changes: AssetCanvasImageSourceChanges) => void): Unsubscribe;

@@ -11,7 +11,7 @@
 ## 0. 实时施工进度与接手清单（Handoff Tracker）
 
 > **致接手 Agent（无缝续接指南）**
-> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1 至 C4 从该合并提交继续开发，尚未合并。
+> - **开发分支**为 `app_performance_first_principles`。[PR #2398](https://github.com/Cognitive-Architect/panda-stage/pull/2398) 已于 A、B 完成后合入 [main](https://github.com/Cognitive-Architect/panda-stage/commit/bd231d757250ca542f02acbce01780357a87a993)。C1 至 C5 从该合并提交继续开发，尚未合并。
 > - **工作树路径**：`C:\Users\admin\.gemini\antigravity\worktrees\panda-stage-main\export_performance_first_principles`
 > - **重要纪律**：每完成一个 Phase（或独立验证通过的切片）立即 `git commit` + `git push origin app_performance_first_principles` 并同步更新本节；绝不 force-push，未经 Owner 授权不将 PR #2398 改为 Ready 或 Merge；运行 `pnpm typecheck` 务必设置 `$env:NODE_OPTIONS='--max-old-space-size=8192'`；编译 Electron 务必运行 `pnpm build:electron`（确保全部 5 个 preload 同步打包）；Shell 为 Windows PowerShell 5.1（用 `;` 与 `$LASTEXITCODE`，不用 `&&`/`||`）。
 > - **复测基准脚本（本机现成可重跑）**：
@@ -23,7 +23,7 @@
 | **Slice 0**：调研报告落库与专用 Draft PR | 已完成 | `8f77b019` | 同步 `origin/main` (`a981915a`)，固化基线数据、架构决策与接手契约，已创建 Draft PR #2398 |
 | **Phase A**：止血零风险性能悬崖 | **实现已合入开发分支** | `4edf57da`、`7540abcd`、`69c1b7ff`、`601ceab8` | • **`RecentProjectsService`**：新增 O(1) `recordEntry()`（免尾部 `list()` 与全量 `ProjectSchema.parse`）+ racy-clean (2s) stat 缓存；实测 `record(12)` **381.6→21.7 ms（17.6×）**、`list(12)` **381.6→0.7 ms（545×）**，真实 Electron `liveSaveMs` **437→304 ms（-133 ms）**<br>• **可见主窗口回放止血（`SelectableLayer`/`CanvasStage`/`StageRenderer`/`useCanvasSelectionGeometry`）**：`WeakMap<Konva.Group>` 视觉/特效签名守卫（保留 `SelectableLayer` 纯函数形态，不加 Hook）、按手势生命周期按需挂卸 `window` 监听器、复用 `stageLayer.evaluated` 消除 O(L²) `evaluateShotAtTime`、memoize + 播放态冻结 `data-*` JSON；实测 **`window.addEventListener` 608→8（76×）**、**新建 `<canvas>` 241→17（14.2×）**、**`getImageData` 27次/96.1ms→3次/10.1ms（9.5×）**、**`rafP50` 140.7→78.1 ms / `rafP95` 218.8→109.3 ms（2.0×）**<br>• **媒体/缩略图/音频/导入悬崖**：`AssetThumbnailService` 与 `AssetPreviewAudioService` 新增 `borrowValidatedProject` + `activeReads` 并发去重；`NativeImageThumbnailGenerator`（Electron `nativeImage` 优先 + FFmpeg 降级）+ `ThumbnailService` 并发上限 4 + `CacheService` 去 `fsync`；修复 `AssetPreviewAudioService.hashIndexKey` 移除 `project.updatedAt`；`FFmpegAdapter.probeAudioFile` 纯头部块扫描（25 MB WAV **25.97→1.45 ms，17.9×**）；`AssetImportService` 懒校验已有素材 `sha256`（150 既有素材 **120.0→27.4 ms，4.4×，O(1) 扁平**）；修复 `preload/index.ts` `importDropped` 双重 `ProjectSchema.parse`<br>• **领域与观察窗口保活**：渲染热路径全量补齐 `collectCandidates: false`；`resolve-speaker-focus-camera.ts` 切换 `prepareShotCached` + `evaluatePreparedShotObjectAtTime`（带 `depth` **0.091→0.018 ms，5.1×**）；`HiddenWindowManager` 支持 `formalReuseIdleMs`（生产设为 `10 * 60_000`）并修复 `DirectPngBatch`/`VideoBatch` 完成后窗口保活（`canRetainDirectBatchWindow`）+ 排练观察复用；实机 Electron `obs3After2600msPause` **1,258.0→160.0 ms（7.86×，24→3 次轮询）**、`obs4RegionKonva` **1,094.4→314.1 ms（3.48×）**。<br>• **验证**：`typecheck`、`lint`、`build:renderer`、`build:electron`、12 个关联单测文件 + `asset-import.test.ts` (25/25) + 实机 Electron 基准全绿 |
 | **Phase B**：状态、校验、历史与合并刷新 | **已合入 main，本机达标** | 见下方接手进展 | 可见窗口连续 80 笔，关键帧与对白回执中位数 **1.86 / 1.07 ms**，最长 **60.94 ms**。50 步历史独占约 **0.40 MiB**。真实工作台保留原画布，保存后读盘与即时取图一致。 |
-| **Phase C** · 观察、事件通知和图片传输 | **C1 至 C4 已在开发分支落地** | 见下方取图实测 | 继续处理工作台刷新时的取图等待。C5 为图片协议和可选客户端。 |
+| **Phase C** · 观察、事件通知和图片传输 | **C1 至 C5 已在开发分支落地** | 三帧中位 23.5 ms，最长 34.7 ms | 25 ms 稳定性仍需改进。缩略图新协议和 Windows 小客户端可选。 |
 | **Phase D**：统一 `DirectStagePainter` 回放/预览 + 领域与音频热点 | 待开始 | — | `ProductPreviewOverlay` 与编辑器回放态接入 `DirectStagePainter`（SSIM ≥ 0.9990）、领域 WeakMap/LRU 索引与纯内存 WAV 静默/口型分析 |
 | **Phase E**：冷启动极致瘦身 + 异步 FLA/AutoRig + 双轴独立复审 | 待开始 | — | Preload 瘦身（2.62 MB → ~25 KB）、Main 单文件打包与首屏置顶、Renderer `React.lazy` 与隐藏窗口去 CSS、FLA 会话常驻 ZIP 与 AutoRig/PSD Worker 化、并行双轴 `code-review`（Standards + Spec）与全量验收 |
 
@@ -89,7 +89,14 @@
 
 - **C4 后工作台排队**（2026-12-28）。复用场景局部重画，保留原分辨率、点击检测、选框和 80 ms 刷新上限。仅稳定缓存的普通滤镜参与，改滤镜会重画，动态画布、背景采样和未知输入整画。补画同时独占创建输出文件，失败一起清理。上述同机 12 次实测，改前取图中位 26.1、最长 78.8 ms，写入加取图最长 102.2 ms。正式构建取图中位 28.0、最长 44.6 ms，4/12 在 25 ms 内，写入加取图中位 32.2、最长 48.1 ms。编辑器往返最长约 10 ms，单帧补画仍到 27 ms。保留 25 ms 目标。11 次局部重画与完整绘制逐像素相同，正式 36 帧与 C1 相同，裁切、透明、切镜、25 连帧、13 间隔帧通过。
 
-### 0.1 接手施工指引与已踩坑避雷（后续从 C5 开始）
+- **C5 图片显示**（2026-12-28）。工作台用已有的原图核验和文件变化通知。主页面为 PNG、JPEG 和 WebP 领取 30 秒有效的一次性地址，主进程按窗口、工程实例、素材、文件指纹、用途验明后发图，完成前再核对。换工程或关闭窗口时清空。其他窗口、子框架、脚本请求、过期或重复使用均拒绝。候选图、SVG、视频帧和不支持协议的环境保留原读取方式。参照 [Electron 协议机制](https://www.electronjs.org/docs/latest/api/protocol) 在应用就绪前声明协议，就绪后在主窗口会话注册。未放宽内容安全策略。
+- **50 张不同图片全部解码**。同机隔离打包副本，原图旧通道 141.0 ms、协议 118.7 ms，已缓存的缩略图旧通道 202.7 ms、协议加浏览器本地地址 299.0 ms。开发服务器原图分别为 142.6 和 206.4 ms，缩略图为 201.9 和 324.9 ms。两种环境下同一张原图和缩略图的两套解码结果均逐像素一致，画布取色和导出成功，替换磁盘图片后未显示旧图。画布默认走协议，素材库仍默认走较快的旧路径。设置 `PANDA_STAGE_PROTOCOL_THUMBNAILS=1` 可复测列表，后续仅在批量显示速度改善后再考虑默认切换。
+- **Windows 单次查询**。设置 `PANDA_STAGE_ZIG` 指向 Zig 编译器后运行原有 Windows x64 打包流程，可选生成 `resources/automation/native/panda-live.exe`。本机用 Zig 0.13.0 编译 32,256 字节，调用 `panda-live.exe --session-file "<会话文件>" session.info`。只支持明确指定当前桌面会话的这一项只读查询，通过 [Windows 套接字](https://learn.microsoft.com/en-us/windows/win32/winsock/complete-client-code) 连接本机。其他命令仍由原目录的 `panda-live.cmd` 处理。未设置编译器路径或编译失败时仍保留原入口。隔离打包副本的三次新进程回执完全一致，首轮从 219.1 降到 38.1 ms。运行 `node scripts/verify-installed-automation-stream.cjs "<安装目录>" "<已打开工程的会话文件>"`，单次首条回复为 207.13 和 33.30 ms，原常驻连接连续两次查询也通过。
+- **最终连续编辑检查**。相同 12 次位移编辑，工作台往返最长从 59.64 降到 4.77 ms。取图从发请求到三张文件就绪中位 23.5 ms，范围 16.9–34.7 ms，7/12 在 25 ms 内。含写入中位 28.1、最长 37.5 ms。均只补最新变化的 1 帧，另 2 帧与原图一致。剩余 5 次超过目标，最慢的单帧补画链路 16.56 ms，其中 PNG 编码最高 8.7 ms。后续优先查补画、跨进程交付与确认回执的重叠机会，保留最新工程核对与原始画质。
+
+- **更密集的编辑**。把逐像素对照移到所有编辑结束后，每单交付即留存文件字节。首次 12 次连续取图中位 34.75、最长 100.4 ms，36 帧对照一致。首次移动时滤镜尚未留下可复用的画面，工作台发生整张重画，后续需单独处理。
+
+### 0.1 接手施工指引与已踩坑避雷（C 阶段取图仍有超时样本）
 
 #### 已确认必须遵守的工程避雷点（Phase A 实测验证）
 1. **`SelectableLayer` 必须保持纯函数无 Hook**：`tests/unit/canvas-composite-character.test.ts:348` 直接以普通函数 `SelectableLayer({...})` 调用它而非通过 React 渲染；任何缓存状态必须通过模块级 `WeakMap<Konva.Group, ...>` 或外层 `InteractiveSelectableLayer` 持有。

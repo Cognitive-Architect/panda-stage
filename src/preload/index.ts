@@ -178,6 +178,7 @@ const pandaStageApi = {
     cancelMetadata: (requestId: string) => invokeContract(assetsInvoke.cancelMetadata)({ requestId }),
     delete: invokeContract(assetsInvoke.remove),
     deleteBatch: invokeContract(assetsInvoke.removeBatch),
+    displayImage: invokeContract(assetsInvoke.displayImage),
     readThumbnail: invokeContract(assetsInvoke.readThumbnail),
     readCanvasImage: invokeContract(assetsInvoke.readCanvasImage),
     onCanvasImageSourceChanges: (callback: (changes: AssetCanvasImageSourceChanges) => void) =>
