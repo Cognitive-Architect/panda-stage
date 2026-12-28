@@ -6,8 +6,15 @@ import { FlaSymbolBrowser } from '../../src/renderer/features/assets/FlaSymbolBr
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
 import { buildProject } from './domain/testProject';
+import { LIBRARY_FRAME_SIDE } from '../../src/shared/fla-library-api';
 
-it('restores first-round pinned positive/negative refs and temporary choices after three searches without loading old covers', async () => {
+vi.mock('../../src/renderer/features/assets/arsenalReference', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/renderer/features/assets/arsenalReference')>(),
+  stageReference: () => 'AAAA',
+  framePixels: () => new Uint8Array(LIBRARY_FRAME_SIDE ** 2 * 4).fill(17),
+}));
+
+it('restores early pinned positive/negative refs and temporary choices after more than eight searches without loading old covers', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const images = ['face.png', 'coat.png', 'new-coat.png', 'stale.png'].map((relativePath, i) =>
     ({ relativePath, sourceVersion: 'v' + i, related: [] }));
@@ -68,8 +75,14 @@ it('restores first-round pinned positive/negative refs and temporary choices aft
     await crop('coat.png', 'appearance', 75);
     await act(async () => button('按参考组查找').click());
     expect(groupQueries()).toHaveLength(3);
+    // Preserve an early and a middle round even after more than eight searches.
+    for (let i = 0; i < 9; i++) await act(async () => button('按参考组查找').click());
+    const older = host.querySelector<HTMLSelectElement>('select[aria-label="较早的查找轮次"]')!;
+    expect([...older.options].map(row => row.value)).toContain('1');
+    await act(async () => { older.value = '1'; older.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(host.querySelector('[aria-label="已恢复查询与候选"]')?.textContent).toContain('第 1 轮');
     library.mockClear();
-    await act(async () => button('回到第 2 轮').click());
+    await act(async () => { older.value = '2'; older.dispatchEvent(new Event('change', { bubbles: true })); });
     const restored = host.querySelector('[aria-label="已恢复查询与候选"]')!;
     expect(restored.textContent).toContain('正例 · 按外观 · face.png');
     expect(restored.textContent).toContain('反例 · 按服装 · coat.png');
@@ -88,5 +101,60 @@ it('restores first-round pinned positive/negative refs and temporary choices aft
       { relativePath: 'new-coat.png', sourceVersion: 'v2', aspect: 'outfit', avoid: true },
     ] });
     expect(library.mock.calls.some(([req]) => req.kind === 'fla-symbols' && req.operation.kind === 'shelf')).toBe(false);
+  } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
+
+
+it('restores a temporary crop using the exact reduced pixels and refuses replay after project changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const images = [{ relativePath: 'face.png', sourceVersion: 'v0', related: [] }];
+  const library = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'fla-symbols') throw Error('Unexpected operation.');
+    const op = request.operation;
+    if (op.kind === 'visual') return { status: 'fla-symbols', result: { kind: 'pictures', method: 'color-layout', items: images, scanned: 1, skipped: 0, next: op.pixels ? 1 : null } };
+    if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'AAAA' } };
+    if (op.kind === 'history-check') return { status: 'fla-symbols', result: { kind: 'history-check', sources: op.sources.map(row => ({ ...row, status: 'current' })) } };
+    return { status: 'fla-symbols', result: null };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library } });
+  editorProjectStore.open('D:/history.pandastage', buildProject());
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(row =>
+    row.getAttribute('aria-label') === label || row.textContent?.trim() === label)!;
+  const props = () => ({ libraryToken: 'token', directory: '原画', snapshot: editorProjectStore.getSnapshot()!,
+    lastSearch: { current: { phrase: '', deep: false } }, onClose: vi.fn(), setBusy: vi.fn() });
+  const takeSample = async () => {
+    await act(async () => button('从画布找图').click());
+    const image = host.querySelector('.arsenal-preview img') as HTMLImageElement;
+    const viewport = host.querySelector('.arsenal-preview .arsenal-viewport') as HTMLElement;
+    Object.defineProperties(image, { naturalWidth: { value: 100 }, naturalHeight: { value: 100 } });
+    Object.defineProperties(viewport, { clientWidth: { value: 100 }, clientHeight: { value: 100 } });
+    await act(async () => image.dispatchEvent(new Event('load', { bubbles: true })));
+  };
+  try {
+    await act(async () => root.render(createElement(FlaSymbolBrowser, props())));
+    await act(async () => button('浏览图片').click());
+    await takeSample();
+    await act(async () => button('搜全图').click());
+    const pixelQueries = () => library.mock.calls.flatMap(([req]) => req.kind === 'fla-symbols' && req.operation.kind === 'visual' && req.operation.pixels ? [req.operation] : []);
+    expect(pixelQueries()).toHaveLength(1);
+    await act(async () => button('回到第 2 轮').click());
+    expect(host.querySelector('[aria-label="已恢复查询与候选"]')?.textContent).toContain('本次会话取样可用');
+    await act(async () => button('按原条件重新查找').click());
+    expect(pixelQueries()[1]).toMatchObject({ historyGuard: true, pixels: pixelQueries()[0]!.pixels });
+    editorProjectStore.open('D:/other.pandastage', buildProject());
+    await act(async () => root.render(createElement(FlaSymbolBrowser, props())));
+    await act(async () => button('继续查找').click());
+    expect(pixelQueries()).toHaveLength(2);
+    await act(async () => button('回到第 2 轮').click());
+    expect(host.querySelector('[aria-label="已恢复查询与候选"]')?.textContent).toContain('取样已失效');
+    expect(button('按原条件重新查找').disabled).toBe(true);
+    expect(pixelQueries()).toHaveLength(2);
+    await takeSample();
+    editorProjectStore.open('D:/replacement.pandastage', buildProject());
+    await act(async () => root.render(createElement(FlaSymbolBrowser, props())));
+    await act(async () => button('搜全图').click());
+    expect(pixelQueries()).toHaveLength(2);
+    expect(host.textContent).toContain('临时取样已失效');
   } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

@@ -418,7 +418,7 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
     contrast: z.array(LibraryVisualContrastSchema).min(2).max(8).optional(),
     references: z.array(LibraryPictureReferenceSchema).min(1).max(8).optional(), historyGuard: z.literal(true).optional(),
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
-    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && (op.reference || op.historyGuard)) && (!op.references || (!op.pixels && !op.reference && !op.aspect && !op.contrast &&
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference) && (!op.references || (!op.pixels && !op.reference && !op.aspect && !op.contrast &&
       op.references.some(row => !row.avoid) && new Set(op.references.map(row => row.aspect + ':' + !!row.avoid)).size === op.references.length)) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
       op.contrast.some(row => !row.avoid) && op.contrast.some(row => row.avoid)))),
   z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
