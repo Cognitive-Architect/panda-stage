@@ -337,14 +337,42 @@ it('carries the full library path from stage search through inspection to an ind
       });
     }
     await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
+    let inProgress: { html: string; remaining: string[] } | undefined;
+    const inspect = service.inspectSource.bind(service);
+    const checking = vi.spyOn(service, 'inspectSource').mockImplementationOnce(inspect).mockImplementationOnce(async (...args) => {
+      const entry = (await readdir(dir)).find(name => name.startsWith('panda-board-'))!;
+      const folder = path.join(dir, entry);
+      inProgress = { html: await readFile(path.join(folder, 'index.html'), 'utf8'),
+        remaining: JSON.parse(await readFile(path.join(folder, 'remaining.json'), 'utf8')).candidates
+          .map((item: { libraryItemName: string }) => item.libraryItemName) };
+      return inspect(...args);
+    });
     const board = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
       path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
-        keep: true, candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
+        keep: true, progress: true, candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
       })]).catch((error: { stdout: string; code: number }) => {
       expect(error.code).toBe(1);
       return error;
     });
+    checking.mockRestore();
     const boardResult = JSON.parse(board.stdout).data;
+    expect(inProgress?.html).toContain('src="01.png"');
+    expect(inProgress?.html).not.toContain('src="03.png"');
+    expect(inProgress?.remaining).toEqual(['<missing>', '甲/背面']);
+    expect(JSON.parse(await readFile(boardResult.remainingPath, 'utf8'))).toMatchObject({
+      keep: true, progress: true, candidates: [{ ...next.params, libraryItemName: '<missing>' }],
+    });
+    const retry = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', '--params-file', boardResult.remainingPath])
+      .catch((error: { stdout: string }) => error);
+    expect(JSON.parse(retry.stdout).data.items).toMatchObject([{ status: 'failed',
+      nextCommand: { params: { libraryItemName: '<missing>' } } }]);
+    const finished = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({ progress: true, candidates: [next.params] })]);
+    const complete = JSON.parse(finished.stdout).data;
+    expect(complete.allSucceeded).toBe(true);
+    expect(complete).not.toHaveProperty('remainingPath');
+    expect(await readdir(path.dirname(complete.boardPath))).not.toContain('remaining.json');
     expect(boardResult.allSucceeded).toBe(false);
     expect(boardResult.items).toMatchObject([
       { number: '01', status: 'completed', code: result.data.candidates[0].code, nextCommand: next },
