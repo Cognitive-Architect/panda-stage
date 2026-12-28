@@ -205,7 +205,7 @@ export function useDesktopAutomation(state: EditorState): void {
               : name === 'completion.plan' || name === 'completion.apply'
                 ? executeGenesisCompletionCommand(request, canCommit)
               : isAutoRigDesktopCommand(request.command)
-                ? runDesktopAutoRigCommand(request.command)
+                ? runDesktopAutoRigCommand(request.command, request, canCommit)
                 : prepareDesktopFaceBinding(request, canCommit, prepared => executeDesktopAutomationEdit(
                     prepared, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview,
                   ));
