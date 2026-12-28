@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { ArsenalMedia } from '../../src/renderer/features/assets/ArsenalMedia';
+import { ArsenalMedia, MotionPreview } from '../../src/renderer/features/assets/ArsenalMedia';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { FlaLibraryResultSchema, type FlaLibraryOperation } from '../../src/shared/fla-library-api';
@@ -49,6 +49,16 @@ it('plays original frame holds in the media picker and saves the original animat
     await act(async () => button('逐帧入镜')!.click());
     expect(library).toHaveBeenLastCalledWith({ kind: 'media-import', libraryToken: 'token', relativePath: item.relativePath,
       sourceVersion: item.sourceVersion, scope: expect.any(Object), videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 0 } } });
+    const positionMs = { current: 0 };
+    await act(async () => root.render(createElement(MotionPreview, {
+      item, invoke, locked: false, positionMs, preview: { kind: 'media-preview', pngBase64: 'AQ==', frameCount: 2, durationMs: 350 },
+    })));
+    await act(async () => button('试播')!.click());
+    await act(async () => vi.advanceTimersByTimeAsync(120));
+    await act(async () => button('暂停')!.click());
+    expect(positionMs.current).toBe(100);
+    await act(async () => vi.advanceTimersByTimeAsync(320));
+    expect(positionMs.current).toBe(100);
   } finally {
     await act(async () => root.unmount());
     host.remove();

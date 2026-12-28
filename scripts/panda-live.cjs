@@ -854,7 +854,7 @@ async function runStoryboard(descriptor, input, folder) {
 
 const libraryBoard = {
   name: 'library.board', requiresImageDir: true, limit: 12,
-  parameters: 'Use candidates for 1–12 library.search nextCommand.params, or candidate for one timeline with sampleLimit (2–12) or frameIndexes (1–12 distinct zero-based values). Optional columns: 1–4. With candidates, keep:true saves successful previews to library.shelf.',
+  parameters: 'Use candidates for 1–12 library.search nextCommand.params, or candidate for one timeline with sampleLimit (2–12) or frameIndexes (1–12 distinct zero-based values). Optional columns: 1–4. With candidates, keep:true saves successful previews to library.shelf. progress:true updates index.html after each candidate and stores unfinished requests including local paths in remaining.json for --params-file.',
 };
 
 async function buildMotionBoard(descriptor, input, folder) {
@@ -923,18 +923,35 @@ async function buildMotionBoard(descriptor, input, folder) {
 
 async function buildLibraryBoard(descriptor, input, folder) {
   if (input.candidate) return buildMotionBoard(descriptor, input, folder);
-  const { candidates, columns = 3, keep = false, ...extra } = input;
-  if (!folder || typeof keep !== 'boolean' || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
+  const { candidates, columns = 3, keep = false, progress = false, ...extra } = input;
+  if (!folder || typeof keep !== 'boolean' || typeof progress !== 'boolean' || !Array.isArray(candidates) || !candidates.length || candidates.length > libraryBoard.limit ||
       !Number.isInteger(columns) || columns < 1 || columns > 4 || Object.keys(extra).length ||
       !candidates.every(item => item && typeof item.libraryItemName === 'string' && typeof item.relativePath === 'string')) {
     throw new Error('Provide --image-dir and ' + libraryBoard.parameters);
   }
   const directory = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-board-'));
-  const items = [];
-  for (const [index, params] of candidates.entries()) {
-    const number = String(index + 1).padStart(2, '0');
-    const item = { number, status: 'failed', nextCommand: { name: 'library.inspect', params } };
-    items.push(item);
+  const items = candidates.map((params, index) => ({
+    number: String(index + 1).padStart(2, '0'), status: 'pending', nextCommand: { name: 'library.inspect', params },
+  }));
+  async function checkpoint() {
+    const board = await writeLibraryBoard(directory, items, columns, true);
+    const remaining = items.filter(item => item.status !== 'completed' || item.shelfError).map(item => item.nextCommand.params);
+    const remainingPath = path.join(directory, 'remaining.json');
+    try {
+      if (remaining.length) {
+        await updateBoardFile(remainingPath, JSON.stringify({ columns, keep, progress, candidates: remaining }));
+        board.data.remainingPath = remainingPath;
+      } else await fs.unlink(remainingPath);
+    } catch (error) {
+      board.data.remainingError = error.message;
+    }
+    return board;
+  }
+  let latest;
+  if (progress) await checkpoint();
+  for (const item of items) {
+    const { number, nextCommand: { params } } = item;
+    item.status = 'failed';
     let jobId;
     try {
       const started = await command(descriptor, 'library.inspect', params);
@@ -968,18 +985,30 @@ async function buildLibraryBoard(descriptor, input, folder) {
     } catch (error) { item.reason = error.message; }
     finally {
       if (jobId) await command(descriptor, 'library.inspect.cancel', { jobId }).catch(() => undefined);
+      if (progress) latest = await checkpoint();
     }
   }
-  return writeLibraryBoard(directory, items, columns);
+  return latest ?? writeLibraryBoard(directory, items, columns);
 }
 
-async function writeLibraryBoard(directory, items, columns) {
+// Publish only complete files inside this run's new private board directory.
+async function updateBoardFile(file, contents) {
+  const temp = file + '.' + randomUUID() + '.tmp';
+  await fs.writeFile(temp, contents, { flag: 'wx', mode: 0o600 });
+  try { await fs.rename(temp, file); }
+  catch (error) {
+    await fs.unlink(temp).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function writeLibraryBoard(directory, items, columns, progress = false) {
   const boardPath = path.join(directory, 'index.html');
-  const figures = items.map(({ number, code, imagePath, nextCommand: { params }, frameCount, selectedFrameIndex }) =>
-    `<figure><div>${imagePath ? `<a href="${number}.png"><img src="${number}.png" alt="${htmlEscape(params.libraryItemName)}"></a>` : '预览不可用'}</div>
+  const figures = items.map(({ number, status, code, imagePath, nextCommand: { params }, frameCount, selectedFrameIndex }) =>
+    `<figure><div>${imagePath ? `<a href="${number}.png"><img src="${number}.png" alt="${htmlEscape(params.libraryItemName)}"></a>` : status === 'pending' ? '待预览' : '预览不可用'}</div>
       <figcaption><b>${number}</b> ${htmlEscape(params.libraryItemName)}</figcaption>
       <small title="${htmlEscape(params.relativePath)}">${code ? `#${htmlEscape(code)} · ${selectedFrameIndex + 1} / ${frameCount} 帧` : ''}</small></figure>`).join('');
-  await fs.writeFile(boardPath, `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'">
     <meta name="viewport" content="width=device-width, initial-scale=1"><title>素材图板</title>
     <style>body{margin:24px;background:#191c21;color:#f3f5fa;font:15px/1.5 system-ui,sans-serif}
@@ -988,8 +1017,9 @@ async function writeLibraryBoard(directory, items, columns) {
     div{aspect-ratio:4/3;height:auto;box-sizing:border-box;padding:10px;background:repeating-conic-gradient(#373b43 0 25%,#30343c 0 50%) 0/24px 24px;overflow:hidden}
     a{min-height:0;grid-template-rows:minmax(0,1fr)}a:focus-visible{outline:2px solid #94e6d4}img{width:100%;height:100%;min-height:0;object-fit:contain}figcaption{margin:8px 0 2px}
     b{color:#94e6d4;font:600 17px monospace;margin-right:6px}small{color:#b5bcc9;cursor:help}
-    @media(max-width:600px){main{grid-template-columns:1fr}}</style><main>${figures}</main></html>`,
-  { flag: 'wx', mode: 0o600 });
+    @media(max-width:600px){main{grid-template-columns:1fr}}</style><main>${figures}</main></html>`;
+  if (progress) await updateBoardFile(boardPath, html);
+  else await fs.writeFile(boardPath, html, { flag: 'wx', mode: 0o600 });
   return { ok: true, data: { boardPath, items, allSucceeded: items.every(item => item.status === 'completed') } };
 }
 

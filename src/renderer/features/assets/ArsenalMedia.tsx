@@ -147,8 +147,8 @@ function Sound({ item, data, mimeType }: { item: Item; data: string; mimeType: s
   </div>;
 }
 
-export function MotionPreview({ item, preview, range, invoke, locked }: Pick<MediaControls, 'invoke' | 'locked'> & {
-  item: Item; preview: Sample; range?: ReferenceMediaRange;
+export function MotionPreview({ item, preview, range, invoke, locked, positionMs }: Pick<MediaControls, 'invoke' | 'locked'> & {
+  item: Item; preview: Sample; range?: ReferenceMediaRange; positionMs?: { current: number };
 }) {
   const [playing, play] = useState(false);
   const [url, setUrl] = useState('');
@@ -158,6 +158,7 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
   const { relativePath, sourceVersion } = item;
   function fallback() {
     setUrl('');
+    if (positionMs) positionMs.current = 0;
     setFailed(true);
     play(false);
   }
@@ -181,9 +182,12 @@ export function MotionPreview({ item, preview, range, invoke, locked }: Pick<Med
   }, [invoke, playing, relativePath, sourceVersion, range, preview.hasAudio]);
   const name = leaf(relativePath);
   const short = (preview.durationMs ?? 0) > 10000;
-  if (pictures) return <AnimatedPicturePlayer name={name} frames={pictures} playCount={preview.playCount ?? 0} />;
+  const recordTime = (event: React.SyntheticEvent<HTMLVideoElement>) => {
+    if (positionMs) positionMs.current = Math.round(event.currentTarget.currentTime * 1000);
+  };
+  if (pictures) return <AnimatedPicturePlayer positionMs={positionMs} name={name} frames={pictures} playCount={preview.playCount ?? 0} />;
   if (url) return <video aria-label={name} src={url} controls autoPlay muted loop={!preview.playCount}
-    playsInline onError={fallback} onEnded={event => {
+    playsInline onTimeUpdate={recordTime} onPause={recordTime} onSeeked={recordTime} onError={fallback} onEnded={event => {
       if (!preview.playCount || ++completed.current >= preview.playCount) {
         completed.current = 0;
         return;

@@ -40,8 +40,33 @@ it('passes the inspected frame between agent and director, preserves separate fe
     await db.run(root, keep, 'agent', selection);
     await expect(db.run(other, { type: 'edit', id, change: { decision: 'exclude' } }, 'director')).rejects.toThrow();
     expect(await db.run(other, list, 'director')).toMatchObject({ items: [] });
+    await db.setAgentAccess(root, { level: 1, visualRemaining: 2 });
+    expect(db.takeVisual(current.sourcePath)).toBe(true);
+    expect(db.takeVisual(current.sourcePath)).toBe(true);
+    expect(db.takeVisual(current.sourcePath)).toBe(false);
+    await expect(db.run(root, { type: 'edit', id, change: { note: '改写' } }, 'agent')).rejects.toThrow('L2');
+    await db.setAgentPreview(root, false);
     db.close();
     db = createArsenalShelf(profile, thumbnail);
+    expect(await db.run(root, list, 'agent')).toMatchObject({ agentPreview: 'blocked', agentAccess: { level: 1, visualRemaining: 0 } });
+    const policy = await db.run(root, { type: 'access' }, 'agent');
+    expect(policy).toEqual({ kind: 'shelf', items: [], next: null, agentPreview: 'blocked',
+      agentAccess: { level: 1, inherited: false, visualRemaining: 0 } });
+    const projectId = randomUUID();
+    await db.setAgentAccess(root, { level: 2 });
+    expect(db.agentAccess(path.dirname(current.sourcePath)).visualRemaining).toBe(0);
+    await db.run(root, { type: 'edit', id, change: { tags: ['背面'] } }, 'agent');
+    await expect(db.run(root, { type: 'batch', edits: [{ id, change: { note: '批量' } }] }, 'agent')).rejects.toThrow('L5');
+    await db.setAgentAccess(root, { level: 4, projectId });
+    expect(db.canOperate(file, 4, projectId)).toBe(true);
+    expect(db.canOperate(file, 4, randomUUID())).toBe(false);
+    expect(db.canOperate(file, 5)).toBe(false);
+    expect(db.canOperate(other, 4, randomUUID())).toBe(true);
+    await db.setAgentAccess(root, { level: 5 });
+    await expect(db.run(root, { type: 'cover', id }, 'agent')).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    expect(await db.run(root, { type: 'cover', id }, 'director')).toMatchObject({ kind: 'thumbnail' });
+    await db.setAgentPreview(root, true);
+    expect(await db.run(root, { type: 'cover', id }, 'agent')).toMatchObject({ kind: 'thumbnail' });
     expect(await db.run(root, list, 'agent')).toMatchObject({ items: [{ id, decision: 'locked', note: '第二场',
       favorite: true, approved: false }] });
     expect(await db.run(root, { type: 'cover', id }, 'director')).toEqual({ kind: 'thumbnail', pngBase64: 'AAAA' });
@@ -94,10 +119,19 @@ it('reconnects only the same inspected contents after a change of timestamp or f
     const old = await version('old.fla');
     expect(await db.run(root, action, 'agent')).toMatchObject({ items: [{ id, candidate: { sourceVersion: old },
       decision: 'locked', frameIndex: 1, note: '不要替换' }] });
+    expect(await db.run(root, { type: 'actor-impact', ids: [id] }, 'director')).toMatchObject({
+      impact: [{ id, cards: 1, confirmed: 1, sourceSha256: current.sourceDigest }],
+    });
     await expect(db.run(root, { ...action, relativePath: '../another.fla' }, 'agent')).rejects.toThrow();
     const renamed = path.join(root, 'new.fla');
     await rename(file, renamed);
     const updated = await version('new.fla');
+    await writeFile(path.join(root, 'different.fla'), 'other drawing');
+    await expect(db.run(root, { ...action, relativePath: 'different.fla',
+      sourceVersion: await version('different.fla') }, 'director')).rejects.toThrow(/内容/u);
+    expect(await db.run(root, { type: 'list' }, 'director')).toMatchObject({
+      items: [{ id, candidate: { relativePath: 'old.fla' }, note: '不要替换' }],
+    });
     expect(await db.run(root, { ...action, relativePath: 'new.fla' }, 'agent')).toMatchObject({ items: [{
       id, candidate: { relativePath: 'new.fla', sourceVersion: updated }, tags: ['老版'],
     }] });
@@ -131,6 +165,12 @@ it('filters before pagination and keeps later edits intact when an earlier batch
       ids.push(kept.items[0]!.id);
     }
     const selected = ids.slice(0, 2);
+    const impact = { type: 'actor-impact' as const, ids: selected };
+    await db.run(root, { type: 'edit', id: ids[49]!, change: { decision: 'locked', approved: true } }, 'director');
+    await db.run(root, { type: 'edit', id: ids[47]!, change: { approved: true } }, 'agent');
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: impact }).success).toBe(true);
+    expect(await db.run(root, impact, 'agent')).toMatchObject({ impact: [{ id: selected[0], cards: 50, confirmed: 1 }] });
+    expect(await db.run(other, impact, 'director')).toMatchObject({ impact: [], skipped: selected });
     const edits = selected.map(id => ({ id, change: { tags: ['灯下'], favorite: true }, expected: { tags: [], favorite: false } }));
     expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root, action: { type: 'batch', edits } }).success).toBe(true);
     expect(await db.run(root, { type: 'batch', edits }, 'agent')).toMatchObject({ items: [{ tags: ['灯下'] }, { tags: ['灯下'] }] });
@@ -169,7 +209,7 @@ it('keeps saved choices and covers usable during an offline restart without inve
   const keep = { type: 'keep', jobId: randomUUID(), previewId: randomUUID() } as const;
   try {
     const picked = await shelf.run(root, keep, 'director', () => ({ sourcePath: path.join(root, '雪.fla'),
-      archiveEntry: undefined, sourceVersion: 'old', code: '1234ABCD', libraryItemName: '松林', originalSize: { width: 1, height: 1 },
+      archiveEntry: undefined, sourceVersion: 'old', sourceDigest: 'b'.repeat(64), code: '1234ABCD', libraryItemName: '松林', originalSize: { width: 1, height: 1 },
       frameIndex: 0, frameCount: 1, pngBase64: image }));
     if (picked.kind !== 'shelf') throw Error('Expected a saved card');
     const id = picked.items[0]!.id;
@@ -181,6 +221,9 @@ it('keeps saved choices and covers usable during an offline restart without inve
       offline: true, items: [{ id }], filters: [{ query: '松林' }],
     });
     await expect(shelf.run(root, { type: 'cover', id }, 'director')).resolves.toMatchObject({ pngBase64: image });
+    expect(await shelf.run(root, { type: 'actor-impact', ids: [id] }, 'director')).toMatchObject({
+      impact: [{ id, sourceSha256: 'b'.repeat(64) }],
+    });
     await shelf.run(root, { type: 'edit', id, change: { favorite: true, note: '离线留给下场' } }, 'director');
     await expect(shelf.run(root, { type: 'reconnect', id }, 'agent')).rejects.toThrow(/离线/u);
     await expect(shelf.run(root, keep, 'agent')).rejects.toThrow(/离线/u);
@@ -194,4 +237,56 @@ it('keeps saved choices and covers usable during an offline restart without inve
     shelf.close();
     await rm(profile, { recursive: true, force: true });
   }
+});
+
+it('keeps the original picker distinct from both voters, including reopen and undo after a later recommendation', async () => {
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-shelf-vote-')));
+  const root = path.join(profile, 'art');
+  await mkdir(root);
+  const sourcePath = path.join(root, 'one.fla');
+  await writeFile(sourcePath, 'one');
+  const open = () => createArsenalShelf(profile, async () => Buffer.from('test'));
+  let db = open();
+  try {
+    const result = await db.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director',
+      () => ({ sourcePath, sourceVersion: 'v1', code: '0000ABCD', libraryItemName: '侠客', frameIndex: 0,
+        frameCount: 1, originalSize: { width: 80, height: 80 }, pngBase64: 'AAAA', archiveEntry: undefined }));
+    if (result.kind !== 'shelf') throw Error('Missing card');
+    const id = result.items[0]!.id;
+    const edit = { type: 'edit', id, change: { approved: true } } as const;
+    expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.shelf', root,
+      action: { ...edit, change: { approvedBy: 'director' } } }).success).toBe(false);
+    await db.run(root, edit, 'agent');
+    db.close();
+    db = open();
+    expect(await db.run(root, { type: 'list', group: 'approved' }, 'director')).toMatchObject({
+      items: [{ id, source: 'director', approved: true, approvedBy: 'agent' }],
+    });
+    expect(await db.run(root, { type: 'list', group: 'director-approved' }, 'agent')).toMatchObject({ items: [] });
+    const vote = (approved: boolean) => ({ type: 'batch' as const, edits: [
+      { id, expected: { approved: !approved }, change: { approved } },
+    ] });
+    expect(await db.run(root, vote(true), 'director')).toMatchObject({ items: [{ approvedBy: 'both' }] });
+    await db.run(root, { type: 'edit', id, change: { note: '武器要换' } }, 'director');
+    expect(await db.run(root, vote(false), 'agent')).toMatchObject({ items: [{ approvedBy: 'director' }] });
+    await db.run(root, edit, 'agent');
+    expect(await db.run(root, vote(false), 'director')).toMatchObject({
+      items: [{ approved: true, approvedBy: 'agent', note: '武器要换' }],
+    });
+    expect(await db.run(root, { type: 'list', group: 'recommended' }, 'director')).toMatchObject({ items: [{ id }] });
+    expect(await db.run(root, vote(false), 'agent')).toMatchObject({ items: [{ approved: false }] });
+    const prefer = { type: 'edit', id, expected: { preference: null }, change: { preference: 'prefer' } } as const;
+    await db.run(root, prefer, 'director');
+    await db.run(root, { type: 'edit', id, change: { decision: 'exclude' } }, 'agent');
+    db.close(); db = open();
+    expect(await db.run(root, { type: 'list', group: 'preferred' }, 'agent')).toMatchObject({
+      items: [{ id, preference: 'prefer', decision: 'exclude', approved: false, favorite: false }],
+    });
+    await expect(db.run(root, { type: 'edit', id, change: { preference: null } }, 'agent')).rejects.toThrow('导演');
+    await db.run(root, { type: 'edit', id, change: { preference: 'avoid' } }, 'director');
+    expect(await db.run(root, { type: 'list', group: 'avoided' }, 'agent')).toMatchObject({ items: [{ id }] });
+    await expect(db.run(root, prefer, 'director')).rejects.toThrow('变化');
+    await db.run(root, { type: 'edit', id, change: { preference: null } }, 'director');
+    expect(await db.run(root, { type: 'list', group: 'avoided' }, 'agent')).toMatchObject({ items: [] });
+  } finally { db.close(); await rm(profile, { recursive: true, force: true }); }
 });

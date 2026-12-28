@@ -93,6 +93,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
   const [paired, setPaired] = useState<Companion>();
+  const pairedMs = useRef(0);
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
   const [clip, setClip] = useState<FlaLibraryClip>();
@@ -305,6 +306,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   async function compare(relativePath?: string) {
     const file = selected?.companions?.find(item => item.relativePath === relativePath);
     setPaired(undefined);
+    pairedMs.current = 0;
     if (!file || !preview || activity) return;
     const id = restart('preview');
     try {
@@ -373,7 +375,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     } catch (e) { failed(e, id); }
     finally { if (id === generation.current) setBusy(false); finish(id); }
   }
-  async function keep() {
+  async function keep(difference?: string) {
     if (!preview || activity) return;
     const id = restart('prepare');
     try {
@@ -386,6 +388,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       }
       setKept(preview.previewId);
       setShelfRevision(n => n + 1);
+      if (difference && !saved.note.split('\n').includes(difference)) {
+        const note = [saved.note, difference].filter(Boolean).join('\n');
+        if (note.length > 1000) throw Error('该帧已保留，批注超出 ' + (note.length - 1000) + ' 字，请缩短差异记录。');
+        const edited = await invoke({ kind: 'shelf', action: { type: 'edit', id: saved.id,
+          expected: { note: saved.note, decision: saved.decision }, change: { note } } });
+        if (id !== generation.current || edited?.kind !== 'shelf') return;
+        setShelfRevision(n => n + 1);
+      }
+      return true;
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -579,7 +590,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
-        {viewingShelf && <ArsenalShelf libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+        {viewingShelf && <ArsenalShelf project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={(card, resolve) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve)
             : void showStored(card.candidate, card.id, card.frameIndex)} />}
@@ -656,7 +667,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           </div>
           {preview && paired && <div className="fla-symbol-image" title={paired.relativePath}>
             {paired.frameCount ? <div className="arsenal-film fla-symbol-companion">
-              <MotionPreview key={paired.relativePath + paired.sourceVersion} invoke={invoke} locked={!!activity}
+              <MotionPreview positionMs={pairedMs} key={paired.relativePath + paired.sourceVersion} invoke={invoke} locked={!!activity}
                 item={{ kind: 'video', relativePath: paired.relativePath, sourceVersion: paired.sourceVersion }}
                 preview={{ ...paired, kind: 'media-preview' }} />
             </div> : <img src={'data:image/png;base64,' + paired.pngBase64} alt={companionLabel(paired.relativePath)} />}
@@ -687,6 +698,19 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             </select>}
           </div>
           <div className="fla-symbol-adopt">
+            {paired && <form className="fla-symbol-comparison" key={preview.previewId + paired.relativePath} onSubmit={event => {
+              event.preventDefault();
+              const field = event.currentTarget.elements.namedItem('difference') as HTMLInputElement;
+              const text = field.value.trim();
+              if (!text || activity || frame !== preview.target.selectedFrameIndex) return;
+              const stamp = paired.frameCount ? ' @ ' + pairedMs.current + ' ms' : '';
+              const label = '对照 第' + (frame + 1) + '/' + preview.target.frameCount + '帧 · ' + leaf(paired.relativePath) + stamp;
+              void keep(label + ' · ' + text).then(saved => { if (saved) field.value = ''; });
+            }}>
+              <input name="difference" aria-label="对照差异" placeholder="对照差异" maxLength={400} required disabled={!!activity} />
+              <Button type="submit" variant="secondary" disabled={!!activity || frame !== preview.target.selectedFrameIndex}
+                title="保留当前帧并追加到批注">记入选集</Button>
+            </form>}
             {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
               <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}
             {onPlace && <IconButton aria-label="镜头试摆" title="在当前镜头试摆" variant="secondary"

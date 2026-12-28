@@ -103,6 +103,7 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     await writeFile(path.join(root, 'red.fla'), 'uninspected');
     await writeFile(path.join(root, 'bad.png'), 'not a picture');
     const page = await engine.search({ ...command, fileLimit: 2 }, signal);
+    expect(page).toMatchObject({ data: { budget: { fileLimit: 2, remainingFiles: 0, stopReason: 'file-limit' } } });
     expect(page).toMatchObject({ ok: true, data: { method: 'color-layout',
       scan: { filesScanned: 2, nextFileOffset: 2, unreadable: 1 }, candidates: [{ relativePath: 'blue.png' }] } });
     expect(await engine.search({ ...command, fileOffset: 2 }, signal)).toMatchObject({ data: {
@@ -112,6 +113,7 @@ it('ranks local images, pages past unreadable files and reuses unchanged feature
     engine = createLibraryVisualSearch(root, index, decode);
     decode.mockClear();
     expect(await engine.search(command, signal)).toMatchObject({ data: {
+      budget: { fileLimit: 1000, remainingFiles: 997, stopReason: 'complete' },
       scan: { reusedFiles: 2 }, candidates: [{ relativePath: 'red.png' }, { relativePath: 'blue.png' }] } });
     // A transient cyan frame uses browser RGBA, whereas the two indexed bitmaps use Electron BGRA.
     const pixels = new Uint8Array(224 * 224 * 4).fill(255);
