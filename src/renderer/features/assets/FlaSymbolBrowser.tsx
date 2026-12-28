@@ -22,6 +22,7 @@ import { ArsenalPreview } from './ArsenalPreview';
 import { ArsenalMaterialLinks } from './ArsenalMaterialLinks';
 import './fla-symbol-browser.css';
 
+type HybridRequest = Pick<PictureRequest, 'text' | 'reference' | 'pathFilter'>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
 type Companion = Extract<FlaLibraryResult, { kind: 'companion' }> & { relativePath: string; sourceVersion: string };
 const companionLabel = (file: string) => '同名 ' + file.split('.').pop()!.toUpperCase();
@@ -86,6 +87,13 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
   const pictureRequest = useRef<PictureRequest>({ kind: 'visual' });
   const [search, setSearch] = useState(lastSearch.current.phrase);
+  const [hybridOpen, setHybridOpen] = useState(false);
+  const [semanticText, setSemanticText] = useState('');
+  const [semanticPath, setSemanticPath] = useState('');
+  const [semanticReference, setSemanticReference] = useState<HybridRequest['reference']>();
+  const [hybridResult, setHybridResult] = useState<HybridRequest>();
+  const [similarGallery, setSimilarGallery] = useState<Pictures>();
+  const [similarError, setSimilarError] = useState('');
   const [deep, setDeep] = useState(lastSearch.current.deep);
   const [scenes, setScenes] = useState(!!lastSearch.current.scenes);
   const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
@@ -230,14 +238,37 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (scenes !== whole) void find(undefined, false, source, search.trim(), whole);
   }
 
-  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim(), whole: boolean | 'auto' = scenes) {
+  async function loadSimilar(request: HybridRequest, id: number) {
+    if (!request.text && !request.reference) return;
+    try {
+      const page = await invoke({ kind: 'visual', ...request });
+      if (id === generation.current && page?.kind === 'pictures') setSimilarGallery(page);
+    } catch (cause) {
+      if (id === generation.current) setSimilarError(cause instanceof Error ? cause.message : '相似图查找未完成。');
+    }
+  }
+  function openSimilar(item?: FlaLibraryPicture) {
+    if (!similarGallery || !hybridResult) return;
+    setGallery(similarGallery);
+    pictureRequest.current = { kind: 'visual', ...hybridResult };
+    setDescription(hybridResult.text ?? '');
+    setMedia(undefined); setActor(undefined); setShelf(false); setPictures(true); setExpanded(true); setError('');
+    if (item) void pick(item);
+    else { setChosen(undefined); setCover(undefined); }
+  }
+  async function find(cursor?: FlaLibraryCursor, includeLibrary = deep, file = source, query = search.trim(),
+    whole: boolean | 'auto' = scenes, combined?: HybridRequest) {
     setActor(undefined);
     const id = restart('search');
     const phrase = cursor ? lastSearch.current.phrase : query;
+    const hybrid = cursor ? hybridResult : combined;
     let sceneSearch = whole === true;
     if (!cursor) {
       setScenes(sceneSearch);
       setDeep(includeLibrary);
+      setHybridResult(hybrid);
+      setSimilarGallery(undefined);
+      setSimilarError('');
       lastSearch.current = { phrase, deep: includeLibrary, scenes: sceneSearch };
       setItems([]);
       setPendingSources([]);
@@ -250,8 +281,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setNext(null);
     try {
       let current = cursor;
-      for (;;) {
+      while (!hybrid || phrase) {
         const page = await invoke({ kind: 'search', search: phrase, ...(file ? { file } : {}),
+          ...(hybrid ? { exactName: true, ...(hybrid.pathFilter ? { pathFilter: hybrid.pathFilter } : {}) } : {}),
           ...(sceneSearch ? { scenes: true } : includeLibrary ? { includeLibrary } : {}),
           ...(current ? { cursor: current } : {}) });
         if (id !== generation.current || page?.kind !== 'page') return;
@@ -264,6 +296,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           break;
         }
         current = page.next ?? undefined;
+        // Publish the exact window even when empty so the independent image
+        // results do not wait on a full multi-window library scan.
+        if (hybrid) break;
         if (current) continue;
         if (page.pendingSources?.length || whole !== 'auto' || sceneSearch || !file || phrase) break;
         // A drawing without symbol instances can still contain stage artwork.
@@ -273,6 +308,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         setSkipped(0);
         lastSearch.current = { phrase, deep: false, scenes: true };
       }
+      if (hybrid && !cursor && id === generation.current) await loadSimilar(hybrid, id);
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -564,7 +600,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       if (locked) return;
       if (actor || viewingShelf) return;
       if (media) setMedia({ ...media, search: mediaText.trim() });
-      else if (viewingSymbols) void find();
+      else if (viewingSymbols) void find(undefined, deep, source, search.trim(), scenes,
+        hybridOpen && !scenes ? { ...(semanticText.trim() ? { text: semanticText.trim() } : {}),
+          ...(semanticPath.trim() ? { pathFilter: semanticPath.trim() } : {}), ...(semanticReference ? { reference: semanticReference } : {}) } : undefined);
       else void look({ kind: 'visual', ...(description.trim() ? { text: description.trim() } : {}) });
     }}>
       <IconButton aria-label={wide ? '收起百宝阁' : '展开百宝阁'} title={wide ? '收起百宝阁' : '展开百宝阁'}
@@ -612,6 +650,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           maxLength={260} value={search} onChange={event => setSearch(event.target.value)} />}
       {viewingSymbols && !actor && !scenes && <IconButton aria-label="深入元件库" title="含嵌套部件和未上台元件" aria-pressed={deep} disabled={locked}
         variant={deep ? 'primary' : 'secondary'} icon={<Layers size={16} />} onClick={() => void find(undefined, !deep)} />}
+      {viewingSymbols && !actor && !scenes && <Button type="button" variant={hybridOpen ? 'primary' : 'secondary'}
+        aria-pressed={hybridOpen} disabled={locked} onClick={() => setHybridOpen(!hybridOpen)}>原名＋外观</Button>}
+      {viewingSymbols && !actor && !scenes && hybridOpen && <>
+        <input type="search" aria-label="外观描述" placeholder="中文外观描述" maxLength={260} disabled={locked}
+          value={semanticText} onChange={event => setSemanticText(event.target.value)} />
+        <input type="search" aria-label="限制素材路径" placeholder="路径片段（可选）" maxLength={260} disabled={locked}
+          value={semanticPath} onChange={event => setSemanticPath(event.target.value)} />
+        {semanticReference ? <Button type="button" variant="secondary" title={semanticReference.relativePath} disabled={locked}
+          onClick={() => setSemanticReference(undefined)}>清除参考图</Button> : chosen && !chosen.availability && <Button type="button"
+          variant="secondary" disabled={locked} onClick={() => setSemanticReference(pictureFile(chosen))}>参考当前选图</Button>}
+      </>}
       {!viewingShelf && !actor && !dockMedia && (docked
         ? <IconButton aria-label="搜索" title="搜索" type="submit" variant="secondary" icon={<Search size={16} />} disabled={locked} />
         : <Button type="submit" variant="secondary" disabled={locked}>搜索</Button>)}
@@ -657,6 +706,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           select={item => void pick(item)} onRetrieve={item => void retrieve(item, true)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
         <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
+        {hybridResult && <strong>原名精确命中</strong>}
         {items.map(item => <button type="button" draggable={draggable} data-trial-candidate={trialCandidateIdentity(item)}
           data-trial-frame={selectedSymbol(item, selected) ? preview?.target.selectedFrameIndex : undefined}
           key={JSON.stringify([item.relativePath, item.archiveEntry, item.code])}
@@ -674,9 +724,19 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             title={item.relativePath} disabled={!!activity || locked} onClick={() => void retrieve(item)}>
             取回云端素材（内名待查） · {leaf(item.relativePath)}
           </Button>)}
-        {!activity && !items.length && !pendingSources.length && !error && <span>{scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {!activity && !items.length && !pendingSources.length && !error && <span>{hybridResult && next ? '本窗口没有原名命中，仍有未查来源' : hybridResult ? (lastSearch.current.phrase.trim() ? '没有原名命中' : '未指定原名') : scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
+        {hybridResult && (hybridResult.text || hybridResult.reference) && <section aria-label="单列相似图片">
+          <strong>相似图片（独立方案）</strong>
+          {similarGallery ? <FlaPictureGrid page={similarGallery} invoke={invoke} view={{ ...view, size: Math.min(view.size, 104) }}
+            select={item => openSimilar(item)} more={() => openSimilar()} locked={locked} busy={false} show={viewingSymbols} />
+            : <><small>{similarError || (activity === 'search' ? '正在查找相似图片' : '相似图片尚未查完')}</small>
+              {!activity && <Button variant="secondary" onClick={() => {
+                const id = restart('search'); setSimilarError('');
+                void loadSimilar(hybridResult, id).finally(() => finish(id));
+              }}>继续查看相似图片</Button>}</>}
+        </section>}
       </div>
       </div>
       {wide && view.right && <ResourceBrowserDivider label="调整预览栏宽度" value={rightWidth} initial={29}

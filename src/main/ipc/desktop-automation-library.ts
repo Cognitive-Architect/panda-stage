@@ -35,7 +35,7 @@ export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'de
     readAnimatedImage?: AnimatedImageReader;
   };
 type LibraryKind = NonNullable<ReturnType<typeof identifyLibrarySource>['kind']>;
-type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
+type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }>;
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
 type Preview = LibraryPreview & {
   candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string; flaJobId?: string }> };
@@ -205,7 +205,7 @@ export async function searchDesktopLibrary(
   }
   const deep = command.scope === 'fla-library';
   const sceneScope = command.scope === 'fla-scenes';
-  const stage = deep || sceneScope || command.scope === 'fla-stage';
+  const stage = deep || sceneScope || command.scope === 'fla-stage' || command.exactName === true;
   if (command.file && (!stage || command.roots.length !== 1)) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Select one library root and a symbol scope for file.' };
   }
@@ -220,7 +220,7 @@ export async function searchDesktopLibrary(
   let fileIndex = 0;
   const groups = (command.queries ?? [{ ...command, id: 'default' }]).map(query => ({
     code: /^#([a-f0-9]{8})$/iu.exec(query.search?.trim() ?? '')?.[1]?.toUpperCase(),
-    id: query.id, query: fold(query.search ?? ''), symbolMatches: stageSymbolMatcher(query.search ?? ''), offset: query.offset ?? 0,
+    id: query.id, query: fold(query.search ?? ''), exactQuery: (query.search ?? '').normalize('NFC').trim(), symbolMatches: stageSymbolMatcher(query.search ?? ''), offset: query.offset ?? 0,
     limit: query.limit ?? (command.queries ? 12 : 25), extensions: new Set<string>(query.extensions),
     candidates: [] as object[], skipped: 0, nextOffset: null as number | null,
   }));
@@ -316,7 +316,7 @@ export async function searchDesktopLibrary(
             scan.reusedFiles++;
             continue;
           }
-          const filter = !visitSymbols && eligible.every(group => group.query && !group.code);
+          const filter = !command.exactName && !visitSymbols && eligible.every(group => group.query && !group.code);
           symbols = entry.read(filter ? names => eligible.some(group => group.symbolMatches.maybeIn(names)) : undefined);
           if (symbols) scan.reusedFiles++;
           else {
@@ -354,7 +354,9 @@ export async function searchDesktopLibrary(
             ? librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code ||
               shortLabel(sourcePath, candidate.sourceVersion, symbol.libraryItemName) === group.code ||
               (legacyVersion && shortLabel(sourcePath, legacyVersion, symbol.libraryItemName) === group.code)
-            : group.symbolMatches(symbol))) continue;
+            : command.exactName ? (symbol.libraryItemName.normalize('NFC') === group.exactQuery ||
+              (!group.exactQuery.includes('/') && (symbol.libraryItemName.split('/').at(-1) ?? '').normalize('NFC') === group.exactQuery))
+              : group.symbolMatches(symbol))) continue;
           if (group.skipped < group.offset) group.skipped++;
           else if (group.candidates.length === group.limit) {
             group.nextOffset = group.offset + group.candidates.length;
@@ -377,7 +379,10 @@ export async function searchDesktopLibrary(
           } else if (!symbol) group.candidates.push(candidate);
           else {
             if (pairedPaths) companions ??= await listCompanions(root, pairedPaths, signal);
-            group.candidates.push({ ...candidate, symbol, ...(companions?.length ? { companions } : {}),
+            group.candidates.push({ ...candidate, symbol,
+              ...(command.exactName && { matchBasis: group.code ? 'short-code' :
+                symbol.libraryItemName.normalize('NFC') === group.exactQuery ? 'exact-library-name' : 'exact-leaf-name' }),
+              ...(companions?.length ? { companions } : {}),
               code: librarySymbolCode(sourcePath, candidate.sourceVersion, symbol.libraryItemName),
               inspection: { status: 'unverified', next: 'library.inspect' },
               nextCommand: { name: 'library.inspect', params: { root, relativePath, ...archive,

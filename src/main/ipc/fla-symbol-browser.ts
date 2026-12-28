@@ -62,9 +62,9 @@ const Pictures = z.object({
 async function findPictures(visual: PictureServices['visual'], directory: string,
   operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
   if (!visual) throw Error('图片检索服务未就绪。');
-  const { text, reference, fileOffset, pixels, aspect } = operation;
+  const { text, reference, fileOffset, pixels, aspect, pathFilter } = operation;
   const result = text || reference || pixels
-    ? await visual.search({ name: 'library.visual', roots: [directory], text, fileOffset, limit: 48,
+    ? await visual.search({ name: 'library.visual', roots: [directory], text, search: pathFilter, fileOffset, limit: 48,
       references: reference ? [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
     : await visual.browse(directory, fileOffset, signal);
@@ -316,7 +316,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.kind === 'search') {
         const page = Page.parse(data(await searchDesktopLibrary({ name: 'library.search', roots: [directory],
           scope: operation.scenes ? 'fla-scenes' : operation.includeLibrary ? 'fla-library' : 'fla-stage',
-          search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
+          search: operation.search, file: operation.file, pathFilter: operation.pathFilter, exactName: operation.exactName, limit: 24, ...operation.cursor }, signal, index)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
         const pendingSources = page.diagnostics?.flatMap(row => ['CLOUD_SOURCE_PENDING', 'SOURCE_AVAILABILITY_UNKNOWN'].includes(row.code) && row.relativePath && row.sourceVersion

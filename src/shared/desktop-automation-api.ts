@@ -2120,6 +2120,23 @@ export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
 ]);
 export type LibraryInspectionQueueAction = z.infer<typeof LibraryInspectionQueueActionSchema>;
 
+const LibraryVisualConditionFields = {
+  text: LibrarySearchPhrase.min(1).optional(),
+  references: z.array(z.strictObject({
+    root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
+    expectedSource: z.string().min(1).max(256).optional(), region: LibraryFrameRegion.optional(),
+    avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
+    aspect: LibraryAspectSchema.optional(),
+  })).min(1).max(8).optional(),
+  framing: z.enum(['full', 'subject']).optional(), method: z.enum(['auto', 'color-layout']).optional(),
+  fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().max(100_000).optional(),
+  limit: z.int().positive().max(50).optional(),
+};
+const hasPositiveVisualCondition = (condition: { text?: string; references?: { avoid?: boolean }[] }) =>
+  !!condition.text || condition.references?.some(row => !row.avoid);
+const LibrarySemanticSearchSchema = z.strictObject(LibraryVisualConditionFields)
+  .refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.');
+
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.shelf'), root: ProjectPathSchema, action: z.union([ArsenalShelfActionSchema, ArsenalTransferSchema]) }),
   z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
@@ -2129,29 +2146,23 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
   }).refine(c => new Set(c.roles.map(r => r.id)).size === c.roles.length, 'Use unique role labels.'),
   z.strictObject({ name: z.literal('library.visual'), roots: z.array(ProjectPathSchema).min(1).max(16),
-    text: LibrarySearchPhrase.min(1).optional(), search: LibrarySearchPhrase.optional(),
-    references: z.array(z.strictObject({
-      root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767),
-      expectedSource: z.string().min(1).max(256).optional(), region: LibraryFrameRegion.optional(),
-      avoid: z.boolean().optional(), weight: z.number().positive().max(10).optional(),
-      aspect: LibraryAspectSchema.optional(),
-    })).min(1).max(8).optional(),
-    framing: z.enum(['full', 'subject']).optional(), method: z.enum(['auto', 'color-layout']).optional(),
-    fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().max(100_000).optional(),
-    limit: z.int().positive().max(50).optional(),
-  }).refine(c => !!c.text || c.references?.some(r => !r.avoid), 'Provide a description or a positive reference.'),
+    search: LibrarySearchPhrase.optional(), ...LibraryVisualConditionFields,
+  }).refine(hasPositiveVisualCondition, 'Provide a description or a positive reference.'),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),
     refreshSubtree: z.string().min(1).max(32_767).refine(value => value === '.' ||
       value.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:\0]/u.test(part))).optional(),
     scope: z.enum(['fla-stage', 'fla-library', 'fla-scenes', 'image-sequences', 'media']).optional(), file: z.string().min(1).max(32_767).optional(),
     fileOffset: z.int().nonnegative().optional(), fileLimit: z.int().positive().optional(),
-    search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
+    search: LibrarySearchPhrase.optional(), pathFilter: LibrarySearchPhrase.optional(),
+    exactName: z.literal(true).optional(), semantic: LibrarySemanticSearchSchema.optional(), extensions: LibraryExtensions.optional(),
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional(),
     queries: z.array(z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
       search: LibrarySearchPhrase.optional(), extensions: LibraryExtensions.optional(),
       offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
     })).min(1).max(16).optional(),
-  }),
+  }).refine(c => !(c.exactName || c.semantic) || (!c.queries && !c.refreshSubtree &&
+    (c.scope === undefined || c.scope === 'fla-stage' || c.scope === 'fla-library') &&
+    (!!c.search?.trim() || !!c.semantic)), 'Combined search requires one original symbol name or a visual condition.'),
   z.strictObject({ name: z.literal('library.inspect'), ...LibraryInspectFields,
     resume: z.strictObject({ id: z.uuid(), sourceVersion: z.string().min(1).max(512).optional(),
       reuse: z.strictObject({ jobId: z.uuid(), resumeId: z.uuid(), previewId: z.uuid() }).optional(),

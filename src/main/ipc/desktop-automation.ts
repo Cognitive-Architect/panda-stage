@@ -2052,7 +2052,21 @@ export async function startDesktopAutomation(options: {
         const cancel = () => controller.abort();
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
-        const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
+        const result = command.name === 'library.search' ? (async (): Promise<DesktopAutomationResult> => {
+          if (!command.semantic) return searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex);
+          const { semantic, ...original } = command;
+          const exact = original.search?.trim()
+            ? await searchDesktopLibrary({ ...original, exactName: true }, controller.signal, libraryDirectoryIndex)
+            : { ok: true as const, data: { candidates: [], nextOffset: null, diagnosticCount: 0, diagnostics: [],
+              scan: { fileOffset: 0, filesScanned: 0, reusedFiles: 0, nextFileOffset: null } } };
+          if (!exact.ok) return exact;
+          // Do not mix the symbol identity receipt with image-ranking scores.
+          // The existing visual owner performs every permission and budget check.
+          const similar = await visualSearch.search({ name: 'library.visual', roots: original.roots,
+            search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
+            .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
+          return { ok: true, data: { ...exact.data, exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
+        })()
           : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
           : command.name === 'library.visual' ? visualSearch.search(command, controller.signal, undefined, undefined, libraryShelf)
           : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start, libraryShelf.mayPreview)
