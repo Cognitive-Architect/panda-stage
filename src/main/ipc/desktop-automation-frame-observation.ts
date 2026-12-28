@@ -223,12 +223,14 @@ function milestoneSamples(shot: Shot, fps: number, limit: number, layerIds?: rea
 }
 
 type FollowTargets = NonNullable<NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets']>;
-function evaluateSample(project: Project, shot: Shot, timeMs: number,
+type OffsetComparison = NonNullable<ReturnType<typeof unchangedOffsetFrames>>;
+function evaluateSample(project: Project, shot: Shot, sample: number | ReturnType<OffsetComparison>,
   cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined,
   follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport'],
   reachProbe?: ObservationReachProbe, loopSeam?: RehearsalObservationAudit['loopSeam'],
   jointContinuity?: RehearsalObservationAudit['jointContinuity']) {
-  const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
+  const timeMs = typeof sample === 'number' ? sample : sample.timeMs;
+  const evaluated = typeof sample === 'number' ? evaluateExportShotAtTime(project, shot, timeMs) : sample.evaluated;
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
   const camera = cameraAt(cameraTimeMs) ?? null;
@@ -1117,7 +1119,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   // share paths or publication rights with another job or a formal export.
   let recent: { owner: Job; key: string; dirty: boolean; project: WeakRef<Project>; direct: boolean; localShot: boolean; input?: FrozenExportInput;
     freeze: StageFreeze; png: ExportVisualCache; epoch: string; completedAt: number } | undefined;
-  let prepared: { owner: Job; snapshot: Snapshot; same: (time: number) => boolean; time: number; controller: AbortController;
+  let prepared: { owner: Job; snapshot: Snapshot; compare: OffsetComparison; time: number; controller: AbortController;
     png: Promise<Uint8Array | undefined> } | undefined;
   function discardPreparedFrame() {
     const prior = prepared;
@@ -1747,11 +1749,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const snapshot = getSnapshot(root);
     if (!snapshot || snapshot.openInstanceId !== owner.instanceId || snapshot.project.id !== owner.projectId ||
         snapshot.revision !== owner.revision + 1) return;
-    const same = unchangedOffsetFrames(input.candidate.project, snapshot.project, owner.shotId);
-    if (!same || !cached.freeze.media.canAttach()) return;
+    const compare = unchangedOffsetFrames(input.candidate.project, snapshot.project, owner.shotId);
+    if (!compare || !cached.freeze.media.canAttach()) return;
     // Start the worker at the first miss. The actual request will check
     // every other pose while it paints, including any additional misses.
-    const changed = owner.frames.find(frame => !same(frame.shotTimeMs));
+    const changed = owner.frames.find(frame => !compare(frame.shotTimeMs).unchanged);
     if (!changed) return;
     const time = changed.shotTimeMs;
     const controller = new AbortController();
@@ -1765,7 +1767,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return await exporter.tryObservationFrame!(input, snapshot.project, time, signal);
       } finally { finish?.(); release?.(); }
     })().catch(() => undefined);
-    prepared = { owner, snapshot, same, time, controller, png };
+    prepared = { owner, snapshot, compare, time, controller, png };
     signal.addEventListener('abort', () => {
       if (prepared?.controller === controller) prepared = undefined;
     }, { once: true });
@@ -1774,13 +1776,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
   async function reuseObservation(job: Job, root: string, snapshot: Snapshot, cmd: ObservationCommand,
     times: number[], prepareOutput: () => Promise<string>, key: string, epoch: string, partial: Map<number, Uint8Array>,
-    priority: ForegroundRenderPriority, unchanged?: (time: number) => boolean) {
+    priority: ForegroundRenderPriority, compare?: OffsetComparison) {
     const cached = recent;
     if (!cached || cached.key !== key || cached.owner.status !== 'completed' ||
         cached.owner.consumerCancelled || !cached.freeze.media.canAttach()) return false;
     const source = cached.owner;
     const frames = await Promise.all(times.map(async time => {
-      if (unchanged && !unchanged(time)) return;
+      if (compare && !compare(time).unchanged) return;
       const bytes = cached.png.get(String(time));
       if (bytes) return bytes;
       const frame = source.frames?.find(item => item.shotTimeMs === time);
@@ -1843,7 +1845,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Settle all exclusive writes before cleanup can touch the directory.
       const writes = await Promise.allSettled(frames.map(async (_, index) => {
         const shotTimeMs = times[index]!;
-        const sample = evaluateSample(snapshot.project, shot, shotTimeMs, camera, layers);
+        const sample = evaluateSample(snapshot.project, shot, compare?.(shotTimeMs) ?? shotTimeMs, camera, layers);
         // Reserve the missing frame alongside its neighbours while the worker
         // encodes it. Even an empty reservation is owned and cleaned on fallback.
         if (job.cancelling) throw Error('Observation cancelled.');
@@ -1875,8 +1877,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       job.frames = published;
       job.outputPath = output;
-      job.snapshotId = unchanged ? randomUUID() : source.snapshotId;
-      if (unchanged && cached.input) {
+      job.snapshotId = compare ? randomUUID() : source.snapshotId;
+      if (compare && cached.input) {
         // Drop even unrequested rasters from the prior revision.
         cached.png = new ExportVisualCache(OBSERVATION_IMAGE_BUDGET);
         cached.input = { ...cached.input, candidate: { ...cached.input.candidate, project: snapshot.project,
@@ -2010,7 +2012,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let localShot = false;
       let initialPng: ExportVisualCache | undefined;
       let resident: FrozenExportInput | undefined;
-      let unchanged: ((time: number) => boolean) | undefined;
+      let compare: OffsetComparison | undefined;
       const ordinaryEpoch = workspace === preparation && !job.saved && !job.rehearsal &&
         !editorial && !prior && !job.stillSource && !stageFreeze && !snapshot.project.activeEditorialSequenceId
         ? readVisualEpoch?.() : undefined;
@@ -2021,14 +2023,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         // edit on a newer revision, can borrow this private capture.
         if (recent && recent.key === ordinaryKey && recent.input && job.revision > recent.owner.revision) {
           const prior = prepared;
-          unchanged = prior && prior.owner === recent.owner && sameSnapshot(prior.snapshot, snapshot) &&
+          compare = prior && prior.owner === recent.owner && sameSnapshot(prior.snapshot, snapshot) &&
             prior.snapshot.project === snapshot.project
-            ? time => time !== prior.time && prior.same(time)
+            ? prior.compare
             : unchangedOffsetFrames(recent.input.candidate.project, snapshot.project, job.shotId);
         }
-        if (recent && !unchanged && (recent.key !== ordinaryKey || recent.owner.revision !== job.revision ||
+        if (recent && !compare && (recent.key !== ordinaryKey || recent.owner.revision !== job.revision ||
             recent.dirty !== snapshot.dirty || recent.project.deref() !== snapshot.project)) releaseRecent();
-        if (await reuseObservation(job, projectRoot, snapshot, cmd, times, prepareOutput, ordinaryKey, ordinaryEpoch, partial, priority, unchanged)) {
+        if (await reuseObservation(job, projectRoot, snapshot, cmd, times, prepareOutput, ordinaryKey, ordinaryEpoch, partial, priority, compare)) {
           detached = true;
           if (!job.cancelling) terminal = 'completed';
           return;
@@ -2403,9 +2405,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ? { ...frozen, candidate: { ...frozen.candidate, project: snapshot.project } } : undefined;
         recent = { key: ordinaryKey, dirty: snapshot.dirty, project: new WeakRef(snapshot.project), owner: job,
           direct, localShot, freeze: stageFreeze, input, epoch: ordinaryEpoch, completedAt: performance.now(),
-          png: !unchanged && recent?.key === ordinaryKey && ((direct && recent.direct) || job.region)
+          png: !compare && recent?.key === ordinaryKey && ((direct && recent.direct) || job.region)
             ? recent.png : direct && initialPng ? initialPng : new ExportVisualCache(OBSERVATION_IMAGE_BUDGET) };
-        if (direct && unchanged) {
+        if (direct && compare) {
           for (const [index, bytes] of partial) recent.png.retain(String(times[index]!), bytes);
         }
         if (input) keepFreeze = undefined; // Resident bytes replace the retry lease.

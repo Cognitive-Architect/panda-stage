@@ -3,7 +3,7 @@ import { sameProjectExceptShotOffsets } from '../../shared/export-types';
 import { evaluateExportShotAtTime } from '../../domain/selectors/formalShotFrame';
 import { createHash } from 'node:crypto';
 import { hasVerifiedEffectCues } from '../../domain/models/effectCue';
-import type { Asset, Project, Shot } from '../../domain';
+import type { Asset, EvaluatedShot, Project, Shot } from '../../domain';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 
 export type FlatShotProof = { key: string; assets: Asset[] };
@@ -16,8 +16,18 @@ export function unchangedOffsetFrames(before: Project, after: Project, shotId: s
   const current = after.shots.find(shot => shot.id === shotId);
   if (!previous || !current || before.activeEditorialSequenceId || after.activeEditorialSequenceId) return;
   if (!sameProjectExceptShotOffsets(before, after, shotId)) return;
-  return (time: number) => isDeepStrictEqual(
-    evaluateExportShotAtTime(before, previous, time), evaluateExportShotAtTime(after, current, time));
+  // Only this snapshot pair and shot share the comparison. Keep the requested
+  // clock (not the normalized pose clock) through preparation and publication.
+  const samples = new Map<number, { timeMs: number; evaluated: EvaluatedShot; unchanged: boolean }>();
+  return (timeMs: number) => {
+    const cached = samples.get(timeMs);
+    if (cached) return cached;
+    const prior = evaluateExportShotAtTime(before, previous, timeMs);
+    const evaluated = evaluateExportShotAtTime(after, current, timeMs);
+    const sample = { timeMs, evaluated, unchanged: isDeepStrictEqual(prior, evaluated) };
+    samples.set(timeMs, sample);
+    return sample;
+  };
 }
 
 const SHA256_HEX = /^[a-f0-9]{64}$/u;
