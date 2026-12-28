@@ -347,6 +347,15 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
   }
   const layered = query.filter === 'psd';
   const numbered = query.filter === 'sequence';
+  const visibleName = (item: MediaItem) => (item.sequence ? sequenceTitle(item) : leaf(item.relativePath)).toLocaleLowerCase();
+  const parent = (item: MediaItem) => item.relativePath.includes('/') ? item.relativePath.slice(0, item.relativePath.lastIndexOf('/')) : '根目录';
+  const nameCounts = new Map<string, number>(), parentCounts = new Map<string, number>();
+  const parentKey = (item: MediaItem) => JSON.stringify([visibleName(item), parent(item)]);
+  for (const item of items) {
+    const name = visibleName(item), key = parentKey(item);
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    parentCounts.set(key, (parentCounts.get(key) ?? 0) + 1);
+  }
   return <div className="arsenal-media">
     <div className="fla-symbol-list" hidden={!!(docked && chosen)} aria-label={layered ? '分层列表' : numbered ? '序列列表' : '影音列表'} onKeyDown={event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -355,11 +364,11 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
       buttons[buttons.indexOf(event.target as HTMLButtonElement) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
     }}>
       {items.map(item => <button key={item.relativePath + item.sourceVersion} type="button" disabled={scope.locked}
-        title={item.relativePath} aria-label={leaf(item.relativePath)} aria-pressed={chosen === item}
+        title={item.relativePath} aria-label={(nameCounts.get(visibleName(item)) ?? 0) > 1 ? item.relativePath : leaf(item.relativePath)} aria-pressed={chosen === item}
         onClick={() => setChosen(item)}>
         {item.sequence ? <span><Images size={15} />{sequenceTitle(item)} · {item.sequence.count} 帧</span>
           : <span>{item.kind === 'psd' ? <Layers size={15} /> : item.kind === 'video' ? <Film size={15} /> : <AudioLines size={15} />}{leaf(item.relativePath)}</span>}
-        {item.relativePath.includes('/') && <small>{item.relativePath.slice(0, item.relativePath.lastIndexOf('/'))}</small>}
+        {(nameCounts.get(visibleName(item)) ?? 0) > 1 && <small>{parent(item)}{(parentCounts.get(parentKey(item)) ?? 0) > 1 && ' · ' + leaf(item.relativePath)}</small>}
       </button>)}
       {issue && <small>{issue}</small>}
       {loading ? <span role="status">查找中</span> : next != null

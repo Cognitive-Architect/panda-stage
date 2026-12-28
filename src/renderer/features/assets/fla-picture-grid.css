@@ -134,3 +134,11 @@
   }
   .fla-symbol-browser[data-wide=true] .fla-symbol-content[data-right=false] { grid-template-rows: minmax(0,1fr); }
 }
+
+.arsenal-source-collections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-2);
+  min-width: 0;
+}
+.arsenal-source-collections > select { width: 100%; min-width: 0; }

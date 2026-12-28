@@ -517,6 +517,8 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
     expect(view.querySelector('[data-compare="true"] article')).not.toBeNull();
     expect(view.querySelectorAll('[data-compare="true"] article')).toHaveLength(2);
     expect(view.textContent).toContain('缺段');
+    expect(view.querySelector('p')?.textContent).not.toContain(batchId);
+    expect(view.querySelector('details:not([open])')?.textContent).toContain(batchId);
     expect(view.textContent).not.toContain('旧查找');
     const button = (label: string) => [...view.querySelectorAll('button')].find(node => node.textContent === label)!;
     await act(async () => button('核对该候选帧').click());

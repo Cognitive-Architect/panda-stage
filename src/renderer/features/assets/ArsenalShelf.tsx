@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Project } from '../../../domain';
 import { History, Eye, EyeOff, ArchiveRestore, Link2, Ban, BookmarkMinus, BookmarkPlus, CheckCheck, ListChecks, Columns2, Lock, NotebookPen, Play, RefreshCw, Star, Undo2, X } from 'lucide-react';
@@ -22,7 +23,8 @@ const groups = { active: '本轮保留', favorites: '收藏', 'director-approved
 
 const detached = (card: ArsenalCard) => card.candidate.sourceVersion.startsWith('shelf:');
 
-export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen, onGap }: {
+export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, query, revision, draggable, onQuery, libraryToken, onOpen, onGap, navigationTarget }: {
+  navigationTarget?: HTMLElement | null;
   project?: Project; libraryToken?: string; onOpen?(plan: string): void; onGap?(candidate: FlaLibraryCandidate, frameIndex: number, digest: string): void;
   invoke: Invoke; onPick(card: ArsenalCard, resolve?: () => Promise<ArsenalCard['candidate']>, digest?: string): void; isSelected(card: ArsenalCard): boolean;
   locked: boolean; query: string; revision: number; draggable?: boolean; onQuery?(value: string): void;
@@ -329,8 +331,14 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         <Button type="submit" variant="secondary" disabled={collectionBusy || locked}>加入当前目录</Button>
       </form>
       {collectionError && <span role="alert">{collectionError}</span>}
-      {collections?.collections.map(item => <Button key={item.id} variant="secondary" disabled={collectionBusy || locked}
-        onClick={() => void collectionAction({ type: 'collection-read', id: item.id })}>{item.name} · {groups[item.group]} {item.query}</Button>)}
+      {(() => {
+        const navigation = <div className="arsenal-source-collections" aria-label="跨库集合选择">
+          {collections?.collections.map(item => <Button key={item.id} variant="secondary" disabled={collectionBusy || locked}
+        title={item.name + ' · ' + groups[item.group] + ' ' + item.query} onClick={() => void collectionAction({ type: 'collection-read', id: item.id })} aria-pressed={collections.selected?.id === item.id}>
+          <span>{item.name} · {groups[item.group]} {item.query}</span></Button>)}
+        </div>;
+        return navigationTarget ? createPortal(navigation, navigationTarget) : navigation;
+      })()}
       {collections?.selected && <>
         <p>{collections.selected.name} · 助手接续 ID：<code>{collections.selected.id}</code></p>
         {collections.rows.map(row => <div key={row.root + ':' + row.card.id}>
@@ -359,7 +367,8 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
           icon={<Play size={16} />} variant={motion.enabled ? 'primary' : 'secondary'} onClick={motion.toggle} />
         {comparison.tools(cards.some((item, index) => index % 2 === 0 && !!item.originalSize && !!cards[index + 1]?.originalSize), motion.stop)}
       </div>
-      <p>助手精查批次 {handoff.batchId} · 已核实条目 {retained.length} / {handoff.rows.length} · 独立候选 {cards.length}。仅是原件帧证据，不代表整段动作或导演认可。</p>
+      <p>已核实条目 {retained.length} / {handoff.rows.length} · 独立候选 {cards.length}。仅是原件帧证据，不代表整段动作或导演认可。</p>
+      <details><summary>来源与诊断</summary><small>助手精查批次 {handoff.batchId}</small></details>
       {handoffError && <span role="alert">{handoffError}</span>}
       {handoff.rows.filter(row => !row.card).map(row => <div key={row.id}>
         <span>{row.candidate?.libraryItemName ?? '未核实候选'} · {row.reason ? reasons[row.reason] : '待核对'}{row.frameIndex !== undefined && ' · 第 ' + (row.frameIndex + 1) + ' 帧'}</span>
@@ -392,17 +401,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     <ArsenalShelfTransfer libraryToken={libraryToken} offline={offline} onOpen={onOpen}
       onRestore={() => { setPair(false); setCompared([]); void read(); }} onClose={() => setTransfer(false)} />
   </div>;
-  return <div className="arsenal-shelf">
+  const navigation = <div className="arsenal-source-collections" aria-label="选集与集合导航">
     <Button variant="secondary" disabled={busy || locked || offline || handoffBusy}
       onClick={() => { motion.stop(); setCollectionsOpen(true); void collectionAction({ type: 'collections' }); }}>跨库集合</Button>
-    <form className="arsenal-shelf-bar" onSubmit={event => { event.preventDefault(); void openHandoff(String(new FormData(event.currentTarget).get('batchId') ?? '')); }}>
-      <input name="batchId" aria-label="助手精查批次 ID" defaultValue={batchId} maxLength={36} required
-        placeholder="助手精查批次 ID" disabled={busy || locked || handoffBusy} />
-      <Button type="submit" variant="secondary" disabled={busy || locked || handoffBusy}>接手助手候选</Button>
-      {handoffError && <span role="alert">{handoffError}</span>}
-    </form>
-    <div className="arsenal-shelf-bar">
-      <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
+    <select aria-label="选集分类" value={saved?.id ?? group} disabled={busy} onChange={e => {
         const filter = filters.find(item => item.id === e.target.value);
         if (filter) { setLookup('literal'); setGroup(filter.group); onQuery?.(filter.query); }
         else {
@@ -415,6 +417,16 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
           {filters.map(filter => <option key={filter.id} value={filter.id}>{filter.query} · {groups[filter.group]}</option>)}
         </optgroup>}
       </select>
+  </div>;
+  return <div className="arsenal-shelf">
+    {navigationTarget ? createPortal(navigation, navigationTarget) : navigation}
+    <form className="arsenal-shelf-bar" onSubmit={event => { event.preventDefault(); void openHandoff(String(new FormData(event.currentTarget).get('batchId') ?? '')); }}>
+      <input name="batchId" aria-label="助手精查批次 ID" defaultValue={batchId} maxLength={36} required
+        placeholder="助手精查批次 ID" disabled={busy || locked || handoffBusy} />
+      <Button type="submit" variant="secondary" disabled={busy || locked || handoffBusy}>接手助手候选</Button>
+      {handoffError && <span role="alert">{handoffError}</span>}
+    </form>
+    <div className="arsenal-shelf-bar">
       {!!query.trim() && lookup === 'literal' && <IconButton aria-label={saved ? '移除智能集合' : '保存智能集合'}
         title={saved ? '移除智能集合' : '保存智能集合'} variant="secondary" disabled={busy}
         icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}

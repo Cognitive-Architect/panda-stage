@@ -72,6 +72,9 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     })));
     await act(async () => button('展开百宝阁').click());
     await act(async () => button('影音').click());
+    const list = host.querySelector('[aria-label="影音列表"]')!;
+    expect(list.textContent).not.toContain('夜市');
+    expect(button('风车.gif').title).toBe('夜市/风车.gif');
     await act(async () => button('风车.gif').click());
     expect(host.querySelector('img')?.getAttribute('src')).toContain('AAAA');
     await act(async () => button('选段').click());

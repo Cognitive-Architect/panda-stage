@@ -75,6 +75,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [expanded, setExpanded] = useState(false);
   const [view, setView] = useState(initialView);
   const [leftWidth, setLeftWidth] = useState(14);
+  const [shelfNavigation, setShelfNavigation] = useState<HTMLDivElement | null>(null);
+  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 900px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 900px)');
+    const sync = () => setNarrow(media.matches);
+    media.addEventListener('change', sync);
+    sync();
+    return () => media.removeEventListener('change', sync);
+  }, []);
   const [rightWidth, setRightWidth] = useState(29);
   const [shelf, setShelf] = useState(!!initialShelf);
   const [savedStill, setSavedStill] = useState<string>();
@@ -864,6 +873,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           onClick={() => { if (viewingPictures) { setDescription(''); void look({ kind: 'visual' }); } else scopeTo(); }}>
           <Folder size={16} /><span>{directory}</span>
         </Button>
+        {!viewingShelf && <Button variant="secondary" disabled={scopeLocked} onClick={() => selectScope('shelf')}><ListChecks size={16} /><span>选集与集合</span></Button>}
+        {viewingShelf && <div className="arsenal-source-collections" ref={setShelfNavigation} />}
         {!!recent.length && <small>最近查看</small>}
         {recent.map(item => <Button key={item.code} title={item.libraryItemName}
           aria-label={'最近查看 ' + item.libraryItemName} aria-pressed={!viewingPictures && selectedSymbol(item, selected)} variant="secondary" disabled={locked}
@@ -872,14 +883,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {wide && view.left && <ResourceBrowserDivider label="调整来源栏宽度" value={leftWidth} initial={14}
         min={10} max={25} onChange={setLeftWidth} />}
       <div className="arsenal-center" onDoubleClick={event => {
-        if (!locked && (event.target as HTMLElement).closest('button[aria-pressed]')) openQuick();
+        if (!locked && (event.target as HTMLElement).closest('button[data-cover-index], button[data-trial-candidate], button.arsenal-shelf-item')) openQuick();
       }}>
         {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           workScope={!snapshot.dirty && editorProjectStore.getProjectInstanceId() !== null ? { projectRoot: snapshot.projectRoot,
             projectId: snapshot.project.id, openInstanceId: editorProjectStore.getProjectInstanceId()!, revision: snapshot.revision } : undefined}
           invoke={invoke} onClose={closeActor}
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
-        {viewingShelf && <ArsenalShelf project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
+        {viewingShelf && <ArsenalShelf navigationTarget={wide && view.left && !narrow ? shelfNavigation : undefined} project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           onGap={(candidate, frameIndex, digest) => void show(candidate, undefined, frameIndex, undefined, digest)}
           isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
           onPick={(card, resolve, digest) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve, digest)
