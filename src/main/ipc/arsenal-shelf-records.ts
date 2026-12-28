@@ -98,11 +98,12 @@ export type ShelfRecords = { root: string; items: ShelfRecord[]; filters: Pick<A
 
 // Snapshot user decisions only. Read a cover just before inserting or exporting
 // that row, checking it hasn't changed while another file was being checked.
-export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[], authorize?: (root: string) => void, includeKnowledge = false): Promise<ShelfRecords> {
+export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[], authorize?: (root: string) => void, includeKnowledge = false, knowledgeOnly = false): Promise<ShelfRecords> {
   if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
   authorize?.(directory);
   const root = await openLibraryRoot(directory).catch(() => path.resolve(directory));
   authorize?.(root);
+  if (knowledgeOnly) return { root, items: [], filters: [] };
   const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?' + (includeKnowledge ? ' AND actor_history IS ?' : ''));
   const rows = db.prepare('SELECT id,card,identity' + (includeKnowledge ? ',actor_history' : '') + ' FROM choices WHERE root=?' +
     (ids ? ' AND id IN (SELECT value FROM json_each(?))' : '') + ' ORDER BY rowid').all(root, ...(ids ? [JSON.stringify(ids)] : []));

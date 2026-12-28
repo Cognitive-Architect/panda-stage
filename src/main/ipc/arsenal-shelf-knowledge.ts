@@ -51,6 +51,21 @@ export function knowledgeReport() {
     existing: 0, pending: 0, conflicts: 0, damaged: 0 };
 }
 
+// Relative source references only, never private notes, proof links, permissions
+// or original bytes. This is an inventory of the selected portable records,
+// not an assertion that the destination has those files or usage rights.
+export function knowledgeSourceInventory(records: readonly PortableKnowledge[]): NonNullable<ArsenalTransferReport['knowledgeSources']> {
+  const sources = new Map<string, { relativePath: string; archiveEntry?: string }>();
+  for (const record of records) {
+    const references = record.kind === 'taxonomy' ? [] : record.kind === 'trials' ? [record.record.source] :
+      record.kind === 'dossiers' ? [record.source] : [record.source, record.target];
+    for (const { relativePath, archiveEntry } of references) {
+      sources.set(JSON.stringify([relativePath, archiveEntry ?? null]), { relativePath, ...(archiveEntry && { archiveEntry }) });
+    }
+  }
+  return { total: sources.size, samples: [...sources.values()].slice(0, 48) };
+}
+
 export function collectShelfKnowledge(db: DatabaseSync, root: string): PortableKnowledge[] {
   const budget = portableKnowledgeBudget(), records: PortableKnowledge[] = [];
   const add = (row: unknown) => {

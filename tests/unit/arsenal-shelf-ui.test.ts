@@ -12,6 +12,7 @@ import { ArsenalShelfTransfer } from '../../src/renderer/features/assets/Arsenal
 import { ArsenalActor } from '../../src/renderer/features/assets/ArsenalActor';
 import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
 import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
 
 it('allows source-only preferences on inherited permission scopes without sending new cap values', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -780,5 +781,46 @@ it('displays both ambiguous actor frames before confirming a mixed transfer', as
     ]);
     expect([...el.querySelectorAll('button')].find(button => button.textContent === '迁移全部')?.disabled).toBe(true);
     expect(el.querySelector('summary')?.textContent).toBe('待处理 · 2');
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('previews standalone knowledge before confirming it and displays bounded source inventory', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID(), id = crypto.randomUUID();
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    return { status: 'shelf-transfer', label: '知识.arsenal', plan, report: {
+      total: request.knowledgeOnly ? 0 : 1, matched: request.knowledgeOnly ? 0 : 1,
+      added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0,
+      filters: 0, detached: 0, damaged: 0, bytes: 123, next: null, issues: [],
+      samples: request.knowledgeOnly ? [] : [{ id, relativePath: '原卡.fla', name: '角色', frameIndex: 1 }],
+      ...(request.includeKnowledge ? { knowledge: { actorHistory: 0, taxonomy: 1, links: 0,
+        trials: 0, suggestions: 0, dossiers: 1, authorNotes: 1, added: request.apply ? 3 : 0,
+        existing: 0, pending: 0, conflicts: 0, damaged: 0 },
+      knowledgeSources: { total: 1, samples: [{ relativePath: '用途素材.png' }] } } : {}),
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const press = async (name: string) => act(async () =>
+    [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name)!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, {
+      libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn(),
+    })));
+    await press('备份选集');
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=附带辅助知识]')!.click());
+    await act(async () => el.querySelector<HTMLInputElement>('[aria-label=仅辅助知识]')!.click());
+    expect([...el.querySelectorAll('button')].some(button => button.textContent === '备份辅助知识')).toBe(false);
+    await press('预览仅辅助知识');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'shelf-transfer',
+      mode: 'backup', plan, apply: false, includeKnowledge: true, knowledgeOnly: true }));
+    expect(el.querySelector('.arsenal-transfer-samples')).toBeNull();
+    expect(el.textContent).toContain('用途素材.png');
+    expect(el.textContent).toContain('使用权须另核');
+    await press('备份辅助知识');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'shelf-transfer',
+      mode: 'backup', plan, apply: true, includeKnowledge: true, knowledgeOnly: true }));
+    expect(el.textContent).toContain('已备份 3 条辅助知识');
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });

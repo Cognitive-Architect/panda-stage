@@ -186,3 +186,65 @@ it('B05 restores all seven exact dossier categories and literal author notes wit
       .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ current: expect.objectContaining({ entry: { field: 'usage', value: '本地导演修正' } }) })]) });
   } finally { await b.close(); await a.close(); }
 });
+
+it('B06 previews and transfers just portable knowledge through the native picker without exporting card histories or granting usage', async () => {
+  const a = await fixture(), b = await fixture();
+  try {
+    const name = '素材.png', doc = '素材.md', bytes = 'original artwork', original = '许可：仅允许阅读';
+    const cardId = await a.keep(name, bytes);
+    await a.shelf.run(a.root, { type: 'edit', id: cardId, change: { actor: '新演员' }, actorReason: '不应传出的选集修正理由' }, 'director');
+    await writeFile(path.join(a.root, doc), original);
+    const anchor = await identity(a.root, name), document = await identity(a.root, doc);
+    await a.shelf.run(a.root, { type: 'material-dossier-record', anchor, category: 'prop',
+      entry: { field: 'usage', value: '原用途' }, basis: 'observed', note: '原观察' }, 'director');
+    await a.shelf.run(a.root, { type: 'material-author-record', anchor, document,
+      documentDigest: createHash('sha256').update(original).digest('hex'), field: 'rights', value: '仅允许阅读' }, 'director');
+    const file = path.join(a.profile, 'knowledge-only.arsenal');
+    const full = path.join(a.profile, 'full.arsenal');
+    const { createShelfPicker } = await import('../../src/main/ipc/arsenal-shelf-picker');
+    const picker = createShelfPicker({ transfer: a.shelf.transfer, chooseFile: async () => file });
+    const libraryToken = randomUUID(), window = {} as Parameters<typeof picker.start>[0];
+    const request = { kind: 'shelf-transfer', libraryToken, mode: 'backup', includeKnowledge: true } as const;
+    const choose = async () => null;
+    const regular = await picker.start(window, a.root, choose, request);
+    if (regular.status !== 'shelf-transfer') throw Error('missing preview');
+    expect(regular.report.total).toBe(1);
+    const only = { ...request, plan: regular.plan, knowledgeOnly: true };
+    await expect(picker.start(window, a.root, choose, { ...only, apply: true }))
+      .resolves.toMatchObject({ status: 'error' });
+    const preview = await picker.start(window, a.root, choose, only);
+    if (preview.status !== 'shelf-transfer') throw Error('missing knowledge preview');
+    expect(preview.report).toMatchObject({ total: 0, filters: 0, added: 0, samples: [], knowledge: {
+      actorHistory: 0, dossiers: 1, authorNotes: 1 }, knowledgeSources: { total: 2,
+      samples: expect.arrayContaining([{ relativePath: name }, { relativePath: doc }]) } });
+    expect(preview.report.bytes).toBeLessThan(regular.report.bytes);
+    const saved = await picker.start(window, a.root, choose, { ...only, apply: true });
+    expect(saved).toMatchObject({ status: 'shelf-transfer', report: { bytes: preview.report.bytes, knowledge: { added: 2 } } });
+    const packaged = await readFile(file, 'utf8');
+    expect(Buffer.byteLength(packaged)).toBe(preview.report.bytes);
+    expect(packaged).not.toContain('不应传出的选集修正理由');
+    expect(packaged).not.toContain(a.root);
+    expect(JSON.parse(packaged.split('\n')[0]!)).toMatchObject({ count: 0, filters: [], knowledgeCount: 2 });
+    await a.shelf.transfer(a.root, { type: 'backup', file: full, includeKnowledge: true, apply: true });
+    const restore = { type: 'restore', file: full, includeKnowledge: true, knowledgeOnly: true } as const;
+    const missing = await b.shelf.transfer(b.destination, restore);
+    expect(missing).toMatchObject({ total: 0, knowledge: { pending: 2, added: 0 } });
+    await writeFile(path.join(b.destination, name), bytes);
+    await writeFile(path.join(b.destination, doc), original);
+    const ready = await b.shelf.transfer(b.destination, restore);
+    expect(ready.knowledge).toMatchObject({ pending: 0, conflicts: 0 });
+    const applied = await b.shelf.transfer(b.destination, { ...restore, apply: true,
+      expectedSourceVersion: ready.sourceVersion, expectedDestinationVersion: ready.destinationVersion });
+    expect(applied.knowledge).toMatchObject({ added: 2 });
+    expect((await b.list()).items).toHaveLength(0);
+    const dest = await identity(b.destination, name);
+    expect(await b.shelf.run(b.destination, { type: 'material-author', anchor: dest }, 'director'))
+      .toMatchObject({ documents: expect.arrayContaining([expect.objectContaining({ claims: expect.arrayContaining([{ field: 'rights', value: '仅允许阅读', manual: true }]) })]) });
+    expect(await b.shelf.run(b.destination, { type: 'material-dossier', anchor: dest, category: 'prop' }, 'director'))
+      .toMatchObject({ fields: expect.arrayContaining([expect.objectContaining({ current: expect.objectContaining({ entry: { field: 'usage', value: '原用途' } }) })]) });
+    const retry = await b.shelf.transfer(b.destination, { type: 'restore', file, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    expect(retry.knowledge).toMatchObject({ added: 0, existing: 2 });
+    await expect(a.shelf.transfer(a.root, { type: 'backup', file: full, includeKnowledge: true, knowledgeOnly: true, ids: [cardId] }))
+      .rejects.toThrow('仅辅助知识');
+  } finally { await b.close(); await a.close(); }
+});

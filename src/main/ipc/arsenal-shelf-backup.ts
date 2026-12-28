@@ -245,7 +245,7 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
         if (decoded?.knowledge && action.includeKnowledge && !selected) {
           preflightBudget(line);
           linePins.set(index, { digest: lineDigest(line) });
-        } else if (typeof id === 'string' && (!selected || selected.has(id))) {
+        } else if (!action.knowledgeOnly && typeof id === 'string' && (!selected || selected.has(id))) {
           const pin: { digest: string; coverVerified?: true } = { digest: lineDigest(line) };
           linePins.set(index, pin);
           try {
@@ -298,6 +298,7 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
           continue;
         }
         read++;
+        if (action.knowledgeOnly) continue;
         const pin = linePins.get(index);
         // A selected row changed since planning: do not let its newly
         // supplied metadata participate in the older actor decisions.
@@ -316,9 +317,9 @@ export async function restoreShelf(action: Extract<ArsenalTransfer, { type: 'res
       if (report.knowledge && !selected) report.knowledge.damaged += Math.max(0, knowledgeCount - knowledgeRead);
     }
     check();
-    await copy(rows(), selected ? [] : header.data.filters, check, knowledge, actors);
+    await copy(rows(), selected || action.knowledgeOnly ? [] : header.data.filters, check, knowledge, actors);
     check();
-    if (!selected) report.total += report.damaged;
+    if (!selected && !action.knowledgeOnly) report.total += report.damaged;
     await assertStable();
     const actualDigest = digest.digest('hex');
     if (actualDigest !== plannedDigest) throw new ShelfNotice('备份文件已变化，请重新预览；已处理的完整记录可保留。');

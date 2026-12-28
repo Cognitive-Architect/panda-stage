@@ -10,7 +10,7 @@ import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../servic
 import { actorHistory, actorIdentityKey, actorTargetKey, createTransferActorPlan, keyFor, sameActorSource, savedShelf, type ShelfRecords, type ShelfRecord, type TransferActorPlan, ShelfNotice } from './arsenal-shelf-records';
 import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
-import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, type PortableKnowledge } from './arsenal-shelf-knowledge';
+import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, knowledgeSourceInventory, type PortableKnowledge } from './arsenal-shelf-knowledge';
 import { identifyLibrarySource } from './desktop-automation-library-index';
 
 export type ShelfTransferAuthorization = (file: string, covers?: boolean, subtree?: boolean) => void;
@@ -76,6 +76,8 @@ async function locate(root: string, candidate: ArsenalCard['candidate'], hashes:
 // retried without deleting either shelf or overriding destination decisions.
 export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer,
   signal = new AbortController().signal, authorize?: ShelfTransferAuthorization) {
+  if (action.knowledgeOnly && (!action.includeKnowledge || action.ids))
+    throw new ShelfNotice('仅辅助知识不能与所选卡片混合。');
   // An explicit fresh transfer may revalidate from scratch. A confirmation
   // of an earlier preview must carry both pins; a legacy source-only request
   // cannot silently adopt a different directory under the selected pathname.
@@ -116,12 +118,15 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
     return restoreShelf(action, report, signal, (items, filters, checkSource, knowledge, actors) => copyShelf(db, dest, items, filters, knowledge, actors, action, signal, report, () => { check(); checkSource(); }, authorize),
       authorize && ((file, covers) => { check(); authorize(file, covers); }));
   }
-  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }), action.includeKnowledge);
+  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }), action.includeKnowledge, action.knowledgeOnly);
   const knowledge = action.includeKnowledge && !action.ids ? collectShelfKnowledge(db, records.root) : [];
   if (!records.items.length && !records.filters.length && !knowledge.length) throw new ShelfNotice('原目录没有可迁移的选集。');
   check();
-  if (action.type === 'backup') return backupShelf(records, knowledge, action, report, signal,
-    authorize && ((file, covers) => { check(); authorize(file, covers); }));
+  if (action.type === 'backup') {
+    if (report.knowledge) report.knowledgeSources = knowledgeSourceInventory(knowledge);
+    return backupShelf(records, knowledge, action, report, signal,
+      authorize && ((file, covers) => { check(); authorize(file, covers); }));
+  }
   report.sourceVersion = shelfSnapshotVersion(records, signal, knowledge);
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
     throw new ShelfNotice('选集已变化，请重新预览。');
@@ -271,6 +276,9 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     report.filters++;
   }
   check();
-  if (report.knowledge) await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget);
+  if (report.knowledge) {
+    report.knowledgeSources = knowledgeSourceInventory(knowledge);
+    await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget);
+  }
   check();
 }
