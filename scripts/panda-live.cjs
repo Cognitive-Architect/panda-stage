@@ -185,7 +185,7 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       // A verified restart envelope is actionable, but no work is running.
       // Preserve the eligible/conditional units and release the watch without dispatching them.
       if ((command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) ||
-          (command.name === 'library.inspect.queue' && status === 'stopped')) {
+          (command.name === 'library.inspect.queue' && ['stopped', 'budget-paused'].includes(status))) {
         return await notify('interrupted', result);
       }
       if (settledReceiptStatuses.has(status)) return await notify('settled', result);

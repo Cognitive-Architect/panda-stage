@@ -2109,9 +2109,12 @@ const oneLibraryTarget = (item: { libraryItemName?: string; sourceTimelineIndex?
   (item.libraryItemName === undefined) !== (item.sourceTimelineIndex === undefined);
 export const LibraryInspectionCandidateSchema = z.strictObject(LibraryInspectFields)
   .refine(oneLibraryTarget, 'Select a library symbol by full name or a document scene by timeline index.');
+const LibraryInspectionBudget = z.strictObject({ root: ProjectPathSchema, limit: z.int().min(0).max(12) });
 export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('estimate'), candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
   z.strictObject({ type: z.literal('submit'), batchId: z.uuid(), retain: z.literal(true),
-    candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
+    candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12), budgets: z.array(LibraryInspectionBudget).min(1).max(12).optional() }),
+  z.strictObject({ type: z.literal('set-budget'), batchId: z.uuid(), ...LibraryInspectionBudget.shape }),
   z.strictObject({ type: z.literal('status'), batchId: z.uuid().optional() }),
   z.strictObject({ type: z.literal('move'), batchId: z.uuid(), beforeId: z.uuid().nullable() }),
   z.strictObject({ type: z.literal('cancel'), batchId: z.uuid() }),

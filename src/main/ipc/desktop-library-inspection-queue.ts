@@ -5,13 +5,15 @@ import { z } from 'zod';
 import { LibraryInspectionCandidateSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { ArsenalShelf } from './arsenal-shelf';
-import { inspectDesktopLibrary, resolveLibrarySource } from './desktop-automation-library';
+import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot } from './desktop-automation-library';
 import { HashService } from '../services/HashService';
+import { isLibraryDescendant } from './desktop-automation-library-index';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const Item = z.strictObject({
   id: z.uuid(), candidate: LibraryInspectionCandidateSchema,
+  budgetRoot: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)).optional(), admitted: z.literal(true).optional(),
   state: z.enum(['pending', 'checking', 'completed', 'failed']),
   phase: z.enum(['pinning', 'inspection', 'retaining']).optional(),
   sourceVersion: z.string().min(1).max(512).optional(),
@@ -20,13 +22,23 @@ const Item = z.strictObject({
   continuation: z.enum(['resume-exact', 'restart-item', 'retained']).optional(),
   reason: z.string().max(120).optional(),
 });
+const Budget = z.strictObject({ root: z.string().min(1).max(32_767),
+  requestedRoot: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)), canonical: z.string().min(1).max(32_767)
+  .refine(value => path.isAbsolute(value)), initialLimit: z.int().min(0).max(12), limit: z.int().min(0).max(12) });
 const Batch = z.strictObject({
   id: z.uuid(), mode: z.enum(['queued', 'cancelled', 'stopped']),
-  items: z.array(Item).min(1).max(12), finishedAt: z.number().int().optional(),
+  items: z.array(Item).min(1).max(12), budgets: z.array(Budget).min(1).max(12).optional(), finishedAt: z.number().int().optional(),
 });
 const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).max(16) }).refine(
   state => new Set(state.batches.map(batch => batch.id)).size === state.batches.length &&
     state.batches.every(batch => new Set(batch.items.map(item => item.id)).size === batch.items.length &&
+      (!batch.budgets ? batch.items.every(item => !item.budgetRoot && !item.admitted) :
+        new Set(batch.budgets.map(scope => scope.canonical)).size === batch.budgets.length &&
+        batch.budgets.every(scope => scope.initialLimit <= scope.limit &&
+          batch.items.filter(item => item.budgetRoot === scope.canonical && item.admitted).length <= scope.limit &&
+          batch.items.some(item => item.budgetRoot === scope.canonical)) &&
+        batch.items.every(item => batch.budgets!.some(scope => scope.canonical === item.budgetRoot) &&
+          (item.state === 'pending' || !!item.admitted))) &&
       batch.items.every(item => (item.phase !== 'retaining' || !!item.sourceVersion && !!item.previewSha256) &&
         (item.state !== 'completed' || !!item.shelfId && !!item.sourceVersion && !!item.previewSha256))),
   'Invalid inspection queue identity.',
@@ -95,6 +107,16 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   function locate(state: QueueState, batchId: string, itemId: string) {
     return state.batches.find(batch => batch.id === batchId)?.items.find(item => item.id === itemId);
   }
+  const charged = (batch: InspectionBatch, canonical: string) => batch.items.filter(item => item.budgetRoot === canonical && item.admitted).length;
+  function admittedByBudget(batch: InspectionBatch, item: InspectionItem) {
+    if (!batch.budgets || item.admitted) return true;
+    const scope = batch.budgets.find(row => row.canonical === item.budgetRoot);
+    return !!scope && charged(batch, scope.canonical) < scope.limit;
+  }
+  const nextItem = (batch: InspectionBatch) => batch.items.find(item => item.state === 'pending' && admittedByBudget(batch, item));
+  function nextBatch(current: QueueState) {
+    return current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && !!nextItem(row));
+  }
   function status(batch: InspectionBatch) {
     const completed = batch.items.filter(item => item.state === 'completed').length;
     const failures = batch.items.filter(item => item.state === 'failed').length;
@@ -104,11 +126,16 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       : batch.mode === 'cancelled' ? (running ? 'cancelling' : 'cancelled')
         : batch.mode === 'stopped' || (!running && batch.items.some(item => item.state === 'checking')) ? 'stopped'
           : running ? (foregroundBlocked ? 'draining' : 'running')
-            : foregroundBlocked ? 'foreground-paused' : 'queued';
+            : !nextItem(batch) ? 'budget-paused' : foregroundBlocked ? 'foreground-paused' : 'queued';
     return { batchId: batch.id, status: label, total: batch.items.length, selected: batch.items.length,
       sourcePinned: batch.items.filter(item => !!item.sourceVersion).length,
       previewVerified: batch.items.filter(item => !!item.previewSha256).length,
       completed, failed: failures, pending, discovered: 'not-measured', recognized: 'unknown', actorVerified: 'unknown',
+      ...(batch.budgets && { budgets: batch.budgets.map(scope => ({
+        ...(shelf.mayPreview(scope.root) && shelf.mayPreview(scope.canonical) ? { root: scope.root } : {}),
+        limit: scope.limit, admitted: charged(batch, scope.canonical),
+        waiting: batch.items.filter(item => item.state === 'pending' && item.budgetRoot === scope.canonical && !admittedByBudget(batch, item)).length,
+      })), estimatedExternalFee: 0, estimatedDurationMs: null }),
       ...(batch.finishedAt && (!running || !pending) && { notification: { status: label, finishedAt: batch.finishedAt, completed, failed: failures, pending } }),
       items: batch.items.map(item => {
         const { root, relativePath, libraryItemName, sourceTimelineIndex, frameIndex } = item.candidate;
@@ -145,16 +172,23 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   }
   async function runItem(batchId: string, item: InspectionItem) {
     const signal = (controller = new AbortController()).signal;
-    const candidate = item.candidate;
+    const candidate = item.budgetRoot ? { ...item.candidate, root: item.budgetRoot } : item.candidate;
     let jobId: string | undefined, previewId: string | undefined, sourceVersion = item.sourceVersion;
     let resolvedSource: string | undefined, retaining = item.phase === 'retaining';
+    const mayPreview = (source: string) => (!item.budgetRoot ||
+      (isLibraryDescendant(item.budgetRoot, source) && shelf.mayPreview(path.resolve(item.candidate.root, item.candidate.relativePath)))) && shelf.mayPreview(source);
     try {
-      const resolved = await resolveLibrarySource(candidate, true, hashes, signal, shelf.mayPreview);
+      // The estimated source group is pinned before any leaf read/hash. An
+      // alias changed since submission cannot spend its old budget elsewhere.
+      if (item.budgetRoot && (await openLibraryRoot(item.candidate.root) !== item.budgetRoot ||
+          !shelf.mayPreview(path.resolve(item.candidate.root, item.candidate.relativePath)))) throw Error('SOURCE_CHANGED');
+      const resolved = await resolveLibrarySource(candidate, true, hashes, signal, mayPreview);
       if (resolved.reason || resolved.kind !== 'fla') throw Error(resolved.reason ?? 'EXPECTED_FLA');
       if (sourceVersion && sourceVersion !== resolved.selectedVersion) throw Error('SOURCE_CHANGED');
       if (item.sourcePath && item.sourcePath !== resolved.source) throw Error('SOURCE_CHANGED');
+      if (item.budgetRoot && !isLibraryDescendant(item.budgetRoot, resolved.source)) throw Error('SOURCE_CHANGED');
       sourceVersion = resolved.selectedVersion;
-      if (!shelf.mayPreview(resolved.source) || !shelf.canOperate(resolved.source, 2)) throw Error('AGENT_ACCESS_REQUIRED_L2');
+      if (!mayPreview(resolved.source) || !shelf.canOperate(resolved.source, 2)) throw Error('AGENT_ACCESS_REQUIRED_L2');
       resolvedSource = resolved.source;
       if (retaining) {
         const saved = await shelf.retainedInspection(candidate.root, resolved.source, sourceVersion, candidate);
@@ -163,7 +197,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
             sourceVersion, continuation: 'retained', reason: undefined });
           return;
         }
-        if (!shelf.mayPreview(resolved.source) || !shelf.canOperateLexical(resolved.source, 2)) {
+        if (!mayPreview(resolved.source) || !shelf.canOperateLexical(resolved.source, 2)) {
           throw Error('RETAIN_LOOKUP_UNAVAILABLE');
         }
       }
@@ -181,7 +215,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
         }
         if (args[0] !== resolved.source) return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
         return jobs.start(...args);
-      }, shelf.mayPreview);
+      }, mayPreview);
       if (!started.ok) {
         if (started.code === 'UNAVAILABLE' && (started.message === 'QUEUE_PAUSED' || jobs.hasActiveInspection())) {
           await patchItem(batchId, item.id, { state: 'pending' });
@@ -205,13 +239,13 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       const selected = jobs.shelfSelection(jobId, previewId);
       if (!selected || selected.sourcePath !== resolved.source || selected.frameIndex !== (candidate.frameIndex ?? 0) ||
           selected.libraryItemName !== (candidate.libraryItemName ?? '第 ' + (candidate.sourceTimelineIndex! + 1) + ' 场') ||
-          selected.sourceTimelineIndex !== candidate.sourceTimelineIndex || !shelf.mayPreview(resolved.source) ||
+          selected.sourceTimelineIndex !== candidate.sourceTimelineIndex || !mayPreview(resolved.source) ||
           !await jobs.verifyLibrarySource(jobId)) throw Error('SELECTION_CHANGED');
       const previewSha256 = createHash('sha256').update(Buffer.from(selected.pngBase64, 'base64')).digest('hex');
       await patchItem(batchId, item.id, { phase: 'retaining', previewSha256 });
       retaining = true;
       if (closed) return;
-      if (!shelf.mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
+      if (!mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
       const retained = await shelf.run(candidate.root, { type: 'keep', jobId, previewId }, 'agent', jobs.shelfSelection.bind(jobs));
       if (retained.kind !== 'shelf' || !retained.items[0]) throw Error('RETAIN_UNAVAILABLE');
       await patchItem(batchId, item.id, { state: 'completed', shelfId: retained.items[0].id, reason: undefined });
@@ -254,8 +288,8 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     let more = false;
     try {
       const next = await read(current => {
-        const batch = current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && row.items.some(item => item.state === 'pending'));
-        const item = batch?.items.find(row => row.state === 'pending');
+        const batch = nextBatch(current);
+        const item = batch && nextItem(batch);
         return batch && item ? { batchId: batch.id, item } : undefined;
       });
       if (!next || closed) return;
@@ -264,10 +298,13 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
       const picked = await change(current => {
         // Reorder/cancel may have arrived while loading the checkpoint.
         if (foregroundBlocked) return false;
-        const first = current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && row.items.some(item => item.state === 'pending'));
-        const item = first?.items.find(row => row.state === 'pending');
+        const first = nextBatch(current);
+        const item = first && nextItem(first);
         if (first?.id !== next.batchId || item?.id !== next.item.id) return false;
         item.state = 'checking';
+        // Debit once at the durable first admission, before any parser/read.
+        // An interruption or an exact retry retains that admission.
+        if (first.budgets) item.admitted = true;
         item.phase ??= 'pinning';
         active = { batchId: first.id, itemId: item.id };
         return true;
@@ -288,6 +325,19 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
     if (!blocked) schedule();
   }
 
+  async function scopes(candidates: z.infer<typeof LibraryInspectionCandidateSchema>[]) {
+    const resolved = new Map<string, string>();
+    const roots = new Map<string, { root: string; canonical: string; selected: number }>();
+    for (const candidate of candidates) {
+      let canonical = resolved.get(candidate.root);
+      if (!canonical) { canonical = await openLibraryRoot(candidate.root); resolved.set(candidate.root, canonical); }
+      const prior = roots.get(canonical);
+      if (prior) prior.selected++;
+      else roots.set(canonical, { root: candidate.root, canonical, selected: 1 });
+    }
+    return { resolved, roots };
+  }
+
   return {
     setForegroundBlocked,
     async command(action: LibraryInspectionQueueAction): Promise<DesktopAutomationResult> {
@@ -299,21 +349,60 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           if (action.batchId && !batches[0]) return failed('Inspection batch not found.');
           return ok({ batches, ...(action.batchId && batches[0] && { status: batches[0].status, notification: batches[0].notification }) });
         });
+        if (action.type === 'estimate') {
+          const { roots } = await scopes(action.candidates);
+          return ok({ selected: action.candidates.length, estimatedExternalFee: 0, estimatedDurationMs: null,
+            discovered: 'not-measured', missing: 'unknown', anomalous: 'unknown',
+            sources: [...roots.values()].map(({ root, selected }) => ({ root, selected })) });
+        }
+        const prepared = action.type === 'submit' && action.budgets ? await scopes(action.candidates) : undefined;
+        let budgets: InspectionBatch['budgets'];
+        if (action.type === 'submit' && action.budgets && prepared) {
+          budgets = [];
+          for (const scope of action.budgets) {
+            const canonical = await openLibraryRoot(scope.root);
+            if (!prepared.roots.has(canonical) || budgets.some(row => row.canonical === canonical ||
+                isLibraryDescendant(row.canonical, canonical) || isLibraryDescendant(canonical, row.canonical)))
+              return failed('Each selected, non-overlapping source needs one budget.');
+            budgets.push({ root: prepared.roots.get(canonical)!.root, requestedRoot: scope.root, canonical, initialLimit: scope.limit, limit: scope.limit });
+          }
+          if (budgets.length !== prepared.roots.size) return failed('Each selected source needs one budget.');
+          budgets.sort((a, b) => [...prepared.roots.keys()].indexOf(a.canonical) - [...prepared.roots.keys()].indexOf(b.canonical));
+        }
+        const topUpRoot = action.type === 'set-budget' ? await openLibraryRoot(action.root) : undefined;
         const result = await change(current => {
           if (action.type === 'submit') {
             const prior = current.batches.find(batch => batch.id === action.batchId);
-            if (prior) return isDeepStrictEqual(prior.items.map(item => item.candidate), action.candidates)
+            if (prior) return isDeepStrictEqual(prior.items.map(item => item.candidate), action.candidates) &&
+                isDeepStrictEqual(prior.budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]),
+                  budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]))
               ? ok({ batch: status(prior) }) : failed('Inspection batch identity changed.');
             if (current.batches.length >= 16) return failed('Dismiss a settled inspection batch first.');
             const batch: InspectionBatch = { id: action.batchId, mode: 'queued',
-              items: action.candidates.map(candidate => ({ id: randomUUID(), state: 'pending', candidate })) };
+              ...(budgets && { budgets }),
+              items: action.candidates.map(candidate => ({ id: randomUUID(), state: 'pending', candidate,
+                ...(prepared && { budgetRoot: prepared.resolved.get(candidate.root) }) })) };
             current.batches.push(batch);
             return ok({ batch: status(batch) });
           }
           const index = current.batches.findIndex(batch => batch.id === action.batchId);
           const batch = current.batches[index];
           if (!batch) return failed('Inspection batch not found.');
-          if (action.type === 'move') {
+          if (action.type === 'set-budget') {
+            // A top-up belongs to the original selected source, not whichever
+            // directory an old alias points to now. Bind both the selected
+            // candidate roots and the explicit budget root spelling. Permit
+            // an exact canonical root or recorded spelling only.
+            const sameRoot = (root: string) => !path.relative(root, action.root);
+            const boundRoots = new Set([
+              ...batch.items.filter(item => sameRoot(item.candidate.root)).map(item => item.budgetRoot),
+              ...(batch.budgets ?? []).filter(row => sameRoot(row.requestedRoot) || sameRoot(row.canonical)).map(row => row.canonical),
+            ]);
+            const scope = batch.budgets?.find(row => row.canonical === topUpRoot);
+            if (!scope || boundRoots.size !== 1 || !boundRoots.has(scope.canonical) || action.limit < scope.limit)
+              return failed('Increase an existing selected source budget.');
+            scope.limit = action.limit;
+          } else if (action.type === 'move') {
             if (action.beforeId === batch.id) return ok({ batch: status(batch) });
             if (action.beforeId && !current.batches.some(row => row.id === action.beforeId)) return failed('Target batch not found.');
             current.batches.splice(index, 1);

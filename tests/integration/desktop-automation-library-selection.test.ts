@@ -1543,3 +1543,101 @@ it.each(['release', 'revoke', 'replace'] as const)(
       release(); await handling; close(); shelf.close(); await rm(dir, { recursive: true, force: true });
     }
   }, 30000);
+
+it('estimates explicit scoped census candidates, pauses only over-budget roots, and resumes exact remaining cards across Main reopen', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-scoped-census-')));
+  const a = path.join(dir, 'a'), b = path.join(dir, 'b'), alias = path.join(dir, 'alias');
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const open = async () => {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup: { getSource: id => {
+      const entry = service.getSession(id);
+      return entry?.sourceBytes ? { bytes: entry.sourceBytes, ...entry.ir.source } : null;
+    } }, rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }), cancel: () => false, close: () => undefined } });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const close = await startDesktopAutomation({ ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }) as unknown as IpcMain,
+      userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    return { service, shelf, close, run: await desktopAutomationSocket(path.join(dir, descriptor)) };
+  };
+  let session: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    await mkdir(a); await mkdir(b);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const original = await twoActors();
+    await writeFile(path.join(a, 'one.fla'), original);
+    await writeFile(path.join(b, 'two.fla'), original);
+    session = await open();
+    const search = async (root: string, file: string) => (await session!.run('library.search', { roots: [root], file,
+      scope: 'fla-stage', search: '乙 背面' })).data.candidates[0].nextCommand.params;
+    const first = await search(a, 'one.fla'), second = await search(b, 'two.fla');
+    const candidates = [first, { ...first, root: alias, libraryItemName: '甲/背面' }, second];
+    const budget = [{ root: a, limit: 1 }, { root: b, limit: 1 }];
+    const batchId = randomUUID();
+    const queue = (action: object) => session!.run('library.inspect.queue', { action });
+    const status = async () => (await queue({ type: 'status', batchId })).data.batches[0];
+    const inspect = vi.spyOn(session.service, 'inspectSource');
+    expect(await queue({ type: 'estimate', candidates })).toMatchObject({ data: { selected: 3, estimatedExternalFee: 0,
+      estimatedDurationMs: null, sources: [{ root: a, selected: 2 }, { root: b, selected: 1 }] } });
+    expect(inspect).not.toHaveBeenCalled();
+    await expect(queue({ type: 'submit', batchId, retain: true, candidates, budgets: [...budget, { root: alias, limit: 1 }] })).rejects.toThrow(/one budget/u);
+    const submit = { type: 'submit', batchId, retain: true, candidates, budgets: budget };
+    expect(await queue(submit)).toMatchObject({ ok: true });
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ status: 'budget-paused', completed: 2, pending: 1,
+      budgets: [{ root: a, limit: 1, admitted: 1, waiting: 1 }, { root: b, limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(inspect.mock.calls.map(([file]) => path.basename(file))).toEqual(['one.fla', 'two.fla']);
+    const before = await status();
+    session.close(); session = await open();
+    const reopened = vi.spyOn(session.service, 'inspectSource');
+    expect(await status()).toMatchObject({ status: 'stopped', completed: 2, pending: 1 });
+    expect(await queue({ type: 'set-budget', batchId, root: alias, limit: 2 })).toMatchObject({ ok: true, data: { batch: { status: 'stopped' } } });
+    expect(await queue({ type: 'set-budget', batchId, root: a, limit: 2 })).toMatchObject({ ok: true });
+    expect(await queue(submit)).toMatchObject({ ok: true });
+    expect(reopened).not.toHaveBeenCalled();
+    await queue({ type: 'resume', batchId });
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ status: 'completed', completed: 3, pending: 0,
+      budgets: [{ root: a, limit: 2, admitted: 2, waiting: 0 }, { root: b, limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(reopened.mock.calls.map(([file]) => path.basename(file))).toEqual(['one.fla']);
+    const after = await status();
+    expect(after.items[0].shelfId).toBe(before.items[0].shelfId);
+    expect(after.items[2].shelfId).toBe(before.items[2].shelfId);
+    // A retargeted alias must not top up another selected group's budget.
+    const crossId = randomUUID(), budgetAlias = path.join(dir, 'budget-alias');
+    await symlink(a, budgetAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    await queue({ type: 'submit', batchId: crossId, retain: true,
+      candidates: [{ ...first, root: alias }, second], budgets: [{ root: budgetAlias, limit: 0 }, { root: b, limit: 0 }] });
+    await rm(alias); await rm(budgetAlias);
+    await symlink(b, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await symlink(b, budgetAlias, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const root of [alias, budgetAlias])
+      await expect(queue({ type: 'set-budget', batchId: crossId, root, limit: 1 })).rejects.toThrow(/existing selected source/u);
+    expect((await queue({ type: 'status', batchId: crossId })).data.batches[0]).toMatchObject({
+      status: 'budget-paused', completed: 0, pending: 2,
+      budgets: [{ limit: 0, admitted: 0 }, { limit: 0, admitted: 0 }] });
+    expect(reopened).toHaveBeenCalledTimes(1);
+    await rm(alias);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await queue({ type: 'cancel', batchId: crossId });
+    // The pinned source group must not follow an alias into a different
+    // source after estimate/submit, even when that alias is topped up.
+    const redirectedId = randomUUID();
+    await queue({ type: 'submit', batchId: redirectedId, retain: true,
+      candidates: [{ ...first, root: alias }], budgets: [{ root: alias, limit: 0 }] });
+    await rm(alias);
+    await symlink(b, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(queue({ type: 'set-budget', batchId: redirectedId, root: alias, limit: 1 })).rejects.toThrow(/existing selected source/u);
+    await queue({ type: 'set-budget', batchId: redirectedId, root: a, limit: 1 });
+    await vi.waitFor(async () => expect((await queue({ type: 'status', batchId: redirectedId })).data.batches[0]).toMatchObject({
+      status: 'failed', items: [{ reason: 'SOURCE_CHANGED' }] }), { timeout: 10_000 });
+    expect(reopened).toHaveBeenCalledTimes(1);
+    await rm(alias);
+    await symlink(a, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await queue({ type: 'resume', batchId: redirectedId });
+    await vi.waitFor(async () => expect((await queue({ type: 'status', batchId: redirectedId })).data.batches[0]).toMatchObject({
+      status: 'completed', budgets: [{ limit: 1, admitted: 1, waiting: 0 }] }), { timeout: 10_000 });
+    expect(reopened).toHaveBeenCalledTimes(2);
+    expect(await readFile(path.join(a, 'one.fla'))).toEqual(original);
+    expect(await readFile(path.join(b, 'two.fla'))).toEqual(original);
+  } finally { session?.close(); await rm(dir, { recursive: true, force: true }); }
+});
