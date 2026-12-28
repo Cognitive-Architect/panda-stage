@@ -19,7 +19,9 @@ export const LibraryFrameRegion = z.strictObject({
   width: z.number().positive().max(1), height: z.number().positive().max(1),
 }).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
 
-const Picture = z.strictObject({ ...FileIdentity, score: z.number().optional(), related: z.array(FileIdentity.relativePath).max(8) });
+const SourceAvailability = z.enum(['cloud-only', 'unknown']);
+const CloudFile = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional() });
+const Picture = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional(), score: z.number().optional(), related: z.array(FileIdentity.relativePath).max(8) });
 const CandidateIdentity = {
   ...FileIdentity, archiveEntry: z.string().min(1).max(32_767).optional(), libraryItemName: z.string().min(1).max(32_767),
 };
@@ -110,7 +112,7 @@ export const ArsenalProfileSchema = z.strictObject({
 export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
 export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
 const LibraryMediaKind = z.enum(['video', 'audio', 'psd', 'sequence']);
-export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind,
+export const LibraryMediaItem = z.object({ ...FileIdentity, availability: SourceAvailability.optional(), kind: LibraryMediaKind,
   related: z.array(FileIdentity.relativePath).max(8).optional(), sequence: ImageSequenceSummary.optional() });
 const PsdPreview = z.object({
   layers: z.array(z.object({
@@ -142,6 +144,7 @@ const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.
   visualRemaining: z.int().nonnegative().nullable().optional() });
 export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('retrieve-source'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
   LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
@@ -196,6 +199,7 @@ const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape
   animatedImage: LibraryMediaPreview.shape.animatedImage };
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal,
+  z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
@@ -213,7 +217,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
   z.strictObject({ kind: z.literal('editable-svg'), svg: z.string().min(1).max(1_000_000), sourceVersion: FileIdentity.sourceVersion }),
   z.strictObject({ kind: z.literal('thumbnail'), ...CoverData }),
-  z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
+  z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),

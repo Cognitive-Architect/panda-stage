@@ -88,6 +88,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [deep, setDeep] = useState(lastSearch.current.deep);
   const [scenes, setScenes] = useState(!!lastSearch.current.scenes);
   const [items, setItems] = useState<FlaLibraryCandidate[]>([]);
+  const [pendingSources, setPendingSources] = useState<(Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'> & { availability?: 'cloud-only' | 'unknown' })[]>([]);
   const [next, setNext] = useState<FlaLibraryCursor | null>(null);
   const [skipped, setSkipped] = useState(0);
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
@@ -176,8 +177,29 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     setSheet(false);
     setCover(undefined);
     try {
+      if (item.availability) return;
       const result = await invoke({ kind: 'thumbnail', ...pictureFile(item), large: true });
       if (generation.current === id && result?.kind === 'thumbnail') setCover(result);
+    } catch (e) { failed(e, id); }
+    finally { finish(id); }
+  }
+
+  async function retrieve(item: Pick<FlaLibraryCandidate, 'relativePath' | 'sourceVersion'>, picture = false) {
+    const id = restart('prepare');
+    try {
+      const result = await invoke({ kind: 'retrieve-source', ...pictureFile(item) });
+      if (generation.current !== id || result?.kind !== 'source-retrieved') return;
+      if (picture) {
+        const current = { ...item, sourceVersion: result.sourceVersion, availability: undefined };
+        setGallery(previous => previous && { ...previous,
+          items: previous.items.map(row => pictureKey(row) === pictureKey(item) ? { ...row, ...current } : row) });
+        setChosen(previous => previous?.relativePath === item.relativePath ? { ...previous, ...current } : previous);
+      } else {
+        // Search the original selected file after retrieval; do not carry
+        // any unresolved symbol or earlier version into a formal adopt.
+        setPendingSources(previous => previous.filter(row => row.relativePath !== item.relativePath));
+        scopeTo(item.relativePath);
+      }
     } catch (e) { failed(e, id); }
     finally { finish(id); }
   }
@@ -207,6 +229,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       setDeep(includeLibrary);
       lastSearch.current = { phrase, deep: includeLibrary, scenes: sceneSearch };
       setItems([]);
+      setPendingSources([]);
       setSkipped(0);
       if (results.current) results.current.scrollTop = 0;
     }
@@ -223,13 +246,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         if (id !== generation.current || page?.kind !== 'page') return;
         setSkipped(n => n + page.skipped);
         setNext(page.next);
+        if (page.pendingSources?.length) setPendingSources(previous =>
+          [...new Map([...previous, ...page.pendingSources!].map(row => [row.relativePath, row])).values()]);
         if (page.items.length) {
           setItems(previous => [...previous, ...page.items]);
           break;
         }
         current = page.next ?? undefined;
         if (current) continue;
-        if (whole !== 'auto' || sceneSearch || !file || phrase) break;
+        if (page.pendingSources?.length || whole !== 'auto' || sceneSearch || !file || phrase) break;
         // A drawing without symbol instances can still contain stage artwork.
         sceneSearch = true;
         setScenes(true);
@@ -602,7 +627,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             disabled={!!activity} onClick={() => scopeTo()} />
         </div>}
         {gallery && <FlaPictureGrid page={gallery} invoke={invoke} view={view} selected={chosen}
-          select={item => void pick(item)} locked={locked} busy={!!activity} show={viewingPictures}
+          select={item => void pick(item)} onRetrieve={item => void retrieve(item, true)} locked={locked} busy={!!activity} show={viewingPictures}
           more={() => void look({ ...pictureRequest.current, fileOffset: gallery.next! })} />}
         <div className="fla-symbol-list" ref={results} hidden={!viewingSymbols}>
         {items.map(item => <button type="button" draggable={draggable} key={JSON.stringify([item.relativePath, item.archiveEntry, item.code])}
@@ -614,7 +639,13 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
               : item.location === 'unplaced' ? '未上台' : item.location === 'unknown' ? '归属待核对' : ''].filter(Boolean).join(' · ')}
           </small>}
         </button>)}
-        {!activity && !items.length && !error && <span>{scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
+        {pendingSources.map(item => item.availability === 'unknown'
+          ? <small key={item.relativePath + item.sourceVersion} role="status" title={item.relativePath}>到件待核对（内名待查） · {leaf(item.relativePath)}</small>
+          : <Button key={item.relativePath + item.sourceVersion} variant="secondary"
+            title={item.relativePath} disabled={!!activity || locked} onClick={() => void retrieve(item)}>
+            取回云端素材（内名待查） · {leaf(item.relativePath)}
+          </Button>)}
+        {!activity && !items.length && !pendingSources.length && !error && <span>{scenes ? '没有匹配的场景' : '没有匹配的元件'}</span>}
         {next && !activity && <Button variant="secondary" onClick={() => void find(next)}>继续查找</Button>}
         {skipped > 0 && <small>有 {skipped} 项未能读取</small>}
       </div>
@@ -640,7 +671,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 disabled={!cover} onClick={() => openQuick()} />
               <IconButton aria-label="圈选图片" title="圈选找图" variant="secondary" icon={<Crop size={16} />}
                 disabled={!cover} onClick={() => openQuick('crop')} />
-              <Button variant="secondary" aria-label="找相似" disabled={!!activity} onClick={() => {
+              <Button variant="secondary" aria-label="找相似" disabled={!!activity || !!chosen.availability} onClick={() => {
                 setDescription('');
                 void look({ kind: 'visual', reference: pictureFile(chosen) });
               }}><ScanSearch size={16} />找相似</Button>

@@ -54,6 +54,7 @@ import { realpathSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type Socket } from 'node:net';
 import path from 'node:path';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
@@ -1897,6 +1898,22 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      // Direct inspection has no library-relative resolver. Check the lexical
+      // permission before asking Windows for metadata, and never resolve a
+      // cloud-only leaf with realpathSync/native before explicit retrieval.
+      // The existing canonical path check below still applies to local files.
+      if (command.name === 'fla.inspect.start') {
+        if (!libraryShelf.mayPreview(path.resolve(command.sourcePath))) {
+          reply(previewDisabled());
+          return;
+        }
+        const availability = await queryWindowsFileAvailability(command.sourcePath);
+        if (socket.destroyed) return;
+        if (availability !== 'local') {
+          reply(failure('UNAVAILABLE', availability === 'cloud-only' ? 'CLOUD_SOURCE_PENDING' : 'SOURCE_AVAILABILITY_UNKNOWN'));
+          return;
+        }
+      }
       const trial = /^fla\.inspect\.(?:parts|sequence|video)(?:\.|$)/u.test(command.name);
       if (inspectSource && trial && !libraryShelf.canOperate(inspectSource, 3)) {
         reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L3'));

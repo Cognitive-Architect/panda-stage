@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import JSZip from 'jszip';
 import { promisify } from 'node:util';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
@@ -14,7 +15,16 @@ import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailServi
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { createFlaSymbolBrowser } from '../../src/main/ipc/fla-symbol-browser';
+import * as availability from '../../src/main/services/windows-volume';
+import { HashService } from '../../src/main/services/HashService';
+import { readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+
+vi.mock('../../src/main/services/windows-volume', async importOriginal => ({
+  ...await importOriginal<typeof availability>(),
+  queryWindowsFileAvailability: vi.fn(async () => 'local'),
+}));
 
 const exec = promisify(execFile);
 
@@ -214,6 +224,189 @@ it('overlaps two still previews, preserves order and rechecks grants when the wh
       : { relativePath, pngBase64: Buffer.from(relativePath).toString('base64') }) } });
     expect(JSON.stringify(page)).not.toContain(Buffer.from(names[1]!).toString('base64'));
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps cloud-only files searchable, skips automatic content reads and retrieves only the approved exact file', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cloud-select-'));
+  const root = await realpath(dir);
+  const signal = new AbortController().signal;
+  const image = await readFile('tests/fixtures/fla-object-motion/animate-5.png');
+  const names = ['云端甲.png', '云端乙.png', '已到.png', '云端.fla'];
+  const online = new Set(names.filter(name => name.startsWith('云端')));
+  const probe = vi.mocked(availability.queryWindowsFileAvailability);
+  probe.mockImplementation(async source => online.has(path.basename(source)) ? 'cloud-only' : 'local');
+  const originalHash = HashService.prototype.hashFile;
+  const read = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (this: HashService, ...args: Parameters<HashService['hashFile']>) {
+    const result = await originalHash.apply(this, args);
+    online.delete(path.basename(args[0])); // OS adapter simulates successful hydration after a real file read.
+    return result;
+  });
+  const generate = vi.fn(async (_source: string, output: string) => writeFile(output, image));
+  try {
+    await Promise.all(names.map(name => writeFile(path.join(root, name), image)));
+    const search = await searchDesktopLibrary({ name: 'library.search', roots: [root] }, signal);
+    if (!search.ok) throw Error(search.message);
+    const rows = search.data.candidates as { relativePath: string; sourceVersion: string }[];
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ relativePath: names[0], availability: 'cloud-only' }),
+      expect.objectContaining({ relativePath: names[1], availability: 'cloud-only' }),
+      expect.objectContaining({ relativePath: names[2] }),
+    ]));
+    const cloudFla = rows.find(row => row.relativePath === names[3])!;
+    expect(cloudFla).toMatchObject({ availability: 'cloud-only', preview: 'unavailable',
+      inspection: { status: 'unverified' }, nextCommand: { name: 'library.preview', params: { mode: 'retrieve',
+        candidates: [{ root, relativePath: names[3], expectedSource: cloudFla.sourceVersion }] } } });
+    expect(cloudFla).not.toHaveProperty('inspection.next');
+    await expect(readFlaSourceBytes(path.join(root, names[3]!), signal, cloudFla.sourceVersion))
+      .rejects.toThrow('not confirmed local');
+    await expect(readFlaSourceBytes(path.join(root, names[3]!), signal)).rejects.toThrow('not confirmed local');
+    const stage = await searchDesktopLibrary({ name: 'library.search', roots: [root], scope: 'fla-stage' }, signal);
+    expect(stage).toMatchObject({ data: { candidates: [], diagnostics: [
+      { relativePath: names[3], code: 'CLOUD_SOURCE_PENDING', sourceVersion: expect.any(String) },
+    ] } });
+    // An unread archive can contain matching inner names even when the outer filename does not match.
+    expect(await searchDesktopLibrary({ name: 'library.search', roots: [root], scope: 'fla-library', search: '内部元件' }, signal))
+      .toMatchObject({ data: { candidates: [], diagnostics: [{ relativePath: names[3], code: 'CLOUD_SOURCE_PENDING' }], diagnosticCount: 1 } });
+    const candidate = (name: string) => ({ root, relativePath: name, expectedSource: rows.find(row => row.relativePath === name)!.sourceVersion });
+    const before = await previewDesktopLibrary({ name: 'library.preview', candidates: names.slice(0, 3).map(candidate) }, { generate }, signal);
+    expect(before).toMatchObject({ data: { results: [
+      { reason: 'CLOUD_SOURCE_PENDING' }, { reason: 'CLOUD_SOURCE_PENDING' }, { status: 'ready' },
+    ] } });
+    expect(generate.mock.calls.map(call => path.basename(call[0]))).toEqual([names[2]]);
+    expect(read).not.toHaveBeenCalled();
+    const retrieve = { name: 'library.preview' as const, mode: 'retrieve' as const, candidates: [candidate(names[0]!)] };
+    const parse = DesktopLibraryCommandSchema.safeParse(retrieve);
+    expect(parse.success).toBe(true);
+    expect(DesktopLibraryCommandSchema.safeParse({ ...retrieve, candidates: [candidate(names[0]!), candidate(names[1]!)] }).success).toBe(false);
+    expect(await previewDesktopLibrary({ ...retrieve, candidates: [{ ...retrieve.candidates[0]!, expectedSource: 'stale' }] },
+      { generate }, signal)).toMatchObject({ data: { results: [{ reason: 'SOURCE_CHANGED' }] } });
+    expect(await previewDesktopLibrary(retrieve, { generate }, signal, undefined, undefined, undefined, () => false))
+      .toMatchObject({ data: { results: [{ reason: 'AGENT_PREVIEW_DISABLED' }] } });
+    expect(read).not.toHaveBeenCalled();
+    expect(await previewDesktopLibrary(retrieve, { generate }, signal)).toMatchObject({ data: {
+      results: [{ relativePath: names[0], status: 'retrieved', sourceVersion: expect.any(String) }],
+    } });
+    expect(read.mock.calls.map(call => path.basename(call[0]))).toEqual([names[0]]);
+    const after = await previewDesktopLibrary({ name: 'library.preview', candidates: names.slice(0, 3).map(candidate) }, { generate }, signal);
+    expect(after).toMatchObject({ data: { results: [
+      { status: 'ready' }, { reason: 'CLOUD_SOURCE_PENDING' }, { status: 'ready' },
+    ] } });
+    expect(online.has(names[1]!)).toBe(true);
+    expect(online.has(names[3]!)).toBe(true);
+    const browser = createFlaSymbolBrowser(() => undefined);
+    try {
+      expect(await browser.read(root, { kind: 'search', search: '云端.fla' })).toMatchObject({
+        kind: 'page', items: [], pendingSources: [{ relativePath: names[3], sourceVersion: expect.any(String) }],
+      });
+      expect(await browser.read(root, { kind: 'retrieve-source', relativePath: names[1]!, sourceVersion: candidate(names[1]!).expectedSource }))
+        .toMatchObject({ kind: 'source-retrieved', relativePath: names[1] });
+      expect(read.mock.calls.map(call => path.basename(call[0]))).toEqual([names[0], names[1]]);
+      expect(online.has(names[3]!)).toBe(true);
+      const sequenceNames = ['云端连拍01.png', '云端连拍02.png'];
+      await Promise.all(sequenceNames.map(name => writeFile(path.join(root, name), image)));
+      sequenceNames.forEach(name => online.add(name));
+      const result = await searchDesktopLibrary({ name: 'library.search', roots: [root],
+        scope: 'image-sequences', refreshSubtree: '.' }, signal);
+      if (!result.ok) throw Error(result.message);
+      const leader = (result.data.candidates as { relativePath: string; sourceVersion: string; nextCommand: { params: object } }[])
+        .find(row => row.relativePath === sequenceNames[0])!;
+      expect(leader).toMatchObject({ kind: 'sequence', availability: 'cloud-only', preview: 'unavailable',
+        nextCommand: { name: 'library.preview', params: { mode: 'retrieve',
+          candidates: [{ root, relativePath: sequenceNames[0], expectedSource: leader.sourceVersion }] } } });
+      expect(DesktopLibraryCommandSchema.safeParse({ name: 'library.preview', ...leader.nextCommand.params }).success).toBe(true);
+      expect(await browser.read(root, { kind: 'media', filter: 'sequence', search: '云端连拍' })).toMatchObject({
+        kind: 'media', items: [{ relativePath: sequenceNames[0], availability: 'cloud-only', kind: 'sequence' }],
+      });
+      expect(await browser.read(root, { kind: 'retrieve-source', relativePath: sequenceNames[0]!, sourceVersion: leader.sourceVersion }))
+        .toMatchObject({ kind: 'source-retrieved', relativePath: sequenceNames[0] });
+      expect(online.has(sequenceNames[1]!)).toBe(true);
+      expect(read.mock.calls.map(call => path.basename(call[0]))).toEqual([names[0], names[1], sequenceNames[0]]);
+      expect(await previewDesktopLibrary({ name: 'library.preview', candidates: [{ root, relativePath: sequenceNames[0]!,
+        expectedSource: leader.sourceVersion, sequence: {} }] }, { generate }, signal)).toMatchObject({
+        data: { results: [{ status: 'unavailable', reason: 'SEQUENCE_FRAME_UNAVAILABLE' }] },
+      });
+      expect(online.has(sequenceNames[1]!)).toBe(true);
+    } finally { browser.close(); }
+  } finally {
+    read.mockRestore();
+    probe.mockReset();
+    probe.mockResolvedValue('local');
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('reports unavailable outer ZIP versions in the FLA scope without listing their members', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cloud-archives-')));
+  const signal = new AbortController().signal;
+  const index = createDesktopLibraryDirectoryIndex();
+  const list = vi.spyOn(index, 'readArchive');
+  const probe = vi.mocked(availability.queryWindowsFileAvailability);
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index);
+  try {
+    const actor = new JSZip().file('DOMDocument.xml', '<DOMDocument><timelines><DOMTimeline><layers><DOMLayer><frames>' +
+      '<DOMFrame index="0"><elements><DOMSymbolInstance libraryItemName="背面"/></elements></DOMFrame>' +
+      '</frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+    actor.file('LIBRARY/背面.xml', '<DOMSymbolItem name="背面"/>');
+    const archive = await new JSZip().file('角色.fla', await actor.generateAsync({ type: 'nodebuffer' }))
+      .generateAsync({ type: 'nodebuffer' });
+    await Promise.all(['cloud.zip', 'unknown.zip', 'local.zip'].map(name => writeFile(path.join(root, name), archive)));
+    probe.mockImplementation(async file => path.basename(file) === 'cloud.zip' ? 'cloud-only'
+      : path.basename(file) === 'unknown.zip' ? 'unknown' : 'local');
+    const result = await searchDesktopLibrary({ name: 'library.search', roots: [root], scope: 'fla-stage',
+      search: '背面', extensions: ['fla'] }, signal, index);
+    if (!result.ok) throw Error(result.message);
+    expect(result.data).toMatchObject({ candidates: [{ relativePath: 'local.zip', archiveEntry: '角色.fla' }],
+      diagnostics: expect.arrayContaining([
+        { root, relativePath: 'cloud.zip', sourceVersion: expect.any(String), code: 'CLOUD_SOURCE_PENDING' },
+        { root, relativePath: 'unknown.zip', sourceVersion: expect.any(String), code: 'SOURCE_AVAILABILITY_UNKNOWN' },
+      ]), diagnosticCount: 2 });
+    const rows = result.data.diagnostics as { relativePath: string; sourceVersion: string }[];
+    expect(await browser.read(root, { kind: 'search', search: '背面' })).toMatchObject({
+      kind: 'page', items: [{ relativePath: 'local.zip' }], pendingSources: [
+        { relativePath: 'cloud.zip', sourceVersion: rows.find(row => row.relativePath === 'cloud.zip')!.sourceVersion, availability: 'cloud-only' },
+        { relativePath: 'unknown.zip', sourceVersion: rows.find(row => row.relativePath === 'unknown.zip')!.sourceVersion, availability: 'unknown' },
+      ],
+    });
+    expect(list.mock.calls.map(([file]) => path.basename(file))).toEqual(['local.zip', 'local.zip']);
+  } finally {
+    browser.close(); index.close(); list.mockRestore(); probe.mockReset(); probe.mockResolvedValue('local');
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('checks direct FLA inspection availability before canonical preview policy without probing a denied root', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-direct-cloud-')));
+  const source = path.join(dir, 'cloud.fla');
+  const libraryShelf = createArsenalShelf(dir);
+  const policy = vi.spyOn(libraryShelf, 'mayPreviewPath');
+  const probe = vi.mocked(availability.queryWindowsFileAvailability);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+    userData: dir, cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', libraryShelf });
+  try {
+    await writeFile(source, 'test');
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    await libraryShelf.setAgentPreview(dir, false);
+    probe.mockClear();
+    probe.mockResolvedValue('cloud-only');
+    await expect(run('fla.inspect.start', { sourcePath: source })).rejects.toThrow('AGENT_PREVIEW_DISABLED');
+    expect(probe).not.toHaveBeenCalled();
+    expect(policy).not.toHaveBeenCalled();
+    await libraryShelf.setAgentPreview(dir, true);
+    await expect(run('fla.inspect.start', { sourcePath: source })).rejects.toThrow('CLOUD_SOURCE_PENDING');
+    expect(probe).toHaveBeenCalledWith(source);
+    expect(policy).not.toHaveBeenCalled();
+    probe.mockResolvedValue('unknown');
+    await expect(run('fla.inspect.start', { sourcePath: source })).rejects.toThrow('SOURCE_AVAILABILITY_UNKNOWN');
+    expect(policy).not.toHaveBeenCalled();
+    probe.mockResolvedValue('local');
+    await expect(run('fla.inspect.start', { sourcePath: source })).rejects.toThrow('formal FLA inspector is unavailable');
+    expect(policy).toHaveBeenCalledWith(source);
+  } finally {
+    close(); libraryShelf.close(); policy.mockRestore(); probe.mockReset(); probe.mockResolvedValue('local');
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -33,6 +33,7 @@ const Page = z.object({
     scene: z.object({ name: z.string(), sourceTimelineIndex: z.int().nonnegative() }).optional(),
   })),
   nextOffset: z.int().nullable(), diagnosticCount: z.int(),
+  diagnostics: z.array(z.object({ relativePath: z.string().optional(), code: z.string(), sourceVersion: z.string().optional() })).optional(),
   scan: z.object({ fileOffset: z.int(), filesScanned: z.int(), nextFileOffset: z.int().nullable() }),
 });
 const ActorGroups = z.object({ roles: z.array(z.object({ groups: z.array(z.object({
@@ -47,7 +48,7 @@ type PictureServices = {
 const Related = z.array(z.object({ nextCommand: z.object({ params: z.object({ file: z.string() }) }) }));
 const Pictures = z.object({
   candidates: z.array(z.object({
-    root: z.string(), relativePath: z.string(), sourceVersion: z.string(), score: z.number().optional(),
+    root: z.string(), relativePath: z.string(), sourceVersion: z.string(), availability: z.enum(['cloud-only', 'unknown']).optional(), score: z.number().optional(),
     related: Related.optional(),
   })),
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
@@ -219,6 +220,21 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const jobs = active?.jobs;
       return pictures.shelf.run(directory, action, 'director', jobs?.shelfSelection.bind(jobs));
     }
+    if (operation.kind === 'retrieve-source') {
+      const request = new AbortController();
+      thumbnails.add(request);
+      try {
+        const { relativePath, sourceVersion } = operation;
+        const reply = data(await previewDesktopLibrary({ name: 'library.preview', mode: 'retrieve',
+          candidates: [{ root: directory, relativePath, expectedSource: sourceVersion }] }, undefined, request.signal));
+        const [result] = z.array(z.object({ status: z.string(), reason: z.string().optional(), sourceVersion: z.string().optional() })).parse(reply.results);
+        if (result?.status !== 'retrieved' || !result.sourceVersion) throw Error(previewFailureMessage(result?.reason));
+        return { kind: 'source-retrieved', relativePath, sourceVersion: result.sourceVersion };
+      } catch (error) {
+        if (request.signal.aborted) return null;
+        throw error;
+      } finally { thumbnails.delete(request); }
+    }
     if (operation.kind === 'thumbnail' || operation.kind === 'editable-svg') {
       const request = new AbortController();
       thumbnails.add(request);
@@ -296,7 +312,11 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           search: operation.search, file: operation.file, limit: 24, ...operation.cursor }, signal, index)));
         const { fileOffset, filesScanned, nextFileOffset } = page.scan;
         const repeated = operation.cursor?.offset !== undefined;
+        const pendingSources = page.diagnostics?.flatMap(row => ['CLOUD_SOURCE_PENDING', 'SOURCE_AVAILABILITY_UNKNOWN'].includes(row.code) && row.relativePath && row.sourceVersion
+          ? [{ relativePath: row.relativePath, sourceVersion: row.sourceVersion,
+            availability: row.code === 'CLOUD_SOURCE_PENDING' ? 'cloud-only' as const : 'unknown' as const }] : []);
         return { kind: 'page', scanned: repeated ? 0 : filesScanned, skipped: repeated ? 0 : page.diagnosticCount,
+          ...(pendingSources?.length && { pendingSources }),
           items: page.candidates.map(({ symbol, scene, ...file }) => {
             if (symbol) return { ...file, ...symbol };
             if (!scene) throw Error('找不到场景。');

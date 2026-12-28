@@ -1,7 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, expect, it, vi } from 'vitest';
 import {
+  classifyWindowsFileAttributes,
+  queryWindowsFileAvailability,
   disposeWindowsNativeHelper,
   inspectWindowsVolume,
   queryWindowsInstalledFontFamilies,
@@ -58,4 +61,24 @@ it.runIf(process.platform === 'win32')('inspects live Windows volume and install
   const fontCachedMs = performance.now() - fontCachedStart;
   expect(cachedFonts).toBe(fonts);
   expect(fontCachedMs).toBeLessThan(5);
+});
+
+
+it('distinguishes offline/recall metadata from an unpinned local file', () => {
+  expect(classifyWindowsFileAttributes(0x20)).toBe('local');
+  expect(classifyWindowsFileAttributes(0x100000 | 0x20)).toBe('local');
+  expect(classifyWindowsFileAttributes(0x1000 | 0x20)).toBe('cloud-only');
+  expect(classifyWindowsFileAttributes(0x40000 | 0x20)).toBe('cloud-only');
+  expect(classifyWindowsFileAttributes(0x400000 | 0x20)).toBe('cloud-only');
+  expect(classifyWindowsFileAttributes(0xffffffff)).toBe('unknown');
+});
+
+it.runIf(process.platform === 'win32')('reports actual local Windows file attributes through the existing native helper', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cloud-attributes-'));
+  try {
+    const file = path.join(dir, '已到 试样.png');
+    await writeFile(file, 'local');
+    await expect(queryWindowsFileAvailability(file)).resolves.toBe('local');
+    await expect(queryWindowsFileAvailability(path.join(dir, '缺失.png'))).resolves.toBe('unknown');
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-import { act, createElement } from 'react';
+import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { ArsenalMedia, type MediaItem } from '../../src/renderer/features/assets/ArsenalMedia';
 import { FlaSymbolBrowser } from '../../src/renderer/features/assets/FlaSymbolBrowser';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { ResourceLibraryNativeRequest } from '../../src/shared/resource-library-api';
@@ -191,4 +192,46 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
     expect(library).toHaveBeenLastCalledWith({ kind: 'fla-symbols', libraryToken: 'token',
       operation: { kind: 'search', search: '', file: '夜市/风车.fla', scenes: true } });
   } finally { await act(async () => root.unmount()); host.remove(); timelineUiStore.seek(0, 3000); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+});
+
+
+it('awaits a separate explicit cloud retrieval click while ordinary media stays usable', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const a = { kind: 'audio' as const, relativePath: '云端甲.wav', sourceVersion: 'v1', availability: 'cloud-only' as const };
+  const b = { ...a, relativePath: '云端乙.wav' };
+  const local = { kind: 'audio' as const, relativePath: '已到.wav', sourceVersion: 'v2' };
+  const query = { search: '' };
+  const invoke = vi.fn<Parameters<typeof ArsenalMedia>[0]['invoke']>(async op => {
+    if (op.kind === 'media') return { kind: 'media', items: [a, b, local], skipped: 0, next: null };
+    if (op.kind === 'retrieve-source') return { kind: 'source-retrieved', relativePath: op.relativePath, sourceVersion: 'v3' };
+    if (op.kind === 'media-preview') return { kind: 'media-preview', audioBase64: 'AAAA', mimeType: 'audio/wav' };
+    throw Error('Unexpected operation');
+  });
+  function Browser() {
+    const [chosen, setChosen] = useState<MediaItem>();
+    const [locked, onBusy] = useState(false);
+    return createElement(ArsenalMedia, { query, invoke, chosen, setChosen, onSource: vi.fn(), libraryToken: 'token', locked, onBusy });
+  }
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const button = (name: string) => Array.from(host.querySelectorAll('button')).find(row =>
+    row.getAttribute('aria-label') === name || row.textContent?.trim() === name)!;
+  try {
+    await act(async () => root.render(createElement(Browser)));
+    await act(async () => button('云端乙.wav').click());
+    expect(invoke.mock.calls.map(([op]) => op.kind)).toEqual(['media']);
+    await act(async () => button('已到.wav').click());
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: local.relativePath, sourceVersion: local.sourceVersion });
+    await act(async () => button('云端甲.wav').click());
+    expect(button('取回云端素材')).toBeTruthy();
+    expect(invoke.mock.calls.filter(([op]) => op.kind === 'retrieve-source')).toHaveLength(0);
+    await act(async () => button('取回云端素材').click());
+    expect(invoke.mock.calls.filter(([op]) => op.kind === 'retrieve-source')).toEqual([[{
+      kind: 'retrieve-source', relativePath: a.relativePath, sourceVersion: a.sourceVersion,
+    }]]);
+    expect(invoke).toHaveBeenLastCalledWith({ kind: 'media-preview', relativePath: a.relativePath, sourceVersion: 'v3' });
+    await act(async () => button('云端乙.wav').click());
+    expect(invoke.mock.calls.filter(([op]) => op.kind === 'retrieve-source')).toHaveLength(1);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
 });

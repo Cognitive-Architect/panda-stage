@@ -308,6 +308,18 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
     void load();
     return () => { sequence.current++; };
   }, [query, invoke]);
+  async function retrieve(item: Item) {
+    setIssue('');
+    scope.onBusy(true);
+    try {
+      const result = await invoke({ kind: 'retrieve-source', relativePath: item.relativePath, sourceVersion: item.sourceVersion });
+      if (result?.kind !== 'source-retrieved') return;
+      const updated = { ...item, sourceVersion: result.sourceVersion, availability: undefined };
+      setItems(previous => previous.map(row => row === item ? updated : row));
+      setChosen(updated);
+    } catch (e) { setIssue(e instanceof Error ? e.message : '无法确认素材已到本机。'); }
+    finally { scope.onBusy(false); }
+  }
   const layered = query.filter === 'psd';
   const numbered = query.filter === 'sequence';
   return <div className="arsenal-media">
@@ -329,7 +341,13 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
         ? <Button disabled={scope.locked} variant="secondary" onClick={() => void load(next)}>更多</Button>
         : !items.length && !issue && <span>{layered ? '未找到 PSD 画稿' : numbered ? '未找到图片序列' : '未找到影音素材'}</span>}
     </div>
-    {chosen?.kind === 'sequence' ? <ArsenalSequence key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
+    {chosen?.availability ? <section className="fla-symbol-detail" aria-label="云端素材">
+      <span>{leaf(chosen.relativePath)} · {chosen.availability === 'cloud-only' ? '仅云端' : '到件待核对'}</span>
+      {chosen.availability === 'cloud-only' && <Button variant="secondary" disabled={scope.locked}
+        onClick={() => void retrieve(chosen)}>{chosen.kind === 'sequence' ? '取回首帧' : '取回云端素材'}</Button>}
+      {chosen.kind === 'sequence' && <small>仅取回首帧；其他未到件帧需在图片库单独选择。</small>}
+      {issue && <span role="alert">{issue}</span>}
+    </section> : chosen?.kind === 'sequence' ? <ArsenalSequence key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
       : chosen ? <Clip key={chosen.relativePath + chosen.sourceVersion} item={chosen} onSource={onSource} invoke={invoke} {...scope} />
       : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : numbered ? <Images size={36} /> : <Film size={36} />}</div>}
   </div>;

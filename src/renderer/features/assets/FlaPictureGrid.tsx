@@ -13,7 +13,7 @@ export function fileCaption(name: string) {
   const base = leaf(name).replace(/\.[^.]+$/u, '');
   return base.replace(/[-_ ]?[0-9a-f]{24,64}$/iu, '').trim();
 }
-export const pictureKey = (item: FlaLibraryPicture) => JSON.stringify([item.relativePath, item.sourceVersion]);
+export const pictureKey = (item: Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>) => JSON.stringify([item.relativePath, item.sourceVersion]);
 type PictureFile = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
 export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ relativePath, sourceVersion });
 const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
@@ -75,7 +75,7 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
     function pump() {
       for (const [key, file] of visible) {
         if (disposed || active >= 3) break;
-        if (cache.has(key) || pending.has(key)) continue;
+        if (cache.has(key) || pending.has(key) || file.availability) continue;
         active++;
         pending.add(key);
         void loadCover(file, invoke).catch(() => null).then(url => {
@@ -117,9 +117,9 @@ function useCovers(root: RefObject<HTMLDivElement | null>, items: FlaLibraryPict
   return cache;
 }
 
-export function FlaPictureGrid({ page, invoke, view, selected, select, more, locked, busy, show }: {
+export function FlaPictureGrid({ page, invoke, view, selected, select, onRetrieve, more, locked, busy, show }: {
   page: Pictures; invoke: Invoke; view: typeof initialView; selected?: FlaLibraryPicture;
-  select(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean;
+  select(item: FlaLibraryPicture): void; onRetrieve?(item: FlaLibraryPicture): void; more(): void; locked: boolean; busy: boolean; show: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const cache = useCovers(root, page.items, invoke);
@@ -138,13 +138,16 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, more, loc
           onClick={() => select(item)} disabled={locked}>
           <span className="arsenal-cover">
             {url ? <img src={url} alt="" draggable={false} /> :
-              <Image size={20} aria-label={url === null ? '无法读取' : '载入中'} />}
+              <Image size={20} aria-label={item.availability === 'cloud-only' ? '仅云端' : item.availability === 'unknown' ? '到件待核对' : url === null ? '无法读取' : '载入中'} />}
             {!!item.related.length && <span title="有同名源文件"><FileStack size={14} /></span>}
           </span>
           {showNames && names[i] && <span className="arsenal-caption">{names[i]}</span>}
         </button>;
       })}
     </div>
+    {selected?.availability === 'cloud-only' && onRetrieve && <Button disabled={locked || busy} variant="secondary"
+      onClick={() => onRetrieve(selected)}>取回云端素材 · {leaf(selected.relativePath)}</Button>}
+    {selected?.availability === 'unknown' && <span role="status">请在同步目录核对是否已到本机。</span>}
     {!busy && !page.items.length && <span>没有匹配的图片</span>}
     {!busy && page.next !== null && <Button variant="secondary" onClick={more}>继续查找</Button>}
   </div>;

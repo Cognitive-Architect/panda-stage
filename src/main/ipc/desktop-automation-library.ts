@@ -11,8 +11,9 @@ import { MediaInspectionService } from '../services/MediaInspectionService';
 import type { AnimatedImageReader } from '../services/animated-image-reader';
 import { animatedImageKind, readGifPlayCount } from '../services/animated-image-header';
 import { sanitizeAndValidateSvg } from '../services/SafeImageConversionService';
+import { queryWindowsFileAvailability, type WindowsFileAvailability } from '../services/windows-volume';
 import { HashService } from '../services/HashService';
-import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
+import { matchesSelectedSource, SelectedSourceChangedError, selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from '../services/selected-source-version';
 import { expandedXflVersion, readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import { readWaveMetadata } from '../../shared/wave-audio-metadata';
 import { videoFrameIntervals, type FlaNativeVideoProbe } from '../services/fla-native-video-probe';
@@ -34,12 +35,12 @@ export type LibraryVideoReader = Pick<FFmpegAdapter, 'probeReferenceVideo' | 'de
 type LibraryKind = NonNullable<ReturnType<typeof identifyLibrarySource>['kind']>;
 type Search = Extract<DesktopLibraryCommand, { name: 'library.search' }> & { pathFilter?: string };
 type LibraryPreview = Extract<DesktopLibraryCommand, { name: 'library.preview' }>;
-type Preview = LibraryPreview & { mode?: 'preview' | 'select';
+type Preview = LibraryPreview & {
   candidates: Array<LibraryPreview['candidates'][number] & { expectedSource?: string; flaJobId?: string }> };
 type FlaInspectionLookup = {
   castingEvidence(jobId: string, sourcePath: string, sourceVersion: string): FlaCastingEvidence | null;
 };
-type Diagnostic = { root: string; relativePath?: string; code: 'ROOT_UNAVAILABLE' | 'DOWNLOAD_PENDING' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE' | 'ZIP_NESTED_UNSUPPORTED'; archiveEntry?: string; count?: number };
+type Diagnostic = { root: string; relativePath?: string; sourceVersion?: string; code: 'ROOT_UNAVAILABLE' | 'DOWNLOAD_PENDING' | 'CLOUD_SOURCE_PENDING' | 'SOURCE_AVAILABILITY_UNKNOWN' | 'ENTRY_UNAVAILABLE' | 'FLA_STAGE_UNAVAILABLE' | 'FLA_STAGE_TOO_LARGE' | 'FLA_LIBRARY_INCOMPLETE' | 'ZIP_UNAVAILABLE' | 'ZIP_INCOMPLETE' | 'ZIP_NESTED_UNSUPPORTED'; archiveEntry?: string; count?: number };
 const fold = (value: string) => value.normalize('NFC').toLowerCase();
 const inMemoryDirectoryIndex = createDesktopLibraryDirectoryIndex();
 type DirectoryRows = Awaited<ReturnType<typeof inMemoryDirectoryIndex.read>>;
@@ -71,9 +72,9 @@ async function listCompanions(root: string, paths: readonly string[], signal: Ab
     signal.throwIfAborted();
     const source = path.join(root, relativePath);
     try {
-      const file = await lstat(source, { bigint: true });
-      if (!file.isFile() || !isLibraryDescendant(root, source) || await realpath(source) !== source) continue;
-      const sourceVersion = selectedSourceVersion(file);
+      const file = await checkedFile(root, source, signal);
+      if (!file || file.availability !== 'local') continue;
+      const sourceVersion = selectedSourceVersion(file.stat);
       matches.push({ relativePath, sourceVersion, relation: 'same-stem', scope: 'file',
         nextCommand: { name: 'library.preview', params: { candidates: [{ root, relativePath, expectedSource: sourceVersion }] } } });
     } catch { /* The optional image may be offline while its FLA is usable. */ }
@@ -160,11 +161,21 @@ export async function openLibraryRoot(input: string): Promise<string> {
 
 // Metadata only. Keep failures as ordered entries, even if a caller has
 // enough results and stops consuming a directory part-way through.
-async function checkedFile(root: string, source: string) {
+async function checkedFile(root: string, source: string, signal: AbortSignal) {
   try {
-    const [stat, actual] = await Promise.all([lstat(source, { bigint: true }), realpath(source)]);
-    return stat.isFile() && actual === source && isLibraryDescendant(root, source) ? stat : null;
-  } catch { return null; }
+    const stat = await lstat(source, { bigint: true });
+    if (!stat.isFile() || stat.isSymbolicLink() || !isLibraryDescendant(root, source)) return null;
+    const availability = await queryWindowsFileAvailability(source, signal);
+    // Do not open a cloud-only file just to obtain the final handle path.
+    // The directory index has already checked the contained, non-link parent.
+    if (availability === 'local' && await realpath(source) !== source) return null;
+    return { stat, availability };
+  } catch { signal.throwIfAborted(); return null; }
+}
+
+function availabilityReason(availability: WindowsFileAvailability) {
+  return availability === 'cloud-only' ? 'CLOUD_SOURCE_PENDING' as const
+    : availability === 'unknown' ? 'SOURCE_AVAILABILITY_UNKNOWN' as const : undefined;
 }
 
 export type SymbolSource = { root: string; relativePath: string; sourcePath: string; sourceVersion: string; archiveEntry?: string };
@@ -229,7 +240,7 @@ export async function searchDesktopLibrary(
       const media = command.scope === 'media';
       if (media && kind !== 'video' && kind !== 'audio' && extension !== 'png' && extension !== 'webp') continue;
       const matchesFormat = (group: typeof groups[number]) => !group.extensions.size || group.extensions.has(extension) ||
-        (!!member && group.extensions.has('fla'));
+        ((!!member || stage && extension === 'zip') && group.extensions.has('fla'));
       if (stage) {
         if (kind !== 'fla' || !groups.some(matchesFormat) || fileIndex++ < fileOffset) continue;
         if (scan.filesScanned === command.fileLimit || groups.every(group => group.nextOffset !== null) ||
@@ -243,28 +254,40 @@ export async function searchDesktopLibrary(
         matchesFormat(group) && (stage || searchable.includes(group.query)));
       if (!eligible.length) continue;
       const sourcePath = path.join(directory, name);
-      let stats, sourceVersion;
+      let stats, sourceVersion, availability: WindowsFileAvailability;
       try {
-        stats = await (metadata ?? checkedFile(root, sourcePath));
-        if (!stats) throw new Error('Not a contained file.');
+        const checked = await (metadata ?? checkedFile(root, sourcePath, signal));
+        if (!checked) throw new Error('Not a contained file.');
+        ({ stat: stats, availability } = checked);
+        const unavailable = availabilityReason(availability);
+        if (stage && unavailable) {
+          // The internal names are still unknown. Even when the filename
+          // does not match, this source could contain a matching symbol.
+          report({ root, relativePath, code: unavailable, sourceVersion: selectedSourceVersion(stats) });
+          continue;
+        }
         if (member && outerZipVersion(member.sourceVersion) !== selectedSourceVersion(stats)) throw Error('Changed ZIP.');
         sourceVersion = member?.sourceVersion ??
-          (extension === 'xfl' ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats));
+          (extension === 'xfl' && !unavailable ? await expandedXflVersion(sourcePath, signal) : selectedSourceVersion(stats));
       } catch {
         report({ root, relativePath, code: 'ENTRY_UNAVAILABLE' });
         continue;
       }
-      const animatedImage = media && (kind === 'image' || extension === 'apng')
+      const animatedImage = availability === 'local' && media && (kind === 'image' || extension === 'apng')
         ? await animatedImageKind(sourcePath, extension, sourceVersion).catch(() => null) : null;
-      if (media && (kind === 'image' || extension === 'apng') && !animatedImage) continue;
+      if (availability === 'local' && media && (kind === 'image' || extension === 'apng') && !animatedImage) continue;
+      // A picture with unknown animation stays discoverable in the picture view, not as a video.
+      if (availability !== 'local' && media && (kind === 'image' || extension === 'apng')) continue;
       const archive = member ? { archiveEntry: member.archiveEntry } : {};
       const candidate = { root, name, relativePath, ...archive, sourcePath, kind, extension,
         ...(animatedImage ? { kind: 'video', animatedImage } : {}),
         bytes: member?.bytes ?? Number(stats.size), modifiedAtMs: Number(stats.mtimeNs) / 1e6,
-        sourceVersion,
-        preview: kind === 'image' || kind === 'video' || kind === 'psd' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
-        inspection: kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } :
-          { status: 'unverified', next: 'library.preview' } };
+        sourceVersion, ...(availability !== 'local' && { availability }),
+        preview: availability !== 'local' ? 'unavailable' : kind === 'image' || kind === 'video' || kind === 'psd' ? 'on-demand' : kind === 'fla' ? 'inspect-first' : 'no-visual-preview',
+        inspection: availability !== 'local' ? { status: 'unverified' } :
+          kind === 'fla' ? { status: 'unverified', next: 'fla.inspect.start' } : { status: 'unverified', next: 'library.preview' },
+        ...(availability === 'cloud-only' && { nextCommand: { name: 'library.preview', params: { mode: 'retrieve',
+          candidates: [{ root, relativePath, expectedSource: sourceVersion }] } } }) };
       let symbols: (StageSymbol | LibrarySymbol)[] | undefined;
       let legacyVersion: string | undefined;
       const scenes: StageScene[] | undefined = sceneScope ? [] : undefined;
@@ -343,10 +366,10 @@ export async function searchDesktopLibrary(
                 expectedSource: sourceVersion, sourceTimelineIndex: scene.sourceTimelineIndex } },
             });
           } else if (sequence) {
-            group.candidates.push({ root, name, relativePath, kind: 'sequence', extension, sourceVersion, sequence,
-              preview: 'on-demand', nextCommand: { name: 'library.preview', params: { candidates: [
+            group.candidates.push({ ...candidate, kind: 'sequence', sequence,
+              ...(availability === 'local' && { preview: 'on-demand', nextCommand: { name: 'library.preview', params: { candidates: [
                 { root, relativePath, expectedSource: sourceVersion, sequence: {} },
-              ] } } });
+              ] } } }) });
           } else if (!symbol && kind !== 'fla' && pairedPaths) {
             group.candidates.push({ ...candidate, related: pairedPaths.slice(0, 8).map(file => relatedSource(root, file)) });
           } else if (!symbol) group.candidates.push(candidate);
@@ -432,9 +455,16 @@ export async function searchDesktopLibrary(
         const source = path.join(directory, entry.name);
         const { relativePath } = entry;
         try {
-          const stat = await checkedFile(root, source);
-          if (!stat) throw Error('Invalid ZIP.');
-          const { members, skipped, nestedArchiveCount } = await directoryIndex.readArchive(source, selectedSourceVersion(stat), signal);
+          const checked = await checkedFile(root, source, signal);
+          if (!checked) throw Error('Invalid ZIP.');
+          if (checked.availability !== 'local') {
+            // An unavailable outer ZIP could contain an FLA. Preserve it as
+            // one potential source in the same staged scan/file window.
+            yield { directory, relativePath, name: entry.name, extension: entry.extension, kind: 'fla',
+              searchable: entry.searchable, metadata: Promise.resolve(checked) };
+            continue;
+          }
+          const { members, skipped, nestedArchiveCount } = await directoryIndex.readArchive(source, selectedSourceVersion(checked.stat), signal);
           if (skipped) report({ root, relativePath, code: 'ZIP_INCOMPLETE' });
           if (nestedArchiveCount) report({ root, relativePath, code: 'ZIP_NESTED_UNSUPPORTED', count: nestedArchiveCount });
           for (const member of members) {
@@ -454,7 +484,7 @@ export async function searchDesktopLibrary(
           for (let k = i; k < rows.length && ahead.size < count; k++) {
             const next = rows[k]!;
             if (next.directory || next.extension === 'zip' || next.extension === 'xfl') break;
-            if (next.extension === 'fla') ahead.set(next.name, checkedFile(root, path.join(directory, next.name)));
+            if (next.extension === 'fla') ahead.set(next.name, checkedFile(root, path.join(directory, next.name), signal));
           }
         }
         const metadata = ahead.get(entry.name);
@@ -466,7 +496,7 @@ export async function searchDesktopLibrary(
   }
 }
 
-export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean | 'relocate', hashes: HashService, signal: AbortSignal,
+async function resolveLibraryFile(candidate: Preview['candidates'][number], signal: AbortSignal,
   mayPreview?: (source: string) => boolean) {
   const parts = candidate.relativePath.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || /[\\:]/u.test(part) || part.includes('\0'))) {
@@ -474,16 +504,32 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   }
   const root = await openLibraryRoot(candidate.root);
   let source = root;
-  for (const part of parts) {
+  for (const part of parts.slice(0, -1)) {
     source = path.join(source, part);
     if ((await lstat(source)).isSymbolicLink() || !isLibraryDescendant(root, await realpath(source))) {
       throw new Error('Source is outside the selected root or traverses a link.');
     }
   }
-  source = await realpath(source);
+  // Match the existing canonical parent behavior before checking the leaf.
+  source = path.join(await realpath(source), parts.at(-1)!);
   if (mayPreview && !mayPreview(source)) return { reason: 'AGENT_PREVIEW_DISABLED' } as const;
   const before = await lstat(source, { bigint: true });
-  if (!isLibraryDescendant(root, source) || !before.isFile()) throw new Error('Source is not a contained file.');
+  if (!isLibraryDescendant(root, source) || !before.isFile() || before.isSymbolicLink()) throw new Error('Source is not a contained file.');
+  const availability = await queryWindowsFileAvailability(source, signal);
+  if (availability === 'local') {
+    source = await realpath(source);
+    if (!isLibraryDescendant(root, source) || (mayPreview && !mayPreview(source))) return { reason: 'AGENT_PREVIEW_DISABLED' } as const;
+  }
+  return { source, before, availability };
+}
+
+export async function resolveLibrarySource(candidate: Preview['candidates'][number], select: boolean | 'relocate', hashes: HashService, signal: AbortSignal,
+  mayPreview?: (source: string) => boolean) {
+  const file = await resolveLibraryFile(candidate, signal, mayPreview);
+  if (file.reason) return file;
+  const { source, before, availability } = file;
+  const reason = availabilityReason(availability);
+  if (reason) return { reason } as const;
   const { kind: fileKind, mime, extension } = identifyLibrarySource(source);
   const animatedImage = (!candidate.sequence || candidate.sequence.sheet) && (fileKind === 'image' || extension === 'apng')
     ? await animatedImageKind(source, extension, selectedSourceVersion(before)) : null;
@@ -495,7 +541,7 @@ export async function resolveLibrarySource(candidate: Preview['candidates'][numb
   if (candidate.auditionRange && kind !== 'audio') return { reason: 'EXPECTED_AUDIO' } as const;
   if ((candidate.referenceRange || candidate.motion) && kind !== 'video') return { reason: 'EXPECTED_VIDEO_REFERENCE' } as const;
   if (relocate && kind !== 'fla') return { reason: 'UNSUPPORTED_SOURCE_KIND' } as const;
-  let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal) : selectedSourceVersion(before);
+  let sourceVersion = extension === 'xfl' ? await expandedXflVersion(source, signal, true) : selectedSourceVersion(before);
   if (extension === 'zip') {
     if (!candidate.archiveEntry || (!relocate && (!candidate.expectedSource || outerZipVersion(candidate.expectedSource) !== sourceVersion))) {
       return { reason: 'SOURCE_CHANGED' } as const;
@@ -664,8 +710,38 @@ export async function readLibrarySvg(ref: ArtworkFile, signal: AbortSignal) {
   return { svg, expectedSource };
 }
 
+// An explicit one-file request is the only library path that may open a
+// known cloud-only source. No decoder/import/adoption follows from this read.
+async function retrieveLibrarySource(candidate: Preview['candidates'][number], hashes: HashService, signal: AbortSignal,
+  mayPreview?: (source: string) => boolean) {
+  const file = await resolveLibraryFile(candidate, signal, mayPreview);
+  if (file.reason) return { ...candidate, status: 'unavailable', reason: file.reason };
+  const { source, before, availability } = file;
+  const sourceVersion = selectedSourceVersion(before);
+  if (candidate.expectedSource !== sourceVersion) return { ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' };
+  if (!identifyLibrarySource(source).kind) return { ...candidate, status: 'unavailable', reason: 'UNSUPPORTED_SOURCE_KIND' };
+  if (availability === 'unknown') return { ...candidate, status: 'unavailable', reason: 'SOURCE_AVAILABILITY_UNKNOWN' };
+  if (availability === 'cloud-only') {
+    if (mayPreview && !mayPreview(source)) return { ...candidate, status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
+    // Read (rather than invent a vendor-specific download task) only this
+    // exact regular file. The existing version-bound streaming hash checks
+    // before/after metadata and handle identity, without buffering the file.
+    await hashes.hashFile(source, signal, sourceVersion);
+    if (await queryWindowsFileAvailability(source, signal) !== 'local') {
+      return { ...candidate, status: 'unavailable', reason: 'CLOUD_SOURCE_PENDING' };
+    }
+  }
+  signal.throwIfAborted();
+  if (mayPreview && !mayPreview(source)) return { ...candidate, status: 'unavailable', reason: 'AGENT_PREVIEW_DISABLED' };
+  if (!await matchesSelectedSource(source, sourceVersion)) return { ...candidate, status: 'unavailable', reason: 'SOURCE_CHANGED' };
+  return { ...candidate, sourceVersion, status: 'retrieved' };
+}
+
 export function previewFailureMessage(reason: unknown) {
   switch (reason) {
+    case 'CLOUD_SOURCE_PENDING': return '素材仅在云端，需明确选择取回后再使用。';
+    case 'SOURCE_AVAILABILITY_UNKNOWN': return '无法确认素材已到本机，请在同步目录核对后重试。';
+    case 'SEQUENCE_FRAME_UNAVAILABLE': return '序列仍有未确认到本机的帧，请从图片库单独取回所需原件后再预览。';
     case 'SOURCE_BUSY': return '文件正忙，请等同步或保存结束后重试。';
     case 'SOURCE_MISSING': return '原路径已找不到素材，请确认同步或改名后重新搜索。';
     case 'SOURCE_CHANGED': return '素材版本已变化，请重新搜索并核对画面。';
@@ -729,6 +805,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   signal: AbortSignal, audioProbe?: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'writeAudioAudition'>>,
   flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader, mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+  if (command.mode === 'retrieve' && (command.candidates.length !== 1 || !command.candidates[0]?.expectedSource ||
+      Object.keys(command.candidates[0]).some(key => !['root', 'relativePath', 'expectedSource'].includes(key)))) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'Retrieve only one explicitly selected source.' };
+  }
   const checkedSources: string[] = [];
   const inspection = new MediaInspectionService();
   const hashes = new HashService();
@@ -739,6 +819,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
       const candidate: Preview['candidates'][number] = command.candidates[index]!;
       let resolvedSource = false;
       try {
+        if (command.mode === 'retrieve') return await retrieveLibrarySource(candidate, hashes, signal, mayPreview);
         const resolved = await resolveLibrarySource(candidate, command.mode === 'select', hashes, signal, mayPreview);
         if (resolved.reason) {
           return { ...candidate, status: 'unavailable', reason: resolved.reason };
@@ -764,8 +845,9 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             const page = spriteGridPage(candidate.relativePath, selectedVersion, width, height, sheet, candidate.sequence!);
             const sidecar = source.slice(0, -path.extname(source).length) + '.json';
             if (mayPreview && !mayPreview(sidecar)) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
-            const stat = await checkedFile(root, sidecar);
-            if (!stat) return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
+            const checked = await checkedFile(root, sidecar, signal);
+            if (!checked || checked.availability !== 'local') return candidate.sequence?.atlasAction ? { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } } : page;
+            const stat = checked.stat;
             // Read only the nominated PNG's same-stem, bounded JSON. It is data,
             // never a trusted path, command, or executable instruction.
             try {
@@ -786,9 +868,10 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
               return { ...page, atlas: { actions: [], issue: 'table-unavailable' as const } };
             }
           })() : await readSequencePage(source, candidate.relativePath, candidate.sequence, async file => {
-            const stat = await checkedFile(root, file);
-            if (!stat) throw Error('Frame changed.');
-            return selectedSourceVersion(stat);
+            if (mayPreview && !mayPreview(file)) throw Object.assign(Error('Preview disabled.'), { code: 'AGENT_PREVIEW_DISABLED' });
+            const checked = await checkedFile(root, file, signal);
+            if (!checked || checked.availability !== 'local') throw Object.assign(Error('Frame has not arrived locally.'), { code: 'SEQUENCE_FRAME_UNAVAILABLE' });
+            return selectedSourceVersion(checked.stat);
           }, signal);
           await assertSameSource();
           return { ...candidate, sourceVersion, status: 'ready', sequence, ...(sequence.frames.length && (!candidate.sequence.atlasAction || sequence.atlas?.selected) ? {
@@ -983,7 +1066,8 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           await delay(150, undefined, { signal });
           continue; // Resolve the same candidate again, including policy and version checks.
         }
-        const reason = busy ? 'SOURCE_BUSY' : !resolvedSource && code === 'ENOENT'
+        const reason = code === 'SEQUENCE_FRAME_UNAVAILABLE' || code === 'AGENT_PREVIEW_DISABLED' ? code :
+          error instanceof SelectedSourceChangedError ? 'SOURCE_CHANGED' : busy ? 'SOURCE_BUSY' : !resolvedSource && code === 'ENOENT'
           ? 'SOURCE_MISSING' : 'SOURCE_OR_PREVIEW_UNAVAILABLE';
         return { ...candidate, status: 'unavailable', reason };
       }
