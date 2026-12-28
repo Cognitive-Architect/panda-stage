@@ -40,6 +40,42 @@ async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof W
   return result.data;
 }
 
+function LinkCurrentWork({ editor, name, dirty, seriesChoices, busy, setBusy, onLinked, onError }: {
+  editor: WorkbenchPerformanceScope; name: string; dirty: boolean; seriesChoices: { seriesId: string }[];
+  busy: boolean; setBusy(value: boolean): void; onLinked(): void; onError(message: string): void;
+}) {
+  const [series, setSeries] = useState('');
+  const [order, setOrder] = useState('');
+  const [start, setStart] = useState('');
+  const [end, setEnd] = useState('');
+  const clock = (value: string) => !!value.trim() && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
+  const ready = !dirty && !busy && !!series.trim() && clock(order) && clock(start) && clock(end) && Number(start) < Number(end);
+  async function link() {
+    if (!ready) return;
+    setBusy(true); onError('');
+    try {
+      await send(editor, { name: 'series.continuity', action: 'link-episode', seriesId: series.trim(),
+        episode: { episodeId: editor.projectId, projectId: editor.projectId, projectRoot: editor.projectRoot,
+          label: name, productionOrder: Number(order), story: { start: Number(start), end: Number(end) } } });
+      onLinked();
+    } catch (error) { onError(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+  return <section aria-label="关联当前作品">
+    <p>当前工程尚未关联系列。关联后可选择同系列作品交接；不会自动共享表演。</p>
+    {dirty && <p>请先保存当前工程。</p>}
+    <div className="performance-note-row">
+      <label>系列<input value={series} maxLength={128} list="performance-series-choices" disabled={busy}
+        onChange={event => setSeries(event.target.value)} /></label>
+      <datalist id="performance-series-choices">{seriesChoices.map(row => <option key={row.seriesId} value={row.seriesId}/>)}</datalist>
+      <label>制作顺序<input type="number" min={0} step={1} value={order} disabled={busy} onChange={event => setOrder(event.target.value)}/></label>
+      <label>故事时间起<input type="number" min={0} step={1} value={start} disabled={busy} onChange={event => setStart(event.target.value)}/></label>
+      <label>故事时间止（不含）<input type="number" min={1} step={1} value={end} disabled={busy} onChange={event => setEnd(event.target.value)}/></label>
+      <Button disabled={!ready} onClick={() => void link()}>关联当前已保存作品</Button>
+    </div>
+  </section>;
+}
+
 function CloseoutSuggestions({ editor, seriesId, episodeId, disabled }: { editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; disabled: boolean }) {
   const [result, setResult] = useState<{ suggestions: { shotId: string; name: string; token: string }[]; retained: number; dismissed: number; otherVersion: number; omitted: number }>();
   const [recordedBy, setRecordedBy] = useState('');
@@ -237,6 +273,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [draftState, setDraftState] = useState<FeedbackDraftState>('clean');
   const [links, setLinks] = useState<Selection[]>();
+  const [seriesChoices, setSeriesChoices] = useState<{ seriesId: string }[]>([]);
+  const [contextRefresh, setContextRefresh] = useState(0);
   const [linkIndex, selectLink] = useState(0);
   const [eventId, selectEvent] = useState('');
   const [start, setStart] = useState('');
@@ -332,10 +370,12 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     let live = true;
     void send({ projectRoot, projectId, revision, openInstanceId },
       { name: 'series.continuity', action: 'performance-context', seriesId: 'local', projectId })
-      .then(data => { if (live) setLinks(data.links as Selection[]); },
-        error => { if (live) setIssue(String(error.message ?? error)); });
+      .then(data => { if (live) {
+        setLinks(data.links as Selection[]);
+        setSeriesChoices((data.seriesChoices ?? []) as { seriesId: string }[]);
+      } }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
-  }, [projectRoot, projectId, revision, openInstanceId]);
+  }, [projectRoot, projectId, revision, openInstanceId, contextRefresh]);
   useEffect(() => {
     if (!seriesId || !episodeId) return;
     let live = true;
@@ -537,7 +577,9 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     {issue && <p role="alert">{issue}</p>}
     <ProductionFeedbackComparison key={openInstanceId} projectId={projectId} instanceId={openInstanceId}
       onDraftState={setDraftState} />
-    {links?.length === 0 && <p>当前工程尚未关联系列。请先关联分集，再记录表演。</p>}
+    {links?.length === 0 && <LinkCurrentWork key={JSON.stringify([projectRoot, projectId, openInstanceId])}
+      editor={editorScope} name={snapshot.project.name} dirty={snapshot.dirty} seriesChoices={seriesChoices}
+      busy={busy} setBusy={setBusy} onLinked={() => { setLinks(undefined); setContextRefresh(value => value + 1); }} onError={setIssue}/>}
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setMotionRecipient(''); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}

@@ -363,7 +363,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
 });
 export const WorkbenchPerformanceCommandSchema = z.union([
   SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, SeriesAssemblyHandRepair,
-  projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
+  projectContext, link, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
   previewRemoval, clearPerformance, workbenchQuery, suggestCloseout, decideCloseout, rejectStyleSuggestion, decideStyleSuggestion, withdrawStyleDecision, inspectMethodEvidence, previewMethodEvidence, confirmMethodEvidence, searchPerformances, observePerformance, prepareFlashback, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({

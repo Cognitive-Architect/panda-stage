@@ -727,14 +727,24 @@ export function createDesktopAutomationSeries(options: {
       episode.projectId === scope.projectId && !!editorRoot && samePath(episode.projectRoot, editorRoot);
     if (command.action === 'performance-context') {
       if (workbench && command.projectId !== workbench.projectId) return reject('The requested project is not active.');
-      return ok({ links: store.series.flatMap(row => row.episodes
+      const links = store.series.flatMap(row => row.episodes
         .filter(episode => episode.projectId === command.projectId && (!workbench || belongs(episode, workbench)))
         .map(episode => ({ seriesId: row.id, episodeId: episode.episodeId, label: episode.label,
           ...(workbench && { handoffRecipients: row.episodes.filter(other => other.episodeId !== episode.episodeId)
-            .map(other => ({ episodeId: other.episodeId, label: other.label })) }) }))).slice(0, 24) });
+            .map(other => ({ episodeId: other.episodeId, label: other.label })) }) }))).slice(0, 24);
+      return ok({ links, ...(workbench && !links.length && { seriesChoices: store.series.slice(0, 24).map(row => ({ seriesId: row.id })) }) });
     }
     let series = store.series.find(item => item.id === command.seriesId);
-    if (workbench) {
+    if (workbench && command.action === 'link-episode') {
+      // The trusted director can register only this exact, freshly saved
+      // open project. Existing episode links remain managed by the formal
+      // continuity command; this entry cannot relocate or overwrite one.
+      if (editor?.dirty || workbench.episodeId !== undefined || !editorRoot ||
+          command.episode.projectId !== workbench.projectId || command.episode.projectRoot !== workbench.projectRoot ||
+          store.series.some(row => row.episodes.some(episode => belongs(episode, workbench)))) {
+        return reject('仅可关联当前已保存且尚未关联的作品。');
+      }
+    } else if (workbench) {
       const activeEpisode = series?.episodes.find(episode => episode.episodeId === workbench.episodeId && belongs(episode, workbench));
       if (!activeEpisode) {
         if (command.action === 'observe-performance')
@@ -782,13 +792,14 @@ export function createDesktopAutomationSeries(options: {
     }
     if (command.action === 'link-episode') {
       const verified = await verify(command.episode);
-      if (verified.status !== 'verified') return reject('Select an existing local project with the declared project ID.');
+      if (verified.status !== 'verified' || (workbench && (!editorRoot || !samePath(verified.root, editorRoot) ||
+          !matchedEditor(workbench) || matchedEditor(workbench)?.dirty))) return reject('Select an existing local project with the declared project ID.');
       if (!series) {
         series = { id: command.seriesId, episodes: [], bindings: [], facts: [], resources: [], voices: [] };
         store.series.push(series);
       }
       const prior = series.episodes.find(item => item.episodeId === command.episode.episodeId);
-      if (prior && prior.projectId !== command.episode.projectId) return reject('An episode keeps its original native project identity.');
+      if (prior && (workbench || prior.projectId !== command.episode.projectId)) return reject('An episode keeps its original native project identity.');
       if (series.episodes.some(item => item.episodeId !== command.episode.episodeId &&
         (item.projectId === command.episode.projectId || samePath(item.projectRoot, verified.root) ||
           item.productionOrder === command.episode.productionOrder))) {
@@ -796,7 +807,10 @@ export function createDesktopAutomationSeries(options: {
       }
       series.episodes = series.episodes.filter(item => item !== prior);
       series.episodes.push({ ...command.episode, projectRoot: verified.root });
-      await save(store, workbench);
+      await save(store, workbench, workbench ? () => {
+        const current = matchedEditor(workbench);
+        if (!current || current.dirty) throw Error('当前作品已切换或修改，请重新关联。');
+      } : undefined);
       return ok({ episodeId: command.episode.episodeId, projectId: command.episode.projectId });
     }
     if (!series) return reject('Link at least one episode before using its continuity.');

@@ -4552,7 +4552,7 @@ it('publishes only explicitly selected saved trial parts as pending version with
 
 it('imports only a verified handoff item through two isolated continuity stores, then reopens and edits a native action without changing its source', async () => {
   const phase = resourceImportPhaseTrace('isolated-handoff');
-  const { SeriesPerformanceHandoffPacketSchema } = await import('../../src/shared/desktop-automation-series-api');
+  const { SeriesPerformanceHandoffPacketSchema, WorkbenchPerformanceRequestSchema } = await import('../../src/shared/desktop-automation-series-api');
   const { ProjectResourceImportSelectionSchema } = await import('../../src/shared/project-resource-import-api');
   const original = await createSourceFixture(await makeTempDir('panda-handoff-original-'));
   const receiving = await createSourceFixture(await makeTempDir('panda-handoff-receiver-'));
@@ -4583,8 +4583,12 @@ it('imports only a verified handoff item through two isolated continuity stores,
   const senderData = await makeTempDir('panda-handoff-sender-data-'), receiverData = await makeTempDir('panda-handoff-receiver-data-');
   const sourceRoot = await realpath(original.sourceRoot);
   const sourceLive = { project: sourceProject, revision: 0, openInstanceId: 11, dirty: false };
+  const thirdRoot = await realpath(third.sourceRoot);
+  let activeSenderRoot = sourceRoot;
+  const senderSnapshots = new Map([[sourceRoot, sourceLive], [targetRoot, live],
+    [thirdRoot, { project: third.sourceProject, revision: 0, openInstanceId: 12, dirty: false }]]);
   const sender = createDesktopAutomationSeries({ userData: senderData, projectService: projects,
-    readLiveOpeningSnapshot: root => root === sourceRoot ? sourceLive : null });
+    readLiveOpeningSnapshot: root => root === activeSenderRoot ? senderSnapshots.get(root) ?? null : null });
   const receiverApp = () => createDesktopAutomationSeries({ userData: receiverData, projectService: projects,
     readLiveOpeningSnapshot: readLive, selectFlashback: (...args) => importer.selectSourceProject(...args) });
   const receiverSeries = receiverApp();
@@ -4611,7 +4615,47 @@ it('imports only a verified handoff item through two isolated continuity stores,
       expectedPerformanceHash: proof.performanceHash as string, approval: { director: '作者', scope: { kind: 'series' }, note: '脚跟先着地',
         performance: { ...range, usage: 'example', conditions: '稳走', reasonAuthor: '作者' } } });
   };
-  await register(sender, true); await register(receiverSeries, false);
+  // Each freshly saved work starts unlinked. Only its own live saved editor
+  // may add the binding; no pre-seeded episode records or foreign roots.
+  const director = async (root: string, command: DistributedOmitFlashback, episodeId?: string) => {
+    const snapshot = senderSnapshots.get(root)!;
+    const request = WorkbenchPerformanceRequestSchema.parse({
+      editor: { projectRoot: root, projectId: snapshot.project.id, openInstanceId: snapshot.openInstanceId,
+        revision: snapshot.revision, episodeId },
+      command: { name: 'series.continuity', seriesId: 'handoff', ...command },
+    });
+    return sender(request.command, request.editor);
+  };
+  for (const [id, root, order] of [['old', sourceRoot, 1], ['new', targetRoot, 2], ['third', thirdRoot, 3]] as const) {
+    activeSenderRoot = root;
+    const snapshot = senderSnapshots.get(root)!;
+    expect(await director(root, { action: 'performance-context', projectId: snapshot.project.id }))
+      .toMatchObject({ ok: true, data: { links: [] } });
+    const command = { action: 'link-episode' as const, episode: { episodeId: id, projectRoot: root, projectId: snapshot.project.id,
+      label: id, productionOrder: order, story: { start: order * 1000, end: order * 1000 + 500 } } };
+    expect(await director(root, { ...command, episode: { ...command.episode, projectRoot: root === sourceRoot ? targetRoot : sourceRoot } }))
+      .toMatchObject({ ok: false });
+    snapshot.dirty = true;
+    expect(await director(root, command)).toMatchObject({ ok: false });
+    snapshot.dirty = false;
+    expect(await director(root, command)).toMatchObject({ ok: true, data: { episodeId: id } });
+    expect(await director(root, command)).toMatchObject({ ok: false });
+    expect(await director(root, { action: 'bind-appearance', episodeId: id,
+      objectId: id === 'old' ? actor.id : id === 'new' ? receiver.id : third.characterId, identityId: 'actor', label: '角色' }, id))
+      .toMatchObject({ ok: true });
+  }
+  activeSenderRoot = sourceRoot;
+  expect(await director(sourceRoot, { action: 'performance-context', projectId: sourceProject.id }))
+    .toMatchObject({ ok: true, data: { links: [{ seriesId: 'handoff', episodeId: 'old',
+      handoffRecipients: [{ episodeId: 'new', label: 'new' }, { episodeId: 'third', label: 'third' }] }] } });
+  // Retain the original independent receiver store and broad-grant coverage.
+  await call(sender, { action: 'save-resource', resource: { id: 'stride', episodeId: 'old', resourceId: actionId, kind: 'character-action',
+    status: 'unused-candidate', recordedBy: '作者', suitability: '步态', selection: range } });
+  const originalProof = await call(sender, { action: 'review-performance', resourceRecordId: 'stride' });
+  await call(sender, { action: 'approve-resource', resourceRecordId: 'stride', expectedDefinitionHash: originalProof.definitionHash as string,
+    expectedPerformanceHash: originalProof.performanceHash as string, approval: { director: '作者', scope: { kind: 'series' }, note: '脚跟先着地',
+      performance: { ...range, usage: 'example', conditions: '稳走', reasonAuthor: '作者' } } });
+  await register(receiverSeries, false);
   const manifest = await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['stride'], shareMetadata: true });
   const packet = SeriesPerformanceHandoffPacketSchema.parse(manifest.packet);
   expect(JSON.stringify(packet)).not.toContain('脚跟先着地'); expect(JSON.stringify(packet)).not.toContain(original.sourceRoot);
@@ -4646,9 +4690,41 @@ it('imports only a verified handoff item through two isolated continuity stores,
   await workRecord(sender, true);
   expect(await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['private-stride'], shareMetadata: true }))
     .toMatchObject({ packet: null, blocked: ['private-stride'] });
-  const workManifest = await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old',
+  const sourceCommand = async (command: DistributedOmitFlashback) => {
+    const response = await director(sourceRoot, command, 'old');
+    if (!response.ok) throw Error(response.message);
+    return response.data;
+  };
+  const directorProof = await sourceCommand({ action: 'review-performance', resourceRecordId: 'private-stride' });
+  const grantTo = (episodeId: string) => sourceCommand({ action: 'approve-resource', resourceRecordId: 'private-stride',
+    expectedDefinitionHash: directorProof.definitionHash as string, expectedPerformanceHash: directorProof.performanceHash as string,
+    approval: { director: '私人姓名', scope: { kind: 'work-motion', episodeId }, note: '隐藏剧情秘密',
+      performance: { ...range, usage: 'example', conditions: '私人意见', reasonAuthor: '私人作者' } } });
+  await grantTo('new');
+  await sourceCommand({ action: 'withdraw-approval', resourceRecordId: 'private-stride',
+    approvalScope: { kind: 'work', episodeId: 'new' }, performanceUsage: 'example' });
+  const workManifest = await sourceCommand({ action: 'prepare-performance-handoff', episodeId: 'old',
     recipientEpisodeId: 'new', resourceRecordIds: ['private-stride'], shareMetadata: true });
   const workPacket = SeriesPerformanceHandoffPacketSchema.parse(workManifest.packet);
+  // Switch to a second explicitly chosen recipient. Revocation must affect
+  // the selected grant alone, with every preview scoped to its live editor.
+  await grantTo('third');
+  const thirdPacket = SeriesPerformanceHandoffPacketSchema.parse((await sourceCommand({
+    action: 'prepare-performance-handoff', episodeId: 'old', recipientEpisodeId: 'third',
+    resourceRecordIds: ['private-stride'], shareMetadata: true })).packet);
+  expect(thirdPacket.performances[0]!.recipientRef).not.toBe(workPacket.performances[0]!.recipientRef);
+  await sourceCommand({ action: 'withdraw-approval', resourceRecordId: 'private-stride',
+    approvalScope: { kind: 'work-motion', episodeId: 'third' }, performanceUsage: 'example' });
+  for (const [root, episodeId, packet, status] of [[targetRoot, 'new', workPacket, 'mapping-ready'],
+    [thirdRoot, 'third', thirdPacket, 'stale-or-not-approved']] as const) {
+    activeSenderRoot = root;
+    const preview = await director(root, { action: 'preview-performance-handoff', episodeId, packet }, episodeId);
+    expect(preview).toMatchObject({ ok: true, data: { rows: [{ status }] } });
+    expect(await director(root, { action: 'query', episodeId, resourceRecordId: 'private-stride', recommendResources: true }, episodeId))
+      .toMatchObject({ ok: true, data: { resources: [], recommendations: [expect.objectContaining({ resourceRecordId: 'stride' })] } });
+    for (const secret of ['私人姓名', '私人意见', '隐藏剧情秘密', original.sourceRoot]) expect(JSON.stringify(preview)).not.toContain(secret);
+  }
+  activeSenderRoot = sourceRoot;
   expect(workPacket.performances[0]!.recipientRef).toMatch(/^[0-9a-f]{64}$/);
   const workCheck = { action: 'preview-performance-handoff' as const, episodeId: 'new', packet: workPacket };
   expect(await call(receiverSeries, workCheck)).toMatchObject({ rows: [{ status: 'stale-or-not-approved' }] });

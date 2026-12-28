@@ -520,3 +520,71 @@ it('changes recommendation intent through the existing query and keeps an unavai
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('links each freshly saved work from the director dialog, then refreshes the registered scope', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const projectA = graphicFaceProject();
+  const projectB = { ...graphicFaceProject(), id: crypto.randomUUID(), name: '第二部作品' };
+  const projectRootA = '/first.pandastage', projectRootB = '/second.pandastage';
+  type Linked = Extract<DesktopSeriesCommand, { action: 'link-episode' }>;
+  const linked: Linked[] = [];
+  const bridge = vi.fn(async ({ command, editor }: {
+    command: DesktopSeriesCommand; editor: import('../../src/shared/desktop-automation-series-api').WorkbenchPerformanceScope
+  }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'link-episode') {
+      expect(command.episode.projectId).toBe(editor.projectId);
+      expect(command.episode.projectRoot).toBe(editor.projectRoot);
+      linked.push(command);
+      return { ok: true, data: { episodeId: command.episode.episodeId, projectId: editor.projectId } };
+    }
+    if (command.action === 'performance-context') return { ok: true, data: {
+      links: linked.filter(row => row.episode.projectId === command.projectId).map(row => ({
+        seriesId: row.seriesId, episodeId: row.episode.episodeId, label: row.episode.label,
+        handoffRecipients: linked.filter(other => other !== row).map(other => ({ episodeId: other.episode.episodeId, label: other.episode.label })),
+      })),
+      seriesChoices: linked.length ? [{ seriesId: linked[0]!.seriesId, nextProductionOrder: 2 }] : [],
+    } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [] } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const render = async (project: typeof projectA, projectRoot: string, openInstanceId: number, dirty = false) =>
+    act(async () => root.render(createElement(PerformanceNotesDialog, { key: openInstanceId, snapshot: { project, projectRoot, dirty, revision: 1 },
+      shotId: IDS.shot, openInstanceId, onClose: vi.fn() })));
+  const fill = (label: string, value: string) => act(async () => {
+    const field = [...host.querySelectorAll('label')].find(row => row.firstChild?.textContent === label)?.querySelector('input');
+    expect(field).toBeDefined();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const link = () => [...host.querySelectorAll('button')].find(button => button.textContent === '关联当前已保存作品')!;
+  try {
+    await render(projectA, projectRootA, 1, true);
+    expect(link().disabled).toBe(true);
+    await render(projectA, projectRootA, 1);
+    await fill('系列', '跨作交接');
+    await fill('制作顺序', '1');
+    await fill('故事时间起', '0');
+    await fill('故事时间止（不含）', '100');
+    expect(link().disabled).toBe(false);
+    await act(async () => link().click());
+    expect(linked).toHaveLength(1);
+    expect(linked[0]).toMatchObject({ seriesId: '跨作交接', episode: { projectId: projectA.id, projectRoot: projectRootA, productionOrder: 1, story: { start: 0, end: 100 } } });
+    expect(link()).toBeUndefined();
+    await render(projectB, projectRootB, 2);
+    await fill('系列', '跨作交接');
+    await fill('制作顺序', '2');
+    await fill('故事时间起', '100');
+    await fill('故事时间止（不含）', '200');
+    await act(async () => link().click());
+    expect(linked).toHaveLength(2);
+    expect(linked[1]).toMatchObject({ seriesId: '跨作交接', episode: { projectId: projectB.id, projectRoot: projectRootB, productionOrder: 2 } });
+    expect(linked[1]!.episode.episodeId).not.toBe(linked[0]!.episode.episodeId);
+    await render(projectA, projectRootA, 3);
+    expect(link()).toBeUndefined();
+    expect(host.textContent).toContain('跨设备表演交接清单');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
