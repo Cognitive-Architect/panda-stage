@@ -223,6 +223,8 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
         <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('choose-knowledge')}>选择知识位置</Button>
         {cache.knowledgePending && <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('cancel-knowledge')}>取消知识搬迁</Button>}
       </div>
+      {cache.knowledgeQueueInitializationAvailable && <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('initialize-knowledge-queue')}>确认首次使用精查</Button>}
+      {cache.knowledgeQueueRecoveryAvailable && <Button variant="secondary" disabled={busy} onClick={() => void cacheOperation('recover-knowledge-queue')}>确认找回原精查队列</Button>}
       {cache.knowledgePending && !cache.knowledgeFailure && <div role="status">待搬迁：{cache.knowledgePending}（重启时复制，保留原件）</div>}
       {cache.knowledgeUnavailable && <div role="alert">{cache.knowledgeFailure ?? '当前知识位置不可用；不会切换到旧副本。'}{cache.knowledgeResidual && <div>未完成副本：{cache.knowledgeResidual}</div>}</div>}
       {cache.resultDirectory && <>

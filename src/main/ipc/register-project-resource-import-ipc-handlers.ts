@@ -33,6 +33,8 @@ export interface ProjectResourceImportIpcHandlerDependencies {
     storage: Awaited<ReturnType<typeof import('../services/arsenal-storage').createArsenalStorage>>;
     chooseDirectory(window: BrowserWindow, kind?: 'knowledge' | 'results'): Promise<string | null>;
     confirmClear(window: BrowserWindow): Promise<boolean>;
+    confirmInitializeKnowledgeQueue?(window: BrowserWindow): Promise<boolean>;
+    confirmRecoverKnowledgeQueue?(window: BrowserWindow): Promise<boolean>;
   };
   resourceLibrary?: ResourceLibraryAccess & { chooseDirectory(window: BrowserWindow): Promise<string | null> };
   selectSourceProjectDirectory: (
@@ -128,7 +130,17 @@ export function registerProjectResourceImportIpcHandlers(
           if (action === 'clear' && (!await cache.confirmClear(window) || current !== chosen))
             return contract.response.parse({ status: 'cancelled' });
           if (action === 'status') await cache.storage.resources.refresh(true);
-          if (kind) await cache.storage.changeDurable(kind, current.directory, directory);
+          if (action === 'initialize-knowledge-queue') {
+            if (!cache.storage.status(current.directory).knowledgeQueueInitializationAvailable ||
+                !await cache.confirmInitializeKnowledgeQueue?.(window) || current !== chosen)
+              return contract.response.parse({ status: 'cancelled' });
+            await cache.storage.initializeKnowledgeQueue();
+          } else if (action === 'recover-knowledge-queue') {
+            if (!cache.storage.status(current.directory).knowledgeQueueRecoveryAvailable ||
+                !await cache.confirmRecoverKnowledgeQueue?.(window) || current !== chosen)
+              return contract.response.parse({ status: 'cancelled' });
+            await cache.storage.recoverKnowledgeQueue();
+          } else if (kind) await cache.storage.changeDurable(kind, current.directory, directory);
           else if (action !== 'status') await cache.storage.change({ directory, cacheMiB: request.budgetMiB, visualWorkload: request.visualWorkload, visualDevicePreference: request.visualDevicePreference,
             clear: action === 'clear', cancelClear: action === 'cancel-clear' });
           const status = cache.storage.status(current.directory);

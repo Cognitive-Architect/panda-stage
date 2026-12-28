@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { permissionRecords, type KnowledgeGuard, type StoreProof } from '../services/arsenal-knowledge-witness';
 import { ActorTrialRecordSchema, ArsenalCardSchema, ArsenalMaterialActionSchema, shelfApproval, type ArsenalCard, type ArsenalFilter, type ArsenalShelfAction, type FlaLibraryResult, type ArsenalRelatedScope } from '../../shared/fla-library-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource, type SymbolSource, type LibrarySourceEvidence } from './desktop-automation-library';
@@ -24,6 +25,12 @@ export { actorKey, ShelfNotice };
 type Selector = ReturnType<typeof createDesktopFlaInspectionJobs>['shelfSelection'];
 type Response = Extract<FlaLibraryResult, { kind: 'shelf' | 'collections' | 'thumbnail' | 'material-links' | 'material-description' | 'material-author' | 'material-author-recorded' | 'material-related' | 'material-related-target' | 'material-related-recorded' | 'material-dossier' | 'material-dossier-recorded' | 'actor-trials' | 'actor-work' }>;
 export type ArsenalShelf = ReturnType<typeof createArsenalShelf>;
+export function storeOwner(db: DatabaseSync): string {
+  const owner = db.prepare('SELECT owner FROM arsenal_store_identity WHERE singleton=1').get()?.owner;
+  if (typeof owner !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(owner))
+    throw Error('本机知识资料归属凭证无效。');
+  return owner;
+}
 
 
 function approvalChange(current: ArsenalCard, source: ArsenalCard['source'], approved?: boolean) {
@@ -51,16 +58,16 @@ async function reduce(pngBase64: string) {
 // Unlike the search indexes these records are user choices. Keep them in a
 // separate, durable database. No directory is created alongside source files.
 export function createArsenalShelf(userData: string, thumbnail = reduce,
-  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier, assertDirectory: () => void = () => undefined) {
+  relatedUse?: (scope: ArsenalRelatedScope, sourceDigest: string, targetDigest: string) => Promise<ArsenalRelatedUseProof | undefined>, verifyProject?: ArsenalProjectVerifier, assertDirectory: KnowledgeGuard = () => undefined) {
   let handle: DatabaseSync | undefined;
   // Capture the actual SQLite file after initialization. Directory/marker
   // ownership alone cannot authorize a detached or replaced native handle.
-  let handleFileIdentity: string | undefined;
+  let handleFileIdentity: string | undefined, permissionFileVersion: string | undefined, handleStoreOwner: string | undefined;
   const databaseFile = path.join(userData, 'arsenal-choices-v1.sqlite');
   const databaseWitness = () => {
     const info = lstatSync(databaseFile, { bigint: true, throwIfNoEntry: false });
     if (!info?.isFile() || info.nlink !== 1n || info.size < 100n) throw Error('本机知识资料不完整。');
-    return { identity: [info.dev, info.ino, info.birthtimeNs].join(':'), size: info.size };
+    return { identity: [info.dev, info.ino, info.birthtimeNs].join(':'), size: info.size, version: [info.size, info.mtimeNs, info.ctimeNs].join(':') };
   };
   // The existing single-step shelf Undo needs only a short-lived Main-owned
   // receipt of the exact peer labels. Never accept caller-supplied old labels.
@@ -82,9 +89,21 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
   type ActorChange = { target: string; identity: string; before: (string | null)[]; after: string };
   const actorUndo = new Map<string, { root: string; groups: ActorChange[] }>();
 
-  function database() {
+  function database(expectedOwner?: string) {
     assertDirectory();
-    if (handle) return handle;
+    if (handle) {
+      if (expectedOwner && storeOwner(handle) !== expectedOwner) throw Error('本机知识资料归属不符。');
+      if (assertDirectory.verifyPermissions) {
+        const current = databaseWitness();
+        if (current.identity !== handleFileIdentity) throw Error('本机知识资料归属不符。');
+        if (permissionFileVersion !== current.version) {
+          if (storeOwner(handle) !== handleStoreOwner) throw Error('本机知识资料归属不符。');
+          assertDirectory.verifyPermissions(handle);
+          permissionFileVersion = current.version;
+        }
+      }
+      return handle;
+    }
     const file = path.join(userData, 'arsenal-choices-v1.sqlite');
     const stat = lstatSync(file, { throwIfNoEntry: false });
     const sqlite = process.getBuiltinModule('node:sqlite');
@@ -92,6 +111,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const db = new sqlite.DatabaseSync(file);
     try {
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;');
+      if (expectedOwner && storeOwner(db) !== expectedOwner) throw Error('本机知识资料归属不符。');
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arsenal_store_identity'").get()) {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          db.exec('CREATE TABLE arsenal_store_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL) STRICT;');
+          db.prepare('INSERT INTO arsenal_store_identity(singleton,owner) VALUES(1,?)').run(randomUUID());
+          db.exec('COMMIT;');
+        } catch (error) { db.exec('ROLLBACK;'); throw error; }
+      }
+      const owner = storeOwner(db);
       // Keep full commit durability for director choices. A local WAL avoids
       // creating and deleting a rollback journal for each retained frame.
       if (!file.startsWith('\\\\')) {
@@ -162,7 +191,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       // shelf with thousands of cards. Browsing still works without the index.
       try { db.exec(`CREATE INDEX IF NOT EXISTS choices_actor ON choices(root, ${symbolExpression}, json_type(card,'$.actor')); CREATE INDEX IF NOT EXISTS choices_actor_source ON choices(root, ${actorTargetExpression}, ${actorIdentity});`); }
       catch { /* Fall back to scanning existing records. */ }
-      handleFileIdentity = databaseWitness().identity;
+      const fileWitness = databaseWitness();
+      handleFileIdentity = fileWitness.identity;
+      permissionFileVersion = fileWitness.version;
+      handleStoreOwner = owner;
+      assertDirectory.verifyPermissions?.(db);
       handle = db;
       return db;
     } catch (e) { db.close(); throw e; }
@@ -172,7 +205,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     assertDirectory();
     return !!handle || !!lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false });
   };
-  const access = createAgentAccess(database, hasStore);
+  const access = createAgentAccess(database, hasStore, assertDirectory);
   // Local director settings stay outside portable cards and backups. Roots are
   // canonical; a nested directory cannot grant access denied by its parent.
   function previewBlocks() {
@@ -180,7 +213,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     return database().prepare('SELECT root FROM agent_preview_blocks').all().map(row => String(row.root));
   }
   function previewAccess(file: string) {
+    assertDirectory.assertPermission?.(file);
     const blocked = previewBlocks();
+    assertDirectory.assertPermission?.(file);
     if (blocked.some(root => isLibraryDescendant(root, file))) return 'inherited' as const;
     return blocked.some(root => !path.relative(root, file)) ? 'blocked' as const : 'allowed' as const;
   }
@@ -192,16 +227,18 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     const root = await openLibraryRoot(directory);
     if (previewAccess(root) === 'inherited') throw new ShelfNotice('请在上级素材目录调整助手预览。');
     const db = database();
-    db.prepare(allowed ? 'DELETE FROM agent_preview_blocks WHERE root=?'
-      : 'INSERT OR IGNORE INTO agent_preview_blocks(root) VALUES(?)').run(root);
+    access.mutatePermissions(db, [root], () => db.prepare(allowed ? 'DELETE FROM agent_preview_blocks WHERE root=?'
+      : 'INSERT OR IGNORE INTO agent_preview_blocks(root) VALUES(?)').run(root));
     return previewAccess(root);
   }
   function mayPreviewPath(input: string, includeDescendants = false, lexicalOnly = false) {
     try {
+      assertDirectory.assertPermission?.(path.resolve(input), includeDescendants);
       const blocks = previewBlocks();
-      if (!blocks.length) return true;
       let file = path.resolve(input);
       if (!lexicalOnly) try { file = realpathSync.native(file); } catch { /* Check the stored path when offline. */ }
+      assertDirectory.assertPermission?.(file, includeDescendants);
+      if (!blocks.length) return true;
       return !blocks.some(root => !path.relative(root, file) || isLibraryDescendant(root, file)
         || (includeDescendants && isLibraryDescendant(file, root)));
     } catch { return false; }
@@ -682,7 +719,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
           throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
       } : undefined, assertStore);
   };
-  return { ...access, openDatabase: () => { database(); }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, openDatabase: (expectedOwner?: string, additionalRoots: string[] = []): StoreProof => { const db = database(expectedOwner); return { owner: storeOwner(db), permissions: permissionRecords(db, additionalRoots) }; }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>

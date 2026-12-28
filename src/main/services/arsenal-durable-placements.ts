@@ -1,15 +1,21 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, open, realpath, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { BigIntStats } from 'node:fs';
 import { z } from 'zod';
+import { createKnowledgeWitness, permissionRecords, witnessDigest, type StoreProof } from './arsenal-knowledge-witness';
+import { legacyInspectionQueueOwner } from './arsenal-queue-identity';
+import { writeDurableJsonFile } from './fla-commit-primitives';
 import { queryWindowsFileAvailability } from './windows-volume';
 
 const Place = z.strictObject({ directory: z.string().min(1).max(32767), identity: z.string().regex(/^\d+:\d+$/), owner: z.uuid().optional() });
 const Owned = Place.extend({ owner: z.uuid() });
+const QueueOwner = z.strictObject({ owner: z.uuid(), legacyDigest: z.hash('sha256').optional() });
+const KnowledgeWitness = z.strictObject({ database: z.string().optional(), databaseOwner: z.uuid().optional(), receiptOwner: z.uuid().optional(), queue: QueueOwner.optional() });
 const Move = z.strictObject({ active: Owned.optional(), pending: Place.optional(), from: Place.optional(),
-  attempt: Owned.optional(), failure: z.string().max(256).optional() });
+  attempt: Owned.optional(), failure: z.string().max(256).optional(), knowledgeWitness: KnowledgeWitness.optional() });
 export const ArsenalDurablePlacements = z.strictObject({
   knowledge: Move.optional(),
   results: z.array(z.strictObject({ source: z.string().min(1).max(32767), sourceIdentity: z.string(), placement: Move })).max(1000),
@@ -18,11 +24,54 @@ type Places = z.infer<typeof ArsenalDurablePlacements>;
 type Place = z.infer<typeof Place>;
 type Owned = z.infer<typeof Owned>;
 type Move = z.infer<typeof Move>;
+type KnowledgeWitness = z.infer<typeof KnowledgeWitness>;
+type QueueOwner = z.infer<typeof QueueOwner>;
 const marker = '.panda-arsenal-data.json';
 const knowledgeDatabase = 'arsenal-choices-v1.sqlite';
 const knowledgeQueue = 'arsenal-inspection-queue-v1.json';
 const knowledgeJournals = ['-journal', '-wal', '-shm'].map(suffix => knowledgeDatabase + suffix);
 const knowledgeLeaves = [knowledgeDatabase, knowledgeQueue, ...knowledgeJournals];
+const queueMaxBytes = 2 * 1024 * 1024;
+const queueEnvelope = z.looseObject({ version: z.literal(1), batches: z.array(z.unknown()).max(16), owner: z.uuid().optional() });
+function queueDigest(bytes: Buffer) { return createHash('sha256').update(bytes).digest('hex'); }
+function parseQueueEnvelope(bytes: Buffer) {
+  if (bytes.length > queueMaxBytes) throw Error('本机知识队列过大，请找回原资料。');
+  return queueEnvelope.parse(JSON.parse(bytes.toString('utf8')));
+}
+function verifyQueueOwner(bytes: Buffer, expected: QueueOwner) {
+  const queue = parseQueueEnvelope(bytes);
+  if (queue.owner !== expected.owner && (queue.owner || !expected.legacyDigest || queueDigest(bytes) !== expected.legacyDigest))
+    throw Error('知识位置中的 ' + knowledgeQueue + ' 归属不符，请找回原队列后重启。');
+  return queue;
+}
+function databaseIdentity(file: string) {
+  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isFile() || info.nlink !== 1n) throw Error('知识位置中的 ' + knowledgeDatabase + ' 归属不符。');
+  return [info.dev, info.ino, info.birthtimeNs].join(':');
+}
+function verifyDatabaseIdentity(directory: string, expected?: string) {
+  if (expected && databaseIdentity(path.join(directory, knowledgeDatabase)) !== expected)
+    throw Error('知识位置中的 ' + knowledgeDatabase + ' 归属不符，请找回原资料后重启。');
+}
+async function readQueueOwner(file: string, check: () => void, expected?: QueueOwner, verifyDigest?: (bytes: Buffer) => void) {
+  const directory = place(path.dirname(file));
+  const verify = await inspectMovedKnowledge(directory, check, [knowledgeQueue]);
+  requireKnowledgeLeaf(directory, knowledgeQueue);
+  if (lstatSync(file, { bigint: true }).size > BigInt(queueMaxBytes)) throw Error('本机知识队列过大。');
+  const bytes = await readFile(file);
+  verify();
+  const queue = expected ? verifyQueueOwner(bytes, expected) : parseQueueEnvelope(bytes);
+  verifyDigest?.(bytes);
+  return { owner: queue.owner ?? expected?.owner ?? legacyInspectionQueueOwner(bytes), ...(!queue.owner && { legacyDigest: queueDigest(bytes) }) };
+}
+async function createEmptyQueue(directory: string, owner: string, check: () => void) {
+  const file = path.join(directory, knowledgeQueue);
+  await writeDurableJsonFile({ version: 1, batches: [], owner }, { targetPath: file,
+    temporaryPath: file + '.' + randomUUID() + '.tmp', maxBytes: queueMaxBytes, label: 'Library inspection queue',
+    replaceExisting: false, beforeWrite: check, afterSync: check, beforePublish: check });
+}
+
 type CopyGuard = { prepare(): Promise<void>; verify(): void };
 async function requireLocal(file: string) {
   if (await queryWindowsFileAvailability(file) !== 'local') throw Error('待迁资料尚未确认到件。');
@@ -185,75 +234,33 @@ async function copyResults(source: string, target: string, check: () => void) {
   return { prepare: async () => { for (const probe of availabilityChecks) await probe(); },
     verify: () => { check(); for (const verify of witnesses) verify(); } };
 }
-async function copyKnowledge(source: string, target: string, check: () => void, previouslyMoved: boolean) {
-  // A live SQLite writer or unrecovered transaction must not fork knowledge.
-  // At a normal restart the existing shelf has closed/checkpointed its WAL.
-  const files = [knowledgeDatabase, knowledgeQueue];
+async function copyKnowledge(source: string, target: string, check: () => void, expected: KnowledgeWitness,
+  verifyOwner: (directory: Place, check: () => void, required?: string) => Promise<unknown>,
+  verifyQueue: (bytes: Buffer) => void) {
+  // A migration starts only after the original owner has closed/checkpointed.
   const journals = knowledgeJournals.map(name => path.join(source, name));
   const assertNoJournal = () => {
     if (journals.some(file => lstatSync(file, { throwIfNoEntry: false })))
       throw Error('选集仍有未结算的写入。请先正常退出，再重启迁移。');
   };
   assertNoJournal();
-  const witnesses: Array<{ file: string; version?: string }> = [];
-  const proofs: CopyGuard[] = [];
-  for (const name of files) {
-    const file = path.join(source, name);
-    if (!lstatSync(file, { throwIfNoEntry: false })) {
-      // Only the original profile may have never used this owner. Publish an
-      // explicit empty leaf in that case; a moved owner must never silently
-      // turn missing receipts or permissions into a new database/queue.
-      if (previouslyMoved) throw missingKnowledgeLeaf(name);
-      witnesses.push({ file });
-      const destination = path.join(target, name);
-      check();
-      const output = await open(destination, 'wx', 0o600);
-      let version: string;
-      try {
-        if (name === knowledgeQueue) await output.writeFile('{"version":1,"batches":[]}');
-        check(); await output.sync();
-        version = statVersion(await output.stat({ bigint: true }));
-      } finally { await output.close(); }
-      if (name === knowledgeDatabase) {
-        // Initialize through the same native shelf schema before publishing a
-        // genuinely new moved owner. A later zero-byte leaf is then always
-        // suspicious, never an intentional empty permission database.
-        const { createArsenalShelf } = await import('../ipc/arsenal-shelf');
-        await requireLocal(destination);
-        check();
-        if (fileVersion(destination) !== version) throw Error('初始知识资料已变化。');
-        const shelf = createArsenalShelf(target, undefined, undefined, undefined, check);
-        try { shelf.openDatabase(); } finally { shelf.close(); }
-        requireKnowledgeLeaf(place(target), knowledgeDatabase);
-        if (knowledgeJournals.some(journal => lstatSync(path.join(target, journal), { throwIfNoEntry: false })))
-          throw Error('初始知识资料仍有未结算的写入。');
-        const initialized = fileVersion(destination);
-        if (!initialized) throw missingKnowledgeLeaf(name);
-        version = initialized;
-      }
-      const verify = () => {
-        check();
-        if (fileVersion(destination, false) !== version || name === knowledgeDatabase &&
-            knowledgeJournals.some(journal => lstatSync(path.join(target, journal), { throwIfNoEntry: false }))) throw Error('初始知识资料已变化。');
-      };
-      verify();
-      proofs.push({ prepare: async () => { await requireLocal(destination); }, verify });
-      continue;
-    }
-    await requireLocal(file);
-    requireKnowledgeLeaf(place(source), name);
-    const version = fileVersion(file);
-    if (!version) throw Error('待迁知识已变化。');
-    witnesses.push({ file, version });
-    proofs.push(await copyRegular(file, path.join(target, name), check));
-  }
-  return { prepare: async () => { for (const proof of proofs) await proof.prepare(); }, verify: () => {
-    check(); assertNoJournal();
-    for (const proof of proofs) proof.verify();
-    for (const { file, version } of witnesses) {
-      if (version ? fileVersion(file, false) !== version : !!lstatSync(file, { throwIfNoEntry: false })) throw Error('知识在复制期间改变。');
-    }
-  } };
+  verifyDatabaseIdentity(source, expected.database);
+  if (!expected.database || !expected.queue) throw Error('原知识资料归属待核对。');
+  const db = path.join(source, knowledgeDatabase), queue = path.join(source, knowledgeQueue);
+  for (const name of [knowledgeDatabase, knowledgeQueue]) requireKnowledgeLeaf(place(source), name);
+  await readQueueOwner(queue, check, expected.queue, verifyQueue);
+  await requireLocal(db);
+  const dbProof = await copyRegular(db, path.join(target, knowledgeDatabase), check);
+  // The copied native database must still belong to the original owner;
+  // an in-place overwrite could preserve its filesystem identity.
+  if (expected.receiptOwner) await verifyOwner(place(target), check, expected.databaseOwner);
+  dbProof.verify();
+  const queueProof = await copyRegular(queue, path.join(target, knowledgeQueue), check);
+  const checkedQueue = await readQueueOwner(path.join(target, knowledgeQueue), check, expected.queue, verifyQueue);
+  queueProof.verify();
+  const witness = { ...expected, database: databaseIdentity(path.join(target, knowledgeDatabase))!, queue: checkedQueue };
+  return { witness, prepare: async () => { await dbProof.prepare(); await queueProof.prepare(); },
+    verify: () => { check(); assertNoJournal(); dbProof.verify(); queueProof.verify(); } };
 }
 
 /** Moving the store permits it to live in a sync folder. SQLite may read the
@@ -325,6 +332,14 @@ export async function bindReadOnlyArsenalResultDirectory(saved: Places | undefin
 export async function openArsenalDurablePlacements(profile: string, saved: Places | undefined,
   persist: (next: Places, guard?: CopyGuard) => Promise<void>, configReadable = true, assertCurrent: () => void = () => undefined) {
   let state: Places = saved ?? { results: [] };
+  const profilePlace = place(profile);
+  const evidence = createKnowledgeWitness(profile, () => { assertCurrent(); assertPlaceMetadata(profilePlace); });
+  let evidenceFailure: string | undefined;
+  if (configReadable) try {
+    // An interrupted first witness publication can precede the settings
+    // pointer. Retain and verify that original-profile witness, never reset it.
+    evidence.bind(saved?.knowledge?.knowledgeWitness?.receiptOwner);
+  } catch (error) { evidenceFailure = error instanceof Error ? error.message : '知识归属凭证不可用。'; }
   // A failed settings write cannot make a staged copy authoritative. Keep the
   // current process's receipt separately so a full profile disk remains visible.
   const transientFailures = new Map<string, Move>();
@@ -391,11 +406,16 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
         assertCurrent(); assertPlace(from); assertPlace(pending); assertPlace(target);
         if (stored) assertPlace({ directory: stored.source, identity: stored.sourceIdentity });
       };
-      const guard = kind === 'knowledge' ? await copyKnowledge(from.directory, target.directory, check, !!from.owner)
+      if (kind === 'knowledge' && evidenceFailure) throw Error(evidenceFailure);
+      const guard: CopyGuard & { witness?: KnowledgeWitness } = kind === 'knowledge' ? await copyKnowledge(from.directory, target.directory, check, migration.knowledgeWitness ?? {}, async (directory, verify, required) => {
+        const proof = await readDatabaseOwner(directory, verify, required);
+        if (proof) evidence.verifyPermissions(proof.permissions);
+        if (evidence.mismatch()) throw Error('迁库授权记录不符。');
+      }, evidence.verifyQueue)
         : await copyResults(from.directory, target.directory, check);
       await syncDirectory(target.directory);
       await syncDirectory(pending.directory);
-      await save(replace(kind, source, { active: target }), {
+      await save(replace(kind, source, { active: target, ...(guard.witness && { knowledgeWitness: guard.witness }) }), {
         prepare: async () => {
           await guard.prepare();
           await verifyLocalMarker(from);
@@ -420,16 +440,21 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
   const knowledgeDirectory = state.knowledge?.active?.directory ?? profile;
   // Capture the active identity for the lifetime of its native owners.
   const knowledgePlace = state.knowledge?.active ?? place(profile);
-  let knowledgeDataFailure: string | undefined, queueDataFailure: string | undefined;
+  let knowledgeDataFailure: string | undefined = evidenceFailure, queueDataFailure: string | undefined, queueInitializationAvailable = false, queueRecoveryAvailable = false;
+  let queueRecoveryCandidateVersion: string | undefined;
+  const knowledgeWitness = () => state.knowledge?.knowledgeWitness;
   function checkKnowledgeLeaves(scope?: 'queue' | 'queue-missing') {
-    if (!state.knowledge?.active) return;
-    try { requireKnowledgeLeaf(knowledgePlace, knowledgeDatabase); }
-    catch (error) {
+    if (!state.knowledge?.active && !state.knowledge?.pending && !knowledgeWitness() && !evidence.owner()) return;
+    try {
+      requireKnowledgeLeaf(knowledgePlace, knowledgeDatabase);
+      verifyDatabaseIdentity(knowledgePlace.directory, knowledgeWitness()?.database);
+    } catch (error) {
       knowledgeDataFailure = error instanceof Error ? error.message.slice(0, 256) : '本机知识资料无法核对，请核对后重启。';
       throw error;
     }
     if (scope === 'queue' || scope === 'queue-missing') {
       if (scope === 'queue-missing') queueDataFailure = missingKnowledgeLeaf(knowledgeQueue).message;
+      evidence.assertQueue();
       if (queueDataFailure) throw Error(queueDataFailure);
       try { requireKnowledgeLeaf(knowledgePlace, knowledgeQueue); }
       catch (error) {
@@ -438,62 +463,205 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
       }
     }
   }
-  if (configReadable && state.knowledge?.active) {
+  const checkKnowledgePlace = () => { assertCurrent(); assertPlace(knowledgePlace); };
+  let openKnowledgeOwner: ((expectedOwner?: string, additionalRoots?: string[]) => StoreProof) | undefined;
+  async function readDatabaseOwner(directory: Place, check: () => void, required?: string) {
+    const file = path.join(directory.directory, knowledgeDatabase);
+    const verify = await inspectMovedKnowledge(directory, check, [knowledgeDatabase, ...knowledgeJournals]);
+    const { storeOwner } = await import('../ipc/arsenal-shelf');
+    verify();
+    const sqlite = process.getBuiltinModule('node:sqlite');
+    if (!sqlite) throw Error('本机知识资料暂不可用。');
+    let db: import('node:sqlite').DatabaseSync | undefined;
     try {
+      // With no journals the immutable URI performs a read-only lookup
+      // without manufacturing SQLite WAL/SHM files that would block the move.
+      // Otherwise SQLite must see the existing journals to recover the owner.
+      const hasJournal = knowledgeJournals.some(name => lstatSync(path.join(directory.directory, name), { throwIfNoEntry: false }));
+      const uri = pathToFileURL(file);
+      uri.searchParams.set('immutable', '1');
+      db = new sqlite.DatabaseSync(hasJournal ? file : uri.href, { readOnly: true });
+      let owner: string | undefined;
+      try { owner = storeOwner(db); } catch (error) { if (required) throw error; }
+      if (required && owner !== required) throw Error('本机知识资料归属不符。');
+      return { owner, permissions: permissionRecords(db, evidence.roots()) };
+    } catch (error) {
+      if (required) throw Error('知识位置中的 ' + knowledgeDatabase + ' 归属不符，请找回原资料。', { cause: error });
+      // Older SQLite files or a failed legacy DB have no owner yet. The
+      // formal shelf alone creates its owner at the first successful bind.
+      return undefined;
+    } finally { db?.close(); }
+  }
+
+  // Existing moved stores predate these leaf witnesses. Bind the extant local
+  // database independently. A missing legacy queue has unknown history: only
+  // the director can explicitly initialize it (never a repeated submit).
+  if (configReadable && (state.knowledge?.active || state.knowledge?.pending || knowledgeWitness() || evidence.owner())) {
+    let witness = knowledgeWitness() ?? {};
+    if (evidence.owner() && !witness.receiptOwner) witness = { ...witness, receiptOwner: evidence.owner() };
+    let permissionProof: StoreProof | undefined, observedQueueDigest: string | undefined;
+    try {
+      if (knowledgeDataFailure) throw Error(knowledgeDataFailure);
       checkKnowledgeLeaves();
-      // A missing inspection receipt does not invalidate the still-intact
-      // permission owner; it only pauses the queue until its original returns.
-      await inspectMovedKnowledge(knowledgePlace, () => { assertCurrent(); assertPlace(knowledgePlace); }, [knowledgeDatabase, ...knowledgeJournals]);
+      await inspectMovedKnowledge(knowledgePlace, checkKnowledgePlace, [knowledgeDatabase, ...knowledgeJournals]);
+      if (witness.databaseOwner || evidence.databaseOwner() || !witness.receiptOwner || evidence.roots().length) {
+        permissionProof = await readDatabaseOwner(knowledgePlace, checkKnowledgePlace, witness.databaseOwner ?? evidence.databaseOwner());
+        if (permissionProof) {
+          evidence.verifyPermissions(permissionProof.permissions);
+          if (permissionProof.owner && !witness.databaseOwner) witness = { ...witness, databaseOwner: permissionProof.owner };
+        }
+      }
+      if (!witness.database) witness = { ...witness, database: databaseIdentity(path.join(knowledgeDirectory, knowledgeDatabase))! };
     } catch (error) {
       knowledgeDataFailure = error instanceof Error ? error.message.slice(0, 256) : '本机知识资料无法核对，请核对后重启。';
     }
     if (!knowledgeDataFailure) try {
-      checkKnowledgeLeaves('queue');
-      await inspectMovedKnowledge(knowledgePlace, () => { assertCurrent(); assertPlace(knowledgePlace); }, [knowledgeQueue]);
+      const file = path.join(knowledgeDirectory, knowledgeQueue);
+      if (!witness.queue && !evidence.hasQueueProof() && (state.knowledge?.active || state.knowledge?.pending || knowledgeWitness() || evidence.owner())) {
+        if (!lstatSync(file, { throwIfNoEntry: false })) {
+          queueInitializationAvailable = true;
+          throw Error('旧版知识队列未找到：如曾提交精查，请找回原队列后重启；确认从未使用可首次初始化。');
+        }
+        if (evidence.owner()) {
+          queueRecoveryCandidateVersion = fileVersion(file, false);
+          queueRecoveryAvailable = !!queueRecoveryCandidateVersion;
+          throw Error('已找到旧版队列，请确认这是找回的原队列，再继续精查。');
+        }
+      }
+      const checked = await readQueueOwner(file, checkKnowledgePlace, witness.queue, bytes => {
+        evidence.verifyQueue(bytes); observedQueueDigest = witnessDigest(bytes);
+      });
+      if (!witness.queue) witness = { ...witness, queue: checked };
     } catch (error) {
       queueDataFailure = error instanceof Error ? error.message.slice(0, 256) : '本机知识队列无法核对，请核对后重启。';
+    }
+    if (!knowledgeDataFailure && !witness.receiptOwner) try {
+      const receiptOwner = evidence.owner() ?? evidence.initialize(permissionProof?.permissions ?? [], observedQueueDigest, permissionProof?.owner);
+      witness = { ...witness, receiptOwner };
+    } catch (error) { knowledgeDataFailure = error instanceof Error ? error.message : '无法保存知识资料归属凭证。'; }
+    if (witness !== knowledgeWitness() && (witness.database || witness.queue || state.knowledge?.pending || state.knowledge?.active || evidence.owner())) {
+      try { await save(replace('knowledge', undefined, { ...state.knowledge, knowledgeWitness: witness })); }
+      catch { knowledgeDataFailure = '无法保存知识资料归属凭证，请核对后重启。'; }
     }
   }
   function assertKnowledgeDirectory(scope?: 'queue' | 'queue-missing') {
     if (!configReadable) throw Error('资料位置设置无法读取，暂不打开选集以免使用旧副本。');
-    assertCurrent();
-    assertPlace(knowledgePlace);
+    checkKnowledgePlace();
     if (knowledgeDataFailure) throw Error(knowledgeDataFailure);
     checkKnowledgeLeaves(scope);
   }
-  // The installed shelf normally opens SQLite lazily, including from sync
-  // access checks. For a moved store eagerly bind that exact native owner,
-  // after a fresh database/journal witness, before exposing any operations.
-  async function bindKnowledgeDatabase(openDatabase: () => void) {
-    if (!state.knowledge?.active || knowledgeDataFailure || !configReadable) return;
+  async function bindKnowledgeDatabase(openDatabase: (expectedOwner?: string, additionalRoots?: string[]) => StoreProof) {
+    openKnowledgeOwner = openDatabase;
+    if ((!state.knowledge?.active && !state.knowledge?.pending && !knowledgeWitness() && !evidence.owner()) || knowledgeDataFailure || !configReadable) return;
     try {
       const verify = await inspectMovedKnowledge(knowledgePlace, assertKnowledgeDirectory, [knowledgeDatabase, ...knowledgeJournals]);
-      verify(); openDatabase(); // No async continuation between witness and native open.
+      verify(); // No async continuation between witness and native open.
+      const proof = openDatabase(knowledgeWitness()?.databaseOwner ?? evidence.databaseOwner(), evidence.roots());
+      evidence.verifyPermissions(proof.permissions);
+      const owner = proof.owner;
+      evidence.bindDatabaseOwner(owner);
+      if (owner && !knowledgeWitness()?.databaseOwner)
+        await save(replace('knowledge', undefined, { ...state.knowledge,
+          knowledgeWitness: { ...knowledgeWitness(), database: databaseIdentity(path.join(knowledgeDirectory, knowledgeDatabase))!, databaseOwner: owner } }));
     } catch (error) {
       knowledgeDataFailure = error instanceof Error ? error.message.slice(0, 256) : '本机知识资料无法打开，请核对后重启。';
     }
   }
-  // The queue retains its own lazy, bounded JSON loader. Its exact leaf is
-  // freshly checked at the real read, not merely when the app starts.
   async function readKnowledgeQueue(file: string) {
     assertKnowledgeDirectory('queue');
     if (file !== path.join(knowledgeDirectory, knowledgeQueue)) throw Error('知识队列位置已变化。');
-    if (!state.knowledge?.active) return readFile(file);
+    if (!state.knowledge?.active && !knowledgeWitness() && !evidence.owner()) return readFile(file);
     try {
       const verify = await inspectMovedKnowledge(knowledgePlace, () => assertKnowledgeDirectory('queue'), [knowledgeQueue]);
       verify();
       const bytes = await readFile(file);
       verify();
+      const owner = knowledgeWitness()?.queue;
+      if (!owner) throw Error('知识队列归属待核对。');
+      verifyQueueOwner(bytes, owner);
+      evidence.verifyQueue(bytes);
       return bytes;
     } catch (error) {
-      // A disappearance even after the final locality probe is a queue-specific
-      // missing receipt, not a fresh first read and not a lost permission owner.
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') queueDataFailure = missingKnowledgeLeaf(knowledgeQueue).message;
-      if (queueDataFailure) throw new Error(queueDataFailure, { cause: error });
-      queueDataFailure = error instanceof Error ? error.message.slice(0, 256) : '本机知识队列无法打开，请核对后重启。';
-      // An evicted/removed existing leaf must not masquerade as a new empty queue.
+      queueDataFailure ??= error instanceof Error ? error.message.slice(0, 256) : '本机知识队列无法打开，请核对后重启。';
       throw new Error(queueDataFailure, { cause: error });
     }
+  }
+  const queueOwner = () => knowledgeWitness()?.queue?.owner;
+  async function initializeKnowledgeQueue() {
+    assertKnowledgeDirectory();
+    if (!queueInitializationAvailable || knowledgeWitness()?.queue || evidence.hasQueueProof() || lstatSync(path.join(knowledgeDirectory, knowledgeQueue), { throwIfNoEntry: false }))
+      throw Error('不能初始化已有或归属已确定的知识队列，请找回原资料。');
+    const owner = randomUUID();
+    const file = path.join(knowledgeDirectory, knowledgeQueue);
+    const rollback = evidence.recordQueue(Buffer.from(JSON.stringify({ version: 1, batches: [], owner }) + '\n'));
+    try { await createEmptyQueue(knowledgeDirectory, owner, assertKnowledgeDirectory); }
+    catch (error) { if (!lstatSync(file, { throwIfNoEntry: false })) rollback(); throw error; }
+    const queue = await readQueueOwner(file, checkKnowledgePlace, { owner }, evidence.verifyQueue);
+    await save(replace('knowledge', undefined, { ...state.knowledge, knowledgeWitness: { ...knowledgeWitness(), queue } }));
+    queueInitializationAvailable = false;
+    queueDataFailure = undefined;
+  }
+  async function recoverKnowledgeQueue() {
+    assertKnowledgeDirectory();
+    const expectedDbOwner = knowledgeWitness()?.databaseOwner;
+    if (!queueRecoveryAvailable || !queueRecoveryCandidateVersion || knowledgeWitness()?.queue || evidence.hasQueueProof() ||
+        !evidence.owner() || !expectedDbOwner || !openKnowledgeOwner)
+      throw Error('该队列已有已知归属凭证或原库待核对，请找回原资料。');
+    const file = path.join(knowledgeDirectory, knowledgeQueue);
+    const check = () => {
+      assertKnowledgeDirectory();
+      if (fileVersion(file, false) !== queueRecoveryCandidateVersion)
+        throw Error('找到的原队列已变化，请重启后重新确认。');
+    };
+    const { validateInspectionQueueSnapshot } = await import('../ipc/desktop-library-inspection-queue');
+    const queue = await readQueueOwner(file, check, undefined, bytes => {
+      validateInspectionQueueSnapshot(bytes);
+      const proof = openKnowledgeOwner!(expectedDbOwner, evidence.roots());
+      if (proof.owner !== expectedDbOwner) throw Error('知识资料归属不符。');
+      evidence.verifyPermissions(proof.permissions);
+      check();
+      evidence.recordQueue(bytes);
+    });
+    await save(replace('knowledge', undefined, { ...state.knowledge, knowledgeWitness: { ...knowledgeWitness(), queue } }));
+    queueRecoveryAvailable = false;
+    queueInitializationAvailable = false;
+    queueDataFailure = undefined;
+  }
+  async function captureKnowledge(directory: Place): Promise<KnowledgeWitness> {
+    checkKnowledgePlace();
+    if (knowledgeDataFailure) throw Error(knowledgeDataFailure);
+    const db = path.join(directory.directory, knowledgeDatabase), queue = path.join(directory.directory, knowledgeQueue);
+    const prior = knowledgeWitness();
+    // Only a genuinely untouched original profile may establish the empty
+    // owners. The pending receipt always contains both existing leaf proofs.
+    if (!prior && !evidence.owner() && !state.knowledge?.active && !state.knowledge?.pending && !lstatSync(db, { throwIfNoEntry: false })) {
+      const { createArsenalShelf } = await import('../ipc/arsenal-shelf');
+      checkKnowledgePlace();
+      if (!lstatSync(db, { throwIfNoEntry: false })) {
+        const shelf = createArsenalShelf(directory.directory, undefined, undefined, undefined, checkKnowledgePlace);
+        try { shelf.openDatabase(); } finally { shelf.close(); }
+      }
+    }
+    requireKnowledgeLeaf(directory, knowledgeDatabase);
+    verifyDatabaseIdentity(directory.directory, prior?.database);
+    const database = databaseIdentity(db)!;
+    // At a live request use the bound shelf owner; standalone copy fixtures
+    // may instead inspect an extant database without writing to it.
+    let proof = openKnowledgeOwner ? openKnowledgeOwner(prior?.databaseOwner ?? evidence.databaseOwner(), evidence.roots())
+      : await readDatabaseOwner(directory, checkKnowledgePlace, prior?.databaseOwner ?? evidence.databaseOwner());
+    if (!prior && !evidence.owner() && !state.knowledge?.active && !state.knowledge?.pending && !lstatSync(queue, { throwIfNoEntry: false }))
+      await createEmptyQueue(directory.directory, randomUUID(), checkKnowledgePlace);
+    let observedQueueDigest: string | undefined;
+    const checkedQueue = await readQueueOwner(queue, checkKnowledgePlace, prior?.queue, bytes => {
+      evidence.verifyQueue(bytes); observedQueueDigest = witnessDigest(bytes);
+    });
+    if (databaseIdentity(db) !== database) throw Error('迁库前知识资料已变化。');
+    if (openKnowledgeOwner) proof = openKnowledgeOwner(prior?.databaseOwner ?? evidence.databaseOwner(), evidence.roots());
+    if (proof) evidence.verifyPermissions(proof.permissions);
+    if (evidence.mismatch()) throw Error('迁库授权记录不符，请找回原资料。');
+    const receiptOwner = prior?.receiptOwner ?? evidence.initialize(proof?.permissions ?? [], observedQueueDigest, proof?.owner);
+    return { database, databaseOwner: proof?.owner, receiptOwner, queue: checkedQueue };
   }
   function resultDirectory(source: string) {
     if (!configReadable) throw new ArsenalResultLocationUnavailable();
@@ -510,7 +678,7 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
     }
     const previous = get(kind, source);
     if (directory === undefined) {
-      await save(replace(kind, source, { active: previous?.active }));
+      await save(replace(kind, source, { active: previous?.active, ...(kind === 'knowledge' && { knowledgeWitness: previous?.knowledgeWitness }) }));
       transientFailures.delete(failureKey(kind, source));
       return;
     }
@@ -521,7 +689,9 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
         within(source!, parent.directory)))
       throw Error('请选择原件目录外的成果位置。');
     // Destination parent is pinned; a new child is created only at restart.
-    await save(replace(kind, source, { active: previous?.active, pending: parent, from: activePlace(kind, source) }));
+    const from = activePlace(kind, source);
+    const witness = kind === 'knowledge' ? await captureKnowledge(from) : undefined;
+    await save(replace(kind, source, { active: previous?.active, pending: parent, from, ...(witness && { knowledgeWitness: witness }) }));
     transientFailures.delete(failureKey(kind, source));
   }
   function canonicalSource(source?: string) {
@@ -542,13 +712,19 @@ export async function openArsenalDurablePlacements(profile: string, saved: Place
     };
     if (current && available('knowledge')) try { checkKnowledgeLeaves('queue'); } catch { /* Report the missing leaf receipt. */ }
     return { knowledgeDirectory, knowledgePending: knowledge?.pending?.directory,
-      knowledgeUnavailable: !current || !!knowledgeDataFailure || !!queueDataFailure || !available('knowledge') || !!knowledge?.failure || !!knowledge?.attempt,
-      knowledgeFailure: !current ? currentFailure : [knowledge?.failure, knowledgeDataFailure, queueDataFailure].filter(Boolean).join(' ') || undefined, knowledgeResidual: knowledge?.attempt?.directory,
+      knowledgeUnavailable: !current || evidence.mismatch() || !!knowledgeDataFailure || !!queueDataFailure || !available('knowledge') || !!knowledge?.failure || !!knowledge?.attempt,
+      knowledgeQueueInitializationAvailable: current && queueInitializationAvailable && !knowledgeDataFailure,
+      knowledgeQueueRecoveryAvailable: current && queueRecoveryAvailable && !knowledgeDataFailure,
+      knowledgeFailure: !current ? currentFailure : [knowledge?.failure, knowledgeDataFailure, queueDataFailure, evidence.mismatch() ? '部分来源授权记录待核对。' : undefined].filter(Boolean).join(' ') || undefined, knowledgeResidual: knowledge?.attempt?.directory,
       resultDirectory: source ? result?.active?.directory ?? source : undefined,
       resultPending: result?.pending?.directory,
       resultUnavailable: source ? !available('results', source) || !!result?.failure || !!result?.attempt : undefined,
       resultFailure: !current ? currentFailure : result?.failure, resultResidual: result?.attempt?.directory };
   }
-  return { knowledgeDirectory, assertKnowledgeDirectory, bindKnowledgeDatabase, readKnowledgeQueue, resultDirectory, change, status,
+  return { knowledgeDirectory, assertKnowledgeDirectory: Object.assign(assertKnowledgeDirectory, {
+      assertPermission: evidence.assertPermission, verifyPermissions: evidence.verifyNativePermissions,
+      invalidatePermissions: evidence.invalidatePermissions, assertQueueWitness: evidence.assertQueue,
+      recordPermissions: evidence.recordPermissions, recordQueue: evidence.recordQueue,
+    }), bindKnowledgeDatabase, readKnowledgeQueue, queueOwner, initializeKnowledgeQueue, recoverKnowledgeQueue, resultDirectory, change, status,
     restartRequired: (source?: string) => !!state.knowledge?.pending || !!(source && get('results', canonicalSource(source))?.pending) };
 }

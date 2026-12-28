@@ -976,6 +976,16 @@ async function initialize(): Promise<void> {
           const result = await dialog.showOpenDialog(window, { title: kind === 'knowledge' ? '选择知识与选集存放目录' : kind === 'results' ? '选择制作成果存放目录' : '选择缓存存放目录', properties: ['openDirectory'] });
           return result.canceled ? null : result.filePaths[0] ?? null;
         },
+        confirmInitializeKnowledgeQueue: async window => (await dialog.showMessageBox(window, {
+          type: 'warning', title: '首次初始化精查队列', message: '仅在确认从未提交精查任务时初始化。',
+          detail: '如果曾提交精查任务，请取消并找回原队列后重启。此操作不会覆盖已有文件，也不会更改来源权限。',
+          buttons: ['取消并找回', '确认从未使用'], defaultId: 0, cancelId: 0,
+        })).response === 1,
+        confirmRecoverKnowledgeQueue: async window => (await dialog.showMessageBox(window, {
+          type: 'warning', title: '确认找回的旧版精查队列', message: '确认这是原知识位置中找回的精查队列？',
+          detail: '旧版未保存队列归属凭证。只在确认找回的是原队列时继续；系统会核对原队列完整内容，不新建或清空任务。',
+          buttons: ['取消并核对', '确认原队列'], defaultId: 0, cancelId: 0,
+        })).response === 1,
         confirmClear: async window => (await dialog.showMessageBox(window, {
           type: 'question', title: '清除当前素材缓存', message: '下次启动时清除当前查找和识图缓存？',
           detail: '选集、手工修改、原件与工程不受影响。再次查找时重新生成缓存。',
@@ -1464,7 +1474,7 @@ async function initialize(): Promise<void> {
     automation = startDesktopAutomation({
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       libraryKnowledge: { directory: arsenalStorage.knowledgeDirectory, assertDirectory: arsenalStorage.assertKnowledgeDirectory,
-        readQueue: arsenalStorage.readKnowledgeQueue },
+        readQueue: arsenalStorage.readKnowledgeQueue, queueOwner: arsenalStorage.queueOwner },
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,

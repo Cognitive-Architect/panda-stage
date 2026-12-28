@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import type { KnowledgeGuard } from '../services/arsenal-knowledge-witness';
+import { legacyInspectionQueueOwner } from '../services/arsenal-queue-identity';
 import { z } from 'zod';
 import { LibraryInspectionCandidateSchema, LibraryInspectionConsumerIdsSchema, LibrarySurveyRequestSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
@@ -53,7 +56,7 @@ const Batch = z.strictObject({
   consumerRevision: z.int().nonnegative().optional(), removedConsumerIds: z.array(z.uuid()).max(144).optional(), currentConsumerId: z.uuid().optional(),
   initialCurrentConsumerId: z.uuid().optional(), manualOrder: z.literal(true).optional(), survey: SurveyReceipt.optional(),
 });
-const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).max(16) }).refine(
+const Queue = z.strictObject({ version: z.literal(1), owner: z.uuid().optional(), batches: z.array(Batch).max(16) }).refine(
   state => new Set(state.batches.map(batch => batch.id)).size === state.batches.length &&
     state.batches.every(batch => new Set(batch.items.map(item => item.id)).size === batch.items.length &&
       (!batch.budgets ? batch.items.every(item => !item.budgetRoot && !item.admitted) :
@@ -78,6 +81,10 @@ const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).ma
   'Invalid inspection queue identity.',
 );
 type QueueState = z.infer<typeof Queue>;
+/** Validate a locally recovered legacy snapshot against the actual queue contract. */
+export function validateInspectionQueueSnapshot(bytes: Buffer) {
+  Queue.parse(JSON.parse(bytes.toString('utf8')));
+}
 type InspectionItem = z.infer<typeof Item>;
 type InspectionBatch = z.infer<typeof Batch>;
 type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
@@ -103,9 +110,10 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 
 /** The batch owns order and durable receipts only; parsing, rendering,
  * cancellation, and retained choices remain with their existing native owners. */
-export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf, assertDirectory: (scope?: 'queue' | 'queue-missing') => void = () => undefined,
+export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf, assertDirectory: KnowledgeGuard = () => undefined,
   readQueue?: (file: string) => Promise<Buffer>,
-  directoryIndex?: ReturnType<typeof import('./desktop-automation-library-index').createDesktopLibraryDirectoryIndex>) {
+  directoryIndex?: ReturnType<typeof import('./desktop-automation-library-index').createDesktopLibraryDirectoryIndex>,
+  queueOwner?: () => string | undefined) {
   const file = path.join(userData, 'arsenal-inspection-queue-v1.json');
   const operations = new ProjectOperationCoordinator();
   const hashes = new HashService();
@@ -113,23 +121,71 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
   let timer: NodeJS.Timeout | undefined, controller: AbortController | undefined;
   let active: { batchId: string; itemId: string } | undefined;
 
-  const assertQueue = () => assertDirectory('queue');
+  // The queue writes its own atomic snapshots; any other replacement after a
+  // successful read is unknown rather than authority to overwrite the file.
+  const fileVersion = () => {
+    const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!info) return undefined;
+    if (!info.isFile() || info.nlink !== 1n) throw Error('Invalid inspection queue file.');
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+  };
+  let boundVersion: string | undefined;
+  const assertQueue = () => {
+    assertDirectory('queue');
+    if (state && fileVersion() !== boundVersion) {
+      // The migration owner may create the previously never-used empty queue
+      // when scheduling a move. It can only join before the first admission.
+      // Instead of treating it as the old empty snapshot, reopen and verify it.
+      if (!boundVersion && !state.batches.length && queueOwner?.()) state = undefined;
+      else throw Error('Inspection queue changed; recover the original queue.');
+    }
+  };
   async function persist(next: QueueState) {
     assertQueue();
-    const snapshot = Queue.parse(next);
-    await writeDurableJsonFile(snapshot, { targetPath: file, temporaryPath: file + '.' + randomUUID() + '.tmp',
-      maxBytes, label: 'Library inspection queue', beforeWrite: assertQueue, afterSync: assertQueue, beforePublish: assertQueue });
+    const owner = queueOwner?.() ?? next.owner ?? randomUUID();
+    if (next.owner && owner !== next.owner) throw Error('Inspection queue owner changed.');
+    const snapshot = Queue.parse({ ...next, ...(owner && { owner }) });
+    const baseline = fileVersion();
+    let rollbackWitness: (() => void) | undefined;
+    try {
+      await writeDurableJsonFile(snapshot, { targetPath: file, temporaryPath: file + '.' + randomUUID() + '.tmp',
+        maxBytes, label: 'Library inspection queue', beforeWrite: assertWrite, afterSync: assertWrite,
+        beforePublish: () => {
+          assertWrite();
+          rollbackWitness = assertDirectory.recordQueue?.(Buffer.from(JSON.stringify(snapshot) + '\n'));
+        } });
+    } catch (error) {
+      // Only a provably unpublished replacement permits restoring the old
+      // checkpoint. On a process interruption an old snapshot is unknown.
+      if (fileVersion() === baseline) rollbackWitness?.();
+      throw error;
+    }
+    boundVersion = fileVersion();
     state = snapshot;
+    function assertWrite() {
+      assertQueue();
+      if (fileVersion() !== baseline || (queueOwner?.() ?? owner) !== owner)
+        throw Error('Inspection queue changed; recover the original queue.');
+    }
   }
   async function load() {
     assertQueue();
     if (state) return state;
-    const loaded = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue', readQueue);
+    const before = fileVersion();
+    let legacyOwner: string | undefined;
+    const loaded = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue', async path => {
+      const bytes = await (readQueue ?? readFile)(path);
+      legacyOwner = legacyInspectionQueueOwner(bytes);
+      return bytes;
+    });
+    if (fileVersion() !== before) throw Error('Inspection queue changed during read.');
     // The generic reader intentionally returns null for ENOENT. Recheck the
     // placement's queue guard before treating that as a first-time empty store.
     if (loaded) assertQueue();
     else assertDirectory('queue-missing');
-    const saved = loaded ?? { version: 1 as const, batches: [] };
+    const saved: QueueState = loaded ?? { version: 1, batches: [] };
+    if (loaded && !saved.owner) saved.owner = legacyOwner;
+    boundVersion = before;
     let changed = false;
     for (const batch of saved.batches) {
       if (batch.mode === 'queued' && batch.items.some(isPending)) {

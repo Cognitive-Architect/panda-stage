@@ -285,8 +285,20 @@ export async function createArsenalStorage(userData: string, diskBytes = freeDis
       return status(source);
     } finally { changing = false; }
   }
-  return { active, status, change, changeDurable, allowFile, resources, close,
+  async function initializeKnowledgeQueue() {
+    if (changing) throw Error('正在保存素材设置，请稍后重试。');
+    changing = true;
+    try { await durable.initializeKnowledgeQueue(); }
+    finally { changing = false; }
+  }
+  async function recoverKnowledgeQueue() {
+    if (changing) throw Error('正在保存素材设置，请稍后重试。');
+    changing = true;
+    try { await durable.recoverKnowledgeQueue(); }
+    finally { changing = false; }
+  }
+  return { active, status, change, changeDurable, initializeKnowledgeQueue, recoverKnowledgeQueue, allowFile, resources, close,
     knowledgeDirectory: durable.knowledgeDirectory, assertKnowledgeDirectory: durable.assertKnowledgeDirectory,
-    bindKnowledgeDatabase: durable.bindKnowledgeDatabase, readKnowledgeQueue: durable.readKnowledgeQueue,
+    bindKnowledgeDatabase: durable.bindKnowledgeDatabase, readKnowledgeQueue: durable.readKnowledgeQueue, queueOwner: durable.queueOwner,
     resultDirectory: durable.resultDirectory };
 }

@@ -141,7 +141,7 @@ export type ArsenalVisualDevicePreference = z.infer<typeof ArsenalVisualDevicePr
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
   z.strictObject({ kind: z.literal('resume') }),
-  z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear', 'choose-knowledge', 'cancel-knowledge', 'choose-results', 'cancel-results']),
+  z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear', 'choose-knowledge', 'cancel-knowledge', 'initialize-knowledge-queue', 'recover-knowledge-queue', 'choose-results', 'cancel-results']),
     budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.optional() }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
     plan: z.uuid().optional(), apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), knowledgeOnly: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
@@ -180,7 +180,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('fla-symbols'), result: FlaLibraryResultSchema }),
   z.strictObject({ status: z.literal('shelf-transfer'), plan: z.uuid(), label: z.string(), report: ArsenalTransferReportSchema }),
   z.strictObject({ status: z.literal('arsenal-cache'), cacheDirectory: z.string(), activeDirectory: z.string(), knowledgeDirectory: z.string(),
-    knowledgePending: z.string().optional(), knowledgeUnavailable: z.boolean().optional(), knowledgeFailure: z.string().optional(), knowledgeResidual: z.string().optional(), resultDirectory: z.string().optional(),
+    knowledgeQueueInitializationAvailable: z.boolean().optional(), knowledgeQueueRecoveryAvailable: z.boolean().optional(), knowledgePending: z.string().optional(), knowledgeUnavailable: z.boolean().optional(), knowledgeFailure: z.string().optional(), knowledgeResidual: z.string().optional(), resultDirectory: z.string().optional(),
     resultPending: z.string().optional(), resultUnavailable: z.boolean().optional(), resultFailure: z.string().optional(), resultResidual: z.string().optional(),
     budgetMiB: z.int(), activeBudgetMiB: z.int(), existingBytes: z.int().nonnegative().nullable(), overBudget: z.boolean(), unavailable: z.boolean(), restartRequired: z.boolean(), clearPending: z.boolean(), clearDirectory: z.string().optional(),
     diskPressure: z.enum(['normal', 'low', 'unknown']).optional(), diskAvailableBytes: z.int().nonnegative().nullable().optional(),
