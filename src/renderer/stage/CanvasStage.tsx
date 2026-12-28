@@ -1,6 +1,6 @@
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import { useLayoutEffect, useRef, useState } from 'react';
-import { calculateViewportTransform } from '../../domain';
+import { calculateViewportTransform } from '../../domain/geometry/viewportTransform';
 import type { CameraView, EvaluatedShot, Project, SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
 import type { StageAssetUrlMap } from '../../shared/stage/render-model';

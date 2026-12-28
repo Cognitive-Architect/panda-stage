@@ -1,5 +1,5 @@
 import { contextBridge } from 'electron';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 import {
   ExportEncodeAacRequestSchema,
   ExportEncodeAacResultSchema,

@@ -17,7 +17,7 @@ export default defineConfig({
     target: 'node22',
     outDir: 'dist-electron/preload',
     emptyOutDir: false,
-    minify: false,
+    minify: true,
     lib: {
       entry: path.resolve(__dirname, `src/preload/${entryName}.ts`),
       formats: ['cjs'],

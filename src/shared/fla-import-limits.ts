@@ -1,0 +1,17 @@
+export const FLA_IMPORT_LIMITS = {
+  maxSourceBytes: 256 * 1024 * 1024,
+  maxZipEntries: 20_000,
+  maxExpandedArchiveBytes: 1024 * 1024 * 1024,
+  maxSingleEntryBytes: 64 * 1024 * 1024,
+  maxXmlBytes: 32 * 1024 * 1024,
+  maxMediaCount: 2_048,
+  maxImageWidth: 4_096,
+  maxImageHeight: 4_096,
+  maxImagePixels: 16_777_216,
+  maxTotalDecodedPixels: 128_000_000,
+  maxTotalDecodedRgbaBytes: 512 * 1024 * 1024,
+  parserWallTimeMs: 30_000,
+  noProgressWatchdogMs: 5_000,
+  cancelGraceMs: 2_000,
+  maxRecursionDepth: 64,
+} as const;

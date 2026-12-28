@@ -1,3 +1,4 @@
+import { FLA_IMPORT_LIMITS } from './fla-import-limits';
 import { z } from 'zod';
 
 /**
@@ -14,23 +15,7 @@ export const FLA_PARSER_COMMIT =
 export const FLA_PARSER_ENTRYPOINT = 'FLAParser.parse';
 export const FLA_PARSER_PACKAGE = 'lifeart/fla-viewer';
 
-export const FLA_IMPORT_LIMITS = {
-  maxSourceBytes: 256 * 1024 * 1024,
-  maxZipEntries: 20_000,
-  maxExpandedArchiveBytes: 1024 * 1024 * 1024,
-  maxSingleEntryBytes: 64 * 1024 * 1024,
-  maxXmlBytes: 32 * 1024 * 1024,
-  maxMediaCount: 2_048,
-  maxImageWidth: 4_096,
-  maxImageHeight: 4_096,
-  maxImagePixels: 16_777_216,
-  maxTotalDecodedPixels: 128_000_000,
-  maxTotalDecodedRgbaBytes: 512 * 1024 * 1024,
-  parserWallTimeMs: 30_000,
-  noProgressWatchdogMs: 5_000,
-  cancelGraceMs: 2_000,
-  maxRecursionDepth: 64,
-} as const;
+export { FLA_IMPORT_LIMITS };
 
 export const FlaImportErrorCodeSchema = z.enum([
   'UNSUPPORTED_FLA_CONTAINER',

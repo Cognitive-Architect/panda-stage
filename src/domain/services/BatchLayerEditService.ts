@@ -31,8 +31,6 @@ function quantizeToFrameTime(timeMs: number): number {
   return frameTimeMs(frameIndexForTimeMs(timeMs));
 }
 
-const layerService = new LayerService();
-
 export type BatchNumericMode = 'absolute' | 'relative' | 'factor';
 
 export interface ScopedBatchPropertyPatch {
@@ -1284,4 +1282,5 @@ export function replaceAudioAssetInPlace(
   };
 }
 
-export { layerService as batchEditLayerService };
+// Preserve the public singleton without constructing it in bundles that never use it.
+export const batchEditLayerService = /* @__PURE__ */ new LayerService();

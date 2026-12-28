@@ -18,7 +18,7 @@ import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automatio
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { serveAnimatedImage } from './animated-image';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
 import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {

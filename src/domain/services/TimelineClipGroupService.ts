@@ -22,7 +22,8 @@ export interface ClipGroupMovePlan {
   readonly splitAudioClipIds: readonly string[];
 }
 
-const dialogueService = new DialogueService();
+let dialogues: DialogueService | undefined;
+const dialogueService = () => (dialogues ??= new DialogueService());
 
 function deduplicateClipRefs(clips: readonly TimelineClipRef[]): TimelineClipRef[] {
   const seen = new Set<string>();
@@ -117,7 +118,7 @@ export function planClipGroupMove(
   let splitAudioClipIds: readonly string[] = [];
 
   if (selectedDialogueIds.length > 0) {
-    const dialogueProbe = dialogueService.planMoveMany(project, {
+    const dialogueProbe = dialogueService().planMoveMany(project, {
       shotId: input.shotId,
       dialogueIds: selectedDialogueIds,
       deltaMs: 0,
@@ -162,7 +163,7 @@ export function planClipGroupMove(
   );
 
   if (selectedDialogueIds.length > 0 && effectiveDeltaMs !== 0) {
-    const validated = dialogueService.planMoveMany(project, {
+    const validated = dialogueService().planMoveMany(project, {
       shotId: input.shotId,
       dialogueIds: selectedDialogueIds,
       deltaMs: effectiveDeltaMs,
@@ -194,7 +195,7 @@ export function applyClipGroupMove(project: Project, plan: ClipGroupMovePlan): P
 
   const dialogueIds = plan.clips.filter((c) => c.kind === 'dialogue').map((c) => c.clipId);
   if (dialogueIds.length > 0) {
-    nextProject = dialogueService.moveMany(nextProject, {
+    nextProject = dialogueService().moveMany(nextProject, {
       shotId: plan.shotId,
       dialogueIds,
       deltaMs: plan.effectiveDeltaMs,

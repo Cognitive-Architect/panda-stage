@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { ProjectSchema, type Character } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
+import type { Character } from '../domain/models/character';
 import { FlaRenderTargetIdSchema } from './fla-static-snapshot-api';
 import { FLA_PART_PREVIEW_LIMITS } from './fla-part-preview-api';
 

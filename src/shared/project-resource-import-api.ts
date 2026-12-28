@@ -1,15 +1,9 @@
 import { GaitRhythmSourceSchema } from '../domain/models/gaitRhythm';
-import { BorrowedRigSchema } from '../domain/models/character';
-import { ImageAssetSchema } from '../domain/models/asset';
 import { z } from 'zod';
-import {
-  AssetSchema,
-  CharacterSchema,
-  ImageAssetUsageSchema,
-  ProjectAnimationDefinitionSchema,
-  ProjectSchema,
-  VoiceProfileSchema,
-} from '../domain';
+import { AssetSchema, ImageAssetSchema, ImageAssetUsageSchema } from '../domain/models/asset';
+import { BorrowedRigSchema, CharacterSchema, VoiceProfileSchema } from '../domain/models/character';
+import { ProjectAnimationDefinitionSchema } from '../domain/models/animation';
+import { ProjectSchema } from '../domain/models/project';
 
 const IdSchema = z.string().uuid();
 const NonEmptyPathSchema = z.string().trim().min(1).max(4_096);
