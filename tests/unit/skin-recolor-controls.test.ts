@@ -119,6 +119,7 @@ it.each([false,true])('B50 remount preserves the uncertain request and combines 
   const planVisual=vi.fn<NonNullable<GenesisScriptActions['planVisual']>>(async request=>{
     const edit=GenesisVisualEditSchema.parse(request.edit);
     if(edit.kind!=='skin-recolor')throw Error('wrong edit');
+    if (!edit.localTrialBatch) return {ok:false,message:'fixture ordinary preview receipt'};
     const key=JSON.stringify(edit);
     if(!ledger.has(key)){ledger.set(key,crypto.randomUUID());versions.set(key,request.project.name);}
     if(versions.get(key)!==request.project.name)return {ok:false,message:'工程版本已变化，未再次执行',localTrialVersionConflict:true,
@@ -153,10 +154,16 @@ it.each([false,true])('B50 remount preserves the uncertain request and combines 
     await mount();await click('服饰选区改色与试装');
     expect(host.textContent).toContain('最近回执 1/3');
     expect(host.textContent).toContain('上次请求结果待核对');
+    const recordKey=window.localStorage.key(0)!;
+    const pendingBefore=window.localStorage.getItem(recordKey);
+    await add(0);await name('普通预演');await click('生成试装候选');
+    expect(planVisual.mock.calls.at(-1)![0].edit).not.toHaveProperty('localTrialBatch');
+    expect(window.localStorage.getItem(recordKey)).toBe(pendingBefore);
+    await click('继续原本地试装组');
     const prior=[...host.querySelectorAll('button')].find(row=>row.textContent==='恢复候选：甲')!;
     expect(prior.disabled).toBe(true);
     await click('恢复候选：甲');
-    expect(planVisual).toHaveBeenCalledTimes(2);
+    expect(planVisual).toHaveBeenCalledTimes(3);
     await click('核对上次试装');
     expect(planVisual.mock.calls.at(-1)![0].edit).toMatchObject({localTrialBatch:batch,skinName:'乙'});
     expect(host.textContent).toContain('最近回执 2/3');
@@ -179,5 +186,53 @@ it.each([false,true])('B50 remount preserves the uncertain request and combines 
     await click('保存新造型（不替换旧镜）');
     expect(commitVisual).toHaveBeenCalledTimes(1);
     expect(editorProjectStore.getSnapshot()!.project).toBe(live);
+  }finally{await act(async()=>root.unmount());host.remove();window.localStorage.clear();editorProjectStore.clear();vi.unstubAllGlobals();}
+});
+
+it('allows normal region recolor again after clearing a trial and reopening the controls', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+  const fixture=buildBoneFixture();
+  const project={...fixture.project,assets:fixture.project.assets.map(row=>row.kind==='image'?{...row,sha256:'a'.repeat(64),mimeType:'image/png'}:row)};
+  editorProjectStore.open('/fixture',project);
+  const live=editorProjectStore.getSnapshot()!.project;
+  const shot=live.shots.find(row=>row.id===fixture.shotId)!;
+  const layer=shot.layers.find(row=>row.id===fixture.layerId)!;
+  const selected=skinRecolorParts(live,shot.id,layer.id,null)[0]!;
+  const planVisual = vi.fn<NonNullable<GenesisScriptActions['planVisual']>>(async () => ({ ok: false, message: 'fixture only' }));
+  const commitVisual=vi.fn<NonNullable<GenesisScriptActions['commitVisual']>>(async()=>({ok:false,message:'fixture only'}));
+  const preview=vi.fn<GenesisScriptActions['preview']>(()=>true);
+  const actions:GenesisScriptActions={plan:vi.fn(),commit:vi.fn(),planVisual,commitVisual,preview};
+  const host=document.createElement('div');document.body.append(host);const root=createRoot(host);
+  const click=async(label:string)=>act(async()=>[...host.querySelectorAll('button')].find(row=>row.textContent===label)!.click());
+  try{
+    window.localStorage.clear();
+    await act(async()=>root.render(createElement(GenesisScriptContext.Provider,{value:actions},
+      createElement(CharacterSkinRecolorControls,{project:live,shot,layer,sourceSkinId:null,timeMs:0,disabled:false}))));
+    await click('服饰选区改色与试装');
+    await click('开始本地三次试装');
+    await click('清空本次选择（保留同组额度）');
+    await act(async () => root.render(null));
+    await act(async()=>root.render(createElement(GenesisScriptContext.Provider,{value:actions},
+      createElement(CharacterSkinRecolorControls,{project:live,shot,layer,sourceSkinId:null,timeMs:0,disabled:false}))));
+    await click('服饰选区改色与试装');
+    await act(async()=>{const select=host.querySelector('select')!;select.value=selected.part.partId;select.dispatchEvent(new Event('change',{bubbles:true}));});
+    await click('框选');await click('加入选区改色');
+    await act(async()=>{const input=host.querySelector('input:not([type])')!;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,'新造型');input.dispatchEvent(new Event('input',{bubbles:true}));});
+    const generate = [...host.querySelectorAll('button')].find(row => row.textContent === '生成试装候选')!;
+    expect(generate.disabled).toBe(false);
+    await click('生成试装候选');
+    expect(planVisual).toHaveBeenCalledOnce();
+    expect(planVisual.mock.calls[0]![0].edit).not.toHaveProperty('localTrialBatch');
+    const before=window.localStorage.getItem(window.localStorage.key(0)!);
+    await click('继续原本地试装组');
+    expect(host.textContent).toContain('最近回执 0/3');
+    await click('退出本地试装（保留同组额度）');
+    expect(window.localStorage.getItem(window.localStorage.key(0)!)).toBe(before);
+    expect(generate.disabled).toBe(false);
+    await click('生成试装候选');
+    expect(planVisual.mock.calls[1]![0].edit).toMatchObject({skinName:'新造型'});
+    expect(planVisual.mock.calls[1]![0].edit).not.toHaveProperty('localTrialBatch');
+    expect(window.localStorage.getItem(window.localStorage.key(0)!)).toBe(before);
+
   }finally{await act(async()=>root.unmount());host.remove();window.localStorage.clear();editorProjectStore.clear();vi.unstubAllGlobals();}
 });

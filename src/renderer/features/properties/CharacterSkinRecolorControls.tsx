@@ -55,7 +55,12 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
   const [plan,setPlan]=useState<SkinPlan>();
   const [record,setRecord]=useState(()=>readTrialRecord(trialScope));
   const [trials,setTrials]=useState<Trial[]>([]);
-  const batch=record && record!=='unavailable' ? record.batch : undefined;
+  // Only the durable receipt is restored on mount. Ordinary editing is the
+  // default; resuming a saved batch is a separate, explicit edit-mode choice.
+  const [trialActive,setTrialActive]=useState(false);
+  const ordinaryDraft=useRef<{edits:SkinRecolorEdit['parts'];name:string;applyTo:NonNullable<SkinRecolorEdit['applyTo']>}>(undefined);
+  const savedBatch=record && record!=='unavailable' ? record.batch : undefined;
+  const batch=trialActive ? savedBatch : undefined;
   const trialBudget=record && record!=='unavailable' ? record.budget : undefined;
   function saveRecord(next: TrialRecord) {
     // Never dispatch a new trial without a recoverable pointer.
@@ -83,6 +88,16 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
     row.source.characterId===characterId).map(row=>({shot:item,layer:row})));
   const eligible=targets.filter(row=>canApplyRecoloredSkin(project,row.shot.id,row.layer.id,characterId,sourceSkinId));
   const clearPlan=()=>{serial.current++;setPlan(undefined);setMessage('');setBusy(false);};
+  const enterTrial=()=>{
+    ordinaryDraft.current={edits,name,applyTo};
+    clearPlan();setEdits([]);setName('');setApplyTo([]);setTrialActive(true);
+  };
+  const exitTrial=()=>{
+    clearPlan();setTrialActive(false);
+    const draft=ordinaryDraft.current;
+    setEdits(draft?.edits??[]);setName(draft?.name??'');setApplyTo(draft?.applyTo??[]);
+    ordinaryDraft.current=undefined;
+  };
   const updatePart=(operation: SkinRecolorEdit['parts'][number]['operation'])=>{
     if (!selected?.asset.sha256) return;
     clearPlan();
@@ -96,7 +111,7 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
     setBusy(true);setPlan(undefined);setMessage('');
     try {
       const edit: SkinRecolorEdit=previous??{kind:'skin-recolor',shotId:shot.id,layerId:layer.id,sourceSkinId,skinName:name.trim(),parts:edits,...(batch ? {localTrialBatch:batch} : {}),...(applyTo.length ? { applyTo } : {})};
-      if(record && record!=='unavailable' && record.pending &&
+      if(edit.localTrialBatch && record && record!=='unavailable' && record.pending &&
         JSON.stringify(record.pendingEdit)!==JSON.stringify(edit)) throw new Error('请先核对上次试装请求，或明确暂不恢复。');
       if(record && record!=='unavailable' && edit.localTrialBatch)saveRecord({...record,pending:true,pendingEdit:edit});
       const result=await actions.planVisual({...scope,edit});
@@ -111,7 +126,7 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
       if (!result.skinId) throw new Error('缺少造型候选。');
       const next={request:{...scope,token:result.token},project:result.project,skinId:result.skinId,note:result.note};
       setPlan(next);
-      if (batch) {
+      if (edit.localTrialBatch) {
         setEdits(edit.parts);setName(edit.skinName);setApplyTo(edit.applyTo??[]);
         setTrials(old=>[...old.filter(row=>row.plan.skinId!==next.skinId),{plan:next,edit}]);
       }
@@ -194,9 +209,11 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
             }} />{row.shot.name} · {row.layer.name}</label>;
         })}
       </details>
-      {record==='unavailable' ? <p role="alert">本地试装组记录不可读，未开启新的额度。</p> : !batch ?
-        <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({batch:crypto.randomUUID(),budget:{limit:3,consumed:0,known:0},edits:[],pending:false});clearPlan();setTrials([]);}catch{setMessage('不能保存试装组，未启动试装。');}}}>开始本地三次试装</Button> : <>
+      {record==='unavailable' ? <p role="alert">本地试装组记录不可读，未开启新的额度。普通选区改色仍可使用。</p> : !savedBatch ?
+        <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({batch:crypto.randomUUID(),budget:{limit:3,consumed:0,known:0},edits:[],pending:false});enterTrial();setTrials([]);}catch{setMessage('不能保存试装组，未启动试装。');}}}>开始本地三次试装</Button> : <>
         <p>本组本地同槽补件试装：{trialBudget ? `最近回执 ${trialBudget.consumed}/3 次，已结算 ${trialBudget.known} 次` : '当前额度待核对'}{record?.pending?'；上次请求结果待核对':''}。不调用外部生成；已计数的同一候选不会重复执行。</p>
+        {!trialActive ? <Button variant="secondary" disabled={busy} onClick={enterTrial}>继续原本地试装组</Button> : <>
+        <Button variant="secondary" disabled={busy} onClick={exitTrial}>退出本地试装（保留同组额度）</Button>
         <Button variant="secondary" disabled={busy} onClick={()=>{clearPlan();setEdits([]);setApplyTo([]);}}>清空本次选择（保留同组额度）</Button>
         <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({batch:crypto.randomUUID(),budget:{limit:3,consumed:0,known:0},edits:[],pending:false});clearPlan();setTrials([]);setEdits([]);setApplyTo([]);}catch{setMessage('不能保存新的试装组。');}}}>明确开始另一组本地三次试装</Button>
         {record?.pending && <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({...record,pending:false,pendingEdit:undefined});}catch{setMessage('试装组记录不可写。');}}}>暂不恢复上次请求（保留同组额度）</Button>}
@@ -210,8 +227,9 @@ function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabl
             取用 {parts.find(item=>item.part.partId===row.partId)?.part.displayName??row.partId}（{project.assets.find(asset=>row.operation.kind==='replace' && asset.id===row.operation.assetId)?.name??row.partId}）
           </Button>)}
         </div>)}
+        </>}
       </>}
-      <Button disabled={disabled || busy || Boolean(record && record!=='unavailable' && record.pending) || !name.trim() || !edits.length || Boolean(batch && edits.some(row=>row.operation.kind!=='replace'))} onClick={()=>void prepare()}>生成试装候选</Button>
+      <Button disabled={disabled || busy || Boolean(batch && record && record!=='unavailable' && record.pending) || !name.trim() || !edits.length || Boolean(batch && edits.some(row=>row.operation.kind!=='replace'))} onClick={()=>void prepare()}>生成试装候选</Button>
       {current && <>
         <p>{current.note} 同镜局部手修优先，不覆盖单姿势例外。</p>
         {samples.map((sample,index)=><fieldset key={index}>
