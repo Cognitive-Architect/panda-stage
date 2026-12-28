@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -55,6 +55,7 @@ const Pictures = z.object({
   method: z.enum(['filename', 'color-layout', 'chinese-clip-vit-b-16']).optional(),
   modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
   limitations: z.array(LibraryVisualLimitationSchema).optional(),
+  partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
   nextOffset: z.int().nullable().optional(), diagnosticCount: z.int().optional(),
   scan: z.object({ filesScanned: z.int(), nextFileOffset: z.int().nullable(), unreadable: z.int(),
     unavailableDirectories: z.int() }).optional(),
@@ -62,14 +63,16 @@ const Pictures = z.object({
 async function findPictures(visual: PictureServices['visual'], directory: string,
   operation: Extract<FlaLibraryOperation, { kind: 'visual' }>, signal: AbortSignal): Promise<FlaLibraryResult> {
   if (!visual) throw Error('图片检索服务未就绪。');
-  const { text, reference, fileOffset, pixels, aspect, pathFilter, contrast } = operation;
-  const result = text || reference || pixels
+  const { text, reference, fileOffset, pixels, aspect, pathFilter, contrast, references } = operation;
+  const result = text || reference || pixels || references
     ? await visual.search({ name: 'library.visual', roots: [directory], text, search: pathFilter, fileOffset, limit: 48,
-      references: reference ? contrast ? contrast.map(condition => ({ root: directory, relativePath: reference.relativePath,
+      references: references ? references.map(({ sourceVersion, ...condition }) => ({
+        root: directory, expectedSource: sourceVersion, ...condition, candidateRegion: condition.region,
+      })) : reference ? contrast ? contrast.map(condition => ({ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, ...condition })) : [{ root: directory, relativePath: reference.relativePath,
         expectedSource: reference.sourceVersion, region: reference.region, aspect }] : undefined }, signal, pixels, aspect)
     : await visual.browse(directory, fileOffset, signal);
-  const { candidates, method, modelVersion, textModelVersion, limitations, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
+  const { candidates, method, modelVersion, textModelVersion, limitations, partSuggestions, scan, nextOffset, diagnosticCount } = Pictures.parse(data(result));
   const items = [];
   for (const { root, ...candidate } of candidates) {
     signal.throwIfAborted();
@@ -79,7 +82,7 @@ async function findPictures(visual: PictureServices['visual'], directory: string
   }
   return { kind: 'pictures', method: method ?? 'browse',
     ...(modelVersion ? { modelVersion } : {}), ...(textModelVersion ? { textModelVersion } : {}), ...(limitations?.length ? { limitations } : {}),
-    items, scanned: scan?.filesScanned ?? items.length,
+    ...(partSuggestions ? { partSuggestions } : {}), items, scanned: scan?.filesScanned ?? items.length,
     skipped: scan ? scan.unreadable + scan.unavailableDirectories : diagnosticCount ?? 0,
     next: scan?.nextFileOffset ?? nextOffset ?? null };
 }

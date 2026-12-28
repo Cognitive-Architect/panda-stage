@@ -8,7 +8,7 @@ import { Button, IconButton } from '../../ui';
 import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { ArsenalSpriteSheet } from './ArsenalSpriteSheet';
 import { PlaceEditableSvg } from './ArsenalSvg';
-import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, type Pictures, type PictureRequest } from './FlaPictureGrid';
+import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, focusNames, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
 import { ArsenalShelf } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
@@ -83,6 +83,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const cover = picturePreview?.pngBase64;
   const editableSvg = !!chosen && /\.svg$/iu.test(chosen.relativePath);
   const [description, setDescription] = useState('');
+  const [referenceGroup, setReferenceGroup] = useState<NonNullable<PictureRequest['references']>>([]);
+  useEffect(() => setReferenceGroup([]), [libraryToken]);
+  function changeReferenceGroup(next: NonNullable<PictureRequest['references']>) {
+    if (activity) return;
+    setReferenceGroup(next);
+    // The current gallery stays visible as an older observation. Its group
+    // suggestions and continuation no longer describe the edited group.
+    if (pictureRequest.current.references) {
+      setGallery(previous => previous ? { ...previous, partSuggestions: undefined, next: null } : previous);
+    }
+  }
   const [source, setSource] = useState<string>();
   const [recent, setRecent] = useState<FlaLibraryCandidate[]>([]);
   const pictureRequest = useRef<PictureRequest>({ kind: 'visual' });
@@ -670,6 +681,16 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       {activity && activity !== 'commit' && <Button variant="secondary" onClick={cancel}>取消</Button>}
       {wide && !media && <PictureTools view={view} change={setView} pictures={viewingPictures} />}
     </form>
+    {viewingPictures && !!referenceGroup.length && <div className="arsenal-method" role="group" aria-label="多图参考组">
+      <strong>多图参考组 · 逐项圈选，同关注点只替换一项</strong>
+      {referenceGroup.map(row => <Button key={row.aspect} type="button" variant="secondary"
+        title={row.relativePath} disabled={locked || !!activity} onClick={() => changeReferenceGroup(referenceGroup.filter(ref => ref.aspect !== row.aspect))}>
+        {focusNames[row.aspect]} · {leaf(row.relativePath)}{row.region ? '（选区）' : ''} ×
+      </Button>)}
+      <Button type="button" variant="secondary" disabled={locked || !!activity || referenceGroup.length < 2}
+        onClick={() => void look({ kind: 'visual', references: referenceGroup, ...(description.trim() ? { text: description.trim() } : {}) })}>按参考组查找</Button>
+      <Button type="button" variant="secondary" disabled={locked || !!activity} onClick={() => changeReferenceGroup([])}>清空参考组</Button>
+    </div>}
     {media && <ArsenalMedia query={media} onSource={scopeTo} invoke={invoke} docked={docked} chosen={mediaChoice} setChosen={setMediaChoice} {...mediaScope} />}
     <div className="fla-symbol-content" hidden={!!media} data-left={wide && view.left} data-right={!docked && (!expanded || view.right)}
       style={{ '--arsenal-left': leftWidth + '%', '--arsenal-right': rightWidth + '%' } as CSSProperties}>
@@ -878,6 +899,15 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}
       onClose={closeQuick} onStep={reference ? undefined : move} cropping={quick === 'crop'}
+      onRemember={!activity && viewingPictures && chosen && !reference && !chosen.availability ? (region, aspect) => {
+        const updated = { ...pictureFile(chosen), aspect, region };
+        const previous = referenceGroup.findIndex(row => row.aspect === aspect);
+        const next = [...referenceGroup];
+        if (previous < 0) next.push(updated);
+        else next[previous] = updated;
+        changeReferenceGroup(next);
+        closeQuick();
+      } : undefined}
       onContrast={viewingPictures && chosen && !reference && !chosen.availability ? conditions => {
         const request: PictureRequest = { kind: 'visual', reference: pictureFile(chosen), contrast: conditions };
         closeQuick();

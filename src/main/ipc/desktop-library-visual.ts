@@ -10,7 +10,8 @@ import { LIBRARY_FRAME_SIDE, prefersSubject, type LibraryVisualComparison, type 
 import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
 import { HashService } from '../services/HashService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
-import { matchesSelectedSource } from '../services/selected-source-version';
+import { matchesSelectedSource, matchesSelectedSourceSync } from '../services/selected-source-version';
+import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { createLibraryEncoder, rankVisualMatch, VisualInferenceError, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
 import type { ArsenalCacheFileGuard } from '../services/arsenal-cache-path';
 import { createVisualCache } from '../services/library-visual-cache';
@@ -187,8 +188,20 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
     const referencePins = new Map<number, string>();
     const referencePaths = new Map<number, string>();
     const candidatePaths = new Map<string, string>();
-    const referencesAllowed = () => !mayPreview || [...referencePaths.values()].every(mayPreview);
+    const referencesAllowed = () => !mayPreview || [...referencePaths].every(([index, canonical]) =>
+      mayPreview(canonical) && mayPreview(path.resolve(references[index]!.root, references[index]!.relativePath)));
     const deniedReference = { ok: false, code: 'UNAVAILABLE', message: 'AGENT_PREVIEW_DISABLED' } as const;
+    const sourceAllowed = (requested: string, canonical: string) => !mayPreview || (mayPreview(requested) && mayPreview(canonical));
+    // Reuse the live metadata-only availability owner. Checking availability
+    // before any final leaf operation is essential for cloud placeholders.
+    async function localPin(requested: string, canonical: string, version: string) {
+      signal.throwIfAborted();
+      if (!referencesAllowed() || !sourceAllowed(requested, canonical)) return false;
+      const availability = await queryWindowsFileAvailability(requested, signal);
+      signal.throwIfAborted();
+      return availability === 'local' && referencesAllowed() && sourceAllowed(requested, canonical) &&
+        matchesSelectedSourceSync(requested, version, canonical);
+    }
     const fileOffset = command.fileOffset ?? 0;
     const directories = { restrictedDirectories: 0, unavailableDirectories: 0 };
     const visited: Array<{ root: string; relativePath: string }> = [];
@@ -244,6 +257,58 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
         const source = candidatePaths.get(path.join(row.root, row.relativePath));
         return !!source && mayPreview(source);
       });
+    }
+    if (response.ok && Array.isArray(response.data.partSuggestions)) {
+      // This separate shortlist can contain items outside the combined top N.
+      // Apply the same final access gates; a revoked/changed suggestion is absent,
+      // never replaced by an unobserved result or leaked through its receipt.
+      for (const [index, canonical] of referencePaths) {
+        if (!referencesAllowed()) return deniedReference;
+        const ref = references[index]!;
+        const local = await localPin(path.resolve(ref.root, ref.relativePath), canonical, referencePins.get(index)!);
+        if (!referencesAllowed()) return deniedReference;
+        if (!local) return { ok: false, code: 'INVALID_REQUEST', message: 'Reference unavailable or changed.' };
+      }
+      const checkedCandidates = new Map<string, boolean>();
+      const pinCandidate = async (row: Pick<RankedImage, 'root' | 'relativePath' | 'sourceVersion'>) => {
+        const requested = path.join(row.root, row.relativePath), canonical = candidatePaths.get(requested);
+        if (!canonical || !referencesAllowed()) return false;
+        if (!checkedCandidates.has(requested)) checkedCandidates.set(requested, await localPin(requested, canonical, row.sourceVersion));
+        return checkedCandidates.get(requested)!;
+      };
+      for (const part of response.data.partSuggestions) {
+        if (!referencesAllowed()) return deniedReference;
+        if (part.candidate && !await pinCandidate(part.candidate)) part.candidate = null;
+      }
+      const availableCandidates = [];
+      if (Array.isArray(response.data.candidates)) for (const row of response.data.candidates) {
+        if (!referencesAllowed()) return deniedReference;
+        if (await pinCandidate(row)) availableCandidates.push(row);
+      }
+      response.data.candidates = availableCandidates;
+      signal.throwIfAborted();
+      if (!referencesAllowed()) return deniedReference;
+      // No awaits between the final metadata/canonical/permission checks and
+      // publication. An earlier source may have changed while a later source
+      // awaited its pin, even when every independent async check succeeded.
+      for (const [index, canonical] of referencePaths) {
+        const ref = references[index]!;
+        if (!sourceAllowed(path.resolve(ref.root, ref.relativePath), canonical) ||
+          !matchesSelectedSourceSync(path.resolve(ref.root, ref.relativePath), referencePins.get(index)!, canonical)) {
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Reference changed.' };
+        }
+      }
+      const stillCurrent = (row: Pick<RankedImage, 'root' | 'relativePath' | 'sourceVersion'>) => {
+        const requested = path.join(row.root, row.relativePath);
+        const canonical = candidatePaths.get(requested);
+        return !!canonical && sourceAllowed(requested, canonical) &&
+          matchesSelectedSourceSync(requested, row.sourceVersion, canonical);
+      };
+      for (const part of response.data.partSuggestions) {
+        if (part.candidate && !stillCurrent(part.candidate)) part.candidate = null;
+      }
+      if (Array.isArray(response.data.candidates)) response.data.candidates = response.data.candidates.filter(stillCurrent);
+      if (!referencesAllowed()) return deniedReference;
     }
     return response;
 
@@ -311,6 +376,9 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
       const scan = { fileOffset, budgetSkipped: 0, filesScanned: 0, reusedFiles: 0, unreadable: 0,
         nextFileOffset: null as number | null };
       const best: RankedImage[] = [], limit = command.limit ?? 12;
+      const positiveSources = references.flatMap((ref, index) => ref.avoid ? [] : [referencePaths.get(index)!]);
+      const partBest = new Map<number, { row: RankedImage; comparison: LibraryVisualComparison }>();
+      const suggestParts = new Set(positiveSources).size > 1;
       for await (const { source, replay } of window()) {
         signal.throwIfAborted();
         if (!referencesAllowed()) return deniedReference;
@@ -369,8 +437,15 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           if (cropsReused && result.reused && (!layout || layout.reused)) scan.reusedFiles++;
           const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature, targets);
           const comparisons = details.map((detail, i) => ({ ...detail, similarity: rank.similarities[i]! }));
+          const row = { root, relativePath, sourceVersion: result.sourceVersion, ...rank, comparisons };
+          if (suggestParts) for (const comparison of comparisons) {
+            const i = comparison.referenceIndex;
+            if (i === undefined || comparison.avoid) continue;
+            const current = partBest.get(i);
+            if (!current || current.comparison.similarity < comparison.similarity) partBest.set(i, { row, comparison });
+          }
           if (best.length === limit && rank.score <= best[best.length - 1]!.score) continue;
-          best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank, comparisons });
+          best.push(row);
           best.sort((a, b) => b.score - a.score);
           if (best.length > limit) best.pop();
         } catch (error) {
@@ -391,6 +466,25 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
           ] },
         } });
       }
+      const partSuggestions = [];
+      if (suggestParts) for (const [i, reference] of references.entries()) {
+        if (reference.avoid) continue;
+        signal.throwIfAborted();
+        if (!referencesAllowed()) return deniedReference;
+        const part = partBest.get(i);
+        let candidate = null;
+        if (part) {
+          const { row, comparison } = part, canonical = candidatePaths.get(path.join(row.root, row.relativePath));
+          if (canonical && await localPin(path.join(row.root, row.relativePath), canonical, row.sourceVersion)) {
+            candidate = { root: row.root, relativePath: row.relativePath, sourceVersion: row.sourceVersion, comparison,
+              related: (await related(row)).map(value => value.nextCommand.params.file),
+              nextCommand: { name: 'library.preview', params: { candidates: [{ root: row.root,
+                relativePath: row.relativePath, expectedSource: row.sourceVersion }] } } };
+          }
+        }
+        partSuggestions.push({ referenceIndex: i, reference: { root: reference.root, relativePath: reference.relativePath,
+          sourceVersion: referencePins.get(i)!, aspect: reference.aspect, region: reference.region }, candidate });
+      }
       await index.flush();
       signal.throwIfAborted();
       const budget = { fileLimit, remainingFiles: fileLimit - Math.max(admitted.size, scan.filesScanned),
@@ -399,6 +493,7 @@ export function createLibraryVisualSearch(userData: string, index: Index, decode
             : admitted.size >= fileLimit || scan.filesScanned >= fileLimit ? 'file-limit' : 'time-limit' };
       return { ok: true, data: { candidates, scan: { ...scan, ...directories }, budget, evidence, method: encoder.method, framing, limitations,
         interpretation: { identity: 'not-established', temperament: 'not-assessed', pose: 'outline-proxy' },
+        ...(suggestParts ? { partSuggestions, composition: 'suggestions-only', completeMatch: 'not-determined' } : {}),
         ...(encoder.modelVersion ? { modelVersion: encoder.modelVersion } : {}),
         ...(encoder.textModelVersion && evidence.some(row => 'kind' in row && row.kind === 'text')
           ? { textModelVersion: encoder.textModelVersion } : {}),

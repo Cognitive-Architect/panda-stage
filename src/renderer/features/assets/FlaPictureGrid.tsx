@@ -16,7 +16,7 @@ export function fileCaption(name: string) {
 export const pictureKey = (item: Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>) => JSON.stringify([item.relativePath, item.sourceVersion]);
 type PictureFile = Pick<FlaLibraryPicture, 'relativePath' | 'sourceVersion'>;
 export const pictureFile = ({ relativePath, sourceVersion }: PictureFile) => ({ relativePath, sourceVersion });
-const focusNames = { color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
+export const focusNames = { appearance: '按外观', color: '按颜色', style: '按画风', pose: '按姿势轮廓', outfit: '按服装', composition: '按构图' };
 const comparisonBasis = { 'whole-appearance': '外观相似', 'local-color-appearance': '局部配色和外观',
   'outline-or-appearance': '轮廓（无有效轮廓时为外观）', palette: '配色',
   'palette-texture-appearance': '配色、纹理和外观', 'spatial-color': '空间色彩', 'text-model': '文本模型' };
@@ -137,6 +137,17 @@ export function FlaPictureGrid({ page, invoke, view, selected, select, onRetriev
         (page.textModelVersion ? ' · 文本：' + page.textModelVersion : '') : undefined}>
       {page.aspect && page.aspect !== 'appearance' && focusNames[page.aspect] + ' · '}
       {methods[page.method]}{page.limitations?.map(reason => ' · ' + methodLimits[reason])} · {page.items.length} 张{page.skipped > 0 && ' · 未读取 ' + page.skipped}
+    </div>}
+    {!!page.partSuggestions?.length && <div className="arsenal-method" role="group" aria-label="独立分项组合建议">
+      <strong>本次扫描窗口的分项建议 · 尚未组合成品，不判定完整匹配</strong>
+      {page.partSuggestions.map(part => <div key={part.referenceIndex}>
+        <span title={part.reference.relativePath}>{part.reference.aspect ? focusNames[part.reference.aspect] : '外观'} · 参考 {leaf(part.reference.relativePath)}
+          {part.reference.region && '（选区）'}</span>
+        {part.candidate ? <Button type="button" variant="secondary" title={part.candidate.relativePath} disabled={locked}
+          onClick={() => { const item = part.candidate; if (item) select({ relativePath: item.relativePath, sourceVersion: item.sourceVersion, related: item.related }); }}>
+          {leaf(part.candidate.relativePath)} · {comparisonBasis[part.candidate.comparison.basis]} · {part.candidate.comparison.similarity.toFixed(2)}
+        </Button> : <span> · 本窗口暂无可核对建议</span>}
+      </div>)}
     </div>}
     <div className="arsenal-tiles" data-layout={view.layout} data-captions={view.captions}
       style={{ '--cover-size': view.size + 'px' } as CSSProperties}>

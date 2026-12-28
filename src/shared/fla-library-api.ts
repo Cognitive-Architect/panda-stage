@@ -33,6 +33,19 @@ export const LibraryVisualComparisonSchema = z.strictObject({
     'outline-or-appearance', 'palette', 'palette-texture-appearance', 'spatial-color', 'text-model']),
 });
 export type LibraryVisualComparison = z.infer<typeof LibraryVisualComparisonSchema>;
+export const LibraryPictureReferenceSchema = z.strictObject({ ...FileIdentity,
+  aspect: LibraryAspectSchema, region: LibraryFrameRegion.optional(),
+});
+export const LibraryPartSuggestionSchema = z.strictObject({
+  referenceIndex: z.int().min(0).max(7),
+  reference: z.strictObject({ root: z.string(), ...FileIdentity, aspect: LibraryAspectSchema.optional(), region: LibraryFrameRegion.optional() }),
+  candidate: z.strictObject({ root: z.string(), ...FileIdentity, comparison: LibraryVisualComparisonSchema,
+    related: z.array(FileIdentity.relativePath).max(8),
+    nextCommand: z.strictObject({ name: z.literal('library.preview'), params: z.strictObject({
+      candidates: z.tuple([z.strictObject({ root: z.string(), relativePath: FileIdentity.relativePath, expectedSource: FileIdentity.sourceVersion })]),
+    }) }).optional() }).nullable(),
+});
+
 
 const SourceAvailability = z.enum(['cloud-only', 'unknown']);
 const CloudFile = z.strictObject({ ...FileIdentity, availability: SourceAvailability.optional() });
@@ -271,8 +284,10 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
     reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
     aspect: LibraryAspectSchema.optional(),
     contrast: z.array(LibraryVisualContrastSchema).min(2).max(8).optional(),
+    references: z.array(LibraryPictureReferenceSchema).min(2).max(6).optional(),
     pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
-    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference) && (!op.references || (!op.pixels && !op.reference && !op.aspect && !op.contrast &&
+      new Set(op.references.map(row => row.aspect)).size === op.references.length)) && (!op.contrast || (!!op.reference && !op.reference.region && !op.aspect &&
       op.contrast.some(row => !row.avoid) && op.contrast.some(row => row.avoid)))),
   z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
@@ -332,6 +347,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
     modelVersion: z.hash('sha256').optional(), textModelVersion: z.hash('sha256').optional(),
     limitations: z.array(LibraryVisualLimitationSchema).optional(),
+    partSuggestions: z.array(LibraryPartSuggestionSchema).max(8).optional(),
     items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
     bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),

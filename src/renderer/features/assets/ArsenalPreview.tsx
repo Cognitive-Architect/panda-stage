@@ -47,10 +47,10 @@ const aspects = [
 ] as const;
 
 export const backgrounds = [['checker', '棋盘背景', Grid2X2], ['dark', '深色背景', Moon], ['light', '浅色背景', Sun]] as const;
-export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, onContrast, cropping, message, fullscreen }: {
+export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, onContrast, onRemember, cropping, message, fullscreen }: {
   fullscreen?: boolean;
   label: string; png?: string; file?: File; onClose(): void; onStep?(direction: number): void;
-  onFind?(region: Region | undefined, image: HTMLImageElement, aspect: LibraryAspect): void; onContrast?(conditions: LibraryVisualContrast[]): void; cropping: boolean; message?: string;
+  onFind?(region: Region | undefined, image: HTMLImageElement, aspect: LibraryAspect): void; onContrast?(conditions: LibraryVisualContrast[]): void; onRemember?(region: Region | undefined, aspect: LibraryAspect): void; cropping: boolean; message?: string;
 }) {
   const [url, setUrl] = useState<string>();
   const [still, setStill] = useState<string>();
@@ -156,6 +156,8 @@ export function ArsenalPreview({ label, png, file, onClose, onStep, onFind, onCo
             try { onFind(area, image.current, aspect); }
             catch { setMediaError('无法读取选区，请换一张图。'); }
           }}>{area ? '搜选区' : '搜全图'}</Button>}
+          {crop && onRemember && <Button variant="secondary" disabled={!size || !src || !!mediaError}
+            onClick={() => onRemember(area, aspect)}>加入或替换此关注点参考</Button>}
           {crop && onContrast && <>
             <Button variant="secondary" disabled={!area || !size || !!mediaError} onClick={() => {
               if (!area) return;
