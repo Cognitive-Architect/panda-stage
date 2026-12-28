@@ -63,9 +63,11 @@ export type ShelfRecords = { items: ShelfRecord[]; filters: Pick<ArsenalFilter, 
 
 // Snapshot user decisions only. Read a cover just before inserting or exporting
 // that row, checking it hasn't changed while another file was being checked.
-export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[]): Promise<ShelfRecords> {
+export async function savedShelf(db: DatabaseSync, directory: string, ids?: string[], authorize?: (root: string) => void): Promise<ShelfRecords> {
   if (!path.isAbsolute(directory)) throw new ShelfNotice('请选择完整的素材目录。');
+  authorize?.(directory);
   const root = await openLibraryRoot(directory).catch(() => path.resolve(directory));
+  authorize?.(root);
   const image = db.prepare('SELECT image FROM choices WHERE root=? AND id=? AND card=? AND identity=?');
   const rows = db.prepare('SELECT id,card,identity FROM choices WHERE root=?' +
     (ids ? ' AND id IN (SELECT value FROM json_each(?))' : '') + ' ORDER BY rowid').all(root, ...(ids ? [JSON.stringify(ids)] : []));
@@ -75,6 +77,7 @@ export async function savedShelf(db: DatabaseSync, directory: string, ids?: stri
   return { filters, items: rows.map(r => {
     const card = ArsenalCardSchema.parse(JSON.parse(String(r.card)));
     return { card, digest: savedDigest(card, String(r.identity)), cover() {
+      authorize?.(root);
       const bytes = image.get(root, r.id!, r.card!, r.identity!)?.image;
       return bytes instanceof Uint8Array ? bytes : undefined;
     } };

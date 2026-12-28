@@ -153,12 +153,12 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       : 'INSERT OR IGNORE INTO agent_preview_blocks(root) VALUES(?)').run(root);
     return previewAccess(root);
   }
-  function mayPreviewPath(input: string, includeDescendants = false) {
+  function mayPreviewPath(input: string, includeDescendants = false, lexicalOnly = false) {
     try {
       const blocks = previewBlocks();
       if (!blocks.length) return true;
       let file = path.resolve(input);
-      try { file = realpathSync.native(file); } catch { /* Check the stored path when offline. */ }
+      if (!lexicalOnly) try { file = realpathSync.native(file); } catch { /* Check the stored path when offline. */ }
       return !blocks.some(root => !path.relative(root, file) || isLibraryDescendant(root, file)
         || (includeDescendants && isLibraryDescendant(file, root)));
     } catch { return false; }
@@ -493,8 +493,16 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
     if (!(row?.image instanceof Uint8Array)) throw Error('未找到候选图。');
     return Buffer.from(row.image).toString('base64');
   }
-  const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
-    transferShelf(database(), root, action, signal);
+  const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal,
+    source: 'agent' | 'director' = 'director') =>
+    transferShelf(database(), root, action, signal, source === 'agent' && action.apply
+      ? (file, covers, subtree) => {
+        // Check the lexical and separately resolved canonical names supplied
+        // by the transfer owner; never resolve a cloud leaf just for permission.
+        if (!access.canOperateLexical(file, 5, undefined, subtree) ||
+            covers && !mayPreviewPath(file, subtree, true))
+          throw new ShelfNotice('助手迁移权限已变化，操作停止；已完成的独立记录保留，请重新核对。');
+      } : undefined);
   return { ...access, run, actors, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),

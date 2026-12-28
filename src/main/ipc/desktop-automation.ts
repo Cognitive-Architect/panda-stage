@@ -2015,7 +2015,7 @@ export async function startDesktopAutomation(options: {
           socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
           socket.once('close', stop);
         }
-        const operation = transfer ? libraryShelf.transfer(command.root, action, control.signal)
+        const operation = transfer ? libraryShelf.transfer(command.root, action, control.signal, 'agent')
           : libraryShelf.run(command.root, action, 'agent', jobs?.shelfSelection.bind(jobs));
         void operation
           .then(result => reply({ ok: true, data: result }), error =>

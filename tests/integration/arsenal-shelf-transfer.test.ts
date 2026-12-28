@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -7,8 +7,22 @@ import { expect, it, vi } from 'vitest';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { libraryTargetCode } from '../../src/main/ipc/desktop-automation-library';
 import { HashService } from '../../src/main/services/HashService';
+import { expandedXflVersion, readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
+import * as windowsVolume from '../../src/main/services/windows-volume';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
 import { FlaLibraryOperationSchema } from '../../src/shared/fla-library-api';
+
+// Hold the real exclusive file open boundary, rather than replacing the
+// transfer or writing a simulated package. Other filesystem calls are real.
+const openGate = vi.hoisted(() => ({ afterOpen: undefined as ((file: unknown) => Promise<void>) | undefined }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, async open(...args: Parameters<typeof actual.open>) {
+    const handle = await actual.open(...args);
+    await openGate.afterOpen?.(args[0]);
+    return handle;
+  } };
+});
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 async function fixture() {
@@ -285,4 +299,133 @@ it('isolates damaged or interrupted rows and never follows a path from a changed
     await expect(shelf.transfer(destination, restore)).rejects.toThrow(/文件头/u);
     expect((await list()).items).toHaveLength(1);
   } finally { await close(); }
+});
+
+it('stops an agent backup when cover permission is withdrawn during exclusive file preparation', async () => {
+  const { root, profile, shelf, keep, list, close } = await fixture();
+  const backup = path.join(profile, 'revoked.arsenal');
+  openGate.afterOpen = async file => { if (file === backup) await shelf.setAgentPreview(root, false); };
+  try {
+    await keep('A.fla', 'A bytes');
+    await expect(shelf.transfer(root, { type: 'backup', file: backup, apply: true }, undefined, 'agent'))
+      .rejects.toThrow('权限已变化');
+    expect(await readFile(backup)).toHaveLength(0);
+    expect((await list(root)).items).toHaveLength(1);
+  } finally { openGate.afterOpen = undefined; await close(); }
+});
+
+it('rechecks agent target authorization after a deferred selected hash for relocation and restore', async () => {
+  const { root, destination, profile, shelf, keep, list, close } = await fixture();
+  const actualHash = HashService.prototype.hashFile;
+  const target = path.join(destination, 'A.fla');
+  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (file, ...args) {
+    const result = await actualHash.call(this, file, ...args);
+    if (file === target) await shelf.setAgentAccess(destination, { level: 1 });
+    return result;
+  });
+  try {
+    await keep('A.fla', 'A bytes');
+    await writeFile(target, 'A bytes');
+    await expect(shelf.transfer(root, { type: 'relocate', destination, apply: true }, undefined, 'agent'))
+      .rejects.toThrow('权限已变化');
+    await shelf.setAgentAccess(destination, { level: 5 });
+    expect((await list()).items).toHaveLength(0);
+    const backup = path.join(profile, 'ordinary.arsenal');
+    await shelf.transfer(root, { type: 'backup', file: backup, apply: true });
+    await expect(shelf.transfer(destination, { type: 'restore', file: backup, apply: true }, undefined, 'agent'))
+      .rejects.toThrow('权限已变化');
+    await shelf.setAgentAccess(destination, { level: 5 });
+    expect((await list()).items).toHaveLength(0);
+    expect((await list(root)).items).toHaveLength(1);
+  } finally { hash.mockRestore(); await close(); }
+});
+
+it('does not reuse an A digest after an intervening B hash replaces A during relocation', async () => {
+  const { root, destination, shelf, keep, list, close } = await fixture();
+  const actualHash = HashService.prototype.hashFile;
+  const a = path.join(destination, 'A.fla'), b = path.join(destination, 'B.fla');
+  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (file, ...args) {
+    const result = await actualHash.call(this, file, ...args);
+    if (file === b) await writeFile(a, 'A replaced');
+    return result;
+  });
+  try {
+    await keep('A.fla', 'A original', 0);
+    await keep('B.fla', 'B original', 0);
+    await keep('A.fla', 'A original', 1);
+    await writeFile(a, 'A original'); await writeFile(b, 'B original');
+    const report = await shelf.transfer(root, { type: 'relocate', destination, apply: true });
+    expect(report).toMatchObject({ total: 3, added: 2, matched: 2, changed: 1 });
+    expect((await list()).items.map(item => [item.candidate.relativePath, item.frameIndex]).sort())
+      .toEqual([['A.fla', 0], ['B.fla', 0]]);
+    expect(await readFile(a, 'utf8')).toBe('A replaced');
+    expect(hash.mock.calls.filter(([file]) => file === a)).toHaveLength(2);
+    expect((await list(root)).items).toHaveLength(3);
+  } finally { hash.mockRestore(); await close(); }
+});
+
+it('keeps expanded XFL records historical without probing target documents or companions', async () => {
+  const { root, destination, profile, shelf, list, close } = await fixture();
+  const relativePath = '展开/DOMDocument.xml';
+  const document = path.join(root, relativePath);
+  try {
+    for (const base of [root, destination]) {
+      await mkdir(path.join(base, '展开', 'LIBRARY'), { recursive: true });
+      await writeFile(path.join(base, relativePath), '<DOMDocument><symbols><Include href="角色.xml"/></symbols></DOMDocument>');
+      await writeFile(path.join(base, '展开', 'LIBRARY', '角色.xml'), '<DOMSymbolItem name="角色"><timeline/></DOMSymbolItem>');
+    }
+    const sourceVersion = await expandedXflVersion(document, undefined, true);
+    const source = await readFlaSourceBytes(document, undefined, sourceVersion);
+    const kept = await shelf.run(root, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
+      sourcePath: document, sourceVersion, sourceDigest: source.sha256, libraryItemName: '角色', frameIndex: 0, frameCount: 1,
+      code: '11112222', pngBase64: png, originalSize: { width: 8, height: 16 },
+    }));
+    expect(kept.kind).toBe('shelf');
+    const backup = path.join(profile, 'expanded.arsenal');
+    await shelf.transfer(root, { type: 'backup', file: backup, apply: true });
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      const moved = await shelf.transfer(root, { type: 'relocate', destination, apply: true }, undefined, 'agent');
+      expect(moved).toMatchObject({ added: 0, matched: 0, unverified: 1 });
+      expect((await list()).items).toHaveLength(0);
+      const recovered = await shelf.transfer(destination, { type: 'restore', file: backup, apply: true }, undefined, 'agent');
+      expect(recovered).toMatchObject({ added: 1, matched: 0, detached: 1, unverified: 1 });
+      expect((await list()).items[0]?.candidate.sourceVersion).toMatch(/^shelf:/u);
+      expect(probe.mock.calls.some(([file]) => file.startsWith(path.join(destination, '展开')))).toBe(false);
+    } finally { probe.mockRestore(); }
+    expect((await list(root)).items[0]?.candidate.sourceVersion).toBe(sourceVersion);
+  } finally { await close(); }
+});
+
+it('stops on a destination directory replacement between selected hashes and preserves only completed records', async () => {
+  const { root, destination, profile, shelf, keep, list, close } = await fixture();
+  const alternate = path.join(profile, '另一库'), moved = destination + '-original';
+  await mkdir(alternate);
+  const actualHash = HashService.prototype.hashFile;
+  const hash = vi.spyOn(HashService.prototype, 'hashFile').mockImplementation(async function (file, ...args) {
+    const result = await actualHash.call(this, file, ...args);
+    if (file === path.join(destination, 'B.fla')) {
+      await rename(destination, moved);
+      await symlink(alternate, destination, 'junction');
+    }
+    return result;
+  });
+  try {
+    await keep('A.fla', 'same A', 0);
+    await keep('B.fla', 'same B', 0);
+    await keep('A.fla', 'same A', 1);
+    for (const directory of [destination, alternate]) {
+      await writeFile(path.join(directory, 'A.fla'), 'same A');
+      await writeFile(path.join(directory, 'B.fla'), 'same B');
+    }
+    await expect(shelf.transfer(root, { type: 'relocate', destination, apply: true }, undefined, 'agent'))
+      .rejects.toThrow('目标目录已变化');
+    expect((await list(alternate)).items).toHaveLength(0);
+    // Return the originally approved directory to its exact path to inspect
+    // its own shelf, not the replacement's. The earlier independent row remains.
+    await rm(destination, { force: true });
+    await rename(moved, destination);
+    expect((await list()).items.map(row => [row.candidate.relativePath, row.frameIndex])).toEqual([['A.fla', 0]]);
+    expect((await list(root)).items).toHaveLength(3);
+  } finally { hash.mockRestore(); await close(); }
 });

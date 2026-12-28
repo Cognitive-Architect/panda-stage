@@ -96,5 +96,5 @@ export function createAgentAccess(database: () => DatabaseSync, hasStore: () => 
       });
     } catch { return false; }
   }
-  return { takeVisual, setAgentAccess: set, agentAccess: read, canOperate, canOperateLexical: (file: string, level: number, projectId?: string) => canOperate(file, level, projectId, false, true) };
+  return { takeVisual, setAgentAccess: set, agentAccess: read, canOperate, canOperateLexical: (file: string, level: number, projectId?: string, subtree = false) => canOperate(file, level, projectId, subtree, true) };
 }

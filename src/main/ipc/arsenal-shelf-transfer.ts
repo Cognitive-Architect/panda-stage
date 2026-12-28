@@ -1,50 +1,107 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ArsenalTransfer } from '../../shared/desktop-automation-api';
 import type { ArsenalCard, ArsenalTransferReport } from '../../shared/fla-library-api';
 import { backupShelf, restoreShelf, sample, shelfSnapshotVersion } from './arsenal-shelf-backup';
 import { HashService } from '../services/HashService';
-import { splitSelectedSourceVersion } from '../services/selected-source-version';
+import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { actorKey, keyFor, sameSymbol, savedShelf, type ShelfRecords, type ShelfRecord, ShelfNotice } from './arsenal-shelf-records';
+import { outerZipVersion } from '../services/fla-library-zip';
 import { libraryTargetCode, openLibraryRoot, resolveLibrarySource } from './desktop-automation-library';
+import { identifyLibrarySource } from './desktop-automation-library-index';
+
+export type ShelfTransferAuthorization = (file: string, covers?: boolean, subtree?: boolean) => void;
 
 type Reason = 'missing' | 'changed' | 'conflicts' | 'unverified';
 
-async function locate(root: string, candidate: ArsenalCard['candidate'], hashes: HashService, signal: AbortSignal) {
+// Match the formal directory identity used for retained native operations.
+// A spelling alone is not a pin: an allowed directory can be replaced by a
+// different, also allowed junction between two selected-file reads.
+function pinDestination(requested: string, canonical: string) {
+  const fail = () => new ShelfNotice('目标目录已变化，迁移停止；先前已完成的独立记录保留。');
+  const fold = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
+  const identity = (file: string) => {
+    const stat = lstatSync(file, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw fail();
+    return [stat.dev, stat.ino, stat.birthtimeNs].map(String).join(':');
+  };
+  let original: string;
+  try { original = identity(canonical); } catch { throw fail(); }
+  const check = () => {
+    try {
+      if (fold(realpathSync(requested)) !== fold(canonical) || identity(canonical) !== original) throw fail();
+    } catch { throw fail(); }
+  };
+  check();
+  return check;
+}
+
+
+async function locate(root: string, candidate: ArsenalCard['candidate'], hashes: HashService, signal: AbortSignal, authorize?: (file: string) => void) {
   try {
     const { relativePath, archiveEntry } = candidate;
-    const result = await resolveLibrarySource({ root, relativePath, archiveEntry }, 'relocate', hashes, signal);
+    authorize?.(path.resolve(root, relativePath));
+    const result = await resolveLibrarySource({ root, relativePath, archiveEntry }, 'relocate', hashes, signal,
+      authorize && (file => { authorize(file); return true; }));
     if (result.reason === 'AMBIGUOUS_MEMBER') return 'conflicts' as const;
     if (result.reason === 'MISSING_MEMBER') return 'missing' as const;
     if (result.reason || !result.selectedVersion) return 'unverified' as const;
+    authorize?.(result.source);
     return { source: result.source, sourceVersion: result.sourceVersion,
       digest: splitSelectedSourceVersion(result.selectedVersion).digest };
   } catch (error) {
+    if (error instanceof ShelfNotice) throw error;
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' as const : 'unverified' as const;
   }
 }
 
 // Each inserted row is independent and idempotent. A stopped copy can be
 // retried without deleting either shelf or overriding destination decisions.
-export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer, signal = new AbortController().signal) {
+export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer,
+  signal = new AbortController().signal, authorize?: ShelfTransferAuthorization) {
   const report: ArsenalTransferReport = { total: 0, matched: 0, added: 0, existing: 0, missing: 0, changed: 0,
     conflicts: 0, unverified: 0, filters: 0, issues: [], next: null, bytes: 0, samples: [], detached: 0, damaged: 0 };
+  const sourceCovers = action.type !== 'restore';
+  let canonical = directory, destCanonical = action.type === 'relocate' ? action.destination : directory;
+  let checkDestination: (() => void) | undefined;
+  const check = () => {
+    signal.throwIfAborted();
+    authorize?.(directory, sourceCovers, true);
+    authorize?.(canonical, sourceCovers, true);
+    if (action.type === 'relocate') {
+      authorize?.(action.destination, false, true);
+      authorize?.(destCanonical, false, true);
+    }
+    checkDestination?.();
+  };
+  check();
   if (action.type === 'restore') {
-    const dest = await openLibraryRoot(directory);
-    return restoreShelf(action, report, signal, (items, filters) => copyShelf(db, dest, items, filters, action, signal, report));
+    const dest = canonical = await openLibraryRoot(directory);
+    checkDestination = pinDestination(directory, dest);
+    check();
+    return restoreShelf(action, report, signal, (items, filters, checkSource) => copyShelf(db, dest, items, filters, action, signal, report, () => { check(); checkSource(); }, authorize),
+      authorize && ((file, covers) => { check(); authorize(file, covers); }));
   }
-  const records = await savedShelf(db, directory, action.ids);
-  if (action.type === 'backup') return backupShelf(records, action, report, signal);
+  const records = await savedShelf(db, directory, action.ids, authorize && (root => { canonical = root; check(); }));
+  check();
+  if (action.type === 'backup') return backupShelf(records, action, report, signal,
+    authorize && ((file, covers) => { check(); authorize(file, covers); }));
   report.sourceVersion = shelfSnapshotVersion(records, signal);
   if (action.apply && action.expectedSourceVersion && report.sourceVersion !== action.expectedSourceVersion)
     throw new ShelfNotice('选集已变化，请重新预览。');
-  const dest = await openLibraryRoot(action.destination);
-  await copyShelf(db, dest, records.items, records.filters, action, signal, report);
+  check();
+  const dest = destCanonical = await openLibraryRoot(action.destination);
+  checkDestination = pinDestination(action.destination, dest);
+  check();
+  await copyShelf(db, dest, records.items, records.filters, action, signal, report, check, authorize);
   return report;
 }
 
 async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
-  filters: ShelfRecords['filters'], action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport) {
+  filters: ShelfRecords['filters'], action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
+  check: () => void, authorize?: ShelfTransferAuthorization) {
   const offset = action.issueOffset ?? 0;
   let problems = 0;
   const issue = (card: ArsenalCard, reason: Reason) => {
@@ -55,22 +112,38 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     report.issues.push({ id: card.id, relativePath, name, archiveEntry, reason });
   };
   const hashes = new HashService();
-  const files = new Map<string, Awaited<ReturnType<typeof locate>>>();
+  // Only a consecutive run can reuse its pin. Returning to A after an
+  // awaited B (or streamed restore record) must hash the actual A again.
+  let last: { key: string; file: Awaited<ReturnType<typeof locate>> } | undefined;
+  const current = (file: Awaited<ReturnType<typeof locate>>, relativePath: string) =>
+    typeof file !== 'string' && !file.sourceVersion.startsWith('xfl:') && matchesSelectedSourceSync(path.resolve(dest, relativePath),
+      file.sourceVersion.startsWith('zip:') ? outerZipVersion(file.sourceVersion) : file.sourceVersion, file.source);
+  const authorizeTarget = authorize && ((file: string) => { check(); authorize(file); });
   const existing = db.prepare('SELECT 1 FROM choices WHERE root=? AND identity=?');
   const otherActor = db.prepare("SELECT 1 FROM choices WHERE " + sameSymbol + " AND json_extract(card,'$.actor') IS NOT ? LIMIT 1");
   const insert = db.prepare('INSERT OR IGNORE INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
   for await (const item of items) {
-    signal.throwIfAborted();
+    check();
     const { card, digest } = item;
     sample(report, card, report.total++, action.sampleOffset);
     const { relativePath, archiveEntry, libraryItemName, sourceTimelineIndex } = card.candidate;
     const key = JSON.stringify([relativePath, archiveEntry]);
-    const file = digest ? files.get(key) ?? await locate(dest, card.candidate, hashes, signal) : 'unverified';
-    signal.throwIfAborted();
-    if (digest) files.set(key, file);
+    // A bundle's DOMDocument is not its complete content/permission pin:
+    // other XML and assets could change independently. Until the formal
+    // owner can prove them all, do not probe or reopen expanded targets.
+    const expanded = identifyLibrarySource(relativePath).extension === 'xfl' || card.candidate.sourceVersion.startsWith('xfl:');
+    let file = digest && !expanded ? action.type !== 'restore' && last?.key === key && typeof last.file !== 'string' &&
+      current(last.file, relativePath) ? last.file
+      : await locate(dest, card.candidate, hashes, signal, authorizeTarget) : 'unverified';
+    check();
+    if (typeof file !== 'string') {
+      authorizeTarget?.(file.source);
+      if (!current(file, relativePath)) file = 'unverified';
+    }
+    last = { key, file };
     const detached = typeof file === 'string' || file.digest !== digest;
     let candidate: ArsenalCard['candidate'];
-    if (detached) {
+    if (typeof file === 'string' || file.digest !== digest) {
       // A backup may be the only copy of the artwork notes. Keep these
       // browsable without treating its metadata or cover as a live source.
       issue(card, typeof file === 'string' ? file : 'changed');
@@ -82,6 +155,7 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
         code: libraryTargetCode(file.source, file.sourceVersion, libraryItemName, sourceTimelineIndex) };
     }
     const identity = keyFor(candidate, card.frameIndex, digest);
+    check();
     if (existing.get(dest, identity)) { report.existing++; continue; }
     if (existing.get(dest, keyFor(candidate, card.frameIndex)) ||
         otherActor.get(dest, actorKey(candidate, libraryItemName), card.actor ?? null)) {
@@ -89,8 +163,11 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
       continue;
     }
     if (action.apply) {
+      check();
       const image = item.cover();
       if (!image) { issue(card, 'conflicts'); continue; }
+      check();
+      if (!detached && !current(file, relativePath)) { issue(card, 'unverified'); continue; }
       const moved = { ...card, id: randomUUID(), candidate };
       if (!insert.run(moved.id, dest, identity, JSON.stringify(moved), image).changes) { issue(card, 'conflicts'); continue; }
       report.added++;
@@ -98,12 +175,14 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
     if (detached) report.detached++;
     else report.matched++;
   }
-  signal.throwIfAborted();
+  check();
   const addFilter = db.prepare('INSERT OR IGNORE INTO saved_filters(id,root,category,query) VALUES(?,?,?,?)');
   const hasFilter = db.prepare('SELECT 1 FROM saved_filters WHERE root=? AND category=? AND query=?');
   for (const filter of filters) {
+    check();
     if (hasFilter.get(dest, filter.group, filter.query)) continue;
     if (action.apply) addFilter.run(randomUUID(), dest, filter.group, filter.query);
     report.filters++;
   }
+  check();
 }
