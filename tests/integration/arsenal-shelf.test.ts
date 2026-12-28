@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { HashService } from '../../src/main/services/HashService';
 import { resolveLibrarySource } from '../../src/main/ipc/desktop-automation-library';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
@@ -463,6 +464,54 @@ it('groups only recorded equal-source bytes and exact target frames without merg
     expect(kept).toMatchObject({ items: expect.arrayContaining(ids.map(id => expect.objectContaining({ id }))) });
     expect(await readdir(root)).toEqual(expect.arrayContaining(names.filter(n => !n.includes('/'))));
   } finally { shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('keeps visual hypotheses separate from exact duplicates and persists a director pair correction', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-similar-variants-')));
+  const root = path.join(dir, 'source'); await mkdir(root);
+  let shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const colors = [[0, 0, 0], [0, 0, 0], [8, 20, 90], [0, 0, 0]];
+  const ids: string[] = [];
+  function cover(index: number) {
+    const data = new Uint8Array(32 * 32 * 4);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+      const visible = index === 3 ? x > 20 && y < 10 : (x >= 4 && x < 26 && y >= 6 && y < 27);
+      data.set([...(visible ? colors[index]! : [255,255,255]), 255], (y * 32 + x) * 4);
+    }
+    return Buffer.from(encodeRgbaPng({ width: 32, height: 32, data })).toString('base64');
+  }
+  try {
+    for (let i = 0; i < 4; i++) {
+      const sourcePath = path.join(root, 'version-' + i + '.fla');
+      const bytes = Buffer.from('different source ' + i); await writeFile(sourcePath, bytes);
+      const result = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        sourcePath, sourceVersion: 'v' + i, sourceDigest: createHash('sha256').update(bytes).digest('hex'),
+        libraryItemName: '同名/演员', archiveEntry: undefined, code: 'ABCDEF0' + i, frameCount: 1, frameIndex: 0,
+        originalSize: { width: i === 1 ? 400 : i === 0 ? 200 : 100, height: i === 1 ? 400 : i === 0 ? 200 : 100 },
+        partEvidence: i === 1 ? 'editable-parts-observed' : 'whole-image-observed', pngBase64: cover(i),
+      }));
+      if (result.kind !== 'shelf') throw Error('Expected retained card');
+      ids.push(result.items[0]!.id);
+    }
+    const first = ids[0]!, second = ids[1]!;
+    const groups = (purpose: 'cover' | 'edit') => shelf.run(root, {type: 'variant-groups', ids, purpose}, 'director');
+    expect(await groups('cover')).toMatchObject({ variants: { groups: ids.map(id => ({
+      basis: 'recorded-frame', members: [{id}],
+    })), similarGroups: [{ basis: 'retained-cover-hypothesis', members: [0,1,2].map(i => ({id: ids[i]})),
+      reasons: expect.arrayContaining(['appearance','recolor-possible','parts-variant-possible']), reason: 'whole-image-observed-size', preferredIds: [first] }] } });
+    expect(await groups('edit')).toMatchObject({ variants: { similarGroups: [{
+      reason: 'editable-parts-observed', preferredIds: [second],
+    }] } });
+    await shelf.run(root, {type: 'variant-separate', ids: [first, second], separated: true}, 'director');
+    shelf.close(); shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const split = await groups('cover');
+    if (split.kind !== 'shelf' || !split.variants) throw Error('Expected comparison');
+    expect(split.variants.separated).toContainEqual([first, second].sort());
+    expect(split.variants.similarGroups!.every(group => ![first,second].every(id => group.members.some(member => member.id === id)))).toBe(true);
+    await shelf.run(root, {type: 'variant-separate', ids: [first, second], separated: false}, 'director');
+    expect(await groups('edit')).toMatchObject({ variants: { separated: [], similarGroups: [{preferredIds: [second]}] } });
+    for (let i = 0; i < 4; i++) expect(await readFile(path.join(root, 'version-' + i + '.fla'), 'utf8')).toBe('different source ' + i);
+  } finally { shelf.close(); await rm(dir, {recursive: true, force: true}); }
 });
 
 it('retains manual actor corrections across reopen and keeps colliding source metadata independent', async () => {

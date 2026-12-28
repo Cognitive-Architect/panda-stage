@@ -414,6 +414,59 @@ it('compares recorded duplicate frames by selected purpose and opens an independ
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
+it('lets the director split and restore a visual hypothesis without reconnecting a source', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const cards: ArsenalCard[] = ['whole.fla','same.zip','same.zip'].map((relativePath, i) => ({
+    id: crypto.randomUUID(), source: 'director', candidate: { relativePath, libraryItemName: '演员',
+      sourceVersion: 'v' + i, ...(i ? {archiveEntry: 'actor-' + i + '.fla'} : {}), code: '1122334' + i }, frameIndex: 0, frameCount: 1, note: '',
+    decision: 'keep', approved: false, tags: [], favorite: false, originalSize: { width: 100, height: 100 },
+  }));
+  let split = false;
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'cover') return { kind: 'thumbnail', pngBase64: 'AQID' };
+    if (op.action.type === 'variant-separate') {
+      split = op.action.separated;
+      return {kind: 'shelf', items: [], next: null};
+    }
+    if (op.action.type === 'variant-groups') return {kind: 'shelf', items: [], next: null, variants: {
+      purpose: op.action.purpose,
+      groups: cards.map((card, i) => ({basis:'recorded-frame' as const, sourceSha256: String(i).repeat(64),
+        members:[card], reason:'recorded-size' as const, preferredIds:[card.id]})),
+      similarGroups: split ? [] : [{basis:'retained-cover-hypothesis' as const, members:cards,
+        reasons:['appearance' as const,'parts-variant-possible' as const], reason:'recorded-size' as const, preferredIds:[cards[0]!.id]}],
+      separated: split ? [[cards[1]!.id,cards[2]!.id]] : [],
+    }};
+    return {kind: 'shelf', items: cards, next: null};
+  });
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, { query: '', invoke, onPick: vi.fn(), isSelected: () => false, locked: false, revision: 0 })));
+    for (const button of el.querySelectorAll<HTMLButtonElement>('[aria-label="加入对比"]')) await act(async () => button.click());
+    await act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === '核对重复版本')!.click());
+    const section = el.querySelector('[aria-label="重复版本核对"]')!;
+    expect(section.textContent).toContain('可能是整图与分件版');
+    const similar = section.querySelector('[aria-label="疑似相似版本组"]')!;
+    const picker = [...similar.querySelectorAll<HTMLSelectElement>('select')].find(select => select.getAttribute('aria-label')?.includes('actor-1.fla'))!;
+    picker.value = cards[2]!.id;
+    await act(async () => picker.dispatchEvent(new Event('change', {bubbles:true})));
+    const button = picker.closest('div')!.querySelector('button')!;
+    expect(similar.textContent).toContain('actor-1.fla');
+    expect(similar.textContent).toContain('版本 v1');
+    expect(similar.textContent).toContain('actor-2.fla');
+    expect(similar.textContent).toContain('版本 v2');
+    await act(async () => button.click());
+    expect(invoke).toHaveBeenCalledWith({kind:'shelf', action:{type:'variant-separate',ids:[cards[1]!.id,cards[2]!.id],separated:true}});
+    expect(section.textContent).not.toContain('疑似相似版本（3）');
+    expect(section.textContent).toContain('已分开 same.zip / actor-1.fla');
+    expect(section.textContent).toContain('版本 v2');
+    await act(async () => [...section.querySelectorAll('button')].find(b => b.textContent === '恢复相似核对')!.click());
+    expect(section.textContent).toContain('疑似相似版本（3）');
+    expect(invoke).not.toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'reconnect' }) });
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
 it('keeps exact-collision actor corrections separately selectable, shows the reason and recorded evidence', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const cards: ArsenalCard[] = [0, 1].map(() => ({

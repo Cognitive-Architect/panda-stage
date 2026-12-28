@@ -2,6 +2,8 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { ArsenalCardSchema, ArsenalActorCorrectionSchema, type ArsenalActorCorrection, type ArsenalCard, type ArsenalFilter, type ArsenalVariantComparison } from '../../shared/fla-library-api';
 import { openLibraryRoot } from './desktop-automation-library';
+import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
+import { aspectSimilarity } from '../services/library-visual-aspects';
 
 // Only fixed user-facing diagnostics may cross the command boundary.
 export class ShelfNotice extends Error {}
@@ -119,28 +121,130 @@ export async function savedShelf(db: DatabaseSync, directory: string, ids?: stri
 }
 
 
+export function recordedVariantKey({ card, digest }: { card: ArsenalCard; digest?: string }) {
+  const { candidate, frameIndex, id } = card;
+  const target = candidate.sourceTimelineIndex === undefined ? ['symbol', candidate.libraryItemName] : ['scene', candidate.sourceTimelineIndex];
+  return digest ? JSON.stringify([digest, candidate.archiveEntry ?? null, target, frameIndex]) : JSON.stringify(['unverified', id]);
+}
+
+type VariantMember = ArsenalVariantComparison['groups'][number]['members'][number];
+function coverRecommendation(members: VariantMember[]) {
+  const whole = members.filter(member => member.partEvidence === 'whole-image-observed');
+  const eligible = whole.length ? whole : members;
+  if (eligible.some(member => !member.originalSize)) return {
+    reason: whole.length ? 'whole-image-observed-size-unverified' as const : 'size-unverified' as const,
+    preferredIds: whole.map(member => member.id),
+  };
+  const area = (member: VariantMember) => BigInt(member.originalSize!.width) * BigInt(member.originalSize!.height);
+  const largest = eligible.reduce((max, member) => area(member) > max ? area(member) : max, 0n);
+  return { reason: whole.length ? 'whole-image-observed-size' as const : 'recorded-size' as const,
+    preferredIds: eligible.filter(member => area(member) === largest).map(member => member.id) };
+}
+
 /** Compare only the record of an exact inspected source, target and frame.
  * Every card retains its separate path, metadata version and author feedback.
  * No image decoding, semantic identity or current-file equality is inferred. */
-export function compareRecordedFrames(records: readonly { card: ArsenalCard; digest?: string }[],
+export function compareRecordedFrames(records: readonly { card: ArsenalCard; digest?: string; cover?: Uint8Array }[],
   purpose: ArsenalVariantComparison['purpose']): ArsenalVariantComparison {
   const groups = new Map<string, { digest?: string; members: ArsenalVariantComparison['groups'][number]['members'] }>();
   for (const { card, digest } of records) {
-    const { candidate, frameIndex, frameCount, originalSize, id } = card;
-    const target = candidate.sourceTimelineIndex === undefined ? ['symbol', candidate.libraryItemName] : ['scene', candidate.sourceTimelineIndex];
-    const key = digest ? JSON.stringify([digest, candidate.archiveEntry ?? null, target, frameIndex]) : JSON.stringify(['unverified', id]);
+    const { candidate, frameIndex, frameCount, originalSize, id, partEvidence } = card;
+    const key = recordedVariantKey({ card, digest });
     const group = groups.get(key) ?? { digest, members: [] };
-    group.members.push({ id, candidate, frameIndex, frameCount, originalSize });
+    group.members.push({ id, candidate, frameIndex, frameCount, originalSize, partEvidence });
     groups.set(key, group);
   }
   return { purpose, groups: [...groups.values()].map(({ digest, members }) => {
     const base = { members, ...(digest ? { sourceSha256: digest } : {}),
       basis: !digest ? 'unverified' as const : members.length > 1 ? 'same-recorded-frame' as const : 'recorded-frame' as const };
     if (!digest) return { ...base, reason: 'source-identity-unverified', preferredIds: [] };
-    if (purpose === 'edit') return { ...base, reason: 'editable-parts-unverified', preferredIds: [] };
-    if (members.some(member => !member.originalSize)) return { ...base, reason: 'size-unverified', preferredIds: [] };
-    const area = (member: typeof members[number]) => BigInt(member.originalSize!.width) * BigInt(member.originalSize!.height);
-    const largest = members.reduce((max, member) => area(member) > max ? area(member) : max, 0n);
-    return { ...base, reason: 'recorded-size', preferredIds: members.filter(member => area(member) === largest).map(member => member.id) };
+    if (purpose === 'edit') {
+      // Exact-source duplicates share evidence, but only suggest records actually
+      // observed through the native editable preview.
+      const editable = members.filter(member => member.partEvidence === 'editable-parts-observed');
+      return { ...base, reason: editable.length ? 'editable-parts-observed' : 'editable-parts-unverified', preferredIds: editable.map(member => member.id) };
+    }
+    return { ...base, ...coverRecommendation(members) };
   }) };
+}
+
+
+type VariantRecord = { card: ArsenalCard; digest?: string; cover?: Uint8Array };
+const layoutSide = 16, layoutPixels = layoutSide * layoutSide;
+/** Saved covers are bounded local thumbnails, not original pixels or actor recognition.
+ * Reuse the existing PNG decoder and visual contour/appearance comparison. */
+function variantLayout(bytes?: Uint8Array) {
+  if (!bytes || bytes.byteLength > 1024 * 1024) return;
+  try {
+    const { width, height, data } = decodeRgbaPng(bytes, 384 * 384);
+    const layout = new Float32Array(layoutPixels * 3);
+    // Area-bin the already-retained cover, composited onto white just like
+    // the basic library encoder. No new source read or rendering.
+    for (let y = 0; y < layoutSide; y++) for (let x = 0; x < layoutSide; x++) {
+      const left = Math.floor(x * width / layoutSide), top = Math.floor(y * height / layoutSide);
+      const right = Math.max(left + 1, Math.floor((x + 1) * width / layoutSide));
+      const bottom = Math.max(top + 1, Math.floor((y + 1) * height / layoutSide));
+      const pos = y * layoutSide + x, count = (right - left) * (bottom - top);
+      for (let sy = top; sy < bottom; sy++) for (let sx = left; sx < right; sx++) {
+        const i = (sy * width + sx) * 4, alpha = data[i + 3]! / 255;
+        for (let channel = 0; channel < 3; channel++) {
+          const index = pos + channel * layoutPixels;
+          layout[index]! += ((data[i + channel]! / 255) * alpha + 1 - alpha) / count;
+        }
+      }
+    }
+    // Uniform/blank covers are not positive outline evidence.
+    let energy = 0;
+    for (let i = 0; i < layoutPixels; i++) for (let channel = 0; channel < 3; channel++) {
+      const j = channel * layoutPixels + i;
+      if (i % layoutSide) energy += (layout[j]! - layout[j - 1]!) ** 2;
+      if (i >= layoutSide) energy += (layout[j]! - layout[j - layoutSide]!) ** 2;
+    }
+    if (energy < 1) return;
+    return layout;
+  } catch { return; }
+}
+
+const variantPair = (a: string, b: string) => JSON.stringify([a, b].sort());
+export function compareSimilarRecordedFrames(records: readonly VariantRecord[], purpose: ArsenalVariantComparison['purpose'],
+  separated: ReadonlySet<string>): NonNullable<ArsenalVariantComparison['similarGroups']> {
+  const eligible = records.flatMap(record => {
+    // Historical byte identity is mandatory; a metadata-only card can never
+    // prove that a hypothesis refers to a stable version.
+    if (!record.digest) return [];
+    const layout = variantLayout(record.cover);
+    return layout ? [{ ...record, layout }] : [];
+  });
+  type Row = typeof eligible[number];
+  type Reason = 'appearance' | 'recolor-possible' | 'parts-variant-possible';
+  function relation(a: Row, b: Row): Reason[] {
+    if (separated.has(variantPair(a.card.id, b.card.id))) return [];
+    if (a.card.actor && b.card.actor && a.card.actor !== b.card.actor) return [];
+    const appearance = aspectSimilarity('composition', 0, a.layout, b.layout);
+    const contour = aspectSimilarity('pose', 0, a.layout, b.layout);
+    // Strong shared arrangement and contours are only a visual hypothesis.
+    // Different actor labels always win; author names alone never qualify.
+    if (contour < .88 || appearance < .72) return [];
+    const result: Reason[] = ['appearance'];
+    if (aspectSimilarity('color', 0, a.layout, b.layout) < .8) result.push('recolor-possible');
+    if (a.card.partEvidence && b.card.partEvidence && a.card.partEvidence !== b.card.partEvidence) result.push('parts-variant-possible');
+    return result;
+  }
+  const groups: Row[][] = [];
+  // Complete-link grouping avoids a chain of pairwise similarities joining
+  // candidates that fail their direct visual comparison or director split.
+  for (const row of eligible) {
+    const group = groups.find(rows => rows.every(other => relation(row, other).length));
+    if (group) group.push(row); else groups.push([row]);
+  }
+  return groups.flatMap<NonNullable<ArsenalVariantComparison['similarGroups']>[number]>(group => {
+    if (group.length < 2 || new Set(group.map(recordedVariantKey)).size < 2) return [];
+    const reasons = [...new Set(group.flatMap((row, i) => group.slice(i + 1).flatMap(other => relation(row, other))))];
+    const members = group.map(({ card: { id, candidate, frameIndex, frameCount, originalSize, partEvidence } }) =>
+      ({ id, candidate, frameIndex, frameCount, originalSize, partEvidence }));
+    const editable = members.filter(member => member.partEvidence === 'editable-parts-observed');
+    if (purpose === 'edit') return [{ members, reasons, basis: 'retained-cover-hypothesis' as const,
+      reason: editable.length ? 'editable-parts-observed' as const : 'editable-parts-unverified' as const, preferredIds: editable.map(member => member.id) }];
+    return [{ members, reasons, basis: 'retained-cover-hypothesis' as const, ...coverRecommendation(members) }];
+  });
 }

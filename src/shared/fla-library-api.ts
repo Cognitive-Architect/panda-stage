@@ -127,7 +127,9 @@ export const ArsenalCardSchema = z.strictObject({
   id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
   approvedBy: z.enum(['agent', 'director', 'both']).optional(),
   legacyApproval: z.literal(true).optional(),
-  frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
+  frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(),
+  // Historical native inspection, not a promise that current bytes can be edited.
+  partEvidence: z.enum(['editable-parts-observed', 'whole-image-observed']).optional(), ...Feedback.shape,
 });
 export const ArsenalInspectionHandoffSchema = z.strictObject({
   kind: z.literal('inspection-handoff'), batchId: z.uuid(),
@@ -204,15 +206,24 @@ export const ArsenalTaxonomyMappingSchema = z.strictObject({ id: z.uuid(),
 export type ArsenalTaxonomyMapping = z.infer<typeof ArsenalTaxonomyMappingSchema>;
 const TaxonomyLookup = z.enum(['literal', 'synonym', 'related']);
 const VariantPurpose = z.enum(['cover', 'edit']);
-const VariantMember = ArsenalCardSchema.pick({ id: true, candidate: true, frameIndex: true, frameCount: true, originalSize: true });
+const VariantMember = ArsenalCardSchema.pick({ id: true, candidate: true, frameIndex: true, frameCount: true, originalSize: true, partEvidence: true });
+const VariantPair = z.tuple([z.uuid(), z.uuid()]).refine(pair => pair[0] !== pair[1]);
 export const ArsenalVariantComparisonSchema = z.strictObject({ purpose: VariantPurpose,
   groups: z.array(z.strictObject({
     basis: z.enum(['same-recorded-frame', 'recorded-frame', 'unverified']),
     sourceSha256: z.hash('sha256').optional(),
     members: z.array(VariantMember).min(1).max(48),
-    reason: z.enum(['recorded-size', 'size-unverified', 'editable-parts-unverified', 'source-identity-unverified']),
+    reason: z.enum(['recorded-size', 'whole-image-observed-size', 'whole-image-observed-size-unverified', 'size-unverified', 'editable-parts-unverified', 'editable-parts-observed', 'source-identity-unverified']),
     preferredIds: z.array(z.uuid()).max(48),
   })).max(48),
+  similarGroups: z.array(z.strictObject({
+    members: z.array(VariantMember).min(2).max(48),
+    basis: z.literal('retained-cover-hypothesis'),
+    reasons: z.array(z.enum(['appearance', 'recolor-possible', 'parts-variant-possible'])).min(1).max(3),
+    reason: z.enum(['recorded-size', 'whole-image-observed-size', 'whole-image-observed-size-unverified', 'size-unverified', 'editable-parts-observed', 'editable-parts-unverified']),
+    preferredIds: z.array(z.uuid()).max(48),
+  })).max(24).optional(),
+  separated: z.array(VariantPair).max(1128).optional(),
 });
 export type ArsenalVariantComparison = z.infer<typeof ArsenalVariantComparisonSchema>;
 export const ArsenalActorCorrectionSchema = z.strictObject({
@@ -350,6 +361,7 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('actor-trial-feedback'), anchor: ActorTrialIdentity, id: z.uuid(), note: z.string().trim().min(1).max(400) }),
   z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48), includeHistory: z.boolean().optional() }),
   z.strictObject({ type: z.literal('variant-groups'), ids: z.array(z.uuid()).min(1).max(48), purpose: VariantPurpose }),
+  z.strictObject({ type: z.literal('variant-separate'), ids: VariantPair, separated: z.boolean() }),
   z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
   z.strictObject({ type: z.literal('actor-undo'), receipt: z.uuid() }),
   z.strictObject({ type: z.literal('cover'), id: z.uuid() }),

@@ -1595,6 +1595,50 @@ it.each(['sequence', 'graphic'] as const)('recovers a lost library.place %s repl
   }
 }, 30_000);
 
+it('retains native exact-frame editable parts evidence through the library inspection and shelf owner', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-variant-evidence-')));
+  const file = path.join(dir, 'actor.fla');
+  await writeFile(file, await twoActors());
+  const service = inspector();
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined },
+  });
+  const parts = new FlaPartPreviewService({ flaImportService: service, renderSession: snapshots,
+    rasterizer: { rasterize: async ({ width, height, pixelCount }) => ({
+      pngBytes: encodeRgbaPng({ width, height, data: Buffer.alloc(4 * pixelCount, 255) }), width, height, pixelCount,
+    }), cancel: () => false, close: () => undefined } });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, parts);
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf });
+  try {
+    const found = await browser.read(dir, { kind: 'search', search: '乙 背面' });
+    if (found?.kind !== 'page' || !found.items[0]) throw Error('No actual actor');
+    const { relativePath, sourceVersion, libraryItemName } = found.items[0];
+    const preview = await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName });
+    if (preview?.kind !== 'preview') throw Error('No actual preview');
+    const selector = { jobId: preview.jobId, previewId: preview.previewId };
+    const keep = () => browser.read(dir, {kind:'shelf', action:{type:'keep',...selector}});
+    const unverified = await keep();
+    if (unverified?.kind !== 'shelf') throw Error('No retained card');
+    expect(unverified.items[0]).not.toHaveProperty('partEvidence');
+    const started = jobs.startParts(preview.jobId, preview.target.renderTargetId, 'parts', preview.target.selectedFrameIndex ?? 0);
+    if (!started.ok) throw Error(started.message);
+    await vi.waitFor(() => expect(jobs.partStatus(preview.jobId, String(started.data.previewId))).toMatchObject({
+      ok:true, data:{status:'completed', capability:'EDITABLE_PARTS_READY', units:[expect.any(Object),expect.any(Object)]},
+    }));
+    const observed = await keep();
+    expect(observed).toMatchObject({kind:'shelf',items:[{id:unverified.items[0]!.id,partEvidence:'editable-parts-observed'}]});
+    expect(await shelf.run(dir, {type:'variant-groups', ids:[unverified.items[0]!.id], purpose:'edit'}, 'director'))
+      .toMatchObject({variants:{groups:[{reason:'editable-parts-observed', preferredIds:[unverified.items[0]!.id]}]}});
+  } finally { browser.close(); jobs.close(); parts.close(); snapshots.close(); shelf.close(); await rm(dir,{recursive:true,force:true}); }
+});
+
 it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
   const source = path.join(dir, 'batch-id.fla');

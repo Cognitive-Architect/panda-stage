@@ -516,7 +516,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ ...result.data, code: job.symbol.code, actions });
     },
     shelfSelection(id: string, previewId: string) {
-      const job = live(id)?.job;
+      const current = live(id);
+      const job = current?.job;
       const symbol = job?.symbol;
       if (!job?.expectedSourceVersion || !symbol || symbol.previewId !== previewId) return;
       const shown = job.shown?.get(previewId)?.snapshot;
@@ -524,10 +525,25 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const result = this.previewStatus(id, previewId);
       if (!result.ok || result.data.status !== 'completed' || typeof result.data.pngBase64 !== 'string') return;
       const { metadata, digest } = splitSelectedSourceVersion(job.expectedSourceVersion);
+      const candidates = [...(job.parts?.values() ?? [])].filter(entry =>
+        entry.purpose === 'parts' && !entry.cancelled && !entry.failed &&
+        entry.target.renderTargetId === shown.target.renderTargetId &&
+        entry.target.selectedFrameIndex === (shown.target.selectedFrameIndex ?? 0));
+      const latest = candidates.sort((a, b) => b.generation - a.generation)[0];
+      const observed = latest?.response;
+      let partEvidence: 'editable-parts-observed' | 'whole-image-observed' | undefined;
+      if (digest && observed?.ok && latest) {
+        if (observed.capability === 'WHOLE_IMAGE_ONLY') partEvidence = 'whole-image-observed';
+        else if (observed.capability === 'EDITABLE_PARTS_READY') {
+          const units = parts?.getPreviewParts(observed.planId, current!.result.sessionId, latest.generation);
+          if (units && units.length > 1 && units.every(unit => !unit.partStatus || unit.partStatus === 'ready'))
+            partEvidence = 'editable-parts-observed';
+        }
+      }
       return { sourcePath: job.sourcePath, sourceVersion: metadata, ...(digest ? { sourceDigest: digest } : {}),
         libraryItemName: symbol.libraryItemName, code: symbol.code, archiveEntry: symbol.archiveEntry,
         ...(symbol.sourceTimelineIndex !== undefined ? { sourceTimelineIndex: symbol.sourceTimelineIndex } : {}),
-        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount,
+        frameIndex: shown.target.selectedFrameIndex ?? 0, frameCount: shown.target.frameCount, ...(partEvidence ? { partEvidence } : {}),
         originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },
     async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5, motionRange?: FlaSourceMotionRange,
