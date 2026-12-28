@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -13,6 +14,8 @@ import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-se
 import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
 import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
+import * as windowsVolume from '../../src/main/services/windows-volume';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
@@ -292,6 +295,242 @@ it('previews the second of two identically named scenes, follows the first visib
     expect(jobs.sequenceManifest(jobId, sequenceId)?.range.renderTargetId).toBe(target.renderTargetId);
     expect(await jobs.symbolFrames(jobId, previewId)).toMatchObject({ ok: false });
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('queues two native inspection batches, drains one item, reorders and resumes only unfinished retained cards', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-inspection-queue-'));
+  const materials = path.join(dir, 'real'), alias = path.join(dir, 'alias');
+  const bytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const open = async () => {
+    const service = inspector();
+    const snapshots = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: id => {
+        const session = service.getSession(id);
+        return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+      } },
+      rasterizer: { rasterize: async () => ({ pngBytes: bytes, width: 3, height: 3, pixelCount: 9 }),
+        cancel: () => false, close: () => undefined },
+    });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots);
+    const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+      cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+      flaInspection: jobs, libraryShelf: shelf });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    return { service, jobs, shelf, close, run, descriptor: path.join(dir, descriptor) };
+  };
+  let watcher: ReturnType<typeof spawn> | undefined;
+  let session: Awaited<ReturnType<typeof open>> | undefined;
+  let release!: () => void, releaseUrgent!: () => void, releaseRetain!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const blockedRetain = new Promise<void>(resolve => { releaseRetain = resolve; });
+  const blockedUrgent = new Promise<void>(resolve => { releaseUrgent = resolve; });
+  try {
+    await mkdir(materials);
+    await symlink(materials, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await writeFile(path.join(materials, 'slow.fla'), await twoActors());
+    await writeFile(path.join(materials, 'urgent.fla'), await twoActors());
+    session = await open();
+    const search = async (file: string) => (await session!.run('library.search', { roots: [materials], file,
+      scope: 'fla-stage', search: '乙 背面' })).data.candidates[0].nextCommand.params;
+    const slow = await search('slow.fla'), urgent = { ...await search('urgent.fla'), root: alias };
+    const A = randomUUID(), B = randomUUID(), C = randomUUID(), D = randomUUID(), E = randomUUID();
+    const queue = (action: object) => session!.run('library.inspect.queue', { action });
+    const status = async (batchId: string) => (await queue({ type: 'status', batchId })).data.batches[0];
+    const inspect = session.service.inspectSource.bind(session.service);
+    const checking = vi.spyOn(session.service, 'inspectSource').mockImplementationOnce(inspect).mockImplementationOnce(async (...args) => {
+      await blocked;
+      return inspect(...args);
+    }).mockImplementationOnce(async (...args) => {
+      await blockedUrgent;
+      return inspect(...args);
+    });
+    expect((await queue({ type: 'submit', batchId: A, retain: true, candidates: [
+      slow, { ...slow, libraryItemName: '甲/背面' }, { ...slow, libraryItemName: '道具/空闲' },
+    ] })).data.batch).toMatchObject({ completed: 0, pending: 3 });
+    const first = await vi.waitFor(async () => {
+      expect(checking).toHaveBeenCalledTimes(2);
+      const result = await status(A);
+      expect(result).toMatchObject({ completed: 1, pending: 2,
+        items: [{ status: 'completed', shelfId: expect.any(String) }, { status: 'checking' }, { status: 'pending' }] });
+      return result.items[0].shelfId;
+    }, { timeout: 10_000 });
+    expect((await session.run('library.shelf', { root: materials, action: { type: 'list' } })).data.items)
+      .toContainEqual(expect.objectContaining({ id: first }));
+    await queue({ type: 'submit', batchId: B, retain: true, candidates: [urgent] });
+    await queue({ type: 'move', batchId: B, beforeId: A });
+    expect((await queue({ type: 'status' })).data.batches.map((batch: { batchId: string }) => batch.batchId)).toEqual([B, A]);
+    session.jobs.setQueueForegroundBlocked(true);
+    release();
+    const drained = await vi.waitFor(async () => {
+      const result = await status(A);
+      expect(result).toMatchObject({ status: 'foreground-paused', completed: 2, pending: 1 });
+      return result;
+    });
+    expect(await status(B)).toMatchObject({ status: 'foreground-paused', completed: 0, pending: 1 });
+    expect(checking).toHaveBeenCalledTimes(2);
+    watcher = spawn(process.execPath, ['scripts/panda-live.cjs', '--session-file', session.descriptor, 'stream']);
+    const lines = createInterface({ input: watcher.stdout! })[Symbol.asyncIterator]();
+    const watchId = randomUUID();
+    const readLine = async () => JSON.parse(String((await lines.next()).value));
+    watcher.stdin!.write(JSON.stringify({ id: watchId, command: { name: 'watch', status: {
+      name: 'library.inspect.queue', action: { type: 'status', batchId: B } }, intervalMs: 250, timeoutMs: 10_000 } }) + '\n');
+    expect(await readLine()).toMatchObject({ id: watchId, result: { data: { watching: watchId } } });
+    expect(await readLine()).toMatchObject({ id: watchId, event: 'receipt', state: 'progress',
+      result: { data: { status: 'foreground-paused' } } });
+    session.jobs.setQueueForegroundBlocked(false);
+    // Both batches are still enabled: the actual next native parser must
+    // belong to moved batch B, rather than slow A's remaining candidate.
+    await vi.waitFor(() => expect(checking).toHaveBeenCalledTimes(3));
+    expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
+    expect(await status(A)).toMatchObject({ status: 'queued', completed: 2, pending: 1 });
+    const cancelled = (await queue({ type: 'cancel', batchId: A })).data.batch;
+    expect(cancelled).toMatchObject({ status: 'cancelled', completed: 2, pending: 1,
+      notification: { status: 'cancelled', completed: 2, pending: 1 } });
+    releaseUrgent();
+    let event;
+    do { event = await readLine(); } while (event.state === 'progress');
+    expect(event).toMatchObject({ id: watchId, event: 'receipt', state: 'settled',
+      result: { data: { status: 'completed', notification: { status: 'completed', completed: 1 } } } });
+    watcher.stdin!.end();
+    const urgentDone = await vi.waitFor(async () => {
+      const result = await status(B);
+      expect(result).toMatchObject({ status: 'completed', completed: 1, pending: 0,
+        notification: { status: 'completed', completed: 1 } });
+      return result;
+    }, { timeout: 10_000 });
+    expect(checking.mock.calls.map(([file]) => path.basename(file))).toEqual(['slow.fla', 'slow.fla', 'urgent.fla']);
+    expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2, pending: 1 });
+    // The granted alias remains lexically outside the now-revoked canonical
+    // directory. Status must not leak the historical preview or shelf card.
+    await session.shelf.setAgentPreview(materials, false);
+    expect(session.shelf.mayPreview(alias)).toBe(true);
+    const probe = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability');
+    try {
+      const redacted = await status(B);
+      expect(redacted).toMatchObject({ completed: 1, items: [{ reason: 'AGENT_PREVIEW_DISABLED' }] });
+      expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].shelfId);
+      expect(JSON.stringify(redacted)).not.toContain(urgentDone.items[0].previewSha256);
+      expect(redacted.items[0]).not.toHaveProperty('libraryItemName');
+      expect(probe).not.toHaveBeenCalled();
+    } finally { probe.mockRestore(); }
+    await session.shelf.setAgentPreview(materials, true);
+    session.close(); session = await open();
+    const freshChecking = vi.spyOn(session.service, 'inspectSource');
+    expect(await status(A)).toMatchObject({ status: 'cancelled', completed: 2 });
+    expect(await status(B)).toMatchObject({ status: 'completed', completed: 1, items: [{ shelfId: urgentDone.items[0].shelfId }] });
+    expect(freshChecking).not.toHaveBeenCalled();
+    await queue({ type: 'resume', batchId: A });
+    await vi.waitFor(async () => expect(await status(A)).toMatchObject({ status: 'completed', completed: 3,
+      items: [{ shelfId: first }, { shelfId: drained.items[1].shelfId }, { status: 'completed' }] }), { timeout: 10_000 });
+    expect(freshChecking).toHaveBeenCalledTimes(1);
+
+    // A native shelf keep has already committed; simulate the Main shutdown
+    // before the queue could record that successful per-item receipt.
+    const storeKeep = session.shelf.run.bind(session.shelf);
+    let kept: string | undefined;
+    const keep = vi.spyOn(session.shelf, 'run').mockImplementation(async (...args) => {
+      const result = await storeKeep(...args);
+      if (args[1].type === 'keep' && result.kind === 'shelf') {
+        kept = result.items[0]?.id;
+        await blockedRetain;
+      }
+      return result;
+    });
+    await queue({ type: 'submit', batchId: C, retain: true, candidates: [{ ...urgent, libraryItemName: '甲/背面' }] });
+    await vi.waitFor(async () => {
+      expect(kept).toBeDefined();
+      expect(await status(C)).toMatchObject({ status: 'running', items: [{ phase: 'retaining', status: 'checking' }] });
+    }, { timeout: 10_000 });
+    expect((await queue({ type: 'cancel', batchId: C })).data.batch.status).toBe('cancelling');
+    session.close(); releaseRetain(); keep.mockRestore(); session = await open();
+    const afterCrash = vi.spyOn(session.service, 'inspectSource');
+    expect(await status(C)).toMatchObject({ status: 'cancelled',
+      notification: { status: 'cancelled', completed: 0, failed: 0, pending: 1, finishedAt: expect.any(Number) },
+      items: [{ status: 'pending', continuation: 'resume-exact' }] });
+    await queue({ type: 'resume', batchId: C });
+    await vi.waitFor(async () => expect(await status(C)).toMatchObject({ status: 'completed',
+      items: [{ shelfId: kept, continuation: 'retained' }] }), { timeout: 10_000 });
+    expect(afterCrash).not.toHaveBeenCalled();
+
+    // Actual retain commit followed by a lost receipt while Main stays alive:
+    // reconcile the saved card rather than reporting a failed write.
+    const realKeep = session.shelf.run.bind(session.shelf);
+    let lostId: string | undefined, revokeOnKeep = false;
+    const lost = vi.spyOn(session.shelf, 'run').mockImplementation(async (...args) => {
+      const result = await realKeep(...args);
+      if (args[1].type === 'keep' && result.kind === 'shelf') {
+        lostId = result.items[0]?.id;
+        if (revokeOnKeep) await session!.shelf.setAgentPreview(materials, false);
+        throw Error('lost acknowledgement after shelf commit');
+      }
+      return result;
+    });
+    await queue({ type: 'submit', batchId: D, retain: true, candidates: [{ ...urgent, libraryItemName: '道具/空闲' }] });
+    await vi.waitFor(async () => {
+      expect(lostId).toBeDefined();
+      expect(await status(D)).toMatchObject({ status: 'completed', completed: 1, failed: 0,
+        items: [{ shelfId: lostId, continuation: 'retained' }] });
+    }, { timeout: 10_000 });
+    expect(afterCrash).toHaveBeenCalledTimes(1);
+    // If that exact reconciliation itself is unavailable, retain uncertainty
+    // durably. A permission denial is not proof the already saved card is absent.
+    revokeOnKeep = true;
+    lostId = undefined;
+    await queue({ type: 'submit', batchId: E, retain: true, candidates: [urgent] });
+    await vi.waitFor(async () => {
+      expect(lostId).toBeDefined();
+      expect(await status(E)).toMatchObject({ status: 'stopped', completed: 0, failed: 0,
+        items: [{ status: 'pending', phase: 'retaining', continuation: 'resume-exact', reason: 'AGENT_PREVIEW_DISABLED' }] });
+    }, { timeout: 10_000 });
+    lost.mockRestore();
+    expect(afterCrash).toHaveBeenCalledTimes(2);
+    // Restore the grant and then revoke during the new exact native shelf
+    // lookup. This second interruption must not erase the retain boundary.
+    await session.shelf.setAgentPreview(materials, true);
+    const realLookup = session.shelf.retainedInspection.bind(session.shelf);
+    const unavailable = vi.spyOn(session.shelf, 'retainedInspection').mockImplementationOnce(async (...args) => {
+      await session!.shelf.setAgentPreview(materials, false);
+      return realLookup(...args);
+    });
+    await queue({ type: 'resume', batchId: E });
+    await vi.waitFor(async () => expect(await status(E)).toMatchObject({ status: 'stopped', completed: 0, failed: 0,
+      items: [{ status: 'pending', phase: 'retaining', continuation: 'resume-exact', reason: 'AGENT_PREVIEW_DISABLED' }] }),
+    { timeout: 10_000 });
+    expect(afterCrash).toHaveBeenCalledTimes(2);
+    unavailable.mockRestore();
+    await session.shelf.setAgentPreview(materials, true);
+    expect(await status(E)).toMatchObject({ items: [{ reason: 'RETAIN_RESULT_UNKNOWN' }] });
+    await queue({ type: 'resume', batchId: E });
+    await vi.waitFor(async () => expect(await status(E)).toMatchObject({ status: 'completed',
+      items: [{ shelfId: lostId, continuation: 'retained' }] }), { timeout: 10_000 });
+    expect(afterCrash).toHaveBeenCalledTimes(2);
+  } finally {
+    release(); releaseUrgent(); releaseRetain(); watcher?.kill(); session?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it('keeps legacy inspection checkpoint details unavailable when canonical source was never pinned', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-queue-unpinned-'));
+  const shelf = createArsenalShelf(dir);
+  const id = randomUUID(), shelfId = randomUUID(), digest = 'a'.repeat(64);
+  const jobs = {} as ReturnType<typeof createDesktopFlaInspectionJobs>;
+  const queue = createDesktopLibraryInspectionQueue(dir, jobs, shelf);
+  try {
+    await writeFile(path.join(dir, 'arsenal-inspection-queue-v1.json'), JSON.stringify({ version: 1,
+      batches: [{ id, mode: 'queued', items: [{ id: randomUUID(), state: 'completed', phase: 'retaining',
+        candidate: { root: dir, relativePath: 'old.fla', expectedSource: 'v1', libraryItemName: 'old' },
+        sourceVersion: 'v1:sha256:' + digest, previewSha256: digest, shelfId }],
+      finishedAt: 1000 }] }));
+    const result = await queue.command({ type: 'status', batchId: id });
+    expect(result).toMatchObject({ ok: true, data: { batches: [{ completed: 1,
+      items: [{ reason: 'SOURCE_IDENTITY_UNVERIFIED' }] }] } });
+    expect(JSON.stringify(result)).not.toContain(shelfId);
+    expect(JSON.stringify(result)).not.toContain(digest);
+  } finally { queue.close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it('retries a failed or evicted exact resume without releasing a live changed frame', async () => {

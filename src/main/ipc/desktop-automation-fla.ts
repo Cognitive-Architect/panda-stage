@@ -158,6 +158,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   sequences?: SequenceServices,
   videos?: Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>) {
   const jobs = new Map<string, Job>();
+  let queueForegroundBlocked = false;
+  let queueGate: ((blocked: boolean) => void) | undefined;
   const MAX_RETAINED_PREVIEWS = 8;
   const ensureMetrics = (job: Job) => job.metrics ??= {
     operationCount: 0,
@@ -326,6 +328,16 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     await rendered.done;
   }
   return {
+    setQueueForegroundBlocked(blocked: boolean) {
+      queueForegroundBlocked = blocked;
+      queueGate?.(blocked);
+    },
+    attachInspectionQueue(gate: (blocked: boolean) => void) {
+      queueGate = gate;
+      gate(queueForegroundBlocked);
+      return () => { if (queueGate === gate) queueGate = undefined; };
+    },
+    hasActiveInspection() { return [...jobs.values()].some(job => !job.settled); },
     sourceForSession(sessionId: string) {
       for (const job of jobs.values()) if (job.result?.ok && job.result.sessionId === sessionId) return job.sourcePath;
       return undefined;

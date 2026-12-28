@@ -2095,6 +2095,27 @@ export const ArsenalTransferSchema = z.discriminatedUnion('type', [
 ]);
 export type ArsenalTransfer = z.infer<typeof ArsenalTransferSchema>;
 
+const LibraryInspectFields = {
+  root: ProjectPathSchema, relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
+  expectedSource: z.string().min(1).max(256),
+  libraryItemName: z.string().min(1).max(32_767).optional(), sourceTimelineIndex: z.int().min(0).max(10_000).optional(),
+  frameIndex: TimeMsSchema.optional(),
+};
+const oneLibraryTarget = (item: { libraryItemName?: string; sourceTimelineIndex?: number }) =>
+  (item.libraryItemName === undefined) !== (item.sourceTimelineIndex === undefined);
+export const LibraryInspectionCandidateSchema = z.strictObject(LibraryInspectFields)
+  .refine(oneLibraryTarget, 'Select a library symbol by full name or a document scene by timeline index.');
+export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('submit'), batchId: z.uuid(), retain: z.literal(true),
+    candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
+  z.strictObject({ type: z.literal('status'), batchId: z.uuid().optional() }),
+  z.strictObject({ type: z.literal('move'), batchId: z.uuid(), beforeId: z.uuid().nullable() }),
+  z.strictObject({ type: z.literal('cancel'), batchId: z.uuid() }),
+  z.strictObject({ type: z.literal('resume'), batchId: z.uuid() }),
+  z.strictObject({ type: z.literal('dismiss'), batchId: z.uuid() }),
+]);
+export type LibraryInspectionQueueAction = z.infer<typeof LibraryInspectionQueueActionSchema>;
+
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('library.shelf'), root: ProjectPathSchema, action: z.union([ArsenalShelfActionSchema, ArsenalTransferSchema]) }),
   z.strictObject({ name: z.literal('library.cast'), roots: z.array(ProjectPathSchema).min(1).max(16),
@@ -2127,16 +2148,12 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
       offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(24).optional(),
     })).min(1).max(16).optional(),
   }),
-  z.strictObject({ name: z.literal('library.inspect'), root: ProjectPathSchema,
-    relativePath: z.string().min(1).max(32_767), archiveEntry: z.string().min(1).max(32_767).optional(),
-    expectedSource: z.string().min(1).max(256),
-    libraryItemName: z.string().min(1).max(32_767).optional(), sourceTimelineIndex: z.int().min(0).max(10_000).optional(),
-    frameIndex: TimeMsSchema.optional(),
+  z.strictObject({ name: z.literal('library.inspect'), ...LibraryInspectFields,
     resume: z.strictObject({ id: z.uuid(), sourceVersion: z.string().min(1).max(512).optional(),
       reuse: z.strictObject({ jobId: z.uuid(), resumeId: z.uuid(), previewId: z.uuid() }).optional(),
     }).optional(),
-  }).refine(item => (item.libraryItemName === undefined) !== (item.sourceTimelineIndex === undefined),
-    'Select a library symbol by full name or a document scene by timeline index.'),
+  }).refine(oneLibraryTarget, 'Select a library symbol by full name or a document scene by timeline index.'),
+  z.strictObject({ name: z.literal('library.inspect.queue'), action: LibraryInspectionQueueActionSchema }),
   z.strictObject({ name: z.literal('library.inspect.status'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('library.inspect.frames'), jobId: z.uuid(), previewId: z.uuid(),
     search: z.string().trim().max(120).optional(), offset: TimeMsSchema.max(100_000).optional(),

@@ -1,0 +1,356 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import path from 'node:path';
+import { z } from 'zod';
+import { LibraryInspectionCandidateSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
+import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
+import type { ArsenalShelf } from './arsenal-shelf';
+import { inspectDesktopLibrary, resolveLibrarySource } from './desktop-automation-library';
+import { HashService } from '../services/HashService';
+import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
+import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
+
+const Item = z.strictObject({
+  id: z.uuid(), candidate: LibraryInspectionCandidateSchema,
+  state: z.enum(['pending', 'checking', 'completed', 'failed']),
+  phase: z.enum(['pinning', 'inspection', 'retaining']).optional(),
+  sourceVersion: z.string().min(1).max(512).optional(),
+  sourcePath: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)).optional(), jobId: z.uuid().optional(),
+  previewSha256: z.string().regex(/^[0-9a-f]{64}$/u).optional(), shelfId: z.uuid().optional(),
+  continuation: z.enum(['resume-exact', 'restart-item', 'retained']).optional(),
+  reason: z.string().max(120).optional(),
+});
+const Batch = z.strictObject({
+  id: z.uuid(), mode: z.enum(['queued', 'cancelled', 'stopped']),
+  items: z.array(Item).min(1).max(12), finishedAt: z.number().int().optional(),
+});
+const Queue = z.strictObject({ version: z.literal(1), batches: z.array(Batch).max(16) }).refine(
+  state => new Set(state.batches.map(batch => batch.id)).size === state.batches.length &&
+    state.batches.every(batch => new Set(batch.items.map(item => item.id)).size === batch.items.length &&
+      batch.items.every(item => (item.phase !== 'retaining' || !!item.sourceVersion && !!item.previewSha256) &&
+        (item.state !== 'completed' || !!item.shelfId && !!item.sourceVersion && !!item.previewSha256))),
+  'Invalid inspection queue identity.',
+);
+type QueueState = z.infer<typeof Queue>;
+type InspectionItem = z.infer<typeof Item>;
+type InspectionBatch = z.infer<typeof Batch>;
+type Jobs = ReturnType<typeof createDesktopFlaInspectionJobs>;
+const maxBytes = 2 * 1024 * 1024;
+const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
+const failed = (message: string): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST', message });
+const isPending = (item: InspectionItem) => item.state === 'pending' || item.state === 'checking';
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** The batch owns order and durable receipts only; parsing, rendering,
+ * cancellation, and retained choices remain with their existing native owners. */
+export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs, shelf: ArsenalShelf) {
+  const file = path.join(userData, 'arsenal-inspection-queue-v1.json');
+  const operations = new ProjectOperationCoordinator();
+  const hashes = new HashService();
+  let state: QueueState | undefined, closed = false, foregroundBlocked = false, pumping = false;
+  let timer: NodeJS.Timeout | undefined, controller: AbortController | undefined;
+  let active: { batchId: string; itemId: string } | undefined;
+
+  async function persist(next: QueueState) {
+    const snapshot = Queue.parse(next);
+    await writeDurableJsonFile(snapshot, { targetPath: file, temporaryPath: file + '.' + randomUUID() + '.tmp',
+      maxBytes, label: 'Library inspection queue' });
+    state = snapshot;
+  }
+  async function load() {
+    if (state) return state;
+    const saved = await readBoundedJsonFile(file, maxBytes, Queue, 'Library inspection queue') ?? { version: 1 as const, batches: [] };
+    let changed = false;
+    for (const batch of saved.batches) {
+      if (batch.mode === 'queued' && batch.items.some(isPending)) {
+        batch.mode = 'stopped';
+        changed = true;
+      }
+      for (const item of batch.items) if (item.state === 'checking') {
+        // A Main restart has no live parser session. Retaining is separately
+        // reconciled from the existing shelf before any new inspection.
+        item.state = 'pending';
+        item.continuation = item.phase === 'retaining' ? 'resume-exact' : 'restart-item';
+        changed = true;
+      }
+      if (batch.mode === 'cancelled' && !batch.finishedAt) {
+        // The draining process no longer exists. Preserve the cancelled
+        // remainder and produce its terminal notification on reopen.
+        batch.finishedAt = Date.now();
+        changed = true;
+      }
+    }
+    if (changed) await persist(saved);
+    else state = saved;
+    return state!;
+  }
+  const read = <T>(fn: (current: QueueState) => T) => operations.runExclusive(file, async () => fn(await load()));
+  const change = <T>(fn: (next: QueueState) => T) => operations.runExclusive(file, async () => {
+    if (closed) throw Error('Inspection queue closed.');
+    const next = Queue.parse(await load());
+    const result = fn(next);
+    await persist(next);
+    return result;
+  });
+  function locate(state: QueueState, batchId: string, itemId: string) {
+    return state.batches.find(batch => batch.id === batchId)?.items.find(item => item.id === itemId);
+  }
+  function status(batch: InspectionBatch) {
+    const completed = batch.items.filter(item => item.state === 'completed').length;
+    const failures = batch.items.filter(item => item.state === 'failed').length;
+    const pending = batch.items.length - completed - failures;
+    const running = active?.batchId === batch.id;
+    const label = !pending ? (failures ? (completed ? 'partial' : 'failed') : 'completed')
+      : batch.mode === 'cancelled' ? (running ? 'cancelling' : 'cancelled')
+        : batch.mode === 'stopped' || (!running && batch.items.some(item => item.state === 'checking')) ? 'stopped'
+          : running ? (foregroundBlocked ? 'draining' : 'running')
+            : foregroundBlocked ? 'foreground-paused' : 'queued';
+    return { batchId: batch.id, status: label, total: batch.items.length, selected: batch.items.length,
+      sourcePinned: batch.items.filter(item => !!item.sourceVersion).length,
+      previewVerified: batch.items.filter(item => !!item.previewSha256).length,
+      completed, failed: failures, pending, discovered: 'not-measured', recognized: 'unknown', actorVerified: 'unknown',
+      ...(batch.finishedAt && (!running || !pending) && { notification: { status: label, finishedAt: batch.finishedAt, completed, failed: failures, pending } }),
+      items: batch.items.map(item => {
+        const { root, relativePath, libraryItemName, sourceTimelineIndex, frameIndex } = item.candidate;
+        // The already selected canonical source survives root aliases.
+        // Never realpath a possibly offline/cloud leaf just to display
+        // historical progress; old checkpoints without identity fail closed.
+        const allowed = !!item.sourcePath && shelf.mayPreview(path.resolve(root, relativePath)) && shelf.mayPreview(item.sourcePath);
+        return { id: item.id, status: item.state, phase: item.phase, continuation: item.continuation ?? (item.state === 'pending' && !item.jobId ? 'not-started' : undefined),
+          ...(allowed ? { relativePath, libraryItemName, sourceTimelineIndex, frameIndex, shelfId: item.shelfId,
+            previewSha256: item.previewSha256, reason: item.reason }
+            : { reason: item.sourcePath ? 'AGENT_PREVIEW_DISABLED' : item.reason ?? 'SOURCE_IDENTITY_UNVERIFIED' }) };
+      }) };
+  }
+  function schedule(delay = 0) {
+    if (closed || foregroundBlocked || pumping || timer) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void pump().catch(() => undefined);
+    }, delay);
+  }
+  async function patchItem(batchId: string, itemId: string, patch: Partial<InspectionItem>) {
+    if (closed) return;
+    await change(next => {
+      const item = locate(next, batchId, itemId);
+      const batch = next.batches.find(row => row.id === batchId);
+      if (!item || !batch) throw Error('Inspection queue item disappeared.');
+      Object.assign(item, patch);
+      if (!batch.items.some(isPending) || (batch.mode === 'cancelled' && item.state !== 'checking')) batch.finishedAt = Date.now();
+    });
+  }
+  async function mayDispatch(batchId: string) {
+    return !closed && !foregroundBlocked && await read(current =>
+      current.batches.some(batch => batch.id === batchId && batch.mode === 'queued'));
+  }
+  async function runItem(batchId: string, item: InspectionItem) {
+    const signal = (controller = new AbortController()).signal;
+    const candidate = item.candidate;
+    let jobId: string | undefined, previewId: string | undefined, sourceVersion = item.sourceVersion;
+    let resolvedSource: string | undefined, retaining = item.phase === 'retaining';
+    try {
+      const resolved = await resolveLibrarySource(candidate, true, hashes, signal, shelf.mayPreview);
+      if (resolved.reason || resolved.kind !== 'fla') throw Error(resolved.reason ?? 'EXPECTED_FLA');
+      if (sourceVersion && sourceVersion !== resolved.selectedVersion) throw Error('SOURCE_CHANGED');
+      if (item.sourcePath && item.sourcePath !== resolved.source) throw Error('SOURCE_CHANGED');
+      sourceVersion = resolved.selectedVersion;
+      if (!shelf.mayPreview(resolved.source) || !shelf.canOperate(resolved.source, 2)) throw Error('AGENT_ACCESS_REQUIRED_L2');
+      resolvedSource = resolved.source;
+      if (retaining) {
+        const saved = await shelf.retainedInspection(candidate.root, resolved.source, sourceVersion, candidate);
+        if (saved) {
+          await patchItem(batchId, item.id, { state: 'completed', shelfId: saved.id, sourcePath: resolved.source,
+            sourceVersion, continuation: 'retained', reason: undefined });
+          return;
+        }
+        if (!shelf.mayPreview(resolved.source) || !shelf.canOperateLexical(resolved.source, 2)) {
+          throw Error('RETAIN_LOOKUP_UNAVAILABLE');
+        }
+      }
+      await patchItem(batchId, item.id, { sourceVersion, sourcePath: resolved.source, phase: 'inspection',
+        ...(item.continuation && { continuation: 'restart-item' }) });
+      retaining = false;
+      if (!await mayDispatch(batchId)) {
+        await patchItem(batchId, item.id, { state: 'pending' });
+        return;
+      }
+      const started = await inspectDesktopLibrary({ name: 'library.inspect', ...candidate,
+        resume: { id: item.id, sourceVersion } }, signal, (...args) => {
+        if (closed || foregroundBlocked || !state?.batches.some(batch => batch.id === batchId && batch.mode === 'queued')) {
+          return { ok: false, code: 'UNAVAILABLE', message: 'QUEUE_PAUSED' };
+        }
+        if (args[0] !== resolved.source) return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
+        return jobs.start(...args);
+      }, shelf.mayPreview);
+      if (!started.ok) {
+        if (started.code === 'UNAVAILABLE' && (started.message === 'QUEUE_PAUSED' || jobs.hasActiveInspection())) {
+          await patchItem(batchId, item.id, { state: 'pending' });
+          return;
+        }
+        throw Error(started.message === 'SOURCE_CHANGED' ? 'SOURCE_CHANGED' :
+          started.message === 'AGENT_PREVIEW_DISABLED' ? 'AGENT_PREVIEW_DISABLED' : 'INSPECTION_UNAVAILABLE');
+      }
+      if (typeof started.data.jobId !== 'string') throw Error('INSPECTION_UNAVAILABLE');
+      jobId = started.data.jobId;
+      await patchItem(batchId, item.id, { jobId, continuation: item.jobId === jobId ? 'resume-exact' : item.continuation });
+      let result: DesktopAutomationResult;
+      do {
+        if (closed) return;
+        await sleep(100);
+        result = jobs.symbolStatus(jobId);
+      } while (result.ok && result.data.status === 'running');
+      if (closed) return;
+      if (result.ok && typeof result.data.previewId === 'string') previewId = result.data.previewId;
+      if (!result.ok || result.data.status !== 'completed' || !previewId) throw Error('PREVIEW_UNAVAILABLE');
+      const selected = jobs.shelfSelection(jobId, previewId);
+      if (!selected || selected.sourcePath !== resolved.source || selected.frameIndex !== (candidate.frameIndex ?? 0) ||
+          selected.libraryItemName !== (candidate.libraryItemName ?? '第 ' + (candidate.sourceTimelineIndex! + 1) + ' 场') ||
+          selected.sourceTimelineIndex !== candidate.sourceTimelineIndex || !shelf.mayPreview(resolved.source) ||
+          !await jobs.verifyLibrarySource(jobId)) throw Error('SELECTION_CHANGED');
+      const previewSha256 = createHash('sha256').update(Buffer.from(selected.pngBase64, 'base64')).digest('hex');
+      await patchItem(batchId, item.id, { phase: 'retaining', previewSha256 });
+      retaining = true;
+      if (closed) return;
+      if (!shelf.mayPreview(resolved.source)) throw Error('AGENT_PREVIEW_DISABLED');
+      const retained = await shelf.run(candidate.root, { type: 'keep', jobId, previewId }, 'agent', jobs.shelfSelection.bind(jobs));
+      if (retained.kind !== 'shelf' || !retained.items[0]) throw Error('RETAIN_UNAVAILABLE');
+      await patchItem(batchId, item.id, { state: 'completed', shelfId: retained.items[0].id, reason: undefined });
+    } catch (error) {
+      if (!closed) {
+        if (retaining) {
+          // An error after the durable retain boundary does not prove the
+          // existing shelf transaction failed. Reconcile the exact pinned
+          // source/frame card without another parser or a second write.
+          const saved = resolvedSource && sourceVersion
+            ? await shelf.retainedInspection(candidate.root, resolvedSource, sourceVersion, candidate).catch(() => undefined)
+            : undefined;
+          if (saved) {
+            await patchItem(batchId, item.id, { state: 'completed', shelfId: saved.id,
+              sourcePath: resolvedSource, sourceVersion, continuation: 'retained', reason: undefined });
+          } else await change(current => {
+            const batch = current.batches.find(row => row.id === batchId);
+            const retainedItem = locate(current, batchId, item.id);
+            if (!batch || !retainedItem) throw Error('Inspection queue item disappeared.');
+            retainedItem.state = 'pending';
+            retainedItem.continuation = 'resume-exact';
+            retainedItem.reason = 'RETAIN_RESULT_UNKNOWN';
+            if (batch.mode !== 'cancelled') batch.mode = 'stopped';
+            batch.finishedAt = Date.now();
+          });
+        } else {
+          const message = error instanceof Error ? error.message : '';
+          await patchItem(batchId, item.id, { state: 'failed',
+            reason: /^[A-Z][A-Z0-9_]{1,119}$/u.test(message) ? message : 'INSPECTION_FAILED' });
+        }
+      }
+    } finally {
+      if (!closed && jobId && sourceVersion) jobs.cancelSymbol(jobId, { resumeId: item.id, sourceVersion, previewId });
+      controller = undefined;
+    }
+  }
+  async function pump() {
+    if (closed || foregroundBlocked || pumping) return;
+    pumping = true;
+    let more = false;
+    try {
+      const next = await read(current => {
+        const batch = current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && row.items.some(item => item.state === 'pending'));
+        const item = batch?.items.find(row => row.state === 'pending');
+        return batch && item ? { batchId: batch.id, item } : undefined;
+      });
+      if (!next || closed) return;
+      more = true;
+      if (jobs.hasActiveInspection()) return;
+      const picked = await change(current => {
+        // Reorder/cancel may have arrived while loading the checkpoint.
+        if (foregroundBlocked) return false;
+        const first = current.batches.find(row => row.mode === 'queued' && !row.items.some(item => item.state === 'checking') && row.items.some(item => item.state === 'pending'));
+        const item = first?.items.find(row => row.state === 'pending');
+        if (first?.id !== next.batchId || item?.id !== next.item.id) return false;
+        item.state = 'checking';
+        item.phase ??= 'pinning';
+        active = { batchId: first.id, itemId: item.id };
+        return true;
+      });
+      if (picked) await runItem(next.batchId, next.item);
+    } catch {
+      // Do not spin on a corrupt/full local checkpoint. A subsequent
+      // explicit queue request can retry, without any new native dispatch.
+      more = false;
+    } finally {
+      active = undefined;
+      pumping = false;
+      if (more) schedule(150);
+    }
+  }
+  function setForegroundBlocked(blocked: boolean) {
+    foregroundBlocked = blocked;
+    if (!blocked) schedule();
+  }
+
+  return {
+    setForegroundBlocked,
+    async command(action: LibraryInspectionQueueAction): Promise<DesktopAutomationResult> {
+      try {
+        if (closed) return failed('Inspection queue closed.');
+        if (action.type === 'status') return await read(current => {
+          const rows = action.batchId ? current.batches.filter(batch => batch.id === action.batchId) : current.batches;
+          const batches = rows.map(status);
+          if (action.batchId && !batches[0]) return failed('Inspection batch not found.');
+          return ok({ batches, ...(action.batchId && batches[0] && { status: batches[0].status, notification: batches[0].notification }) });
+        });
+        const result = await change(current => {
+          if (action.type === 'submit') {
+            const prior = current.batches.find(batch => batch.id === action.batchId);
+            if (prior) return isDeepStrictEqual(prior.items.map(item => item.candidate), action.candidates)
+              ? ok({ batch: status(prior) }) : failed('Inspection batch identity changed.');
+            if (current.batches.length >= 16) return failed('Dismiss a settled inspection batch first.');
+            const batch: InspectionBatch = { id: action.batchId, mode: 'queued',
+              items: action.candidates.map(candidate => ({ id: randomUUID(), state: 'pending', candidate })) };
+            current.batches.push(batch);
+            return ok({ batch: status(batch) });
+          }
+          const index = current.batches.findIndex(batch => batch.id === action.batchId);
+          const batch = current.batches[index];
+          if (!batch) return failed('Inspection batch not found.');
+          if (action.type === 'move') {
+            if (action.beforeId === batch.id) return ok({ batch: status(batch) });
+            if (action.beforeId && !current.batches.some(row => row.id === action.beforeId)) return failed('Target batch not found.');
+            current.batches.splice(index, 1);
+            const target = action.beforeId ? current.batches.findIndex(row => row.id === action.beforeId) : current.batches.length;
+            current.batches.splice(target, 0, batch);
+          } else if (action.type === 'cancel') {
+            if (batch.items.some(isPending)) {
+              batch.mode = 'cancelled';
+              if (active?.batchId !== batch.id) batch.finishedAt = Date.now();
+            }
+          } else if (action.type === 'resume') {
+            if (active?.batchId === batch.id) return failed('Wait for the current inspection to finish.');
+            for (const item of batch.items) if (item.state === 'failed' || item.state === 'checking') {
+              item.state = 'pending';
+              item.continuation = item.phase === 'retaining' ? 'resume-exact' : 'restart-item';
+              item.reason = undefined;
+            }
+            if (batch.items.some(isPending)) {
+              batch.mode = 'queued';
+              batch.finishedAt = undefined;
+            }
+          } else if (action.type === 'dismiss') {
+            if (active?.batchId === batch.id || (batch.mode === 'queued' && batch.items.some(isPending)))
+              return failed('Cancel the batch and wait for its current item first.');
+            current.batches.splice(index, 1);
+            return ok({ dismissed: batch.id });
+          }
+          return ok({ batch: status(batch) });
+        });
+        schedule();
+        return result;
+      } catch { return failed('The local inspection queue could not be saved or read.'); }
+    },
+    close() {
+      closed = true;
+      clearTimeout(timer);
+      controller?.abort();
+    },
+  };
+}

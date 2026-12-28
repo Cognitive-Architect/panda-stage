@@ -156,7 +156,7 @@ function withBoundProject(request, bound) {
   return { ...request, session: bound.session, expectedRevision: bound.revision };
 }
 
-const watchedReceiptCommands = new Set(['job.status', 'production.status']);
+const watchedReceiptCommands = new Set(['job.status', 'production.status', 'library.inspect.queue']);
 const activeReceiptStatuses = new Set(['pending', 'running', 'cancelling']);
 const settledReceiptStatuses = new Set(['completed', 'failed', 'cancelled', 'partial', 'unknown']);
 
@@ -184,11 +184,14 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       if (!result.ok) return await notify('unavailable', result);
       // A verified restart envelope is actionable, but no work is running.
       // Preserve the eligible/conditional units and release the watch without dispatching them.
-      if (command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) {
+      if ((command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) ||
+          (command.name === 'library.inspect.queue' && status === 'stopped')) {
         return await notify('interrupted', result);
       }
       if (settledReceiptStatuses.has(status)) return await notify('settled', result);
-      if (!activeReceiptStatuses.has(status)) return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
+      if (!activeReceiptStatuses.has(status) &&
+          !(command.name === 'library.inspect.queue' && ['queued', 'draining', 'foreground-paused'].includes(status)))
+        return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
         message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });
       const snapshot = JSON.stringify(result);
       if (snapshot !== last) {
@@ -335,7 +338,7 @@ const streamHelp = {
     'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
     bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
     watch: { name: 'watch',
-      parameters: `Exactly one of status (job.status or production.status) or projection (production-context, shot or object query). Only production-context supports delta and resumeFrom: delivery:"delta", resumeFrom:{contextToken,revision} for delta reconnection; shot and object use snapshots. Optional integer milliseconds: intervalMs ${timingRange(watchTiming.intervalMs)} (default ${watchTiming.intervalMs.default}), timeoutMs ${timingRange(watchTiming.timeoutMs)} (default ${watchTiming.timeoutMs.default}).`,
+      parameters: `Exactly one of status (job.status, production.status or library.inspect.queue with action:{type:"status",batchId}) or projection (production-context, shot or object query). Only production-context supports delta and resumeFrom: delivery:"delta", resumeFrom:{contextToken,revision} for delta reconnection; shot and object use snapshots. Optional integer milliseconds: intervalMs ${timingRange(watchTiming.intervalMs)} (default ${watchTiming.intervalMs.default}), timeoutMs ${timingRange(watchTiming.timeoutMs)} (default ${watchTiming.timeoutMs.default}).`,
       ...watchTiming },
     unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
   },
@@ -492,8 +495,11 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             }
           } else {
             if (parsed.useBoundProject || !watchedReceiptCommands.has(status.name) ||
-                (status.name === 'production.status' && 'unit' in status)) {
-              throw new Error('watch status only accepts a formal job.status or production.status summary.');
+                (status.name === 'production.status' && 'unit' in status) ||
+                (status.name === 'library.inspect.queue' && (status.action?.type !== 'status' ||
+                  typeof status.action.batchId !== 'string' || Object.keys(status.action).some(key => !['type', 'batchId'].includes(key)) ||
+                  Object.keys(status).some(key => !['name', 'action'].includes(key))))) {
+              throw new Error('watch status only accepts a formal job.status, production.status summary or one library inspection batch status.');
             }
             const watch = receiptWatcher(descriptor, status, id, intervalMs, timeoutMs, frame => writeResult(output, frame), () => watches.delete(id));
             watches.set(id, watch);

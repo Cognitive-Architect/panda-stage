@@ -304,6 +304,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     }
     const item = select?.(action.jobId, action.previewId);
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
+    if (source === 'agent' && !mayPreview(item.sourcePath)) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
     checkWrite(item.sourcePath);
     const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
     const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
@@ -326,6 +327,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         favorite: false, approved: false, note: '', tags: [],
         candidate });
       const image = await thumbnail(item.pngBase64);
+      if (source === 'agent' && !mayPreview(item.sourcePath)) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
       checkWrite(item.sourcePath);
       db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?) ON CONFLICT(root,identity) DO NOTHING')
         .run(card.id, root, identity, JSON.stringify(card), image);
@@ -342,9 +344,34 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     }
     return { kind: 'shelf', items: [card], next: null };
   }
+  /** Read-only recovery of a previously retained exact source/frame. The
+   * caller must have independently reselected and pinned the current bytes. */
+  async function retainedInspection(directory: string, sourcePath: string, selectedVersion: string,
+    selection: { libraryItemName?: string; sourceTimelineIndex?: number; archiveEntry?: string; frameIndex?: number }) {
+    // The exact card might already be saved. Only an authorized, actual
+    // no-row lookup proves absence; an unavailable lookup is still unknown.
+    const allowed = () => mayPreview(path.resolve(directory)) && mayPreview(sourcePath) && access.canOperateLexical(sourcePath, 2);
+    if (!allowed()) throw new ShelfNotice('AGENT_PREVIEW_DISABLED');
+    const root = await openLibraryRoot(directory);
+    if (!allowed() || !isLibraryDescendant(root, sourcePath)) throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
+    const { metadata, digest } = splitSelectedSourceVersion(selectedVersion);
+    if (!digest) throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
+    const libraryItemName = selection.libraryItemName ?? '第 ' + (selection.sourceTimelineIndex! + 1) + ' 场';
+    const candidate = { relativePath: path.relative(root, sourcePath).split(path.sep).join('/'),
+      sourceVersion: metadata, archiveEntry: selection.archiveEntry, libraryItemName,
+      code: libraryTargetCode(sourcePath, metadata, libraryItemName, selection.sourceTimelineIndex),
+      ...(selection.sourceTimelineIndex !== undefined && { sourceTimelineIndex: selection.sourceTimelineIndex }) };
+    const identity = keyFor(candidate, selection.frameIndex ?? 0, digest);
+    const row = database().prepare('SELECT card,length(image) AS imageBytes FROM choices WHERE root=? AND identity=?').get(root, identity);
+    if (!row) return undefined;
+    const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
+    if (!Number(row.imageBytes) || card.candidate.sourceVersion !== metadata ||
+        keyFor(card.candidate, card.frameIndex, digest) !== identity) throw new ShelfNotice('RETAIN_LOOKUP_UNAVAILABLE');
+    return card;
+  }
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
     transferShelf(database(), root, action, signal);
-  return { ...access, run, actors, transfer, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, run, actors, transfer, retainedInspection, mayPreview, setAgentPreview, mayPreviewPath,
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>
       materialDetached(database(), await openLibraryRoot(directory), source, companion),
     mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { handle?.close(); handle = undefined; } };

@@ -74,6 +74,7 @@ import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDes
 import { castDesktopLibrary } from './desktop-library-casting';
 import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
 import { createLibraryVisualSearch } from './desktop-library-visual';
+import { createDesktopLibraryInspectionQueue } from './desktop-library-inspection-queue';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
 import { authorizeDesktopHistoricalSource } from './desktop-automation-historical-source';
@@ -710,6 +711,9 @@ export async function startDesktopAutomation(options: {
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
   const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
+  const inspectionQueue = options.flaInspection?.hasSnapshotPreview && options.flaInspection.attachInspectionQueue
+    ? createDesktopLibraryInspectionQueue(options.userData, options.flaInspection, libraryShelf) : undefined;
+  const detachInspectionQueue = inspectionQueue && options.flaInspection?.attachInspectionQueue(inspectionQueue.setForegroundBlocked);
   const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
     options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
   const sockets = new Set<Socket>();
@@ -2014,6 +2018,11 @@ export async function startDesktopAutomation(options: {
               if (!socket.destroyed) socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
             }
           });
+        return;
+      }
+      if (command.name === 'library.inspect.queue') {
+        if (!inspectionQueue) reply(failure('UNAVAILABLE', 'The formal FLA inspection queue is unavailable.'));
+        else void inspectionQueue.command(command.action).then(reply, () => reply(failure('COMMAND_FAILED', 'The inspection queue is unavailable.')));
         return;
       }
       if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {
@@ -6119,6 +6128,8 @@ export async function startDesktopAutomation(options: {
     videoImports.clear();
     production.clear();
     stagedProduction.clear();
+    detachInspectionQueue?.();
+    inspectionQueue?.close();
     options.flaInspection?.close();
     libraryShelf.close();
     void visualSearch.close();
