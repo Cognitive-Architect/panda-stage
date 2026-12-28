@@ -40,6 +40,17 @@ describe('sampleAnimationFrameIndex', () => {
     }
   });
 
+  it('resumes a timed video clip at the chosen frame, including the final hold and loop boundary', () => {
+    const holds = [{ startMs: 0, durationMs: 80 }, { startMs: 80, durationMs: 710 }, { startMs: 790, durationMs: 210 }];
+    const timeline = createAnimationPlaybackTimeline(3, 3, 1000, 1, holds);
+    expect(sampleAnimationPlaybackTimeline(timeline, 1709).frameIndex).toBe(1);
+    expect(sampleAnimationPlaybackTimeline(timeline, 1710).frameIndex).toBe(2);
+    markAnimationPlaybackFrameVisible(timeline, 2, 1710);
+    expect(sampleAnimationPlaybackTimeline(timeline, 1919).complete).toBe(false);
+    expect(sampleAnimationPlaybackTimeline(timeline, 1920).complete).toBe(true);
+    expect(sampleLoopingAnimationFrameIndex(1080, 3, 3, holds)).toBe(1);
+  });
+
   it('keeps a 21-frame, 25 fps final frame visible for a full 40 ms', () => {
     const timeline = createAnimationPlaybackTimeline(25, 21, 100);
 

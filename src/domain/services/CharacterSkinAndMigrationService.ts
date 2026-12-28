@@ -23,12 +23,13 @@ import {
   type CharacterSkinEvent,
   type CharacterStructureMapping,
   type Layer,
+  type LayerParentAttachment,
   type LayeredCharacterAction,
   type Project,
   type Shot,
 } from '../models';
 import { matchingNames } from './ProjectActorResourceTransfer';
-import { createCharacterPartAnimationClip } from '../character-part-animation';
+import { createCharacterPartAnimationClip, recalibrateCharacterPartAnimationPivot } from '../character-part-animation';
 import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { ScopedLayerAddress } from './SemanticSelectionService';
 
@@ -853,7 +854,8 @@ export interface ReplaceCharacterDefinitionResult {
 /** Same analysis as apply, without opting in to a bake or returning any mutation. */
 export function previewCharacterReplacementMotion(project: Project, input: ReplaceCharacterDefinitionInput) {
   return replaceCharacterDefinitionInPlace(project, {
-    ...input, targetOverrides: { ...input.targetOverrides, bakeMixedAxes: false },
+    // Evaluate on a coherent temporary cast. Applying a speaker change still requires explicit opt-in.
+    ...input, migrateDialogues: true, targetOverrides: { ...input.targetOverrides, bakeMixedAxes: false },
   }).mixedAxisSegments;
 }
 
@@ -899,6 +901,11 @@ export function replaceCharacterDefinitionInPlace(
   const sourceChar = project.characters.find((c) => c.id === (layer.source as { characterId: string }).characterId);
   const targetChar = project.characters.find((c) => c.id === input.targetCharacterId);
   if (!sourceChar || !targetChar) throw new Error('源角色或目标角色定义不存在。');
+
+  if (!input.migrateDialogues && sourceChar.id !== targetChar.id &&
+      shot.dialogues.some(dialogue => dialogue.speakerLayerId === layer.id)) {
+    throw new Error('这个角色有绑定的台词。保留原录音并转交给新演员时，请指定 migrateDialogues: true。');
+  }
 
   const replacement = previewCharacterDefinitionReplacement(sourceChar, targetChar, input.targetOverrides);
   const compatibility = replacement;
@@ -1529,11 +1536,12 @@ export function replaceCharacterDefinitionInPlace(
     delete replacedLayerBase.controllerUnboundRanges;
   }
 
-  // Rebuild adaptiveBasis for the new target character if migrated part/bone tracks exist
+  // A static actor also needs its calibrated basis before the first key is authored.
+  const targetPivots = Object.entries(input.targetOverrides?.targetPartPivots ?? {});
   const hasPartOrBoneTracks = migratedTracks.some(
     (t) => t.target.kind === 'character-part' || t.target.kind === 'character-bone',
   );
-  if (hasPartOrBoneTracks && targetChar.mode === 'adaptive-parts') {
+  if (targetChar.mode === 'adaptive-parts' && (hasPartOrBoneTracks || targetPivots.length > 0)) {
     const tempProject: Project = {
       ...project,
       shots: project.shots.map((s) =>
@@ -1545,7 +1553,13 @@ export function replaceCharacterDefinitionInPlace(
             },
       ),
     };
-    const newBasis = createCharacterPartAnimationClip(tempProject, shot.id, layer.id);
+    let newBasis = createCharacterPartAnimationClip(tempProject, shot.id, layer.id);
+    // A different silhouette can put the joint far from the common PNG canvas center.
+    // Calibrate before animation is installed, without editing the donor or its other appearances.
+    for (const [partId, point] of targetPivots) {
+      newBasis = recalibrateCharacterPartAnimationPivot(newBasis,
+        { kind: 'character-part', layerId: layer.id, partId }, { space: 'target-local', ...point });
+    }
     replacedLayerBase.shotMotion = { ...newBasis, tracks: migratedTracks };
   } else if (migratedTracks.length > 0) {
     replacedLayerBase.shotMotion = { tracks: migratedTracks };
@@ -1567,9 +1581,21 @@ export function replaceCharacterDefinitionInPlace(
     return dialogue;
   });
 
+  // A prop or expression follows the same logical part, even though the new actor has different IDs.
+  function rebind<T extends { parentLayerId?: string | null; parentAttachment?: LayerParentAttachment }>(binding: T): T {
+    const attachment = binding.parentAttachment;
+    if (binding.parentLayerId !== input.layerId || attachment?.target.kind !== 'character-part') return binding;
+    const partId = partMap[attachment.target.partId];
+    if (!partId || partId === attachment.target.partId) return binding;
+    return { ...binding, parentAttachment: { ...attachment, target: { ...attachment.target, partId } } };
+  }
   const nextShot: Shot = {
     ...shot,
-    layers: shot.layers.map((l) => (l.id === layer.id ? replacedLayerBase : l)),
+    layers: shot.layers.map(child => {
+      if (child.id === layer.id) return replacedLayerBase;
+      const bound = rebind(child);
+      return child.parentKeys ? { ...bound, parentKeys: child.parentKeys.map(rebind) } : bound;
+    }),
     timelineEvents: nextEvents,
     dialogues: nextDialogues,
   };
@@ -1585,7 +1611,8 @@ export function replaceCharacterDefinitionInPlace(
         ...(character.universalMotionMappings ?? []).filter(item => !nextPreferredMappings.has(item.universalMotionId)),
         ...nextPreferredMappings.values(),
       ] } : {}),
-      ...(replacementMapping && input.targetOverrides ? { structureMappings: [...mappings, replacementMapping] } : {}),
+      ...(replacementMapping && (input.targetOverrides?.partMap || input.targetOverrides?.boneMap)
+        ? { structureMappings: [...mappings, replacementMapping] } : {}),
     };
   });
   return {

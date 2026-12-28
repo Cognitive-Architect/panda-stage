@@ -14,7 +14,7 @@ function hasGraphicOverrides(shot: Shot): boolean {
   const prior = hasGraphicOverridesByShot.get(shot);
   if (prior !== undefined) return prior;
   const result = shot.layers.some(layer => Boolean(
-    layer.flaGraphicInstanceTransformOverrides || layer.flaGraphicInstanceShapeOverrides,
+    layer.flaGraphicInstanceTransformOverrides || layer.flaGraphicInstanceShapeOverrides || layer.flaGraphicPaletteSteps || layer.flaGraphicHiddenLayers,
   ));
   hasGraphicOverridesByShot.set(shot, result);
   return result;
@@ -49,7 +49,7 @@ export function reconcileFlaGraphicLayerOverrides(
     const layers = shot.layers.map((layer) => {
       const overrides = layer.flaGraphicInstanceTransformOverrides;
       const shapeOverrides = layer.flaGraphicInstanceShapeOverrides;
-      if (!overrides && !shapeOverrides) return layer;
+      if (!overrides && !shapeOverrides && !layer.flaGraphicPaletteSteps && !layer.flaGraphicHiddenLayers) return layer;
       // Layer IDs are only unique within their Shot. Never compare sources
       // against a second occurrence in a different Shot.
       previousLayers ??= new Map(previousShot?.layers.map(prior => [prior.id, prior]));
@@ -63,6 +63,8 @@ export function reconcileFlaGraphicLayerOverrides(
         const withoutOverrides = { ...layer };
         delete withoutOverrides.flaGraphicInstanceTransformOverrides;
         delete withoutOverrides.flaGraphicInstanceShapeOverrides;
+        delete withoutOverrides.flaGraphicPaletteSteps;
+        delete withoutOverrides.flaGraphicHiddenLayers;
         return withoutOverrides;
       }
       if (layer.source.kind !== 'animation') return layer;
@@ -79,6 +81,8 @@ export function reconcileFlaGraphicLayerOverrides(
         const withoutOverrides = { ...layer };
         delete withoutOverrides.flaGraphicInstanceTransformOverrides;
         delete withoutOverrides.flaGraphicInstanceShapeOverrides;
+        delete withoutOverrides.flaGraphicPaletteSteps;
+        delete withoutOverrides.flaGraphicHiddenLayers;
         return withoutOverrides;
       }
       if (!overrides) return layer;

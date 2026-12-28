@@ -216,7 +216,7 @@ export function AnimationPlaybackControls({ suspended = false }: { suspended?: b
 
   const updatePlayback = (input: {
     startTimeMs?: number;
-    mode?: 'once' | 'loop';
+    mode?: 'once' | 'loop' | 'source';
     endBehavior?: 'hold' | 'hide';
   }): boolean => {
     try {
@@ -378,6 +378,8 @@ export function AnimationPlaybackControls({ suspended = false }: { suspended?: b
   const timeLinkActive = resolvedTimeLink.status === 'active';
   const animationId = layer.source.animationId;
   const definition = snapshot.project.animations.find(({ id }) => id === animationId);
+  const sourcePlays = definition?.source.targetKind === 'video-frames' && 'playCount' in definition.source
+    ? definition.source.playCount : undefined;
   const frameCount = definition ? resolveFlaGraphicPreviewTimeline(definition, true).totalFrames : 0;
   return (
     <section
@@ -621,15 +623,17 @@ export function AnimationPlaybackControls({ suspended = false }: { suspended?: b
             className="animation-playback-segmented"
             options={[
               { value: 'once', label: '单次', disabled: locked },
+              ...(sourcePlays && sourcePlays > 1
+                ? [{ value: 'source', label: sourcePlays + ' 次', title: '按原图播放', disabled: locked }] : []),
               { value: 'loop', label: '循环', disabled: locked },
             ]}
             onChange={(value) =>
-              updatePlayback({ mode: value as 'once' | 'loop' })
+              updatePlayback({ mode: value as 'once' | 'loop' | 'source' })
             }
-            value={layer.animationPlayback.mode}
+            value={layer.animationPlayback.playCount ? 'source' : layer.animationPlayback.mode}
           />
         </div>
-        {layer.animationPlayback.mode === 'once' ? (
+        {layer.animationPlayback.mode === 'once' || layer.animationPlayback.playCount ? (
           <div
             className="animation-playback-field"
             data-testid="animation-end-behavior"

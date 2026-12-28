@@ -84,6 +84,7 @@ export interface ProjectResourceImportSelection {
   id: string;
   templateMode?: 'instantiate' | 'retain';
   gaitRhythmSource?: GaitRhythmSource;
+  motionOnly?: boolean;
   dialogueOverrides?: readonly { dialogueId: string; text: string; voice: 'keep' | 'clear' }[];
   actorOverrides?: readonly { layerId: string; characterId: string; voice: 'keep' | 'clear' }[];
   actionTarget?: { characterId: string; partMap: Record<string, string>; boneMap?: Record<string, string> };
@@ -981,7 +982,10 @@ function collectResourceClosure(
     } else if (selection.kind === 'character-action') {
       const action = sharedAction(sourceProject, selection.id);
       if (!action) issues.push('所选共享角色动作不存在或身份不唯一');
-      else if (!('kind' in action)) collectAnimation(action.animationId, action.name);
+      else if (!('kind' in action)) {
+        if (selection.motionOnly) issues.push('这个动作已包含原画，单借动作请选分件表演。');
+        else collectAnimation(action.animationId, action.name);
+      }
     } else if (selection.kind === 'motion-preset') {
       collectMotionPreset(selection.id, '所选资源');
     } else if (selection.kind === 'action-recipe') {
@@ -1666,6 +1670,7 @@ function planActionImports(source: Project, target: Project, selections: readonl
       issues.push('请选择唯一的共享动作和目标角色。');
       continue;
     }
+    if (selection.motionOnly && !('kind' in action)) continue;
     const required = actionParts(action);
     const mapped = required.map(id => binding.partMap[id]);
     const allowed = owner.mode === 'adaptive-parts' ? new Set(owner.parts.map(part => part.partId)) : new Set<string>();
@@ -1699,7 +1704,15 @@ function planActionImports(source: Project, target: Project, selections: readonl
       issues.push('请单独借入一个动作来保存其指定落脚节奏。');
       continue;
     }
-    const capture = () => trackBorrowedActions ? captureBorrowedGaitRhythms(source, sourceOwnerId, action.id, exactRhythm) : [];
+    const capture = () => {
+      if (!trackBorrowedActions) return [];
+      const beats = captureBorrowedGaitRhythms(source, sourceOwnerId, action.id, exactRhythm);
+      // A saved landing label combines the old shot and actor names. Keep the
+      // timing and stable references without carrying those names to another story.
+      return selection.motionOnly
+        ? beats.map(beat => ({ ...beat, label: '落脚节奏 · ' + beat.landings.length + ' 步' }))
+        : beats;
+    };
     const selectedRhythms = exactRhythm ? capture() : [];
     if (exactRhythm && selectedRhythms.length !== 1) {
       issues.push('指定动作实例没有可借的落脚节奏，请在来源工程核对并保存。');
@@ -1734,7 +1747,7 @@ function planActionImports(source: Project, target: Project, selections: readonl
       issues.push('目标角色的动作数量已达上限。');
       continue;
     }
-    const { name } = allocateUniqueResourceName(action.name, new Set(names));
+    const { name } = allocateUniqueResourceName(selection.motionOnly ? '借入动作' : action.name, new Set(names));
     const gaitRhythms = exactRhythm ? selectedRhythms : (captureDefaultRhythms ? capture() : []);
     plans.push({ sourceId: action.id, characterId: owner.id, partMap: binding.partMap, boneMap, name,
       ...(gaitRhythms.length ? { gaitRhythms } : {}) });

@@ -41,6 +41,7 @@ export interface CommitFlaGraphicInstanceWithLeaseOptions {
   readonly preview: Pick<EditableFlaGraphicInstancePreview, 'sessionId' | 'planId' | 'generation' | 'poseIdentity'>;
   readonly unitId: string;
   readonly shotId?: string;
+  readonly placement?: FlaGraphicInstanceCommitRequest['placement'];
   readonly startTimeMs: number;
   readonly commandLabel: string;
   readonly staleSnapshotMessage: string;
@@ -93,6 +94,7 @@ export async function commitFlaGraphicInstanceWithLease(
       baseRevision: snapshot.revision,
       openInstanceId,
       ...(options.shotId ? { shotId: options.shotId } : {}),
+      ...(options.placement ? { placement: options.placement } : {}),
       startTimeMs: options.startTimeMs,
       plan: {
         sessionId: preview.sessionId,

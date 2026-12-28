@@ -48,6 +48,8 @@
  */
 
 import path from 'node:path';
+import { fitImportedLayer, placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
+import { assertShotEditable } from '../../domain/models/shotFinal';
 import { randomUUID } from 'node:crypto';
 import {
   FlaFrameSequenceCommitRequestSchema,
@@ -77,6 +79,7 @@ import {
   checkSavedFlaImageAsset,
   cleanupFlaCommitFiles,
   collectFlaAssetFileNameIndex,
+  flaTargetName,
   findFirstFlaImageAssetBySha256,
   isStaleProjectRevisionError,
   runExclusiveFlaSessionCommit,
@@ -326,6 +329,15 @@ export class FlaFrameSequenceCommitService {
       request.baseRevision,
     );
 
+    if (request.placement) {
+      const { shotId, startTimeMs = 0 } = request.placement;
+      const shot = current.project.shots.find(item => item.id === shotId);
+      if (!shot || startTimeMs > shot.durationMs) {
+        return this.failure('INVALID_REQUEST', transaction.projectRoot, 'Choose a valid shot and time for this animation.');
+      }
+      assertShotEditable(current.project, shotId);
+    }
+
     // Per-frame PNG validation. R1 rasterizer output is already
     // bounded, but R2-G re-validates to ensure the bytes held in
     // the acceptance store are still a valid bounded PNG owned by
@@ -484,12 +496,16 @@ export class FlaFrameSequenceCommitService {
     let animation: AnimationDefinition | null = null;
     if (request.importAsAnimation && animationGeometry) {
       const frameDurationMs = 1_000 / animationContext.sourceFps;
+      const targetName = flaTargetName(animationContext.target);
+      const { startFrameIndex: start, endFrameIndex: end } = request.range;
+      const rangeLabel = start === end ? String(start + 1) : (start + 1) + '–' + (end + 1);
+      const defaultName = assetDisplayName(stripFlaExtension(request.source.basename)) +
+        (animationContext.target.kind === 'scene' ? ' · ' + targetName + ' · 第 ' + rangeLabel + ' 帧' : '');
       animation = AnimationDefinitionSchema.parse({
         id: this.createId(),
         name: allocateUniqueAnimationName(
           current.project,
-          request.animationName ??
-            assetDisplayName(stripFlaExtension(request.source.basename)),
+          request.animationName ?? defaultName,
           { fallback: 'Animation', maxLength: 200, throwOnExhausted: true },
         ),
         source: {
@@ -499,7 +515,7 @@ export class FlaFrameSequenceCommitService {
             animationContext.source.sha256,
           renderTargetId: animationContext.target.renderTargetId,
           targetKind: animationContext.target.kind,
-          targetName: animationContext.target.userLabel,
+          targetName,
           startFrameIndex: request.range.startFrameIndex,
           endFrameIndex: request.range.endFrameIndex,
           sourceFps: animationContext.sourceFps,
@@ -526,6 +542,11 @@ export class FlaFrameSequenceCommitService {
         updatedAt: this.now().toISOString(),
       });
     }
+    const placed = request.placement && animation && placeLayerWithOptions(nextProject, request.placement.shotId,
+      { kind: 'animation', animationId: animation.id, startTimeMs: request.placement.startTimeMs ?? 0 },
+      fitImportedLayer(nextProject, animation.source.canvas, request.placement),
+      () => { throw Error('Expected an animation, not a single image.'); });
+    if (placed) nextProject = placed.project;
     // An all-duplicate PNG animation still changes the formal Project by
     // adding a definition. Regular image imports only change it for new PNGs.
     const projectChanged = request.importAsAnimation || netNewImageAssetCount > 0;
@@ -574,6 +595,7 @@ export class FlaFrameSequenceCommitService {
         baseRevision: current.revision,
         savedRevision: current.revision + 1,
         projectChanged,
+        ...(placed && request.placement ? { placement: { shotId: request.placement.shotId, layerId: placed.layer.id } } : {}),
         result,
       } satisfies FlaFrameSequenceCommitResponse);
     } catch (error) {
@@ -687,7 +709,7 @@ export class FlaFrameSequenceCommitService {
 
 // ---- helpers ----
 
-function buildAnimationGeometry(
+export function buildAnimationGeometry(
   confirmed: readonly ConfirmedSequenceFrame[],
 ): {
   canvas: { width: number; height: number };

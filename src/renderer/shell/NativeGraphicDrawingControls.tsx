@@ -1,5 +1,6 @@
 import { previewNativeBitmapTrace } from './nativeBitmapTraceSource';
 import type { NativeBitmapTraceOptions } from '../../domain/models/nativeBitmapTrace';
+import { EditableGeometryPreview } from '../features/assets/EditableGeometryPreview';
 import { exportNativeGraphicSvg, planEditableSvg, type NativeSvgPlan, type NativeSvgWarning } from '../../domain/native-graphic-svg';
 import type { NativeGraphicBooleanOperation } from '../../domain/native-graphic-boolean';
 import { useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
@@ -276,19 +277,6 @@ function SvgWarnings({ warnings }: { warnings: NativeSvgWarning[] }) {
   return warnings.length ? <details open><summary>未保真项（{warnings.length}）</summary>
     <ul>{warnings.map((warning, index) => <li key={index}>{warning.element}：{warning.reason}</li>)}</ul>
   </details> : null;
-}
-
-function EditableGeometryPreview({ plan, label }: { plan: NativeSvgPlan; label: string }) {
-  return <svg aria-label={label} viewBox={`0 0 ${plan.width} ${plan.height}`}
-        style={{ width: '100%', maxHeight: 220 }}>
-        {plan.shapes.map(({ matrix: m, region }, index) => <g key={index} transform={`matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.tx} ${m.ty})`}>
-          <path d={region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ')}
-            fill={region.fill.color ?? 'none'} fillOpacity={region.fill.opacity} fillRule={region.fill.fillRule} />
-          {region.strokes.map((stroke, i) => <path key={i} d={commandsToSvgPathD(stroke.commands)} fill="none"
-            stroke={stroke.color} strokeWidth={stroke.lineWidth} strokeOpacity={stroke.opacity}
-            strokeLinecap={stroke.lineCap} strokeLinejoin={stroke.lineJoin} strokeMiterlimit={stroke.miterLimit} />)}
-        </g>)}
-      </svg>;
 }
 
 function NativeBitmapTraceControls({ snapshot, disabled, onCreated }: {

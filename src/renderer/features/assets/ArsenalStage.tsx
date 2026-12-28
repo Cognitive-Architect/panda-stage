@@ -1,0 +1,151 @@
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
+import type { FlaLibraryClip } from '../../../shared/fla-library-api';
+import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
+import type { CameraView } from '../../../domain/camera-projection';
+import { calculateViewportTransform, type Point } from '../../../domain/geometry/viewportTransform';
+import { Button, IconButton } from '../../ui';
+import { trapDialogTabKey } from '../../ui/dialogFocus';
+import type { Invoke } from './FlaPictureGrid';
+import { useArsenalRehearsal, type StagePreview } from './useArsenalRehearsal';
+import { fittedTrial, trialFrameBox, stagePoint, type StageSize, type TrialBox } from './arsenalStaging';
+import './arsenal-stage.css';
+
+export type ShotTrial = {
+  png: string; shotId: string; name: string; camera?: CameraView; start?: Point;
+};
+
+type Mode = StagePreview['modes'][number];
+export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, message, modeOptions, onPlace, onClose, onStep,
+  invoke, preview, onSeek, mode, onMode, range, onRange }: {
+  range?: FlaLibraryClip; onRange(value?: FlaLibraryClip): void;
+  shot: ShotTrial; size: StageSize; label: string; invoke: Invoke; preview?: StagePreview; fullscreen?: boolean;
+  busy: boolean; locked: boolean; message?: string; modeOptions: ReactNode;
+  onSeek(index: number): void; mode: Mode; onMode(mode: Mode): void;
+  onPlace(box: TrialBox): void; onClose?(): void; onStep(delta: number): void;
+}) {
+  const dialog = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const offset = useRef<(Point & { pointer: number }) | null>(null);
+  const [canvas, setCanvas] = useState<StageSize>();
+  const center = { x: size.width / 2, y: size.height / 2 };
+  const [position, setPosition] = useState(shot.start ?? center);
+  const [percent, setPercent] = useState(65);
+  const fit = { width: size.width * percent / 100, height: size.height * percent / 100 };
+  const [extent, setExtent] = useState<StageSize>();
+  const background = useMemo(() => 'data:image/png;base64,' + shot.png, [shot.png]);
+  const sequence = mode === 'sequence' && preview?.modes.includes('sequence');
+  const invalid = !!sequence && !!clipIssue(range, preview);
+  const playback = useArsenalRehearsal(invoke, sequence ? preview : undefined, sequence ? range : undefined);
+  const { clip, frame: sample, pending, playing } = playback;
+  const png = sample?.pngBase64 ?? preview?.pngBase64;
+  const subject = clip && sample ? trialFrameBox(clip.canvas, sample, { position, fit }, shot.camera?.rotationDeg, shot.camera?.zoom) :
+    { ...extent ? fittedTrial(extent, fit, shot.camera?.zoom) : fit, position };
+  const count = clip?.frames.length ?? preview?.target.frameCount ?? 0;
+  const index = clip ? playback.position : preview?.target.selectedFrameIndex ?? 0;
+  const seek = clip ? playback.seek : onSeek;
+  const playLabel = pending ? '取消试播' : playing ? '暂停试播' : '试播逐帧动画';
+  const status = message || playback.message;
+  useLayoutEffect(() => {
+    dialog.current?.focus({ preventScroll: true });
+    const el = viewport.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const view = calculateViewportTransform({ width: el.clientWidth, height: el.clientHeight }, 'fit',
+        { width: size.width, height: size.height });
+      setCanvas({ width: view.displayWidth, height: view.displayHeight });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [size.width, size.height]);
+  function pointer(event: PointerEvent<HTMLDivElement>) {
+    return stagePoint(event.currentTarget.getBoundingClientRect(), size, { x: event.clientX, y: event.clientY });
+  }
+  function drag(event: PointerEvent<HTMLDivElement>) {
+    const origin = offset.current;
+    if (origin?.pointer !== event.pointerId || locked) return;
+    const at = pointer(event);
+    setPosition({ x: Math.max(0, Math.min(size.width, at.x - origin.x)),
+      y: Math.max(0, Math.min(size.height, at.y - origin.y)) });
+  }
+  const content = <div className="arsenal-preview arsenal-stage" ref={dialog} role="dialog" aria-modal="true" tabIndex={-1}
+    aria-label="镜头试摆" onKeyDown={event => {
+      event.stopPropagation();
+      if (event.key === 'Tab') return trapDialogTabKey(dialog.current, event);
+      if (event.key === 'Escape') { event.preventDefault(); onClose?.(); return; }
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        onStep(event.key === 'ArrowLeft' ? -1 : 1);
+      }
+    }}>
+    <div className="arsenal-preview-tools">
+      <strong title={shot.name}>{shot.name}</strong>
+      <IconButton aria-label="上一个候选" title="上一个候选 ←" variant="secondary" disabled={locked}
+        icon={<ChevronLeft size={16} />} onClick={() => onStep(-1)} />
+      <span className="arsenal-caption" title={label}>{label}</span>
+      <IconButton aria-label="下一个候选" title="下一个候选 →" variant="secondary" disabled={locked}
+        icon={<ChevronRight size={16} />} onClick={() => onStep(1)} />
+      <IconButton aria-label="退出试摆" title="退出试摆 Esc" variant="secondary" icon={<X size={16} />} disabled={!onClose} onClick={onClose} />
+    </div>
+    <div className="arsenal-viewport" data-bg="dark" ref={viewport}>
+      <div className="arsenal-stage-board" style={canvas}
+        onPointerDown={event => {
+          if (locked || event.button !== 0 || !event.isPrimary) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          const at = pointer(event);
+          const hit = event.target !== event.currentTarget;
+          offset.current = { pointer: event.pointerId, x: hit ? at.x - position.x : 0, y: hit ? at.y - position.y : 0 };
+          drag(event);
+        }}
+        onPointerMove={drag}
+        onPointerUp={event => {
+          if (event.pointerId !== offset.current?.pointer) return;
+          drag(event);
+          offset.current = null;
+        }}
+        onLostPointerCapture={() => { offset.current = null; }}
+        onWheel={event => {
+          event.stopPropagation();
+          if (!locked) setPercent(value => Math.min(200, Math.max(5, value - 5 * Math.sign(event.deltaY))));
+        }}>
+        <img alt="试摆背景" draggable={false} src={background} />
+        {png && <img alt="试摆候选" draggable={false} src={'data:image/png;base64,' + png}
+          onLoad={event => {
+            if (!sample) setExtent({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
+          }}
+          style={{ width: subject.width / size.width * 100 + '%', height: subject.height / size.height * 100 + '%',
+            left: subject.position.x / size.width * 100 + '%', top: subject.position.y / size.height * 100 + '%',
+            transform: 'translate(-50%, -50%) rotate(' + -(shot.camera?.rotationDeg ?? 0) + 'deg)' }} />}
+      </div>
+    </div>
+    <div className="arsenal-preview-tools">
+      <input aria-label="试摆大小" type="range" min="5" max="200" value={percent} disabled={locked}
+        onChange={event => setPercent(event.target.valueAsNumber)} />
+      <output>{percent}%</output>
+      <IconButton aria-label="重置试摆" title="重置试摆" variant="secondary" disabled={locked}
+        icon={<RotateCcw size={16} />} onClick={() => { setPosition(center); setPercent(65); }} />
+      {status && <span role={busy || pending ? 'status' : 'alert'}>{status}</span>}
+      {sequence && preview && preview.target.frameCount > 1 &&
+        <ArsenalFrameClip preview={preview} value={range} onChange={onRange} onSeek={onSeek} disabled={busy || pending} />}
+      {sequence && <IconButton aria-label={playLabel} title={playLabel} variant="secondary" disabled={busy || invalid}
+        icon={pending ? <Square size={16} /> : playing ? <Pause size={16} /> : <Play size={16} />}
+        onClick={() => void playback.toggle()} />}
+      {count > 1 && <>
+        <IconButton aria-label="试摆上一帧" variant="secondary" icon={<ChevronLeft size={16} />}
+          disabled={pending || busy || index === 0} onClick={() => seek(index - 1)} />
+        <output>{(sample?.frameIndex ?? index) + 1} / {preview?.target.frameCount}</output>
+        <IconButton aria-label="试摆下一帧" variant="secondary" icon={<ChevronRight size={16} />}
+          disabled={pending || busy || index + 1 >= count} onClick={() => seek(index + 1)} />
+      </>}
+      {preview && <select aria-label="试摆采用方式" value={mode} disabled={busy || pending} onChange={event => {
+        const next = event.target.value as Mode;
+        onMode(next);
+        if (sample && next === 'snapshot') onSeek(sample.frameIndex);
+      }}>{modeOptions}</select>}
+      <Button aria-label="采用试摆" disabled={busy || pending || !preview || invalid} onClick={() => onPlace({ position, fit })}>放入镜头</Button>
+    </div>
+  </div>;
+  return fullscreen ? createPortal(<div className="arsenal-screen">{content}</div>, document.body) : content;
+}

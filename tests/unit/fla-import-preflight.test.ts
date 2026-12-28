@@ -124,6 +124,15 @@ describe('FLA source preflight', () => {
     expect(result.entries[0]?.name).toBe('DOMDocument.xml');
   });
 
+  it('recognizes JSON-escaped SVG namespaces in Animate brush definitions', () => {
+    const svg = '&lt;svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"/&gt;';
+    const brush = `<paintbrushdefinitions><paintbrushdefinition brushParam='${JSON.stringify({ svg })}'/></paintbrushdefinitions>`;
+    const base = { name: 'DOMDocument.xml', data: '<DOMDocument/>' };
+    const pack = (data: string) => makeZip([base, { name: 'PaintBrushDefinitions.xml', data }]);
+    expect(preflightFlaBytes(pack(brush), 'brush.fla').entries).toHaveLength(2);
+    expectPreflightCode(() => preflightFlaBytes(pack(brush.replace('xmlns:xlink', 'href')), 'brush.fla'), 'MALFORMED_XFL');
+  });
+
   it('retains ActionScript detection during XML preflight', () => {
     const result = preflightFlaBytes(makeZip([
       { name: 'DOMDocument.xml', data: '<DOMDocument/>' },

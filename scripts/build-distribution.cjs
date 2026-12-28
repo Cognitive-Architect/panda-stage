@@ -6,6 +6,9 @@ const projectRoot = path.resolve(__dirname, '..');
 const builderCli = require.resolve('electron-builder/cli.js');
 // Local candidates must stay local even in a tag or CI environment.
 const args = [builderCli, '--win', 'nsis', '--x64', '--publish', 'never'];
+if (process.argv.includes('--arsenal')) {
+  args.push('--config', path.join(__dirname, 'arsenal-preview-config.cjs'));
+}
 const override = process.env.ELECTRON_OVERRIDE_DIST_PATH?.trim();
 const installedElectronDist = path.join(projectRoot, 'node_modules', 'electron', 'dist');
 const electronDist = override || (fs.existsSync(installedElectronDist) ? installedElectronDist : null);

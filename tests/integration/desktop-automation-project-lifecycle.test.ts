@@ -114,11 +114,13 @@ it('returns the actual persisted path with a failing CLI exit when a post-create
     stillAllowed = false; // Pause is observed after the real file transaction finishes.
     return created;
   });
+  let openBudgetMs = 0;
   const open = vi.fn(actions.open);
   const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (channel: string, raw: unknown) => {
       expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST);
       const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (request.command.name === 'project.open') openBudgetMs = request.deadlineMs - Date.now();
       void handleLifecycle(request, { ...actions, create, open }, () => stillAllowed).then(result => {
         ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
       });
@@ -157,6 +159,9 @@ it('returns the actual persisted path with a failing CLI exit when a post-create
     const result = await invoke('project.open', { projectRoot: created.projectRoot });
     expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, data: { project: { root: created.projectRoot } } });
     expect(store.getSnapshot()?.projectRoot).toBe(created.projectRoot);
+    // Large editable Graphic shots with reusable templates can spend more than
+    // the standard 20s just opening. Check the envelope without sleeping.
+    expect(openBudgetMs).toBeGreaterThan(20_000);
   } finally {
     stop?.();
     await controller.dispose();

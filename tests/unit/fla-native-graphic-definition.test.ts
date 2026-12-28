@@ -28,6 +28,7 @@ import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { LayerStore } from '../../src/renderer/stores/layerStore';
 import {
   buildNativeBitmapOnlyProject,
+  ISOLATED_SVG_ASSET_ID,
   buildSourceGraphicFixture,
   placeGraphicLayer,
   SOURCE_CIRCLE_PATH,
@@ -142,6 +143,37 @@ function buildCreatedNative(): {
 }
 
 describe('issue #1452 native FLA Graphic Definitions', () => {
+  it('takes an untouched isolated SVG from an imported part without copying the whole sheet', () => {
+    const fixture = buildSourceGraphicFixture();
+    const source = nativeDefinition(fixture.project, SOURCE_GRAPHIC_ID);
+    const node = source.structure!.frames[0]!.layers[0]!.nodes[0]!;
+    if (node.type !== 'opaque') throw new Error('expected an isolated shape');
+    const viewBox = { x: 320, y: -24, width: 76, height: 52 };
+    node.fallbackViewBox = viewBox;
+    node.coveragePathData = ['M320 -24L396 -24L396 28Z'];
+    const placed = placeGraphicLayer(ProjectSchema.parse({
+      ...fixture.project,
+      animations: [{ ...source, flaGraphicSharedShapeOverrides: undefined }],
+    }), fixture.shotId, SOURCE_GRAPHIC_ID);
+    const created = createNativeGraphicDefinitionFromNodes(placed.project, {
+      shotId: fixture.shotId, layerId: placed.layerId, frameOrdinal: 0,
+      nodePaths: [SOURCE_CIRCLE_PATH], createId: deterministicIds(),
+    });
+    const part = nativeDefinition(created.project, created.animationId);
+    expect(part.source.canvas).toEqual({ width: 76, height: 52 });
+    const copy = part.structure!.frames[0]!.layers[0]!.nodes[0]!;
+    expect(copy).toMatchObject({
+      type: 'opaque', authored: 'native', opaqueKind: 'shape', fallbackScope: 'subtree',
+      fallbackAssetId: ISOLATED_SVG_ASSET_ID, fallbackViewBox: viewBox,
+      localTransform: { tx: -320, ty: 24 }, coveragePathData: node.coveragePathData,
+    });
+    expect(copy.id).not.toEqual(node.id);
+    expect(created.project.assets).toEqual(placed.project.assets);
+    expect(created.project.animations[0]).toEqual(placed.project.animations[0]);
+    const instance = placeGraphicLayer(created.project, fixture.shotId, part.id);
+    expect(nodeWorldTransform(instance.project, instance.layerId, [copy.id])).toMatchObject({ tx: 0, ty: 0 });
+  });
+
   it('creates a legitimate native Definition from two editable vector nodes', () => {
     const fixture = buildSourceGraphicFixture();
     const placed = placeGraphicLayer(fixture.project, fixture.shotId, SOURCE_GRAPHIC_ID);

@@ -1,0 +1,206 @@
+import { z } from 'zod';
+import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './library-image-sequence-api';
+import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
+import { FlaFrameIntervalSchema, FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
+import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
+import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
+
+export const MAX_LIBRARY_COVER_BYTES = 2 * 1024 * 1024;
+const FileIdentity = {
+  relativePath: z.string().min(1).max(32_767), sourceVersion: z.string().min(1).max(256),
+};
+export const LibraryAspectSchema = z.enum(['appearance', 'outfit', 'pose', 'style', 'color', 'composition']);
+export type LibraryAspect = z.infer<typeof LibraryAspectSchema>;
+export const prefersSubject = (aspect?: LibraryAspect) =>
+  aspect === 'color' || aspect === 'outfit' || aspect === 'style' || aspect === 'pose';
+export const LIBRARY_FRAME_SIDE = 224;
+export const LibraryFrameRegion = z.strictObject({
+  x: z.number().min(0).lt(1), y: z.number().min(0).lt(1),
+  width: z.number().positive().max(1), height: z.number().positive().max(1),
+}).refine(r => r.x + r.width <= 1 && r.y + r.height <= 1, 'Keep the crop within the reference image.');
+
+const Picture = z.strictObject({ ...FileIdentity, score: z.number().optional(), related: z.array(FileIdentity.relativePath).max(8) });
+const CandidateIdentity = {
+  ...FileIdentity, archiveEntry: z.string().min(1).max(32_767).optional(), libraryItemName: z.string().min(1).max(32_767),
+};
+export const FlaLibrarySymbolSchema = z.object({
+  libraryItemName: CandidateIdentity.libraryItemName,
+  displayName: z.string().optional(), location: z.enum(['stage', 'nested', 'unplaced', 'unknown']).optional(),
+  stageOwner: z.string().optional(), parents: z.array(z.string()).optional(),
+  scene: z.string().optional(), layer: z.string().optional(),
+  frame: z.int().positive().optional(), occurrences: z.int().positive().optional(),
+});
+const SceneIndex = z.int().min(0).max(10_000);
+const TimelineIdentity = { ...CandidateIdentity, libraryItemName: CandidateIdentity.libraryItemName.optional(),
+  sourceTimelineIndex: SceneIndex.optional() };
+const oneTimeline = (op: { libraryItemName?: string; sourceTimelineIndex?: number }) =>
+  (op.sourceTimelineIndex !== undefined) !== (op.libraryItemName !== undefined);
+const Candidate = z.strictObject({
+  sourceTimelineIndex: SceneIndex.optional(),
+  companions: z.array(z.strictObject(FileIdentity)).optional(),
+  ...CandidateIdentity, ...FlaLibrarySymbolSchema.shape, code: z.string().regex(/^[A-F0-9]{8}$/u),
+});
+const Cursor = z.strictObject({
+  fileOffset: z.int().nonnegative(), fileLimit: z.int().positive().optional(), offset: z.int().nonnegative().optional(),
+});
+const Selection = { jobId: z.uuid(), previewId: z.uuid() };
+export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
+const ActorName = z.string().trim().min(1).max(100);
+const Feedback = z.strictObject({
+  actor: ActorName.nullable().optional(),
+  decision: z.enum(['keep', 'locked', 'exclude', 'none']), favorite: z.boolean(), approved: z.boolean(),
+  tags: z.array(z.string().trim().min(1).max(80)).max(32), note: z.string().trim().max(1000),
+});
+const OriginalSize = z.strictObject({ width: z.int().positive(), height: z.int().positive() });
+export const ArsenalCardSchema = z.strictObject({
+  id: z.uuid(), source: z.enum(['agent', 'director']), candidate: Candidate,
+  frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), ...Feedback.shape,
+});
+const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'locked', 'all']);
+const FilterText = z.string().trim().max(1000);
+export const ArsenalFilterSchema = z.strictObject({ id: z.uuid(), group: ShelfGroup, query: FilterText });
+export type ArsenalFilter = z.infer<typeof ArsenalFilterSchema>;
+export const ArsenalTransferReportSchema = z.strictObject({
+  total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
+  missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
+  detached: z.int().nonnegative(), damaged: z.int().nonnegative(), filters: z.int().nonnegative(), bytes: z.int().nonnegative(),
+  issues: z.array(z.strictObject({
+    id: z.uuid(), relativePath: FileIdentity.relativePath, name: CandidateIdentity.libraryItemName,
+    archiveEntry: CandidateIdentity.archiveEntry, reason: z.enum(['missing', 'changed', 'conflicts', 'unverified']),
+  })).max(48),
+  samples: z.array(z.strictObject({ id: z.uuid(), relativePath: FileIdentity.relativePath,
+    name: CandidateIdentity.libraryItemName, frameIndex: z.int().nonnegative() })).max(48),
+  next: z.int().nonnegative().nullable(),
+});
+export type ArsenalTransferReport = z.infer<typeof ArsenalTransferReportSchema>;
+const Patch = z.strictObject({ id: z.uuid(), change: Feedback.partial(), expected: Feedback.partial().optional() });
+export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('list'), group: ShelfGroup.optional(), query: FilterText.optional(),
+    offset: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
+  z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('batch'), edits: z.array(Patch).min(1).max(48) }),
+  z.strictObject({ type: z.literal('cover'), id: z.uuid() }),
+  z.strictObject({ type: z.literal('reconnect'), id: z.uuid(),
+    relativePath: FileIdentity.relativePath.optional(), sourceVersion: FileIdentity.sourceVersion.optional() }),
+  z.strictObject({ type: z.literal('keep'), ...Selection }),
+  z.strictObject({ type: z.literal('edit'), ...Patch.shape }),
+]);
+export type ArsenalCard = z.infer<typeof ArsenalCardSchema>;
+export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
+const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
+export const ArsenalProfileSchema = z.strictObject({
+  kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), total: z.int().positive(),
+  items: z.array(Candidate.extend({ variant: z.string(), parts: z.array(z.string()).optional() })).max(24),
+  next: z.int().nonnegative().nullable(),
+});
+export type ArsenalProfile = z.infer<typeof ArsenalProfileSchema>;
+export const LibraryMediaSelection = z.strictObject({ ...FileIdentity, referenceRange: ReferenceMediaRangeSchema.optional() });
+const LibraryMediaKind = z.enum(['video', 'audio', 'psd', 'sequence']);
+export const LibraryMediaItem = z.object({ ...FileIdentity, kind: LibraryMediaKind,
+  related: z.array(FileIdentity.relativePath).max(8).optional(), sequence: ImageSequenceSummary.optional() });
+const PsdPreview = z.object({
+  layers: z.array(z.object({
+    layerPath: PsdLayerPathSchema, name: z.string(), groups: z.array(z.string()),
+    left: z.int().nonnegative(), top: z.int().nonnegative(), width: z.int().positive(), height: z.int().positive(),
+    pngBase64: z.base64(),
+  })).min(1).max(48),
+  omitted: z.array(z.object({ name: z.string(), reason: z.string() })),
+});
+const MediaPreviewFrame = z.union([
+  z.strictObject({ pngBase64: z.base64(), durationMs: z.number().positive() }),
+  z.strictObject({ webpBase64: z.base64(), durationMs: z.number().positive() }),
+]);
+export type MediaPreviewFrame = z.infer<typeof MediaPreviewFrame>;
+export const LibraryMediaPreview = z.object({
+  animatedImage: z.enum(['apng', 'webp']).optional(),
+  playCount: z.int().nonnegative().optional(),
+  motionFrames: z.array(MediaPreviewFrame).min(1).max(120).optional(),
+  sequence: ImageSequencePage.optional(),
+  psd: PsdPreview.optional(),
+  previewRange: ReferenceMediaRangeSchema.optional(),
+  motionBase64: z.base64().optional(), motionDurationMs: z.int().positive().optional(), motionMimeType: z.literal('video/webm').optional(),
+  pngBase64: z.base64().optional(), audioBase64: z.base64().optional(), mimeType: z.string().optional(),
+  durationMs: z.int().positive().optional(), frameCount: z.int().positive().optional(),
+  width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
+  reason: z.string().optional(),
+});
+export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
+    filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
+  LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
+  z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
+    includeLibrary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
+  z.strictObject({ kind: z.literal('motion'), ...TimelineIdentity, position: z.number().min(0).max(1) }).refine(oneTimeline),
+  z.strictObject({ kind: z.literal('motion-stop') }),
+  z.strictObject({ kind: z.literal('visual'), text: z.string().trim().min(1).max(260).optional(),
+    reference: z.strictObject({ ...FileIdentity, region: LibraryFrameRegion.optional() }).optional(),
+    aspect: LibraryAspectSchema.optional(),
+    pixels: z.instanceof(Uint8Array).refine(bytes => bytes.length === LIBRARY_FRAME_SIDE ** 2 * 4).optional(),
+    fileOffset: z.int().nonnegative().optional() }).refine(op => !(op.pixels && op.reference)),
+  z.strictObject({ kind: z.literal('editable-svg'), ...FileIdentity }),
+  z.strictObject({ kind: z.literal('thumbnail'), ...FileIdentity, large: z.boolean().optional(), preferBitmap: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('search'), file: FileIdentity.relativePath.optional(), search: z.string().trim().max(260), includeLibrary: z.boolean().optional(),
+    scenes: z.boolean().optional(), cursor: Cursor.optional() }).refine(op => !(op.scenes && op.includeLibrary)),
+  z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional() }).refine(oneTimeline),
+  z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
+  z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
+  z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: FlaFrameIntervalSchema.optional() }),
+  z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
+  z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
+  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: FlaFrameIntervalSchema.optional() })
+    .refine(op => !op.clip || op.mode === 'sequence'),
+  z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
+]);
+
+const snapshot = FlaStaticSnapshotCommitRequestSchema.shape;
+const sequence = FlaFrameSequenceCommitRequestSchema.shape;
+export const FlaLibrarySequenceManifestSchema = z.strictObject({
+  sessionId: sequence.sessionId, source: sequence.source, range: sequence.range, sequence: sequence.sequence,
+});
+const Prepared = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('snapshot'), sessionId: z.uuid(), confirmedPreviewRequestId: z.uuid(),
+    source: snapshot.source, target: snapshot.target, preview: snapshot.preview }),
+  z.strictObject({ mode: z.literal('sequence'), manifest: FlaLibrarySequenceManifestSchema }),
+  z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
+]);
+const extent = { width: z.number().positive(), height: z.number().positive() };
+const Rehearsal = z.strictObject({
+  kind: z.literal('rehearsal'), sequenceId: z.uuid(), fps: z.number().positive(), canvas: z.strictObject(extent),
+  frames: z.array(z.strictObject({
+    frameIndex: z.int().nonnegative(), x: z.number(), y: z.number(), ...extent, pngBase64: z.base64(),
+  })).nonempty(),
+});
+export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
+const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape.frameCount,
+  durationMs: LibraryMediaPreview.shape.durationMs, playCount: LibraryMediaPreview.shape.playCount,
+  animatedImage: LibraryMediaPreview.shape.animatedImage };
+export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
+  ArsenalProfileSchema, Rehearsal,
+  z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
+  z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
+  z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
+    actors: z.array(z.strictObject({ label: ActorName, count: z.int().positive() })).optional(),
+    filters: z.array(ArsenalFilterSchema).optional(), skipped: z.array(z.uuid()).max(48).optional() }),
+  z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(), originalSize: OriginalSize.optional(), pngBase64: z.base64() }),
+  z.strictObject({ kind: z.literal('pictures'), method: z.enum(['browse', 'filename', 'color-layout', 'chinese-clip-vit-b-16']),
+    items: z.array(Picture).max(48), scanned: z.int().nonnegative(), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
+  z.strictObject({ kind: z.literal('cover'), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length > 0 && bytes.length <= MAX_LIBRARY_COVER_BYTES) }),
+  z.strictObject({ kind: z.literal('editable-svg'), svg: z.string().min(1).max(1_000_000), sourceVersion: FileIdentity.sourceVersion }),
+  z.strictObject({ kind: z.literal('thumbnail'), ...CoverData }),
+  z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), scanned: z.int().nonnegative(),
+    skipped: z.int().nonnegative(), next: Cursor.nullable() }),
+  z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
+    pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
+  z.strictObject({ kind: z.literal('companion'), ...CoverData }),
+  z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
+]);
+export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;
+export type FlaLibraryResult = z.infer<typeof FlaLibraryResultSchema>;
+export type FlaLibraryPicture = z.infer<typeof Picture>;
+export type FlaLibraryCandidate = z.infer<typeof Candidate>;
+export type FlaLibraryPrepared = z.infer<typeof Prepared>;
+export type FlaLibraryCursor = z.infer<typeof Cursor>;

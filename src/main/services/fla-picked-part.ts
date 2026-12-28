@@ -9,7 +9,7 @@ export function wrappedPose(frame: FlaDisplayListFrameContext) {
   if (layers.length !== 1 || !layer || layer.frameFilter || layer.stageProjection ||
       layer.maskLayerId || layer.maskedBy || layer.elements.length !== 1) return;
   const group = layer.elements[0];
-  if (group?.kind !== 'group' || !group.sourceAddress || group.visible === false) return;
+  if (group?.kind !== 'group' || !group.sourceAddress || group.visible === false || (group.alphaMultiplier ?? 1) < 1) return;
   const members = group.elements.filter(member => member.visible !== false);
   if (members.length < 2 || !members.every(member => member.sourceAddress)) return;
   const context = (elements: readonly FlaDisplayListElement[]): FlaDisplayListFrameContext =>

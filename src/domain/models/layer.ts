@@ -26,7 +26,8 @@ import { LAYER_DEPTH_MAX, LAYER_DEPTH_MIN } from '../constants';
 import { AnimationKeySchema } from './animationKeys';
 import { PinWarpSchema } from './pinWarp';
 import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
-import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
+import { GraphicPaletteRecipeSchema } from '../graphic-palette';
+import { FlaGraphicInstanceShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
 import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema, BorrowedRigSchema } from './character';
@@ -101,6 +102,8 @@ export const LayerSourceSchema = z.discriminatedUnion('kind', [
 export const AnimationPlaybackSchema = z
   .object({
     mode: z.enum(['once', 'loop', 'single-frame']),
+    /** Total plays on a bounded loop. A loop without a count repeats indefinitely. */
+    playCount: z.int().min(2).optional(),
     endBehavior: z.enum(['hold', 'hide']),
   })
   .strict();
@@ -480,7 +483,10 @@ export const LayerSchema = z
     /** Sparse transforms authored on this Layer instance, never on its Definition. */
     flaGraphicInstanceTransformOverrides:
       FlaGraphicInstanceTransformOverridesSchema.optional(),
-    flaGraphicInstanceShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
+    flaGraphicInstanceShapeOverrides: FlaGraphicInstanceShapeOverridesSchema.optional(),
+    // Reusable instructions only. Playback reads the authored drawings, never reapplies a recipe.
+    flaGraphicPaletteSteps: z.array(GraphicPaletteRecipeSchema).optional(),
+    flaGraphicHiddenLayers: z.array(z.string()).optional(),
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),

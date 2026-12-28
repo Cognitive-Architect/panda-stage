@@ -5,6 +5,8 @@ import {
   adaptFlaXflDisplaySource,
   adaptFlaXflDisplaySourceCooperatively,
   getFlaXflDirectChildren,
+  withFlaFrameCache,
+  createFlaFrameCache,
   type FlaXflGraphicSymbolDescriptor,
 } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 
@@ -20,6 +22,35 @@ it('keeps quote-aware subtree boundaries and decodes attributes of returned chil
   ]);
   expect(getFlaXflDirectChildren('<root><item name="unterminated>child</item></root>', 'root')).toEqual([]);
   expect(getFlaXflDirectChildren('<root><root/></root>', 'root', 0)).toEqual([]);
+});
+
+it('reuses only exact XML reads inside one frame batch, preserving bounded reads and separate tasks', async () => {
+  const xml = '<root><item><a/></item><item><b/></item></root>';
+  const read = () => getFlaXflDirectChildren(xml, 'root');
+  const cold = read();
+  const [one, two] = await Promise.all([1, 2].map(() => withFlaFrameCache(async () => {
+    expect(getFlaXflDirectChildren(xml, 'root', 1)).toEqual(cold.slice(0, 1));
+    const frame = read();
+    expect(frame).toEqual(cold);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(read()).toBe(frame);
+    expect(getFlaXflDirectChildren(xml, 'root', 0)).toHaveLength(0);
+    expect(getFlaXflDirectChildren(xml, 'item')[0]?.name).toBe('a');
+    expect(getFlaXflDirectChildren(xml.replace('<a/>', '<c/>'), 'root')[0]?.xml).toContain('<c/>');
+    return frame;
+  })));
+  expect(one).not.toBe(two);
+  expect(read()).not.toBe(one);
+});
+
+it('shares immutable reads across separate hover requests only while using the same source cache', async () => {
+  const read = () => getFlaXflDirectChildren('<root><item/></root>', 'root');
+  const frame = createFlaFrameCache();
+  const first = frame(read);
+  expect(read()).not.toBe(first);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(frame(read)).toBe(first);
+  expect(createFlaFrameCache()(read)).not.toBe(first);
 });
 
 function matrix(tx = 0, ty = 0): string {
@@ -1090,6 +1121,18 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
     );
     expect(missingTerminalResult.ok).toBe(false);
     if (!missingTerminalResult.ok) expect(missingTerminalResult.message).toContain('keyMode=(missing)');
+  });
+
+  it('applies frame opacity to a single Graphic at the endpoints and throughout Classic Motion', () => {
+    const source = buildMotionAdapterFixture('<frameColor><Color alphaMultiplier="0.75"/></frameColor>',
+      '<frameColor><Color alphaMultiplier="0.25"/></frameColor>', 'moving-target', 4, false, {}, '22017',
+      {}, false, 'loop', '0.5');
+    const target = descriptor(source, 'motion-root');
+    for (const [frame, alpha] of [[0, 0.75], [2, 0.375], [4, 0.125]] as const) {
+      const result = source.buildGraphicFrameContext(target.timelineXml, target.frameSpanIndex, frame, 'frame-opacity');
+      if (!result.ok) throw Error(result.message);
+      expect(result.value.layers[0]?.elements[0]).toMatchObject({ kind: 'symbol', alphaMultiplier: alpha });
+    }
   });
 
   it('accepts Classic Motion source metadata while preserving authored Graphic frame boundaries', () => {

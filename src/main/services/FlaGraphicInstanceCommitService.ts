@@ -2,6 +2,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   FLA_GRAPHIC_MAX_FRAMES,
+  LAYER_MAX_SCALE,
+  LAYER_MIN_SCALE,
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
   FlaGraphicDefinitionSchema,
@@ -18,6 +20,7 @@ import {
   type ImageAsset,
   type Project,
 } from '../../domain';
+import { fitLayerScale } from '../../domain/services/LayerPlacementService';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
   FlaGraphicInstanceCommitRequestSchema,
@@ -288,6 +291,7 @@ function instancePlayback(batch: FlaGraphicDefinitionFrameBatch): {
 function placementTransform(
   batch: FlaGraphicDefinitionFrameBatch,
   definition: FlaGraphicDefinition,
+  placement?: FlaGraphicInstanceCommitRequest['placement'],
 ): {
   position: { x: number; y: number };
   transform: { scaleX: number; scaleY: number; rotationDeg: number; flipX: boolean };
@@ -320,22 +324,24 @@ function placementTransform(
   };
   const scaledStageWidth = batch.target.stageWidth * containScale;
   const scaledStageHeight = batch.target.stageHeight * containScale;
-  const position = {
+  const position = placement?.position ?? {
     x: (PROJECT_WIDTH - scaledStageWidth) / 2 + stagePosition.x * containScale,
     y: (PROJECT_HEIGHT - scaledStageHeight) / 2 + stagePosition.y * containScale,
   };
   const flipX = determinant < 0;
   const rotationDeg = Math.atan2(flipX ? -matrix.b : matrix.b, flipX ? -matrix.a : matrix.a) * 180 / Math.PI;
+  const fit = placement?.fit;
+  const scale = fit ? fitLayerScale(definition.source.canvas, fit) : placement?.initialScale;
   const transform = {
-    scaleX: scaleXSource * containScale,
-    scaleY: scaleYSource * containScale,
+    scaleX: scale ?? scaleXSource * containScale,
+    scaleY: scale ?? scaleYSource * containScale,
     rotationDeg,
     flipX,
   };
   if (
     ![position.x, position.y, transform.scaleX, transform.scaleY, transform.rotationDeg].every(Number.isFinite) ||
-    transform.scaleX < 0.05 || transform.scaleX > 20 ||
-    transform.scaleY < 0.05 || transform.scaleY > 20
+    transform.scaleX < LAYER_MIN_SCALE || transform.scaleX > LAYER_MAX_SCALE ||
+    transform.scaleY < LAYER_MIN_SCALE || transform.scaleY > LAYER_MAX_SCALE
   ) return null;
   return { position, transform };
 }
@@ -499,6 +505,9 @@ export class FlaGraphicInstanceCommitService {
         'Invalid FLA Graphic instance import request.',
       );
     }
+    if (request.placement && !request.shotId) {
+      return this.failure('INVALID_REQUEST', request.projectRoot, 'A staged Graphic needs a target Shot.', request);
+    }
     if (this.recoverySessions.has(request.plan.sessionId)) {
       return this.failure('ROLLBACK_FAILED', request.projectRoot, 'This import session requires Project recovery. Reopen the Project before importing again.', request);
     }
@@ -585,11 +594,12 @@ export class FlaGraphicInstanceCommitService {
     }
     if (!batch.frames.length || batch.frames.length > FLA_GRAPHIC_MAX_FRAMES ||
         [...batch.frames, ...(batch.fallbacks ?? [])].some((frame) => {
-          const bytes = Buffer.from(frame.svg, 'utf8');
+          const svg = frame.svg;
+          const bytes = Buffer.from(svg, 'utf8');
           return bytes.byteLength !== frame.byteLength ||
             this.hashService.hashBytes(bytes).hex !== frame.sha256 ||
             !isSafeGeneratedFlaSvg(bytes, frame.width, frame.height) ||
-            hasUnresolvedFlaStaticTextPlaceholder(frame.svg) ||
+            hasUnresolvedFlaStaticTextPlaceholder(svg) ||
             bytes.byteLength > FLA_IMPORT_LIMITS.maxSingleEntryBytes;
         })) {
       return this.failure('FRAME_RENDER_FAILED', transaction.projectRoot, 'A generated SVG frame failed content validation.', request);
@@ -817,7 +827,7 @@ export class FlaGraphicInstanceCommitService {
         updatedAt: this.now().toISOString(),
       });
       const playback = instancePlayback(batch);
-      const transform = placementTransform(batch, definition);
+      const transform = placementTransform(batch, definition, existingLayer ? undefined : request.placement);
       if (request.shotId && (!playback || !transform)) {
         const residualPaths = await this.cleanupFiles(transaction.projectRoot, pendingFiles);
         return residualPaths.length

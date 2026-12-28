@@ -132,6 +132,7 @@ function e6Project(): {
     durationMs: 40,
     source: {
       ...animation.source,
+      targetKind: 'graphic-symbol',
       endFrameIndex: animation.source.startFrameIndex,
     },
     frames: [

@@ -32,7 +32,9 @@ export async function executeDesktopAssetImport(
     return fail('UNAVAILABLE', 'The editor could not synchronize this Project before import.');
   }
   let lease: EditorProjectOperationLease | undefined;
-  if (request.productionMediaImport) {
+  const sequence = command.imageSequence ?? command.videoFrames;
+  const still = command.videoFrames?.mode === 'still';
+  if (request.productionMediaImport || sequence || command.videoAudio) {
     try {
       lease = editorProjectStore.acquireProjectOperationLease({
         projectRoot: before.projectRoot, projectId: before.project.id, revision: before.revision, openInstanceId: instanceId,
@@ -50,7 +52,9 @@ export async function executeDesktopAssetImport(
     if (editorSynced) {
       try {
         if (lease && response.projectChanged) {
-          editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision, '导入制作素材');
+          editorProjectStore.acceptSavedProjectCommand(lease, response.project, response.savedRevision,
+            command.videoAudio ? '提取视频原声' : still ? '导入选段画面' : command.videoFrames ? '导入逐帧动画'
+              : command.imageSequence ? '导入图片序列' : '导入制作素材');
         } else if (!lease) applyAssetImportResponse(response, editorProjectStore);
       } catch { editorSynced = false; }
     }
@@ -60,7 +64,20 @@ export async function executeDesktopAssetImport(
       assetKind: after?.project.assets.find(asset => asset.id === (result.asset?.id ?? result.duplicateOfAssetId))?.kind,
       code: result.code, message: result.message,
     }));
+    const animation = !still && sequence && response.projectChanged ? response.project.animations.at(-1) : undefined;
+    const audioTarget = command.videoAudio?.placement?.shotId;
+    const previousAudio = before.project.shots.find(shot => shot.id === audioTarget)?.audioClips;
+    const clip = audioTarget && response.project.shots.find(shot => shot.id === audioTarget)?.audioClips
+      .find(row => row.assetId === results[0]?.assetId && !previousAudio?.some(old => old.id === row.id));
+    const previousLayers = before.project.shots.find(shot => shot.id === sequence?.placement?.shotId)?.layers;
+    const layer = sequence?.placement && response.project.shots.find(shot => shot.id === sequence.placement?.shotId)?.layers
+      .find(row => !previousLayers?.some(old => old.id === row.id) && (still
+        ? row.source.kind === 'asset' && row.source.assetId === results[0]?.assetId
+        : row.source.kind === 'animation' && row.source.animationId === animation?.id));
     return { ok: true, data: { changed: response.projectChanged, savedRevision: response.savedRevision,
+      ...(animation ? { animationId: animation.id, durationMs: animation.durationMs, frameCount: animation.frames.length } : {}),
+      ...(layer ? { layerId: layer.id } : {}),
+      ...(clip ? { audioClipId: clip.id, durationMs: clip.endMs - clip.startMs } : {}),
       revision: after?.revision ?? null, dirty: after?.dirty ?? null, editorSynced,
       allSucceeded: editorSynced && results.every(({ status }) => status === 'imported' || status === 'duplicate'), results } };
   } catch {

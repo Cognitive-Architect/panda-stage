@@ -4,6 +4,7 @@ import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/m
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
+import { arsenalShotHandoff } from '../../domain/services/ArsenalHandoff';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
@@ -603,12 +604,19 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       const sourceId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
       const source = project.characters.find(row => row.id === sourceId);
       const next = project.characters.find(row => row.id === target.targetCharacterId);
-      if (!source || !next) throw new Error('Choose a Character Layer and a replacement Character.');
-      return ok({ ...previewCharacterDefinitionReplacement(source, next, target.targetOverrides),
-        mixedAxisSegments: layer?.locked ? [] : previewCharacterReplacementMotion(project, {
-          shotId: target.shotId, layerId: target.layerId, targetCharacterId: target.targetCharacterId,
-          targetOverrides: target.targetOverrides,
-        }) });
+      if (!shot || !layer || !source || !next) {
+        return { ok: false, code: 'NOT_FOUND', message: 'Choose a Character Layer and a replacement Character.' };
+      }
+      try {
+        return ok({ ...previewCharacterDefinitionReplacement(source, next, target.targetOverrides),
+          dialogueIds: shot.dialogues.filter(line => line.speakerLayerId === layer.id).map(line => line.id),
+          mixedAxisSegments: layer.locked ? [] : previewCharacterReplacementMotion(project, {
+            shotId: target.shotId, layerId: target.layerId, targetCharacterId: target.targetCharacterId,
+            targetOverrides: target.targetOverrides,
+          }) });
+      } catch (error) {
+        return { ok: false, code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : '无法试算这次换角。' };
+      }
     }
     case 'character-references': {
       if (!project.characters.some(({ id }) => id === target.characterId)) {
@@ -630,6 +638,14 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     if (target.timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a playable Shot time.' };
     const capability = inspectInstanceCapabilities(project, shot, target.timeMs, target.subject);
     return capability ? ok(capability) : { ok: false, code: 'NOT_FOUND', message: 'Exact instance not found in the specified Shot.' };
+  }
+  if (target.kind === 'arsenal-handoff') {
+    const timeMs = target.timeMs ?? 0;
+    if (timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: '请选择镜头内的时间。' };
+    const { rows, ...summary } = arsenalShotHandoff(project, shot, timeMs);
+    return ok({ ...summary, ...projectPage(rows, target, item => item.kind === 'note' ? item.text :
+      [item.name, item.kind === 'review' ? item.text : item.kind === 'layer' ? item.actor :
+        item.resourceKind].join(' '), item => item) });
   }
   if (target.kind === 'manual-camera-group') {
     const group = readManualCameraGroup(project, shot.id, target.keyTimes, target);

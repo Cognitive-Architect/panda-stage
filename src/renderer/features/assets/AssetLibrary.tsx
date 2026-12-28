@@ -1,3 +1,4 @@
+import type { PlaceLibrarySymbol } from './placeLibrarySymbol';
 import { defaultLibraryVersion } from '../../../shared/resource-library-api';
 import { verifyPartSourceFile } from './verifyPartSourceFile';
 import { PartSourceEvidenceDetails } from './PartSourceEvidenceDetails';
@@ -186,6 +187,7 @@ export interface AssetLibraryProps {
   showFlaAction?: boolean;
   compactImport?: boolean;
   mediaPreviewAvailable?: boolean;
+  onPlaceFlaSymbol?: PlaceLibrarySymbol;
   onImportGraphicInstance?: ImportFlaGraphicInstance;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onGraphicCharacterCreated?(
@@ -211,6 +213,7 @@ export function AssetLibrary({
   showFlaAction = true,
   compactImport = false,
   mediaPreviewAvailable = true,
+  onPlaceFlaSymbol,
   onImportGraphicInstance,
   onCreateCharacterFromGraphic,
   onGraphicCharacterCreated,
@@ -243,6 +246,7 @@ export function AssetLibrary({
     sort?: BrowserSort;
   }>>>({});
   const scrollPositions = useRef<Partial<Record<WorkbenchAssetFilter, number>>>({});
+  const libraryHost = useRef<HTMLElement>(null);
   const assetContent = useRef<HTMLDivElement>(null);
   const actionContent = useRef<HTMLDivElement>(null);
   const requestVisibleThumbnail = useRef<
@@ -1762,6 +1766,7 @@ export function AssetLibrary({
         `asset-library-presentation-${resolvedPresentation}`,
         dragOver ? 'asset-library-drag-over' : '',
       ].filter(Boolean).join(' ')}
+      ref={libraryHost}
       aria-labelledby="asset-library-heading"
       data-testid="asset-library"
       data-asset-library-presentation={resolvedPresentation}
@@ -1906,6 +1911,8 @@ export function AssetLibrary({
       {snapshot && !localLibraryOpen && view === 'browser' && libraryUpdates > 0 && <Button variant="secondary"
         onClick={() => setLocalLibraryOpen(true)}>资源库：{libraryUpdates} 项资源有新版</Button>}
       {snapshot && localLibraryOpen ? <LocalResourceLibraryDialog key={snapshot.project.id} snapshot={snapshot}
+        dockTarget={compactImport ? libraryHost : undefined}
+        onPlaceFlaSymbol={onPlaceFlaSymbol}
         onClose={() => setLocalLibraryOpen(false)}
         onSelect={(session) => { setLocalLibraryOpen(false); setCrossProjectImportSession(session); }}
         onPreviewApprovedArtwork={onPreviewApprovedArtwork ? preview => {

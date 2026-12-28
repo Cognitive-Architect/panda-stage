@@ -28,7 +28,15 @@ const NUM = /[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?/gu;
 const MD = 16_000;
 const MAX_CHARS = 1_000_000;
 export interface NativeSvgWarning { element: string; reason: string }
-export interface NativeSvgShape { label: string; matrix: AffineMatrix2D; region: FlaEditableShapeRegion }
+interface NativeSvgGroup { key: number; label: string; matrix: AffineMatrix2D }
+export interface NativeSvgShape {
+  label: string;
+  /** The flat preview uses canvas coordinates. Native editing preserves each local transform. */
+  matrix: AffineMatrix2D;
+  localMatrix?: AffineMatrix2D;
+  groups?: readonly NativeSvgGroup[];
+  region: FlaEditableShapeRegion;
+}
 export interface NativeSvgPlan { width: number; height: number; shapes: NativeSvgShape[]; warnings: NativeSvgWarning[] }
 
 function numbers(value: string) {
@@ -129,8 +137,16 @@ function localContours(node: DetachedSvgElement, scope: paper.PaperScope): FlaVe
   const attr = (key: string, otherwise = 0) => scalar(node.getAttribute(key), otherwise);
   if (shape === 'path') return checkedPath(node.getAttribute('d') ?? '', scope);
   if (shape === 'rect') {
-    if (attr('rx') || attr('ry')) throw new Error('圆角矩形可先转为路径后导入。');
-    return nativeGraphicContours({ kind: 'rectangle', x: attr('x'), y: attr('y'), width: attr('width'), height: attr('height') });
+    const x = attr('x'), y = attr('y'), width = attr('width'), height = attr('height');
+    const rx = attr('rx', attr('ry')), ry = attr('ry', rx);
+    if (![x, y, width, height, rx, ry].every(Number.isFinite) || width <= 0 || height <= 0 || rx < 0 || ry < 0) {
+      throw new Error('矩形尺寸或圆角半径无效。');
+    }
+    if (rx && ry) {
+      const rounded = new scope.Path.Rectangle({ rectangle: [x, y, width, height], radius: [rx, ry], insert: false });
+      return contoursFromCommands(parseSvgPathCommands(rounded.pathData));
+    }
+    return nativeGraphicContours({ kind: 'rectangle', x, y, width, height });
   }
   if (shape === 'circle' || shape === 'ellipse') {
     const rx = attr(shape === 'circle' ? 'r' : 'rx'), ry = attr(shape === 'circle' ? 'r' : 'ry');
@@ -181,12 +197,12 @@ export function planEditableSvg(svg: string): NativeSvgPlan {
   scope.setup(new scope.Size(1, 1));
   const primitive = new Set(['path', 'rect', 'circle', 'ellipse', 'polyline', 'polygon', 'line']);
   let visited = 0;
-  function walk(node: DetachedSvgElement, inherited: Record<string, string>, parent: AffineMatrix2D, depth: number) {
+  function walk(node: DetachedSvgElement, inherited: Record<string, string>, parent: AffineMatrix2D, groups: readonly NativeSvgGroup[]) {
     const name = node.localName, id = node.getAttribute('id');
-    const label = (id ? `${name}#${id}` : `${name} ${++visited}`).slice(0, 120);
+    const key = ++visited;
+    const label = (id ? `${name}#${id}` : `${name} ${key}`).slice(0, 120);
     const skip = (reason: string) => { if (warnings.length < 256) warnings.push({ element: label, reason }); };
-    if (id) visited++;
-    if (depth > 32 || visited > 2000 || shapes.length >= 256) { skip('超过安全的图形数量或层级，剩余未导入。'); return; }
+    if (groups.length > 32 || visited > 2000 || shapes.length >= 256) { skip('超过安全的图形数量或层级，剩余未导入。'); return; }
     if (node.namespaceURI && node.namespaceURI !== 'http://www.w3.org/2000/svg') { skip('外部命名空间不会载入。'); return; }
     if (name === 'title' || name === 'desc') return;
     if (name === 'script' || name === 'foreignObject') { skip('脚本或外部页面未加载。'); return; }
@@ -205,10 +221,15 @@ export function planEditableSvg(svg: string): NativeSvgPlan {
       if ([...node.attributes].some(attr => /^on/iu.test(attr.name))) skip('交互事件属性已丢弃，未执行。');
       if (node.hasAttribute('class')) skip('未应用样式类，使用显式几何和样式属性。');
       if (style.display === 'none' || style.visibility === 'hidden') { skip('隐藏对象未导入。'); return; }
-      const transformHere = multiplyAffineMatrices(parent, transform(node.getAttribute('transform')));
+      const local = transform(node.getAttribute('transform'));
+      const transformHere = multiplyAffineMatrices(parent, local);
+      if (Object.values(transformHere).some(value => !Number.isFinite(value) || Math.abs(value) > 1e6)) throw new Error('对象变换超出可编辑画幅。');
       if (node === root || name === 'g') {
         if (opacity(style.opacity) !== 1) throw new Error('组透明度可能改变重叠效果，请先把透明度明确写到不重叠的对象上。');
-        for (const child of node.children) walk(child, style, transformHere, depth + 1);
+        const title = node.getAttribute('aria-label')?.trim() || node.getAttribute('inkscape:label')?.trim() || id?.trim();
+        const children = node === root ? groups : [...groups, { key, label: title?.slice(0, 120) || '分组',
+          matrix: groups.length ? local : transformHere }];
+        for (const child of node.children) walk(child, style, transformHere, children);
         return;
       }
       const contours = localContours(node, scope);
@@ -237,13 +258,13 @@ export function planEditableSvg(svg: string): NativeSvgPlan {
           fillRule: style['fill-rule'] === 'evenodd' ? 'evenodd' : 'nonzero' }, contours, strokes,
         bounds: computeFlaShapeRegionBounds({ contours, strokes }) ?? { x: 0, y: 0, width: 1, height: 1 },
       };
-      if (Object.values(transformHere).some(value => !Number.isFinite(value) || Math.abs(value) > 1e6)) throw new Error('对象变换超出可编辑画幅。');
       const safeRegion = FlaEditableShapeRegionSchema.safeParse(region);
       if (!safeRegion.success) throw new Error('轮廓或线条样式超出可编辑范围。');
-      shapes.push({ label, matrix: transformHere, region: safeRegion.data });
+      shapes.push({ label, matrix: transformHere, region: safeRegion.data,
+        ...(groups.length && { groups, localMatrix: local }) });
     } catch (error) { skip(error instanceof Error ? error.message : '未能读取此对象。'); }
   }
-  try { walk(root, {}, matrix, 0); }
+  try { walk(root, {}, matrix, []); }
   finally { scope.project.remove(); }
   return { width: Math.round(width), height: Math.round(height), shapes, warnings };
 }
@@ -255,11 +276,20 @@ export function exportNativeGraphicSvg(definition: FlaGraphicDefinition, frameOr
   const overrides = definition.flaGraphicSharedShapeOverrides?.[String(resolved.authoredOrdinal)];
   const warnings: NativeSvgWarning[] = [];
   const contents: string[] = [];
-  const paintNodes = (nodes: readonly FlaGraphicStructureNode[], prefix: string[], parent: AffineMatrix2D) => {
+  let elements = 0;
+  const matrixText = (m: AffineMatrix2D) => `matrix(${[m.a, m.b, m.c, m.d, m.tx, m.ty].join(' ')})`;
+  const paintNodes = (nodes: readonly FlaGraphicStructureNode[], prefix: string[]) => {
     for (const node of nodes) {
-      const path = [...prefix, node.id], m = multiplyAffineMatrices(parent, node.localTransform);
+      const path = [...prefix, node.id], tm = matrixText(node.localTransform);
       if (node.clipPaths?.length) { warnings.push({ element: node.id, reason: '此节点的裁切未写入可编辑 SVG。' }); continue; }
-      if (node.type === 'group') { paintNodes(node.children, path, m); continue; }
+      if (node.type === 'group') {
+        const start = contents.length;
+        contents.push(`<g aria-label="${esc(node.groupId)}" transform="${tm}"${node.opacity == null ? '' : ` opacity="${node.opacity}"`}>`);
+        paintNodes(node.children, path);
+        if (contents.length === start + 1) contents.pop();
+        else contents.push('</g>');
+        continue;
+      }
       const shape = overrides?.[JSON.stringify(path)];
       if (!shape || ('blendMode' in node && node.blendMode) || shape.residueStrokes?.length || shape.extractedRegions.length || shape.excludedRegionRefs.length) {
         warnings.push({ element: node.id, reason: '仅导出可编辑实色轮廓；其他元件或位图留在工程。' }); continue;
@@ -267,7 +297,7 @@ export function exportNativeGraphicSvg(definition: FlaGraphicDefinition, frameOr
       for (const region of shape.regions) {
         if (region.fill.kind !== 'solid') { warnings.push({ element: region.regionRef, reason: '非实色填充未导出。' }); continue; }
         const f = region.fill;
-        const tm = `matrix(${[m.a,m.b,m.c,m.d,m.tx,m.ty].join(' ')})`;
+        const start = contents.length;
         const fill = f.opacity > 0 && f.color ? esc(f.color) : 'none';
         const paths = region.contours.map(row => commandsToSvgPathD(row.commands)).join(' ');
         const same = region.strokes.length > 0 && region.strokes.length === region.contours.length && region.strokes.every((stroke, i) =>
@@ -277,11 +307,12 @@ export function exportNativeGraphicSvg(definition: FlaGraphicDefinition, frameOr
           `stroke="${esc(stroke.color)}" stroke-width="${stroke.lineWidth}" stroke-opacity="${stroke.opacity}" stroke-linecap="${stroke.lineCap}" stroke-linejoin="${stroke.lineJoin}" stroke-miterlimit="${stroke.miterLimit}"`;
         if (fill !== 'none' || same) contents.push(`<path transform="${tm}" d="${esc(paths)}" fill="${fill}" fill-opacity="${f.opacity}" fill-rule="${f.fillRule}"${same ? ' ' + style(region.strokes[0]!) : ''}/>`);
         if (!same) for (const stroke of region.strokes) contents.push(`<path transform="${tm}" d="${esc(commandsToSvgPathD(stroke.commands))}" fill="none" ${style(stroke)}/>`);
+        elements += contents.length - start;
       }
     }
   };
-  for (const layer of resolved.frame.layers) paintNodes(layer.nodes, [], identity);
+  for (const layer of resolved.frame.layers) paintNodes(layer.nodes, []);
   const { width, height } = definition.source.canvas;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">\n${contents.join('\n')}\n</svg>`;
-  return { svg, warnings, elements: contents.length };
+  return { svg, warnings, elements };
 }

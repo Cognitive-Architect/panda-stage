@@ -342,6 +342,7 @@ function createStructuredGraphicFixture(options?: {
     durationMs: frameDurationMs,
     source: {
       ...baseAnim.source,
+      targetKind: 'graphic-symbol',
       sourceFps,
       endFrameIndex: baseAnim.source.startFrameIndex,
     },

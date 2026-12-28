@@ -44,6 +44,7 @@ import {
 } from './models/flaGraphicInstanceOverrides';
 import {
   cloneFlaGraphicShapeNodeOverride,
+  resolveInstanceDrawings,
   type FlaEditableShapeRegion,
   type FlaEditableStroke,
   type FlaGraphicShapeNodeOverride,
@@ -152,7 +153,7 @@ export function evaluateFlaGraphicNodeCompositePlan(
   // and must never be multiplied a second time via canvas globalAlpha.
   const opacity = rgbaTransform
     ? 1
-    : node.source.type === 'symbol'
+    : node.source.type === 'symbol' || node.source.type === 'group'
       ? (node.source.opacity ?? 1)
       : 1;
   const rawRgb = !rgbaTransform && node.source.type === 'symbol' ? node.source.rgbTransform : undefined;
@@ -632,6 +633,7 @@ export function evaluateFlaGraphicVisual(input: {
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
   readonly instanceShapeOverrides?: FlaGraphicShapeOverrides;
   readonly instanceTextOverrides?: FlaGraphicInstanceTextOverrides;
+  readonly hiddenLayers?: readonly string[];
   readonly instanceColor?: FlaInstanceColor;
   readonly internalTimeMs?: number;
 }): EvaluatedFlaGraphicVisual | null {
@@ -653,9 +655,10 @@ export function evaluateFlaGraphicVisual(input: {
     Object.keys(cacheStructure.symbolDefinitions ?? {}).length
   ));
   const cacheTimeMs = timeDependent ? effectiveInternalTimeMs : 0;
-  const cacheKey = `${frameOrdinal}:${cacheTimeMs}:${instanceColor ? JSON.stringify(instanceColor) : ''}`;
+  const hidden = mode === 'instance' ? input.hiddenLayers : undefined;
+  const cacheKey = `${frameOrdinal}:${cacheTimeMs}:${instanceColor ? JSON.stringify(instanceColor) : ''}:${hidden?.length ? JSON.stringify(hidden) : ''}`;
   const textOverrides = mode === 'instance' ? input.instanceTextOverrides : undefined;
-  let cache = visualCacheFor(input);
+  let cache = visualCacheFor({ ...input, instanceShapeOverrides: resolveInstanceDrawings(input.instanceShapeOverrides) });
   if (textOverrides) {
     let byGeometry = instanceTextVisualCache.get(textOverrides);
     if (!byGeometry) {
@@ -705,8 +708,13 @@ export function evaluateFlaGraphicVisual(input: {
     return visual;
   }
 
+  // Keep the complete authored root for track identity. Only visible layers
+  // contribute assets and draw calls for this particular instance.
+  const visibleLayers = hidden?.length
+    ? structureFrame.layers.filter(layer => !hidden.includes(layer.name))
+    : structureFrame.layers;
   collectNodeAssetIds(
-    structureFrame.layers.flatMap((layer) => layer.nodes),
+    visibleLayers.flatMap((layer) => layer.nodes),
     resourceAssetIds,
     definition.structure,
   );
@@ -714,7 +722,7 @@ export function evaluateFlaGraphicVisual(input: {
     ? input.instanceTransformOverrides
     : undefined;
   const instanceShapeOverrides = mode === 'instance'
-    ? input.instanceShapeOverrides
+    ? resolveInstanceDrawings(input.instanceShapeOverrides)
     : undefined;
   const structure = definition.structure!;
   const shapeTweenIndex = indexFlaShapeTweenTracks(structure.shapeTweenTracks);
@@ -1025,7 +1033,7 @@ export function evaluateFlaGraphicVisual(input: {
     timeline: structure.timeline,
     internalTimeMs: effectiveInternalTimeMs,
   };
-  const layers = structureFrame.layers.map((layer) => ({
+  const layers = visibleLayers.map((layer) => ({
     name: layer.name,
     nodes: evaluateNodes(layer.nodes, identity, identity, [], rootTimelineContext),
   }));

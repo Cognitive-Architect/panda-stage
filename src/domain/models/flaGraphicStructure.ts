@@ -119,6 +119,7 @@ export type FlaGraphicStructureNode =
       localTransform: z.infer<typeof FlaStructureMatrixV1Schema>;
       clipPaths?: z.infer<typeof FlaStructureClipPathV1Schema>[];
       groupId: string;
+      opacity?: number;
       children: FlaGraphicStructureNode[];
     }
   | {
@@ -200,6 +201,7 @@ const FlaGraphicStructureNodeV1Schema: z.ZodType<FlaGraphicStructureNode> = z.la
         ...NodeBase,
         type: z.literal('group'),
         groupId: SourceTextSchema,
+        opacity: FiniteNumber.min(0).max(1).optional(),
         children: z.array(FlaGraphicStructureNodeV1Schema).max(FLA_GRAPHIC_STRUCTURE_MAX_NODES),
       })
       .strict(),
@@ -624,6 +626,7 @@ function canonicalizeStructureNode(node: FlaGraphicStructureNode): unknown {
     return {
       ...base,
       groupId: node.groupId,
+      ...(node.opacity !== undefined ? { opacity: node.opacity } : {}),
       children: node.children.map(canonicalizeStructureNode),
     };
   }

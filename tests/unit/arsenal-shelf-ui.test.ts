@@ -1,0 +1,140 @@
+// @vitest-environment happy-dom
+import { act, createElement, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
+import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
+import type { Invoke } from '../../src/renderer/features/assets/FlaPictureGrid';
+import type { ArsenalCard, ArsenalFilter } from '../../src/shared/fla-library-api';
+
+it('aligns visible feet despite transparent margins and preserves ratios in original-size mode', () => {
+  const actor = { width: 1000, height: 2000, area: { x: .2, y: .25, width: .6, height: .5 } };
+  const prop = { width: 1800, height: 500, area: { x: 0, y: 0, width: 1, height: 1 } };
+  const a = comparisonBox(actor, prop, false), b = comparisonBox(prop, actor, false);
+  expect(a.height * .5).toBeCloseTo(b.height);
+  expect(a.top + a.height * .75).toBeCloseTo(b.top + b.height);
+  expect(b.left).toBeGreaterThanOrEqual(0);
+  expect(b.left + b.width).toBeLessThanOrEqual(100);
+  const x = comparisonBox(actor, prop, true), y = comparisonBox(prop, actor, true);
+  expect(x.height * .5 / y.height).toBeCloseTo(2);
+  expect(x.left + x.width / 2).toBeCloseTo(50);
+  expect(x.top + x.height * .75).toBeCloseTo(y.top + y.height);
+});
+
+it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let filters: ArsenalFilter[] = [];
+  const cards: ArsenalCard[] = ['侠客', '女侠'].map((libraryItemName, index) => ({
+    id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
+    frameIndex: 0, frameCount: 1, originalSize: { width: 150, height: 250 }, decision: 'keep', favorite: false, approved: false, note: '', tags: [libraryItemName],
+  }));
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    const action = op.action;
+    if (action.type === 'save-filter') filters.push({ id: crypto.randomUUID(), query: action.query, group: action.group });
+    if (action.type === 'remove-filter') filters = filters.filter(f => f.id !== action.id);
+    if (action.type === 'batch') for (const edit of action.edits) {
+      const row = cards.findIndex(card => card.id === edit.id);
+      cards[row] = { ...cards[row]!, ...edit.change };
+    }
+    return { kind: 'shelf' as const, items: [...cards], next: null, filters: [...filters] };
+  });
+  function Host() {
+    const [query, onQuery] = useState('侠');
+    return createElement(ArsenalShelf, { query, onQuery, invoke, onPick: vi.fn(), isSelected: () => false,
+      locked: false, revision: 0 });
+  }
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const click = async (label: string, index = 0) => act(async () =>
+    el.querySelectorAll<HTMLButtonElement>('[aria-label="' + label + '"]')[index]!.click());
+  try {
+    await act(async () => root.render(createElement(Host)));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: expect.objectContaining({ type: 'list', query: '侠' }) });
+    await click('保存智能集合');
+    expect(filters).toMatchObject([{ query: '侠', group: 'active' }]);
+    await click('加入对比'); await click('加入对比', 1);
+    const toggleCompare = async (label: string) => act(async () => [...el.querySelectorAll('button')].find(b => b.textContent === label)!.click());
+    await toggleCompare('对比 2');
+    await click('原图比例');
+    expect(el.querySelector('[aria-label=原图比例]')?.getAttribute('aria-pressed')).toBe('true');
+    await click('同步放大');
+    expect(el.querySelector('[aria-label=同步放大]')?.getAttribute('aria-pressed')).toBe('true');
+    await toggleCompare('返回选集');
+    expect(el.querySelector('[aria-label=同步放大]')).toBeNull();
+    await click('批量编辑');
+    const tags = el.querySelector<HTMLInputElement>('[aria-label=批量标签]')!;
+    tags.value = '夜景、侠客、夜景';
+    await act(async () => tags.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards.map(c => c.tags)).toEqual([['侠客', '夜景'], ['女侠', '夜景', '侠客']]);
+    await click('撤销选集修改');
+    expect(cards.map(c => c.tags)).toEqual([['侠客'], ['女侠']]);
+    await click('移除智能集合');
+    expect(filters).toEqual([]);
+    await click('加入对比'); await click('加入对比', 1);
+    await click('批量编辑');
+    const operation = el.querySelector<HTMLSelectElement>('[aria-label=批量操作]')!;
+    await act(async () => { operation.value = 'actor'; operation.dispatchEvent(new Event('change', { bubbles: true })); });
+    const name = el.querySelector<HTMLInputElement>('[aria-label=归入演员档案]')!;
+    name.value = '小陆';
+    expect(el.querySelector('.arsenal-batch')?.textContent).toContain('2 个造型');
+    expect(cards.every(c => !c.actor)).toBe(true);
+    await act(async () => name.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(cards.map(c => c.actor)).toEqual(['小陆', '小陆']);
+    await click('撤销选集修改');
+    expect(cards.map(c => c.actor)).toEqual([null, null]);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('restores selected cards only after a native preview and keeps unavailable frames viewable without dragging', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();
+  const id = crypto.randomUUID(), spare = crypto.randomUUID();
+  const card: ArsenalCard = { id, source: 'director', candidate: { relativePath: '岸边.fla', libraryItemName: '守夜人',
+    sourceVersion: 'shelf:11223344', code: '11223344' }, frameIndex: 1, frameCount: 4, note: '多留一帧',
+    decision: 'locked', approved: false, tags: [], favorite: true };
+  const report = { total: 2, matched: 1, added: 0, existing: 0, missing: 1, changed: 0, conflicts: 0, unverified: 0,
+    filters: 1, issues: [], next: null, bytes: 2048, samples: [
+      { id, name: '守夜人', relativePath: '岸边.fla', frameIndex: 1 },
+      { id: spare, name: '海鸟', relativePath: '海鸟.fla', frameIndex: 0 },
+    ], detached: 1, damaged: 0 };
+  let restored = false;
+  const api = vi.fn(async req => {
+    if (req.apply) restored = true;
+    return { status: 'shelf-transfer', label: '港口.arsenal', plan, report: { ...report, added: restored ? 1 : 0 } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const invoke: Invoke = vi.fn(async op => {
+    if (op.kind !== 'shelf') return null;
+    if (op.action.type === 'cover') return { kind: 'thumbnail' as const, pngBase64: 'AQID' };
+    return { kind: 'shelf' as const, items: restored ? [card] : [], next: null };
+  });
+  const onPick = vi.fn();
+  const el = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(el);
+  const press = async (name: string) => act(async () =>
+    [...el.querySelectorAll('button')].find(e => e.getAttribute('aria-label') === name || e.textContent?.trim() === name)!.click());
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf, {
+      libraryToken, query: '', invoke, onPick, isSelected: () => false, locked: false, revision: 0, draggable: true,
+    })));
+    await press('备份与迁移');
+    await press('恢复选集');
+    expect(restored).toBe(false);
+    expect(el.textContent).toContain('港口.arsenal');
+    expect(el.textContent).toContain('仅封面');
+    await act(async () => el.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await press('恢复 1 项');
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'restore', libraryToken, plan, apply: true, ids: [id] }));
+    await press('返回选集');
+    const button = el.querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
+    expect(button.getAttribute('draggable')).toBe('false');
+    await act(async () => button.click());
+    expect(onPick).toHaveBeenCalledWith(card, undefined);
+    await press('重连原件');
+    expect(onPick).toHaveBeenLastCalledWith(card, expect.any(Function));
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});

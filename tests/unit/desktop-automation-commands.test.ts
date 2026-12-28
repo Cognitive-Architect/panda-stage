@@ -669,6 +669,37 @@ it('creates a blank native graphic and commits the first editable vector contour
   expect(editorProjectStore.getSnapshot()!.project.assets).toEqual(buildProject().assets);
 });
 
+it('places an editable grouped SVG at the requested time as one undo step', () => {
+  vi.stubGlobal('DOMParser', new Window().DOMParser);
+  try {
+    const original = buildProject();
+    editorProjectStore.open('C:/tmp/graphic-svg-placement.pandastage', original);
+    const state = command({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const args = { session: state.data.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      svg: '<svg width="80" height="40"><g id="翼"><rect width="30" height="20" fill="#2288ee"/></g></svg>' };
+    expect(command({ name: 'graphic.native.svg.inspect', ...args })).toMatchObject({
+      ok: true, data: { groups: 1, elements: 1, warnings: [] },
+    });
+    const shotId = original.shots[0]!.id;
+    const place = (id: string) => command({ name: 'graphic.native.svg.import', ...args,
+      placement: { shotId: id, startTimeMs: 375 } });
+    expect(place(crypto.randomUUID()).ok).toBe(false);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(args.expectedRevision);
+    const result = place(shotId);
+    if (!result.ok) throw Error(result.message);
+    const changed = editorProjectStore.getSnapshot()!;
+    expect(changed.revision).toBe(args.expectedRevision + 1);
+    expect(changed.project.animations.length).toBe(original.animations.length + 1);
+    expect(changed.project.shots[0]!.layers.find(row => row.id === result.data.layerId)).toMatchObject({
+      source: { kind: 'animation', animationId: result.data.animationId }, startTimeMs: 375,
+      x: original.width / 2, y: original.height / 2,
+    });
+    editorProjectStore.undo();
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(original);
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it('inspects, imports once and exports editable SVG through Animator with live revision checks', () => {
   vi.stubGlobal('DOMParser', new Window().DOMParser);
   try {

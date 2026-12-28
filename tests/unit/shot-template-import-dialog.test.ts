@@ -91,6 +91,34 @@ describe('ProjectResourceImportDialog cross-project Shot templates', () => {
     preview.mockClear();
   });
 
+  it('refreshes the exact action request when choosing to leave story names behind', async () => {
+    const snapshot = buildSnapshot();
+    const actor = { id: '14430000-0000-4000-8000-000000000008', name: '新演员', mode: 'adaptive-parts', parts: [] };
+    snapshot.project.characters = [actor] as unknown as typeof snapshot.project.characters;
+    const action = { kind: 'character-action' as const, id: TEMPLATE_ID, name: '旧戏中的秘密', supported: true,
+      dependencyAssetCount: 0, dependencyAnimationCount: 0, hasNameConflict: false };
+    await act(async () => {
+      root.render(createElement(ProjectResourceImportDialog, {
+        snapshot, session: { sourceToken: '14430000-0000-4000-8000-000000000004', sourceProjectName: '试演', items: [action] },
+        onClose: vi.fn(), onImported: vi.fn(),
+      }));
+    });
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('.project-import-card-focus')!.click(); });
+    const target = document.body.querySelector<HTMLSelectElement>('.project-import-visual fieldset select')!;
+    await act(async () => {
+      target.value = actor.id;
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const selection = { kind: action.kind, id: action.id, actionTarget: { characterId: actor.id, partMap: {}, boneMap: {} } };
+    expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({ resources: [selection] }));
+    const box = document.body.querySelector<HTMLInputElement>('.project-import-visual fieldset input[type="checkbox"]')!;
+    expect(box).toBeTruthy();
+    await act(async () => { box.click(); });
+    expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({ resources: [{ ...selection, motionOnly: true }] }));
+    await act(async () => { box.click(); });
+    expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({ resources: [selection] }));
+  });
+
   it('lists templates first and previews the selected template as one created Shot', async () => {
     act(() => {
       root.render(

@@ -69,7 +69,10 @@ import { AssetImportResponseSchema, type AssetImportResponse } from '../../share
 import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
-import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
+import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary } from './desktop-automation-library';
+import { castDesktopLibrary } from './desktop-library-casting';
+import { createArsenalShelf, ShelfNotice, type ArsenalShelf } from './arsenal-shelf';
+import { createLibraryVisualSearch } from './desktop-library-visual';
 import { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
 import { createDesktopAutomationSeries } from './desktop-automation-series';
 import { authorizeDesktopHistoricalSource } from './desktop-automation-historical-source';
@@ -82,6 +85,11 @@ import { IPC_CHANNELS } from '../../shared/ipc/channels';
 type VideoImportCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.video.import' }>;
 const FLA_VIDEO_RECEIPT_LIMIT = 32;
 const FLA_VIDEO_IMPORT_TIMEOUT_MS = 120_000;
+// Opening or persisting a full editable project can outlast a normal command,
+// especially when a saved Shot template holds its own vector drawings.
+const PROJECT_IO_TIMEOUT_MS = 60_000;
+const isProjectIO = (name: string) => name === 'project.open' || name === 'project.save';
+const FLA_BATCH_IMPORT_TIMEOUT_MS = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
 type VideoImportJob = { signature: string; result?: DesktopAutomationResult };
 
 // Same live Main listener and trusted renderer acknowledgement as other
@@ -248,7 +256,8 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   if (name === 'production.archive') return { status: 'conditional', reason: 'PRODUCTION_GENERATION_REQUIRED' };
   if (name === 'production.stage') return { status: 'conditional', reason: 'PRODUCTION_UPLOAD_REQUIRED' };
   if (name === 'production.status' || name === 'production.cancel' || name === 'production.reconcile' || name === 'production.resume') return { status: 'conditional', reason: 'PRODUCTION_OPERATION_REQUIRED' };
-  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
+  if (name.startsWith('library.inspect') && !flaAvailable) return { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
+  if (isLibraryCommand(name)) return { status: 'conditional', reason: name === 'library.search' || name === 'library.cast' || name === 'library.visual' ? 'EXPLICIT_ROOTS_REQUIRED' : 'LIBRARY_CANDIDATE_REQUIRED' };
   if (isFlaInspectionCommand(name)) return flaAvailable
     ? { status: 'conditional', reason: 'FLA_SOURCE_OR_JOB_REQUIRED' }
     : { status: 'blocked', reason: 'FLA_INSPECTION_UNAVAILABLE' };
@@ -315,10 +324,10 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
 }
 
 function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
-  if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
+  if (name === 'series.continuity' || name === 'library.shelf') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.palette.plan' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -336,8 +345,34 @@ function commandExamples(name: string, schema: z.ZodType) {
   const examples = name === 'query' ? [
     { parameters: { target: { kind: 'project' } }, note: 'Read the desktop session and current Project, even if no Project is open.' },
     { parameters: { target: { kind: 'shots', limit: 10 } }, note: 'With a Project open, list up to ten Shots.' },
+  ] : name === 'library.shelf' ? [
+    { parameters: { root: 'C:/素材库', action: { type: 'list', group: 'active' } },
+      note: 'List saved local candidates and feedback. Keep from a completed preview with action {type:"keep",jobId,previewId}. Use {type:"reconnect",id,relativePath} after a rename. Reinspect the saved source version and frame before use.' },
+    { parameters: { root: 'C:/旧库', action: { type: 'relocate', destination: 'D:/新库' } },
+      note: 'Preview shelf relocation. Use apply:true to copy verified choices and saved filters, preserving existing edits.' },
+    { parameters: { root: 'C:/素材库', action: { type: 'backup', file: 'D:/剧组.arsenal' } },
+      note: 'Preview local shelf choices, covers and size. Set apply:true to create a new file. Use type:restore to preview it in another library.' },
+  ] : name === 'library.cast' ? [
+    { parameters: { roots: ['C:/素材库'], roles: [
+      { id: '过客', any: ['乞丐', '老人'], beats: ['走路', '坐'], exclude: ['男孩'] },
+      { id: '道具', must: ['碗'], prefer: ['破旧'] },
+    ] }, note: 'Scan once for multiple needs. Name evidence cannot establish appearance or movement. Inspect before use.' },
+  ] : name === 'library.visual' ? [
+    { parameters: { roots: ['C:/素材库'], text: '红衣长发背影', limit: 8 },
+      note: 'Rank pictures locally. Continue at scan.nextFileOffset, compare candidates only under the same method and framing.' },
+    { parameters: { roots: ['C:/素材库'], references: [{ root: 'C:/参考图', relativePath: '角色.png',
+      region: { x: 0.2, y: 0, width: 0.6, height: 0.5 } }] },
+      note: 'Use only user-authorized roots and references. Open related files to inspect individual symbols.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
+    { parameters: { roots: ['C:/素材库'], scope: 'image-sequences', search: '风车' },
+      note: 'Find numbered images per folder and file type. Use nextCommand for ordered frames, gaps and duplicates.' },
+    { parameters: { roots: ['C:/素材库'], scope: 'fla-stage', search: '背面 受伤 神机百炼' },
+      note: 'Search FLA, ZIP-contained FLA and expanded XFL stage references. Page results via nextOffset, then resume the scan via scan.nextFileOffset.' },
+    { parameters: { roots: ['C:/素材库'], scope: 'fla-scenes', file: '城郊/落日.fla' },
+      note: 'List entire scenes including drawings without symbols. Use the exact timeline in nextCommand, even for duplicate labels.' },
+    { parameters: { roots: ['C:/素材库'], scope: 'fla-library', search: '握拳' },
+      note: 'Include nested and unplaced library symbols. Inspect via nextCommand to preserve the exact library path.' },
   ] : name === 'help' ? [
     { parameters: { command: 'query' }, note: 'Read the registered query schema and its current availability.' },
   ] : name === 'project.settings' ? [
@@ -379,6 +414,9 @@ export async function startDesktopAutomation(options: {
   retainedVideoDecoder?: Pick<import('../services/FlaEmbeddedVideoService').FlaEmbeddedVideoService, 'readSampleFrame'>;
   getWindow: () => BrowserWindow | null;
   userData: string;
+  libraryDirectoryIndex?: ReturnType<typeof createDesktopLibraryDirectoryIndex>;
+  libraryVisualSearch?: ReturnType<typeof createLibraryVisualSearch>;
+  libraryShelf?: ArsenalShelf;
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
@@ -398,6 +436,7 @@ export async function startDesktopAutomation(options: {
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
+  libraryVideo?: import('./desktop-automation-library').LibraryVideoReader;
   localDialogueRecognition?: LocalDialogueRecognition;
   readLiveProjectSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
@@ -666,7 +705,10 @@ export async function startDesktopAutomation(options: {
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
   const museReading = createMuseReadingArchive(options.userData);
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
-  const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
+  const libraryDirectoryIndex = options.libraryDirectoryIndex ?? createDesktopLibraryDirectoryIndex(options.userData);
+  const libraryShelf = options.libraryShelf ?? createArsenalShelf(options.userData);
+  const visualSearch = options.libraryVisualSearch ?? createLibraryVisualSearch(
+    options.userData, libraryDirectoryIndex, undefined, options.thumbnailGenerator, options.libraryVideo);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
@@ -687,7 +729,7 @@ export async function startDesktopAutomation(options: {
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
-    ? options.flaInspection?.hasPartPreview === true : name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
+    ? options.flaInspection?.hasPartPreview === true : name.startsWith('library.inspect') || name === 'fla.inspect.catalog' || name.startsWith('fla.inspect.preview') || name === 'fla.snapshot.import'
     ? options.flaInspection?.hasSnapshotPreview === true : Boolean(options.flaInspection);
   let status: DesktopAutomationStatus = null;
 
@@ -1812,7 +1854,9 @@ export async function startDesktopAutomation(options: {
           socket.end(`${JSON.stringify(result)}\n`);
           return;
         }
-        if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+        if (isProjectIO(command.name) || command.name === 'fla.graphic.import' || command.name === 'fla.sequence.import') {
+          socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+        }
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
@@ -1885,13 +1929,62 @@ export async function startDesktopAutomation(options: {
         void seriesContinuity(command).then(reply, () => reply(failure('COMMAND_FAILED', 'Could not complete the requested series operation.')));
         return;
       }
-      if (command.name === 'library.search' || command.name === 'library.preview') {
+      if (command.name === 'library.shelf') {
+        const jobs = options.flaInspection;
+        const { action } = command;
+        const transfer = action.type === 'relocate' || action.type === 'backup' || action.type === 'restore';
+        const control = new AbortController();
+        const stop = () => control.abort();
+        if (transfer) {
+          socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+          socket.once('close', stop);
+        }
+        const operation = transfer ? libraryShelf.transfer(command.root, action, control.signal)
+          : libraryShelf.run(command.root, action, 'agent', jobs?.shelfSelection.bind(jobs));
+        void operation
+          .then(result => reply({ ok: true, data: result }), error =>
+            reply(failure('COMMAND_FAILED', error instanceof ShelfNotice ? error.message
+              : 'The selected library or preview is unavailable. Refresh before continuing.')))
+          .finally(() => {
+            if (transfer) {
+              socket.removeListener('close', stop);
+              if (!socket.destroyed) socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
+            }
+          });
+        return;
+      }
+      if (command.name === 'library.inspect.frames' || command.name === 'library.inspect.frame') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
+        else if (command.name === 'library.inspect.frame') {
+          reply(jobs.changeSymbolFrame(command.jobId, command.previewId, command.frameIndex));
+        } else {
+          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit)
+            .then(reply, () => reply(failure('COMMAND_FAILED', 'Cannot read the selected timeline.')));
+        }
+        return;
+      }
+      if (command.name === 'library.inspect.status' || command.name === 'library.inspect.cancel') {
+        const jobs = options.flaInspection;
+        if (!jobs?.hasSnapshotPreview) reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
+        else reply(command.name === 'library.inspect.status' ? jobs.symbolStatus(command.jobId) : jobs.cancelSymbol(command.jobId));
+        return;
+      }
+      if (command.name === 'library.search' || command.name === 'library.cast' || command.name === 'library.visual' || command.name === 'library.preview' || command.name === 'library.inspect') {
+        const jobs = options.flaInspection;
+        if (command.name === 'library.inspect' && !jobs?.hasSnapshotPreview) {
+          reply(failure('UNAVAILABLE', 'The formal FLA inspector is unavailable.'));
+          return;
+        }
         const controller = new AbortController();
         const cancel = () => controller.abort();
         const timeout = setTimeout(cancel, DESKTOP_AUTOMATION_TIMEOUT_MS);
         socket.once('close', cancel);
         const result = command.name === 'library.search' ? searchDesktopLibrary(command, controller.signal, libraryDirectoryIndex)
-          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection);
+          : command.name === 'library.cast' ? castDesktopLibrary(command, controller.signal, libraryDirectoryIndex, libraryShelf)
+          : command.name === 'library.visual' ? visualSearch.search(command, controller.signal)
+          : command.name === 'library.inspect' ? inspectDesktopLibrary(command, controller.signal, jobs!.start)
+          : previewDesktopLibrary(command, options.thumbnailGenerator, controller.signal, options.libraryAudioProbe, options.flaInspection, options.libraryVideo);
         void result.then(value => {
           if (!socket.destroyed) reply(value);
         }, () => {
@@ -1955,7 +2048,7 @@ export async function startDesktopAutomation(options: {
         const jobs = options.flaInspection;
         if (!jobs?.hasPartPreview) reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
         else if (command.name === 'fla.inspect.parts') reply(jobs.startParts(command.jobId, command.candidateId, command.purpose, command.frameIndex, command.pick));
-        else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId));
+        else if (command.name === 'fla.inspect.parts.status') reply(jobs.partStatus(command.jobId, command.previewId, command.unitId, command.includeVisibleBounds));
         else if (command.name === 'fla.inspect.parts.refetch') {
           void jobs.refetchPart(command.jobId, command.previewId, command.unitId).then(result => {
             if (!socket.destroyed) reply(result);
@@ -2550,6 +2643,23 @@ export async function startDesktopAutomation(options: {
       }
       if (!readyWindow) {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
+        return;
+      }
+      if ((command.name === 'graphic.native.svg.inspect' || command.name === 'graphic.native.svg.import') &&
+          typeof command.svg !== 'string') {
+        const ref = command.svg;
+        try {
+          const { svg, expectedSource } = await readLibrarySvg(ref, AbortSignal.timeout(DESKTOP_AUTOMATION_TIMEOUT_MS));
+          if (socket.destroyed) return;
+          const resolved = command.name === 'graphic.native.svg.import'
+            ? { ...command, svg, allowPartial: command.allowPartial ?? false }
+            : { ...command, svg };
+          dispatch(readyWindow, resolved, undefined, result => result.ok ? {
+            ...result, data: { ...result.data, editableSvg: { ...ref, expectedSource } },
+          } : result);
+        } catch {
+          reply(failure('INVALID_REQUEST', '无法读取所选 SVG，请检查文件版本或将它作为图片使用。'));
+        }
         return;
       }
       if (command.name === 'source.archive') {
@@ -3170,6 +3280,14 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'Cross-project source selection is unavailable in this session.'));
         return;
       }
+      if ((command.name === 'fla.graphic.import' || command.name === 'fla.snapshot.import' ||
+          command.name === 'fla.sequence.import' || command.name === 'fla.parts.import') && options.flaInspection) {
+        if (!await options.flaInspection.verifyLibrarySource(command.jobId)) {
+          reply(failure('NOT_FOUND', 'The selected library source changed or expired. Select and inspect it again.'));
+          return;
+        }
+        if (socket.destroyed) return;
+      }
       if ((command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') && !options.flaInspection?.hasPartPreview) {
         reply(failure('UNAVAILABLE', 'The formal FLA Part preview service is unavailable.'));
         return;
@@ -3233,7 +3351,10 @@ export async function startDesktopAutomation(options: {
           reply(failure('NOT_FOUND', 'The verified FLA frame sequence is not ready or has expired.'));
           return;
         }
-        dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, manifest);
+        // A verified sequence can still contain a batch of large PNGs to
+        // publish. Keep the save receipt alive through the import transaction.
+        socket.setTimeout(FLA_BATCH_IMPORT_TIMEOUT_MS + 1_000);
+        dispatch(readyWindow, command, FLA_BATCH_IMPORT_TIMEOUT_MS, undefined, manifest);
         return;
       }
       if (command.name === 'fla.snapshot.import') {
@@ -5472,12 +5593,16 @@ export async function startDesktopAutomation(options: {
         }, error => reply(queueFailure(error)));
         return;
       }
+      if (isProjectIO(command.name)) {
+        socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+        dispatch(readyWindow, command, PROJECT_IO_TIMEOUT_MS);
+        return;
+      }
       // A retained symbol can need a full render batch before the editor
       // commits its drawings. Keep the same connection for the save receipt.
       if (command.name === 'fla.graphic.import') {
-        const budget = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
-        socket.setTimeout(budget + 1_000);
-        dispatch(readyWindow, command, budget);
+        socket.setTimeout(FLA_BATCH_IMPORT_TIMEOUT_MS + 1_000);
+        dispatch(readyWindow, command, FLA_BATCH_IMPORT_TIMEOUT_MS);
         return;
       }
       dispatch(readyWindow, command);
@@ -5556,6 +5681,9 @@ export async function startDesktopAutomation(options: {
             : command.name === 'resource.apply' && command.historicalUse
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, recovery: { reason: 'unknown' },
                 message: 'Historical import or placement may have completed. Check the saved Project and editor before retrying.' }
+          : isProjectIO(command.name)
+          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
+              message: '工程读写结果尚未确认，请先查询当前工程和保存状态再重试。' }
           : stream && command.name !== 'query' && command.name !== 'state' && !command.name.endsWith('.status')
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
@@ -5904,6 +6032,8 @@ export async function startDesktopAutomation(options: {
     production.clear();
     stagedProduction.clear();
     options.flaInspection?.close();
+    libraryShelf.close();
+    void visualSearch.close();
     libraryDirectoryIndex.close();
     for (const socket of sockets) socket.destroy();
     server.close();

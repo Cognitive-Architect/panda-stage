@@ -2,7 +2,7 @@ import { evaluateFlaGraphicFrame } from '../../shared/fla-graphic-playback';
 import { resolveAnimationPlaybackFrameState } from '../evaluate-shot-at-time';
 import { reconstructFlaGraphicStructure } from '../models/flaGraphicStructure';
 import type { AnimationFrame, ProjectAnimationDefinition } from '../models/animation';
-import { isTalkingAnimationPlaybackInRange, resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline } from './animationSourceTimeline';
+import { isTalkingAnimationPlaybackInRange, resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline, sampleTimedFrames, timedPlaybackFrames } from './animationSourceTimeline';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { isFlaGraphicDefinition, type Character, type CharacterFaceSource, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
 
@@ -62,9 +62,12 @@ export function resolveTalkingAnimationFace(
       return state ? { frameOrdinal: state.frame.ordinal, internalTimeMs: state.internalTimeMs } : null;
     }
     const timeline = resolveFlaGraphicPreviewTimeline(definition, true);
-    const index = elapsedMs === 'rest'
-      ? playback.restFrame
-      : resolveConfiguredAnimationFrameIndex(playback, timeline.totalFrames, Math.floor(elapsedMs * timeline.fps / 1_000));
+    if (elapsedMs === 'rest') return playback.restFrame === undefined ? null : timeline.sampleAtFrameIndex(playback.restFrame);
+    const holds = timedPlaybackFrames(definition, playback);
+    const loop = playback.mode === 'loop' || playback.mode === 'loop reverse';
+    const elapsed = holds && sampleTimedFrames(holds, elapsedMs, loop ? 'loop' : 'once');
+    const index = resolveConfiguredAnimationFrameIndex(playback, timeline.totalFrames,
+      elapsed?.sourceFrameIndex ?? Math.floor(elapsedMs * timeline.fps / 1_000));
     return index === undefined ? null : timeline.sampleAtFrameIndex(index);
   })();
   if (!sample) return null;

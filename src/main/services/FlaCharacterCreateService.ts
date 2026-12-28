@@ -90,6 +90,7 @@ interface PlannedAsset {
 }
 
 interface PlannedPart {
+  displayName: string;
   occurrenceId: string;
   unitId: string;
   drawOrder: number;
@@ -587,11 +588,21 @@ export class FlaCharacterCreateService {
     const wholeImageAsset = batch.wholeImage
       ? await planImage(batch.wholeImage, 'fla-character', batch.plan.target.userLabel)
       : undefined;
+    // An identical PNG can serve several limbs. Keep the name with the
+    // occurrence even if its asset is reused from a different character.
+    const names = batch.plan.units.map(unit => unit.layer?.name.trim().slice(0, 200) || `Part ${unit.drawOrder + 1}`);
+    const seen = new Map<string, number>();
     for (const part of batch.parts) {
       const unit = batch.plan.units[part.drawOrder];
       if (!unit) throw new Error(`Part plan unit ${part.drawOrder} is missing.`);
-      const asset = await planImage(part.image, 'fla-part', `Part ${part.drawOrder + 1}`);
+      const name = names[part.drawOrder]!;
+      const number = (seen.get(name) ?? 0) + 1;
+      seen.set(name, number);
+      const displayName = names.indexOf(name) === names.lastIndexOf(name)
+        ? name : `${name.slice(0, 197)} ${number}`;
+      const asset = await planImage(part.image, 'fla-part', displayName);
       plans.push({
+        displayName,
         occurrenceId: part.occurrenceId,
         unitId: part.unitId,
         drawOrder: part.drawOrder,
@@ -625,7 +636,7 @@ export class FlaCharacterCreateService {
       },
       drawOrder: part.drawOrder,
       visible: true,
-      displayName: `Part ${part.drawOrder + 1}`,
+      displayName: part.displayName,
     };
   }
 

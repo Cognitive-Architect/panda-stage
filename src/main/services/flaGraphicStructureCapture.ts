@@ -412,7 +412,10 @@ export function captureFlaGraphicStructureFrames(
         };
       }
       const children = convert(node.children, id, null, authoredWorld);
-      return { ...base, type: 'group', groupId: node.groupId, children };
+      return {
+        ...base, type: 'group', groupId: node.groupId, children,
+        ...(node.opacity !== undefined ? { opacity: node.opacity } : {}),
+      };
     });
 
   const frames = frameDisplayLists.map((displayList, frameOrdinal) => {

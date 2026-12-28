@@ -1,0 +1,247 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import type { ThumbnailGenerator } from '../services/ThumbnailService';
+import path from 'node:path';
+import type { NativeImage } from 'electron';
+import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
+import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
+import { LIBRARY_FRAME_SIDE, prefersSubject } from '../../shared/fla-library-api';
+import { MAX_IMAGE_PIXELS } from '../services/AssetMetadataService';
+import { HashService } from '../services/HashService';
+import { MediaInspectionService } from '../services/MediaInspectionService';
+import { matchesSelectedSource } from '../services/selected-source-version';
+import { createLibraryEncoder, rankVisualMatch, type VisualEncoder, type VisualTerm } from '../services/library-visual-encoder';
+import { createVisualCache } from '../services/library-visual-cache';
+import { libraryPictureCover, type LibraryVideoReader, isPairedPreview, relatedSource, openLibraryRoot, resolveLibrarySource, searchDesktopLibrary } from './desktop-automation-library';
+import type { createDesktopLibraryDirectoryIndex } from './desktop-automation-library-index';
+
+type Visual = Extract<DesktopLibraryCommand, { name: 'library.visual' }>;
+type Reference = NonNullable<Visual['references']>[number];
+type Framing = NonNullable<Visual['framing']>;
+type Index = ReturnType<typeof createDesktopLibraryDirectoryIndex>;
+type RankedImage = { root: string; relativePath: string; sourceVersion: string; score: number; similarities: number[] };
+const extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif', 'apng'] as const;
+const fold = (s: string) => s.normalize('NFC').toLowerCase();
+
+function trimSubject(image: NativeImage) {
+  const { width, height } = image.getSize();
+  const scale = Math.min(1, 512 / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+  const pixels = image.resize({ width: w, height: h }).toBitmap();
+  const area = findVisibleImageBounds(pixels, w, h, 32);
+  if (!area || (area.width === 1 && area.height === 1)) return image;
+  const x = Math.floor(area.x * width), y = Math.floor(area.y * height);
+  return image.crop({ x, y, width: Math.min(width, Math.ceil((area.x + area.width) * width)) - x,
+    height: Math.min(height, Math.ceil((area.y + area.height) * height)) - y });
+}
+
+async function readBitmap(source: string, side: number, framing: Framing, region?: Reference['region']) {
+  const { nativeImage } = await import('electron');
+  let image = nativeImage.createFromBuffer(await readFile(source));
+  if (image.isEmpty()) throw Error('IMAGE_UNREADABLE');
+  if (region) {
+    const { width, height } = image.getSize();
+    const x = Math.floor(width * region.x), y = Math.floor(height * region.y);
+    image = image.crop({ x, y, width: Math.ceil(width * (region.x + region.width)) - x,
+      height: Math.ceil(height * (region.y + region.height)) - y });
+  } else if (framing === 'subject') image = trimSubject(image);
+  const bitmap = image.resize({ width: side, height: side, quality: 'best' }).toBitmap();
+  if (bitmap.length !== side * side * 4) throw Error('IMAGE_UNREADABLE');
+  return bitmap;
+}
+
+// Match nativeImage's premultiplied BGRA. The optional 16x16 encoder needs box-filtered pixels.
+function frameBitmap(rgba: Uint8Array, side: number) {
+  const step = LIBRARY_FRAME_SIDE / side;
+  const result = new Uint8ClampedArray(side * side * 4);
+  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+    let r = 0, g = 0, b = 0, a = 0;
+    for (let dy = 0; dy < step; dy++) for (let dx = 0; dx < step; dx++) {
+      const i = ((y * step + dy) * LIBRARY_FRAME_SIDE + x * step + dx) * 4;
+      const alpha = rgba[i + 3]!;
+      r += rgba[i]! * alpha;
+      g += rgba[i + 1]! * alpha;
+      b += rgba[i + 2]! * alpha;
+      a += alpha;
+    }
+    const j = (y * side + x) * 4, divisor = step * step * 255;
+    result[j] = b / divisor;
+    result[j + 1] = g / divisor;
+    result[j + 2] = r / divisor;
+    result[j + 3] = a / (step * step);
+  }
+  return new Uint8Array(result.buffer);
+}
+
+export function createLibraryVisualSearch(userData: string, index: Index, decode = readBitmap,
+  thumbnail?: ThumbnailGenerator, media?: LibraryVideoReader) {
+  const model = createLibraryEncoder(path.join(userData, 'models', 'chinese-clip-vit-b-16'));
+  const basic = createLibraryEncoder();
+  const cache = createVisualCache(userData);
+  const inspect = new MediaInspectionService();
+  const hashes = new HashService();
+
+  async function feature(ref: Reference, encoder: VisualEncoder, framing: Framing, signal: AbortSignal) {
+    if (!/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(ref.relativePath)) throw Error('UNSUPPORTED_IMAGE');
+    const item = await resolveLibrarySource(ref, false, hashes, signal);
+    if (item.reason || (item.kind !== 'image' && item.kind !== 'video') || !item.mime) throw Error(item.reason ?? 'INVALID_IMAGE');
+    const { source, sourceVersion } = item;
+    signal.throwIfAborted();
+    const entry = cache.entry(source, sourceVersion, encoder.method, framing, ref.region);
+    const stored = entry.read(encoder.method === 'color-layout' ? 768 : 512);
+    if (stored) return { feature: stored, sourceVersion, reused: true };
+    if (item.before.size > 64n * 1024n * 1024n) throw Error('IMAGE_TOO_LARGE');
+    const image = item.kind === 'image' ? await inspect.inspectForPreview(source, item.mime) : undefined;
+    if (image && (!image.width || !image.height || image.width * image.height > MAX_IMAGE_PIXELS)) throw Error('IMAGE_TOO_LARGE');
+    signal.throwIfAborted();
+    let pixels: Buffer;
+    if (!image || (thumbnail && (image.mimeType === 'image/webp' || image.mimeType === 'image/svg+xml'))) {
+      const scratch = await mkdtemp(path.join(tmpdir(), 'panda-visual-'));
+      try {
+        const png = path.join(scratch, 'cover.png');
+        if (image) await thumbnail!.generate(source, png, image.width!, image.height!, signal);
+        else {
+          const cover = await libraryPictureCover({ root: ref.root, relativePath: ref.relativePath,
+            expectedSource: sourceVersion }, thumbnail, signal, media);
+          await writeFile(png, Buffer.from(cover.pngBase64, 'base64'));
+        }
+        pixels = await decode(png, encoder.side, framing, ref.region);
+      } finally { await rm(scratch, { recursive: true, force: true }); }
+    } else pixels = await decode(source, encoder.side, framing, ref.region);
+    signal.throwIfAborted();
+    const vector = await encoder.image(pixels);
+    signal.throwIfAborted();
+    if (!await matchesSelectedSource(source, sourceVersion)) throw Error('SOURCE_CHANGED');
+    entry.write(vector);
+    return { feature: vector, sourceVersion, reused: false };
+  }
+
+  async function related(row: Pick<RankedImage, 'relativePath' | 'root'>) {
+    const parent = path.posix.dirname(row.relativePath);
+    const siblings = await index.read(row.root, path.join(row.root, parent)).catch(() => []);
+    return siblings.flatMap(item => {
+      const file = path.posix.join(parent, item.name);
+      if (item.directory || !isPairedPreview(file, row.relativePath)) return [];
+      return [relatedSource(row.root, file)];
+    }).slice(0, 8);
+  }
+
+  async function search(command: Visual, signal: AbortSignal, pixels?: Uint8Array,
+    frameAspect?: Reference['aspect']): Promise<DesktopAutomationResult> {
+    const started = performance.now(), deadline = started + 8_000;
+    signal.throwIfAborted();
+    const text = command.text, references = command.references ?? [];
+    const aspects = references.map(r => r.aspect);
+    if (pixels) aspects.push(frameAspect);
+    const framing = command.framing ?? (aspects.every(prefersSubject) ? 'subject' : 'full');
+    const layoutOnly = !text && aspects.length > 0 && aspects.every(a => a === 'color' || a === 'composition' || a === 'pose');
+    const encoder = await (command.method === 'color-layout' || layoutOnly ? basic : model).acquire(!!text);
+    const needsLayout = (a: Reference['aspect']) => a && a !== 'appearance';
+    const extra = encoder.method !== 'color-layout' && aspects.some(needsLayout) ? await basic.acquire(false) : undefined;
+    const layoutFor = async (ref: Reference, version: string) => {
+      if (!extra) return;
+      return feature({ ...ref, expectedSource: version }, extra, framing, signal);
+    };
+    const terms: VisualTerm[] = [];
+    const evidence: object[] = [], limitations: string[] = [];
+    if (text && encoder.text) {
+      try {
+        terms.push({ feature: await encoder.text(text), weight: 1 });
+        evidence.push({ kind: 'text' });
+      } catch { limitations.push('TEXT_MODEL_FAILED'); }
+    } else if (text) limitations.push('TEXT_MODEL_UNAVAILABLE');
+    if (pixels) {
+      signal.throwIfAborted();
+      const layout = extra && needsLayout(frameAspect) ? await extra.image(frameBitmap(pixels, extra.side)) : undefined;
+      terms.push({ feature: await encoder.image(frameBitmap(pixels, encoder.side)), weight: 1, aspect: frameAspect, layout });
+      evidence.push({ kind: 'frame', aspect: frameAspect });
+    }
+    if (!terms.length && !references.some(ref => !ref.avoid)) {
+      if (!text) return { ok: false, code: 'INVALID_REQUEST', message: 'A positive query is required.' };
+      const result = await searchDesktopLibrary({ name: 'library.search', roots: command.roots,
+        extensions: [...extensions], search: text, pathFilter: command.search,
+        limit: command.limit, offset: command.fileOffset }, signal, index);
+      if (!result.ok) return result;
+      return { ok: true, data: { ...result.data, method: 'filename', limitations, visualCoverage: 0,
+        nextCommand: { name: 'library.search', params: { roots: command.roots, scope: 'fla-stage', search: text } } } };
+    }
+    for (const [i, reference] of references.entries()) {
+      try {
+        const result = await feature(reference, encoder, framing, signal);
+        const layout = needsLayout(reference.aspect) ? (await layoutFor(reference, result.sourceVersion))?.feature : undefined;
+        terms.push({ feature: result.feature, weight: reference.weight ?? 1, avoid: reference.avoid, aspect: reference.aspect, layout });
+        evidence.push({ kind: 'reference', index: i, aspect: reference.aspect,
+          avoid: reference.avoid ?? false, weight: reference.weight ?? 1, sourceVersion: result.sourceVersion });
+      } catch {
+        signal.throwIfAborted();
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Reference ' + (i + 1) + ' is unavailable or changed.' };
+      }
+    }
+
+    const fileOffset = command.fileOffset ?? 0;
+    const scan = { fileOffset, filesScanned: 0, reusedFiles: 0, unreadable: 0, unavailableDirectories: 0,
+      nextFileOffset: null as number | null };
+    const best: RankedImage[] = [], limit = command.limit ?? 12;
+    const query = fold(command.search?.trim() ?? '');
+    const roots = new Set<string>();
+    let skipped = 0;
+    async function* images(root: string, prefix: string): AsyncGenerator<string> {
+      signal.throwIfAborted();
+      const rows = await index.read(root, path.join(root, prefix)).catch(() => { scan.unavailableDirectories++; return []; });
+      for (const item of rows) {
+        const file = prefix ? prefix + '/' + item.name : item.name;
+        if (item.directory) yield* images(root, file);
+        else if (/\.(png|jpe?g|webp|svg|gif|apng)$/iu.test(file) && fold(file).includes(query)) yield file;
+      }
+    }
+    sources: for (const requested of command.roots) {
+      const root = await openLibraryRoot(requested).catch(() => undefined);
+      if (!root) { scan.unavailableDirectories++; continue; }
+      if (roots.has(root)) continue;
+      roots.add(root);
+      for await (const relativePath of images(root, '')) {
+        signal.throwIfAborted();
+        if (skipped++ < fileOffset) continue;
+        if (scan.filesScanned >= (command.fileLimit ?? 1000) || (scan.filesScanned > 0 && performance.now() > deadline)) {
+          scan.nextFileOffset = fileOffset + scan.filesScanned;
+          break sources;
+        }
+        scan.filesScanned++;
+        try {
+          const result = await feature({ root, relativePath }, encoder, framing, signal);
+          const layout = extra ? await layoutFor({ root, relativePath }, result.sourceVersion) : undefined;
+          if (result.reused && (!layout || layout.reused)) scan.reusedFiles++;
+          const rank = rankVisualMatch(encoder.method, result.feature, terms, layout?.feature);
+          if (best.length === limit && rank.score <= best[best.length - 1]!.score) continue;
+          best.push({ root, relativePath, sourceVersion: result.sourceVersion, ...rank });
+          best.sort((a, b) => b.score - a.score);
+          if (best.length > limit) best.pop();
+        } catch {
+          signal.throwIfAborted();
+          scan.unreadable++;
+        }
+      }
+    }
+    const candidates = [];
+    for (const row of best) {
+      signal.throwIfAborted();
+      candidates.push({ ...row, relation: 'visual-similarity', related: await related(row), nextCommand: {
+        name: 'library.preview', params: { candidates: [
+          { root: row.root, relativePath: row.relativePath, expectedSource: row.sourceVersion },
+        ] },
+      } });
+    }
+    await index.flush();
+    signal.throwIfAborted();
+    return { ok: true, data: { candidates, scan, evidence, method: encoder.method, framing, limitations,
+      elapsedMs: Math.round(performance.now() - started) } };
+  }
+
+  async function browse(root: string, fileOffset: number | undefined, signal: AbortSignal) {
+    return searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: [...extensions],
+      limit: 48, offset: fileOffset }, signal, index);
+  }
+
+  async function close() { cache.close(); await model.close(); }
+  return { search, browse, related, close };
+}

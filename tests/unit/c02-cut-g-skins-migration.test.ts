@@ -6,6 +6,8 @@ import {
   previewCharacterDefinitionReplacement,
   classifyCharacterCompatibility,
   createCharacterPartAnimationClip,
+  CharacterMotionService,
+  LayerService,
   evaluateShotAtTime,
   replaceCharacterDefinitionInPlace,
   resolveLayerCharacter,
@@ -274,6 +276,81 @@ describe('C02 Cut G: Skins, Timeline Skin Switch, In-Place Character Swap & Moti
       expect(pose?.find(item => item.boneId === alternateArm)?.values).toMatchObject({ offsetX: 0, offsetY: 2.5 });
       expect(pose?.find(item => item.boneId === BONE_B_ARM)?.values).toMatchObject({ offsetX: 0, offsetY: 0 });
     } finally { editorProjectStore.clear(); }
+  });
+
+  it('previews a speaking actor without touching the original line and reports invalid casts immediately', () => {
+    const { project, shotId, charAId, charBId, layerAId } = buildCutGProject();
+    const line = {
+      id: '00000000-0000-4000-8000-000000000a29', speakerLayerId: layerAId, characterId: charAId,
+      voiceProfileId: project.characters.find(c => c.id === charAId)!.defaultVoiceProfileId,
+      subtitleStyleId: project.subtitleStyles[0]!.id, text: '轻点啊。', startMs: 0, endMs: 500,
+    };
+    const speaking = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0], dialogues: [line] }] });
+    const input = { shotId, layerId: layerAId, targetCharacterId: charBId };
+    const query = (layerId: string) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: '00000000-0000-4000-8000-000000000a27', sessionId: '00000000-0000-4000-8000-000000000a26',
+      appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+      command: { name: 'query', target: { kind: 'character-swap', ...input, layerId } },
+    }), () => false);
+    editorProjectStore.open('D:/speaking-actor', speaking);
+    try {
+      const before = editorProjectStore.getSnapshot();
+      expect(query(layerAId)).toMatchObject({ ok: true, data: { dialogueIds: [line.id], mixedAxisSegments: [] } });
+      expect(query(line.id)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(() => replaceCharacterDefinitionInPlace(speaking, input)).toThrow(/migrateDialogues/);
+      const adopted = replaceCharacterDefinitionInPlace(speaking, { ...input, migrateDialogues: true });
+      expect(adopted.migratedDialogueIds).toEqual([line.id]);
+      expect(adopted.project.shots[0]!.dialogues[0]).toEqual({ ...line, characterId: charBId,
+        voiceProfileId: speaking.characters.find(c => c.id === charBId)!.defaultVoiceProfileId });
+    } finally { editorProjectStore.clear(); }
+  });
+
+  it('keeps a static replacement’s calibrated joint on reopen and when adding its first rotation', () => {
+    const { project, shotId, layerAId, layerBId, partA0, charBId } = buildCutGProject();
+    const pivot = { x: 13, y: 41 };
+    const replacement = replaceCharacterDefinitionInPlace(project, {
+      shotId, layerId: layerAId, targetCharacterId: charBId,
+      targetOverrides: { partMap: { [partA0.partId]: PART_B_BODY }, targetPartPivots: { [PART_B_BODY]: pivot } },
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replacement.project)));
+    const motion = reopened.shots[0]!.layers.find(layer => layer.id === layerAId)!.shotMotion;
+    expect(motion?.adaptiveBasis?.parts[0]?.pivot).toEqual({ space: 'target-local', ...pivot });
+    expect(motion?.tracks).toEqual([]);
+    const animated = new CharacterMotionService().apply(reopened,
+      { shotId, layerId: layerAId, partId: PART_B_BODY, timeMs: 500, autoKey: true, actionEdit: null },
+      { 'transform.rotationDeg': 12 });
+    expect(createCharacterPartAnimationClip(animated, shotId, layerAId).adaptiveBasis.parts[0]?.pivot)
+      .toEqual({ space: 'target-local', ...pivot });
+    expect(reopened.shots[0]!.layers.find(layer => layer.id === layerBId)!.shotMotion).toBeUndefined();
+  });
+
+  it('uses the replacement actor’s calibrated joint before transferring rotation and reattaches its follower', () => {
+    const { project, shotId, layerAId, layerBId, partA0, charBId } = buildCutGProject();
+    const part = { kind: 'character-part' as const, partId: partA0.partId };
+    const layers = new LayerService();
+    const attached = layers.setParent(project, shotId, layerBId, layerAId, 0, part);
+    const released = layers.setParentKey(attached, shotId, layerBId, 1000, null);
+    const restored = layers.setParentKey(released, shotId, layerBId, 1500, layerAId, { target: part });
+    const performing = new CharacterMotionService().apply(restored,
+      { shotId, layerId: layerAId, partId: part.partId, timeMs: 500, autoKey: true, actionEdit: null },
+      { 'transform.rotationDeg': 12 });
+    const pivot = { x: 13, y: 41 };
+    const replacement = replaceCharacterDefinitionInPlace(performing, {
+      shotId, layerId: layerAId, targetCharacterId: charBId,
+      targetOverrides: { partMap: { [part.partId]: PART_B_BODY }, targetPartPivots: { [PART_B_BODY]: pivot } },
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replacement.project)));
+    const layer = (id: string) => reopened.shots[0]!.layers.find(l => l.id === id)!;
+    expect(layer(layerAId).shotMotion?.adaptiveBasis?.parts[0]?.pivot).toEqual({ space: 'target-local', ...pivot });
+    expect(layer(layerAId).shotMotion?.tracks[0]?.keys.at(-1)?.value).toBe(12);
+    expect(layer(layerBId).parentAttachment?.target).toEqual({ kind: 'character-part', partId: PART_B_BODY });
+    expect(performing.shots[0]!.layers.find(l => l.id === layerBId)?.parentAttachment?.target).toEqual(part);
+    expect(layer(layerBId).parentKeys?.map(key => key.parentAttachment?.target)).toEqual([
+      undefined, { kind: 'character-part', partId: PART_B_BODY },
+    ]);
+    expect(createCharacterPartAnimationClip(reopened, shotId, layerBId).adaptiveBasis?.parts)
+      .toEqual(createCharacterPartAnimationClip(project, shotId, layerBId).adaptiveBasis?.parts);
   });
 
   it('U17/Q71/Q72/Q74: replaces Character definition in-place preserving layerId, migrating compatible tracks & parking incompatible tracks', () => {

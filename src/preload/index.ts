@@ -17,6 +17,7 @@ import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automatio
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { serveAnimatedImage } from './animated-image';
 import { ProjectSchema } from '../domain';
 import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
@@ -337,5 +338,10 @@ const pandaStageApi = {
     cancelJob: invokeContract(autorigInvoke.cancelJob),
   },
 } satisfies PandaStageBridge;
+
+ipcRenderer.on(IPC_CHANNELS.ARSENAL_ANIMATED_IMAGE, (event, payload: unknown) => {
+  const [port] = event.ports;
+  if (port) void serveAnimatedImage(port, payload);
+});
 
 contextBridge.exposeInMainWorld('pandaStage', Object.freeze(pandaStageApi));

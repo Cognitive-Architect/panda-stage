@@ -574,6 +574,56 @@ describe('ProjectResourceImportService integration', () => {
     }
   });
 
+  it('borrows motion only across works without carrying story names in the action or landing labels', async () => {
+    const src = await createSourceFixture(await makeTempDir('arsenal-source-'));
+    const dst = await createSourceFixture(await makeTempDir('arsenal-cast-'));
+    const actor = src.sourceProject.characters[0]!, receiver = dst.sourceProject.characters[0]!;
+    if (actor.mode !== 'adaptive-parts' || receiver.mode !== 'adaptive-parts') throw Error('Expected editable Parts');
+    const from = actor.parts[0]!.partId, to = receiver.parts[0]!.partId, actionId = randomUUID();
+    const bakedId = randomUUID();
+    actor.name = '密使甲';
+    actor.actions = [{ id: actionId, name: '隐藏身份 · 找到密信', kind: 'layered', tracks: [{
+      partId: from, property: 'transform.rotationDeg',
+      keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 250, value: 35, interpolationToNext: 'linear' }],
+    }] }, { id: bakedId, name: '原片', animationId: src.graphicId, placement: { offsetX: 0, offsetY: 0, scale: 1 } }];
+    const draft = new ShotService().create(src.sourceProject, { name: '泄露密令', durationMs: 1000 });
+    const shotId = draft.shots[0]!.id;
+    const placed = new LayerService().createFromAdaptiveCharacter(draft, shotId, actor.id, { x: 450, y: 300 });
+    const layerId = placed.layer.id;
+    const withEvent = upsertCharacterActionEvent(placed.project, shotId, layerId, { actionId, startMs: 0, endMs: 250 });
+    const withBeat = setFootContactMarker(withEvent, shotId, { layerId, side: 'left', occurrence: 1,
+      phase: 'landing', origin: 'manual', source: { version: actionId, fps: 24, frame: 6 },
+      frame: 6, range: { first: 0, last: 6 } }).project;
+    expect(captureBorrowedGaitRhythms(withBeat, actor.id, actionId)[0]?.label).toContain('泄露密令');
+    await writeFile(path.join(src.sourceRoot, 'project.json'), JSON.stringify(ProjectSchema.parse(withBeat)));
+    const scope = { projectRoot: dst.sourceRoot, project: dst.sourceProject, baseRevision: 0, openInstanceId: 2 };
+    const importer = new ProjectResourceImportService({ projectService: new ProjectService(),
+      getCurrentProjectSnapshot: () => ({ project: scope.project, revision: 0, openInstanceId: 2 }) });
+    const chosen = await importer.selectSourceProject(scope, src.sourceRoot, true);
+    if (!chosen.ok || chosen.status !== 'selected') throw Error('Expected selectable source');
+    const selection = { kind: 'character-action' as const, id: actionId, actionTarget: { characterId: receiver.id, partMap: { [from]: to } } };
+    const normal = { ...scope, sourceToken: chosen.sourceToken, resources: [selection] };
+    const baked = { ...selection, id: bakedId, actionTarget: { characterId: receiver.id, partMap: {} } };
+    expect(importer.previewImport({ ...normal, resources: [baked] })).toMatchObject({ issues: [] });
+    expect(importer.previewImport({ ...normal, resources: [{ ...baked, motionOnly: true }] }))
+      .toMatchObject({ assetCount: 0, issues: [expect.stringContaining('原画')] });
+    expect(importer.previewImport(normal)).toMatchObject({ actionPlans: [{ name: '隐藏身份 · 找到密信' }] });
+    const command = { ...normal, resources: [{ ...selection, motionOnly: true }] };
+    expect(importer.previewImport(command)).toMatchObject({ actionPlans: [{ name: '借入动作' }] });
+    const imported = await importer.importResources(command);
+    expect(imported.project.assets).toEqual(dst.sourceProject.assets);
+    expect(imported.project.animations).toEqual(dst.sourceProject.animations);
+    expect(imported.project.shots).toEqual(dst.sourceProject.shots);
+    const action = imported.project.characters[0]!.actions![0]!;
+    expect(action).toMatchObject({ name: '借入动作', kind: 'layered', tracks: [{ partId: to, keys: [{ value: 0 }, { value: 35 }] }],
+      borrowedAction: { sourceActionId: actionId, gaitRhythms: [{ label: '落脚节奏 · 1 步', landings: [{ frame: 6 }] }] } });
+    expect(JSON.stringify(imported.project)).not.toMatch(/密使甲|泄露密令|隐藏身份|找到密信/u);
+    const { buildProjectResourceImportPreview } = await import('../../src/domain/services/ProjectResourceImportPlanner');
+    action.name = '本地改过的动作';
+    const repeat = buildProjectResourceImportPreview(ProjectSchema.parse(withBeat), imported.project, command.resources);
+    expect(repeat.actionPlans).toMatchObject([{ name: '本地改过的动作', reusedActionId: action.id }]);
+  });
+
   it('resumes a single borrowed action by saved ID and records only a real placement', async () => {
     const source = await createSourceFixture(await makeTempDir('panda-borrow-source-'));
     const target = await createSourceFixture(await makeTempDir('panda-borrow-target-'));

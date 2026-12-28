@@ -1,0 +1,678 @@
+import { EventEmitter } from 'node:events';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { IpcMain } from 'electron';
+import JSZip from 'jszip';
+import { expect, it, vi } from 'vitest';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-sequence-ipc-handlers';
+import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
+import { createFlaSymbolBrowser, explainSymbolFailure } from '../../src/main/ipc/fla-symbol-browser';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
+import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
+import { FlaLibraryOperationSchema, FlaLibraryResultSchema } from '../../src/shared/fla-library-api';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
+import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
+import { FlaImportService } from '../../src/main/services/FlaImportService';
+import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
+import type { FlaInspectionIR, FlaWorkerStartRequest } from '../../src/shared/fla-import-api';
+
+vi.mock('electron', () => ({ BrowserWindow: class {} }));
+
+it('reports the failed frame and effect without leaking raw parser paths or changing the selected mode', () => {
+  const error = { code: 'RENDER_FAILED', message: 'private/path: unsupported frame filter interpolation: GlowFilter',
+    completedFrameCount: 1 };
+  expect(explainSymbolFailure(error)).toContain('第 2 帧');
+  expect(explainSymbolFailure(error)).toContain('发光');
+  expect(explainSymbolFailure(error)).not.toContain('private');
+  expect(explainSymbolFailure({ code: 'SOURCE_CHANGED' })).toContain('重新搜索');
+});
+
+async function twoActors() {
+  const template = await JSZip.loadAsync(await readFile('tests/fixtures/fla-object-motion/R06-CHARACTER.fla'));
+  const tile = await template.file('LIBRARY/MotionTile.xml')!.async('string');
+  const zip = new JSZip();
+  zip.file('DOMDocument.xml', '<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="480" height="320" frameRate="30">' +
+    '<symbols><Include href="甲/背面.xml"/><Include href="乙/背面.xml"/><Include href="道具/空闲.xml"/></symbols>' +
+    '<timelines><DOMTimeline name="外景"><layers><DOMLayer name="演员"><frames>' +
+    '<DOMFrame index="0"><elements><DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/></elements></DOMFrame>' +
+    '<DOMFrame index="29"><elements><DOMSymbolInstance libraryItemName="乙/背面" symbolType="graphic"/></elements></DOMFrame>' +
+    '</frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+  zip.file('LIBRARY/甲/背面.xml', tile.replaceAll('MotionTile', '甲/背面'));
+  zip.file('LIBRARY/乙/背面.xml', tile.replaceAll('MotionTile', '乙/背面').replace('00000123', '00000124'));
+  zip.file('LIBRARY/道具/空闲.xml', tile.replaceAll('MotionTile', '道具/空闲').replace('00000123', '00000125'));
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+it('connects real covers to a single source, keeps unrelated pictures separate and verifies thumbnail versions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cover-'));
+  const index = createDesktopLibraryDirectoryIndex();
+  const visual = createLibraryVisualSearch(dir, index, async (_, side) => Buffer.alloc(side * side * 4, 255));
+  const png = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const thumbnail = { generate: vi.fn(async (_: string, output: string) => { await writeFile(output, png); }) };
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index, { visual, thumbnail });
+  try {
+    await writeFile(path.join(dir, '甲.fla'), await twoActors());
+    await writeFile(path.join(dir, '乙.fla'), await twoActors());
+    await writeFile(path.join(dir, '甲.PNG'), png);
+    await writeFile(path.join(dir, '甲-副本.png'), png);
+    expect(FlaLibraryOperationSchema.safeParse({ kind: 'visual', root: dir }).success).toBe(false);
+    const read = async (operation: unknown) => FlaLibraryResultSchema.parse(
+      await browser.read(dir + path.sep + '.', FlaLibraryOperationSchema.parse(operation)));
+    const gallery = await read({ kind: 'visual' });
+    if (gallery.kind !== 'pictures') throw Error('Expected pictures.');
+    expect(gallery.items).toHaveLength(2);
+    const cover = gallery.items.find(row => row.relativePath === '甲.PNG')!;
+    expect(cover.related).toEqual(['甲.fla']);
+    expect(gallery.items.find(row => row !== cover)!.related).toEqual([]);
+    expect(JSON.stringify(gallery)).not.toContain(JSON.stringify(dir).slice(1, -1));
+    const { relativePath, sourceVersion } = cover;
+    const result = await read({ kind: 'visual', reference: { relativePath, sourceVersion,
+      region: { x: 0, y: 0, width: 0.5, height: 1 } } });
+    expect(result).toMatchObject({ kind: 'pictures', method: 'color-layout', scanned: 2 });
+    expect(await read({ kind: 'visual', text: '甲' })).toMatchObject({ method: 'filename',
+      items: expect.arrayContaining([expect.objectContaining({ related: ['甲.fla'] })]) });
+    const page = await read({ kind: 'search', search: '', file: cover.related[0] });
+    if (page.kind !== 'page') throw Error('Expected a page.');
+    expect(page.items.map(x => x.relativePath)).toEqual(['甲.fla', '甲.fla']);
+    expect(thumbnail.generate).not.toHaveBeenCalled();
+    const thumb = { kind: 'thumbnail', relativePath, sourceVersion };
+    const request = { ...thumb, preferBitmap: true };
+    const source = await read(request);
+    expect(source).toMatchObject({ kind: 'cover', mimeType: 'image/png', bytes: new Uint8Array(png) });
+    expect(thumbnail.generate).not.toHaveBeenCalled();
+    expect(await read(thumb)).toEqual({ kind: 'thumbnail', pngBase64: Buffer.from(png).toString('base64') });
+    await writeFile(path.join(dir, '甲.PNG'), 'changed');
+    await expect(read(thumb)).rejects.toThrow();
+    await expect(read(request)).rejects.toThrow();
+    await expect(read({ ...request, relativePath: '../甲.PNG' })).rejects.toThrow();
+    await expect(read({ ...thumb, relativePath: '../甲.PNG' })).rejects.toThrow();
+    expect(thumbnail.generate).toHaveBeenCalledTimes(1);
+  } finally {
+    browser.close();
+    await visual.close();
+    index.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('finds matching still and moving previews in both directions without decoding them during search', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arsenal-companions-'));
+  const index = createDesktopLibraryDirectoryIndex();
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index);
+  try {
+    const { searchDesktopLibrary } = await import('../../src/main/ipc/desktop-automation-library');
+    const signal = new AbortController().signal;
+    await writeFile(path.join(root, '灯影.fla'), await twoActors());
+    await mkdir(path.join(root, '同名'));
+    const names = ['灯影.GIF', '灯影.JPG', '灯影.jpeg', '灯影.mp4', '灯影.png', '灯影.webp'];
+    for (const name of [...names, '灯影-1.mp4', '同名/灯影.gif', '灯影.wav']) await writeFile(path.join(root, name), 'metadata only');
+    const result = await searchDesktopLibrary({ name: 'library.search', scope: 'fla-stage', roots: [root], search: '乙 背面' }, signal, index);
+    if (!result.ok) throw Error(result.message);
+    expect(result.data.candidates).toMatchObject([{ companions: names.map(relativePath => ({
+      relativePath, relation: 'same-stem', scope: 'file', nextCommand: { name: 'library.preview',
+        params: { candidates: [{ relativePath, expectedSource: expect.any(String) }] } },
+    })) }]);
+    const reverse = await searchDesktopLibrary({ name: 'library.search', roots: [root], extensions: ['gif', 'jpg'] }, signal, index);
+    if (!reverse.ok) throw Error(reverse.message);
+    const items = reverse.data.candidates as { relativePath: string; related?: unknown[] }[];
+    expect(items.find(row => row.relativePath === '灯影.JPG')?.related).toMatchObject([{ nextCommand: {
+      name: 'library.search', params: { file: '灯影.fla', scope: 'fla-stage' },
+    } }]);
+    expect(items.find(row => row.relativePath === '同名/灯影.gif')?.related).toBeUndefined();
+    const media = FlaLibraryResultSchema.parse(await browser.read(root, { kind: 'media', filter: 'video', search: '灯影' }));
+    if (media.kind !== 'media') throw Error('Expected media.');
+    expect(media.items.find(row => row.relativePath === '灯影.GIF')).toMatchObject({ related: ['灯影.fla'] });
+    expect(media.items.find(row => row.relativePath === '灯影-1.mp4')).not.toHaveProperty('related');
+    expect(JSON.stringify(media)).not.toContain(root);
+  } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+function inspector() {
+  return new FlaImportService({
+    inspect: async ({ source }: FlaWorkerStartRequest): Promise<FlaInspectionIR> => ({
+      source: { format: 'fla', basename: source.basename, byteLength: source.byteLength, sha256: source.sha256,
+        parser: { package: 'lifeart/fla-viewer', entrypoint: 'FLAParser.parse', commit: '048000ccab67469980b8dedd1fc2b65a02d2b164' } },
+      document: { width: 480, height: 320, frameRate: 30, backgroundColor: '#fff' },
+      media: [], timelines: [], compatibility: [], summary: { placedInstanceCount: 2, libraryOnlyMediaCount: 0 },
+    }), cancel: vi.fn(),
+  } as unknown as FlaParserWindowManager);
+}
+
+it('isolates an oversized stage only for library selection and preserves the original source receipt', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-only-'));
+  const file = path.join(dir, 'large.fla');
+  try {
+    const zip = await JSZip.loadAsync(await twoActors());
+    const document = await zip.file('DOMDocument.xml')!.async('string');
+    zip.file('DOMDocument.xml', document.replace('<elements>', '<elements>' + ' '.repeat(32 * 1024 * 1024)));
+    const source = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 1 } });
+    await writeFile(file, source);
+    const service = inspector();
+    expect(await service.inspectSource(file, randomUUID())).toMatchObject({ ok: false, error: { code: 'XML_LIMIT_EXCEEDED' } });
+    const partial = await service.inspectSource(file, randomUUID(), undefined, 'library');
+    expect(partial).toMatchObject({ ok: true, trace: { ingestMode: 'library-only', postNormalizationStrictResult: 'pass' } });
+    if (!partial.ok) throw Error('Missing library.');
+    const session = service.getSession(partial.sessionId)!;
+    expect(session.originalSourceSha256).toBe(createHash('sha256').update(source).digest('hex'));
+    const isolated = await JSZip.loadAsync(session.sourceBytes!);
+    expect(isolated.file('LIBRARY/甲/背面.xml')).toBeTruthy();
+    const header = await isolated.file('DOMDocument.xml')!.async('string');
+    expect(header).toContain('frameRate="30"');
+    expect(header).toContain('乙/背面.xml');
+    expect(header).not.toContain('<timelines>');
+    expect(await readFile(file)).toEqual(source);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('previews the second of two identically named scenes, follows the first visible frame and keeps its own labels', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-library-scenes-'));
+  try {
+    const archive = await JSZip.loadAsync(await twoActors());
+    const document = await archive.file('DOMDocument.xml')!.async('string');
+    const second = document.match(/<DOMTimeline [\s\S]*?<\/DOMTimeline>/u)![0]!
+      .replace('index="0"', 'index="2" name="进场" labelType="name"').replace('index="29"', 'index="5" name="离场" labelType="name"');
+    archive.file('DOMDocument.xml', document.replace('</timelines>', second + '</timelines>'));
+    const file = path.join(root, '分场.fla');
+    await writeFile(file, await archive.generateAsync({ type: 'nodebuffer' }));
+    const service = inspector();
+    const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+    const sourceLookup = { getSource: (id: string) => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } };
+    const rasterizer = { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined };
+    const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+    const sequenceService = new FlaFrameSequenceService({ rasterizer });
+    const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
+      store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
+    });
+    const started = jobs.start(file, undefined, { sourceTimelineIndex: 1, code: '12345678', libraryItemName: '第 2 场' });
+    if (!started.ok) throw Error(started.message);
+    const jobId = String(started.data.jobId);
+    const completed = async (selectedFrameIndex: number) => vi.waitFor(() => {
+      const status = jobs.symbolStatus(jobId);
+      expect(status).toMatchObject({ ok: true, data: { status: 'completed', snapshot: { target: {
+        kind: 'scene', sourceTimelineIndex: 1, selectedFrameIndex, frameCount: 6,
+      } } } });
+      if (!status.ok) throw Error(status.message);
+      expect(status.data.actions).not.toHaveProperty('graphic');
+      return String(status.data.previewId);
+    });
+    const previewId = await completed(2);
+    expect(await jobs.symbolFrames(jobId, previewId, '离场')).toMatchObject({ ok: true, data: {
+      sourceTimelineIndex: 1, frameCount: 6, authored: [{ sourceFrameIndex: 5, label: { type: 'name', text: '离场' } }],
+    } });
+    expect(jobs.changeSymbolFrame(jobId, previewId, 5)).toMatchObject({ ok: true });
+    expect(await completed(5)).not.toBe(previewId);
+    const fresh = jobs.symbolStatus(jobId);
+    if (!fresh.ok) throw Error(fresh.message);
+    const { target } = fresh.data.snapshot as { target: { renderTargetId: string } };
+    const rendering = jobs.startSequence(jobId, { renderTargetId: target.renderTargetId, startFrameIndex: 0, endFrameIndex: 5 });
+    if (!rendering.ok) throw Error(rendering.message);
+    const sequenceId = String(rendering.data.sequenceId);
+    await vi.waitFor(() => expect(jobs.sequenceStatus(jobId, sequenceId)).toMatchObject({
+      ok: true, data: { status: 'completed', completedFrameCount: 6 },
+    }));
+    expect(jobs.sequenceManifest(jobId, sequenceId)?.range.renderTargetId).toBe(target.renderTargetId);
+    expect(await jobs.symbolFrames(jobId, previewId)).toMatchObject({ ok: false });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('carries the full library path from stage search through inspection to an individual preview without an editor', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-library-select-'));
+  const source = path.join(dir, 'batch-id.fla');
+  await writeFile(source, await twoActors());
+  const service = inspector();
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  const paired = path.join(dir, 'batch-id.PNG');
+  await writeFile(paired, pngBytes);
+  await writeFile(path.join(dir, 'batch-id-1.png'), pngBytes);
+  const snapshots = new FlaStaticSnapshotRenderSession({
+    sourceLookup: { getSource: id => {
+      const session = service.getSession(id);
+      return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+    } },
+    rasterizer: { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
+      cancel: () => false, close: () => undefined },
+  });
+  const parts = new FlaPartPreviewService({ flaImportService: service, renderSession: snapshots,
+    rasterizer: { rasterize: async ({ width, height, pixelCount }) => ({
+      pngBytes: encodeRgbaPng({ width, height, data: Buffer.alloc(4 * pixelCount, 255) }), width, height, pixelCount,
+    }), cancel: () => false, close: () => undefined } });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, parts);
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null,
+    flaInspection: jobs, libraryShelf: shelf });
+  try {
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const result = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '乙 背面' });
+    expect(result.data.candidates).toMatchObject([{ symbol: { libraryItemName: '乙/背面', frame: 30 },
+      nextCommand: { name: 'library.inspect' } }]);
+    expect(result.data.candidates[0].companions).toMatchObject([{ relation: 'same-stem', scope: 'file', relativePath: 'batch-id.PNG',
+      nextCommand: { name: 'library.preview', params: { candidates: [{ relativePath: 'batch-id.PNG', expectedSource: expect.any(String) }] } } }]);
+    const next = result.data.candidates[0].nextCommand;
+    const started = await run(next.name, next.params);
+    expect(started.data).toMatchObject({ status: 'running', jobId: expect.any(String) });
+    const jobId = started.data.jobId;
+    await vi.waitFor(async () => {
+      const ready = await run('library.inspect.status', { jobId });
+      expect(ready.data).toMatchObject({ status: 'completed', jobId, previewId: expect.any(String),
+        snapshot: { source: { basename: 'batch-id.fla' }, target: {
+          kind: 'graphic-symbol', sourceLibraryItemName: '乙/背面', selectedFrameIndex: 0,
+        } }, pngBase64: Buffer.from(pngBytes).toString('base64') });
+    });
+    const { data: preview } = await run('library.inspect.status', { jobId });
+    expect(preview.actions.snapshot).toEqual({ name: 'fla.snapshot.import', params: {
+      jobId, previewId: preview.previewId, inspectionSessionId: expect.any(String), snapshot: preview.snapshot,
+    } });
+    const frames = await run('library.inspect.frames', { jobId, previewId: preview.previewId });
+    expect(frames.data).toMatchObject({ frameCount: preview.snapshot.target.frameCount, frameRate: 30,
+      sourceLibraryItemName: '乙/背面', samples: [0], authored: [{ sourceFrameIndex: 0 }], nextOffset: null });
+    expect((await run('library.inspect.frame', { jobId, previewId: preview.previewId, frameIndex: 0 })).data)
+      .toMatchObject({ jobId, previewId: preview.previewId });
+    await expect(run('library.inspect.frames', { jobId, previewId: randomUUID() })).rejects.toThrow();
+    const split = preview.actions.parts;
+    expect(split).toEqual({ name: 'fla.inspect.parts', params: {
+      jobId, candidateId: preview.snapshot.target.renderTargetId, frameIndex: 0, purpose: 'parts',
+    } });
+    expect(split.params.candidateId).not.toBe(preview.actions.graphic.params.candidateId);
+    const pieces = await run(split.name, split.params);
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId, previewId: pieces.data.previewId });
+      expect(result.data, result.data.error?.message).toMatchObject({ status: 'completed', target: {
+        renderTargetId: preview.snapshot.target.renderTargetId, selectedFrameIndex: 0,
+      } });
+    });
+    const prepare = preview.actions.graphic;
+    expect(prepare.name).toBe('fla.inspect.parts');
+    const prepared = await run(prepare.name, prepare.params);
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId, previewId: prepared.data.previewId });
+      expect(result.data.status).toBe('completed');
+      expect(result.data.nextCommand).toBeUndefined();
+    });
+    const invalidPreview = await promisify(execFile)(process.execPath,
+      ['scripts/panda-live.cjs', '--session-file', path.join(dir, descriptor), 'library.place', JSON.stringify({
+        mode: 'snapshot', jobId, previewId: randomUUID(), shotId: randomUUID(), expectedRevision: 0,
+        session: { sessionId: randomUUID(), projectId: randomUUID(), instanceId: 1 },
+      })]).catch((error: { stdout: string }) => error);
+    expect(JSON.parse(invalidPreview.stdout)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(preview.actions.sequence).toBeUndefined();
+    expect(await jobs.verifyLibrarySource(jobId)).toBe(true);
+    const release = await run('library.inspect.cancel', { jobId });
+    expect(release.data.status).toBe('cancelled');
+    expect((await run('library.inspect.status', { jobId })).data.status).toBe('cancelled');
+    for (const [overrides, code] of [
+      [{ libraryItemName: '背面' }, 'SYMBOL_NOT_FOUND'],
+      [{ frameIndex: 99 }, 'FRAME_OUT_OF_RANGE'],
+    ] as const) {
+      const other = await run(next.name, { ...next.params, ...overrides });
+      await vi.waitFor(async () => {
+        const failed = await run('library.inspect.status', { jobId: other.data.jobId });
+        expect(failed.data).toMatchObject({ status: 'failed', error: { code } });
+        expect(failed.data).not.toHaveProperty('pngBase64');
+      });
+    }
+    await expect(run(next.name, { ...next.params, relativePath: '../batch-id.fla' })).rejects.toThrow('INVALID_RELATIVE_PATH');
+    const board = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
+        keep: true, candidates: [next.params, { ...next.params, libraryItemName: '<missing>' }, { ...next.params, libraryItemName: '甲/背面' }],
+      })]).catch((error: { stdout: string; code: number }) => {
+      expect(error.code).toBe(1);
+      return error;
+    });
+    const boardResult = JSON.parse(board.stdout).data;
+    expect(boardResult.allSucceeded).toBe(false);
+    expect(boardResult.items).toMatchObject([
+      { number: '01', status: 'completed', code: result.data.candidates[0].code, nextCommand: next },
+      { number: '02', status: 'failed' },
+      { number: '03', status: 'completed' },
+    ]);
+    expect(boardResult.items[0].code).toMatch(/^[A-F0-9]{8}$/u);
+    expect(boardResult.items[0].code).not.toBe(boardResult.items[2].code);
+    const handoff = await run('library.shelf', { root: dir, action: { type: 'list' } });
+    expect(handoff.data.items).toMatchObject([
+      { id: boardResult.items[2].shelfId, source: 'agent', candidate: { code: boardResult.items[2].code } },
+      { id: boardResult.items[0].shelfId, source: 'agent', candidate: { code: boardResult.items[0].code } },
+    ]);
+    expect(boardResult.items[1].shelfId).toBeUndefined();
+    await writeFile(path.join(dir, 'changed.fla'), 'another edition');
+    const replacement = await run('library.shelf', { root: dir, action: {
+      type: 'reconnect', id: boardResult.items[0].shelfId, relativePath: 'changed.fla',
+    } }).catch((error: { stdout: string }) => JSON.parse(error.stdout));
+    expect(replacement).toMatchObject({ ok: false, message: expect.stringContaining('内容') });
+    expect(JSON.stringify(replacement)).not.toContain(dir);
+    const byCode = await run('library.search', { roots: [dir], scope: 'fla-stage', search: '#' + boardResult.items[0].code });
+    expect(byCode.data.candidates).toMatchObject([{ nextCommand: next }]);
+    const destination = path.join(dir, 'relocated');
+    await mkdir(destination);
+    await writeFile(path.join(destination, 'batch-id.fla'), await readFile(source));
+    const move = { type: 'relocate', destination, ids: [boardResult.items[0].shelfId] };
+    expect((await run('library.shelf', { root: dir, action: move })).data).toMatchObject({ matched: 1, added: 0 });
+    expect((await run('library.shelf', { root: dir, action: { ...move, apply: true } })).data).toMatchObject({ added: 1 });
+    const moved = await run('library.shelf', { root: destination, action: { type: 'list' } });
+    expect(moved.data.items).toMatchObject([{ candidate: { libraryItemName: '乙/背面' } }]);
+    const file = path.join(destination, '选集.arsenal');
+    const backup = { type: 'backup', file, apply: true };
+    const packed = await run('library.shelf', { root: dir, action: backup });
+    expect(packed.data).toMatchObject({ added: 2, bytes: expect.any(Number) });
+    const restore = { type: 'restore', file };
+    expect((await run('library.shelf', { root: destination, action: restore })).data).toMatchObject({ added: 0, existing: 1, matched: 1 });
+    expect((await run('library.shelf', { root: destination, action: { ...restore, apply: true } })).data)
+      .toMatchObject({ existing: 1, added: 1 });
+    await rm(destination, { recursive: true, force: true });
+    expect(await readFile(boardResult.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
+    const html = await readFile(boardResult.boardPath, 'utf8');
+    expect(html).toContain('乙/背面');
+    expect(html).not.toContain('<missing>');
+    expect(html).not.toContain(dir);
+    const strip = await promisify(execFile)(process.execPath, ['scripts/panda-live.cjs', '--session-file',
+      path.join(dir, descriptor), '--image-dir', dir, 'library.board', JSON.stringify({
+        candidate: next.params, sampleLimit: 5,
+      })]);
+    const still = JSON.parse(strip.stdout).data;
+    expect(still).toMatchObject({ allSucceeded: true, motion: { frameCount: 1, sampleCount: 1, distinctImages: 1 },
+      items: [{ selectedFrameIndex: 0, nextCommand: { params: { libraryItemName: '乙/背面', frameIndex: 0 } } }] });
+    expect(await readFile(still.items[0].imagePath)).toEqual(Buffer.from(pngBytes));
+    const generate = vi.fn(async (_input: string, output: string) => { await writeFile(output, pngBytes); });
+    const coverIndex = createDesktopLibraryDirectoryIndex();
+    const visualSearch = createLibraryVisualSearch(dir, coverIndex);
+    const browser = createFlaSymbolBrowser(() => jobs, () => ({ generate }), coverIndex,
+      { thumbnail: { generate }, visual: visualSearch, shelf });
+    const card = handoff.data.items[0];
+    const feedback = { type: 'edit', id: card.id, change: { decision: 'locked', note: '保留这个背面' } } as const;
+    expect(await browser.read(dir, { kind: 'shelf', action: feedback })).toMatchObject({ items: [{ id: card.id, decision: 'locked' }] });
+    expect((await run('library.shelf', { root: dir, action: { type: 'list' } })).data.items[0])
+      .toMatchObject({ id: card.id, note: '保留这个背面' });
+    const found = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'search', search: '#' + preview.code }));
+    if (found.kind !== 'page') throw Error('Expected search results.');
+    expect(found.items).toMatchObject([{ code: preview.code, libraryItemName: '乙/背面' }]);
+    expect(found.items[0]).not.toHaveProperty('sourcePath');
+    const { relativePath, sourceVersion, libraryItemName } = found.items[0]!;
+    const item = FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion, libraryItemName }));
+    if (item.kind !== 'preview') throw Error('Expected preview.');
+    const companion = found.items[0]!.companions![0]!;
+    expect(companion).toEqual({ relativePath: 'batch-id.PNG', sourceVersion: expect.any(String) });
+    expect(generate).not.toHaveBeenCalled();
+    expect(await browser.read(dir, { kind: 'visual' })).toMatchObject({ kind: 'pictures' });
+    await visualSearch.close();
+    coverIndex.close();
+    const compare = { kind: 'companion', jobId: item.jobId, previewId: item.previewId, ...companion } as const;
+    await expect(browser.read(dir, { ...compare, relativePath: 'batch-id-1.png' })).rejects.toThrow();
+    const pairedResult = FlaLibraryResultSchema.parse(await browser.read(dir, compare));
+    expect(pairedResult).toEqual({ kind: 'companion', pngBase64: Buffer.from(pngBytes).toString('base64') });
+    await writeFile(paired, 'updated');
+    await expect(browser.read(dir, compare)).rejects.toThrow();
+    expect(generate).toHaveBeenCalledTimes(1);
+    await expect(browser.read(dir, { kind: 'thumbnail', ...companion })).rejects.toThrow();
+    const choose = { kind: 'prepare', jobId: item.jobId, previewId: item.previewId, mode: 'snapshot' } as const;
+    await expect(browser.read(dir, { ...choose, previewId: randomUUID() })).rejects.toThrow();
+    const preparedImage = FlaLibraryResultSchema.parse(await browser.read(dir, choose));
+    expect(preparedImage).toMatchObject({ kind: 'ready', prepared: { mode: 'snapshot', target: item.target } });
+    browser.close();
+    await expect(browser.read(dir, choose)).rejects.toThrow();
+    const firstResult = await run(next.name, { ...next.params, libraryItemName: '甲/背面' });
+    const firstId = firstResult.data.jobId;
+    const firstActor = await vi.waitFor(async () => {
+      const first = await run('library.inspect.status', { jobId: firstId });
+      expect(first.data.status).toBe('completed');
+      return first.data;
+    });
+    const native = await run(firstActor.actions.graphic.name, firstActor.actions.graphic.params);
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId: firstId, previewId: native.data.previewId });
+      expect(result.data.nextCommand).toMatchObject({ name: 'fla.graphic.import',
+        params: { jobId: firstId, previewId: native.data.previewId, plan: { unitId: result.data.units[0].unitId } } });
+    });
+    // An expanded folder and its .xfl stub describe one project. A change
+    // in LIBRARY must invalidate the preview even when DOMDocument is unchanged.
+    const expanded = path.join(dir, '展开');
+    await mkdir(expanded);
+    const contents = await JSZip.loadAsync(await twoActors());
+    for (const item of Object.values(contents.files)) {
+      if (item.dir) continue;
+      const file = path.join(expanded, item.name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, await item.async('nodebuffer'));
+    }
+    await writeFile(path.join(expanded, '角色.xfl'), 'PROXY-CS5');
+    const findXfl = () => run('library.search', { roots: [dir], extensions: ['xfl'], scope: 'fla-stage', search: '乙 背面' });
+    const xfl = (await findXfl()).data.candidates;
+    expect(xfl).toMatchObject([{ extension: 'xfl', relativePath: '展开/DOMDocument.xml',
+      symbol: { libraryItemName: '乙/背面', frame: 30 } }]);
+    const localParts = FlaLibraryResultSchema.parse(await browser.read(dir, {
+      kind: 'search', search: '空闲', includeLibrary: true,
+    }));
+    expect(localParts).toMatchObject({ kind: 'page', items: [
+      { libraryItemName: '道具/空闲', location: 'unplaced' }, { libraryItemName: '道具/空闲', location: 'unplaced' },
+    ] });
+    browser.close();
+    const deep = await run('library.search', { roots: [dir], scope: 'fla-library', search: '空闲' });
+    expect(deep.data.candidates).toHaveLength(2);
+    for (const hit of deep.data.candidates) {
+      expect(hit.symbol).toMatchObject({ location: 'unplaced', libraryItemName: '道具/空闲' });
+      const id = (await run(hit.nextCommand.name, hit.nextCommand.params)).data.jobId;
+      await vi.waitFor(async () => {
+        expect((await run('library.inspect.status', { jobId: id })).data).toMatchObject({
+          status: 'completed', snapshot: { target: { sourceLibraryItemName: '道具/空闲' } },
+        });
+      });
+      await run('library.inspect.cancel', { jobId: id });
+    }
+    // File-level actions must work with exactly the member/version selected by the library.
+    const packageFile = '原稿.zip';
+    const bundle = new JSZip().file('画稿/原件.fla', await twoActors());
+    await writeFile(path.join(dir, packageFile), await bundle.generateAsync({ type: 'nodebuffer' }));
+    const archive = (await run('library.search', { roots: [dir], file: packageFile, scope: 'fla-scenes' })).data.candidates[0];
+    expect(await jobs.verifyLibrarySource(randomUUID())).toBe(false);
+    for (const hit of [archive, xfl[0]]) {
+      const { relativePath, archiveEntry, sourceVersion } = hit;
+      const selected = (await run('library.preview', { mode: 'select', candidates: [{
+        root: dir, relativePath, archiveEntry, expectedSource: sourceVersion,
+      }] })).data.results[0];
+      expect(selected.status).toBe('selected');
+      const { name, params } = selected.nextCommand;
+      expect(name).toBe('fla.inspect.start');
+      await expect(run(name, { sourcePath: params.sourcePath })).rejects.toThrow();
+      const opened = await run(name, params);
+      const jobId = opened.data.jobId;
+      await vi.waitFor(async () => expect((await run('fla.inspect.status', { jobId })).data.status).toBe('completed'));
+      expect(await jobs.verifyLibrarySource(jobId)).toBe(true);
+      if (archiveEntry) {
+        await writeFile(path.join(dir, packageFile), 'changed');
+        expect(await jobs.verifyLibrarySource(jobId)).toBe(false);
+      }
+      // Cancelling an already completed inspection leaves the retained result available.
+      expect((await run('fla.inspect.cancel', { jobId })).data).toMatchObject({ accepted: false, status: 'completed' });
+      expect(await jobs.verifyLibrarySource(jobId)).toBe(!archiveEntry);
+    }
+    const picked = xfl[0].nextCommand;
+    const expandedId = (await run(picked.name, picked.params)).data.jobId;
+    await vi.waitFor(async () => {
+      const state = (await run('library.inspect.status', { jobId: expandedId })).data;
+      expect(state).toMatchObject({ status: 'completed', code: xfl[0].code,
+        snapshot: { target: { sourceLibraryItemName: '乙/背面' } } });
+    });
+    expect(await jobs.verifyLibrarySource(expandedId)).toBe(true);
+    await writeFile(path.join(expanded, 'LIBRARY/乙/背面.xml'), '<DOMSymbolItem name="乙/背面"/>');
+    expect(await jobs.verifyLibrarySource(expandedId)).toBe(false);
+    await expect(run(picked.name, picked.params)).rejects.toThrow('SOURCE_CHANGED');
+    expect((await findXfl()).data.candidates[0].sourceVersion).not.toBe(xfl[0].sourceVersion);
+    await writeFile(source, 'changed');
+    expect(await jobs.verifyLibrarySource(firstId)).toBe(false);
+    await expect(run(next.name, next.params)).rejects.toThrow('SOURCE_CHANGED');
+
+    // A sheet may contain dozens of unrelated expressions on frame 1.
+    // The selected source occurs once, after all those other instances.
+    const sheet = await JSZip.loadAsync(await twoActors());
+    const document = await sheet.file('DOMDocument.xml')!.async('string');
+    const extra = '<DOMSymbolInstance libraryItemName="道具/空闲" symbolType="graphic"/>';
+    sheet.file('DOMDocument.xml', document.replace('<elements>', '<elements>' + extra.repeat(39)));
+    await writeFile(path.join(dir, '表情.fla'), await sheet.generateAsync({ type: 'nodebuffer' }));
+    const lookup = await run('library.search', { roots: [dir], file: '表情.fla', scope: 'fla-stage', search: '甲 背面' });
+    const candidate = lookup.data.candidates[0].nextCommand;
+    const sheetId = (await run(candidate.name, candidate.params)).data.jobId;
+    const selected = await vi.waitFor(async () => {
+      const response = await run('library.inspect.status', { jobId: sheetId });
+      expect(response.data.status).toBe('completed');
+      return response.data.actions.graphic;
+    });
+    const plan = (await run(selected.name, selected.params)).data;
+    await vi.waitFor(async () => {
+      const result = await run('fla.inspect.parts.status', { jobId: sheetId, previewId: plan.previewId });
+      expect(result.data.status).toBe('completed');
+      expect(result.data.units).toHaveLength(1);
+      expect(result.data.nextCommand).toMatchObject({ name: 'fla.graphic.import',
+        params: { plan: { unitId: result.data.units[0].unitId } } });
+    });
+  } finally {
+    await close();
+    parts.close();
+    snapshots.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function rehearsalFixture(duration: number) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-play-'));
+  const zip = await JSZip.loadAsync(await twoActors());
+  const tile = 'LIBRARY/甲/背面.xml';
+  zip.file(tile, (await zip.file(tile)!.async('string')).replaceAll('<DOMFrame index="0"', '<DOMFrame duration="' + duration + '" index="0"'));
+  await writeFile(path.join(dir, 'trial.fla'), await zip.generateAsync({ type: 'nodebuffer' }));
+  const service = inspector();
+  const sourceLookup = { getSource: (id: string) => {
+    const session = service.getSession(id);
+    return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
+  } };
+  const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
+  let complete: (() => void) | undefined;
+  let hold = false;
+  const rasterizer = { async rasterize() {
+    if (hold) await new Promise<void>(resolve => { complete = resolve; });
+    return { pngBytes, width: 3, height: 3, pixelCount: 9 };
+  }, cancel: () => { complete?.(); return true; }, close: () => undefined };
+  const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
+  const sequenceService = new FlaFrameSequenceService({ rasterizer });
+  const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
+    store: sequenceService, render: request => renderFlaFrameSequence({ sequenceService, sourceLookup }, request),
+  });
+  const start = vi.spyOn(jobs, 'startSequence');
+  const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shrink: bytes => Buffer.from(bytes).toString('base64') });
+  return { dir, jobs, browser, start, pngBytes,
+    pause: (value: boolean) => { hold = value; }, pending: () => !!complete,
+    async close() {
+      complete?.();
+      browser.close();
+      jobs.close();
+      await rm(dir, { recursive: true, force: true });
+    } };
+}
+
+it('rehearses and adopts an explicit late range on a 300-frame source without silently shortening the whole animation', async () => {
+  const { dir: root, jobs, browser, start, close } = await rehearsalFixture(300);
+  try {
+    const page = await browser.read(root, { kind: 'search', search: '甲' });
+    if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing candidate');
+    const { relativePath, sourceVersion, libraryItemName } = page.items[0];
+    const item = await browser.read(root, { kind: 'inspect', relativePath, sourceVersion, libraryItemName, frameIndex: 280 });
+    if (item?.kind !== 'preview') throw Error('Missing still');
+    expect(item.target.frameCount).toBe(300);
+    expect(item.modes).toContain('sequence');
+    const { jobId, previewId } = item;
+    expect(jobs.symbolStatus(jobId)).toMatchObject({ ok: true, data: { actions: {
+      sequenceSample: { name: 'fla.inspect.sequence', params: { jobId, range: {
+        renderTargetId: item.target.renderTargetId, startFrameIndex: 280, endFrameIndex: 299,
+      } } },
+    } } });
+    const pick = { jobId, previewId };
+    const whole = { kind: 'prepare', mode: 'sequence', ...pick } as const;
+    await expect(browser.read(root, whole)).rejects.toThrow(/选段|起止/u);
+    const clip = { startFrameIndex: 295, endFrameIndex: 299 };
+    expect(FlaLibraryOperationSchema.safeParse({ ...whole, clip: { ...clip, startFrameIndex: 0 } }).success).toBe(false);
+    expect(FlaLibraryOperationSchema.safeParse({ ...whole, clip, mode: 'snapshot' }).success).toBe(false);
+    await expect(browser.read(root, { ...whole, clip: { ...clip, endFrameIndex: 300 } })).rejects.toThrow();
+    expect(start).not.toHaveBeenCalled();
+    const trial = await browser.read(root, { kind: 'rehearse', ...pick, clip });
+    if (trial?.kind !== 'rehearsal') throw Error('Missing rehearsal');
+    expect(trial.frames.map(frame => frame.frameIndex)).toEqual([295, 296, 297, 298, 299]);
+    expect(await browser.read(root, { ...whole, clip })).toMatchObject({ kind: 'ready', prepared: {
+      manifest: { range: clip, sequence: { requestId: trial.sequenceId } },
+    } });
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(await browser.read(root, { ...whole, clip: { ...clip, startFrameIndex: 298 } })).toMatchObject({
+      prepared: { manifest: { range: { startFrameIndex: 298 }, sequence: { requestId: expect.not.stringMatching(trial.sequenceId) } } },
+    });
+    expect(start).toHaveBeenCalledTimes(2);
+  } finally { await close(); }
+});
+
+it('plays every confirmed frame, keeps a cancelled still and reuses the sequence on adoption', async () => {
+  const { dir, browser, start, pngBytes, pause, pending: waiting, close } = await rehearsalFixture(3);
+  try {
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing candidate');
+    const { relativePath, libraryItemName, sourceVersion } = search.items[0];
+    const item = await browser.read(dir, { kind: 'inspect', relativePath, libraryItemName, sourceVersion });
+    if (item?.kind !== 'preview') throw Error('Missing still');
+    expect(item.target.frameCount).toBe(3);
+    expect(item.modes).toContain('sequence');
+    const selection = { jobId: item.jobId, previewId: item.previewId };
+    const play = { kind: 'rehearse', ...selection } as const;
+    pause(true);
+    const pending = browser.read(dir, play);
+    await vi.waitFor(() => expect(waiting()).toBe(true));
+    expect(await browser.read(dir, { kind: 'rehearsal-progress', ...selection })).toMatchObject({ total: 3, done: 0 });
+    pause(false);
+    await browser.read(dir, { kind: 'rehearsal-stop', ...selection });
+    await expect(pending).resolves.toBeNull();
+    expect(await browser.read(dir, { kind: 'prepare', ...selection, mode: 'snapshot' })).toMatchObject({ kind: 'ready' });
+    await expect(browser.read(dir, { ...play, previewId: randomUUID() })).rejects.toThrow();
+    const run = FlaLibraryResultSchema.parse(await browser.read(dir, play));
+    if (run.kind !== 'rehearsal') throw Error('Missing clip');
+    expect(run.fps).toBe(30);
+    expect(run.frames.map(f => f.frameIndex)).toEqual([0, 1, 2]);
+    expect(run.frames.every(f => f.pngBase64 === Buffer.from(pngBytes).toString('base64'))).toBe(true);
+    const adoption = await browser.read(dir, { kind: 'prepare', ...selection, mode: 'sequence' });
+    expect(adoption).toMatchObject({ kind: 'ready', prepared: { manifest: { sequence: { requestId: run.sequenceId } } } });
+    expect(start).toHaveBeenCalledTimes(2);
+  } finally { await close(); }
+});
+
+it('lists and auditions loose media in the chosen folder without returning a root or desktop commands', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arsenal-loose-media-'));
+  const index = createDesktopLibraryDirectoryIndex();
+  const browser = createFlaSymbolBrowser(() => undefined, undefined, index);
+  try {
+    const tone = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+    await writeFile(path.join(root, '手鼓.wav'), tone);
+    await writeFile(path.join(root, '手鼓.mov'), 'downloading');
+    await writeFile(path.join(root, '无关.png'), 'private');
+    const search = await browser.read(root, FlaLibraryOperationSchema.parse({ kind: 'media', search: '手鼓' }));
+    const page = FlaLibraryResultSchema.parse(search);
+    expect(page).toMatchObject({ kind: 'media', items: [{ relativePath: '手鼓.mov', kind: 'video' },
+      { relativePath: '手鼓.wav', kind: 'audio' }], next: null });
+    if (page.kind !== 'media') throw Error('expected media');
+    expect(JSON.stringify(page)).not.toContain(root);
+    const { relativePath, sourceVersion } = page.items[1]!;
+    const listen = { kind: 'media-preview' as const, relativePath, sourceVersion };
+    const sound = FlaLibraryResultSchema.parse(await browser.read(root, listen));
+    expect(sound).toMatchObject({ kind: 'media-preview', audioBase64: tone.toString('base64'), mimeType: 'audio/wav' });
+    expect(sound).not.toHaveProperty('root');
+    expect(sound).not.toHaveProperty('nextCommand');
+    await writeFile(path.join(root, relativePath), 'changed');
+    await expect(browser.read(root, listen)).rejects.toThrow(/变化|重新/);
+  } finally { browser.close(); index.close(); await rm(root, { recursive: true, force: true }); }
+});

@@ -84,6 +84,7 @@ import {
 } from '../features/characters/characterView';
 import { VisibleBoundsThumbnail } from '../features/characters/VisibleBoundsThumbnail';
 import { timelineUiStore, useTimelineUi } from '../features/timeline/timelineUiStore';
+import { GraphicPaletteButton } from '../features/properties/GraphicPaletteDialog';
 import { FlaGraphicInspectorPreview } from '../features/properties/FlaGraphicInspectorPreview';
 import { GraphicFrameAtTimeControl, useGraphicFrameTarget } from '../features/properties/GraphicFrameAtTimeControl';
 import { FlaGraphicStructureTree } from '../features/properties/FlaGraphicStructureTree';
@@ -735,6 +736,9 @@ export function RightInspector({
             <strong>{selection.layer.name}</strong>
             <span>{selectionTypeLabel}</span>
           </div>
+          {graphicInstance && structuredSelection.target && structuredSelection.snapshot &&
+            <GraphicPaletteButton key={structuredSelection.target.sessionKey} target={structuredSelection.target}
+              snapshot={structuredSelection.snapshot} disabled={editingSuspended || selection.layer.locked} />}
           {!structuredSelection.scope && selection.state !== 'background' ? (
             <div className="right-inspector-selection-menu">
               <Menu.Root onOpenChange={open => { if (open) openedObjectMenuScope.current = objectMenuScope; }}>

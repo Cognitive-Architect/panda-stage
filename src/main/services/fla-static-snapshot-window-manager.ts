@@ -87,6 +87,8 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     this.windowFactory = windowFactory;
   }
 
+  isBusy() { return !!this.owner || !!this.activeRequestId || this.disposed; }
+
   async rasterize(input: FlaStaticSnapshotRasterizeInput): Promise<FlaStaticSnapshotRasterizeOutput> {
     if (this.disposed || !this.editorOpen) {
       throw new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Snapshot rasterizer closed');
@@ -162,7 +164,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     if (typeof rawPayload !== 'object' || rawPayload === null) return;
     const payload = rawPayload as {
       requestId?: string;
-      png?: number[];
+      png?: Uint8Array;
       width?: number;
       height?: number;
       pixelCount?: number;
@@ -186,7 +188,8 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
     if (this.owner && this.owner.requestId === requestId) this.owner = null;
     clearTimeout(pending.wallTimer);
     if (
-      !Array.isArray(payload.png) ||
+      !(payload.png instanceof Uint8Array) || payload.png.byteLength === 0 ||
+      payload.png.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes ||
       typeof payload.width !== 'number' ||
       typeof payload.height !== 'number'
     ) {
@@ -207,7 +210,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
         : Math.max(0, deliveredAt - pending.sentAt - (sandboxProfile?.totalMs ?? 0)),
     });
     const pngCopyStartedAt = startFlaProfile();
-    const pngBytes = Uint8Array.from(payload.png);
+    const pngBytes = payload.png;
     finishFlaProfile('fla.preview.png-main-buffer-copy', pngCopyStartedAt, {
       requestId,
       pngByteLength: pngBytes.byteLength,

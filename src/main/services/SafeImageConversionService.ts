@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { encodeRgbaToPngBuffer, type RgbaImageData } from './autorig/RgbaImageCodec';
+import path from 'node:path';
+import { initWasm, Resvg } from '@resvg/resvg-wasm';
 import { resolveMediaToolPaths } from './production-resources';
 
 const execFileAsync = promisify(execFile);
@@ -116,91 +117,44 @@ export function sanitizeAndValidateSvg(rawSvg: string): SafeSvgValidationResult 
   };
 }
 
-function parseHexColor(color: string): [number, number, number, number] {
-  const trimmed = color.trim().toLowerCase();
-  if (trimmed === 'none' || trimmed === 'transparent') return [0, 0, 0, 0];
-  if (trimmed.startsWith('#')) {
-    const hex = trimmed.slice(1);
-    if (hex.length === 3) {
-      return [
-        parseInt(hex[0]! + hex[0]!, 16),
-        parseInt(hex[1]! + hex[1]!, 16),
-        parseInt(hex[2]! + hex[2]!, 16),
-        255,
-      ];
-    }
-    if (hex.length === 6) {
-      return [
-        parseInt(hex.slice(0, 2), 16),
-        parseInt(hex.slice(2, 4), 16),
-        parseInt(hex.slice(4, 6), 16),
-        255,
-      ];
-    }
-  }
-  const named: Record<string, [number, number, number, number]> = {
-    black: [0, 0, 0, 255],
-    white: [255, 255, 255, 255],
-    red: [220, 48, 48, 255],
-    green: [48, 180, 90, 255],
-    blue: [60, 120, 230, 255],
-    gray: [128, 128, 128, 255],
-    grey: [128, 128, 128, 255],
-    orange: [240, 150, 40, 255],
-    yellow: [245, 220, 60, 255],
-  };
-  return named[trimmed] ?? [100, 120, 150, 255];
+let ready: Promise<void> | undefined;
+
+// No network or filesystem resolver is provided to the SVG engine. Only the
+// host's fallback font is supplied, and only when the drawing contains text.
+async function localSvgFont(svg: string) {
+  if (!/<text\b/iu.test(svg)) return { loadSystemFonts: false };
+  const windows = process.platform === 'win32';
+  const file = windows ? path.join(process.env.SystemRoot ?? 'C:/Windows', 'Fonts', 'msyh.ttc')
+    : '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+  const font = await readFile(file).catch(() => undefined);
+  const family = windows ? 'Microsoft YaHei' : 'DejaVu Sans';
+  return font ? { fontBuffers: [font], defaultFontFamily: family, sansSerifFamily: family } : { loadSystemFonts: false };
 }
 
-/**
- * Pure Node.js fallback rasterizer for basic SVG geometry (<rect>, <circle>, <ellipse>)
- * used only when running outside Electron (e.g. headless Vitest tests).
- */
-function rasterizeBasicSvgFallback(svg: string, width: number, height: number): RgbaImageData {
-  const data = new Uint8ClampedArray(width * height * 4);
-  const blendPixel = (x: number, y: number, r: number, g: number, b: number, a: number) => {
-    if (x < 0 || y < 0 || x >= width || y >= height || a <= 0) return;
-    const i = (y * width + x) * 4;
-    data[i] = r;
-    data[i + 1] = g;
-    data[i + 2] = b;
-    data[i + 3] = a;
-  };
-  const attr = (tag: string, name: string): string | null => {
-    const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'iu'));
-    return m ? m[1]! : null;
-  };
-  for (const m of svg.matchAll(/<(rect|circle|ellipse)\b[^>]*>/giu)) {
-    const tag = m[0];
-    const kind = m[1]!.toLowerCase();
-    const [r, g, b, a] = parseHexColor(attr(tag, 'fill') ?? '#6688aa');
-    if (a === 0) continue;
-    if (kind === 'rect') {
-      const rx = Math.floor(Number(attr(tag, 'x') ?? 0));
-      const ry = Math.floor(Number(attr(tag, 'y') ?? 0));
-      const rw = Math.ceil(Number(attr(tag, 'width') ?? 0));
-      const rh = Math.ceil(Number(attr(tag, 'height') ?? 0));
-      for (let y = Math.max(0, ry); y < Math.min(height, ry + rh); y += 1) {
-        for (let x = Math.max(0, rx); x < Math.min(width, rx + rw); x += 1) {
-          blendPixel(x, y, r, g, b, a);
-        }
-      }
-    } else {
-      const cx = Number(attr(tag, 'cx') ?? 0);
-      const cy = Number(attr(tag, 'cy') ?? 0);
-      const radX = Number(attr(tag, kind === 'circle' ? 'r' : 'rx') ?? 0);
-      const radY = Number(attr(tag, kind === 'circle' ? 'r' : 'ry') ?? 0);
-      if (radX <= 0 || radY <= 0) continue;
-      for (let y = Math.max(0, Math.floor(cy - radY)); y <= Math.min(height - 1, Math.ceil(cy + radY)); y += 1) {
-        for (let x = Math.max(0, Math.floor(cx - radX)); x <= Math.min(width - 1, Math.ceil(cx + radX)); x += 1) {
-          const nx = (x - cx) / radX;
-          const ny = (y - cy) / radY;
-          if (nx * nx + ny * ny <= 1) blendPixel(x, y, r, g, b, a);
-        }
-      }
+export async function renderSvgPng(sourcePath: string, outputPath: string, maxEdge: number, signal?: AbortSignal) {
+  const { sanitizedSvg, width, height } = sanitizeAndValidateSvg(await readFile(sourcePath, { encoding: 'utf8', signal }));
+  // Some older exports omit the default namespace. Keep the original bytes untouched.
+  const svg = sanitizedSvg.replace(/<svg\b[^>]*>/iu, root => /\sxmlns\s*=/iu.test(root)
+    ? root : root.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"'));
+  ready ??= readFile(require.resolve('@resvg/resvg-wasm/index_bg.wasm')).then(bytes => initWasm(new Uint8Array(bytes)));
+  await ready;
+  const font = await localSvgFont(svg);
+  signal?.throwIfAborted();
+  const edge = Math.min(maxEdge, Math.max(width, height), MAX_SAFE_CONVERTED_IMAGE_DIM);
+  const drawing = new Resvg(svg, {
+    font, fitTo: { mode: width >= height ? 'width' : 'height', value: edge },
+  });
+  try {
+    const ratio = width >= height ? drawing.height / drawing.width : drawing.width / drawing.height;
+    if (!Number.isFinite(ratio) || ratio * edge > MAX_SAFE_CONVERTED_IMAGE_DIM + 1) {
+      throw new UnsafeImageConversionError('SVG viewport dimensions exceed the supported range.');
     }
-  }
-  return { width, height, data };
+    const image = drawing.render();
+    try {
+      await writeFile(outputPath, image.asPng(), { signal });
+      return { width: image.width, height: image.height };
+    } finally { image.free(); }
+  } finally { drawing.free(); }
 }
 
 /**
@@ -212,36 +166,7 @@ export async function convertImageToDerivedPng(
   format: 'webp' | 'svg',
   outputPath: string,
 ): Promise<{ width: number; height: number }> {
-  if (format === 'svg') {
-    const rawSvg = await readFile(sourcePath, 'utf8');
-    const validated = sanitizeAndValidateSvg(rawSvg);
-    // In Node, the npm electron package resolves/downloads an executable;
-    // nativeImage only exists in a running Electron runtime. Keep the existing
-    // headless fallback without importing the installer.
-    try {
-      const electron = process.versions.electron ? await import('electron') : undefined;
-      if (electron?.nativeImage) {
-        const dataUrl = `data:image/svg+xml;base64,${Buffer.from(validated.sanitizedSvg, 'utf8').toString('base64')}`;
-        const img = electron.nativeImage.createFromDataURL(dataUrl);
-        if (!img.isEmpty()) {
-          const resized = img.getSize().width !== validated.width || img.getSize().height !== validated.height
-            ? img.resize({ width: validated.width, height: validated.height })
-            : img;
-          const pngBuf = resized.toPNG();
-          if (pngBuf.length > 24) {
-            await writeFile(outputPath, pngBuf);
-            const size = resized.getSize();
-            return { width: size.width, height: size.height };
-          }
-        }
-      }
-    } catch {
-      // Fallback outside Electron
-    }
-    const raster = rasterizeBasicSvgFallback(validated.sanitizedSvg, validated.width, validated.height);
-    await writeFile(outputPath, encodeRgbaToPngBuffer(raster));
-    return { width: raster.width, height: raster.height };
-  }
+  if (format === 'svg') return renderSvgPng(sourcePath, outputPath, MAX_SAFE_CONVERTED_IMAGE_DIM);
 
   // WebP -> PNG
   const rawBytes = await readFile(sourcePath);

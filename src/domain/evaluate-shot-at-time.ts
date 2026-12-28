@@ -32,7 +32,7 @@ import {
   evaluateFlaVideoClock,
   flaVideoFrameAssetKey,
 } from '../shared/fla-video-clock';
-import { resolveFlaGraphicPreviewTimeline } from './selectors/animationSourceTimeline';
+import { resolveFlaGraphicPreviewTimeline, sampleTimedFrames } from './selectors/animationSourceTimeline';
 import {
   collectFlaGraphicTimelineDurationMs,
   type FlaGraphicInternalTimeline,
@@ -318,6 +318,7 @@ export interface AnimationPlaybackFrameState<TFrame> {
   readonly internalTimeMs: number;
   readonly elapsedMs: number;
   readonly completedOnce: boolean;
+  readonly finished?: boolean;
 }
 
 function resolveCharacterActionHoldTimeMs(animation: ProjectAnimationDefinition): number {
@@ -346,11 +347,11 @@ function elapsedAnimationSourcePosition(timeMs: number, startTimeMs: number, sou
  * `internalTimeMs` so Animation layers and Graphic CharacterParts share one rule.
  */
 export function resolveAnimationPlaybackFrameState<
-  TFrame extends { readonly ordinal: number },
+  TFrame extends { readonly ordinal: number; readonly startMs?: number; readonly durationMs?: number },
 >(
   animation: {
     readonly frames: readonly TFrame[];
-    readonly source: { readonly sourceFps: number };
+    readonly source: { readonly sourceFps: number; readonly targetKind?: string };
     readonly kind?: string;
     readonly structure?: {
       readonly timeline?: FlaGraphicInternalTimeline;
@@ -365,6 +366,11 @@ export function resolveAnimationPlaybackFrameState<
     return null;
   }
   const elapsedMs = timeMs - startTimeMs;
+  if (animation.source.targetKind === 'video-frames') {
+    const state = sampleTimedFrames(animation.frames, elapsedAnimationSourcePosition(timeMs, startTimeMs, 1_000),
+      playback, Math.min(firstFrameIndex, animation.frames.length - 1));
+    return state && { ...state, frame: animation.frames[state.sourceFrameIndex]!, elapsedMs };
+  }
   const elapsedSourcePosition = elapsedAnimationSourcePosition(timeMs, startTimeMs, animation.source.sourceFps);
   const elapsedSourceFrames = Math.floor(Math.max(0, elapsedSourcePosition));
   const firstFrame = Math.min(firstFrameIndex, animation.frames.length - 1);
@@ -489,7 +495,7 @@ function resolveAnimationFrame(
       animationVisible: false,
     };
   }
-  const { elapsedMs, completedOnce } = state;
+  const { elapsedMs, completedOnce, finished } = state;
   const frame = selectedSample ? animation.frames[selectedSample.frameOrdinal] ?? state.frame : state.frame;
   const internalTimeMs = selectedSample?.internalTimeMs ?? state.internalTimeMs;
   return {
@@ -499,7 +505,7 @@ function resolveAnimationFrame(
     currentExpressionId: null,
     animationVisible:
       elapsedMs >= 0 &&
-      !(playback.mode === 'once' && playback.endBehavior === 'hide' && completedOnce),
+      !(playback.endBehavior === 'hide' && (finished ?? (playback.mode === 'once' && completedOnce))),
     animationFrame: {
       animationId: animation.id,
       frameOrdinal: frame.ordinal,
@@ -525,6 +531,11 @@ function resolveAnimationSegmentFrame(
   const timeline = resolveFlaGraphicPreviewTimeline(animation, true);
   if (range.lastFrame >= timeline.totalFrames) return null;
   const elapsedMs = timeMs - startTimeMs;
+  if (animation.source.targetKind === 'video-frames') {
+    const state = sampleTimedFrames(animation.frames, elapsedAnimationSourcePosition(timeMs, startTimeMs, 1_000),
+      playback, range.firstFrame, range.lastFrame, firstFrame);
+    return state && { ...state, frame: animation.frames[state.sourceFrameIndex]!, elapsedMs };
+  }
   const elapsedFrames = Math.max(0, elapsedAnimationSourcePosition(timeMs, startTimeMs, timeline.fps));
   const length = range.lastFrame - range.firstFrame + 1;
   const position = firstFrame - range.firstFrame + elapsedFrames;

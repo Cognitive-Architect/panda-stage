@@ -104,6 +104,39 @@ afterEach(() => {
 });
 
 describe('shared FLA Graphic Canvas renderer', () => {
+  it.each(['group', 'siblings'])('composites frame opacity once across overlapping %s after reopening', (kind) => {
+    const members = '<DOMBitmapInstance libraryItemName="ink.png"/>'.repeat(2);
+    const elements = kind === 'group' ? `<DOMGroup><members>${members}</members></DOMGroup>` : members;
+    const adapted = adaptFlaXflDisplaySource(`<DOMDocument><timelines><DOMTimeline name="Scene"><layers>
+      <DOMLayer name="Robe"><frames><DOMFrame index="0" duration="1">
+        <frameColor><Color alphaMultiplier="0.6484375"/></frameColor><elements>${elements}</elements>
+      </DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>`, []);
+    if (!adapted.ok) throw Error(adapted.message);
+    const resolved = resolveFlaDisplayList({
+      root: { kind: 'scene', name: 'Scene', frameContext: adapted.source.sceneTimelines[0]!.frameContext },
+      symbols: adapted.source.symbols,
+    });
+    if (!resolved.ok) throw Error(resolved.message);
+    const base = buildProjectWithAnimation().animations[0]!;
+    const assetId = base.frames[0]!.assetId!;
+    const structure = captureFlaGraphicStructure(resolved.displayList, {
+      bitmapAssetMap: new Map([['ink.png', assetId]]),
+    });
+    const definition = FlaGraphicDefinitionSchema.parse(JSON.parse(JSON.stringify({
+      ...base, kind: 'fla-graphic', durationMs: 1000 / base.source.sourceFps, structure,
+      source: { ...base.source, endFrameIndex: 0 },
+      frames: [{ ...base.frames[0]!, ordinal: 0, sourceFrameIndex: 0, createdBySequenceImport: false }],
+    })));
+    vi.stubGlobal('document', { createElement: () => new FakeCanvas() });
+    const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' })!;
+    const image = new FakeImage() as unknown as CanvasImageSource;
+    const { canvas } = renderFlaGraphicCanvas(visual, new Map([[assetId, image]]))!;
+    const { draws } = (canvas as unknown as FakeCanvas).context;
+    expect(draws).toHaveLength(1);
+    expect(draws[0]!.alpha).toBe(0.6484375);
+    expect((draws[0]!.image as FakeCanvas).context.draws.map(draw => draw.alpha)).toEqual([1, 1]);
+  });
+
   it.each([
     { name: 'up', matrix: matrix(2, -40), rect: { x: -10, y: -50, width: 20, height: 60 } },
     { name: 'left', matrix: matrix(-40, 2), rect: { x: -42, y: -10, width: 52, height: 20 } },

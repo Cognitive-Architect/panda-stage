@@ -346,3 +346,21 @@ describe('P2-C03 solid stroke reconstruction', () => {
     expect(rendered.composition.strokeSegmentCount).toBe(4);
   });
 });
+
+describe('XFL dashed strokes', () => {
+  const render = (attrs: string) => renderScene(`<DOMShape>
+    ${strokeStyle('weight="1.5" scaleMode="normal" ' + attrs, '#703119').replaceAll('SolidStroke', 'DashedStroke')}
+    <edges><Edge strokeStyle="1" cubics="!20 80|420 80"/></edges>
+  </DOMShape>`);
+  it.each([['', '6 6'], ['dash1="3" dash2="1.5"', '3 1.5']])('renders the dash and gap for %s', async (attrs, expected) => {
+    const result = await render(attrs);
+    if (!result.ok) throw Error(result.message);
+    const [stroke] = strokePathTags(result.svg);
+    expect(stroke).toContain('stroke-dasharray="' + expected + '"');
+    expect(stroke).toContain('stroke="#703119"');
+    expect(stroke).toContain('stroke-width="1.5"');
+  });
+  it('reports malformed dashes instead of silently using a continuous line', async () => {
+    expect((await render('dash2="-1"')).ok).toBe(false);
+  });
+});
