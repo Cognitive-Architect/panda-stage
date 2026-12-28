@@ -341,7 +341,10 @@ export function useDesktopAutomation(state: EditorState): void {
               !desktopAvailability.busy && !desktopAvailability.paused) {
             const update = state.syncAssetImport(snapshot);
             editorProjectStore.trackSnapshotSync(update);
-            void update.then(respond, respond);
+            void update.then(() => {
+              respond();
+              if (!disposed) editorProjectStore.flushPresentationAfterCapture(snapshot);
+            }, respond);
           } else respond();
         } else {
           bridge.respond({ requestId: request.requestId, result });

@@ -83,6 +83,7 @@ interface ActiveEditorProjectOperation {
 }
 
 const PRESENTATION_DEADLINE_MS = 80;
+const CAPTURE_QUIET_MS = 32;
 type Listener = () => void;
 type ChangeListener = (change: EditorProjectChangeSet) => void;
 
@@ -103,6 +104,9 @@ export class EditorProjectStore {
   private readonly views = new Set<Listener>();
   private coalesceViews = false;
   private presentationTimer?: number;
+  private presentationDeadline = 0;
+  private presentingBatch = false;
+  readonly isPresentingBatch = () => this.presentingBatch;
   private presentationFrame?: number;
   private wroteThisFrame = false;
   private quietUntil = 0;
@@ -238,10 +242,19 @@ export class EditorProjectStore {
     // A spaced-out edit keeps the ordinary one-frame wait. Never move
     // the deadline, or delay the explicit flush on local input.
     this.lastCaptureAt = performance.now();
-    if (this.groupCaptures) this.quietUntil = this.lastCaptureAt + 32;
+    if (this.groupCaptures) this.quietUntil = this.lastCaptureAt + CAPTURE_QUIET_MS;
     this.snapshotSync = update;
     const settled = () => { if (this.snapshotSync === update) this.snapshotSync = undefined; };
     void update.then(settled, settled);
+  }
+
+  /** If two more quiet frames will not fit, draw alongside the worker
+   * after replying, before another edit collides with the fixed deadline. */
+  flushPresentationAfterCapture(snapshot: EditorProjectSnapshot): void {
+    if (this.presentationTimer !== undefined && !this.snapshotSync && this.snapshot === snapshot &&
+        this.groupCaptures && this.presentationDeadline <= performance.now() + CAPTURE_QUIET_MS) {
+      this.flushPresentation();
+    }
   }
 
   private notifyListeners(): void {
@@ -253,6 +266,7 @@ export class EditorProjectStore {
       if (this.presentationTimer !== undefined) return;
       // IPC replies may span multiple frames. Present on the first quiet frame,
       // with a non-sliding deadline for continuous writes or a throttled rAF.
+      this.presentationDeadline = performance.now() + PRESENTATION_DEADLINE_MS;
       this.presentationTimer = window.setTimeout(this.flushPresentation, PRESENTATION_DEADLINE_MS);
       this.presentationFrame = window.requestAnimationFrame?.(this.afterFrame);
     }
@@ -281,11 +295,14 @@ export class EditorProjectStore {
       window.cancelAnimationFrame(this.presentationFrame);
       this.presentationFrame = undefined;
     }
+    this.presentingBatch = this.presentationTimer !== undefined;
     if (this.presentationTimer !== undefined) {
       window.clearTimeout(this.presentationTimer);
       this.presentationTimer = undefined;
     }
     for (const listener of this.views) listener();
+    // React commits external store listeners in the current microtask turn.
+    if (this.presentingBatch) queueMicrotask(() => { this.presentingBatch = false; });
   }
 
   /** Scoped consumers can ignore unaffected Project edits without another store. */

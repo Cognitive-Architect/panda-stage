@@ -507,7 +507,7 @@ export function CanvasStage({
     const nativeCanvas = layer.getNativeCanvasElement();
     konvaArtworkCanvasRef.current = nativeCanvas;
     nativeCanvas.dataset.stageContent = 'true';
-    return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined);
+    return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined, editorProjectStore.isPresentingBatch);
   }, []);
   const snapshot = useSyncExternalStore(
     panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
