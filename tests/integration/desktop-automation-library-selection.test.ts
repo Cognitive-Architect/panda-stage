@@ -289,7 +289,12 @@ it('carries the full library path from stage search through inspection to an ind
       jobId, candidateId: preview.snapshot.target.renderTargetId, frameIndex: 0, purpose: 'parts',
     } });
     expect(split.params.candidateId).not.toBe(preview.actions.graphic.params.candidateId);
+    await shelf.setAgentAccess(dir, { level: 2 });
+    await expect(run(split.name, split.params)).rejects.toThrow('L3');
+    expect((await run('library.inspect.status', { jobId })).data.status).toBe('completed');
+    await shelf.setAgentAccess(dir, { level: 3 });
     const pieces = await run(split.name, split.params);
+    await shelf.setAgentAccess(dir, { level: 5 });
     await vi.waitFor(async () => {
       const result = await run('fla.inspect.parts.status', { jobId, previewId: pieces.data.previewId });
       expect(result.data, result.data.error?.message).toMatchObject({ status: 'completed', target: {

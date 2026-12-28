@@ -319,6 +319,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     await rendered.done;
   }
   return {
+    sourceForSession(sessionId: string) {
+      for (const job of jobs.values()) if (job.result?.ok && job.result.sessionId === sessionId) return job.sourcePath;
+      return undefined;
+    },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
     start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection): DesktopAutomationResult {
       if ([...jobs.values()].some(job => !job.settled)) {

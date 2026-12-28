@@ -199,6 +199,11 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (controller || !pictures.motion) return null;
       return pictures.motion.sample(directory, operation);
     }
+    if (operation.kind === 'agent-access') {
+      if (!pictures.shelf) throw Error('选集服务暂不可用。');
+      const agentAccess = await pictures.shelf.setAgentAccess(directory, operation.scope);
+      return { kind: 'shelf', items: [], next: null, agentAccess };
+    }
     if (operation.kind === 'agent-preview') {
       if (!pictures.shelf) throw Error('选集服务暂不可用。');
       const agentPreview = await pictures.shelf.setAgentPreview(directory, operation.allowed);

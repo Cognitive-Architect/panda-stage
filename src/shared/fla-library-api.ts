@@ -137,10 +137,13 @@ export const LibraryMediaPreview = z.object({
   width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
   reason: z.string().optional(),
 });
+const AgentAccess = z.strictObject({ level: z.int().min(1).max(5), projectId: z.uuid().optional() });
+export type ArsenalAgentAccess = z.infer<typeof AgentAccess>;
 export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media'), search: z.string().trim().max(260),
     filter: LibraryMediaKind.optional(), offset: z.int().nonnegative().optional() }),
   LibraryMediaSelection.extend({ kind: z.literal('media-preview'), sequence: ImageSequenceWindow.optional(), auditionRange: ReferenceMediaRangeSchema.optional(), motion: z.union([z.boolean(), z.enum(['with-audio', 'frames'])]).optional() }),
+  z.strictObject({ kind: z.literal('agent-access'), scope: AgentAccess }),
   z.strictObject({ kind: z.literal('agent-preview'), allowed: z.boolean() }),
   z.strictObject({ kind: z.literal('shelf'), action: ArsenalShelfActionSchema }),
   z.strictObject({ kind: z.literal('profile'), ...CandidateIdentity, code: Candidate.shape.code,
@@ -195,6 +198,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('media-preview'), ...LibraryMediaPreview.shape }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), done: z.int().nonnegative(), total: z.int().positive() }),
   z.strictObject({ kind: z.literal('shelf'), offline: z.literal(true).optional(), items: z.array(ArsenalCardSchema).max(48), next: z.int().nonnegative().nullable(),
+    agentAccess: AgentAccess.extend({ inherited: z.boolean() }).optional(),
     agentPreview: z.enum(['allowed', 'blocked', 'inherited']).optional(),
     impact: z.array(z.strictObject({ id: z.uuid(), cards: z.int().positive(), confirmed: z.int().nonnegative(),
       sourceSha256: z.hash('sha256').optional() })).max(48).optional(),

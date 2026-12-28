@@ -10,6 +10,7 @@ import { splitSelectedSourceVersion } from '../services/selected-source-version'
 import { isLibraryDescendant } from './desktop-automation-library-index';
 
 import { actorKey, keyFor, sameSymbol, savedDigest, ShelfNotice, symbolExpression } from './arsenal-shelf-records';
+import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 export { actorKey, ShelfNotice };
 
@@ -74,6 +75,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
           id TEXT PRIMARY KEY, root TEXT NOT NULL, identity TEXT NOT NULL, card TEXT NOT NULL,
           image BLOB NOT NULL, UNIQUE(root,identity)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS agent_access (root TEXT PRIMARY KEY, level INTEGER NOT NULL, project TEXT) STRICT;
         CREATE TABLE IF NOT EXISTS agent_preview_blocks (root TEXT PRIMARY KEY) STRICT;
         CREATE TABLE IF NOT EXISTS saved_filters (
           id TEXT PRIMARY KEY, root TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL,
@@ -88,10 +90,12 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     } catch (e) { db.close(); throw e; }
   }
 
+  const hasStore = () => !!handle || !!lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false });
+  const access = createAgentAccess(database, hasStore);
   // Local director settings stay outside portable cards and backups. Roots are
   // canonical; a nested directory cannot grant access denied by its parent.
   function previewBlocks() {
-    if (!handle && !lstatSync(path.join(userData, 'arsenal-choices-v1.sqlite'), { throwIfNoEntry: false })) return [];
+    if (!hasStore()) return [];
     return database().prepare('SELECT root FROM agent_preview_blocks').all().map(row => String(row.root));
   }
   function previewAccess(file: string) {
@@ -154,6 +158,11 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         offline = true;
       }
     }
+    const required = action.type === 'batch' || (action.type === 'edit' && action.change.actor !== undefined) ? 5 : 2;
+    const checkWrite = (file: string) => {
+      if (source === 'agent' && !access.canOperate(file, required)) throw new ShelfNotice('AGENT_ACCESS_REQUIRED_L' + required);
+    };
+    if (!['list', 'actor-impact', 'cover'].includes(action.type)) checkWrite(root);
     const filters = () => db.prepare('SELECT id,category,query FROM saved_filters WHERE root=? ORDER BY rowid DESC')
       .all(root).map(row => ({ id: String(row.id), group: row.category as ArsenalFilter['group'], query: String(row.query) }));
     if (action.type === 'save-filter' || action.type === 'remove-filter') {
@@ -179,7 +188,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       const names = new Map<string, number>();
       if (!offset) for (const { label } of actors(root).values()) names.set(label, (names.get(label) ?? 0) + 1);
       return { kind: 'shelf', ...(offline ? { offline: true } : {}), items: rows.slice(0, 48).map(r => ArsenalCardSchema.parse(JSON.parse(String(r.card)))),
-        ...(offset ? {} : { agentPreview: previewAccess(root), filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
+        ...(offset ? {} : { agentPreview: previewAccess(root), agentAccess: access.agentAccess(root), filters: filters(), actors: Array.from(names, ([label, count]) => ({ label, count })) }), next: rows.length > 48 ? offset + 48 : null };
     }
     if (action.type === 'actor-impact') {
       const lookup = db.prepare('SELECT card,identity FROM choices WHERE root=? AND id=?');
@@ -206,6 +215,8 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
       if (!row) throw new ShelfNotice('请刷新选集。');
       const card = ArsenalCardSchema.parse(JSON.parse(String(row.card)));
       const old = card.candidate;
+      checkWrite(path.join(root, old.relativePath));
+      if (action.relativePath) checkWrite(path.join(root, action.relativePath));
       const relativePath = action.relativePath ?? old.relativePath;
       const detached = old.sourceVersion.startsWith('shelf:');
       const source = { root, relativePath, archiveEntry: old.archiveEntry,
@@ -264,6 +275,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
             skipped.push(id);
             continue;
           }
+          checkWrite(path.join(root, current.candidate.relativePath));
           const card = ArsenalCardSchema.parse({ ...current, ...change, ...approvalChange(current, source, change.approved) });
           if (change.actor !== undefined) {
             db.prepare(`UPDATE choices SET card=json_set(card,'$.actor',?) WHERE ` + sameSymbol)
@@ -278,6 +290,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
     }
     const item = select?.(action.jobId, action.previewId);
     if (!item || !isLibraryDescendant(root, item.sourcePath)) throw Error('请先预览当前目录中的元件。');
+    checkWrite(item.sourcePath);
     const relativePath = path.relative(root, item.sourcePath).split(path.sep).join('/');
     const { sourceVersion, archiveEntry, libraryItemName, code, frameIndex, frameCount, originalSize } = item;
     const candidate = { relativePath, sourceVersion, archiveEntry, libraryItemName, code,
@@ -299,6 +312,7 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
         favorite: false, approved: false, note: '', tags: [],
         candidate });
       const image = await thumbnail(item.pngBase64);
+      checkWrite(item.sourcePath);
       db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?) ON CONFLICT(root,identity) DO NOTHING')
         .run(card.id, root, identity, JSON.stringify(card), image);
       row = lookup.get(root, identity);
@@ -316,6 +330,6 @@ export function createArsenalShelf(userData: string, thumbnail = reduce) {
   }
   const transfer = (root: string, action: Parameters<typeof transferShelf>[2], signal?: AbortSignal) =>
     transferShelf(database(), root, action, signal);
-  return { run, actors, transfer, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, run, actors, transfer, mayPreview, setAgentPreview, mayPreviewPath,
     mayTransferCovers: (root: string) => mayPreviewPath(root, true), close() { handle?.close(); handle = undefined; } };
 }

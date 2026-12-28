@@ -7,6 +7,7 @@ import { fileCaption, type Invoke } from './FlaPictureGrid';
 import { ArsenalBatch, editCard, parseTags, type BatchEdit } from './ArsenalBatch';
 import { panComparison, useComparison } from './ArsenalCompare';
 import { useArsenalMotion } from './useArsenalMotion';
+import { ArsenalAccess, type Scope } from './ArsenalAccess';
 import { ArsenalShelfTransfer } from './ArsenalShelfTransfer';
 import './arsenal-shelf.css';
 
@@ -37,6 +38,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const saved = filters.find(filter => filter.group === group && filter.query === query.trim());
   const ticket = useRef(0);
   const [offline, setOffline] = useState(false);
+  const [scope, setScope] = useState<Scope>();
   const [preview, setPreview] = useState<'allowed' | 'blocked' | 'inherited'>();
   const previewLabel = preview === 'allowed' ? '关闭此目录的助手预览'
     : preview === 'blocked' ? '允许助手预览此目录' : '上级目录已关闭助手预览';
@@ -52,7 +54,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       const response = await invoke({ kind: 'shelf', action: { type: 'list', group, offset, ...(query.trim() ? { query: query.trim() } : {}) } });
       if (ticket.current !== id || response?.kind !== 'shelf') return;
       setOffline(!!response.offline);
-      if (!offset) setPreview(response.agentPreview);
+      if (!offset) {
+        setPreview(response.agentPreview);
+        setScope(response.agentAccess);
+      }
       if (response.filters) setFilters(response.filters);
       if (response.actors) setActors(response.actors);
       setItems(old => offset ? [...old, ...response.items] : response.items);
@@ -102,17 +107,20 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     finally { setBusy(false); }
   }
 
-  async function togglePreview() {
+  async function updateAccess(operation: Extract<Parameters<Invoke>[0], { kind: 'agent-preview' | 'agent-access' }>) {
     const id = ++ticket.current;
     setBusy(true);
     setError('');
     try {
-      const response = await invoke({ kind: 'agent-preview', allowed: preview === 'blocked' });
-      if (ticket.current !== id) return;
-      if (response?.kind !== 'shelf' || !response.agentPreview) throw Error('助手预览设置未保存。');
-      setPreview(response.agentPreview);
+      const response = await invoke(operation);
+      if (ticket.current !== id) return false;
+      if (response?.kind === 'shelf' && response.agentPreview) setPreview(response.agentPreview);
+      else if (response?.kind === 'shelf' && response.agentAccess) setScope(response.agentAccess);
+      else throw Error('助手权限未保存。');
+      return true;
     } catch (e) {
-      if (ticket.current === id) setError(e instanceof Error ? e.message : '助手预览设置未保存。');
+      if (ticket.current === id) setError(e instanceof Error ? e.message : '助手权限未保存。');
+      return false;
     } finally { if (ticket.current === id) setBusy(false); }
   }
 
@@ -181,7 +189,10 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         icon={saved ? <BookmarkMinus size={16} /> : <BookmarkPlus size={16} />} onClick={() => void saveFilter()} />}
       {preview && <IconButton aria-label={previewLabel} title={previewLabel} variant="secondary"
         disabled={busy || locked || offline || preview === 'inherited'}
-        icon={preview === 'allowed' ? <Eye size={16} /> : <EyeOff size={16} />} onClick={() => void togglePreview()} />}
+        icon={preview === 'allowed' ? <Eye size={16} /> : <EyeOff size={16} />} onClick={() => void updateAccess({ kind: 'agent-preview', allowed: preview === 'blocked' })} />}
+      {scope && <ArsenalAccess key={[libraryToken, project?.id, scope.level, scope.projectId, scope.inherited].join('/')}
+        scope={scope} projectId={project?.id} disabled={busy || locked || offline}
+        onSave={value => updateAccess({ kind: 'agent-access', scope: value })} />}
       <IconButton aria-label="刷新选集" title="刷新选集" variant="secondary" disabled={busy}
         icon={<RefreshCw size={16} />} onClick={() => void read()} />
       {libraryToken && <IconButton aria-label="备份与迁移" title="备份与迁移" variant="secondary" disabled={busy || locked}

@@ -21,6 +21,7 @@ import { promisify } from 'node:util';
 import type { BrowserWindow, IpcMain } from 'electron';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
 import { FlaAssetCommitService } from '../../src/main/services/FlaAssetCommitService';
@@ -89,7 +90,8 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
       desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false,
         navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true } } });
   } };
-  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain,
+  const libraryShelf = createArsenalShelf(dir);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, libraryShelf,
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
     userData: dir, cliFile: cli, appVersion: '0.1.0', flaInspection: createDesktopFlaInspectionJobs(service) });
   try {
@@ -121,10 +123,21 @@ it('opens a local FLA through the formal preflight, exposes a bounded job and pa
     const done = await run('fla.inspect.status', { jobId, limit: 1 });
     const session = { sessionId: info.data.sessionId, projectId: project.project.id, instanceId: store.getProjectInstanceId() };
     const receipt = { session, operationId: randomUUID() };
+    await libraryShelf.setAgentAccess(dir, { level: 3 });
+    await expect(run('asset.import', { session, expectedRevision: before.revision, paths: [file] })).rejects.toThrow('L4');
+    await libraryShelf.setAgentAccess(dir, { level: 5 });
     const params = { ...receipt, expectedRevision: before.revision, script: { units: [{ id: 'fla-bitmap',
       importFlaRaster: { inspectionSessionId: done.data.sessionId, sourceLabel: done.data.sourceLabel,
         sourceSha256: done.data.sourceSha256, mediaIds: [done.data.candidates[0].id] },
     }] } };
+    const restricted = { ...receipt, operationId: randomUUID() };
+    await libraryShelf.setAgentAccess(dir, { level: 4, projectId: randomUUID() });
+    await run('production.submit', { ...params, ...restricted });
+    await vi.waitFor(async () => expect(await run('production.status', restricted)).toMatchObject({
+      data: { status: 'failed' },
+    }));
+    expect(store.getSnapshot()!.revision).toBe(before.revision);
+    await libraryShelf.setAgentAccess(dir, { level: 4, projectId: session.projectId });
     await run('production.submit', params);
     await vi.waitFor(async () => expect(await run('production.status', receipt)).toMatchObject({ ok: true,
       data: { status: 'unknown', recoveryTarget: { kind: 'fla.raster.import', unitId: 'fla-bitmap' } } }));

@@ -46,6 +46,7 @@ it('aligns visible feet despite transparent margins and preserves ratios in orig
 it('saves a live search, adds tags without replacing earlier labels, and undoes the batch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   let filters: ArsenalFilter[] = [];
+  let agentAccess = { level: 5, inherited: false };
   let agentPreview: 'allowed' | 'blocked' = 'allowed';
   const cards: ArsenalCard[] = ['侠客', '女侠'].map((libraryItemName, index) => ({
     id: crypto.randomUUID(), source: 'agent', candidate: { libraryItemName, code: 'AAAA000' + index, relativePath: 'a.fla', sourceVersion: '1' },
@@ -55,6 +56,10 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
   cards[1] = { ...cards[1]!, approved: true };
   expect(editCard(cards[0], { approved: true }).expected).toEqual({ approved: false });
   const invoke: Invoke = vi.fn(async op => {
+    if (op.kind === 'agent-access') {
+      agentAccess = { ...op.scope, inherited: false };
+      return { kind: 'shelf' as const, items: [], next: null, agentAccess };
+    }
     if (op.kind === 'agent-preview') {
       agentPreview = op.allowed ? 'allowed' : 'blocked';
       return { kind: 'shelf' as const, items: [], next: null, agentPreview };
@@ -69,7 +74,7 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
       const row = cards.findIndex(card => card.id === edit.id);
       cards[row] = { ...cards[row]!, ...edit.change };
     }
-    return { kind: 'shelf' as const, items: [...cards], next: null, agentPreview, filters: [...filters] };
+    return { kind: 'shelf' as const, items: [...cards], next: null, agentAccess, agentPreview, filters: [...filters] };
   });
   function Host() {
     const [query, onQuery] = useState('侠');
@@ -86,6 +91,13 @@ it('saves a live search, adds tags without replacing earlier labels, and undoes 
     expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('助手推荐');
     expect(el.querySelector('.arsenal-shelf-list')?.textContent).toContain('认可人未知');
     expect(el.querySelector('[aria-label="认可候选"]')?.getAttribute('aria-pressed')).toBe('false');
+    await click('助手权限');
+    const limit = el.querySelector<HTMLSelectElement>('[aria-label=助手操作上限]')!;
+    await act(async () => { limit.value = '1'; limit.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(el.querySelector('[aria-label=入镜工程]')).toBeNull();
+    await act(async () => limit.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(invoke).toHaveBeenCalledWith({ kind: 'agent-access', scope: { level: 1 } });
+    expect(el.querySelector('[aria-label=助手权限]')?.getAttribute('title')).toContain('仅查找');
     await click('关闭此目录的助手预览');
     expect(invoke).toHaveBeenCalledWith({ kind: 'agent-preview', allowed: false });
     await click('刷新选集');

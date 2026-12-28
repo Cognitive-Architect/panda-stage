@@ -1117,9 +1117,25 @@ export async function startDesktopAutomation(options: {
     }
   }
 
+  function mayAdopt(command: AssetImportCommand | { inspectionSessionId: string; session: { projectId: string } }) {
+    const { projectId } = command.session;
+    if ('inspectionSessionId' in command) {
+      const source = options.flaInspection?.sourceForSession(command.inspectionSessionId);
+      return !source || libraryShelf.canOperate(source, 4, projectId);
+    }
+    if (!command.paths.every(file => libraryShelf.canOperate(file, 4, projectId))) return false;
+    if (!command.imageSequence) return true;
+    const directories = new Set(command.imageSequence.frames.map(frame => path.dirname(frame.relativePath)));
+    return [...directories].every(directory => libraryShelf.canOperate(path.resolve(command.paths[0]!, directory), 4, projectId));
+  }
+
   function importProductionMedia(target: BrowserWindow, command: AssetImportCommand |
     Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.raster.import' }>, root: string, job: ProductionReceipt,
     onComplete: (result: DesktopAutomationResult) => void, unit: ProductionScriptUnit) {
+    if (!mayAdopt(command)) {
+      onComplete(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L4'));
+      return;
+    }
     const requestId = randomUUID();
     job.write = { kind: command.name, requestId, senderId: target.webContents.id, revision: command.expectedRevision,
       unit: productionReceiptSpec(unit), projectRoot: root,
@@ -1879,6 +1895,11 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      const trial = /^fla\.inspect\.(?:parts|sequence|video)(?:\.|$)/u.test(command.name);
+      if (inspectSource && trial && !libraryShelf.canOperate(inspectSource, 3)) {
+        reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L3'));
+        return;
+      }
       if (inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) {
         reply(previewDisabled());
         return;
@@ -1944,6 +1965,12 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'library.shelf') {
         const jobs = options.flaInspection;
         const { action } = command;
+        if ((action.type === 'relocate' || action.type === 'backup' || action.type === 'restore') && action.apply &&
+            (!libraryShelf.canOperate(command.root, 5, undefined, true) ||
+              (action.type === 'relocate' && !libraryShelf.canOperate(action.destination, 5, undefined, true)))) {
+          reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L5'));
+          return;
+        }
         if ((action.type === 'relocate' || action.type === 'backup') && action.apply &&
             !libraryShelf.mayTransferCovers(command.root)) {
           reply(previewDisabled());
@@ -3269,6 +3296,20 @@ export async function startDesktopAutomation(options: {
                 await savedProductionProject(root, command.session.projectId), command.expectedRevision,
                 reviewId => directorReviews.get(command.session.projectId, root, reviewId)) : undefined));
         return;
+      }
+      if ((command.name === 'asset.import' || command.name === 'fla.raster.import' || command.name === 'fla.sound.import') &&
+          !mayAdopt(command)) {
+        reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L4'));
+        return;
+      }
+      if (command.name === 'fla.snapshot.import' || command.name === 'fla.video.import' || command.name === 'fla.sequence.import' ||
+          command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'character.autorig.import.psd') {
+        const source = command.name === 'character.autorig.import.psd' ? command.sourcePath
+          : options.flaInspection?.sourceForJob(command.jobId);
+        if (source && !libraryShelf.canOperate(source, 4, command.session.projectId)) {
+          reply(failure('UNAVAILABLE', 'AGENT_ACCESS_REQUIRED_L4'));
+          return;
+        }
       }
       if (command.name === 'asset.import' && !options.importAssets) {
         reply(failure('UNAVAILABLE', 'Asset import is unavailable in this session.'));
@@ -5989,6 +6030,7 @@ export async function startDesktopAutomation(options: {
     const command = request.fileCommand;
     delete request.fileCommand; // Consume before work begins, even if it fails.
     if (command.name === 'asset.import' && options.importAssets) {
+      if (!mayAdopt(command)) throw Error('AGENT_ACCESS_REQUIRED_L4');
       return AssetImportResponseSchema.parse(await options.importAssets(projectRoot, command));
     }
     if (command.name === 'resource.source' && options.selectResourceSource) {
