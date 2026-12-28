@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { genesisVisualNames, genesisVisualUsage, planGenesisVisual } from '../../domain/services/GenesisVisualService';
 import { resolveSkinColorReference, resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
+import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
+import { createRepairBudgetStore, RepairRequestIdentityConflict } from '../ipc/desktop-automation-repair-budget';
 import { applyExpressionTone, resolveExpressionTone } from '../../domain/services/ExpressionToneService';
 import { recolorSkinPixels, shadeExpressionPixels } from './skin-recolor-raster';
 import { externalPropReview, localPropCropSource, LOCAL_PROP_PIXEL_LIMIT } from '../../domain/services/LocalPropService';
@@ -22,6 +24,7 @@ import type { ProjectService } from './ProjectService';
 
 type Options = {
   projects: ProjectService;
+  userData?: string;
   importer: AssetImportService;
   getSnapshot(root: string): AssetImportRevisionSnapshot | null;
   getSavedProject(root: string): Project | null;
@@ -50,9 +53,84 @@ async function reusableTone(request: GenesisVisualPlanRequest, source: ImageAsse
 export class GenesisVisualService {
   private readonly plans = new Map<string, Planned>();
   private settling: string | null = null;
-  constructor(private readonly options: Options) {}
+  private readonly trialBudget;
+  constructor(private readonly options: Options) {
+    this.trialBudget = options.userData ? createRepairBudgetStore(options.userData) : undefined;
+  }
+
+  private assertTrialRights(project: Project, edit: Extract<GenesisVisualPlanRequest['edit'], {kind: 'skin-recolor'}>) {
+    const scope = resolveSkinRecolorSources(project, edit);
+    for (const { operation } of scope.rows) {
+      if (operation.kind !== 'replace') throw new Error('额度试装仅支持已登记的本地同槽补件。');
+      if (readImageSourceEvidence(project, operation.assetId, 'project-use').status !== 'allowed')
+        throw new Error('请先登记该补件当前版本的工程使用许可。');
+    }
+  }
+
+  private exactTrialScope(request: GenesisVisualPlanRequest) {
+    const active = this.options.getSnapshot(request.projectRoot);
+    if (!active || active.openInstanceId !== request.openInstanceId || active.revision !== request.baseRevision ||
+      stableReceiptJson(active.project) !== stableReceiptJson(request.project)) throw new Error('工程范围尚未同步，请重新核对。');
+    return active.project;
+  }
+
+  private async planLocalTrial(request: GenesisVisualPlanRequest, edit: Extract<GenesisVisualPlanRequest['edit'], {kind: 'skin-recolor'}>) : Promise<GenesisVisualPlanResponse> {
+    const store = this.trialBudget;
+    if (!store) return { ok: false, message: '本地试装额度记录不可用。' };
+    try {
+      this.assertTrialRights(this.exactTrialScope(request), edit);
+      const directory = await store.locateSkinTrial({ root: request.projectRoot, projectId: request.project.id,
+        shotId: edit.shotId, layerId: edit.layerId, batchId: edit.localTrialBatch! });
+      const canonicalEdit = { ...edit, parts: [...edit.parts].sort((a,b)=>a.partId.localeCompare(b.partId)),
+        applyTo: edit.applyTo && [...edit.applyTo].sort((a,b)=>(a.shotId+a.layerId).localeCompare(b.shotId+b.layerId)) };
+      const requestFingerprint = createHash('sha256').update(stableReceiptJson({ project: request.project, edit: canonicalEdit })).digest('hex');
+      // Bind a logical trial to the batch + exact edit; the durable store must
+      // reject a changed project fingerprint rather than admit it as new work.
+      const attemptHash = createHash('sha256').update(stableReceiptJson(canonicalEdit)).digest('hex');
+      const attemptId = attemptHash.slice(0,8)+'-'+attemptHash.slice(8,12)+'-4'+attemptHash.slice(13,16)+'-8'+attemptHash.slice(17,20)+'-'+attemptHash.slice(20,32);
+      const identity = { attemptId, requestFingerprint };
+      const receipt = async () => { const { consumed, known } = await store.read(directory); return { limit: 3 as const, consumed, known }; };
+      const retained = async () : Promise<GenesisVisualPlanResponse | undefined> => {
+        let existing: Awaited<ReturnType<typeof store.lookup>>;
+        try { existing = await store.lookup(directory, identity); }
+        catch (error) {
+          if (!(error instanceof RepairRequestIdentityConflict)) throw error;
+          return { ok: false, message: '该次试装对应的工程版本已变化，旧额度仍保留，未再次执行；请明确选择新的候选。', localTrialBudget: await receipt(), localTrialVersionConflict: true };
+        }
+        if (!existing) return undefined;
+        const live = existing.candidateId && this.plans.get(existing.candidateId);
+        // A counted but unavailable candidate is never silently rebuilt.
+        if (!live || live.request.openInstanceId !== request.openInstanceId || live.request.baseRevision !== request.baseRevision) return { ok: false, message: '该次试装已计数，候选不可恢复；未再次执行。', localTrialBudget: await receipt() };
+        this.assertTrialRights(this.exactTrialScope(request), edit);
+        for (const row of live.skinImages ?? []) await this.assertAvailable(request.projectRoot, row);
+        this.exactTrialScope(request);
+        return { ...live.result, localTrialBudget: await receipt() };
+      };
+      const old = await retained();
+      if (old) return old;
+      const reservation = await store.reserve(directory, 3, identity);
+      if (!reservation) return await retained() ?? { ok: false, message: '该组本地试装额度已用尽，其他操作不受影响。', localTrialBudget: await receipt() };
+      const result = await this.planUnbudgeted(request);
+      if (result.ok) {
+        try { this.assertTrialRights(this.exactTrialScope(request), edit); }
+        catch (error) { this.plans.delete(result.token); await store.settle(directory, reservation, { outcome: 'no-candidate' }); throw error; }
+      }
+      try {
+        await store.settle(directory, reservation, result.ok ? { outcome: 'candidate', candidateId: result.token } : { outcome: 'no-candidate' });
+      } catch (error) { if (result.ok) this.plans.delete(result.token); throw error; }
+      return { ...result, localTrialBudget: await receipt() };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : '本地试装失败。' };
+    }
+  }
 
   async plan(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse> {
+    const { edit } = request;
+    if (edit.kind === 'skin-recolor' && edit.localTrialBatch) return this.planLocalTrial(request, edit);
+    return this.planUnbudgeted(request);
+  }
+
+  private async planUnbudgeted(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse> {
     const { edit } = request;
     if (!this.sessionMatches(request)) return { ok: false, message: '工程已切换，请重新预演。' };
     try {
@@ -371,6 +449,7 @@ export class GenesisVisualService {
                   return applyExpressionTone(base, scope, images).project;
                 }
                 if (captured.edit.kind === 'skin-recolor') {
+                  if (captured.edit.localTrialBatch) this.assertTrialRights(base, captured.edit);
                   const scope = resolveSkinRecolorSources(base, captured.edit);
                   // A replacement preserves the recorded slot/size but does not read the old pixels.
                   // Recoloring still requires its exact original; replacement bytes are checked below.

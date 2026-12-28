@@ -92,7 +92,7 @@ import { AnimationSourceRangeSchema } from '../domain/models/animationSourceRang
 import { ManualCameraPoseSchema, ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
 import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
-import { GenesisVisualEditSchema } from './genesis-visual-api';
+import { GenesisVisualEditSchema, LocalTrialBudget } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
@@ -2518,7 +2518,7 @@ export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ok: z.literal(false), code: z.enum([
     'INVALID_REQUEST', 'UNAUTHORIZED', 'UNAVAILABLE', 'TIMEOUT', 'NO_PROJECT', 'STALE_SESSION', 'NOT_FOUND', 'REVISION_CONFLICT', 'PAUSED', 'UNSAVED_CHANGES', 'COMMAND_FAILED', 'BUDGET_EXHAUSTED',
-  ]), message: z.string(), recovery: ProjectResourceImportRecoverySchema.extend({
+  ]), message: z.string(), localTrialBudget: LocalTrialBudget.optional(), recovery: ProjectResourceImportRecoverySchema.extend({
     residualPaths: z.union([ProjectResourceImportRecoverySchema.shape.residualPaths, AssetImportErrorSchema.shape.residualPaths]),
   }).optional(), outcomeUnknown: z.boolean().optional(),
   screeningAdmission: z.strictObject({ jobId: z.uuid(), status: z.literal('not-admitted') }).optional(),

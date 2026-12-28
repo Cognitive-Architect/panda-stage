@@ -6,6 +6,9 @@ import { RepairCurveFingerprintSchema, RepairDirectorStopSchema, type RepairDire
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const Slot = z.strictObject({ attemptId: z.uuid(), requestFingerprint: z.string().regex(/^[0-9a-f]{64}$/u).optional() });
+export class RepairRequestIdentityConflict extends Error {
+  constructor() { super('Repair request identity was already used for different input.'); }
+}
 type RequestIdentity = { attemptId: string; requestFingerprint: string };
 const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopped']),
   candidateId: z.uuid().optional(),
@@ -63,7 +66,7 @@ export function createRepairBudgetStore(userData: string) {
   async function lookup(directory: string, request: RequestIdentity) {
     const claim = await readBoundedJsonFile(path.join(directory, request.attemptId.toLowerCase() + '.request'), 512, Slot, 'Local repair request');
     if (!claim) return null;
-    if (claim.requestFingerprint !== request.requestFingerprint) throw new Error('Repair request identity was already used for different input.');
+    if (claim.requestFingerprint !== request.requestFingerprint) throw new RepairRequestIdentityConflict();
     for (const index of [1, 2, 3]) {
       const item = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local repair reservation');
       if (item?.attemptId !== claim.attemptId) continue;
@@ -92,7 +95,15 @@ export function createRepairBudgetStore(userData: string) {
     await writeDurableJsonFile(value, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
       maxBytes: 512, label: 'Local repair accounting', replaceExisting: false });
   }
-  return { locate, read: (directory: string) => serialized(directory, () => readCurrent(directory)),
+  // Same durable accounting, distinct native skin comparison scope. Never
+  // borrow motion-marker claims for an unrelated visual trial.
+  const locateSkinTrial = async (key: { root: string; projectId: string; shotId: string; layerId: string; batchId: string }) => {
+    const actual = await realpath(key.root);
+    const root = process.platform === 'win32' ? actual.toLowerCase() : actual;
+    return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-skin-trial',
+      hash([key.shotId.toLowerCase(), key.layerId.toLowerCase(), key.batchId.toLowerCase()]));
+  };
+  return { locate, locateSkinTrial, read: (directory: string) => serialized(directory, () => readCurrent(directory)),
     lookup: (directory: string, request: RequestIdentity) => serialized(directory, () => lookup(directory, request)),
     reserve(directory: string, limit: number, request?: RequestIdentity) {
       return serialized(directory, async () => {

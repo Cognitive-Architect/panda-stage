@@ -20,6 +20,7 @@ export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
     expressionIds: z.array(z.uuid()).min(1).optional(), alsoCharacterIds: z.array(z.uuid()).optional() }),
   z.strictObject({ kind: z.literal('skin-recolor'), ...Scope, layerId: z.uuid(),
     sourceSkinId: z.uuid().nullable(), skinName: z.string().trim().min(1).max(200),
+    localTrialBatch: z.uuid().optional(),
     applyTo: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid() })).min(1).max(64).optional(),
     parts: z.array(z.strictObject({ partId: z.uuid(), sourceAssetId: z.uuid(), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
       operation: z.discriminatedUnion('kind', [
@@ -69,11 +70,12 @@ export const PropExternalReviewSchema = z.strictObject({
 });
 export type PropExternalReview = z.infer<typeof PropExternalReviewSchema>;
 const Session = AssetImportProjectRequestSchema.extend({ openInstanceId: z.number().int().positive() });
+export const LocalTrialBudget = z.strictObject({ limit: z.literal(3), consumed: z.int().min(0).max(3), known: z.int().min(0).max(3) });
 const Failure = z.strictObject({ ok: z.literal(false), message: z.string(), uncertain: z.boolean().optional() });
 export const GenesisVisualPlanRequestSchema = Session.extend({ edit: GenesisVisualEditSchema }).strict();
 export const GenesisVisualCommitRequestSchema = Session.extend({ token: z.uuid(), checkOnly: z.boolean().optional() }).strict();
-export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
-  ok: z.literal(true), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, skinId: z.uuid().optional(), note: z.string().optional(), externalReview: PropExternalReviewSchema.optional(),
+export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failure.extend({ localTrialBudget: LocalTrialBudget.optional(), localTrialVersionConflict: z.literal(true).optional() }), z.strictObject({
+  ok: z.literal(true), localTrialBudget: LocalTrialBudget.optional(), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, skinId: z.uuid().optional(), note: z.string().optional(), externalReview: PropExternalReviewSchema.optional(),
 })]);
 export const GenesisVisualCommitResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
   ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(),

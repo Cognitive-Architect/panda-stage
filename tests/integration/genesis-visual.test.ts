@@ -4,7 +4,7 @@ import { decodePngBufferToRgba, encodeRgbaToPngBuffer } from '../../src/main/ser
 import { bindEffectCue } from '../../src/domain/services/EffectCueService';
 import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { executeGenesisVisualCommand } from '../../src/renderer/shell/desktopAutomationVisual';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, DesktopAutomationResultSchema } from '../../src/shared/desktop-automation-api';
 import { createHash, randomUUID } from 'node:crypto';
 import { applyPresetEvents, CharacterMotionService, createPresetEvents, ProjectSchema, CharacterService } from '../../src/domain';
 import { commitGenesisActor } from '../../src/main/services/GenesisActorCreation';
@@ -66,7 +66,7 @@ async function workspace() {
   await track();
   const getSnapshot = () => autosave.getProjectSnapshot(root);
   const importer = new AssetImportService({ projectService: projects, getCurrentProjectSnapshot: getSnapshot });
-  const options: ConstructorParameters<typeof GenesisVisualService>[0] = { projects, importer, getSnapshot, getSavedProject: () => autosave.getSavedProjectForRoot(root),
+  const options: ConstructorParameters<typeof GenesisVisualService>[0] = { projects, importer, getSnapshot, userData: directory, getSavedProject: () => autosave.getSavedProjectForRoot(root),
     settleRecoveredSave: (r, saved, revision, openInstanceId) => autosave.settleRecoveredFormalSave(r, saved, revision, openInstanceId) };
   const visual = new GenesisVisualService(options);
   const completion = new GenesisCompletionService(options);
@@ -86,7 +86,7 @@ async function workspace() {
   const createRole = () => controller.start({ name: '移动角色', template: 'rig', color: 'jade', placeholder: true }, sync,
     request => commitGenesisActor(request, importer, projects, options.getSnapshot, options.getSavedProject, options.settleRecoveredSave),
     () => true);
-  return { directory, root, projects, editor, autosave, visual, completion, controller, shotId, capture, sync, plan, commit, createRole };
+  return { directory, root, projects, editor, autosave, options, visual, completion, controller, shotId, capture, sync, plan, commit, createRole };
 }
 
 async function toneWorkspace() {
@@ -1066,4 +1066,93 @@ it('uses an exact registered other sequence frame as an independent gap patch wi
   expect(editor.undo()).toBe(true);
   expect(capture().project.shots[0]!.layers.some(row=>row.id===adopted.visualLayerId)).toBe(false);
   expect(editor.redo()).toBe(true);
+});
+
+it('B50 accounts exact authorized local trials, pauses at three, and adopts only the combined selection with one undo', async () => {
+  const { root, editor, visual, options, projects, controller, shotId, capture, sync, createRole } = await workspace();
+  await createRole();
+  const actor = capture().project.characters.find(row=>row.mode==='adaptive-parts')!;
+  const body = new LayerService().createFromAdaptiveCharacter(capture().project, shotId, actor.id, {x:420,y:460});
+  const { skinRecolorParts } = await import('../../src/domain/services/CharacterSkinRecolorService');
+  const slots = skinRecolorParts(body.project, shotId, body.layer.id, null);
+  expect(slots.length).toBeGreaterThanOrEqual(2);
+  const hand = slots.find(row=>row.part.displayName==='右手');
+  const sleeve = slots.find(row=>row.part.displayName==='右上臂');
+  expect(hand).toBeDefined(); expect(sleeve).toBeDefined();
+  let authored = body.project;
+  const rows = [];
+  for (const [index,slot] of [hand!,sleeve!].entries()) {
+    const { width,height } = slot.asset, id = randomUUID(), relativePath = 'assets/'+id+'.png';
+    const pixels = new Uint8ClampedArray(width*height*4);
+    for (let i=0;i<pixels.length;i+=4) pixels.set([80+index,100,200,255],i);
+    const bytes = encodeRgbaToPngBuffer({width,height,data:pixels});
+    const sha256=createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(root,relativePath),bytes);
+    authored = {...authored,assets:[...authored.assets,{id,relativePath,sha256,width,height,kind:'image',name:'试装补件'+index,mimeType:'image/png',usage:'character',keywords:[]}]};
+    authored = recordPartSourceEvidence(authored,id,sha256,{use:'project-use',decision:'allowed',basis:'测试自制素材'});
+    rows.push({partId:slot.part.partId,sourceAssetId:slot.asset.id,sourceSha256:slot.asset.sha256!,operation:{kind:'replace' as const,assetId:id,sha256}});
+  }
+  editor.updateProject(ProjectSchema.parse(authored),'登记两件本地补件');
+  await sync();
+  const before=capture().project, saved=await readFile(path.join(root,'project.json'));
+  const edit: Extract<GenesisVisualEdit,{kind:'skin-recolor'}> = {kind:'skin-recolor',shotId,layerId:body.layer.id,sourceSkinId:null,skinName:'甲',localTrialBatch:randomUUID(),parts:[rows[0]!]};
+  const plan = (next: typeof edit) => visual.plan({...capture(),edit:next});
+  expect(await plan({...edit,parts:[{...rows[0]!,operation:{kind:'replace',assetId:hand!.asset.id,sha256:hand!.asset.sha256!}}]}))
+    .toMatchObject({ok:false,message:expect.stringContaining('工程使用许可')});
+  const a=await plan(edit);
+  expect(a).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
+  expect(await plan(edit)).toEqual(a);
+  const b=await plan({...edit,skinName:'乙',parts:[rows[1]!]});
+  expect(b).toMatchObject({ok:true,localTrialBudget:{consumed:2,known:2}});
+  const final=await plan({...edit,skinName:'合并',parts:rows});
+  expect(final).toMatchObject({ok:true,localTrialBudget:{consumed:3,known:3}});
+  expect(await plan({...edit,skinName:'超额'})).toMatchObject({ok:false,localTrialBudget:{consumed:3,known:3}});
+  editorProjectStore.open(root,before);
+  try {
+    const sessionId=randomUUID();
+    const reply=await executeGenesisVisualCommand(DesktopAutomationRendererRequestSchema.parse({
+      appVersion:'test',requestId:randomUUID(),sessionId,deadlineMs:Date.now()+5000,
+      command:{name:'visual.plan',session:{sessionId,projectId:before.id,instanceId:editorProjectStore.getProjectInstanceId()},
+        edit:{...edit,skinName:'Agent 超额'}},
+    }),{planVisual:(request:GenesisVisualPlanRequest)=>visual.plan({...capture(),edit:request.edit}),
+      commitVisual:()=>{throw Error('plan cannot commit');}} as never,()=>true);
+    expect(DesktopAutomationResultSchema.parse(reply)).toMatchObject({ok:false,localTrialBudget:{limit:3,consumed:3,known:3}});
+  } finally {editorProjectStore.clear();}
+
+  expect(await plan(edit)).toMatchObject({ok:true,localTrialBudget:{consumed:3,known:3}});
+  expect(await plan({...edit,skinName:'合并',parts:[...rows].reverse()})).toEqual(final);
+  expect(await new GenesisVisualService(options).plan({...capture(),edit}))
+    .toMatchObject({ok:false,message:expect.stringContaining('未再次执行'),localTrialBudget:{consumed:3,known:3}});
+  expect(await visual.plan({...capture(),edit:{...edit,localTrialBatch:undefined,skinName:'普通试装'}})).toMatchObject({ok:true});
+  expect(capture().project).toEqual(before);
+  expect(await readFile(path.join(root,'project.json'))).toEqual(saved);
+  if (!final.ok || !a.ok || !b.ok) throw new Error('missing candidate');
+  const result=await controller.startVisual({...capture(),token:final.token},sync,next=>visual.commit(next));
+  expect(result.ok).toBe(true);
+  const reopened=(await projects.open(root)).project;
+  const adopted=reopened.characters.find(row=>row.id===actor.id);
+  if (adopted?.mode!=='adaptive-parts') throw new Error('missing actor');
+  expect(adopted.skins?.some(row=>row.id===a.skinId || row.id===b.skinId)).toBe(false);
+  expect(adopted.skins?.find(row=>row.id===final.skinId)?.partImages).toMatchObject({
+    [rows[0]!.partId]:{assetId:rows[0]!.operation.assetId},[rows[1]!.partId]:{assetId:rows[1]!.operation.assetId},
+  });
+  expect(reopened.shots).toEqual(before.shots);
+  expect(reopened.assets).toEqual(before.assets);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(before);
+
+  // Another related comparison has two already admitted identities. An unrelated
+  // shot edit changes the exact snapshot but not the logical trial identities.
+  await sync();
+  const retryBatch=randomUUID(), retryA={...edit,localTrialBatch:retryBatch};
+  const retryB={...retryA,skinName:'乙',parts:[rows[1]!]};
+  expect(await plan(retryA)).toMatchObject({ok:true,localTrialBudget:{consumed:1,known:1}});
+  expect(await plan(retryB)).toMatchObject({ok:true,localTrialBudget:{consumed:2,known:2}});
+  editor.editProject(project=>({...project,shots:project.shots.map(shot=>({...shot,name:'无关镜头改名'}))}));
+  await sync();
+  expect(await plan(retryB)).toMatchObject({ok:false,localTrialVersionConflict:true,localTrialBudget:{consumed:2,known:2}});
+  expect(await plan(retryA)).toMatchObject({ok:false,localTrialVersionConflict:true,localTrialBudget:{consumed:2,known:2}});
+  expect(await new GenesisVisualService(options).plan({...capture(),edit:retryB}))
+    .toMatchObject({ok:false,localTrialVersionConflict:true,localTrialBudget:{consumed:2,known:2}});
+  expect(await plan({...retryA,skinName:'明确新组合',parts:rows})).toMatchObject({ok:true,localTrialBudget:{consumed:3,known:3}});
 });

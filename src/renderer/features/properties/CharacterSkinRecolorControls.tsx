@@ -2,15 +2,39 @@ import { useContext, useEffect, useRef, useState } from 'react';
 import type { Project, Shot, Layer, ImageAsset } from '../../../domain';
 import type { ActionReferenceRegion } from '../../../domain/models/actionReference';
 import { canApplyRecoloredSkin, previewRecoloredSkin, skinRecolorParts, type SkinRecolorEdit } from '../../../domain/services/CharacterSkinRecolorService';
-import type { GenesisVisualCommitRequest } from '../../../shared/genesis-visual-api';
+import { GenesisVisualEditSchema, LocalTrialBudget, type GenesisVisualCommitRequest } from '../../../shared/genesis-visual-api';
+import { z } from 'zod';
 import { AssetReferenceRegionPicker } from '../assets/AssetVideoReference';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 
-export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabled}: {
-  project: Project; shot: Shot; layer: Layer; sourceSkinId: string | null; timeMs: number; disabled: boolean;
-}) {
+type SkinPlan = {request:GenesisVisualCommitRequest; project:Project; skinId:string; note?:string};
+type Trial = { plan: SkinPlan; edit: SkinRecolorEdit };
+const TrialRecord = z.strictObject({ batch: z.uuid(), budget: LocalTrialBudget.optional(),
+  edits: z.array(GenesisVisualEditSchema).max(3), pending: z.boolean(), pendingEdit: GenesisVisualEditSchema.optional() });
+type TrialRecord = z.infer<typeof TrialRecord>;
+const trialStorageKey = (scope: string) => 'panda-stage:local-skin-trial:'+scope;
+function readTrialRecord(scope: string): TrialRecord | 'unavailable' | undefined {
+  try {
+    const raw=window.localStorage.getItem(trialStorageKey(scope));
+    if(raw===null)return undefined;
+    return TrialRecord.parse(JSON.parse(raw));
+  } catch {return 'unavailable';}
+}
+
+type Props={project: Project; shot: Shot; layer: Layer; sourceSkinId: string | null; timeMs: number; disabled: boolean};
+
+export function CharacterSkinRecolorControls(props: Props) {
+  const snapshot=editorProjectStore.getSnapshot();
+  const {project,shot,layer,sourceSkinId}=props;
+  // Scope the persisted pointer to the exact project location and source
+  // occurrence, never to the transient React mount or editor instance.
+  const scope=JSON.stringify([snapshot?.projectRoot,project.id,shot.id,layer.id,sourceSkinId]);
+  return <SkinRecolorControls key={scope} {...props} trialScope={scope}/>;
+}
+
+function SkinRecolorControls({project, shot, layer, sourceSkinId, timeMs, disabled,trialScope}: Props & {trialScope:string}) {
   const actions = useContext(GenesisScriptContext);
   const [open,setOpen]=useState(false);
   const [partId,setPartId]=useState('');
@@ -28,12 +52,23 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
   const [edits,setEdits]=useState<SkinRecolorEdit['parts']>([]);
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState('');
-  const [plan,setPlan]=useState<{request:GenesisVisualCommitRequest; project:Project; skinId:string; note?:string}>();
+  const [plan,setPlan]=useState<SkinPlan>();
+  const [record,setRecord]=useState(()=>readTrialRecord(trialScope));
+  const [trials,setTrials]=useState<Trial[]>([]);
+  const batch=record && record!=='unavailable' ? record.batch : undefined;
+  const trialBudget=record && record!=='unavailable' ? record.budget : undefined;
+  function saveRecord(next: TrialRecord) {
+    // Never dispatch a new trial without a recoverable pointer.
+    window.localStorage.setItem(trialStorageKey(trialScope),JSON.stringify(next));
+    setRecord(next);
+  }
   const [samples,setSamples]=useState(() => [0,1,2].map(() => ({shotId:shot.id,layerId:layer.id,timeMs})));
   const serial=useRef(0);
   useEffect(()=>()=>{serial.current++;},[]);
   const snapshot=editorProjectStore.getSnapshot();
   const instance=editorProjectStore.getProjectInstanceId();
+  const liveTrials=trials.filter(row=>row.plan.request.project===project && row.plan.request.baseRevision===snapshot?.revision &&
+    row.plan.request.openInstanceId===instance);
   const current=plan?.request.project===project && plan.request.baseRevision===snapshot?.revision &&
     plan.request.openInstanceId===instance ? plan : undefined;
   let parts: ReturnType<typeof skinRecolorParts> = [];
@@ -54,17 +89,32 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
     const row={partId,sourceAssetId:selected.asset.id,sourceSha256:selected.asset.sha256,operation};
     setEdits(old=>[...old.filter(item=>item.partId!==partId),row]);
   };
-  async function prepare() {
+  async function prepare(previous?: SkinRecolorEdit) {
     if (!snapshot || instance===null || !actions?.planVisual) return;
     const n=++serial.current;
     const scope={project:snapshot.project,projectRoot:snapshot.projectRoot,baseRevision:snapshot.revision,openInstanceId:instance};
     setBusy(true);setPlan(undefined);setMessage('');
     try {
-      const result=await actions.planVisual({...scope,edit:{kind:'skin-recolor',shotId:shot.id,layerId:layer.id,sourceSkinId,skinName:name.trim(),parts:edits,...(applyTo.length ? { applyTo } : {})}});
+      const edit: SkinRecolorEdit=previous??{kind:'skin-recolor',shotId:shot.id,layerId:layer.id,sourceSkinId,skinName:name.trim(),parts:edits,...(batch ? {localTrialBatch:batch} : {}),...(applyTo.length ? { applyTo } : {})};
+      if(record && record!=='unavailable' && record.pending &&
+        JSON.stringify(record.pendingEdit)!==JSON.stringify(edit)) throw new Error('请先核对上次试装请求，或明确暂不恢复。');
+      if(record && record!=='unavailable' && edit.localTrialBatch)saveRecord({...record,pending:true,pendingEdit:edit});
+      const result=await actions.planVisual({...scope,edit});
       if (serial.current!==n || editorProjectStore.getSnapshot()!==snapshot || editorProjectStore.getProjectInstanceId()!==instance) return;
+      if (record && record!=='unavailable' && edit.localTrialBatch && result.localTrialBudget) {
+        const old=record.edits;
+        const next=result.ok && !old.some(row=>JSON.stringify(row)===JSON.stringify(edit)) ? [...old,edit].slice(-3) : old;
+        const stale = !result.ok && result.localTrialVersionConflict;
+        saveRecord({...record,budget:result.localTrialBudget,edits:next,pending:Boolean(stale),pendingEdit:stale?edit:undefined});
+      }
       if (!result.ok) {setMessage(result.message);return;}
       if (!result.skinId) throw new Error('缺少造型候选。');
-      setPlan({request:{...scope,token:result.token},project:result.project,skinId:result.skinId,note:result.note});
+      const next={request:{...scope,token:result.token},project:result.project,skinId:result.skinId,note:result.note};
+      setPlan(next);
+      if (batch) {
+        setEdits(edit.parts);setName(edit.skinName);setApplyTo(edit.applyTo??[]);
+        setTrials(old=>[...old.filter(row=>row.plan.skinId!==next.skinId),{plan:next,edit}]);
+      }
     } catch(error) {if(serial.current===n)setMessage(error instanceof Error?error.message:'改色预演失败。');}
     finally {if(serial.current===n)setBusy(false);}
   }
@@ -83,7 +133,7 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
       const result=await actions.commitVisual(current.request);
       if(serial.current!==n)return;
       if(!result.ok){setMessage(result.message);return;}
-      setPlan(undefined);setEdits([]);setApplyTo([]);setMessage(applyTo.length ? '新造型已应用到选定实例，其他实例不变。' : '新造型已保存。需要使用时，请在指定新镜头中选择该皮肤；旧镜不变。');
+      setPlan(undefined);setEdits([]);setApplyTo([]);setTrials([]);setMessage(applyTo.length ? '新造型已应用到选定实例，其他实例不变。' : '新造型已保存。需要使用时，请在指定新镜头中选择该皮肤；旧镜不变。');
     } catch(error) {if(serial.current===n)setMessage(error instanceof Error?error.message:'保存失败。');}
     finally{if(serial.current===n)setBusy(false);}
   }
@@ -144,7 +194,24 @@ export function CharacterSkinRecolorControls({project, shot, layer, sourceSkinId
             }} />{row.shot.name} · {row.layer.name}</label>;
         })}
       </details>
-      <Button disabled={disabled || busy || !name.trim() || !edits.length} onClick={()=>void prepare()}>生成试装候选</Button>
+      {record==='unavailable' ? <p role="alert">本地试装组记录不可读，未开启新的额度。</p> : !batch ?
+        <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({batch:crypto.randomUUID(),budget:{limit:3,consumed:0,known:0},edits:[],pending:false});clearPlan();setTrials([]);}catch{setMessage('不能保存试装组，未启动试装。');}}}>开始本地三次试装</Button> : <>
+        <p>本组本地同槽补件试装：{trialBudget ? `最近回执 ${trialBudget.consumed}/3 次，已结算 ${trialBudget.known} 次` : '当前额度待核对'}{record?.pending?'；上次请求结果待核对':''}。不调用外部生成；已计数的同一候选不会重复执行。</p>
+        <Button variant="secondary" disabled={busy} onClick={()=>{clearPlan();setEdits([]);setApplyTo([]);}}>清空本次选择（保留同组额度）</Button>
+        <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({batch:crypto.randomUUID(),budget:{limit:3,consumed:0,known:0},edits:[],pending:false});clearPlan();setTrials([]);setEdits([]);setApplyTo([]);}catch{setMessage('不能保存新的试装组。');}}}>明确开始另一组本地三次试装</Button>
+        {record?.pending && <Button variant="secondary" disabled={busy} onClick={()=>{try{saveRecord({...record,pending:false,pendingEdit:undefined});}catch{setMessage('试装组记录不可写。');}}}>暂不恢复上次请求（保留同组额度）</Button>}
+        {record?.pendingEdit?.kind==='skin-recolor' && record.pendingEdit.localTrialBatch===batch && record.pendingEdit.shotId===shot.id && record.pendingEdit.layerId===layer.id && record.pendingEdit.sourceSkinId===sourceSkinId && <Button variant="secondary" disabled={busy} onClick={()=>{if(record.pendingEdit?.kind==='skin-recolor')void prepare(record.pendingEdit);}}>核对上次试装</Button>}
+        {record?.edits.flatMap((saved,index)=>saved.kind==='skin-recolor' && saved.localTrialBatch===batch && saved.shotId===shot.id && saved.layerId===layer.id && saved.sourceSkinId===sourceSkinId &&
+          !liveTrials.some(row=>JSON.stringify(row.edit)===JSON.stringify(saved)) ? [<Button key={index} variant="secondary" disabled={busy || record?.pending}
+          onClick={()=>void prepare(saved)}>恢复候选：{saved.skinName}</Button>] : [])}
+        {liveTrials.map(trial=><div key={trial.plan.skinId}>
+          <Button variant="secondary" disabled={busy} onClick={()=>{clearPlan();setEdits(trial.edit.parts);setApplyTo(trial.edit.applyTo??[]);setName(trial.edit.skinName);setPlan(trial.plan);}}>查看候选：{trial.edit.skinName}</Button>
+          {trial.edit.parts.map(row=><Button key={row.partId} variant="secondary" disabled={busy} onClick={()=>{clearPlan();setEdits(old=>[...old.filter(item=>item.partId!==row.partId),row]);}}>
+            取用 {parts.find(item=>item.part.partId===row.partId)?.part.displayName??row.partId}（{project.assets.find(asset=>row.operation.kind==='replace' && asset.id===row.operation.assetId)?.name??row.partId}）
+          </Button>)}
+        </div>)}
+      </>}
+      <Button disabled={disabled || busy || Boolean(record && record!=='unavailable' && record.pending) || !name.trim() || !edits.length || Boolean(batch && edits.some(row=>row.operation.kind!=='replace'))} onClick={()=>void prepare()}>生成试装候选</Button>
       {current && <>
         <p>{current.note} 同镜局部手修优先，不覆盖单姿势例外。</p>
         {samples.map((sample,index)=><fieldset key={index}>

@@ -997,7 +997,7 @@ async function initialize(): Promise<void> {
     }
   };
   const genesisScript = new GenesisScriptService(genesisOptions);
-  const genesisVisual = new GenesisVisualService(genesisOptions);
+  const genesisVisual = new GenesisVisualService({ ...genesisOptions, userData: app.getPath('userData') });
   const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     genesisScript, genesisVisual, genesisCompletion,
