@@ -146,7 +146,7 @@ it('retains an actor seen only after a visibility event at the actual first use'
   }
 });
 
-it('reports first positive-opacity use of skins and active actions only, and rechecks the retained time', async () => {
+it.each(['before-change', 'after-refresh'] as const)('reports first positive-opacity use, binds decisions to the displayed time, and rechecks retained time (%s)', async retainWhen => {
   const folder = await mkdtemp(path.join(tmpdir(), 'arsenal-closeout-timeline-'));
   try {
     const service = new ProjectService();
@@ -203,12 +203,16 @@ it('reports first positive-opacity use of skins and active actions only, and rec
     for (const id of [hiddenChar, actionHidden, hiddenSkin]) expect(parts.some(row => row.resourceId === id)).toBe(false);
     const actorPart = parts.find(row => row.resourceId === IDS.character)!, skinPart = parts.find(row => row.resourceId === skinB)!;
     const decision = { action: 'decide-closeout' as const, episodeId: 'e1', shotId: IDS.shot, recordedBy: '导演' };
-    const retained = await read({ ...decision, token: actorPart.token, decision: 'keep' });
+    const keep = { ...decision, token: actorPart.token, decision: 'keep' as const };
+    const retained = retainWhen === 'before-change' ? await read(keep) : undefined;
     const dismissed = await read({ ...decision, token: skinPart.token, decision: 'dismiss' });
     expect(dismissed).toMatchObject({ status: 'dismissed' });
-    expect((await suggestions()).some(row => row.resourceId === IDS.character || row.resourceId === skinB)).toBe(false);
-    const resourceRecordId = String(retained.resourceRecordId);
-    expect(await read({ action: 'locate-resource', resourceRecordId })).toMatchObject({ evidenceStatus: 'verified', sourceLocation: { timeMs: 1042 } });
+    expect((await suggestions()).some(row => row.resourceId === skinB)).toBe(false);
+    expect((await suggestions()).some(row => row.resourceId === IDS.character)).toBe(retainWhen === 'after-refresh');
+    if (retained) {
+      expect(await read({ action: 'locate-resource', resourceRecordId: String(retained.resourceRecordId) }))
+        .toMatchObject({ evidenceStatus: 'verified', sourceLocation: { timeMs: 1042 } });
+    }
     // Keep the same actor and artwork, but move the appearance after the
     // retained observation. The exact old time can no longer certify its use.
     const unlocked = editShotApproval(saved, IDS.shot, 'unlock');
@@ -216,7 +220,27 @@ it('reports first positive-opacity use of skins and active actions only, and rec
       { ...row, timelineEvents: row.timelineEvents.map(event => event.type === 'visibility' && event.layerId === visible.id && event.visible ?
         { ...event, startMs: 1250, endMs: 1250 } : event) }) });
     await service.save(root, editShotApproval(later, IDS.shot, 'finalize'));
-    expect(await read({ action: 'locate-resource', resourceRecordId })).toMatchObject({ evidenceStatus: 'stale' });
+    // The stale keep and dismiss decisions must both request a refresh,
+    // even though the actor definition and its identity have not changed.
+    expect(await send(keep)).toMatchObject({ ok: false });
+    expect(await send({ ...keep, decision: 'dismiss' })).toMatchObject({ ok: false });
+    const refreshed = await suggestions();
+    expect(refreshed.some(row => row.resourceId === skinB)).toBe(false); // Prior manual rejection stays deduplicated.
+    if (retained) {
+      expect(refreshed.some(row => row.resourceId === IDS.character)).toBe(false);
+      expect(await read({ action: 'locate-resource', resourceRecordId: String(retained.resourceRecordId) }))
+        .toMatchObject({ evidenceStatus: 'stale' });
+    } else {
+      const current = refreshed.find(row => row.resourceId === IDS.character)!;
+      expect(current.timeMs).toBe(1250);
+      expect(current.token).not.toBe(actorPart.token);
+      const refreshedKeep = { ...keep, shotId: current.shotId, token: current.token };
+      const kept = await read(refreshedKeep);
+      expect(kept).toMatchObject({ status: 'retained' });
+      expect(await read(refreshedKeep)).toMatchObject({ status: 'retained', resourceRecordId: kept.resourceRecordId });
+      expect(await read({ action: 'locate-resource', resourceRecordId: String(kept.resourceRecordId) }))
+        .toMatchObject({ evidenceStatus: 'verified', sourceLocation: { timeMs: 1250 } });
+    }
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
 

@@ -1558,6 +1558,12 @@ export function createDesktopAutomationSeries(options: {
       });
       const componentScan = newCloseoutScan();
       const components = componentRows(saved.project, componentScan);
+      // Durable retain/dismiss identity deliberately deduplicates by resource
+      // definition. The decision token additionally binds the displayed use
+      // and finalized Shot, so a stale suggestion cannot adopt a new use.
+      const decisionToken = (row: { kind: Resource['kind']; token: string; shotId: string; timeMs: number }) =>
+        row.kind === 'whole-shot' ? row.token :
+          fingerprint([row.token, row.shotId, row.timeMs, rows.find(shot => shot.shotId === row.shotId)?.token]);
       const editorMatchesSaved = () => {
         if (!workbench) return true;
         const live = matchedEditor(workbench);
@@ -1584,14 +1590,14 @@ export function createDesktopAutomationSeries(options: {
         const componentCandidates = components.filter(row => row.status === 'suggested');
         return ok({ scope: 'saved-finalized-shot-inputs', suggestions: candidates.slice(0, 8), omitted: Math.max(0, candidates.length - 8),
           componentScan: componentScan.partial ? 'partial' : 'complete',
-          componentSuggestions: componentCandidates.slice(0, 12), componentOmitted: Math.max(0, componentCandidates.length - 12),
+          componentSuggestions: componentCandidates.slice(0, 12).map(row => ({ ...row, token: decisionToken(row) })), componentOmitted: Math.max(0, componentCandidates.length - 12),
           componentRetained: components.filter(row => row.status === 'retained').length,
           componentDismissed: components.filter(row => row.status === 'dismissed').length,
           componentOtherVersion: components.filter(row => row.status === 'existing-other-version').length,
           retained: rows.filter(row => row.status === 'retained').length, dismissed: rows.filter(row => row.status === 'dismissed').length,
           otherVersion: rows.filter(row => row.status === 'existing-other-version').length });
       }
-      const row = [...rows, ...components].find(row => row.shotId === command.shotId && row.token === command.token);
+      const row = [...rows, ...components].find(row => row.shotId === command.shotId && decisionToken(row) === command.token);
       if (!row || !await stillCurrent()) return reject('收工建议来源已变化，请重新检查。');
       if (row.status !== 'suggested') return ok({ status: row.status, affectsSavedProjects: false, resourceRecordId: row.resourceRecordId });
       if (command.decision === 'dismiss') {
