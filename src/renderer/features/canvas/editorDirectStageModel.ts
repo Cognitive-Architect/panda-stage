@@ -47,12 +47,15 @@ export type EditorDirectStagePlan =
 
 type ReadyPlan = Extract<EditorDirectStagePlan, { supported: true }>;
 
-// Only the timeline clock is omitted. The direct painter uses already evaluated
-// poses, in drawing order. Do not serialize dense deformation meshes per tick.
+// The painter consumes evaluated poses and mouth images in drawing order.
+// Keep clocks, source tracks and dense deformation meshes out of the comparison.
 export function editorPlaybackFrame(plan: ReadyPlan, options: DirectPaintFrameOptions) {
   const { shotId, width, height, layers } = plan.model;
   if (layers.some(layer => layer.pinWarp || layer.parts.some(part => part.bitmapSkin))) return;
-  return { drawing: JSON.stringify([shotId, width, height, layers, options]), images: plan.borrowedImages };
+  const poses = layers.map(layer => layer.layeredCharacterAction || layer.talkingAnimationElapsedMs !== undefined
+    ? { ...layer, layeredCharacterAction: undefined, talkingAnimationElapsedMs: undefined }
+    : layer);
+  return { drawing: JSON.stringify([shotId, width, height, poses, options]), images: plan.borrowedImages };
 }
 
 type PlaybackFrame = ReturnType<typeof editorPlaybackFrame>;
