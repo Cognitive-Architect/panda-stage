@@ -1,5 +1,5 @@
 import type { SeriesQuotaAmount } from '../../shared/series-quota-api';
-import { minorUnits, type SupplementGrant, type SupplementJob, type SupplementLimits,
+import { minorUnits, provisionMicros, type SupplementGrant, type SupplementJob, type SupplementLimits,
   type SupplementOffer, type SupplementOrders } from '../../shared/supplement-order-api';
 import { totals } from './SeriesQuotaLedger';
 
@@ -26,8 +26,8 @@ export function accountBalance({ credit }: SupplementAccount, jobs: SupplementJo
   for (const job of jobs) {
     const { offer } = job.grant;
     if (offer.benefit !== credit.benefit || offer.organization !== credit.organization || offer.currency !== credit.currency) continue;
-    if (job.state === 'unknown' || job.state === 'reserved') pendingMicros += job.estimateMicros;
-    if (job.state === 'settled') spent += job.estimateMicros;
+    if (job.state === 'unknown' || job.state === 'reserved') pendingMicros += provisionMicros(job);
+    if (job.state === 'settled') spent += provisionMicros(job);
   }
   const { concurrentMicros, expiresAt, giftOnly } = credit;
   return { concurrentMicros, pendingMicros, giftOnly, expiresAt,
@@ -49,7 +49,7 @@ export function supplementBalance(grant: SupplementGrant, jobs: SupplementJob[])
   const batch = jobs.filter(job => job.grant.batchId === grant.batchId &&
     job.grant.offer.currency === grant.offer.currency && job.grant.offer.provider === grant.offer.provider);
   const remaining = (limits: SupplementLimits, rows: SupplementJob[]) => totals(amounts(limits), rows.map(job => {
-    const reserved = amounts({ requests: 1, images: job.images, minor: minorUnits(job.estimateMicros) });
+    const reserved = amounts({ requests: 1, images: job.billedImages ?? job.images, minor: minorUnits(provisionMicros(job)) });
     return job.state === 'settled' ? { state: job.state, amounts: reserved, charged: reserved } : { state: job.state, amounts: reserved };
   }));
   const all = remaining(grant.limits, batch);

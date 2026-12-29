@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GenesisVisualPlanRequest } from '../../../shared/genesis-visual-api';
 import type { SupplementBrief, SupplementReview } from '../../../shared/part-supplement-api';
-import { minorUnits, type SupplementGrant, type SupplementLimits, type SupplementOrders,
+import { stableReceiptJson } from '../../../domain/scene/stable-receipt-json';
+import { minorUnits, simulationCases, settledMicros, provisionMicros, type SupplementJob, type SimulationCase, type SupplementGrant, type SupplementLimits, type SupplementOrders,
   type SupplementOrderCommand } from '../../../shared/supplement-order-api';
 import { supplementPurpose } from '../../../domain/services/SupplementScope';
 import { Button } from '../../ui';
 
 type Props = { scope: Omit<GenesisVisualPlanRequest,'edit'>; shotId: string; active(): boolean; disabled?: boolean;
-  current?: { brief: SupplementBrief; data: SupplementReview } };
+  layerId?: string; restore(brief: SupplementBrief): void; current?: { brief: SupplementBrief; data: SupplementReview } };
 const caption = { requests: '请求数', images: '总张数', minor: '金额上限' };
 const label = { reserved:'已预留', unknown:'待核清', settled:'已核清', released:'已释放' };
 const micros = (amount: number) => (amount / 1_000_000).toFixed(6).replace(/0+$/u, '').replace(/\.$/u, '');
@@ -22,9 +23,49 @@ function Limits({ value, onChange, currency }: { value: SupplementLimits; onChan
   </div>;
 }
 
-export function SupplementOrdersPanel({ scope, shotId, active, disabled, current }: Props) {
+function OrderRow({ row, busy, issue }: { row: SupplementJob; busy: boolean; issue(command: SupplementOrderCommand): Promise<void> }) {
+  const { offer } = row.grant;
+  const currency = ' ' + offer.currency;
+  const simulated = offer.provider === 'simulation', pending = row.state === 'reserved' || row.state === 'unknown';
+  const actual = settledMicros(row);
+  const reconcile = (simulation?: 'executed'|'not-executed') => void issue({ kind:'reconcile', operationId:row.operationId, simulation });
+  return <div>
+    <strong>{simulated ? '模拟' : '真实外制'} · {label[row.state]} · 到图 {row.candidateIds.length}/{row.images}</strong>
+    {row.cancelled && <p>已取消制作 · 执行费用仍按回执核对</p>}
+    {row.reason && <p>{row.reason}</p>}
+    <p>{pending ? '预留 ' + micros(provisionMicros(row)) : actual !== undefined ? '单笔实耗 ' + micros(actual)
+      : '已释放 ' + micros(row.estimateMicros)}{currency}</p>
+    {actual !== undefined && actual > row.estimateMicros &&
+      <p role="alert">超预留待核 {micros(actual-row.estimateMicros)}{currency}</p>}
+    <details><summary>原单与用量 · {clock(row.createdAt)}</summary>
+      <p>{row.grant.brief.must} · {offer.model}</p>
+      <p>操作号 {row.operationId}</p><p>客户端 {row.clientId}</p>
+      {row.requestId && <p>服务请求 {row.requestId}</p>}
+      {row.receiptId && <p>回执 {row.receiptId}</p>}
+      <p>估算上限 {micros(row.estimateMicros)}{currency} · 费率日 {offer.rateDate}</p>
+      {row.usageMicros !== undefined && <p>按用量 {micros(row.usageMicros)}{currency}</p>}
+      {row.usage && <p>{JSON.stringify(row.usage)}</p>}
+      {row.bill && <p>{row.bill.scope === 'request' ? '单笔账单' : row.bill.scope === 'project-day' ? '项目全日账单' : '组织账单'}
+        {' '}{micros(row.bill.micros)}{currency} · {row.bill.date}</p>}
+      {row.candidateIds.map((id,i) => <p key={id}>回图 {i+1} · {id}</p>)}
+    </details>
+    <div className="supplement-row">
+      {pending && !row.cancelled && <Button variant="secondary" disabled={busy}
+        onClick={() => void issue({kind:'cancel',operationId:row.operationId})}>取消制作</Button>}
+      {row.state === 'unknown' && <>
+        <Button variant="secondary" disabled={busy} onClick={() => reconcile(simulated ? 'executed' : undefined)}>
+          {simulated ? '模拟已执行回执' : '核对原单回执'}</Button>
+        {simulated && !row.received && !row.usage && row.scenario !== 'late' &&
+          <Button variant="secondary" disabled={busy} onClick={() => reconcile('not-executed')}>模拟确认未执行</Button>}
+      </>}
+    </div>
+  </div>;
+}
+
+export function SupplementOrdersPanel({ scope, shotId, active, disabled, current, layerId, restore }: Props) {
   const [status, setStatus] = useState<SupplementOrders>();
   const [busy, setBusy] = useState(false), [message, setMessage] = useState('');
+  const [scenario, setScenario] = useState<SimulationCase>('ok');
   const [images, setImages] = useState(1), [minutes, setMinutes] = useState(30);
   const [limits, setLimits] = useState<SupplementLimits>(), [episode, setEpisode] = useState<SupplementLimits>();
   const [batch, setBatch] = useState('');
@@ -49,7 +90,8 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
   const episodeId = scope.project.seriesTemplate?.episode?.episodeId;
   const budget = limits ?? grant?.limits ?? { requests: 1, images, minor: minorUnits(images * (offer?.perImageMicros ?? 0)) };
   const available = status?.balances.find(row => row.grantId === grant?.grantId)?.available;
-  const mostRecent = status?.jobs.slice().reverse().find(row => row.grant.grantId === grant?.grantId);
+  const mostRecent = status?.jobs.slice().reverse().find(row => row.grant.offer.provider === offer?.provider &&
+    stableReceiptJson(row.grant.brief) === stableReceiptJson(current?.brief));
   const approve = () => {
     if (!current || !offer || minutes < 1 || minutes > 525600) return;
     const allowance = { limits: budget, episodeLimits: episodeId ? episode ?? grant?.episodeLimits ?? status?.episodeLimits ?? budget : undefined,
@@ -59,7 +101,8 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
         batchId: batch.trim() || crypto.randomUUID(), episodeId, ...allowance });
   };
   const produce = (approval: SupplementGrant) => void issue({ kind: 'produce', grantId: approval.grantId,
-    version: approval.version, reviewId: approval.reviewId, operationId: crypto.randomUUID(), previousId: mostRecent?.operationId, images });
+    version: approval.version, reviewId: approval.reviewId, operationId: crypto.randomUUID(), previousId: mostRecent?.operationId, images,
+    scenario: approval.offer.provider === 'simulation' ? scenario : undefined });
   const unit = offer?.currency === 'USD' ? '美分' : '分';
   const simulation = offer?.provider === 'simulation';
   return <details onToggle={event => { if (event.target === event.currentTarget && event.currentTarget.open) refresh(); }}>
@@ -93,22 +136,24 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
           </details>
           {grant && available && <>
             <p>余 {available.requests} 次 · {available.images} 张 · {available.minor} {unit} · {clock(grant.expiresAt)} 到期</p>
-            <Button onClick={() => produce(grant)}>{mostRecent ? '明确另做一版' : simulation ? '模拟制作' : '确认制作'}</Button>
+            {simulation && <select value={scenario} aria-label="模拟情形" onChange={event => setScenario(event.target.value as SimulationCase)}>
+              {Object.entries(simulationCases).map(([key,text]) => <option key={key} value={key}>{text}</option>)}
+            </select>}
+            <Button disabled={mostRecent?.state === 'unknown' || mostRecent?.state === 'reserved'} onClick={() => produce(grant)}>{mostRecent ? '明确另做一版' : simulation ? '模拟制作' : '确认制作'}</Button>
           </>}
         </fieldset>}
         {[...status.grants].reverse().map(row => <details key={row.grantId}>
           <summary>{supplementPurpose[row.brief.purpose]} · F{row.brief.first}–{row.brief.last} · {row.revoked ? '已撤权' : '授权记录'}</summary>
           <p>{row.brief.must} · {row.offer.model}</p>
           <p>{row.batchId} · {clock(row.expiresAt)} 到期</p>
+          {(row.brief.target.kind === 'new' ? !layerId : row.brief.target.kind === 'part' ? row.brief.target.layerId === layerId
+            : (row.brief.target.propLayerId ?? row.brief.target.layerId) === layerId) &&
+            <Button disabled={busy} variant="secondary" onClick={() => restore(row.brief)}>带回原单范围</Button>}
           {!row.revoked && <Button disabled={busy} variant="secondary" onClick={() => void issue({
             kind: 'revoke', grantId: row.grantId, version: row.version,
           })}>撤回授权</Button>}
         </details>)}
-        {[...status.jobs].reverse().map(row => <div key={row.operationId}>
-          <strong>{row.grant.offer.provider === 'simulation' ? '模拟' : '真实外制'} · {label[row.state]} · {row.images} 张</strong>
-          <p>{row.operationId}</p>
-          {row.reason && <p>{row.reason}</p>}
-        </div>)}
+        {[...status.jobs].reverse().map(row => <OrderRow key={row.operationId} row={row} busy={busy} issue={issue}/> )}
       </>}
       <Button disabled={busy} variant="secondary" onClick={refresh}>刷新原单</Button>
       {message && <p role="alert">{message}</p>}

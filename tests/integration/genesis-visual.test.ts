@@ -1,3 +1,4 @@
+import { simulateDelivery } from '../../src/main/services/supplement-receipts';
 import { simulationAccount, supplementBalance } from '../../src/main/services/supplement-quota';
 import type { SupplementGateway } from '../../src/main/services/SupplementOrderService';
 import { SupplementOrderCommand, type SupplementGrant, type SupplementJob } from '../../src/shared/supplement-order-api';
@@ -1439,7 +1440,7 @@ async function orderWorkspace(newProp = false, episodeId?: string) {
   if (!check.ok || !check.supplementReview) throw Error('missing review');
   const { reviewId } = check.supplementReview;
   const account = simulationAccount();
-  const sent = vi.fn<SupplementGateway['send']>(async job => ({requestId:'sim-'+job.clientId}));
+  const sent = vi.fn<SupplementGateway['send']>(simulateDelivery);
   const gateway: SupplementGateway = {account:()=>account,send:sent};
   const createService = () => new GenesisVisualService({...w.options, supplementGateway:gateway});
   const visual = createService();
@@ -1546,6 +1547,106 @@ it('keeps one episode ceiling across batches until explicit revision, even after
   expect((await send(runNext)).ok).toBe(false);
   expect((await order({...runNext,version:2})).balances[1]!.available).toEqual({requests:0,images:0,minor:0});
   expect(sent).toHaveBeenCalledTimes(2);
+},30000);
+
+it('resumes one durable supplement intent across double submits, disconnection, partial results, duplicate bills and cancellation', async () => {
+  const w = await orderWorkspace();
+  const { order, send, run, authority, createService, sent, capture, shotId, gateway } = w;
+  const limits = { requests:10, images:20, minor:150 };
+  await order({...authority,limits});
+  const before = capture();
+  const history = () => order({kind:'history'},createService());
+  const start = {...run,scenario:'disconnect' as const};
+  const [a,b]=await Promise.all([order(start),order(start,createService())]);
+  expect(a.jobs[0]!.clientId).toBe(b.jobs[0]!.clientId);
+  const lost=(await history()).jobs[0]!;
+  expect(lost).toMatchObject({state:'unknown',operationId:run.operationId,sent:true,reason:expect.stringContaining('断线')});
+  expect(lost.requestId).toContain(lost.clientId);
+  expect((await order(start,createService())).jobs).toEqual([lost]);
+  expect((await send({...run,operationId:randomUUID(),previousId:lost.operationId})).ok).toBe(false);
+  expect(sent).toHaveBeenCalledTimes(1);
+  const proof = {kind:'reconcile' as const,operationId:lost.operationId,simulation:'not-executed' as const};
+  expect((await order(proof)).balances[0]!.available).toEqual(limits);
+  const next = {...run,operationId:randomUUID(),previousId:lost.operationId,images:3,scenario:'partial' as const};
+  const partial = await order(next);
+  expect(partial.jobs[1]).toMatchObject({received:1,state:'unknown',usage:{output_tokens:530},usageMicros:42499});
+  expect(partial.account.pendingMicros).toBe(127500);
+  expect((await send({...proof,operationId:next.operationId})).ok).toBe(false);
+  const received = {kind:'reconcile' as const,operationId:next.operationId,simulation:'executed' as const};
+  const charged = await order(received,createService());
+  expect(charged.balances[0]!.available).toEqual({requests:9,images:19,minor:145});
+  expect(charged.jobs[1]!.bill).toMatchObject({currency:'USD',micros:42499,scope:'request'});
+  expect(await order(received)).toEqual(charged);
+  const late = {...run,operationId:randomUUID(),previousId:next.operationId,scenario:'late' as const};
+  expect((await order(late)).jobs[2]).toMatchObject({state:'unknown',candidateIds:[]});
+  await order({kind:'cancel',operationId:late.operationId});
+  const newlyOpen = createService();
+  const final = await order({...received,operationId:late.operationId},newlyOpen);
+  expect(final.jobs[2]).toMatchObject({cancelled:true,state:'settled',received:1,usageMicros:42499});
+  expect(final.account.pendingMicros).toBe(0);
+  const shelf=await newlyOpen.shelf({...capture(),shotId,action:{kind:'list'}});
+  if(!shelf.ok) throw Error(shelf.message);
+  expect(shelf.candidates.map(row=>row.id).sort()).toEqual(final.jobs.flatMap(row=>row.candidateIds).sort());
+  expect(shelf.candidates.every(row=>row.origin==='simulation' && row.operationId)).toBe(true);
+  expect(shelf.candidates).toHaveLength(2);
+  expect(sent).toHaveBeenCalledTimes(3);
+  const cancelled = {...run,operationId:randomUUID(),previousId:late.operationId};
+  gateway.beforeSend=async()=>{await order({kind:'cancel',operationId:cancelled.operationId});};
+  expect((await order(cancelled)).jobs[3]).toMatchObject({cancelled:true,sent:false,state:'released'});
+  expect(sent).toHaveBeenCalledTimes(3);
+  expect(capture()).toEqual(before);
+},30000);
+
+it('keeps precise supplement usage, releases only confirmed failures and retains overages separately from project bills', async () => {
+  const { order, run, authority, sent, createService }=await orderWorkspace();
+  const limits={requests:15,images:25,minor:250};
+  await order({...authority,limits});
+  let previousId: string|undefined;
+  for(const [scenario,reason] of [['before','发送前'],['rate-limit','限速'],['exhausted','耗尽'],['rejected','拒绝']] as const){
+    const operationId=randomUUID();
+    const response=await order({...run,scenario,operationId,previousId},createService());
+    expect(response.jobs.at(-1)).toMatchObject({state:'released',sent:scenario!=='before',reason:expect.stringContaining(reason)});
+    expect(response.balances[0]!.available).toEqual(limits);
+    previousId=operationId;
+  }
+  expect(sent).toHaveBeenCalledTimes(3);
+  const over={...run,scenario:'over' as const,previousId,operationId:randomUUID()};
+  const paid=await order(over);
+  expect(paid.jobs.at(-1)).toMatchObject({state:'settled',usageMicros:42499,bill:{micros:53001}});
+  expect(paid.balances[0]!.available.minor).toBe(244);
+  const broken={...run,scenario:'broken' as const,previousId:over.operationId,operationId:randomUUID(),images:2};
+  const images=await order(broken);
+  expect(images.jobs.at(-1)).toMatchObject({state:'settled',received:2,invalid:1});
+  expect(images.jobs.at(-1)!.candidateIds).toHaveLength(1);
+  const aggregate={...run,previousId:broken.operationId,scenario:'aggregate' as const,operationId:randomUUID()};
+  const result = await order(aggregate);
+  expect(result.jobs.at(-1)).toMatchObject({state:'unknown',bill:{scope:'project-day'},usageMicros:42499});
+  expect(result.account.pendingMicros).toBe(42500);
+  expect((await order({kind:'history'},createService()))).toEqual(result);
+},30000);
+
+it('never resends after restart, releases an interrupted pre-send and cannot use the same bill twice', async () => {
+  const w = await orderWorkspace();
+  const { sent, authority, run, order, createService, options } = w;
+  await order({...authority,limits:{requests:4,images:4,minor:20}});
+  const first=await order({...run,scenario:'timeout'});
+  expect(first.jobs[0]).toMatchObject({state:'unknown',sent:true});
+  expect((await order(run,createService())).jobs).toEqual(first.jobs);
+  const filename=path.join(options.userData!,'part-supplements','orders.json');
+  const data=JSON.parse(await readFile(filename,'utf8'));
+  const interruptedId=randomUUID();
+  data.jobs.push({owner:data.jobs[0].owner,job:{...data.jobs[0].job,operationId:interruptedId,state:'reserved',sent:false}});
+  await writeFile(filename,JSON.stringify(data));
+  const recovered=await order({kind:'history'},createService());
+  expect(recovered.jobs[1]).toMatchObject({state:'released',sent:false});
+  expect(recovered.account.pendingMicros).toBe(42500);
+  expect(sent).toHaveBeenCalledTimes(1);
+  const settled=await order({kind:'reconcile',operationId:run.operationId,simulation:'executed'});
+  const duplicate=settled.jobs[0]!;
+  sent.mockResolvedValueOnce({requestId:duplicate.requestId,receiptId:duplicate.receiptId,bill:duplicate.bill,billedImages:1});
+  const later=await order({...run,operationId:randomUUID(),previousId:interruptedId});
+  expect(later.jobs[2]).toMatchObject({state:'unknown',reason:expect.stringContaining('其他原单')});
+  expect(later.jobs.filter(job=>job.state==='settled')).toHaveLength(1);
 },30000);
 
 async function settledLocalSkinTrialFixture() {

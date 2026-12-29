@@ -8,6 +8,8 @@ import type { SupplementReview } from '../../shared/part-supplement-api';
 import { SupplementGrant, SupplementJob, SupplementOrders, minorUnits, type SupplementOrderCommand } from '../../shared/supplement-order-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
+import { deferDelivery, forgetDelayed, receiveSupplement, simulateDelivery,
+  simulatedReconciliation, type Delivery } from './supplement-receipts';
 import { supplementDirectory } from './supplement-candidates';
 import { reviewSupplement } from './supplement-materials';
 import { accountBalance, simulationAccount, sameEpisodeBudget, supplementBalance, type SupplementAccount } from './supplement-quota';
@@ -20,6 +22,7 @@ const Journal = z.strictObject({
 type Journal = z.infer<typeof Journal>;
 type Run = Extract<SupplementOrderCommand, { kind: 'produce' }>;
 const lock = new ProjectOperationCoordinator();
+const inFlight = new Set<string>();
 const bounds = { label: '本机补件账本', maxBytes: 32 * 1024 * 1024 };
 const same = (a: unknown, b: unknown) => stableReceiptJson(a) === stableReceiptJson(b);
 const allJobs = (journal: Journal) => journal.jobs.map(row => row.job);
@@ -29,12 +32,19 @@ class OrderRefusal extends Error {}
 export type SupplementGateway = {
   account(): SupplementAccount;
   beforeSend?(): Promise<void>;
-  send(job: SupplementJob, material: SupplementReview): Promise<{ requestId: string }>;
+  send(job: SupplementJob, material: SupplementReview): Promise<Delivery>;
+  lookup?(job: SupplementJob): Promise<Delivery | undefined>;
 };
 const offline: SupplementGateway = {
   account: simulationAccount,
-  send: async job => ({ requestId: 'sim-' + job.clientId }),
+  send: simulateDelivery,
 };
+
+function uniqueReceipt(journal: Journal, job: SupplementJob, delivery: Delivery) {
+  if (delivery.receiptId && journal.jobs.some(row => row.job !== job && row.job.receiptId === delivery.receiptId &&
+      row.job.grant.offer.provider === job.grant.offer.provider))
+    refusal('这份回执属于其他原单，请先核实。');
+}
 
 function checkedGrant(journal: Journal, owner: string, action: { grantId: string; version: number }) {
   const grant = journal.grants.find(row => row.owner === owner && row.grant.grantId === action.grantId)?.grant;
@@ -91,12 +101,20 @@ export class SupplementOrderService {
     return lock.runExclusive(file, async () => {
       const journal = await readBoundedJsonFile(file, bounds.maxBytes, Journal, bounds.label) ?? { grants: [], jobs: [] };
       const save = () => writeDurableJsonFile(Journal.parse(journal), { ...bounds, targetPath: file, temporaryPath: file + '.' + randomUUID() });
+      // A reservation from a previous main process cannot have been sent:
+      // the durable 'unknown' transition below always precedes dispatch.
+      let recovered = false;
+      for (const { job } of journal.jobs) if (job.state === 'reserved' && !inFlight.has(job.operationId)) {
+        job.state = 'released'; job.reason = '发送前已退出，已释放预留。';
+        recovered = true;
+      }
+      if (recovered) await save();
       return run(journal, save);
     });
   }
 
   private async manage(scope: SupplementShelfRequest, owner: string,
-    action: Exclude<SupplementOrderCommand, {kind:'produce'|'history'}>, live: () => void) {
+    action: Extract<SupplementOrderCommand, {kind:'authorize'|'revise'|'revoke'}>, live: () => void) {
     await this.transact(async (journal, save) => {
       live();
       if (action.kind === 'authorize') {
@@ -142,6 +160,7 @@ export class SupplementOrderService {
   }
 
   private async produce(scope: SupplementShelfRequest, owner: string, action: Run, live: () => void) {
+    const directory = supplementDirectory(this.userData,scope);
     const material = await this.transact(async (journal, save) => {
       live();
       const prior = journal.jobs.find(({ job }) => job.operationId === action.operationId);
@@ -152,22 +171,27 @@ export class SupplementOrderService {
       }
       const grant = checkedGrant(journal, owner, action);
       if (grant.reviewId !== action.reviewId) refusal('授权范围与实际图文不符。');
-      const last = journal.jobs.slice().reverse().find(row => row.job.grant.grantId === grant.grantId)?.job;
-      if (last?.state === 'unknown' || last?.state === 'reserved') refusal('原单还未核清，请先接回原单。');
-      if (action.previousId !== last?.operationId) refusal('请接回原单，明确另做一版时才重新制作。');
+      if (action.scenario && grant.offer.provider !== 'simulation') refusal('真实请求不可使用模拟选项。');
+      const previous = journal.jobs.filter(row => row.owner === owner &&
+        row.job.grant.offer.provider === grant.offer.provider && same(row.job.grant.brief,grant.brief));
+      if (previous.some(row => row.job.state === 'unknown' || row.job.state === 'reserved')) refusal('原单还未核清，请先接回原单。');
+      if (action.previousId !== previous.at(-1)?.job.operationId) refusal('请接回原单，明确另做一版时才重新制作。');
       const account = this.gateway.account();
       verifyScope(scope, grant, account);
       const estimateMicros = capacity(account, allJobs(journal), grant, action.images);
       const bundle = await reviewed(scope, grant);
       live();
       journal.jobs.push({ owner, job: { operationId: action.operationId, clientId: randomUUID(), createdAt: new Date().toISOString(),
-        grant, images: action.images, estimateMicros, state: 'reserved', sent: false } });
+        grant, images: action.images, estimateMicros, state: 'reserved', sent: false, scenario:action.scenario,
+        candidateIds: [], received: 0, invalid: 0 } });
       await save();
+      inFlight.add(action.operationId);
       return bundle;
     });
     if (!material) return;
     let sent = false;
     try {
+      if (action.scenario === 'before') refusal('模拟发送前中止，已释放预留。');
       await this.gateway.beforeSend?.();
       const delivery = await this.transact(async (journal, save) => {
         const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
@@ -193,24 +217,53 @@ export class SupplementOrderService {
       const result = await delivery.result;
       await this.transact(async (journal, save) => {
         const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
-        job.state = 'settled'; job.requestId = result.requestId;
+        uniqueReceipt(journal,job,result);
+        if (job.scenario === 'late') await deferDelivery(directory,job,result);
+        else await receiveSupplement(directory,job,result);
         await save();
       });
     } catch (error) {
       await this.transact(async (journal, save) => {
         const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
-        if (job.state === 'settled') return;
+        if (job.state === 'settled' || job.state === 'released') return;
         job.state = sent ? 'unknown' : 'released'; job.sent = sent;
         job.reason = error instanceof OrderRefusal ? error.message : sent ? '结果未明，保留预留。' : '发送前条件变化，已释放预留。';
         await save();
       });
-    }
+    } finally { inFlight.delete(action.operationId); }
+  }
+
+  private async followUp(scope: SupplementShelfRequest, owner: string,
+    action: Extract<SupplementOrderCommand,{kind:'cancel'|'reconcile'}>) {
+    const directory = supplementDirectory(this.userData,scope);
+    await this.transact(async (journal,save) => {
+      const job = journal.jobs.find(row => row.owner === owner && row.job.operationId === action.operationId)?.job;
+      if (!job) return refusal('没有本镜头的这笔原单。');
+      if (job.state === 'settled' || job.state === 'released') return;
+      if (action.kind === 'cancel') {
+        job.cancelled = true;
+        if (job.state === 'reserved') { job.state = 'released'; job.reason = '派单前取消，已释放预留。'; }
+        await save();
+        return;
+      }
+      if (inFlight.has(action.operationId)) refusal('本次制作仍在处理，请稍后刷新原单。');
+      const simulated = job.grant.offer.provider === 'simulation';
+      if (simulated !== Boolean(action.simulation)) refusal('仅模拟任务可使用模拟回执。');
+      const receipt = simulated ? await simulatedReconciliation(directory,job,action.simulation === 'executed')
+        : await this.gateway.lookup?.(job);
+      if (!receipt) return refusal('未查到受控服务的原单回执，已保留预留。');
+      uniqueReceipt(journal,job,receipt);
+      await receiveSupplement(directory,job,receipt);
+      await save();
+      if (job.state !== 'unknown') await forgetDelayed(directory,job);
+    });
   }
 
   async execute(scope: SupplementShelfRequest, action: SupplementOrderCommand, live: () => void) {
     try {
       const owner = path.basename(supplementDirectory(this.userData, scope));
       if (action.kind === 'produce') await this.produce(scope, owner, action, live);
+      else if (action.kind === 'cancel' || action.kind === 'reconcile') await this.followUp(scope,owner,action);
       else if (action.kind !== 'history') await this.manage(scope, owner, action, live);
       return await this.transact(async journal => {
         const account = this.gateway.account(), jobs = allJobs(journal);

@@ -116,13 +116,14 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     setAssembly({ project, entries: rows });
     reset();
   };
-  const revise = (index: number) => {
-    const { first, last, must, free, target, purpose, references, protect } = entries[index]!.piece.brief;
-    if (target.kind !== 'part') return;
-    reset(); setFirst(first); setLast(last); setPart(target.partId); setPurpose(purpose); setRegion(target.crop);
+  const restore = (brief: SupplementBrief, replacing?: number) => {
+    const { first, last, must, free, target, purpose, references, protect } = brief;
+    reset(); setFirst(first); setLast(last); setPurpose(purpose);
+    setPart(target.kind === 'part' ? target.partId : ''); setRegion(target.kind === 'new' ? undefined : target.crop);
     setProtecting(false); setProtect(protect); setReferences(references); setMust(must); setFree(free);
-    setAssembly({ project, entries, replacing: index });
+    setAssembly({ project, entries, replacing });
   };
+  const revise = (index: number) => restore(entries[index]!.piece.brief, index);
   const clearArea = () => { reset(); setRegion(undefined); setProtect([]); setProtecting(false); };
   const current = reviewed?.project === project && reviewed.revision === scope.baseRevision ? reviewed : undefined;
   const review = async () => {
@@ -214,7 +215,7 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     {reviewed && !current && <p role="status">工程版本已变，请重新核对。</p>}
     {current && <MaterialList review={current.data}/>}
     <SupplementOrdersPanel key={current?.data.reviewId ?? scope.baseRevision} scope={scope}
-      active={active} disabled={disabled} shotId={shot.id} current={current}/>
+      active={active} disabled={disabled} shotId={shot.id} layerId={layer?.id} current={current} restore={restore}/>
     {current?.brief.target.kind === 'part' && <SupplementTrialControls key={current.data.reviewId} brief={current.brief} review={current.data}
       scope={scope} disabled={disabled} active={active} queue={queue} replacing={replacing !== undefined}/>}
     {entries.length > 0 && <SupplementAssembly scope={scope} shot={shot} active={active} entries={entries}

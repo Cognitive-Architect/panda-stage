@@ -12,7 +12,7 @@ const grant: SupplementGrant = {
   brief:{shotId:randomUUID(),first:0,last:0,target:{kind:'new'},purpose:'prop',protect:[],references:[],must:'碗',free:''},
 };
 const job: SupplementJob = {
-  operationId:randomUUID(),clientId:randomUUID(),grant:{...grant,batchId:randomUUID(),grantId:randomUUID()},
+  candidateIds:[],received:0,invalid:0,operationId:randomUUID(),clientId:randomUUID(),grant:{...grant,batchId:randomUUID(),grantId:randomUUID()},
   createdAt:'2026-01-01T00:00:00.000Z',state:'reserved',sent:false,images:2,estimateMicros:42500,
 };
 
