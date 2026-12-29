@@ -163,10 +163,17 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
       const sourceAddress = item && authoredAddress(item.element);
       if (item && sourceAddress && target.spans.frameCount >= 2) {
         const startFrameIndex = Math.min(picked.frameIndex, target.spans.frameCount - 2);
-        const query = { ...target.identity, sourceAddress, startFrameIndex,
+        let query = { ...target.identity, sourceAddress, startFrameIndex,
           endFrameIndex: Math.min(target.spans.frameCount - 1, startFrameIndex + 23),
           occurrenceSymbol: item.element.libraryItemName, sourceLayerName: item.layer.name };
-        const observed = await observeFlaSourceMotionRange(source, query, execution, true);
+        let observed = await observeFlaSourceMotionRange(source, query, execution, true);
+        // An occurrence may end before its timeline does. Recheck both frames
+        // at the same authored address, never a neighbouring lookalike.
+        if (observed.status === 'unknown' && observed.reason !== 'CONTEXT_CHANGED' &&
+            startFrameIndex === picked.frameIndex && startFrameIndex > 0) {
+          query = { ...query, startFrameIndex: startFrameIndex - 1, endFrameIndex: picked.frameIndex };
+          observed = await observeFlaSourceMotionRange(source, query, execution);
+        }
         const motion = observed.status === 'measured' && summarizeFlaSourceMotion(observed, source.sourceFrameRate ?? NaN);
         if (motion) rows.push({ query: { ...query, endFrameIndex: motion.samples.at(-1)!.frameIndex }, motion });
       }
