@@ -29,6 +29,7 @@ import {
   existingCacheFolder,
   MAX_EXPORT_SEGMENTS,
   readSegmentSlots,
+  segmentReadBatchSize,
   SEGMENT_CACHE_BYTES,
 } from './export-cache-budget';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
@@ -459,9 +460,10 @@ export async function runDirectWebCodecsBatch(options: {
 
   // 1. Verify staged bytes and decoder configuration before claiming a hit.
   const candidateRestores = slotAssignments.filter((item) => item.hit && item.slot >= 0 && privateCache);
-  await Promise.all(
-    candidateRestores.map(async (item) => {
-      signal.throwIfAborted();
+  const batchSize = segmentReadBatchSize();
+  while (candidateRestores.length) {
+    signal.throwIfAborted();
+    await Promise.all(candidateRestores.splice(0, batchSize).map(async (item) => {
       const folder = path.join(privateCache!, String(item.slot));
       if (!(await existingCacheFolder(folder))) return;
       const segPath = path.join(directory, item.plan.name);
@@ -508,8 +510,9 @@ export async function runDirectWebCodecsBatch(options: {
       } catch {
         await unlink(segPath).catch(() => undefined);
       }
-    }),
-  );
+    }));
+  }
+  signal.throwIfAborted();
 
   // Also link any same-job repeated segments whose master was restored from cache.
   const missingSpecs: ExportVideoBatchSegmentSpec[] = [];

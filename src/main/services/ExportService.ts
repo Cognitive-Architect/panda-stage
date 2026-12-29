@@ -1945,6 +1945,7 @@ export class ExportService {
     let pipeError: unknown;
     let rgbaAttemptId: string | undefined;
     let mixing: Promise<string | undefined> | undefined;
+    let retainingPicture: Promise<boolean> | undefined;
     const stopMixing = new AbortController();
     const trace = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1';
     let lastMark = startedAt;
@@ -3036,8 +3037,13 @@ export class ExportService {
 
       if (!restoredVideo) {
         if (!segmented && !pipe) mark('encodeMs');
-        if (!publishesPicture && this.visualIntermediate?.active && cachePlan?.writable !== false) {
-          await encodedToRetain?.retain(silentVideoPath, signal, false, cachePlan?.trackWriteBytes);
+        if (!publishesPicture && encodedToRetain && this.visualIntermediate?.active && cachePlan?.writable !== false) {
+          // The closed silent track is read-only. Keep its private backup
+          // alongside mux/probe, and drain it before removing staging files.
+          const start = performance.now();
+          retainingPicture = encodedToRetain.retain(silentVideoPath, signal, false, cachePlan?.trackWriteBytes)
+            .finally(() => { intervals.retainPictureMs = Math.round(performance.now() - start); });
+          if (idle) await retainingPicture;
         }
         this.throwIfCancelled(active);
       }
@@ -3128,6 +3134,7 @@ export class ExportService {
         await encodedToRetain?.retain(silentVideoPath, signal, true, cachePlan?.trackWriteBytes);
       }
 
+      if (retainingPicture) await retainingPicture;
       if (record.outputDirectory) await this.cleanupDirectory(record, record.outputDirectory);
       this.throwIfCancelled(active);
       record.phase = 'committing';
@@ -3243,7 +3250,7 @@ export class ExportService {
     } catch (error) {
       stopMixing.abort();
       pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
-      await Promise.all([pipeCompletion, mixing]);
+      await Promise.all([pipeCompletion, mixing, retainingPicture]);
       if (error instanceof ExportReplacementRecoveryError) record.recoveryPath = error.recoveryPath;
       let failure = error;
       if (finalOutputStagingPath) {

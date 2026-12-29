@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import type { Project } from '../../src/domain';
 import {
   planMillisecondAlignedWebmGops,
@@ -424,12 +425,12 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         width: 320,
         height: 180,
         fps: 24,
-        shots: [{ id: shotId, name: 'Shot 1', durationMs: 3000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
+        shots: [{ id: shotId, name: 'Shot 1', durationMs: 5000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
         assets: [],
         characters: [],
         subtitleStyles: [],
       } as unknown as Project;
-      const layout: DirectBatchSegmentPlan[] = [0, 1, 2].map((segIdx) => ({
+      const layout: DirectBatchSegmentPlan[] = [0, 1, 2, 3, 4].map((segIdx) => ({
         segmentIndex: segIdx,
         from: segIdx * 24,
         count: 24,
@@ -500,7 +501,7 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         maxWorkers: 2,
         beforeBatch: () => { yieldChecks++; return undefined; },
         onRetainedIdleSegment: (range) => retainedIdle.push(range),
-        idleOrder: [layout[2]!, layout[0]!, layout[1]!],
+        idleOrder: [layout[2]!, layout[0]!, layout[1]!, layout[3]!, layout[4]!],
         input: fakeInput,
         layout,
         directory: idleDir,
@@ -517,13 +518,22 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         verifyRoute: () => true,
       });
       expect(idleRes.status).toBe('completed');
-      expect(batchSizes).toEqual([2, 1]); // Bounded 2-segment batches!
-      expect(yieldChecks).toBe(2);
-      expect(retainedIdle.map(slot => slot.fromFrame)).toEqual([48, 0, 24]);
-      expect(idleWorkers).toEqual([2, 2]);
+      expect(batchSizes).toEqual([2, 2, 1]); // Bounded 2-segment batches!
+      expect(yieldChecks).toBe(3);
+      expect(retainedIdle.map(slot => slot.fromFrame)).toEqual([48, 0, 24, 72, 96]);
+      expect(idleWorkers).toEqual([2, 2, 2]);
 
-      // Foreground export immediately reuses all 3 speculative GOPs with 0 encode calls!
-      let fgEncodes = 0;
+      // Restoring a long cached cut never buffers more than four GOPs
+      // for verification at once, even when every checkpoint matches.
+      let fgEncodes = 0, reading = 0, peak = 0;
+      const restore = EncodedExportCheckpoint.prototype.restore;
+      const reader = vi.spyOn(EncodedExportCheckpoint.prototype, 'restore').mockImplementation(
+        async function (this: EncodedExportCheckpoint, ...args) {
+          peak = Math.max(peak, ++reading);
+          try { return await restore.call(this, ...args); }
+          finally { reading--; }
+        },
+      );
       const fgRes = await runDirectWebCodecsBatch({
         jobId: '00000000-0000-4000-8000-000000000032',
         input: fakeInput,
@@ -541,11 +551,14 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         signal: new AbortController().signal,
         verifyRoute: () => true,
       });
+      reader.mockRestore();
+      expect(peak).toBeGreaterThan(0);
+      expect(peak).toBeLessThanOrEqual(4);
       expect(fgRes.status).toBe('completed');
       if (fgRes.status !== 'completed') return;
       expect(fgEncodes).toBe(0);
-      expect(fgRes.encodedSegmentsReused).toBe(3);
-      expect(fgRes.encodedFramesReused).toBe(72);
+      expect(fgRes.encodedSegmentsReused).toBe(5);
+      expect(fgRes.encodedFramesReused).toBe(120);
       // A live delivery can change speed without changing its snapshot or frame order.
       const batches: Array<{ count: number; cap?: number }> = [];
       const offeredAfter: number[] = [];
@@ -566,9 +579,9 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         signal: new AbortController().signal, verifyRoute: () => true,
       });
       expect(delivered.status).toBe('completed');
-      expect(batches).toEqual([{ count: 1, cap: 1 }, { count: 2, cap: undefined }]);
+      expect(batches).toEqual([{ count: 1, cap: 1 }, { count: 4, cap: undefined }]);
       expect(offeredAfter).toEqual([0, 24]);
-      expect(done).toBe(72);
+      expect(done).toBe(120);
       expect(await readFile(path.join(root, 'live.mp4'))).toEqual(await readFile(path.join(root, 'fg.mp4')));
 
     } finally {

@@ -175,6 +175,9 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       submittedToPublishedMs: expect.any(Number), submittedToCompletedMs: expect.any(Number), playback: 'unobserved' });
     expect(coldStats.deliveryTiming!.submittedToCompletedMs).toBeGreaterThanOrEqual(coldStats.deliveryTiming!.submittedToPublishedMs!);
     expect(coldStats.frameWork!.renderedPayloadBytes).toBeGreaterThan(0);
+    // Backing up the silent picture can overlap the mux, but the job must
+    // drain it before returning. The next delivery reads that checkpoint.
+    expect(coldStats.intervals.retainPictureMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.intervals.encoderTailMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.publishedMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.elapsedMs).toBeGreaterThanOrEqual(coldStats.publishedMs!);

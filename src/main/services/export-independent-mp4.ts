@@ -1,6 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, unlink } from 'node:fs/promises';
-import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
@@ -23,7 +22,7 @@ import type { FrozenExportInput } from './ExportPreparationService';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { soundtrackKey } from './export-edition-checkpoint';
 import {
-  existingCacheFolder, segmentJoinGroups, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
+  existingCacheFolder, segmentJoinGroups, segmentReadBatchSize, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
 import { outputSpace } from './export-production-check';
@@ -718,7 +717,7 @@ export async function runIndependentMp4<T>(options: {
   }
   // Every hit still has to pass the digest, decoder, IDR and clock checks.
   // Probe a handful together, but accept their signatures in timeline order.
-  const batchSize = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
+  const batchSize = segmentReadBatchSize();
   const hits = matches.flatMap(({ hit, slot }, index) => hit && slot >= 0 ? [index] : []);
   const checked = new Map<number, Awaited<ReturnType<typeof probe>>>();
   async function probe(index: number) {
