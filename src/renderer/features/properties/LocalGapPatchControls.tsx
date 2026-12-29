@@ -22,7 +22,8 @@ export function LocalGapPatchControls({ project, shotId, layer, busy, preview, i
   if (!original) return null;
   const provenance = original.derivedSource?.gapPatch;
   if (provenance) return <details><summary>独立缺口补片的依据</summary>
-    <p>{provenance.basis === 'registered-hidden' ? '登记隐藏原画的裁片（内容适配需看片）' : provenance.basis === 'registered-frame' ? '登记序列原画裁片 · 源帧 ' + provenance.sourceFrameIndex + '（内容适配需看片）' : '推测补色（不是原画还原）：' + provenance.note}
+    <p>{provenance.basis === 'registered-hidden' ? '登记隐藏原画的裁片（内容适配需看片）' : provenance.basis === 'registered-frame' ? '登记序列原画裁片 · 源帧 ' + provenance.sourceFrameIndex + '（内容适配需看片）' :
+      provenance.basis === 'supplement' ? '补件候选 · ' + provenance.candidateSha256.slice(0, 12) : '推测补色 · ' + provenance.note}
       {' · 原件像素范围 ' + JSON.stringify(provenance.crop)}</p>
     <p>来源版本 {provenance.sourceSha256.slice(0, 12)} · 目标原件版本 {provenance.targetSha256.slice(0, 12)}</p>
     <p>此为独立普通图片图层，可用原有图层显隐、位置和撤销操作单独处理；换源后旧补片依据仍在旧素材中。</p>
