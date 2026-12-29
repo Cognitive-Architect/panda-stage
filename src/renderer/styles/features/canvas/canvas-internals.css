@@ -77,7 +77,8 @@
   position: absolute;
   overflow: hidden;
   background: var(--ui-color-surface-app);
-  box-shadow: 0 0 0 1px rgb(255 255 255 / 18%), 0 16px 48px rgb(0 0 0 / 45%);
+  box-shadow: 0 0 0 var(--canvas-unit, 1px) rgb(255 255 255 / 18%),
+    0 calc(16 * var(--canvas-unit, 1px)) calc(48 * var(--canvas-unit, 1px)) rgb(0 0 0 / 45%);
   transform-origin: 0 0;
 }
 

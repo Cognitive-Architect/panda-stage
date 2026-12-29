@@ -3087,6 +3087,8 @@ export function CanvasStage({
     temporalCanvasModel,
   ]);
   const directPlaybackActive = directStagePlan !== null;
+  const displaySized = directPlaybackActive && !dropPreview && !hasNonBackgroundVisualIssue && !missingBackground &&
+    (playbackActive || !scopedArmChain || rigToolsSuspended);
   useEffect(() => {
     directPainterRef.current?.clearCaches(false);
   }, [projectInstanceId, currentShotId]);
@@ -3146,6 +3148,7 @@ export function CanvasStage({
       </div> : null}
       <CanvasViewport
         stageSize={compositionViewportSize}
+        displaySized={displaySized}
         onActionDrop={creativeWorkbench && !objectToolbarSuspended && !displayCamera ? (presetId, point) => {
           const layerId = stageHitLayerId(point);
           if (!layerId || !creativeWorkbench.openPreset(presetId, layerId)) {
@@ -3448,7 +3451,7 @@ export function CanvasStage({
               data-camera-tool={cameraTool ? 'active' : undefined}
               id="project-canvas-stage"
               ref={canvasStageElementRef}
-              style={{ position: 'relative' }}
+              style={{ position: 'relative', height: displaySized ? '100%' : undefined }}
               onKeyDownCapture={(event) => {
                 if (event.key === 'Escape' && pickingParent) {
                   setParentPick(null);
@@ -4278,8 +4281,8 @@ export function CanvasStage({
                   position: 'absolute',
                   inset: 0,
                   display: directPlaybackActive ? 'block' : 'none',
-                  width: stageWidth,
-                  height: stageHeight,
+                  width: displaySized ? '100%' : stageWidth,
+                  height: displaySized ? '100%' : stageHeight,
                   pointerEvents: 'none',
                 }}
               />
