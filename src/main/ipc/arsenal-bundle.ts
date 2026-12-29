@@ -11,6 +11,7 @@ import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { BundleLinks, type BundleAction, type BundleSummary } from '../../shared/arsenal-bundle';
 import { canonicalPortableProjectRoot, readPortableFile, readVerifiedSeal } from '../services/portable-project-seal';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
+import { resolveLibraryContainedMetadata } from './desktop-automation-library';
 import { pinDestination } from './arsenal-shelf-transfer';
 import { categoryNames, names, orientations } from '../../shared/arsenal-dossier-labels';
 import { bundleShelfBytes, readBundleShelf } from './arsenal-shelf-backup';
@@ -145,6 +146,16 @@ async function packMembers(file: string, selected: Map<string, string>, limit: n
   if (bytes.length <= limit) return bytes;
 }
 
+// Check contained, non-link metadata first. Resolving a cloud placeholder's
+// final path on Windows may open it and request a download.
+async function localOriginal(root: string, name: string) {
+  const metadata = await resolveLibraryContainedMetadata({ root, relativePath: name });
+  if (metadata.reason || metadata.root !== root || metadata.source !== path.join(root, name) ||
+      metadata.before.nlink !== 1n ||
+      await queryWindowsFileAvailability(metadata.source, new AbortController().signal) !== 'local') return;
+  if (await realpath(metadata.source) === metadata.source) return metadata.source;
+}
+
 async function original(root: string, name: string, rows: Selection[], remaining: number, sealedHash?: string) {
   const zipped = /\.zip$/iu.test(name);
   if (!safeOriginal(name, zipped)) return;
@@ -155,8 +166,8 @@ async function original(root: string, name: string, rows: Selection[], remaining
   const limit = Math.min(remaining, 64 * 1024 * 1024);
   let data: Buffer;
   try {
-    const file = path.join(root, name);
-    if ((await realpath(file)) !== file || await queryWindowsFileAvailability(file, new AbortController().signal) !== 'local') return;
+    const file = await localOriginal(root, name);
+    if (!file) return;
     if (members && !sealedHash) return await packMembers(file, members, limit);
     data = await readPortableFile(root, name.split('/'), limit);
   } catch { return; } // Missing, redirected or offline media are reported per selection.
@@ -170,9 +181,9 @@ async function expandedCopy(root: string, name: string, rows: Selection[], remai
   const output = name.slice(0, -4) + '.fla';
   if (!safeOriginal(output) || !version?.startsWith('xfl:') ||
       rows.some(row => row.archiveEntry || !row.hash || row.card?.card.candidate.sourceVersion !== version)) return;
-  const file = path.join(root, name);
   try {
-    if (await realpath(file) !== file) return;
+    const file = await localOriginal(root, name);
+    if (!file) return;
     const { bytes, sha256 } = await readFlaSourceBytes(file, undefined, version);
     if (rows.some(row => row.hash !== sha256)) return;
     const targets = rows.map(row => row.card!.card.candidate);

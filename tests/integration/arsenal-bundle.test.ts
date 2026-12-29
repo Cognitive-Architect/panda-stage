@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile, cp, lstat, rename } from 'node:fs/promises';
+import { mkdir, mkdtemp, open as openFile, readFile, realpath, rm, writeFile, cp, lstat, rename, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import JSZip from 'jszip';
@@ -19,6 +19,11 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { sealPortableProject } from '../../src/main/services/portable-project-seal';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, realpath: vi.fn(fs.realpath), open: vi.fn(fs.open), readFile: vi.fn(fs.readFile) };
+});
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
@@ -202,6 +207,19 @@ it('hands off only selected ZIP members and their records, rejecting a changed m
     expect(bytes.toString()).not.toMatch(/private|red\.fla/u);
     expect(await readFile(path.join(directory, 'knowledge.arsenal'), 'utf8')).not.toMatch(/private|red\.fla/u);
     const open = { op: 'open' as const, directory, digest: written.digest! };
+    for (const status of ['cloud-only', 'unknown'] as const) {
+      const unavailable = new Set([sourcePath, output]);
+      const probe = vi.spyOn(volume, 'queryWindowsFileAvailability').mockImplementation(async file =>
+        unavailable.has(file) ? status : 'local');
+      vi.mocked(realpath).mockClear(); vi.mocked(openFile).mockClear(); vi.mocked(readFile).mockClear();
+      try {
+        expect((await sender.bundle(pack)).missing).toEqual(['squares.zip']);
+        expect((await receiver.bundle(open)).missing).toEqual(['squares.zip']);
+        expect(probe.mock.calls.map(([file]) => file)).toEqual(expect.arrayContaining([sourcePath, output]));
+        for (const operation of [realpath, openFile, readFile])
+          expect(vi.mocked(operation).mock.calls.filter(([file]) => unavailable.has(String(file)))).toEqual([]);
+      } finally { probe.mockRestore(); }
+    }
     const missingCopy = async (file: string, data: Buffer, inspect: () => Promise<{ missing: string[] }>) => {
       const firstCut = Math.floor(data.length / 3), lastCut = 2 * firstCut;
       await rename(file, file + '.held');
@@ -280,10 +298,16 @@ it('rebases a selected expanded XFL symbol with its local dependencies, excludin
     await sender.run(library, { type: 'edit', id: kept.items[0]!.id, change: { actor: '乞丐' }, actorReason: 'private' }, 'director');
     const { choices } = await sender.bundle({ op: 'list', library });
     const pack = { op: 'pack' as const, library, destination: folder, projects: [], selections: [choices[0]!.id] };
-    const availability = vi.spyOn(volume, 'queryWindowsFileAvailability').mockImplementation(async file =>
-      file === child ? 'cloud-only' : 'local');
-    try { expect((await sender.bundle(pack)).missing).toEqual(['expanded/DOMDocument.xml']); }
-    finally { availability.mockRestore(); }
+    for (const blocked of [sourcePath, child]) {
+      const availability = vi.spyOn(volume, 'queryWindowsFileAvailability').mockImplementation(async file =>
+        file === blocked ? 'cloud-only' : 'local');
+      vi.mocked(realpath).mockClear(); vi.mocked(openFile).mockClear();
+      try {
+        expect((await sender.bundle(pack)).missing).toEqual(['expanded/DOMDocument.xml']);
+        expect(realpath).not.toHaveBeenCalledWith(blocked);
+        expect(vi.mocked(openFile).mock.calls.some(([file]) => file === blocked)).toBe(false);
+      } finally { availability.mockRestore(); }
+    }
     const before = await sender.bundle(pack);
     expect(before.missing).toEqual([]);
     const confirm = { preview: before.preview!, authorize: 'local-copy' as const };
@@ -312,6 +336,14 @@ it('rebases a selected expanded XFL symbol with its local dependencies, excludin
     expect((await receiver.bundle(open)).restoration).toMatchObject({ added: 0, existing: 2, pending: 0 });
     await rename(child, path.join(folder, 'old.xml'));
     expect((await sender.bundle({ ...pack, confirm })).missing).toEqual(['expanded/DOMDocument.xml']);
+    await rename(path.join(folder, 'old.xml'), child);
+    const moved = path.join(folder, 'outside');
+    await rename(expanded, moved);
+    await symlink(moved, expanded, 'junction');
+    vi.mocked(realpath).mockClear(); vi.mocked(openFile).mockClear();
+    expect((await sender.bundle(pack)).missing).toEqual(['expanded/DOMDocument.xml']);
+    expect(realpath).not.toHaveBeenCalledWith(sourcePath);
+    expect(vi.mocked(openFile).mock.calls.some(([file]) => file === sourcePath)).toBe(false);
   } finally {
     receiver.close(); sender.close(); await rm(folder, { recursive: true, force: true });
   }
