@@ -53,11 +53,13 @@ export type OrdinaryPositionComposition = z.infer<typeof OrdinaryPositionComposi
 
 export const OrdinaryPositionRangeRetimeSchema = z.strictObject({
   property: TransformAnimationPropertySchema,
-  mode: z.enum(['scale', 'hold', 'reverse']),
-  frames: z.int().positive().max(1000).optional(),
+  mode: z.enum(['scale', 'hold', 'reverse', 'move']),
+  frames: z.int().min(-1000).max(1000).optional(),
+  fixedEdges: z.strictObject({ before: AnimationKeySchema, after: AnimationKeySchema }).optional(),
   expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>
     keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
-}).refine(row => row.mode === 'reverse' ? row.frames === undefined : row.frames !== undefined);
+}).refine(row => row.mode === 'move' ? row.property === 'transform.offsetX' && !!row.fixedEdges && !!row.frames
+  : !row.fixedEdges && (row.mode === 'reverse' ? row.frames === undefined : (row.frames ?? 0) > 0));
 export type OrdinaryPositionRangeRetime = z.infer<typeof OrdinaryPositionRangeRetimeSchema>;
 
 export const OrdinaryTransformAmplitudeSchema = z.strictObject({
