@@ -8,6 +8,7 @@ import { fullStageCamera } from '../../../domain/resolve-speaker-focus-camera';
 import { prepareShotCamera } from '../../../domain/shot-camera';
 import { confirmMotionJoin, rejectedMotionJoin, reviewMotionJoin } from '../../shell/motionJoinReview';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { useShotTrialVersion } from './useShotTrialVersion';
 import { Button } from '../../ui';
 import { GenesisScriptContext } from './GenesisScriptContext';
 import { GenesisTrialPlayback } from './GenesisTrialPlayback';
@@ -53,6 +54,7 @@ export function MotionJoinControl({ project, shot, root, initialFrame, close }: 
   project: Project; shot: Shot; root: string; initialFrame?: number; close(): void;
 }) {
   const preview = useContext(GenesisScriptContext);
+  const version = useShotTrialVersion(project);
   const rows = useMemo(() => joinChoices(project, shot), [project, shot]);
   const [index, setIndex] = useState(0);
   const row = rows[index];
@@ -94,6 +96,10 @@ export function MotionJoinControl({ project, shot, root, initialFrame, close }: 
       return { message: cause instanceof Error ? cause.message : '无法试演所选区间。' };
     }
   }, [row, project, shot, frame, frames, style, intent, advance, donors, donorIndex, space, allowed, review]);
+  if (version.stale) return <section className="genesis-trial-controls" aria-label="局部过渡">
+    <span role="alert">工程已变化</span>
+    <Button onClick={() => { setError(''); version.refresh(); }}>重新对照</Button>
+  </section>;
   if (!row) return <p role="status">本镜没有可调的运动轨。</p>;
   const camera = prepareShotCamera(project, shot, 'static')(0) ?? fullStageCamera(project.width, project.height);
   const lane = (p: Project) => ({ project: p, shot: p.shots.find(s => s.id === shot.id)!, trial: { camera }, performances: [] });
@@ -102,7 +108,7 @@ export function MotionJoinControl({ project, shot, root, initialFrame, close }: 
   function commit(mode: 'reject' | 'restore' | 'save' | 'use') {
     if (!trial?.plan) return;
     try {
-      if (editorProjectStore.getEditingSnapshot()?.project !== project) throw Error('工程已变化，请重新打开镜头。');
+      version.assertCurrent();
       if (mode === 'reject' || mode === 'restore') {
         reviewMotionJoin(project, shot.id, trial.input, trial.plan.signature, mode === 'reject');
         refresh(v => v + 1);

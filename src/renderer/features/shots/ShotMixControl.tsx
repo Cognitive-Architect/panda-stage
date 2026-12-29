@@ -4,6 +4,7 @@ import type { shotAudition, AuditionChoice } from '../../../domain/scene/shotAud
 import { mixLabels, mixLayerChoices, partsForMix, resolveMixLocks } from '../../../domain/scene/shotMixLayers';
 import { adoptShotMix, planShotMix } from '../../../domain/services/ShotMixService';
 import { ShotMixAlternatives } from './ShotMixAlternatives';
+import { useShotTrialVersion } from './useShotTrialVersion';
 import { Button } from '../../ui';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { GenesisTrialPlayback } from './GenesisTrialPlayback';
@@ -16,6 +17,7 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
 }) {
   const { project, shot } = a;
   const preview = useContext(GenesisScriptContext);
+  const version = useShotTrialVersion(project);
   const pairs = useMemo(() => mixLayerChoices(shot,b.shot), [shot,b.shot]);
   const [target, select] = useState(pairs.find(p => p.left.id !== shot.backgroundLayerId)?.left.id ?? shot.layers[0]?.id ?? '');
   const [donor, setDonor] = useState<string>();
@@ -68,12 +70,16 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
   function adopt(activate: boolean) {
     if (!plan || !trial?.request) return;
     try {
-      if (editorProjectStore.getEditingSnapshot()?.project !== project) throw Error('工程已变化，请重新对照。');
+      version.assertCurrent();
       const next = adoptShotMix(project, shot.id, trial.request, plan.signature, name, activate);
       editorProjectStore.updateProject(next, '镜头混搭');
       close();
     } catch (cause) { setError(cause instanceof Error ? cause.message : '请重新试演。'); }
   }
+  if (version.stale) return <section className="genesis-trial-controls" aria-label="局部重选">
+    <span role="alert">工程已变化</span>
+    <Button onClick={() => { setError(''); version.refresh(); }}>重新对照</Button>
+  </section>;
   const selected = trial?.lane ?? b;
   return <section aria-label="局部重选" onChange={() => setError('')}>
     <GenesisTrialPlayback key={missing?.method ?? 'pair'} a={a} b={selected} root={root} pickLayer={pickLayer}
