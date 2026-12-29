@@ -1121,8 +1121,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const plan = parts?.getPlan(response.planId, current.result.sessionId, preview.generation);
       const symbol = current.job.symbol;
       const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
-      const root = preview.purpose === 'parts' && plan?.target.kind === 'graphic-symbol' &&
-        plan.target.renderTargetId === shown?.snapshot.target.renderTargetId &&
+      const root = preview.purpose === 'parts' && shown && plan?.target?.kind === 'graphic-symbol' &&
+        plan.target.renderTargetId === shown.snapshot.target.renderTargetId &&
         plan.target.selectedFrameIndex === shown.snapshot.target.selectedFrameIndex
         ? { definitionCommand: { name: 'fla.graphic.import', params: { jobId: id, previewId,
           plan: { ...identity, unitId: FLA_DEFINITION_UNIT_ID } } } } : {};
