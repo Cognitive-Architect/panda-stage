@@ -7,6 +7,9 @@ import { comparisonBox } from './ArsenalCompare';
 import { auditionClock, auditionTime, describeSample, type Clock, type Lane, type Pair, type Sample, type SyncMode } from './auditionClock';
 import type { MotionItem } from './useArsenalMotion';
 import { useAuditionFrames } from './useAuditionFrames';
+import { DifferenceControls, FocusPick, FocusView, useAuditionFocus } from './AuditionFocus';
+import { auditionDifferences } from './auditionDifferences';
+import { sourceBox as bounds } from './auditionTracking';
 import './arsenal-audition.css';
 
 const lanes = [0, 1] as const;
@@ -27,8 +30,6 @@ export function ArsenalAudition(props: Props) {
   </>;
 }
 
-const bounds = (sample?: Sample) => sample?.sourceRect ?? { x: 0, y: 0,
-  width: sample?.originalSize?.width ?? 1, height: sample?.originalSize?.height ?? 1 };
 type Anchor = { frame: number; rect: ReturnType<typeof bounds>; area: { x: number; y: number; width: number; height: number } };
 const full = { x: 0, y: 0, width: 1, height: 1 };
 
@@ -78,6 +79,7 @@ function AuditionPlayer({ invoke, cards: selected, close, onLocate }: Props & { 
     return () => node.close?.();
   }, []);
   const { ready, progress, samples, request } = useAuditionFrames(cards, invoke);
+  const focus = useAuditionFocus(samples);
   const first = useMemo(() => pair(i => [...samples[i].values()].find((f): f is Sample => !!f)), [samples]);
   const [saved, setSaved] = useState<Pair<Anchor | undefined>>([undefined, undefined]);
   const [ground, setGround] = useState<Pair<number>>([0, 0]);
@@ -85,6 +87,7 @@ function AuditionPlayer({ invoke, cards: selected, close, onLocate }: Props & { 
   const [original, setOriginal] = useState(false);
   const [basis, setBasis] = useState<Lane>(0);
   const [events, setEvents] = useState<Pair<number>>([0, 0]);
+  const [marked, setMarked] = useState(false);
   const [mode, setMode] = useState<SyncMode>('time');
   const [speed, setSpeed] = useState(1);
   const [loop, setLoop] = useState<'none' | 'all' | 'range'>('none');
@@ -106,6 +109,12 @@ function AuditionPlayer({ invoke, cards: selected, close, onLocate }: Props & { 
   });
   const anchors = useMemo(() => pair(i => saved[i] ?? { frame: first[i]?.frameIndex ?? 0, area: full, rect: bounds(first[i]) }), [saved, first]);
   const layout = useMemo(() => auditionLayout(anchors, samples, original, ground, heights), [anchors, samples, original, ground, heights]);
+  const comparison = useMemo(() => focus.tracks.every(track => track[0]) ?
+    auditionDifferences(sources, mode, samples, focus.tracks, pair(i => {
+      const { area, rect } = anchors[i];
+      return { x: rect.x + rect.width * (area.x + area.width / 2),
+        y: rect.y + rect.height * (area.y + area.height) + ground[i], height: rect.height * area.height };
+    })) : undefined, [sources, mode, samples, focus.tracks, anchors, ground]);
   const images = useRef<Pair<HTMLImageElement | null>>([null, null]);
   function calibrate(i: Lane, image: HTMLImageElement) {
     const sample = shown[i];
@@ -147,11 +156,21 @@ function AuditionPlayer({ invoke, cards: selected, close, onLocate }: Props & { 
   }
   function sync(next: SyncMode, markers = events) {
     setPlaying(undefined); setMode(next); setEvents(markers);
+    if (markers !== events) setMarked(true);
     const adjusted = auditionClock(pair(i => ({ ...sources[i], event: markers[i] })), next);
     setTime(pair(i => next === 'individual' ? adjusted.at(i, frames[i]) : adjusted.at(basis, frames[basis])));
   }
   function master(i: Lane) {
     setPlaying(undefined); setBasis(i); setRange([0, sources[i].count - 1]);
+  }
+  function review(targets: Pair<number>, event = false) {
+    setPlaying(undefined);
+    const next = event ? 'event' : mode;
+    const aligned = auditionClock(sources, next);
+    const slower = sources[0].fps <= sources[1].fps ? 0 : 1;
+    setMode(next);
+    setTime(pair(i => next === 'individual' ? aligned.at(i, targets[i]) : aligned.at(slower, targets[slower])));
+    for (const i of lanes) request(i, targets[i]);
   }
   return <dialog ref={dialog} className="arsenal-audition" aria-label="双人动态试镜" onCancel={close}
     onKeyDown={e => { if (e.key === 'Escape' || e.key === 'Tab') e.stopPropagation(); }}>
@@ -165,21 +184,31 @@ function AuditionPlayer({ invoke, cards: selected, close, onLocate }: Props & { 
         {lanes.map(i => <option value={i} key={i}>{names[i]} {independent ? '单独播放' : '为基准'}</option>)}
       </select>
       <Button variant="secondary" onClick={() => setOriginal(!original)}>{original ? '原尺寸' : '等高'}</Button>
+      <Button variant="secondary" disabled={!ready} aria-pressed={focus.open} onClick={() => {
+        if (focus.open) focus.clear();
+        else { setPlaying(undefined); focus.setOpen(true); }
+      }}>{focus.open ? '取消放大' : '跟随放大'}</Button>
+      {focus.open && <select aria-label="圈选位置" value={focus.role} onChange={e => focus.setRole(Number(e.target.value) as Lane)}>
+        <option value={0}>圈选局部</option><option value={1}>圈选接触物</option>
+      </select>}
       {!ready && <output>读取 {progress}</output>}
       <IconButton aria-label="退出动态试镜" variant="secondary" icon={<X size={16} />} onClick={close} />
     </div>
     <div className="arsenal-audition-pair">{lanes.map(i => {
       const sample = shown[i], status = describeSample(samples[i], frames[i]);
       const card = cards[i];
-      return <section key={i} aria-label={'试镜 ' + names[i]}>
+      return <section key={i} aria-label={'试镜 ' + names[i]} data-focusing={focus.open}>
         <strong title={card.candidate.relativePath}>{names[i]} · {card.candidate.libraryItemName}</strong>
         <div className="arsenal-audition-stage">
           {sample && <img alt={'试镜 ' + names[i] + ' 源帧 ' + (sample.frameIndex + 1)} draggable={false}
             ref={image => { images.current[i] = image; }} onLoad={e => { if (!saved[i]) calibrate(i, e.currentTarget); }}
             style={layout(i, sample)} src={'data:image/png;base64,' + sample.pngBase64} />}
+          {focus.open && sample && <FocusPick sample={sample} style={layout(i, sample)} tracks={focus.tracks[i]} freeze={() => setPlaying(undefined)}
+            pick={region => { setPlaying(undefined); void focus.mark(i, sample.frameIndex, region); }} />}
           <output>{positions[i].ended ? '已结束 · ' : positions[i].waiting ? '等待 · ' : ''}
             {ready ? status : ''}{status && sample && status === '预览抽帧' ? ' · 显示 ' + (sample.frameIndex + 1) : ''}</output>
         </div>
+        {focus.open && <FocusView track={focus.tracks[i][focus.role]} pending={focus.status[i]} sample={sample} />}
         <div className="arsenal-audition-tools">
           <input aria-label={names[i] + ' 源帧'} type="number" min={1} max={card.frameCount} value={frames[i] + 1}
             disabled={!ready} onChange={e => seek(i, Number(e.target.value) - 1)} />
@@ -225,5 +254,8 @@ function AuditionPlayer({ invoke, cards: selected, close, onLocate }: Props & { 
           setRange(i ? [Math.min(range[0]!, n), n] : [n, Math.max(range[1]!, n)]);
         }} />)}
     </div>
+    {focus.open && comparison && <DifferenceControls results={comparison} jump={review}
+      eventMs={marked ? events[0] * 1000 / sources[0].fps - events[1] * 1000 / sources[1].fps : undefined}
+      align={() => marked ? review(events, true) : sync('event', frames)} />}
   </dialog>;
 }

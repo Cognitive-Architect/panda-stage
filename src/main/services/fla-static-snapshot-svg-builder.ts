@@ -3296,6 +3296,7 @@ export async function buildSvgForRenderTarget(
   resolveBitmapMedia: FlaStaticSnapshotBitmapMediaLookup = () => ({ ok: false, reason: 'missing' }),
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   options?: {
+    readonly observeDisplayList?: (displayList: FlaResolvedDisplayList) => void;
     readonly symbolVisibility?: FlaSymbolVisibility;
     readonly maxPathCommandsPerShape?: number;
     readonly maxPathCommandsPerComposition?: number;
@@ -3315,6 +3316,7 @@ export async function buildSvgForRenderTarget(
   const resolveStartedAt = startFlaProfile();
   const resolved = resolveTargetDisplayList(source, target);
   if (!resolved.ok) return resolved;
+  options?.observeDisplayList?.(resolved.displayList);
   finishFlaProfile('fla.preview.display-list-resolve', resolveStartedAt, details);
   if (target.compatibility.includes('unknown') &&
       catalogSupportReason(resolved.shapeBlocks, resolved.displayList, resolveBitmapMedia, true, resolved.staticTextBlocks).isBlank) {

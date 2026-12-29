@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { BitmapSkinAffineMatrixSchema } from '../domain/models/characterBitmapSkin';
 import { BundleLinkSummary } from './arsenal-bundle';
 import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './library-image-sequence-api';
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
@@ -580,6 +581,7 @@ export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 const MotionSample = z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
   sourceRect: z.strictObject({ x: z.number(), y: z.number(), ...extent }).optional(),
+  parts: z.array(z.strictObject({ path: z.string().max(500), matrix: BitmapSkinAffineMatrixSchema })).max(64).optional(),
   heldSpan: z.literal(true).optional(),
   fps: z.number().positive().optional(), originalSize: OriginalSize.optional(), pngBase64: z.base64() });
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
