@@ -12,6 +12,7 @@ import {
   LayerService,
   ProjectSchema,
   pruneFlaGraphicInstanceTransformOverrides,
+  resolveInstanceDrawings,
   type FlaGraphicDefinition,
   type FlaGraphicStructure,
   type FlaGraphicStructureNode,
@@ -898,6 +899,10 @@ export class FlaGraphicInstanceCommitService {
                 const overrides = pruneFlaGraphicInstanceTransformOverrides(
                   layer.flaGraphicInstanceTransformOverrides,
                   upgradedStructure,
+                  {
+                    instanceShapeOverrides: resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides),
+                    sharedShapeOverrides: definition.flaGraphicSharedShapeOverrides,
+                  },
                 );
                 if (overrides === layer.flaGraphicInstanceTransformOverrides) {
                   return layer;
