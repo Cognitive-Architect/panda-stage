@@ -394,7 +394,9 @@ export class ExportService {
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
   private foregroundRequest?: { priority: ForegroundRenderPriority; requestedAt: number; grant: () => Promise<void> };
-  private foregroundOwnsRenderer = false;
+  private foregroundTurn?: Promise<void>;
+  private activatingExport = false;
+  private get foregroundOwnsRenderer(): boolean { return !!this.foregroundTurn; }
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
   private lastMp4?: PublishedMp4;
@@ -637,24 +639,40 @@ export class ExportService {
       this.foregroundRequest = { priority, requestedAt: performance.now(), grant: () => {
         signal.removeEventListener('abort', abort);
         this.foregroundRequest = undefined;
-        this.foregroundOwnsRenderer = true;
-        return new Promise<void>(finished => {
+        this.foregroundTurn = new Promise<void>(finished => {
           let released = false;
           resolve(() => {
             if (released) return;
             released = true;
-            this.foregroundOwnsRenderer = false;
+            this.foregroundTurn = undefined;
             finished();
           });
         });
+        return this.foregroundTurn;
       } };
       signal.addEventListener('abort', abort, { once: true });
       this.notifyRendererAvailable();
     });
   }
 
+  /** One accepted snapshot may be overtaken by a short observation while
+   * its media are being verified. Reserve the next safe boundary, without
+   * waiting for the entire observation queue to drain. */
+  async startAfterForeground<T>(start: () => T, signal: AbortSignal): Promise<T> {
+    if (this.activatingExport) throw new Error('Another formal export is starting.');
+    this.activatingExport = true;
+    try {
+      if (this.foregroundTurn) await this.waitOutForeground(this.foregroundTurn, signal);
+      signal.throwIfAborted();
+      return start();
+    } finally {
+      this.activatingExport = false;
+      this.notifyRendererAvailable();
+    }
+  }
+
   private notifyRendererAvailable(): void {
-    if (!this.cacheChange && !this.activeJob?.foregroundHandoff && !this.foregroundOwnsRenderer &&
+    if (!this.activatingExport && !this.cacheChange && !this.activeJob?.foregroundHandoff && !this.foregroundOwnsRenderer &&
         !this.reservesFrameRenderer()) void this.foregroundRequest?.grant();
   }
 

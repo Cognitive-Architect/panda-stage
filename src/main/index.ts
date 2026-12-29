@@ -451,28 +451,34 @@ async function initialize(): Promise<void> {
     }
   });
   async function startFormalExport(request: ExportStartFormalRequest,
-    onMedia?: (metadata: FullProbeExportResult['probe']) => void): Promise<ExportStartResponse> {
+    onMedia?: (metadata: FullProbeExportResult['probe']) => void, cancellation?: AbortSignal): Promise<ExportStartResponse> {
     const preparation = exportPreparationService;
     if (!preparation || !exportService) {
       throw new Error('Formal export is unavailable.');
     }
     recordForegroundInteraction();
+    const owner = mainWindow;
+    const service = exportService;
     const releasePreparationHold = arsenalForeground.holdExportPreparation();
     const input = await preparation.acquireCandidateForExport(
       request.snapshotId,
       request.reuseSnapshot,
     ).catch(error => { releasePreparationHold(); throw error; });
+    const closed = new AbortController();
+    const onClosed = () => closed.abort();
+    const signal = cancellation ? AbortSignal.any([closed.signal, cancellation]) : closed.signal;
     let handle;
     try {
-      if (frameObservationJobs?.hasActiveCapture()) {
-        throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
-      }
+      if (quitting || owner !== mainWindow || owner?.isDestroyed()) closed.abort();
+      else owner?.once('closed', onClosed);
+      signal.throwIfAborted();
       recordForegroundInteraction();
-      await exportService.interruptIdle();
+      await service.interruptIdle();
       await frameObservationJobs?.discardPreparedFrame();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
-      handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
-        : exportService.startFormalExport(input, assertTarget);
+      handle = await service.startAfterForeground(() => input.candidate.pngSequence
+        ? service.startPngSequenceExport(input, assertTarget)
+        : service.startFormalExport(input, assertTarget), signal);
     } catch (error) {
       formalOutputNameSeries.discardOutput(
         input.candidate.outputIntent.targetPath,
@@ -483,7 +489,10 @@ async function initialize(): Promise<void> {
         console.error('Export snapshot release failed.', cleanupError);
       }
       throw error;
-    } finally { releasePreparationHold(); }
+    } finally {
+      owner?.off('closed', onClosed);
+      releasePreparationHold();
+    }
     const finalizeCandidate = async () => {
       try {
         await preparation.finalizeCandidateExport(request.snapshotId);

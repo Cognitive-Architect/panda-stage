@@ -40,6 +40,7 @@ type Job = {
   copySettlement?: Promise<void>;
   prepareSettlement?: Promise<void>;
   launchSettlement?: Promise<void>;
+  launching?: AbortController;
   nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
   media?: Omit<FullProbeExportResult['probe'], 'raw'>;
   cleanupPending?: boolean;
@@ -54,7 +55,7 @@ export function createDesktopExportJobs(
   preparation: Pick<ExportPreparationService, 'selectOutput' | 'prepare' | 'cancel' | 'discard' | 'peekSnapshotRetryStatus'>,
   exporter: Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'getCompletedOutputPath'>
     & Partial<Pick<ExportService, 'waitForJob' | 'estimateReuse' | 'manageExportCache' | 'setDrawingMode' | 'subscribe'>>,
-  startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void) => Promise<ExportStartResponse>,
+  startFormalExport: (request: ExportStartFormalRequest, onMedia: (metadata: FullProbeExportResult['probe']) => void, signal: AbortSignal) => Promise<ExportStartResponse>,
   getSnapshot: (root: string, usage?: 'compare') => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null,
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
 ) {
@@ -173,21 +174,28 @@ export function createDesktopExportJobs(
     job.nativeJobId = undefined;
     job.diagnostic = undefined;
     job.media = undefined;
+    const launching = job.launching = new AbortController();
     job.launchSettlement = startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
       job.media = { codecName: media.codecName, pixelFormat: media.pixelFormat,
         width: media.width, height: media.height, fps: media.fps, frameCount: media.frameCount, durationSeconds: media.durationSeconds,
         hasAudio: media.hasAudio, audioCodecName: media.audioCodecName, audioSampleRate: media.audioSampleRate,
         audioChannels: media.audioChannels, audioStartSeconds: media.audioStartSeconds, audioDurationSeconds: media.audioDurationSeconds,
         formatDurationSeconds: media.formatDurationSeconds };
-    }).then((started) => {
+    }, launching.signal).then((started) => {
       job.nativeJobId = started.jobId;
       job.phase = 'running';
       if (job.cancelling && !exporter.cancelJob(started.jobId)) job.cancelling = false;
-    }, (error: unknown) => {
+    }, async (error: unknown) => {
+      if (launching.signal.aborted) {
+        job.phase = 'cancelled';
+        job.cancelling = false;
+        await discard(job, candidate);
+        return;
+      }
       job.phase = 'failed';
       job.cancelling = false;
       job.error = error instanceof Error ? error.message : 'Formal export could not start.';
-    }).finally(changed);
+    }).finally(() => { delete job.launching; changed(); });
   }
 
   async function prepare(job: Job, root: string, snapshot: NonNullable<ReturnType<typeof getSnapshot>>, cmd: PrepareCommand): Promise<void> {
@@ -396,6 +404,7 @@ export function createDesktopExportJobs(
       else if (job.phase === 'preparing' || job.phase === 'starting') {
         job.cancelling = true;
         job.estimating?.abort();
+        job.launching?.abort();
         preparation.cancel(job.id);
         accepted = true;
       } else if (job.phase === 'prepared' && job.candidate) {

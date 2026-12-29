@@ -878,6 +878,45 @@ describe('ExportService', () => {
     expect(result.render.peakPendingWrites).toBe(2);
   });
 
+  it('starts the accepted snapshot after an immediate capture, ahead of the next observation', async () => {
+    const renderer = new MemoryRenderer();
+    const fs = new MemoryFileSystem();
+    const media = new MemoryMediaAdapter(fs);
+    media.result = { ...probeResult, frameCount: 12, durationSeconds: 0.5, hasAudio: false, audioStreamCount: 0 };
+    const service = new ExportService(renderer, fs, media);
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 500, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static', renderSettings: freezeMp4OutputProfile(),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const release = await service.acquireForegroundRenderer(new AbortController().signal);
+    const start = vi.fn(() => service.startFormalExport(input, async () => undefined));
+    const pending = service.startAfterForeground(start, new AbortController().signal);
+    await Promise.resolve();
+    expect(start).not.toHaveBeenCalled();
+    release();
+    const next = service.acquireForegroundRenderer(new AbortController().signal);
+    const job = await pending;
+    expect(start).toHaveBeenCalledOnce();
+    (await next)();
+    await job.completion;
+    expect(renderer.requests).toHaveLength(12);
+  });
+
+  it('drops a cancelled start before the observation releases the renderer', async () => {
+    const service = new ExportService(new MemoryRenderer(), new MemoryFileSystem());
+    const release = await service.acquireForegroundRenderer(new AbortController().signal);
+    const start = vi.fn();
+    const stop = new AbortController();
+    const pending = service.startAfterForeground(start, stop.signal);
+    stop.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    release();
+    await Promise.resolve();
+    expect(start).not.toHaveBeenCalled();
+    expect(service.getActiveJobId()).toBeNull();
+  });
+
   it('releases the single formal renderer before software encoding and does not cancel another capture', async () => {
     const renderer = new MemoryRenderer();
     const fs = new MemoryFileSystem();
