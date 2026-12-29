@@ -1,6 +1,7 @@
 import * as compositionPlayback from '../../src/domain/composition-playback';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent } from '../../src/domain/services/CompositionService';
 import { inspectProduction } from '../../src/main/services/export-production-check';
+import { SEGMENT_CACHE_BYTES, segmentReadBatchSize } from '../../src/main/services/export-cache-budget';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { deliveryProject } from '../../src/shared/export-delivery';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
@@ -335,6 +336,76 @@ afterEach(async () => {
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
+});
+
+it.each([false, true])('overlaps only bounded native preparation reads and preserves ordered frozen media (large: %s)', async large => {
+  const bytes = new Map<string, Uint8Array>();
+  const project = projectWithMedia(bytes);
+  if (large) {
+    for (const asset of project.assets) {
+      const media = new Uint8Array(SEGMENT_CACHE_BYTES + 1);
+      bytes.set(asset.id, media);
+      asset.sha256 = hash(media);
+    }
+  }
+  const reader = new MainProjectAssetReader();
+  let active = 0;
+  let peak = 0;
+  const reads: string[] = [];
+  const sizes = vi.spyOn(reader, 'getByteLength').mockImplementation(async (_, asset) => bytes.get(asset.id)!.length);
+  vi.spyOn(reader, 'read').mockImplementation(async (_, _project, asset) => {
+    reads.push(asset.id);
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return { bytes: bytes.get(asset.id)!, mimeType: asset.mimeType };
+  });
+  const fixture = await harness({ reader, project });
+  const selection = await selectOutput(fixture);
+  const prepared = await fixture.service.prepare({ ...requestFor(fixture, selection.selectionId),
+    output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: true } });
+  if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
+  const order = sizes.mock.calls.map(([, asset]) => asset.id);
+  expect(order.length).toBeGreaterThan(1);
+  expect(reads).toEqual(order);
+  expect(prepared.candidate.mediaManifest.map(entry => entry.assetId)).toEqual(order);
+  expect(peak).toBe(large ? 1 : Math.min(order.length, segmentReadBatchSize()));
+  expect(active).toBe(0);
+});
+
+it('drains native media writes before removing a cancelled snapshot', async () => {
+  const bytes = new Map<string, Uint8Array>();
+  const project = projectWithMedia(bytes);
+  const reader = new MainProjectAssetReader();
+  const fixture = await harness({ reader, project });
+  vi.spyOn(reader, 'getByteLength').mockImplementation(async (_, asset) => bytes.get(asset.id)!.length);
+  vi.spyOn(reader, 'read').mockImplementation(async (_, _project, asset) => ({
+    bytes: bytes.get(asset.id)!, mimeType: asset.mimeType,
+  }));
+  const write = fixture.fileStore.writeAsset.bind(fixture.fileStore);
+  const remove = fixture.fileStore.delete.bind(fixture.fileStore);
+  let active = 0;
+  let started!: () => void;
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  const drain = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(fixture.fileStore, 'writeAsset').mockImplementation(async (...args) => {
+    active++;
+    started();
+    await drain;
+    try { return await write(...args); } finally { active--; }
+  });
+  let unfinished = -1;
+  vi.spyOn(fixture.fileStore, 'delete').mockImplementation(async id => { unfinished = active; await remove(id); });
+  const selection = await selectOutput(fixture);
+  const request = { ...requestFor(fixture, selection.selectionId), output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION };
+  const pending = fixture.service.prepare(request);
+  await waiting;
+  expect(fixture.service.cancel(request.attemptId)).toBe(true);
+  release();
+  await expect(pending).resolves.toMatchObject({ status: 'CANCELLED' });
+  expect(unfinished).toBe(0);
+  await expect(readdir(fixture.fileStore.rootDirectory)).resolves.toEqual([]);
 });
 
 it('checks the chosen cut with actual subtitle wrapping, crop, primary font and disk estimate without blocking', async () => {

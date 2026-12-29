@@ -67,6 +67,7 @@ import {
   NodeExportPreparationFileStore,
   type ExportPreparationCleanupFailure,
 } from './ExportPreparationFileStore';
+import { SEGMENT_CACHE_BYTES, segmentReadBatchSize } from './export-cache-budget';
 import { isInsideDirectory, resolveProjectAssetPath } from './project-asset-path';
 
 export interface TrackedProjectSnapshot {
@@ -234,6 +235,24 @@ export async function assertFrozenOutputUnchanged(candidate: ExportPreparationCa
     throw new Error('OUTPUT_TARGET_CHANGED');
   }
   if (!sameTarget(expected, current)) throw new Error('OUTPUT_TARGET_CHANGED');
+}
+
+/** Small native files share the existing bounded segment I/O allowance.
+ * Drain the group before reporting errors or cleaning a cancelled snapshot,
+ * and expose results in authored order regardless of completion order. */
+async function* preparationReads<T, R>(entries: readonly T[], parallel: boolean,
+  read: (entry: T) => Promise<R>, size?: (entry: T) => number) {
+  const limit = parallel ? segmentReadBatchSize() : 1;
+  for (let from = 0; from < entries.length;) {
+    let end = from + 1;
+    if (!size || size(entries[from]!) <= SEGMENT_CACHE_BYTES) {
+      while (end < entries.length && end - from < limit && (!size || size(entries[end]!) <= SEGMENT_CACHE_BYTES)) end++;
+    }
+    const batch = entries.slice(from, end);
+    const settled = await Promise.allSettled(batch.map(read));
+    for (const [i, result] of settled.entries()) yield [batch[i]!, result] as const;
+    from = end;
+  }
 }
 
 class PreparationCancelledError extends Error {}
@@ -835,13 +854,17 @@ export class ExportPreparationService {
         );
       }
 
-      for (const entry of media) {
+      const parallel = workbench && this.mediaReader instanceof MainProjectAssetReader &&
+        this.fileStore instanceof NodeExportPreparationFileStore;
+      const sizes = preparationReads(media, parallel, async entry => {
+        this.throwIfCancelled(active);
+        return this.mediaReader.getByteLength(request.projectRoot, entry.asset);
+      });
+      for await (const [entry, result] of sizes) {
         this.throwIfCancelled(active);
         try {
-          const byteLength = await this.mediaReader.getByteLength(
-            request.projectRoot,
-            entry.asset,
-          );
+          if (result.status === 'rejected') throw result.reason;
+          const byteLength = result.value;
           mediaSizes.set(entry.asset.id, byteLength);
           budgetEntries.push({
             byteLength, kind: entry.asset.kind,
@@ -911,73 +934,26 @@ export class ExportPreparationService {
       await this.fileStore.create(snapshotId);
       snapshotDirectoryCreated = true;
       const mediaManifest: ExportPreparationMediaManifestEntry[] = [];
-      for (const entry of media) {
+      const available = media.filter(entry => mediaSizes.has(entry.asset.id));
+      const frozen = preparationReads(available, parallel, async entry => {
         this.throwIfCancelled(active);
-        const expectedSize = mediaSizes.get(entry.asset.id);
-        if (expectedSize === undefined) continue;
-        let loaded: { bytes: Uint8Array; mimeType: string };
-        let digest = '';
-        try {
-          loaded = await this.mediaReader.read(
-            request.projectRoot,
-            project,
-            entry.asset,
-          );
-          this.throwIfCancelled(active);
-          digest = createHash('sha256')
-            .update(loaded.bytes)
-            .digest('hex');
-          if (
-            loaded.bytes.byteLength !== expectedSize ||
-            digest !== entry.asset.sha256 ||
-            loaded.mimeType !== entry.asset.mimeType
-          ) {
-            throw new Error(
-              'Media bytes, MIME type, or content hash changed during preparation.',
-            );
-          }
-        } catch (error) {
-          diagnosticDetails.push(
-            'Content validation for asset ' +
-              entry.asset.id +
-              ': ' +
-              errorMessage(error),
-          );
-          if (entry.optionalExpression) continue;
-          issues.push(
-            this.mediaUnavailableIssue(
-              entry.usages[0] ?? '工程素材',
-              error,
-            ),
-          );
-          continue;
+        const loaded = await this.mediaReader.read(request.projectRoot, project, entry.asset);
+        this.throwIfCancelled(active);
+        const digest = createHash('sha256').update(loaded.bytes).digest('hex');
+        if (loaded.bytes.byteLength !== mediaSizes.get(entry.asset.id) ||
+            digest !== entry.asset.sha256 || loaded.mimeType !== entry.asset.mimeType) {
+          throw new Error('Media bytes, MIME type, or content hash changed during preparation.');
         }
-
         const contentHandleId = randomUUID();
         let contentRelativePath: string;
         try {
           contentRelativePath = await this.fileStore.writeAsset(
-            snapshotId,
-            contentHandleId,
-            loaded.mimeType,
-            loaded.bytes,
+            snapshotId, contentHandleId, loaded.mimeType, loaded.bytes,
           );
         } catch (error) {
-          diagnosticDetails.push(
-            'Temporary copy for asset ' +
-              entry.asset.id +
-              ': ' +
-              errorMessage(error),
-          );
-          issues.push(
-            this.preparationFailedIssue(
-              entry.usages[0] ?? '工程素材',
-              error,
-            ),
-          );
-          continue;
+          return { copied: false as const, error };
         }
-        mediaManifest.push({
+        const manifest: ExportPreparationMediaManifestEntry = {
           assetId: entry.asset.id,
           kind: entry.asset.kind,
           sourceRelativePath: entry.asset.relativePath,
@@ -987,7 +963,21 @@ export class ExportPreparationService {
           sha256: digest,
           byteLength: loaded.bytes.byteLength,
           usages: entry.usages.slice(0, 200),
-        });
+        };
+        return { copied: true as const, manifest };
+      }, entry => mediaSizes.get(entry.asset.id)!);
+      for await (const [entry, result] of frozen) {
+        this.throwIfCancelled(active);
+        const location = entry.usages[0] ?? '工程素材';
+        if (result.status === 'rejected') {
+          diagnosticDetails.push('Content validation for asset ' + entry.asset.id + ': ' + errorMessage(result.reason));
+          if (!entry.optionalExpression) issues.push(this.mediaUnavailableIssue(location, result.reason));
+        } else if (!result.value.copied) {
+          diagnosticDetails.push('Temporary copy for asset ' + entry.asset.id + ': ' + errorMessage(result.value.error));
+          issues.push(this.preparationFailedIssue(location, result.value.error));
+        } else {
+          mediaManifest.push(result.value.manifest);
+        }
       }
 
       this.throwIfCancelled(active);
