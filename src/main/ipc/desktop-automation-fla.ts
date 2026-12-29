@@ -1,4 +1,5 @@
 import { summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
+import { AnimationMotionOccurrenceSchema, type AnimationMotionOccurrence } from '../../domain/models/animation';
 import { randomUUID } from 'node:crypto';
 import type { ArsenalHandoffPresentationPins, ArsenalInspectionHandoff } from '../../shared/fla-library-api';
 import { isDeepStrictEqual } from 'node:util';
@@ -98,7 +99,9 @@ function visiblePartBounds({ bytes, width, height }: { bytes: Uint8Array; width:
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number; motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
+type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number;
+  motionOrigin?: { root: string; relativePath: string };
+  motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
 
 function matchesSelection(target: FlaRenderTarget, selection: SymbolSelection) {
   return selection.sourceTimelineIndex === undefined
@@ -352,6 +355,24 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
     isMotionSelectionJob(id: string) { return !!jobs.get(id)?.symbol?.motionSelection; },
+    // Never take an authoring address from renderer input. Recheck the live
+    // source and the exact interval when an inspected motion is committed.
+    async motionForSequence(sessionId: string, sequenceId: string, mayPreview: (source: string) => boolean):
+      Promise<AnimationMotionOccurrence | null | undefined> {
+      for (const job of jobs.values()) {
+        if (!job.result?.ok || job.result.sessionId !== sessionId || !job.symbol?.motionSelection) continue;
+        const { previewId, sourceTimelineIndex } = job.symbol;
+        const sequence = job.sequence;
+        if (!previewId || sequence?.id !== sequenceId || sequence.status !== 'completed') return null;
+        const result = await this.symbolFrames(job.id, previewId, '', 0, 5, undefined, mayPreview);
+        if (!result.ok || job.sequence !== sequence || !mayPreview(job.sourcePath)) return null;
+        const motion = result.data.motion as ReturnType<typeof summarizeFlaSourceMotion>;
+        if (motion?.status !== 'measured') return null;
+        return AnimationMotionOccurrenceSchema.parse({ ...motion.occurrence,
+          ...(sourceTimelineIndex !== undefined && { sourceTimelineIndex }) });
+      }
+      return undefined;
+    },
     start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string, reuse?: { jobId: string; resumeId: string; previewId: string }): DesktopAutomationResult {
       const prior = resumeId && [...jobs.values()].find(job => job.resume?.id === resumeId);
       if (prior) {
@@ -550,7 +571,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },
     async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5, motionRange?: FlaSourceMotionRange,
-      mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+      mayPreview?: (source: string) => boolean,
+      cuts?: { label?: string; startFrameIndex: number; endFrameIndex: number }[]): Promise<DesktopAutomationResult> {
       const current = live(id);
       const selected = current?.job.symbol;
       const shown = current?.job.shown?.get(previewId);
@@ -559,6 +581,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!matchesSelection(shown.snapshot.target, selected)) return missing();
       const identity = selected.sourceTimelineIndex === undefined
         ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
+      if (cuts && (!selected.motionSelection || !selected.motionOrigin))
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select an exact motion candidate before cutting.' };
       if (selected.motionSelection) {
         const { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName } = selected.motionSelection;
         const bound = { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName };
@@ -599,9 +623,24 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         const motion = summarizeFlaSourceMotion(observed.motionRangeEvidence, frameRate);
         if (!motion) return unknownMotion('MOTION_UNSUPPORTED');
         const first = motion.samples[0]!, last = motion.samples.at(-1)!;
+        const context = { before: first.frameIndex > 0 ? first.frameIndex - 1 : null,
+          after: last.frameIndex + 1 < frameCount ? last.frameIndex + 1 : null };
+        if (cuts && selected.motionSelection && selected.motionOrigin) {
+          if (cuts.some(cut => cut.startFrameIndex < first.frameIndex || cut.endFrameIndex > last.frameIndex))
+            return { ok: false, code: 'INVALID_REQUEST', message: 'Inspect the extended interval before cutting.' };
+          const target = selected.sourceTimelineIndex === undefined ? { libraryItemName: selected.libraryItemName }
+            : { sourceTimelineIndex: selected.sourceTimelineIndex };
+          const segments = cuts.map(({ label, startFrameIndex, endFrameIndex }) => {
+            const samples = motion.samples.slice(startFrameIndex - first.frameIndex, endFrameIndex - first.frameIndex + 1);
+            return { label, motion: summarizeFlaSourceMotion({ status: 'measured', occurrence: motion.occurrence, samples }, frameRate),
+              nextCommand: { name: 'library.inspect', params: { ...selected.motionOrigin, ...target, expectedSource: pin.metadata,
+                frameIndex: startFrameIndex, motionSelection: { ...selected.motionSelection, startFrameIndex, endFrameIndex } } } };
+          });
+          return ok({ jobId: id, previewId, ...identity, frameCount, frameRate, context, segments, sourceDigest: pin.digest });
+        }
         const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId, startFrameIndex: first.frameIndex, endFrameIndex: last.frameIndex });
         return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
-          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion,
+          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion, context,
           ...(range.success && sequences && { nextCommand: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } }) });
       }
       const response = await snapshots.catalog(current.result.sessionId, {

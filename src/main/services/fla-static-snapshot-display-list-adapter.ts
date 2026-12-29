@@ -1147,6 +1147,7 @@ function parseDisplayElements(
       ...(transformationPoint ? { transformationPoint } : {}),
       libraryItemName: resolvedName,
       symbolType,
+      ...(child.attributes.name?.trim() && { instanceName: child.attributes.name }),
       ...(projection3D !== undefined ? { projection3D } : {}),
       ...(movieClipRun ? { movieClipRun } : {}),
       ...(child.attributes.loop !== undefined ? { playbackMode: child.attributes.loop } : {}),

@@ -153,6 +153,8 @@ export type FlaDisplayListElement =
       readonly transformationPoint?: { readonly x: number; readonly y: number };
       readonly libraryItemName: string;
       readonly symbolType: 'graphic' | 'movieclip' | 'button' | 'ik container';
+      /** Authored instance name, distinct from the shared library definition. */
+      readonly instanceName?: string;
       readonly movieClipRun?: { readonly start: number; readonly end: number };
       readonly projection3D?: FlaInstanceProjection | null;
       /** Raw XFL playback mode retained for bounded nested-frame selection. */

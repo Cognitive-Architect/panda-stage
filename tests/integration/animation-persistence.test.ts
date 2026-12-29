@@ -147,7 +147,9 @@ describe('formal animation persistence', () => {
     const commitService = new FlaFrameSequenceCommitService({
       projectService,
       getCurrentProjectSnapshot: (root) => root === projectRoot ? current : null,
-      getAnimationContext: async () => animationContext,
+      getAnimationContext: async () => ({ ...animationContext, motionOccurrence: {
+        symbol: '手', layerName: '托碗', authoredSpanStart: 0, sourceAddress: 'graphic:Walk/layer-0-span-0/0',
+      } }),
       sequenceStore: temporarySequenceStore(frames),
       createId: (() => {
         let index = 1;
@@ -243,6 +245,10 @@ describe('formal animation persistence', () => {
     expect(reopened.migrated).toBe(false);
     expect(reopened.project.animations).toEqual(committed.project.animations);
     expect(reopened.project.animations[0]?.durationMs).toBe(2_000 / 30);
+    expect(reopened.project.animations[0]?.source).toMatchObject({
+      sha256: 'a'.repeat(64), sourceFps: 30, startFrameIndex: 0, endFrameIndex: 1,
+      motionOccurrence: { symbol: '手', layerName: '托碗', authoredSpanStart: 0, sourceAddress: 'graphic:Walk/layer-0-span-0/0' },
+    });
     const reopenedShot = reopened.project.shots[0]!;
     const reopenedFirstLayer = reopenedShot.layers.find(
       (layer) => layer.id === placed.layer.id,

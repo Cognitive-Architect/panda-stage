@@ -323,6 +323,56 @@ it('previews the second of two identically named scenes, follows the first visib
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it('finds the named hand moving after F23 and returning to its start without stitching in a different hand', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-returning-hand-'));
+  const archive = await JSZip.loadAsync(await twoActors());
+  const document = await archive.file('DOMDocument.xml')!.async('string');
+  const key = (frame: number, duration: number, name: string, x: number) =>
+    `<DOMFrame index="${frame}" duration="${duration}"><elements>` +
+    `<DOMSymbolInstance name="${name}" libraryItemName="甲/背面" symbolType="graphic" loop="single frame">` +
+    `<matrix><Matrix a="1" b="0" c="0" d="1" tx="${x}" ty="40"/></matrix></DOMSymbolInstance></elements></DOMFrame>`;
+  const hand = (layer: string, middle: string) => `<DOMLayer name="${layer}"><frames>` +
+    key(0, 24, 'right', 0) + key(24, 1, 'right', 0) + key(25, 1, middle, 10) +
+    key(26, 10, 'right', 0) + '</frames></DOMLayer>';
+  archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+    '<layers>' + hand('右手', 'right') + hand('换人', 'other') +
+    '<DOMLayer name="身体"><frames>' + key(0, 36, 'body', 0) + '</frames></DOMLayer></layers>'));
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, libraryShelf: shelf });
+  try {
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    await shelf.setAgentAccess(dir, { level: 5 });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const result = (await run('library.motion', { roots: [dir], minPathLength: 20, maxDisplacement: 0 })).data;
+    expect(result.candidates).toMatchObject([{ range: { sourceLayerName: '右手' },
+      motion: { delta: { x: 0, y: 0 }, pathLength: 20, maxExcursion: 10, turns: [25], frameRate: 30 } }]);
+    const boundary = key(0, 24, 'left', 0) + key(24, 2, 'left', 10) + key(26, 1, 'left', 0) + key(27, 9, 'other', 50);
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+      '<layers><DOMLayer name="左手"><frames>' + boundary + '</frames></DOMLayer></layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    expect((await run('library.motion', { roots: [dir], minPathLength: 20, maxDisplacement: 0 })).data.candidates)
+      .toMatchObject([{ range: { startFrameIndex: 23, endFrameIndex: 26 }, motion: { turns: [25], pathLength: 20 } }]);
+    const layers = Array.from({ length: 13 }, (_, i) =>
+      `<DOMLayer name="背景${i}"><frames>${key(0, 36, 'still', 0)}</frames></DOMLayer>`).join('');
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+      '<layers>' + layers + hand('右手', 'right') + '</layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    let page = (await run('library.motion', { roots: [dir], minPathLength: 20, minTurns: 1 })).data;
+    expect(page.candidates).toEqual([]);
+    const first = page.continuations[0];
+    for (let i = 0; i < 4 && page.continuations.length; i++) {
+      const next = page.continuations[0];
+      page = (await run(next.name, next.params)).data;
+    }
+    expect(page.candidates).toMatchObject([{ range: { sourceLayerName: '右手' }, motion: { turns: [25] } }]);
+    await writeFile(path.join(dir, 'return.fla'), await twoActors());
+    expect((await run(first.name, first.params)).data).toMatchObject({ candidates: [], coverage: { sourcesUnknown: 1 } });
+  } finally { await close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translation across one authored span on the native socket (%s fps)', async frameRate => {
   const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-source-motion-'));
   const source = path.join(dir, 'movement.fla');
@@ -379,6 +429,19 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
       const precise = (await run('library.inspect.frames', preciseParams)).data;
       expect(precise).toMatchObject({ range: { startFrameIndex: 0, endFrameIndex: 7, occurrenceSymbol: '甲/背面', sourceLayerName: '向右' },
         motion: { direction: 'right' }, nextCommand: selectedStatus.actions.sequence });
+      const cut = (await run('library.inspect.frames', { ...preciseParams, motionCuts: [
+        { label: '准备', startFrameIndex: 0, endFrameIndex: 2 }, { label: '伸手', startFrameIndex: 3, endFrameIndex: 6 },
+      ] })).data;
+      expect(cut.segments).toMatchObject([
+        { label: '准备', motion: { pathLength: 20 }, nextCommand: { params: { frameIndex: 0, motionSelection: { endFrameIndex: 2 } } } },
+        { label: '伸手', motion: { pathLength: 30 }, nextCommand: { params: { frameIndex: 3, expectedSource: match.sourceVersion,
+          motionSelection: { digest: match.sourceDigest, sourceLayerName: '向右', startFrameIndex: 3, endFrameIndex: 6 } } } },
+      ]);
+      expect(cut.context).toMatchObject({ before: null, after: 8 });
+      expect(cut.nextCommand).toBeUndefined();
+      await expect(run('library.inspect.frames', { ...preciseParams, motionCuts: [
+        { startFrameIndex: 0, endFrameIndex: 8 },
+      ] })).rejects.toThrow();
       await expect(run('library.inspect.frames', { ...preciseParams, motionRange: { ...precise.range, sourceLayerName: '向左' } })).rejects.toThrow();
       await expect(run('library.inspect.frames', { ...preciseParams, motionRange: { ...precise.range, endFrameIndex: 6 } })).rejects.toThrow();
       const sequenceAction = precise.nextCommand;
@@ -387,6 +450,11 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
       await vi.waitFor(async () => expect((await run('fla.inspect.sequence.status', { jobId: selected.jobId, sequenceId: selectedSequenceId })).data)
         .toMatchObject({ status: 'completed', completedFrameCount: 8 }));
       expect(jobs.sequenceManifest(selected.jobId, selectedSequenceId)?.range).toMatchObject({ startFrameIndex: 0, endFrameIndex: 7 });
+      const sessionId = jobs.sequenceManifest(selected.jobId, selectedSequenceId)!.sessionId;
+      expect(await jobs.motionForSequence(sessionId, selectedSequenceId, () => true)).toMatchObject({
+        layerName: '向右', symbol: '甲/背面', sourceTimelineIndex: 0,
+      });
+      expect(await jobs.motionForSequence(sessionId, selectedSequenceId, () => false)).toBeNull();
       await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
         digest: '0'.repeat(64) } })).rejects.toThrow();
       await shelf.setAgentAccess(dir, { level: 1 });

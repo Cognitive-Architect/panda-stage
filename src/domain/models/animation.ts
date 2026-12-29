@@ -33,6 +33,13 @@ const AnimationFrameV22Schema = z
   })
   .strict();
 
+export const AnimationMotionOccurrenceSchema = z.strictObject({
+  symbol: z.string().min(1).max(500), layerName: z.string().min(1).max(500),
+  authoredSpanStart: z.int().nonnegative(), sourceAddress: z.string().min(1).max(16_384),
+  sourceTimelineIndex: z.int().nonnegative().optional(),
+});
+export type AnimationMotionOccurrence = z.infer<typeof AnimationMotionOccurrenceSchema>;
+
 const AnimationSourceSchema = z
   .object({
     frameNames: z.array(z.string().min(1).max(260)).max(ANIMATION_MAX_FRAMES).optional(),
@@ -49,6 +56,7 @@ const AnimationSourceSchema = z
     targetName: z.string().trim().min(1).max(500),
     // Exact original library path, distinct from the author-facing display label.
     sourceLibraryItemName: z.string().trim().min(1).max(500).optional(),
+    motionOccurrence: AnimationMotionOccurrenceSchema.optional(),
     startFrameIndex: z.number().int().nonnegative(),
     endFrameIndex: z.number().int().nonnegative(),
     sourceFps: z.number().finite().positive().max(1_000),

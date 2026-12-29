@@ -724,7 +724,9 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
     return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
   }
   const target = { code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
-    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex, ...(command.motionSelection && { motionSelection: command.motionSelection }),
+    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex,
+    ...(command.motionSelection && { motionSelection: command.motionSelection,
+      motionOrigin: { root: command.root, relativePath: command.relativePath } }),
     ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
   };
   if (!command.resume) return start(resolved.source, resolved.selectedVersion, target);
@@ -1454,13 +1456,14 @@ export async function compareDesktopLibraryAudio(root: string, command: Extract<
 export async function searchDesktopLibraryMotion(command: Extract<DesktopLibraryCommand, {name:'library.motion'}>,
   signal: AbortSignal, directoryIndex: typeof inMemoryDirectoryIndex, mayPreview: (source: string) => boolean): Promise<DesktopAutomationResult> {
   const found = await searchDesktopLibrary({ name: 'library.search', roots: command.roots, extensions: ['fla'],
-    offset: command.offset, limit: command.limit ?? 3 }, signal, directoryIndex);
+    offset: command.offset, limit: command.resume ? 1 : command.limit ?? 3 }, signal, directoryIndex);
   if (!found.ok) return found;
   const files = found.data.candidates as {root: string; relativePath: string; sourcePath: string; sourceVersion: string; bytes: number}[];
   const deadline = Date.now() + 8_000;
   const results: { row: object; lexical: string; canonical: string; version: string }[] = [];
   let sourcesObserved = 0, sourcesUnknown = 0, rangesUnknown = 0, budgetLimited = false;
-  for (const file of files) {
+  const continuations: object[] = [];
+  for (const [fileIndex, file] of files.entries()) {
     if (signal.aborted || Date.now() >= deadline) { budgetLimited = true; sourcesUnknown++; continue; }
     if (!mayPreview(file.sourcePath) || file.bytes > 64 * 1024 * 1024) { sourcesUnknown++; continue; }
     try {
@@ -1471,20 +1474,31 @@ export async function searchDesktopLibraryMotion(command: Extract<DesktopLibrary
         yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
       if (!execution.shouldContinue()) { sourcesUnknown++; continue; }
       const raw = await readFlaSourceBytes(resolved.source, signal, resolved.sourceVersion);
+      if (command.resume && (command.resume.digest !== raw.sha256 || command.resume.relativePath !== file.relativePath)) {
+        sourcesUnknown++;
+        continue;
+      }
       if (!execution.shouldContinue()) { sourcesUnknown++; continue; }
       const prepared = await prepareFlaStaticSnapshotDisplaySource(raw.bytes, 'catalog', execution);
       if (!prepared.ok) { sourcesUnknown++; continue; }
-      const observed = await discoverFlaSourceMotionRanges(prepared.source, execution);
+      const observed = await discoverFlaSourceMotionRanges(prepared.source, execution, command.resume);
       const local = await queryWindowsFileAvailability(resolved.source, signal);
       if (!execution.shouldContinue() || local !== 'local' ||
         !matchesSelectedSourceSync(file.sourcePath, resolved.sourceVersion, resolved.source)) { sourcesUnknown++; continue; }
       sourcesObserved++;
       rangesUnknown += observed.unknownRanges;
       budgetLimited ||= observed.truncated;
+      if (observed.next) {
+        const { name, ...params } = command;
+        continuations.push({ name, params: { ...params, offset: (command.offset ?? 0) + fileIndex, limit: 1,
+          resume: { ...observed.next, relativePath: file.relativePath, digest: raw.sha256 } } });
+      }
       for (const {query, motion} of observed.rows) {
         const displacement = Math.hypot(motion.delta.x, motion.delta.y);
         if (command.direction && motion.direction !== command.direction ||
           displacement < (command.minDisplacement ?? 0) || displacement > (command.maxDisplacement ?? Infinity) ||
+          motion.pathLength < (command.minPathLength ?? 0) || motion.maxExcursion < (command.minExcursion ?? 0) ||
+          motion.turns.length < (command.minTurns ?? 0) ||
           motion.speed.mean < (command.minSpeed ?? 0) || motion.speed.mean > (command.maxSpeed ?? Infinity)) continue;
         const {startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName} = query;
         if (!occurrenceSymbol || occurrenceSymbol.length > 500 || !sourceLayerName || sourceLayerName.length > 500) { rangesUnknown++; continue; }
@@ -1502,7 +1516,7 @@ export async function searchDesktopLibraryMotion(command: Extract<DesktopLibrary
   }
   const candidates = results.filter(entry => !signal.aborted && localPaths.has(entry.canonical) && mayPreview(entry.canonical) &&
     matchesSelectedSourceSync(entry.lexical, entry.version, entry.canonical)).map(entry => entry.row);
-  return {ok: true, data: { candidates, nextOffset: found.data.nextOffset, coverage: {
+  return {ok: true, data: { candidates, continuations, nextOffset: found.data.nextOffset, coverage: {
     sourcesObserved, sourcesUnknown, rangesUnknown, budgetLimited, complete: false,
     scope: 'ordinary-local-fla-authored-spans', unknown: ['startPose','endPose','contact','loop','sound','untested-spans'] } }};
 }

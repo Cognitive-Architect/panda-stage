@@ -1274,7 +1274,7 @@ async function initialize(): Promise<void> {
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
-    getAnimationContext: async (sessionId, renderTargetId) => {
+    getAnimationContext: async (sessionId, renderTargetId, sequenceId) => {
       const session = flaImportService.getSession(sessionId);
       const bytes = session?.sourceBytes;
       if (!session || !bytes) return null;
@@ -1289,7 +1289,11 @@ async function initialize(): Promise<void> {
       };
       const target = await findTarget(false) ?? await findTarget(true);
       if (!target) return null;
+      const motionOccurrence = await libraryInspection.motionForSequence(sessionId, sequenceId,
+        source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2));
+      if (motionOccurrence === null) return null;
       return {
+        ...(motionOccurrence && { motionOccurrence }),
         source: {
           basename: session.ir.source.basename,
           sha256: session.ir.source.sha256,
