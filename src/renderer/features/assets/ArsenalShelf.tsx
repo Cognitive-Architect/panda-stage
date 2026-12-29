@@ -50,10 +50,13 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
   const [comparisonPair, setComparisonPair] = useState<string[]>([]);
   const dragging = useRef<string | undefined>(undefined);
   const board = useRef<HTMLDivElement>(null);
-  const views = useRef(new Map<HandoffPurpose, { page: number; scroll: number; original: boolean }>());
+  const handoffList = useRef<HTMLDivElement>(null);
+  const views = useRef(new Map<HandoffPurpose, { page: number; scroll: number; focus: string; original: boolean }>());
   useLayoutEffect(() => {
     const previous = views.current.get(handoffPurpose);
-    if (previous && board.current) board.current.scrollTop = previous.scroll;
+    if (!previous) return;
+    if (board.current) board.current.scrollTop = previous.scroll;
+    handoffList.current?.style.setProperty('--compare-focus', previous.focus);
   }, [handoffPurpose]);
   const [group, setGroup] = useState<Group>('active');
   const [items, setItems] = useState<ArsenalCard[]>([]);
@@ -441,11 +444,14 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
         {!!comparisonPair.length && <Button variant="secondary" disabled={boardLocked} onClick={() => setComparisonPair([])}>取消对照</Button>}
         <select aria-label="观察目的" value={handoffPurpose} disabled={boardLocked} onChange={event => {
           const purpose = event.target.value as HandoffPurpose;
-          const view = { page, scroll: board.current?.scrollTop ?? 0, original: comparison.original };
+          const view = { page, scroll: board.current?.scrollTop ?? 0, original: comparison.original,
+            focus: handoffList.current?.style.getPropertyValue('--compare-focus') ?? '' };
           void refreshPresentation(() => {
             views.current.set(handoffPurpose, view);
-            const next = views.current.get(purpose);
-            setHandoffPurpose(purpose); setHandoffPage(next?.page ?? 0); comparison.setOriginal(next?.original ?? (purpose === 'ratio' || view.original));
+            // Rechecking temporarily hides the cards, which can clamp the board's scroll range.
+            const next = views.current.get(purpose) ?? { ...view, page: 0, original: purpose === 'ratio' || view.original };
+            views.current.set(purpose, next);
+            setHandoffPurpose(purpose); setHandoffPage(next.page); comparison.setOriginal(next.original);
           });
         }}>
           {Object.entries(handoffPurposes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -500,7 +506,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
           onClick={() => { motion.stop(); onGap(row.candidate!, row.frameIndex!, row.sourceDigest!); }}>核对该候选帧</Button>}
       </div>)}
       </>}
-      {(!handoffBusy || handoffPresenting) && <div className="arsenal-shelf-list" data-compare={true} hidden={handoffBusy}
+      {(!handoffBusy || handoffPresenting) && <div ref={handoffList} className="arsenal-shelf-list" data-compare={true} hidden={handoffBusy}
         onDragStart={event => { dragging.current = (event.target as HTMLElement).closest<HTMLElement>('[data-board-row]')?.dataset.boardRow; }}
         onDragEnd={() => { dragging.current = undefined; }}
         onDragOver={event => {
