@@ -76,7 +76,10 @@ export function editMuseMiddle(project: Project, request: MuseCausalShorten) {
   const lost = (time: number) => time >= start && time < end;
   const shift = (time: number) => time >= end ? time - delta : time;
   const shot = span.shot;
-  if (shot.layers.some(layer => layer.locked || layer.contactPasses?.length || layer.endEffectorLocks ||
+  // Trimming an occurrence leaves the original plate and its lock untouched.
+  // Keep the independent performance checks below, including animated plates.
+  if (shot.layers.some(layer => (layer.locked && (layer.id !== shot.backgroundLayerId || layer.source.kind !== 'asset')) ||
+      layer.contactPasses?.length || layer.endEffectorLocks ||
       layer.shotMotion?.tracks.length || layer.creativeActionBindings?.length) ||
       shot.dialogues.some(line => line.endMs > out && line.startMs < span.sourceOutMs) ||
       shot.audioClips.some(clip => clip.endMs > out && clip.startMs < span.sourceOutMs) ||

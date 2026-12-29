@@ -4,14 +4,15 @@ import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 /** Synthetic repair-shop example. These are fictional author choices only. */
-export function museWatchFixture(options: { acting?: boolean; grips?: boolean } = {}) {
+export function museWatchFixture(options: { acting?: boolean; grips?: boolean; lockedBackdrop?: boolean } = {}) {
   const base = buildProject();
   const sourceId = crypto.randomUUID(), sequenceId = crypto.randomUUID(), assetId = crypto.randomUUID();
   const workId = crypto.randomUUID();
   const sha256 = 'a'.repeat(64);
   const names = ['第35章见表', '中场转交', '第80章父亲回来修表'];
   const shots = names.map(name => ({ ...base.shots[0]!, id: crypto.randomUUID(), name, durationMs: 1000,
-    layers: base.shots[0]!.layers.map(layer => ({ ...layer, id: crypto.randomUUID(), ...(layer.id === IDS.layerAsset &&
+    layers: base.shots[0]!.layers.map(layer => ({ ...layer, id: crypto.randomUUID(),
+      ...(options.lockedBackdrop && layer.id === IDS.layerBg && { locked: true }), ...(layer.id === IDS.layerAsset &&
       { name: '怀表', source: { kind: 'asset' as const, assetId },
         ...(options.grips && { contactMarks: [{ id: crypto.randomUUID(), kind: 'grip', name: '握点', start: { x: 14, y: 3 } }] }) }) })),
     backgroundLayerId: null }));

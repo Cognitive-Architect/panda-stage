@@ -38,6 +38,18 @@ async function reopen(project: Project) {
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
+it('shortens a quiet middle tail without touching an ordinary locked backdrop', () => {
+  const { project, sourceId, review } = museWatchFixture({ lockedBackdrop: true });
+  const request = { sourceId, review, operationId: crypto.randomUUID(), sourceOutMs: 500,
+    middle: { reason: '去掉空景停顿', emotion: '迟疑仍保留', decisions: [] } };
+  const trial = planMuseCausalShorten(project, request);
+  expect(trial.receipt.middle?.durationMs).toBe(2500);
+  expect(trial.project.shots).toEqual(project.shots);
+  expect(trial.project.shots[1]!.layers[0]!.locked).toBe(true);
+  expect(withdrawMuseCausalShorten(trial.project, sourceId, request.operationId).editorialSequences)
+    .toEqual(project.editorialSequences);
+});
+
 it('plays, saves, undoes and restores the middle occurrence with its clues and witness evidence', async () => {
   const { project, sourceId, sequenceId, review, requests, occurrences, assetId } = museWatchFixture();
   const middle = occurrences[1]!;
