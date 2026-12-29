@@ -1,3 +1,6 @@
+import { manageSupplementShelf, readSupplement, supplementDirectory } from './supplement-candidates';
+import { materializeSupplement, withdrawSupplement } from '../../domain/services/SupplementPlacement';
+import type { SupplementShelfRequest, SupplementShelfResponse } from '../../shared/genesis-visual-api';
 import { prepareSupplementTrial } from './supplement-trial';
 import { reviewSupplement } from './supplement-materials';
 import { createHash, randomUUID } from 'node:crypto';
@@ -37,7 +40,7 @@ type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisua
   staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset; skinImages?: ImageAsset[] };
 
 function needsFreshImageIds(edit: GenesisVisualPlanRequest['edit']) {
-  return edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor' || edit.kind === 'gap-patch';
+  return edit.kind === 'supplement-try' || edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor' || edit.kind === 'gap-patch';
 }
 
 // Match the exact white paper and its version before doing any pixel work.
@@ -69,7 +72,19 @@ export class GenesisVisualService {
     }
   }
 
-  private exactTrialScope(request: GenesisVisualPlanRequest) {
+  async shelf(request: SupplementShelfRequest): Promise<SupplementShelfResponse> {
+    try {
+      const active = this.exactTrialScope(request);
+      const referenced = (project: Project | null, id: string) => project?.supplementPlacements?.some(
+        row => row.sources.some(source => source.candidate.id === id));
+      return await manageSupplementShelf(this.options.userData, { ...request, project: active },
+        () => this.exactTrialScope(request), id => Boolean(referenced(active, id) ||
+          referenced(this.options.getSavedProject(request.projectRoot), id) ||
+          (this.settling && this.plans.get(this.settling)?.result.supplementCandidates?.some(row => row.id === id))));
+    } catch { return { ok: false, message: '临时稿仍被引用、已变化或不可读取，请重新核对。' }; }
+  }
+
+  private exactTrialScope(request: GenesisVisualPlanRequest | SupplementShelfRequest) {
     const active = this.options.getSnapshot(request.projectRoot);
     if (!active || active.openInstanceId !== request.openInstanceId || active.revision !== request.baseRevision ||
       stableReceiptJson(active.project) !== stableReceiptJson(request.project)) throw new Error('工程范围尚未同步，请重新核对。');
@@ -290,6 +305,12 @@ export class GenesisVisualService {
       };
       const token = recovered?.token ?? randomUUID();
       let trialPins: LocalPropPngPin[] | undefined;
+      if (edit.kind === 'supplement-withdraw') {
+        const restored = withdrawSupplement(this.exactTrialScope(request), edit.shotId, edit.placementId);
+        const result = { ok: true as const, shotId: edit.shotId, token, project: restored.project, layerId: restored.layer.id };
+        this.rememberPlan(token, { request, staged, result });
+        return result;
+      }
       if (edit.kind === 'supplement-try') {
         if (edit.pieces.length !== 1) throw new Error('请选择一件候选试装。');
         const piece = edit.pieces[0]!;
@@ -472,7 +493,6 @@ export class GenesisVisualService {
     const prepared = this.plans.get(request.token);
     if (!prepared) return { ok: false, message: '预演已过期，请重新预演。', ...(request.checkOnly ? { uncertain: true } : {}) };
     const { request: captured, result, staged, image, original, repair, skinImages, tones } = prepared;
-    if (captured.edit.kind === 'supplement-try') return { ok: false, message: '此候选只作本地试装。' };
     const freshImageIds = needsFreshImageIds(captured.edit);
     if (request.projectRoot !== captured.projectRoot || request.openInstanceId !== captured.openInstanceId ||
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {
@@ -517,6 +537,22 @@ export class GenesisVisualService {
               JSON.stringify({ ...actual, source: expected.source }) === JSON.stringify(expected)
               : JSON.stringify(actual) === JSON.stringify(expected);
           };
+          if (captured.edit.kind === 'supplement-withdraw')
+            return stableReceiptJson(project.supplementPlacements) === stableReceiptJson(result.project.supplementPlacements) &&
+              stableReceiptJson(project.shots) === stableReceiptJson(result.project.shots);
+          if (captured.edit.kind === 'supplement-try') {
+            const receipt = project.supplementPlacements?.find(row => row.id === request.token);
+            const proposed = result.project.supplementPlacements?.find(row => row.id === request.token);
+            if (!receipt || !proposed || receipt.slots.length !== proposed.slots.length) return false;
+            const mapped = new Map<string, ImageAsset>();
+            for (const [index, slot] of proposed.slots.entries()) {
+              const image = project.assets.find(row => row.id === receipt.slots[index]?.assetId);
+              if (image?.kind !== 'image' || image.sha256 !== slot.sha256 || captured.project.assets.some(row => row.id === image.id)) return false;
+              mapped.set(slot.assetId, image);
+            }
+            const expected = materializeSupplement(project, result.project, request.token, mapped);
+            return stableReceiptJson(project) === stableReceiptJson(expected);
+          }
           if (captured.edit.kind === 'expression-tone') {
             if (!tones || JSON.stringify(project.shots) !== JSON.stringify(captured.project.shots)) return false;
             const scope = resolveExpressionTone(captured.project, captured.edit);
@@ -617,6 +653,19 @@ export class GenesisVisualService {
                 const newRows = new Map([...mapped.values()].map(asset => [asset.id, asset]));
                 const base = { ...project, assets: project.assets.map(row => newRows.get(row.id) ?? row) };
                 if (original) await this.assertAvailable(request.projectRoot, original);
+                if (captured.edit.kind === 'supplement-withdraw') {
+                  this.exactTrialScope(captured);
+                  return withdrawSupplement(base, captured.edit.shotId, captured.edit.placementId).project;
+                }
+                if (captured.edit.kind === 'supplement-try') {
+                  for (const candidate of result.supplementCandidates ?? []) {
+                    const current = await readSupplement(supplementDirectory(this.options.userData, captured), candidate.id);
+                    if (stableReceiptJson(current.candidate) !== stableReceiptJson(candidate)) throw new Error('候选来源已变化。');
+                  }
+                  await this.verifyTrialPins(prepared.trialPins ?? []);
+                  this.exactTrialScope(captured);
+                  return materializeSupplement(base, result.project, request.token, mapped);
+                }
                 if (captured.edit.kind === 'expression-tone') {
                   const scope = resolveExpressionTone(base, captured.edit);
                   const images = new Map<string, ImageAsset>();

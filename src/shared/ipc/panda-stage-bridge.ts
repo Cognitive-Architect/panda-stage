@@ -90,6 +90,7 @@ export interface PandaStageBridge {
     assetFolderRelinkApply: ContractInvoke<typeof assetsInvoke.assetFolderRelinkApply>;
     planGenesisVisual: ContractInvoke<typeof assetsInvoke.planGenesisVisual>;
     commitGenesisVisual: ContractInvoke<typeof assetsInvoke.commitGenesisVisual>;
+    supplementShelf: ContractInvoke<typeof assetsInvoke.supplementShelf>;
     planGenesisScript: ContractInvoke<typeof assetsInvoke.planGenesisScript>;
     compareGenesisScript: ContractInvoke<typeof assetsInvoke.compareGenesisScript>;
     commitGenesisScript: ContractInvoke<typeof assetsInvoke.commitGenesisScript>;

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
-import { resolveSupplementScope, supplementAlternatives, supplementPrompt } from '../../domain/services/SupplementScope';
+import { resolveSupplementScope, supplementAlternatives, supplementPrompt, supplementPurpose } from '../../domain/services/SupplementScope';
 import type { GenesisVisualPlanRequest } from '../../shared/genesis-visual-api';
 import type { SupplementBrief, SupplementReview } from '../../shared/part-supplement-api';
 import { encodeRgbaToPngBuffer, type RgbaImageData } from './autorig/RgbaImageCodec';
@@ -64,6 +64,7 @@ export async function reviewSupplement(request: GenesisVisualPlanRequest, brief:
   if (!(await Promise.all(pins.map(pin => pin.localNow()))).every(Boolean) || !pins.every(pin => pin.stillCurrent()))
     throw new Error('裁片或参考原件已变化，请重新核对。');
   const additions = [
+    ...(brief.target.kind !== 'new' ? ['仅限“' + supplementPurpose[brief.purpose] + '”，同一裁片改作其他用途须另核许可'] : []),
     ...(brief.purpose === 'actor' ? ['整套造型需单独授权'] : []),
     ...brief.references.flatMap((ref, i) => ref.shotId === brief.shotId ? [] : ['参考 ' + (i + 1) + ' 跨镜，需另核许可']),
     ...(brief.target.kind === 'new' ? ['新画文字及用途需单独授权'] : []),

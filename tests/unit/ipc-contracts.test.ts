@@ -95,6 +95,7 @@ describe('IPC channel registry', () => {
       'assets:folder-relink-apply',
       'genesis:plan-visual',
       'genesis:commit-visual',
+      'genesis:supplement-shelf',
       'genesis:plan-script',
       'genesis:compare-script',
       'genesis:commit-script',

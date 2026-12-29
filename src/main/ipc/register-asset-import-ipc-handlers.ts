@@ -23,7 +23,7 @@ export interface AssetImportIpcHandlerDependencies {
   folderRelink?: import('../services/AssetFolderRelinkService').AssetFolderRelinkService;
   chooseRelinkFolder?: (window: BrowserWindow) => Promise<string | null>;
   genesisCompletion?: Pick<GenesisCompletionService, 'health' | 'restore'>;
-  genesisVisual?: Pick<GenesisVisualService, 'plan' | 'commit'>;
+  genesisVisual?: Pick<GenesisVisualService, 'plan' | 'commit' | 'shelf'>;
   genesisScript?: Pick<GenesisScriptService, 'plan' | 'commit' | 'compare'>;
   selectAssetCandidates: (
     window: BrowserWindow,
@@ -120,6 +120,12 @@ export function registerAssetImportIpcHandlers(
       assertChannelTrustedSender(event, dependencies.getMainWindow(), plan.channel);
       const request = plan.request.safeParse(raw);
       return plan.response.parse(request.success ? await visual.plan(request.data) : { ok: false, message: '视觉请求无效。' });
+    });
+    const shelf = assetsInvoke.supplementShelf;
+    ipc.handle(shelf, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), shelf.channel);
+      const request = shelf.request.safeParse(raw);
+      return shelf.response.parse(request.success ? await visual.shelf(request.data) : { ok: false, message: '临时稿请求无效。' });
     });
     const commit = assetsInvoke.commitGenesisVisual;
     ipc.handle(commit, async (event, raw: unknown) => {

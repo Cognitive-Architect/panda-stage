@@ -2,7 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { ImageAsset } from '../../domain/models/asset';
 import { assertRecolorSource } from '../../domain/services/PartSourceEvidenceService';
 import { resolveSupplementScope } from '../../domain/services/SupplementScope';
-import { placeSupplement } from '../../domain/services/SupplementPlacement';
+import { attachSupplementReceipt, placeSupplement } from '../../domain/services/SupplementPlacement';
 import type { GenesisVisualPlanRequest } from '../../shared/genesis-visual-api';
 import type { SupplementPiece } from '../../shared/part-supplement-api';
 import { encodeRgbaToPngBuffer } from './autorig/RgbaImageCodec';
@@ -51,5 +51,10 @@ export async function prepareSupplementTrial(request: GenesisVisualPlanRequest, 
   const candidate = restored?.candidate ?? await stageSupplement(directory, { brief, reviewId: piece.reviewId,
     layout, origin: input.kind === 'import' ? input.origin : 'manual' }, bytes, check);
   check();
+  draft.project = attachSupplementReceipt(request.project, draft.project, {
+    id: token, shotId: brief.shotId, layerId: target.layerId, characterId: target.characterId,
+    sources: [{ candidate, applied: brief, feather: piece.feather, dx: piece.dx, dy: piece.dy }],
+    slots: [{ skinId: token, partId: target.partId, assetId: image.id, sha256: image.sha256! }],
+  });
   return { draft, candidate, staged: [{ image, bytes: fitted }], pins };
 }

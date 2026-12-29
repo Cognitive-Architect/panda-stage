@@ -18,6 +18,7 @@ const ExternalBounds = z.strictObject({ allowedCrop: CompositionCropSchema, curr
 const Scope = { shotId: z.uuid() };
 export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
   SupplementReviewEditSchema, SupplementTryEditSchema,
+  z.strictObject({ kind: z.literal('supplement-withdraw'), shotId: z.uuid(), placementId: z.uuid() }),
   z.strictObject({ kind: z.literal('expression-tone'), ...Scope, layerId: z.uuid(), color: Color,
     expressionIds: z.array(z.uuid()).min(1).optional(), alsoCharacterIds: z.array(z.uuid()).optional() }),
   z.strictObject({ kind: z.literal('skin-recolor'), ...Scope, layerId: z.uuid(),
@@ -95,3 +96,16 @@ export type GenesisVisualPlanRequest = z.infer<typeof GenesisVisualPlanRequestSc
 export type GenesisVisualPlanResponse = z.infer<typeof GenesisVisualPlanResponseSchema>;
 export type GenesisVisualCommitRequest = z.infer<typeof GenesisVisualCommitRequestSchema>;
 export type GenesisVisualCommitResponse = z.infer<typeof GenesisVisualCommitResponseSchema>;
+
+export const SupplementShelfRequestSchema = Session.extend({
+  shotId: z.uuid(), action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('list') }),
+    z.strictObject({ kind: z.literal('inspect'), id: z.uuid() }),
+    z.strictObject({ kind: z.literal('remove'), id: z.uuid(), sha256: z.hash('sha256') }),
+  ]),
+}).strict();
+export const SupplementShelfResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
+  ok: z.literal(true), candidates: z.array(SupplementCandidateSchema), png: z.string().optional(), skipped: z.int().optional(),
+})]);
+export type SupplementShelfRequest = z.infer<typeof SupplementShelfRequestSchema>;
+export type SupplementShelfResponse = z.infer<typeof SupplementShelfResponseSchema>;

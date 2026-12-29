@@ -51,6 +51,7 @@ export const IPC_CHANNELS = Object.freeze({
   ASSET_FOLDER_RELINK_APPLY: 'assets:folder-relink-apply',
   GENESIS_PLAN_VISUAL: 'genesis:plan-visual',
   GENESIS_COMMIT_VISUAL: 'genesis:commit-visual',
+  GENESIS_SUPPLEMENT_SHELF: 'genesis:supplement-shelf',
   GENESIS_PLAN_SCRIPT: 'genesis:plan-script',
   GENESIS_COMPARE_SCRIPT: 'genesis:compare-script',
   GENESIS_COMMIT_SCRIPT: 'genesis:commit-script',

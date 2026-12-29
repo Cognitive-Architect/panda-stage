@@ -1137,6 +1137,11 @@ it('reviews the pinned hand, references and permissions in both entries without 
   expect(first.supplementReview.prompt).not.toContain(hand!.asset.relativePath);
   expect(first.supplementReview.fit?.crop).toEqual(crop);
   expect(first.supplementReview.called).toBe(false);
+  const changedUse = await visual.plan({ ...scope, edit: { ...edit, brief: { ...brief, purpose: 'profile' } } });
+  if (!changedUse.ok || !changedUse.supplementReview) throw Error('missing changed use review');
+  expect(changedUse.supplementReview.reviewId).not.toBe(first.supplementReview.reviewId);
+  expect(changedUse.supplementReview.additions[0]).toContain('其他用途');
+  expect(changedUse.supplementReview.called).toBe(false);
   expect(await visual.commit({ ...scope, token: first.token })).toMatchObject({ ok: false });
   editorProjectStore.open(root, scope.project);
   const sessionId = randomUUID();
@@ -1262,6 +1267,79 @@ it('registers only a private same-size part for the affected frames and isolates
   const pending = planTrial();
   w.editor.updateProject({...before.project,name:'换版'},'换版'); await w.sync();
   expect(await pending).toMatchObject({ok:false});
+},20000);
+
+it('adopts only the selected slot, keeps receipts across reload, and withdraws around later hand edits', async () => {
+  const w = await trialWorkspace();
+  const { visual, capture, root, projects, editor, controller, shotId, planTrial, sync } = w;
+  const before = capture();
+  const losing = await planTrial(), chosen = await planTrial();
+  if (!losing.ok || !chosen.ok) throw Error('missing trials');
+  const lost = losing.supplementCandidates![0]!, keep = chosen.supplementCandidates![0]!;
+  const request = { ...before, token: chosen.token };
+  const saved = await controller.startVisual(request, sync, next => visual.commit(next));
+  if (!saved.ok) throw Error(saved.message);
+  const reopened = (await projects.open(root)).project;
+  const receipt = reopened.supplementPlacements![0]!;
+  expect(receipt.sources.map(row => row.candidate.id)).toEqual([keep.id]);
+  expect(reopened.assets).toHaveLength(before.project.assets.length + 1);
+  const adopted = receipt.slots[0]!;
+  expect(adopted.assetId).not.toEqual(chosen.project.assets.at(-1)!.id);
+  expect(readImageSourceEvidence(reopened, adopted.assetId, 'project-use').status).toBe('allowed');
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(before.project);
+  expect(editor.redo()).toBe(true);
+  await sync();
+  const cleanup = (row: typeof keep) => visual.shelf({ ...capture(), shotId, action: { kind:'remove', id:row.id, sha256: row.sha256 } });
+  expect(await cleanup(keep)).toMatchObject({ok:false});
+  expect(await cleanup(lost)).toMatchObject({ok:true});
+  const shelf = await new GenesisVisualService(w.options).shelf({ ...capture(), shotId, action: {kind:'list'} });
+  expect(shelf).toMatchObject({ok:true,candidates:[keep]});
+  const afterCleanup = (await projects.open(root)).project;
+  expect(afterCleanup.supplementPlacements).toEqual(reopened.supplementPlacements);
+  const layer = afterCleanup.shots[0]!.layers.find(row => row.id === receipt.layerId)!;
+  const manual = { ...layer, x:layer.x + 37 };
+  const handEdited = ProjectSchema.parse({...afterCleanup,shots:afterCleanup.shots.map(item => ({...item,
+    layers:item.layers.map(row=>row.id===layer.id?manual:row)}))});
+  editor.updateProject(handEdited,'另改走位'); await sync();
+  const edit = { kind:'supplement-withdraw' as const, shotId, placementId: receipt.id };
+  const withdrawal = await visual.plan({...capture(),edit});
+  if (!withdrawal.ok) throw Error(withdrawal.message);
+  const reverted = await controller.startVisual({...capture(),token:withdrawal.token},sync,next=>visual.commit(next));
+  if (!reverted.ok) throw Error(reverted.message);
+  const restored = (await projects.open(root)).project;
+  expect(restored.shots[0]!.layers.find(row=>row.id===manual.id)?.x).toBe(manual.x);
+  expect(restored.shots[0]!.timelineEvents).toEqual(before.project.shots[0]!.timelineEvents);
+  expect(restored.supplementPlacements![0]!.withdrawn).toBe(true);
+  expect(editor.undo()).toBe(true);
+  const changed = ProjectSchema.parse({...handEdited, shots:handEdited.shots.map(item => ({ ...item,
+    timelineEvents:item.timelineEvents.map(event=>event.id===receipt.switches[0]!.after.id?{...event,skinId:null}:event) }))});
+  editor.updateProject(changed,'手修换装点'); await sync();
+  expect(await visual.plan({...capture(),edit})).toMatchObject({ok:false,message:expect.stringContaining('保留手修')});
+  expect(capture().project).toEqual(changed);
+},20000);
+
+it('keeps the original slot and files on failed adoption and requires a new review after a rights change', async () => {
+  const w = await trialWorkspace();
+  const { visual, root, capture, projects, sync, shotId, controller, asset, editor } = w;
+  const before = capture(), files = await readdir(path.join(root,'assets'));
+  const importer = new AssetImportService({projectService:projects,getCurrentProjectSnapshot:w.options.getSnapshot,
+    faults:{beforeProjectBuild(){throw Error('不可写');}}});
+  const failure = new GenesisVisualService({...w.options,importer});
+  const tried = await w.planTrial(w.piece,failure);
+  if (!tried.ok) throw Error(tried.message);
+  const candidate = tried.supplementCandidates![0]!;
+  expect(await controller.startVisual({...before,token:tried.token},sync,next=>failure.commit(next))).toMatchObject({ok:false});
+  expect(capture().project).toEqual(before.project);
+  expect(await readdir(path.join(root,'assets'))).toEqual(files);
+  const conflict = recordPartSourceEvidence(before.project,asset.id,asset.sha256!,{use:'project-use',decision:'restricted',basis:'停用'});
+  editor.updateProject(conflict,'收回使用许可'); await sync();
+  expect(await w.planTrial({...w.piece,input:{kind:'candidate',id:candidate.id}})).toMatchObject({ok:false});
+  const review = await visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief:w.piece.brief}});
+  if (!review.ok) throw Error(review.message);
+  expect(await w.planTrial({...w.piece,reviewId:review.supplementReview!.reviewId,input:{kind:'candidate',id:candidate.id,adapt:true}}))
+    .toMatchObject({ok:false,message:expect.stringContaining('许可')});
+  expect(await visual.shelf({...capture(),shotId,action:{kind:'list'}})).toMatchObject({ok:true,candidates:[candidate]});
 },20000);
 
 async function settledLocalSkinTrialFixture() {

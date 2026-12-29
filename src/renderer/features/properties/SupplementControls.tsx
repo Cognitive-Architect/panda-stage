@@ -1,4 +1,4 @@
-import { SupplementTrialControls } from './SupplementTrialControls';
+import { SupplementAdoptions, SupplementTrialControls } from './SupplementTrialControls';
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { Layer, Project, Shot, ImageAsset } from '../../../domain';
 import type { CompositionCrop } from '../../../domain/models/compositionCrop';
@@ -111,12 +111,12 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     if (!active() || (layer && (!pick || !crop))) return;
     const brief: SupplementBrief = { first, last, shotId: shot.id, purpose, must, free, protect, references,
       target: pick && crop ? { ...pick.target, crop } : { kind: 'new' } };
-    const n = ++serial.current;
+    const n = ++serial.current, navigation = shotStore.getNavigationGeneration();
     setError(''); setBusy(true); setReviewed(undefined);
     try {
       const result = await actions.planVisual!({ ...scope, edit: { kind: 'supplement-review', shotId: shot.id, brief } });
       if (n !== serial.current) return;
-      if (!active()) throw new Error('镜头或版本已变，请重新核对。');
+      if (!active() || navigation !== shotStore.getNavigationGeneration()) throw new Error('镜头或版本已变，请重新核对。');
       if (!result.ok || !result.supplementReview) throw new Error(result.ok ? '未取得裁片。' : result.message);
       setReviewed({ project, revision: scope.baseRevision, data: result.supplementReview, brief });
     } catch (problem) { if (n === serial.current) setError(problem instanceof Error ? problem.message : '核对失败。'); }
@@ -124,6 +124,7 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   };
   const purposes: SupplementBrief['purpose'][] = character ? ['pose','turn','cuff','profile'] : layer ? ['floor','prop'] : ['prop','actor'];
   return <div className="supplement-draft">
+    {layer && <SupplementAdoptions scope={scope} active={active} shotId={shot.id} layerId={layer.id} disabled={disabled}/>}
     <fieldset disabled={busy || disabled}>
       <div className="supplement-row">
         <label>首帧<input type="number" min={0} value={first} onChange={event => {

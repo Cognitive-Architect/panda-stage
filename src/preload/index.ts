@@ -142,6 +142,7 @@ const pandaStageApi = {
     assetFolderRelinkApply: invokeContract(assetsInvoke.assetFolderRelinkApply),
     planGenesisVisual: invokeContract(assetsInvoke.planGenesisVisual),
     commitGenesisVisual: invokeContract(assetsInvoke.commitGenesisVisual),
+    supplementShelf: invokeContract(assetsInvoke.supplementShelf),
     planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
     compareGenesisScript: invokeContract(assetsInvoke.compareGenesisScript),
     commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),

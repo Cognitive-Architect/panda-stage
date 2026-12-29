@@ -36,7 +36,7 @@ export function planGenesisVisual(
   if (!shot) throw new Error('镜头已不存在。');
   if (edit.kind === 'expression-tone') throw new Error('表情底色须通过原图试色。');
   if (edit.kind === 'skin-recolor') throw new Error('改色造型须通过局部服饰预演。');
-  if (edit.kind === 'supplement-try') throw new Error('补件须先按原尺寸试装。');
+  if (edit.kind === 'supplement-try' || edit.kind === 'supplement-withdraw') throw new Error('补件须先按原尺寸试装。');
   if (edit.kind === 'supplement-review' || edit.kind === 'prop-external-review') throw new Error('外制范围核对不写入工程。');
   if (edit.kind === 'gap-patch') {
     if (!id || !image) throw new Error('缺少登记补片。');

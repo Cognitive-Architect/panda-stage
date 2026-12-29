@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { realpathSync, unlinkSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
 import { LOCAL_PROP_PIXEL_LIMIT } from '../../domain/services/LocalPropService';
 import { assertCrop } from '../../domain/services/SupplementScope';
-import type { GenesisVisualPlanRequest } from '../../shared/genesis-visual-api';
+import type { GenesisVisualPlanRequest, SupplementShelfRequest, SupplementShelfResponse } from '../../shared/genesis-visual-api';
 import { SupplementCandidateSchema, type SupplementCandidate, type SupplementPiece } from '../../shared/part-supplement-api';
 import { decodePngBufferToRgba, type RgbaImageData } from './autorig/RgbaImageCodec';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
@@ -16,10 +17,10 @@ const MAX_BYTES = 64 * 1024 * 1024;
 const Stored = z.strictObject({ candidate: SupplementCandidateSchema, png: z.string() });
 const limits = { label: '补件临时稿', maxBytes: Math.ceil(MAX_BYTES * 4 / 3) + 64 * 1024 };
 
-export function supplementDirectory(userData: string | undefined, request: GenesisVisualPlanRequest) {
+export function supplementDirectory(userData: string | undefined, request: GenesisVisualPlanRequest | SupplementShelfRequest) {
   if (!userData) throw new Error('本机暂存不可用。');
   const key = createHash('sha256').update(JSON.stringify([realpathSync.native(request.projectRoot),
-    request.project.id, request.edit.shotId])).digest('hex');
+    request.project.id, 'edit' in request ? request.edit.shotId : request.shotId])).digest('hex');
   return path.join(userData, 'part-supplements', key);
 }
 
@@ -97,4 +98,37 @@ export function pasteSupplement(original: RgbaImageData, patch: RgbaImageData, l
   }
   if (!changed) throw new Error('选区与原件相同，没有需要采用的改动。');
   return { ...original, data };
+}
+
+export async function manageSupplementShelf(userData: string | undefined, request: SupplementShelfRequest,
+  assertLive: () => void, inUse: (id: string) => boolean): Promise<SupplementShelfResponse> {
+  const { action, shotId } = request;
+  assertLive();
+  if (!request.project.shots.some(shot => shot.id === shotId)) throw new Error('镜头已不存在。');
+  const directory = supplementDirectory(userData, request);
+  if (action.kind !== 'list') {
+    const { candidate, bytes } = await readSupplement(directory, action.id);
+    if (candidate.brief.shotId !== shotId) throw new Error('临时稿来自另一镜头。');
+    assertLive();
+    if (action.kind === 'inspect') return { ok: true, candidates: [candidate], png: bytes.toString('base64') };
+    if (candidate.sha256 !== action.sha256 || inUse(candidate.id)) throw new Error('此版本仍被引用或已变化，已保留临时稿。');
+    // The immutable ID and version were confirmed. Never remove a directory or source asset.
+    unlinkSync(path.join(directory, candidate.id + '.json'));
+    return { ok: true, candidates: [] };
+  }
+  const files = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const candidates: SupplementCandidate[] = [];
+  let skipped = 0;
+  for (const file of files) {
+    if (!file.endsWith('.json') || !z.uuid().safeParse(file.slice(0, -5)).success) continue;
+    try {
+      const row = await readSupplement(directory, file.slice(0, -5));
+      if (row.candidate.brief.shotId === shotId) candidates.push(row.candidate);
+    } catch { ++skipped; }
+  }
+  assertLive();
+  return { ok: true, candidates: candidates.sort((a,b) => b.createdAt.localeCompare(a.createdAt)), skipped };
 }

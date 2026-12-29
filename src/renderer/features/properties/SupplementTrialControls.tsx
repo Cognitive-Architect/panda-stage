@@ -3,7 +3,8 @@ import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { GenesisVisualPlanRequest, GenesisVisualPlanResponse } from '../../../shared/genesis-visual-api';
 import type { SupplementBrief, SupplementCandidate, SupplementPiece, SupplementReview } from '../../../shared/part-supplement-api';
 import { shotStore } from '../../stores/shotStore';
-import { Button } from '../../ui';
+import { Button, useConfirmDialog } from '../../ui';
+import { supplementPurpose } from '../../../domain/services/SupplementScope';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
 type Props = {
@@ -11,6 +12,45 @@ type Props = {
   brief: SupplementBrief; review: SupplementReview;
 };
 type Trial = Extract<GenesisVisualPlanResponse, { ok: true }>;
+
+const originLabel = { manual: '手绘', 'local-model': '本地模型', simulation: '模拟', images: '真实外制' };
+const description = (item: SupplementCandidate) => [originLabel[item.origin], supplementPurpose[item.brief.purpose],
+  'F' + item.brief.first + '–' + item.brief.last, new Date(item.createdAt).toLocaleTimeString()].join(' · ');
+
+export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }:
+  Pick<Props, 'scope'|'active'|'disabled'> & { shotId: string; layerId: string }) {
+  const actions = useContext(GenesisScriptContext)!;
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const current = useRef(0);
+  useEffect(() => () => { current.current++; }, []);
+  const receipts = scope.project.supplementPlacements?.filter(row => row.layerId === layerId && row.shotId === shotId && !row.withdrawn);
+  if (!receipts?.length) return null;
+  async function withdraw(placementId: string) {
+    if (!active() || !actions.planVisual || !actions.commitVisual || busy) return;
+    const n = ++current.current;
+    setBusy(true); setMessage('');
+    try {
+      const planned = await actions.planVisual({ ...scope, edit: { kind: 'supplement-withdraw', shotId, placementId } });
+      if (n !== current.current || !active()) return;
+      if (!planned.ok) throw new Error(planned.message);
+      const response = await actions.commitVisual({ ...scope, token: planned.token });
+      if (!response.ok) throw new Error(response.message);
+    } catch (error) { if (n === current.current) setMessage(error instanceof Error ? error.message : '撤回失败。'); }
+    finally { if (n === current.current) setBusy(false); }
+  }
+  return <details><summary>已采用的补件 · {receipts.length}</summary>
+    {receipts.map(row => <div key={row.id}>
+      {row.sources.map(({ candidate, applied }) => <div key={candidate.id}>
+        <strong>{description(candidate)}</strong>
+        <p>{applied.must}</p>
+        {candidate.reviewId && candidate.brief.must !== applied.must && <p>初稿要求 · {candidate.brief.must}</p>}
+      </div>)}
+      <Button disabled={busy || disabled} variant="secondary" onClick={() => void withdraw(row.id)}>撤回这次补件</Button>
+    </div>)}
+    {message && <p role="alert">{message}</p>}
+  </details>;
+}
 
 export function SupplementTrialControls({ scope, active, disabled, brief, review }: Props) {
   const actions = useContext(GenesisScriptContext)!;
@@ -21,13 +61,60 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
   const [clean, setClean] = useState(false);
   const [feather, setFeather] = useState(0);
   const [trial, setTrial] = useState<Trial>();
+  const [saved, setSaved] = useState<SupplementCandidate[]>([]);
+  const [selected, setSelected] = useState<SupplementCandidate>();
+  const [adapt, setAdapt] = useState(false);
+  const [compare, setCompare] = useState(brief.first);
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const serial = useRef(0);
   useEffect(() => () => { serial.current++; }, []);
   const reset = () => { serial.current++; setBusy(false); setTrial(undefined); setMessage(''); };
+  const old = selected && selected.reviewId !== review.reviewId;
+  const browse = async (item?: SupplementCandidate, remove = false) => {
+    if (!active() || busy) return;
+    const n = ++serial.current;
+    const navigation = shotStore.getNavigationGeneration();
+    const live = () => n === serial.current && active() && navigation === shotStore.getNavigationGeneration();
+    setBusy(true); setMessage('');
+    try {
+      if (remove && item && (!await requestConfirm({ title: '清理临时稿', description: '删除未采用的「' + description(item) + '」？',
+        confirmLabel: '删除临时稿', danger: true }) || !live())) return;
+      const response = await window.pandaStage.assets.supplementShelf({ ...scope, shotId: brief.shotId,
+        action: !item ? { kind: 'list' } : remove ? { kind: 'remove', id: item.id, sha256: item.sha256 } : { kind: 'inspect', id: item.id } });
+      if (!live()) return;
+      if (!response.ok) throw new Error(response.message);
+      if (!item) {
+        const target = brief.target;
+        setSaved(response.candidates.filter(row => {
+          const part = row.brief.target;
+          return part.kind === 'part' && target.kind === 'part' && part.layerId === target.layerId && part.partId === target.partId;
+        }));
+        if (response.skipped) setMessage('已跳过 ' + response.skipped + ' 件损坏的临时稿。');
+      } else if (remove) {
+        setSaved(items => items.filter(row => row.id !== item.id));
+        if (selected?.id === item.id || trial?.supplementCandidates?.some(row => row.id === item.id)) {
+          setTrial(undefined); setPng(''); setSelected(undefined);
+        }
+      } else if (response.png) {
+        setTrial(undefined); setSelected(item); setAdapt(false);
+        setPng(response.png); setUse(false); setClean(false);
+      }
+    } catch (error) { if (live()) setMessage(error instanceof Error ? error.message : '临时稿不可用。'); }
+    finally { if (n === serial.current) setBusy(false); }
+  };
+  const save = async () => {
+    if (!active() || busy || !trial || !actions.commitVisual) return;
+    setBusy(true); setMessage('');
+    try {
+      const result = await actions.commitVisual({ ...scope, token: trial.token });
+      if (!result.ok) throw new Error(result.message);
+    } catch (error) { setMessage(error instanceof Error ? error.message : '保存失败，已保留候选。'); }
+    finally { setBusy(false); }
+  };
   const load = (file?: File) => {
-    reset(); setPng(''); setClean(false); setUse(false);
+    reset(); setSelected(undefined); setPng(''); setClean(false); setUse(false);
     if (!file) return;
     if (file.size > 64 * 1024 * 1024) { setMessage('请选择 64 MB 以内的 PNG。'); return; }
     const reader = new FileReader(), n = serial.current;
@@ -39,13 +126,15 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     if (busy || !active() || !png || !actions.planVisual) return;
     const n = ++serial.current, navigation = shotStore.getNavigationGeneration();
     const piece: SupplementPiece = { brief, reviewId: review.reviewId, useConfirmed: use, includesProp: !clean,
-      feather, dx: 0, dy: 0, input: { kind: 'import', layout, origin, png } };
+      feather, dx: 0, dy: 0, input: selected ? { kind: 'candidate', id: selected.id, adapt } : { kind: 'import', layout, origin, png } };
     setBusy(true); setMessage('');
     try {
       const reply = await actions.planVisual({ ...scope, edit: { kind: 'supplement-try', shotId: brief.shotId, pieces: [piece] } });
       if (n !== serial.current || !active() || navigation !== shotStore.getNavigationGeneration()) return;
       if (!reply.ok) throw new Error(reply.message);
       setTrial(reply);
+      const source = reply.supplementCandidates?.[0];
+      if (source) setSelected(source);
     } catch (error) { if (n === serial.current) setMessage(error instanceof Error ? error.message : '试装失败。'); }
     finally { if (n === serial.current) setBusy(false); }
   };
@@ -54,35 +143,59 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     const { project } = scope;
     if (!actions.preview(original ? project : trial.project, brief.shotId, 'shot', {
       width: project.width, height: project.height, fit: 'contain',
-      startTimeMs: play ? 0 : frameTimeMs(brief.first, project.fps), startPaused: !play,
+      startTimeMs: play ? 0 : frameTimeMs(compare, project.fps), startPaused: !play,
     })) setMessage('请先关闭正在打开的预演。');
   };
   return <section className="supplement-draft" aria-label="本地试装">
+    <details onToggle={event => { if (event.currentTarget.open) void browse(); }}>
+      <summary>临时稿</summary>
+      {!busy && !saved.length && <p>这个部位暂无候选</p>}
+      {saved.map(item => <div className="supplement-row" key={item.id}>
+        <Button disabled={busy} variant="secondary" onClick={() => void browse(item)}>{description(item)}</Button>
+        {!scope.project.supplementPlacements?.some(receipt => receipt.sources.some(source => source.candidate.id === item.id)) &&
+          <Button disabled={busy} variant="secondary" onClick={() => void browse(item, true)}>清理</Button>}
+      </div>)}
+    </details>
+    {confirmDialog}
     <fieldset disabled={busy || disabled}>
       <label>导入补件 PNG<input type="file" accept="image/png" onChange={event => load(event.target.files?.[0])}/></label>
       {png && <>
         <div className="supplement-images"><img alt="待试装手稿" src={'data:image/png;base64,' + png}/></div>
-        <div className="supplement-row">
+        {selected ? <p>{description(selected)}</p> : <div className="supplement-row">
           <select aria-label="补件来源" value={origin} onChange={event => { reset(); setOrigin(event.target.value as typeof origin); }}>
             <option value="manual">手绘或绘图软件</option><option value="local-model">本地模型</option>
           </select>
           <select aria-label="回图尺寸" value={layout} onChange={event => { reset(); setLayout(event.target.value as typeof layout); }}>
             <option value="native">同原图尺寸</option><option value="padded">1024 加边裁片</option>
           </select>
-        </div>
+        </div>}
+        {old && <><p>旧版 · {selected.brief.must}</p>
+          <label><input type="checkbox" checked={adapt} onChange={event => { reset(); setAdapt(event.target.checked); }}/>适配当前版本</label></>}
         <label>区内软边（像素）<input type="number" min={0} max={16} value={feather}
           onChange={event => { reset(); setFeather(event.target.valueAsNumber); }}/></label>
         <label><input type="checkbox" checked={use} onChange={event => { reset(); setUse(event.target.checked); }}/>获准在本工程使用</label>
         <label><input type="checkbox" checked={clean} onChange={event => { reset(); setClean(event.target.checked); }}/>已核对没有夹带碗等道具</label>
-        {!trial && <Button disabled={!use || !clean} onClick={() => void prepare()}>装回原槽试演</Button>}
+        {!trial && <Button disabled={!use || !clean || Boolean(old && !adapt)} onClick={() => void prepare()}>装回原槽试演</Button>}
       </>}
     </fieldset>
-    {trial && <div className="supplement-row">
+    {trial && <>
+      <div className="supplement-row">
+        <label>对照帧<input type="number" min={0} value={compare} onChange={event => setCompare(event.target.valueAsNumber)}/></label>
+        <Button variant="secondary" onClick={() => setCompare(brief.first)}>异常首帧</Button>
+        <Button variant="secondary" onClick={() => setCompare(brief.last)}>异常末帧</Button>
+      </div>
+      <div className="supplement-row">
       <Button variant="secondary" onClick={() => show(true, false)}>原件</Button>
       <Button variant="secondary" onClick={() => show(false, false)}>试装</Button>
       <Button onClick={() => show(false, true)}>原速连看</Button>
-    </div>}
-    {(trial || busy) && <Button variant="secondary" onClick={reset}>拒绝本版</Button>}
+      </div>
+      <p>助手提示 · 核对腕口、握点、透明边与松手时的跳闪</p>
+      <div className="supplement-row">
+        <Button disabled={busy || disabled} onClick={() => void save()}>采用并保存</Button>
+        <Button disabled={busy} variant="secondary" onClick={reset}>拒绝本版</Button>
+      </div>
+    </>}
+    {busy && !trial && <Button variant="secondary" onClick={reset}>取消试装</Button>}
     {message && <p role="alert">{message}</p>}
   </section>;
 }

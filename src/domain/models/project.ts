@@ -1,5 +1,6 @@
 import { shareValidatedShot } from '../validated-shot-sharing';
 import { FollowMethodLibrarySchema } from './rehearsalFollowMethod';
+import { SupplementPlacementSchema } from './supplement';
 import { PartSourceEvidenceSchema } from './partSourceEvidence';
 import { SeriesTemplateStateSchema } from './seriesTemplate';
 import { ShotSplitReceiptSchema } from './shotStructure';
@@ -51,6 +52,7 @@ const ProjectDataSchema = z
     assets: z.array(AssetSchema),
     /** Internal notes deliberately omitted by native resource packs and cross-project imports. */
     partSourceEvidence: z.array(PartSourceEvidenceSchema).max(4096).optional(),
+    supplementPlacements: z.array(SupplementPlacementSchema).refine(uniqueIds).optional(),
     animations: z.array(ProjectAnimationDefinitionSchema),
     characters: z.array(CharacterSchema),
     voiceProfiles: z.array(VoiceProfileSchema),
