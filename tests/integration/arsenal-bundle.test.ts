@@ -2,6 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile, cp, lstat, rename } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import JSZip from 'jszip';
+import { readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
+import { listZipFlas } from '../../src/main/services/fla-library-zip';
+import { buildMultiFrameGraphicFla } from '../helpers/fla-render-fixture';
 import { expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
@@ -14,7 +18,7 @@ import { selectedSourceVersion } from '../../src/main/services/selected-source-v
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
-const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 it('reviews and transfers selected originals, trial, corrected actor and project together without private notes', async () => {
   const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), 'arsenal-continuation-')));
@@ -146,4 +150,76 @@ it('reviews and transfers selected originals, trial, corrected actor and project
     await rm(path.join(library,'夜戏.fla'));
     expect((await targetShelf.bundle(open)).missing).toEqual(['夜戏.fla']);
   } finally {sourceShelf.close();targetShelf.close();await rm(folder,{recursive:true,force:true});}
+});
+
+it('hands off only selected ZIP members and their records, rejecting a changed member or unlisted addition', async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), 'arsenal-members-')));
+  const library = path.join(folder, 'library'), target = path.join(folder, 'target');
+  await mkdir(library); await mkdir(target);
+  const sender = createArsenalShelf(folder, async value => Buffer.from(value, 'base64'));
+  const receiver = createArsenalShelf(target, async value => Buffer.from(value, 'base64'));
+  try {
+    const sourcePath = path.join(library, 'squares.zip');
+    const blue = await buildMultiFrameGraphicFla(), red = await buildMultiFrameGraphicFla({ blankFirstFrame: true });
+    const key = '公开/blue.fla';
+    const archive = (value: Uint8Array) => new JSZip().file(key, value).file('red.fla', red)
+      .file('private.txt', 'private entry').generateAsync({ type: 'nodebuffer', comment: 'private archive', compression: 'DEFLATE' });
+    const first = await archive(blue);
+    await writeFile(sourcePath, first);
+    const members = async (file: string) => (await listZipFlas(file,
+      selectedSourceVersion(await lstat(file, { bigint: true })), new AbortController().signal)).members;
+    const entries = await members(sourcePath);
+    for (const { sourceVersion, archiveEntry } of entries) {
+      const { sha256 } = await readFlaSourceBytes(sourcePath, undefined, sourceVersion);
+      await sender.run(library, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
+        sourcePath, archiveEntry, sourceVersion, sourceDigest: sha256, libraryItemName: 'r2-multi-frame-fixture',
+        frameIndex: 0, frameCount: 2, code: '11112222', pngBase64: png, originalSize: { width: 1, height: 1 },
+      }));
+    }
+    const anchor = { relativePath: 'squares.zip', archiveEntry: key, sourceVersion: entries.find(m => m.archiveEntry === key)!.sourceVersion };
+    await sender.run(library, { type: 'material-dossier-record', anchor, category: 'action',
+      entry: { field: 'usage', value: '蓝方块' }, basis: 'observed', note: 'private dossier' }, 'director');
+    const { choices } = await sender.bundle({ op: 'list', library });
+    expect(choices).toHaveLength(3);
+    const pack = { op: 'pack' as const, library, destination: folder, projects: [],
+      selections: choices.filter(row => row.label.includes(key)).map(row => row.id) };
+    expect(pack.selections).toHaveLength(2);
+    const preview = await sender.bundle(pack);
+    expect(preview.missing).toEqual([]);
+    const confirm = { preview: preview.preview!, authorize: 'local-copy' as const };
+    await writeFile(sourcePath, await archive(red));
+    expect(await sender.bundle({ ...pack, confirm })).toMatchObject({ missing: ['squares.zip'] });
+    await writeFile(sourcePath, first);
+    const written = await sender.bundle({ ...pack, confirm });
+    const directory = written.directory!;
+    const output = path.join(directory, 'originals', 'squares.zip');
+    expect((await members(output)).map(row => row.archiveEntry)).toEqual([key]);
+    const bytes = await readFile(output);
+    expect(Object.keys((await JSZip.loadAsync(bytes)).files)).toEqual([key]);
+    expect(bytes.toString()).not.toMatch(/private|red\.fla/u);
+    expect(await readFile(path.join(directory, 'knowledge.arsenal'), 'utf8')).not.toMatch(/private|red\.fla/u);
+    const open = { op: 'open' as const, directory, digest: written.digest! };
+    const receive = async () => {
+      const before = await receiver.bundle(open);
+      return receiver.bundle({ ...open, confirm: { preview: before.preview!, authorize: 'local-copy' } });
+    };
+    const received = await receive();
+    expect(received.restoration).toMatchObject({ added: 2, pending: 0 });
+    expect((await receive()).restoration).toMatchObject({ added: 0, existing: 2 });
+    const moved = (await members(output))[0]!;
+    expect((await readFlaSourceBytes(output, undefined, moved.sourceVersion)).sha256).toEqual(digest(blue));
+    expect(await receiver.run(received.library!, { type: 'list' }, 'director'))
+      .toMatchObject({ items: [{ candidate: { archiveEntry: key, sourceVersion: moved.sourceVersion } }] });
+    expect(receiver.canOperate(output, 4, randomUUID())).toBe(false);
+    await writeFile(output, first);
+    expect((await receiver.bundle(open)).missing).toEqual(['squares.zip']);
+    const index = path.join(directory, 'collection.json');
+    const list = JSON.parse(await readFile(index, 'utf8'));
+    list.originals[0].hash = digest(first);
+    await writeFile(index, JSON.stringify(list));
+    await expect(receiver.bundle({ ...open, digest: digest(JSON.stringify(list)) })).rejects.toThrow();
+    expect((await sender.bundle({ ...pack, selections: choices.map(row => row.id) })).missing).toEqual([]);
+  } finally {
+    receiver.close(); sender.close(); await rm(folder, { recursive: true, force: true });
+  }
 });

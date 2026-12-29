@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
-import { fromFdPromise, getFileNameLowLevel, validateFileName, type Entry, type ZipFile } from 'yauzl';
+import { fromBufferPromise, fromFdPromise, getFileNameLowLevel, validateFileName, type Entry, type ZipFile } from 'yauzl';
 import { FLA_IMPORT_LIMITS as limits } from '../../shared/fla-import-api';
 import { matchesSelectedSource, selectedSourceVersion } from './selected-source-version';
 
@@ -67,6 +67,40 @@ export function listZipFlas(source: string, outer: string, signal: AbortSignal) 
   });
 }
 
+async function readMember(archive: ZipFile, entry: Entry, signal?: AbortSignal) {
+  const bytes = Buffer.alloc(entry.uncompressedSize);
+  let offset = 0;
+  for await (const chunk of await archive.openReadStreamPromise(entry)) {
+    signal?.throwIfAborted();
+    if (offset + chunk.length > bytes.length) throw Error('Incorrect expanded size.');
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (offset !== bytes.length || crc32(bytes) !== entry.crc32) throw Error('Damaged ZIP member.');
+  return bytes;
+}
+
+/** Handoff archives contain only explicitly chosen FLAs, stored without
+ * compression. Verify both the exact inventory and the selected bytes. */
+export async function verifyBundleZip(bytes: Buffer, expected: ReadonlyMap<string, string>) {
+  const archive = await fromBufferPromise(bytes, { decodeStrings: false });
+  const pending = new Map(expected);
+  let remaining = bytes.length;
+  try {
+    if (archive.entryCount !== pending.size) return false;
+    for await (const entry of archive.eachEntry()) {
+      const name = nameOf(entry);
+      if (!pending.has(name) || !usable(entry, name) || entry.compressionMethod !== 0 ||
+          entry.uncompressedSize > remaining) return false;
+      remaining -= entry.uncompressedSize;
+      const content = await readMember(archive, entry);
+      if (createHash('sha256').update(content).digest('hex') !== pending.get(name)) return false;
+      pending.delete(name);
+    }
+    return !pending.size;
+  } finally { archive.close(); }
+}
+
 export function readZipFla(source: string, version: string, signal?: AbortSignal) {
   const outer = outerZipVersion(version);
   return withZip(source, outer, async archive => {
@@ -76,15 +110,7 @@ export function readZipFla(source: string, version: string, signal?: AbortSignal
       if (!/\.fla$/iu.test(name) || !usable(entry, name)) continue;
       const found = describe(entry, outer, name);
       if (found.sourceVersion !== version) continue;
-      const bytes = Buffer.alloc(entry.uncompressedSize);
-      let offset = 0;
-      for await (const chunk of await archive.openReadStreamPromise(entry)) {
-        signal?.throwIfAborted();
-        if (offset + chunk.length > bytes.length) throw Error('Incorrect expanded size.');
-        bytes.set(chunk, offset);
-        offset += chunk.length;
-      }
-      if (offset !== bytes.length || crc32(bytes) !== entry.crc32) throw Error('Damaged ZIP member.');
+      const bytes = await readMember(archive, entry, signal);
       return { archiveEntry: found.archiveEntry, bytes };
     }
     throw Error('ZIP member changed.');
