@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../../domain/models';
+import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan, IdleShotHints } from '../../shared/export-idle';
 import type { ExportIdleStatus } from '../../shared/export-resources';
@@ -120,12 +121,20 @@ export class IdleRenderService {
     const line = shot.dialogues.find(line => line.id === task.changedLine);
     if (line) { add(line.startMs); add(line.endMs - 1); }
     const boundaries = shot.layers.flatMap(layer => [
-      ...(layer.contactPasses ?? []), ...(layer.endEffectorLocks ?? []).flatMap(lock => lock.activeRange ?? []),
-    ].flatMap(range => [range.startMs, range.endMs]));
+      ...(layer.endEffectorLocks ?? []).flatMap(lock => lock.activeRange ? [lock.activeRange.startMs, lock.activeRange.endMs] : []),
+      ...(layer.contactPasses ?? []).flatMap(pass => {
+        const { handoffTiming: handoff, catchTiming: caught, seatTiming: seat } = pass;
+        const inside = handoff ? [handoff.first.graspFrame, handoff.second.graspFrame, handoff.leadSwitchFrame,
+          handoff.first.releaseFrame, handoff.second.releaseFrame] : caught ? [caught.frame, caught.releaseFrame]
+          : seat ? [seat.sitFrame, seat.releaseFrame] : [];
+        return [pass.startMs, pass.endMs, ...inside.flatMap(frame => frame === undefined ? [] : [frameTimeMs(frame)])];
+      }),
+    ]);
     const edge = boundaries.sort((a, b) => Math.abs(a - focus.timeMs) - Math.abs(b - focus.timeMs))[0];
     if (edge !== undefined) {
-      const step = Math.ceil(1000 / (task.plan.output?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps));
-      add(edge - step); add(edge + step);
+      const fps = task.plan.output?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps;
+      const frame = frameIndexForTimeMs(edge, fps);
+      add(frameTimeMs(frame - 1, fps)); add(frameTimeMs(frame + 1, fps));
     }
     if (task.recent?.some(point => point.shotId === shot.id) && task.recent[0]) nearby.push(task.recent[0]);
     return nearby;

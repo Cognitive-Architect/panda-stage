@@ -62,6 +62,29 @@ it('prepares changed speech, both sides of contact and the recent alternate shot
   service.stop();
 });
 
+it('warms the frames adjacent to a hand change inside a long shared grip', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  const prop = shot.layers[1]!;
+  const hold = (graspFrame: number, releaseFrame: number) => ({ graspFrame, releaseFrame,
+    actorId: crypto.randomUUID(), handId: crypto.randomUUID(), markId: crypto.randomUUID() });
+  prop.contactPasses = [{ kind: 'handoff', shotId: shot.id, layerId: prop.id, startMs: 417, endMs: 3333,
+    positions: [], parents: [], locks: [], createdMotion: false,
+    handoffTiming: { first: hold(10, 55), second: hold(38, 72), leadSwitchFrame: 46,
+      flightEndFrame: 80, releaseMode: 'place', depthMode: 'preserve' } }];
+  const observed: number[] = [];
+  const service = new IdleRenderService(async work => {
+    observed.push(...(work.nearby ?? []).map(point => point.timeMs));
+    return ready;
+  }, () => true, () => ({ project, revision: target.revision, openInstanceId: target.instanceId, dirty: false }));
+  service.command({ ...target, projectId: project.id }, { ...schedule,
+    hints: { focus: { shotId: shot.id, timeMs: 1917 }, followEditor: true } });
+  await vi.advanceTimersByTimeAsync(400);
+  expect(observed).toEqual([1875, 1958]);
+  service.stop();
+});
+
 it('coalesces edits, drains the interrupted renderer and ignores late progress and completion', async () => {
   vi.useFakeTimers();
   let settle!: () => void;
