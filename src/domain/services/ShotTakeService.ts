@@ -3,6 +3,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeActionSchema, ShotTakeSetSchema, type ShotTakeAction, type ShotTakeSet } from '../models/shotTake';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { recordingPermission } from '../models/eventSound';
 import { readImageSourceEvidence } from './PartSourceEvidenceService';
 
 export function listShotTakes(project: Project, shotId: string) {
@@ -62,6 +63,11 @@ export function editShotTake(project: Project, shotId: string, input: ShotTakeAc
       set = { ...stored, takes: stored.takes.filter(t => t !== target) };
     } else {
       if (stored.activeId === target.id) return project;
+      for (const sound of target.mix?.sounds ?? []) {
+        const asset = project.assets.find(a => a.id === sound.id);
+        if (asset?.kind !== 'audio' || asset.sha256 !== sound.version) throw Error('混搭原声已变化，请重新试演。');
+        if (recordingPermission(project,asset) === 'restricted') throw Error('录音已限制工程使用，请换一份。');
+      }
       for (const image of target.mix?.images ?? []) {
         const asset = project.assets.find(a => a.id === image.id && a.kind === 'image');
         if (!asset || asset.sha256 !== image.version) throw Error('混搭来源已变化，请重新试演。');

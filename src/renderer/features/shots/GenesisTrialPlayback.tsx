@@ -47,14 +47,14 @@ export type TrialLane = {
   project: Project; shot: Shot; next?: Shot; trial: { camera: CameraView };
   performances: readonly PlannedPerformanceRow[];
 };
-export function GenesisTrialPlayback({ a, b, root, onJoin, pickLayer, initialFrame = 0 }: {
-  a: TrialLane; b: TrialLane; root: string; initialFrame?: number; onJoin?(frame: number): void; pickLayer?(id: string): void;
+export function GenesisTrialPlayback({ a, b, root, onJoin, pickLayer, useShotCamera = false, initialFrame = 0 }: {
+  a: TrialLane; b: TrialLane; root: string; initialFrame?: number; useShotCamera?: boolean; onJoin?(frame: number): void; pickLayer?(id: string): void;
 }) {
   const fps = a.project.fps;
   const end = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
   const [frame, setFrame] = useState(Math.min(end, initialFrame));
   const [playingFrom, setPlayingFrom] = useState<number>();
-  const [actualCamera, setActualCamera] = useState(false);
+  const [actualCamera, setActualCamera] = useState(useShotCamera);
   const [acrossCut, setAcrossCut] = useState(false);
   const hasNext = Boolean(a.next || b.next);
   const last = acrossCut ? lastTrialFrame(Math.max(a.next?.durationMs ?? 0, b.next?.durationMs ?? 0), fps) : end;

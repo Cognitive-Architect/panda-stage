@@ -3,6 +3,7 @@ import type { ShotMixInput, ShotMixLock, ShotMixScope } from '../../../domain/mo
 import type { shotAudition, AuditionChoice } from '../../../domain/scene/shotAudition';
 import { mixLabels, mixLayerChoices, partsForMix, resolveMixLocks } from '../../../domain/scene/shotMixLayers';
 import { adoptShotMix, planShotMix } from '../../../domain/services/ShotMixService';
+import { ShotMixAlternatives } from './ShotMixAlternatives';
 import { Button } from '../../ui';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { GenesisTrialPlayback } from './GenesisTrialPlayback';
@@ -21,10 +22,13 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
   const [part, setPart] = useState<string>();
   const [scope, setScope] = useState<ShotMixScope>('place');
   const [text, setText] = useState('');
+  const last = Math.ceil(shot.durationMs * project.fps / 1000);
+  const [range, setRange] = useState<{ start: number; end: number }>();
   const [locks, setLocks] = useState<ShotMixLock[]>([]);
   const [picks, setPicks] = useState<Picks>([]);
   const [all, setAll] = useState(false);
   const [error, setError] = useState('');
+  const [missing, setMissing] = useState<ShotMixInput['missing']>();
   const [name, setName] = useState('');
   const layer = pairs.find(p => p.left.id === target);
   const parts = partsForMix(project, layer?.left);
@@ -32,20 +36,22 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
   const other = donor ?? layer?.match?.id ?? '';
   const label = (id?: string) => shot.layers.find(row => row.id === id)?.name ?? '';
   const trial = useMemo(() => {
-    if (!picks.length && !all) return;
-    const request = { source: { kind: choice.kind, id: choice.id }, all, picks, locks };
+    if (!picks.length && !all && !missing) return;
+    const request = { source: { kind: choice.kind, id: choice.id }, all, picks, locks, missing };
     try {
       const plan = planShotMix(project, shot.id, request);
       const mixed = plan.project.shots.find(s => s.id === shot.id)!;
       return { request, plan, lane: { ...a, project: plan.project, shot: mixed } };
     } catch (cause) { return { message: cause instanceof Error ? cause.message : '请重新配对。' }; }
-  }, [a, project, shot, choice, all, picks, locks]);
+  }, [a, project, shot, choice, all, picks, locks, missing]);
   function pickLayer(id: string) {
     if (!id) { setError('请从列表选取图层。'); return; }
+    if (missing && id !== target) setMissing({ ...missing, layerId: id, method: undefined });
     select(id); setDonor(undefined); setPart(undefined); setError('');
   }
   function lock(spoken: boolean) {
     const spec = { layerId: target, partId: scope === 'part' ? partId : undefined,
+      ...range ? { fromFrame: range.start - 1, untilFrame: range.end } : {},
       ...spoken ? { text } : { scope } };
     try {
       const next = resolveMixLocks(project, shot, [spec]);
@@ -70,7 +76,8 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
   }
   const selected = trial?.lane ?? b;
   return <section aria-label="局部重选" onChange={() => setError('')}>
-    <GenesisTrialPlayback a={a} b={selected} root={root} pickLayer={pickLayer} />
+    <GenesisTrialPlayback key={missing?.method ?? 'pair'} a={a} b={selected} root={root} pickLayer={pickLayer}
+      useShotCamera={missing?.method === 'cut' || missing?.method === 'close'} initialFrame={missing?.fromFrame} />
     <div className="genesis-trial-controls">
       <select aria-label="画面对象" value={target} onChange={e => pickLayer(e.target.value)}>
         {pairs.map(({ left }) => <option key={left.id} value={left.id}>{left.name}</option>)}
@@ -81,6 +88,15 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
       {scope === 'part' && <select aria-label="重选部件" value={partId ?? ''} onChange={e => setPart(e.target.value)}>
         {parts.map((row,i) => <option key={row.partId} value={row.partId}>{row.displayName || i + 1}</option>)}
       </select>}
+      <label><input type="checkbox" checked={!!range}
+        onChange={e => setRange(e.target.checked ? { start: 1, end: last } : undefined)} />分段</label>
+      {range && <>
+        <input aria-label="锁定起帧" type="number" min={1} max={last} value={range.start}
+          onChange={e => setRange({ ...range, start: Number(e.target.value) })} />
+        <span>–</span>
+        <input aria-label="锁定末帧" type="number" min={range.start} max={last} value={range.end}
+          onChange={e => setRange({ ...range, end: Number(e.target.value) })} />
+      </>}
       <Button variant="secondary" onClick={() => lock(false)}>锁定</Button>
       <input aria-label="口述锁定" placeholder="保留身份和站位" value={text} onChange={e => setText(e.target.value)} />
       {text.trim() && <Button variant="secondary" onClick={() => lock(true)}>按口述锁定</Button>}
@@ -101,19 +117,22 @@ export function ShotMixControl({ pair: { a, b }, choice, root, close }: {
     <div className="genesis-trial-controls">
       {locks.map((row,i) => <Button key={i} title="解除本次锁定" variant="secondary"
         onClick={() => setLocks(locks.filter(r => r !== row))}>
-        保留 {row.scope !== 'shot' && label(row.layerId)} {mixLabels[row.scope!]} ×</Button>)}
+        保留 {row.scope !== 'shot' && label(row.layerId)} {mixLabels[row.scope!]}
+        {row.fromFrame !== undefined && ' · ' + (row.fromFrame+1) + '–' + row.untilFrame} ×</Button>)}
       {!all && picks.map((row,i) => <Button key={i} title="撤下借用" variant="secondary"
         onClick={() => setPicks(picks.filter(p => p !== row))}>
         {label(row.layerId)} · {mixLabels[row.fields[0]!]} ×</Button>)}
     </div>
-    {plan && !plan.changed && <div role="status">所选内容没有变化</div>}
+    <ShotMixAlternatives project={project} shot={shot} target={target} selected={missing} set={setMissing}
+      options={plan?.alternatives} />
+    {plan && !plan.changed && !missing && <div role="status">所选内容没有变化</div>}
     {plan?.changed && <>
       <details>
         <summary>{plan.linked.map(label).filter(Boolean).join('、') || '镜头'} · 复查</summary>
         <div>{plan.checks.join(' · ')}</div>
         {plan.frames.filter(frame => frame.issues.length > 0).map(row => <div key={row.frame}>
           第 {row.frame + 1} 帧 · {row.issues.join('、')}</div>)}
-        {plan.evidence.map(image => <div key={image.id} title={image.version ?? '版本待核'}>
+        {[...plan.evidence,...plan.sounds].map(image => <div key={image.id} title={image.version ?? '版本待核'}>
           {image.name} · {({ restricted: '受限', unknown: '许可待核', allowed: '可在工程使用' })[image.status]}</div>)}
       </details>
       <div className="genesis-trial-controls">

@@ -26,7 +26,8 @@ export function resolveMixLocks(project: Project, shot: Shot, locks: ShotMixLock
     const scopes = lock.scope ? [lock.scope] : (Object.keys(phrases) as ShotMixScope[]).filter(key => phrases[key].test(words));
     if (!scopes.length || /解锁|取消|不要锁|别锁|不锁/.test(words)) throw Error('请明确要锁定的项目。');
     if (lock.fromFrame !== undefined || lock.untilFrame !== undefined) {
-      if (lock.fromFrame === undefined || lock.untilFrame === undefined || lock.fromFrame >= lock.untilFrame ||
+      if (lock.fromFrame === undefined || lock.untilFrame === undefined || !Number.isInteger(lock.fromFrame) || !Number.isInteger(lock.untilFrame) ||
+        lock.fromFrame < 0 || lock.fromFrame >= lock.untilFrame ||
         lock.untilFrame > Math.ceil(shot.durationMs * project.fps / 1000)) throw Error('请选择镜头内的锁定时段。');
     }
     return scopes.map(scope => {

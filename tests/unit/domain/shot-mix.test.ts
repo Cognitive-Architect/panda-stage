@@ -131,3 +131,57 @@ it('keeps the entire look while asking for a particular Part, including when swi
     picks: [{ layerId: f.layerId, partId, fields: ['part'] }] });
   expect(plan.changed).toBe(false);
 });
+
+it('checks hidden art before a workaround, then offers cover, close-up, cutaway and a local sound without rewriting dialogue', () => {
+  const p = buildProject(), id = crypto.randomUUID();
+  p.assets.push({ id, kind: 'audio', name: '碰碗', relativePath: 'assets/audio.wav',
+    mimeType: 'audio/wav', durationMs: 2000, metadata: { status: 'ready', warnings: [] } });
+  const prop = p.shots[0]!.layers[1]!;
+  prop.visible = false;
+  prop.name = '青花饭碗';
+  const { base, source, a } = alternate(p, b => { b.layers[2]!.x += 36; });
+  const missing = { name: '饭碗', layerId: IDS.layerChar, fromFrame: 12, untilFrame: 24 };
+  const find = planShotMix(base, a.id, { source, missing });
+  expect(find.alternatives?.hits[0]).toMatchObject({ kind: 'hidden', layerId: prop.id });
+  expect(find.changed).toBe(false);
+  for (const method of ['cover','close','cut','sound']) {
+    const req = { source, missing: { ...missing, method, helperId: IDS.layerAsset, audioAssetId: id } };
+    const plan = planShotMix(base, a.id, req);
+    const trial = plan.project.shots[0]!;
+    expect(trial.durationMs).toBe(a.durationMs);
+    expect(trial.dialogues).toEqual(a.dialogues);
+    expect(plan.changed).toBe(true);
+    if (method === 'sound') expect(trial.audioClips.at(-1)).toMatchObject({ assetId: id, startMs: 500, endMs: 1000 });
+    if (method === 'cover') expect(trial.timelineEvents.filter(e => e.type === 'visibility').map(e => e.startMs)).toEqual([500,1000]);
+    if (method === 'cut' || method === 'close') expect(trial.camera?.keys.some(k => k.timeMs === 500)).toBe(true);
+    const saved = adoptShotMix(base, a.id, req, plan.signature, method, false);
+    expect(saved.shotTakes![0]!.takes.at(-1)!.mix?.missing?.name).toBe('饭碗');
+    expect(saved.shots).toEqual(base.shots);
+  }
+});
+
+it('checks the selected sound again if it is restricted after saving a workaround', () => {
+  const p = buildProject(), id = crypto.randomUUID(), version = 'c'.repeat(64);
+  p.assets.push({ id, kind: 'audio', name: '落桌声', relativePath: 'assets/click.wav', sha256: version,
+    mimeType: 'audio/wav', durationMs: 980, metadata: { status: 'ready', warnings: [] } });
+  const { base, source, a } = alternate(p, b => { b.layers[2]!.x += 30; });
+  const input = { source, missing: { name: '小碗', method: 'sound', audioAssetId: id } };
+  const plan = planShotMix(base, a.id, input);
+  const held = adoptShotMix(base, a.id, input, plan.signature, '先听', false);
+  held.partSourceEvidence = [{ projectId: base.id, assetId: id, version, recordedAt: new Date().toISOString(),
+    declaration: { use: 'project-use', decision: 'restricted', basis: '录音需换' } }];
+  expect(() => editShotTake(held, a.id, { kind: 'switch', takeId: held.shotTakes![0]!.takes.at(-1)!.id }))
+    .toThrow(/限制/);
+});
+
+it('treats a protected phase as half-open and only proposes a change overlapping the phase', () => {
+  const { base, source, a } = alternate(buildProject(), b => {
+    b.timelineEvents.push({ id: crypto.randomUUID(), type: 'mouth-cue', layerId: IDS.layerChar,
+      state: 'open', startMs: 1000, endMs: 1000 });
+  });
+  const request = (untilFrame: number) => ({ source, all: true, locks: [
+    { scope: 'acting', layerId: IDS.layerChar, fromFrame: 18, untilFrame },
+  ] });
+  expect(planShotMix(base, a.id, request(24)).reviewOnly).toBe(false);
+  expect(planShotMix(base, a.id, request(25)).reviewOnly).toBe(true);
+});

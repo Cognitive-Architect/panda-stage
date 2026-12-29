@@ -91,6 +91,7 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
         {project.shotTakes?.find(s => s.shotId === shot.id)?.takes.some(t => t.mix) &&
           <details><summary>混搭来源</summary>
             {project.shotTakes.find(s => s.shotId === shot.id)?.takes.map(t => t.mix && <div key={t.id} title={t.mix.signature}>
+              {t.mix.missing && '待补 ' + t.mix.missing.name + ' · '}
               {t.name} ← {t.mix.sourceName} · {t.mix.all ? '整套' : '局部'} {t.mix.affected.map(id => shot.layers.find(l => l.id === id)?.name).filter(Boolean).join('、')}
             </div>)}
           </details>}

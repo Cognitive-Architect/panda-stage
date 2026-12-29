@@ -5,11 +5,13 @@ import type { Shot } from '../models/shot';
 import { ShotMixInputSchema } from '../models/shotMix';
 import { shotAudition } from '../scene/shotAudition';
 import { combineMixLayers } from '../scene/shotMixLayers';
+import { findShotAlternatives, tryShotAlternative } from '../scene/shotMixAlternatives';
 import { performanceCheckpoints } from '../scene/performanceReview';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { shotTakeOverrides } from './RehearsalChanges';
 import { captureShotInputs } from './ShotFinalService';
 import { editShotTake } from './ShotTakeService';
+import { recordingPermission } from '../models/eventSound';
 import { readImageSourceEvidence } from './PartSourceEvidenceService';
 import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 
@@ -66,9 +68,13 @@ function reviewMix(project: Project, a: Shot, b: Shot, affected: string[], reaso
     const { name, status } = readImageSourceEvidence(project, id, 'project-use');
     return { id, name, version: project.assets.find(asset => asset.id === id)!.sha256, status };
   });
-  if (evidence.some(row => row.status === 'restricted')) reasons.add('来源限制工程使用');
+  const audio = new Set(b.audioClips.filter(clip => !a.audioClips.some(c => same(c,clip))).map(clip => clip.assetId));
+  const sounds = project.assets.flatMap(asset => asset.kind === 'audio' && audio.has(asset.id) ? [{
+    id: asset.id, name: asset.name, version: asset.sha256, status: recordingPermission(project,asset),
+  }] : []);
+  if ([...evidence,...sounds].some(row => row.status === 'restricted')) reasons.add('来源限制工程使用');
   const frames = performanceCheckpoints(b, project.fps).filter(row => row.layers.some(id => linked.has(id)));
-  return { checks: [...checks], linked: [...linked], evidence, frames };
+  return { checks: [...checks], linked: [...linked], evidence, sounds, frames };
 }
 
 export function planShotMix(project: Project, shotId: string, raw: unknown) {
@@ -76,7 +82,10 @@ export function planShotMix(project: Project, shotId: string, raw: unknown) {
   const pair = shotAudition(project, shotId, input.source);
   if (!pair) throw Error('来源已变化，请重新对照。');
   const a = pair.a.shot, b = pair.b.shot;
-  const { shot, reasons, locks } = combineMixLayers(project, a, b, input);
+  const { shot: mixed, reasons, locks } = combineMixLayers(project, a, b, input);
+  const shot = input.missing ? tryShotAlternative(project, mixed, input.missing) : mixed;
+  const alternatives = input.missing ? findShotAlternatives(project, input.missing) : undefined;
+  if (input.missing?.method && a.creativeIntents?.length) reasons.add('有明确表演意图');
   const candidate = ProjectSchema.safeParse({ ...project, shots: project.shots.map(s => s === a ? shot : s) });
   if (!candidate.success) throw Error('这组搭配有未对齐的引用，请一起选中关联部件或另选动作。');
   const proposed = candidate.data.shots.find(s => s.id === a.id)!;
@@ -85,9 +94,9 @@ export function planShotMix(project: Project, shotId: string, raw: unknown) {
   const set = project.shotTakes?.find(s => s.shotId === shotId);
   const sourceName = input.source.kind === 'take' ? set!.takes.find(t => t.id === input.source.id)!.name : b.name;
   const signature = bytesToHex(sha256(stableReceiptJson([project.id, project.fps, input, sourceName, set?.activeId,
-    captureShotInputs({ ...project, shotTakes: undefined }, a), captureShotInputs({ ...pair.b.project, shotTakes: undefined }, b), [...reasons], review.evidence])));
+    captureShotInputs({ ...project, shotTakes: undefined }, a), captureShotInputs({ ...pair.b.project, shotTakes: undefined }, b), [...reasons], review.evidence, review.sounds])));
   const changes = shotTakeOverrides(a, proposed);
-  return { project: candidate.data, sourceName, signature, locks, affected, changed: changes.length > 0, ...review,
+  return { project: candidate.data, sourceName, signature, locks, affected, alternatives, changed: changes.length > 0, ...review,
     reasons: [...reasons], reviewOnly: reasons.size > 0 };
 }
 
@@ -106,6 +115,7 @@ export function adoptShotMix(project: Project, shotId: string, raw: unknown, sig
   const prior = old?.takes ?? [{ id: activeId, name: '原版', overrides: [] }];
   if (!name.trim() || prior.some(t => t.name === name.trim())) throw Error('请给新方案取一个未使用的名称。');
   const mix = { ...ShotMixInputSchema.parse(raw), signature, sourceName: plan.sourceName, affected: plan.affected,
+    ...(plan.sounds.length ? { sounds: plan.sounds.map(({ id, version }) => ({ id, version })) } : {}),
     reasons: plan.reasons, images: plan.evidence.map(({ id, version }) => ({ id, version })) };
   const take = { id: crypto.randomUUID(), name: name.trim(), overrides: shotTakeOverrides(base, proposed), mix };
   const saved = ProjectSchema.parse({ ...project, shotTakes: [...sets.filter(row => row.shotId !== shotId),
