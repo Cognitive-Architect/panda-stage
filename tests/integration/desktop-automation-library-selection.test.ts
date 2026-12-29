@@ -3884,6 +3884,25 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       expect(FlaLibraryResultSchema.parse(await browser.read(dir, definition))).toMatchObject({
         kind:'ready',prepared:{mode:'definition',plan:{unitId:take.params.plan.unitId}},
       });
+      // A crowded sheet exceeds the Part raster budget. The source
+      // occurrence under a pixel is still addressable on its original frame.
+      const sheet = await JSZip.loadAsync(original);
+      sheet.file('DOMDocument.xml',(await sheet.file('DOMDocument.xml')!.async('string'))
+        .replace(instance(1,20) + instance(1,150),instance(1,20).repeat(32) + instance(1,150)));
+      await writeFile(path.join(dir,'sheet.fla'),await sheet.generateAsync({type:'nodebuffer'}));
+      const scenes = await browser.read(dir,{kind:'search',file:'sheet.fla',search:'',scenes:true});
+      if (scenes?.kind !== 'page' || !scenes.items[0]) throw Error('Missing crowded scene');
+      const stage = await browser.read(dir,{kind:'inspect',relativePath:'sheet.fla',
+        sourceVersion:scenes.items[0].sourceVersion,sourceTimelineIndex:1,frameIndex:2});
+      if (stage?.kind !== 'preview') throw Error('Missing crowded frame');
+      const drop = {kind:'prepare',mode:'graphic',jobId:stage.jobId,previewId:stage.previewId} as const;
+      expect(FlaLibraryResultSchema.parse(await browser.read(dir,drop))).toMatchObject({kind:'pick-occurrence',frameIndex:2});
+      const at = (x: number) => browser.read(dir,FlaLibraryOperationSchema.parse({...drop,pick:{x,y:52}}));
+      await expect(at(360)).rejects.toThrow();
+      const hit = FlaLibraryResultSchema.parse(await at(171));
+      expect(hit).toMatchObject({kind:'occurrences',frameIndex:2,items:[{address:'scene:1/layer-0-frame-2/32',firstFrame:1}]});
+      if (hit.kind !== 'occurrences') throw Error('Expected exact occurrence');
+      expect(await browser.read(dir,{...drop,unitId:hit.items[0]!.unitId})).toMatchObject({kind:'ready',prepared:{mode:'graphic'}});
     } finally { browser.close(); }
   } finally {
     close(); parts.close(); snapshots.close(); shelf.close(); store.clear();

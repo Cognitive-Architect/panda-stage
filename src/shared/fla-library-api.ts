@@ -5,6 +5,7 @@ import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
 import { FlaFrameIntervalSchema, FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
+import { FlaPartPickSchema } from './fla-part-preview-api';
 import { FlaMotionCursorSchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 
 export const MAX_LIBRARY_COVER_BYTES = 2 * 1024 * 1024;
@@ -569,8 +570,10 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: LibraryClip.optional() }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
   z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
-  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: LibraryClip.optional(), unitId: GraphicUnitId.optional() })
-    .refine(op => (!op.clip || op.mode === 'sequence') && (!op.unitId || op.mode === 'graphic')),
+  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: LibraryClip.optional(),
+    unitId: GraphicUnitId.optional(), pick: FlaPartPickSchema.optional() })
+    .refine(op => (!op.clip || op.mode === 'sequence') && (!op.unitId || op.mode === 'graphic') &&
+      (!op.pick || op.mode === 'graphic' && !op.unitId)),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
 ]);
 
@@ -653,6 +656,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(4), suggestedClip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('pick-occurrence'), frameIndex: z.int().nonnegative() }),
   z.strictObject({ kind: z.literal('occurrences'), frameIndex: z.int().nonnegative(), items: z.array(z.strictObject({
     unitId: GraphicUnitId, name: z.string(), layer: z.string(), address: z.string(),
     x: z.number(), y: z.number(), firstFrame: z.int().nonnegative(), pngBase64: z.base64().optional(),

@@ -545,7 +545,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
       const mode = operation.kind === 'rehearse' ? 'sequence' : operation.mode;
       let prepared: Extract<FlaLibraryResult, { kind: 'ready' }>['prepared'] | undefined;
-      let choices: Extract<FlaLibraryResult, { kind: 'occurrences' }> | undefined;
+      let choices: Extract<FlaLibraryResult, { kind: 'occurrences' | 'pick-occurrence' }> | undefined;
       if (mode === 'snapshot') {
         prepared = { mode, sessionId: actions.snapshot.params.inspectionSessionId,
           confirmedPreviewRequestId: previewId, ...snapshot };
@@ -604,13 +604,16 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       } else if (mode === 'graphic' && actions.graphic && operation.kind === 'prepare') {
         const session = active!;
         const { candidateId, frameIndex } = actions.graphic.params;
-        const { unitId } = operation;
+        const { unitId, pick } = operation;
+        if (pick && snapshot.target.kind !== 'scene') throw Error('请在原场景画面选取出场。');
         if (unitId && session.choices?.previewId !== previewId) throw Error('出场列表已失效，请重新选择。');
         const partId = unitId ? session.choices!.partId :
-          z.uuid().parse(data(jobs.startParts(id, candidateId, 'graphic-instance', frameIndex)).previewId);
+          z.uuid().parse(data(jobs.startParts(id, candidateId, 'graphic-instance', frameIndex, pick)).previewId);
         const result = await ready(() => jobs.partStatus(id, partId, undefined, false,
           { thumbnail: unitId ? undefined : pictures.shrink }), signal);
-        if (result.occurrences) {
+        if (result.canPickPart && !pick && !unitId && snapshot.target.kind === 'scene') {
+          choices = { kind: 'pick-occurrence', frameIndex: frameIndex ?? 0 };
+        } else if (result.occurrences) {
           const list = FlaLibraryResultSchema.parse(result.occurrences);
           if (list.kind !== 'occurrences') throw Error('出场列表已失效，请重新选择。');
           if (unitId) {

@@ -1049,7 +1049,6 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     },
     startParts(id: string, candidateId: string, purpose: 'parts' | 'graphic-instance', frameIndex?: number,
       pick?: FlaPartPreviewRequest['pick']): DesktopAutomationResult {
-      if (pick && purpose !== 'parts') return { ok: false, code: 'INVALID_REQUEST', message: 'Choose parts to pick a pose member.' };
       const current = live(id);
       if (!current) return missing();
       if (!parts) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA Part preview is unavailable.' };

@@ -4,23 +4,32 @@ import type { FlaLibraryResult } from '../../../shared/fla-library-api';
 import { IconButton } from '../../ui';
 
 export type GraphicChoices = {
-  list: Extract<FlaLibraryResult, { kind: 'occurrences' }>;
-  pick(unitId: string): void;
+  list: Extract<FlaLibraryResult, { kind: 'occurrences' | 'pick-occurrence' }>;
+  pngBase64: string;
+  pick(selection: string | { x: number; y: number }): void;
 };
 
-export function FlaOccurrenceDialog({ list, pick, close }: GraphicChoices & { close(): void }) {
+export function FlaOccurrenceDialog({ list, pngBase64, pick, close }: GraphicChoices & { close(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const node = dialog.current!;
     if (node.showModal) node.showModal(); else node.open = true;
     return () => node.close?.();
   }, []);
-  return <dialog ref={dialog} className="fla-occurrences" aria-label="选择出场入镜" onCancel={close}
+  return <dialog ref={dialog} className="fla-occurrences" data-pick={list.kind === 'pick-occurrence'} aria-label="选择出场入镜" onCancel={close}
     onKeyDown={event => event.stopPropagation()}>
     <header>
-      <strong>选择出场入镜 · 第 {list.frameIndex + 1} 帧</strong>
+      <strong>{list.kind === 'pick-occurrence' ? '点选舞台上的元件' : '选择出场入镜'} · 第 {list.frameIndex + 1} 帧</strong>
       <IconButton aria-label="取消选择出场" variant="secondary" icon={<X size={16} />} onClick={close} />
     </header>
+    {list.kind === 'pick-occurrence' ?
+      <img className="fla-pick-stage" src={'data:image/png;base64,' + pngBase64} alt="点选舞台出场" draggable={false}
+        onClick={event => {
+          const img = event.currentTarget, bounds = img.getBoundingClientRect();
+          if (!img.naturalWidth || !img.naturalHeight || !bounds.width || !bounds.height) return;
+          pick({ x: Math.floor((event.clientX - bounds.left) * img.naturalWidth / bounds.width),
+            y: Math.floor((event.clientY - bounds.top) * img.naturalHeight / bounds.height) });
+        }} /> :
     <div>{list.items.map((item, index) => {
       const xy = Math.round(item.x) + '，' + Math.round(item.y);
       return <button key={item.unitId} type="button" title={item.address}
@@ -30,6 +39,6 @@ export function FlaOccurrenceDialog({ list, pick, close }: GraphicChoices & { cl
         <span>{item.layer} · ({xy})</span>
         {item.firstFrame > 0 && <span>元件第 {item.firstFrame + 1} 帧起</span>}
       </button>;
-    })}</div>
+    })}</div>}
   </dialog>;
 }

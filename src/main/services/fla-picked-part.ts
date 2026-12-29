@@ -17,8 +17,32 @@ export function wrappedPose(frame: FlaDisplayListFrameContext) {
   return { group, members, context };
 }
 
-/** Probe one pixel of the upper half each time. Even a densely nested
- * drawing only needs log2(n) probes, plus one to confirm the hit. */
+// Probe only the upper half in painter order, then confirm the winning
+// pixel. A transparent miss must not select the bottom item by default.
+async function paintedIndex(end: number, covers: (from: number, to: number) => Promise<boolean>) {
+  let first = 0;
+  while (end - first > 1) {
+    const middle = Math.floor((first + end) / 2);
+    if (await covers(middle, end)) first = middle;
+    else end = middle;
+  }
+  return end && await covers(first, end) ? first : undefined;
+}
+
+export async function pickSceneMember(frame: FlaDisplayListFrameContext,
+  covers: (part: FlaDisplayListFrameContext) => Promise<boolean>) {
+  const elements = frame.layers.flatMap(layer => layer.visible && !layer.maskLayerId
+    ? layer.elements.filter(element => element.visible !== false) : []);
+  const index = await paintedIndex(elements.length, (first, end) => {
+    const subset = new Set(elements.slice(first, end));
+    return covers({ ...frame, layers: frame.layers.map(layer => layer.maskLayerId ? layer :
+      { ...layer, elements: layer.elements.filter(element => subset.has(element)) }) });
+  });
+  // Return the original element so its layer/element indices and authored
+  // occurrence address are never taken from a reduced probe.
+  return index === undefined ? undefined : elements[index];
+}
+
 export async function pickPoseMember(pose: NonNullable<ReturnType<typeof wrappedPose>>,
   covers: (part: FlaDisplayListFrameContext) => Promise<boolean>) {
   const { group, members, context } = pose;
@@ -27,14 +51,9 @@ export async function pickPoseMember(pose: NonNullable<ReturnType<typeof wrapped
     groupId: `${group.groupId}:${start}-${end}`,
     elements: members.slice(start, end),
   });
-  let first = 0;
-  let end = members.length;
-  while (end - first > 1) {
-    const middle = Math.floor((first + end) / 2);
-    if (await covers(context([slice(middle, end)]))) first = middle;
-    else end = middle;
-  }
-  if (!await covers(context([slice(first, end)]))) return;
+  const first = await paintedIndex(members.length, (from, to) => covers(context([slice(from, to)])));
+  if (first === undefined) return;
+  const end = first + 1;
   const picked = members[first]!;
   // Retain the original child address and transform. Keep its siblings
   // together on either side so a sleeve or piece of hair can still occlude it.

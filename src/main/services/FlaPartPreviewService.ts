@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { retainGraphicDrawing } from './fla-graphic-frame-storage';
 import { decodePngBufferToRgba } from './autorig/RgbaImageCodec';
-import { pickPoseMember, wrappedPose } from './fla-picked-part';
+import { pickPoseMember, pickSceneMember, wrappedPose } from './fla-picked-part';
 import {
   FLA_GRAPHIC_MAX_FRAMES,
   type FlaGraphicAuthorPoseNode,
@@ -303,6 +303,7 @@ function makeCandidateCollection(
   rootTransform: FlaDisplayListMatrix,
   graphicInstances: boolean,
   selectedSymbol?: string,
+  pickedElement?: FlaDisplayListElement,
 ): CandidateCollection {
   const candidates: PartCandidate[] = [];
   const descriptorsByName = new Map<string, FlaStaticSnapshotDisplaySource['graphicSymbols'][number] | null>();
@@ -488,6 +489,7 @@ function makeCandidateCollection(
         }
         const element = layer.elements[elementIndex];
         if (!element || element.visible === false) continue;
+        if (pickedElement && element !== pickedElement) continue;
         const localTransform = element.localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX;
         const worldTransform = multiplyAffineMatrices(parentWorld, localTransform);
         const entry: SourcePathEntry = {
@@ -3246,10 +3248,11 @@ export class FlaPartPreviewService {
     const graphicInstances = active.request.purpose === 'graphic-instance';
     const nativePreviewWarning = nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ??
       nativeComposition.projectionWarning;
+    let clicked: FlaDisplayListElement | undefined;
     const collect = (transform: FlaDisplayListMatrix) => makeCandidateCollection(
       prepared.source, frameContext, symbols, selectionsBySourceAddress,
       (sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256).toLowerCase(),
-      target, transform, graphicInstances, active.selectedSymbol,
+      target, transform, graphicInstances, active.selectedSymbol, clicked,
     );
     // Graphic instances use the explicitly selected Scene frame. List the same source occurrences as a full
     // preview, without allocating a raster or storing an import plan until the artist chooses.
@@ -3345,11 +3348,14 @@ export class FlaPartPreviewService {
     const canCreateWholeImageCharacter = !graphicInstances && target.kind === 'graphic-symbol';
     const wrapper = canCreateWholeImageCharacter ? wrappedPose(frameContext) : undefined;
     const pick = active.request.pick;
-    if (pick && wrapper && pick.x < nativePreview.width && pick.y < nativePreview.height) {
+    if (graphicInstances && pick && (pick.x >= nativePreview.width || pick.y >= nativePreview.height)) {
+      return this.failure('TARGET_NOT_FOUND', '所选位置不在舞台内。', active.request);
+    }
+    if (pick && (wrapper || graphicInstances) && pick.x < nativePreview.width && pick.y < nativePreview.height) {
       const view = nativeFacts.rootTransform;
       const pixel = { ...view, tx: view.tx - pick.x, ty: view.ty - pick.y };
       try {
-        const picked = await pickPoseMember(wrapper, async part => {
+        const covers = async (part: FlaDisplayListFrameContext) => {
           const resolved = resolveFlaDisplayList({
             root: { kind: 'scene', name: 'Pick', frameContext: applyRootTransformToFrameContext(part, pixel) }, symbols,
           });
@@ -3363,8 +3369,14 @@ export class FlaPartPreviewService {
           rasterCount++;
           const { image } = await this.rasterize(active, probe.svg, 1, 1, 1, probe.staticTexts);
           return decodePngBufferToRgba(Buffer.from(image.bytes)).data[3]! > 0;
-        });
-        if (picked) frameContext = picked;
+        };
+        if (wrapper) {
+          const picked = await pickPoseMember(wrapper, covers);
+          if (picked) frameContext = picked;
+        } else {
+          clicked = await pickSceneMember(frameContext, covers);
+          if (clicked?.kind !== 'symbol') return this.failure('TARGET_NOT_FOUND', '该位置没有可单独选取的元件。', active.request);
+        }
       } catch (error) {
         if (active.cancelled || active.settled) {
           return this.failure(active.cancelCode ?? 'RENDER_CANCELLED', 'Preview was cancelled', active.request);
@@ -3382,7 +3394,8 @@ export class FlaPartPreviewService {
         displayListResolveCount,
         rasterCount,
         elapsedMs: Date.now() - startedAt,
-      }, { canCreateWholeImageCharacter });
+      }, { canCreateWholeImageCharacter, canPickOccurrence: graphicInstances && !pick &&
+        !active.selectedSymbol && collection.candidates.length >= FLA_PART_PREVIEW_LIMITS.maxParts });
     }
     // A named library selection does not identify one stage occurrence.
     // Count the actual resolved symbol nodes before the compatibility filter
@@ -3744,7 +3757,7 @@ export class FlaPartPreviewService {
       rasterCount: number;
       elapsedMs: number;
     },
-    { canCreateWholeImageCharacter = false, nativePreviewIncomplete = false } = {},
+    { canCreateWholeImageCharacter = false, nativePreviewIncomplete = false, canPickOccurrence = false } = {},
   ): FlaPartPreviewResponse {
     const safeReason = reason.trim().slice(0, 1_000) || 'Part isolation is not supported for this Scene.';
     const plan = this.createPlan(active, source, native, 'WHOLE_IMAGE_ONLY', safeReason, []);
@@ -3754,7 +3767,7 @@ export class FlaPartPreviewService {
       capability: 'WHOLE_IMAGE_ONLY',
       reason: safeReason,
       ...(canCreateWholeImageCharacter ? { canCreateWholeImageCharacter: true } : {}),
-      ...(canCreateWholeImageCharacter && wrappedPose(native.frameContext) ? { canPickPart: true } : {}),
+      ...(canPickOccurrence || canCreateWholeImageCharacter && wrappedPose(native.frameContext) ? { canPickPart: true } : {}),
       ...(nativePreviewIncomplete ? { nativePreviewIncomplete: true } : {}),
       requestId: active.request.requestId,
       sessionId: active.request.sessionId,

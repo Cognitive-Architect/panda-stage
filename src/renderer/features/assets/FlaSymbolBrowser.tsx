@@ -581,7 +581,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     (!boardInterval || key === 'sequence' || preview.target.frameCount === 1) &&
     (trial?.destination?.kind === 'part' ? key === 'graphic' || key === 'definition' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
   const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
-  async function place(box?: TrialBox, unitId?: string) {
+  async function place(box?: TrialBox, selection?: string | { x: number; y: number }) {
+    const unitId = typeof selection === 'string' ? selection : undefined;
     const target = trial?.shotId ?? shotId;
     if (trial?.candidate && (!selected || trialCandidateIdentity(selected) !== trial.candidate)) return;
     const selectedMode = trial ? trialMode : mode;
@@ -604,11 +605,13 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       const placement = box && trial?.destination?.kind !== 'part' ? trialPlacement(snapshot.project, box, trial?.camera) : undefined;
       const result = await invoke({ kind: 'prepare', mode: selectedMode, jobId: preview.jobId, previewId: preview.previewId,
         ...(unitId && { unitId }),
+        ...(typeof selection === 'object' && { pick: selection }),
         ...(selectedMode === 'sequence' && clip ? { clip } : {}) });
-      if (generation.current === id && result?.kind === 'occurrences' && selectedMode === 'graphic' && !unitId) {
+      if (generation.current === id && (result?.kind === 'occurrences' || result?.kind === 'pick-occurrence') &&
+          selectedMode === 'graphic' && !unitId) {
         verifyShot();
         if (before !== editorProjectStore.getSnapshot()) throw Error('工程已变化，请重新确认。');
-        setOccurrences({ list: result, pick: chosen => {
+        setOccurrences({ list: result, pngBase64: preview.pngBase64, pick: chosen => {
           setOccurrences(undefined);
           if (id === generation.current) void place(box, chosen);
         } });
