@@ -273,7 +273,7 @@ export function resolveFlaGraphicEditTarget(input: {
       (exposure && exposure.animationId === animation.id &&
         (exposure.sessionKey === undefined || exposure.sessionKey === sessionKey)
         ? exposure.exposureFrameOrdinal
-        : 0);
+        : layer.animationFirstFrame ?? 0);
   const exposureFrameOrdinal = resolveFlaGraphicExposureFrameOrdinal(
     animation.structure,
     requestedExposureOrdinal,
