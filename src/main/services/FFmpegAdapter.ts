@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { SegmentInput } from './export-encoder-write';
 import { stageTrack } from './export-encoded-checkpoint';
+import { trySegmentedSoundtrack, type SoundtrackTiming } from './export-aac-segments';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
@@ -909,13 +910,16 @@ export class FFmpegAdapter {
     return { ...await this.renderAudioMix(request, videoPath, signal), videoPath };
   }
 
-  async renderFormalMp4Soundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+  async renderFormalMp4Soundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal,
+    timing?: SoundtrackTiming): Promise<void> {
     const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
     if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.m4a') {
       throw new Error('Formal MP4 soundtrack needs a non-empty mix and an M4A output.');
     }
-    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal);
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false, timing);
+    const started = performance.now();
     const probe = await this.probeAudioFile(outputPath, signal);
+    if (timing) timing.intervals.soundtrackProbeMs = Math.round(performance.now() - started);
     if (probe.codecName !== 'aac' || probe.sampleRate !== 48000 || !Number.isFinite(probe.durationSeconds) ||
         Math.abs(probe.durationSeconds - plan.durationMs / 1000) > 0.08) {
       throw new Error('The independent soundtrack does not match the formal audio clock.');
@@ -938,8 +942,9 @@ export class FFmpegAdapter {
   }
 
   private async renderAudioMix(request: Omit<MuxAudioMixRequest, 'videoPath' | 'overwrite'> & { overwrite: boolean }, videoPath: string | undefined,
-    signal?: AbortSignal, exactStereo = false,
+    signal?: AbortSignal, exactStereo = false, timing?: SoundtrackTiming,
   ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
+    const inputsStarted = performance.now();
     const outputPath = path.resolve(request.outputPath);
     if (videoPath) await this.assertReadableInput(videoPath, 'video');
     await this.assertOutputWritable(outputPath);
@@ -954,9 +959,22 @@ export class FFmpegAdapter {
       channels: number;
     }> = [];
     const audioProbes = new Map<string, AudioProbeResult>();
+    // A frozen mix can repeat a WAV many times. Probe each private file once
+    // in bounded groups. Non-WAV inputs keep their normal serial preflight.
+    if (timing?.parallel && !this.customRunner) {
+      const waves = [...new Set(request.audioMixPlan.clips.map(clip => path.resolve(clip.sourcePath)))]
+        .filter(file => path.extname(file).toLowerCase() === '.wav');
+      while (waves.length) {
+        signal?.throwIfAborted();
+        const checked = await Promise.allSettled(waves.splice(0, 4).map(async file => {
+          audioProbes.set(file, await this.probeAudioFile(file, signal, 'mix'));
+        }));
+        for (const item of checked) if (item.status === 'rejected') throw item.reason;
+      }
+    }
     for (const clip of request.audioMixPlan.clips) {
       const sourcePath = path.resolve(clip.sourcePath);
-      await this.assertReadableInput(sourcePath, 'audio');
+      if (!timing?.parallel || this.customRunner) await this.assertReadableInput(sourcePath, 'audio');
       let probe = audioProbes.get(sourcePath);
       if (!probe) {
         probe = await this.probeAudioFile(sourcePath, signal, 'mix');
@@ -982,6 +1000,7 @@ export class FFmpegAdapter {
       audioInputs.push({ clip, sourcePath, channels: probe.channels });
     }
 
+    if (timing) timing.intervals.soundtrackInputsMs = Math.round(performance.now() - inputsStarted);
     const outputExt = path.extname(outputPath).toLowerCase();
     if (!this.customRunner && process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO !== '0') {
       const startedInProcess = performance.now();
@@ -1057,6 +1076,8 @@ export class FFmpegAdapter {
       audioInputs,
       durationMs: request.audioMixPlan.durationMs,
       preserveSilentTail: request.audioMixPlan.preserveSilentTail === true, exactStereo,
+      reuseWaveInputs: timing?.parallel && !this.customRunner && audioInputs.every(input =>
+        path.extname(input.sourcePath).toLowerCase() === '.wav'),
       outputPath: temporaryOutputPath,
       overwrite: request.overwrite,
     })];
@@ -1071,7 +1092,27 @@ export class FFmpegAdapter {
         await writeFile(filterScript, expandedFilters!, { flag: 'wx', mode: 0o600 });
         args.splice(filterIndex, 2, '-filter_complex_script', filterScript);
       }
-      result = await this.runProcess(this.ffmpegPath, args, { signal });
+      let segmented: Uint8Array | undefined;
+      const channels = audioInputs[0]?.channels;
+      if (timing?.parallel && signal && !this.customRunner && outputExt === '.m4a' && !videoPath &&
+          request.audioMixPlan.preserveSilentTail && channels && audioInputs.every(input => input.channels === channels)) {
+        const pcmArgs = [...args];
+        pcmArgs[pcmArgs.indexOf('-loglevel') + 1] = 'error';
+        segmented = await trySegmentedSoundtrack(pcmArgs, request.audioMixPlan.durationMs, channels, signal,
+          timing.intervals, async cmd => {
+            const part = await this.runProcess(this.ffmpegPath, cmd, { signal });
+            return part.code === 0 && !part.stderr.trim();
+          }, timing.canStartEncoders).catch(() => undefined);
+        signal.throwIfAborted();
+      }
+      if (segmented) {
+        await writeFile(temporaryOutputPath, segmented, { flag: 'wx', signal });
+        result = { code: 0, signal: null, stdout: '', stderr: '' };
+      } else {
+        const fullStart = performance.now();
+        result = await this.runProcess(this.ffmpegPath, args, { signal });
+        if (timing) timing.intervals.wholeMixEncodeMs = Math.round(performance.now() - fullStart);
+      }
       if (signal?.aborted) {
         throw this.cancelledError(
           this.ffmpegPath,
@@ -1396,10 +1437,14 @@ export class FFmpegAdapter {
 
   async matchesMp4Picture(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
     try {
-      const original = await this.mp4PictureTable(source, frames, signal);
-      if (!original) return false;
-      const copy = await this.mp4PictureTable(delivery, frames, signal);
-      return !!copy && original.every((row, i) => row === copy[i]);
+      const [original, copy] = await Promise.allSettled([
+        this.mp4PictureTable(source, frames, signal),
+        this.mp4PictureTable(delivery, frames, signal),
+      ]);
+      signal.throwIfAborted();
+      if (original.status !== 'fulfilled' || copy.status !== 'fulfilled' || !original.value || !copy.value) return false;
+      const rows = copy.value;
+      return original.value.every((row, i) => row === rows[i]);
     } catch {
       signal.throwIfAborted();
       return false;
@@ -2776,6 +2821,7 @@ export class FFmpegAdapter {
     durationMs: number;
     preserveSilentTail: boolean;
     exactStereo?: boolean;
+    reuseWaveInputs?: boolean;
     outputPath: string;
     overwrite: boolean;
   }): readonly string[] {
@@ -2789,8 +2835,13 @@ export class FFmpegAdapter {
       'info',
       ...(request.videoPath ? ['-i', request.videoPath] : []),
     ];
-    for (const input of request.audioInputs) {
-      args.push('-i', input.sourcePath);
+    // The filter graph still has one branch per clip, in authoring order.
+    // Only the reader of the same frozen recording is shared.
+    const readers = new Map<string, number>();
+    for (const { sourcePath } of request.audioInputs) {
+      if (request.reuseWaveInputs && readers.has(sourcePath)) continue;
+      readers.set(sourcePath, readers.size);
+      args.push('-i', sourcePath);
     }
 
     if (request.audioInputs.length === 0 && request.exactStereo && !request.videoPath) {
@@ -2821,7 +2872,7 @@ export class FFmpegAdapter {
     const durationSamples = mixDurationMs * 48;
     const packed = planMixLanes(request.audioInputs, mixDurationMs);
     const filters = request.audioInputs.map(({ clip, channels }, index) => {
-      const inputIndex = index + (request.videoPath ? 1 : 0);
+      const inputIndex = (request.reuseWaveInputs ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const span = packed?.spans.get(index);
       const delay = span?.delay ?? clip.startMs;

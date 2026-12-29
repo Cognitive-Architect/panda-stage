@@ -195,7 +195,7 @@ export interface FullProbeMediaAdapter {
   ): Promise<AudioProbeResult>;
   attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
   matchesMp4Picture?(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean>;
-  renderFormalMp4Soundtrack?(plan: ExportAudioMixPlan, output: string, signal: AbortSignal): Promise<void>;
+  renderFormalMp4Soundtrack?: FFmpegAdapter['renderFormalMp4Soundtrack'];
   muxAudioMix?(
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
@@ -2319,12 +2319,14 @@ export class ExportService {
       // edit may use the existing soundtrack without staging the sources.
       const stageDeferredAudio = async () => {
         if (!deferred) return;
+        const started = performance.now();
         for (const [name, media] of deferred.sources) {
           this.throwIfCancelled(active);
           const bytes = await readFrozenMediaBytes(media);
           this.throwIfCancelled(active);
           await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
         }
+        intervals.stageFrozenAudioMs = Math.round(performance.now() - started);
       };
       // The mix reads only frozen audio, independent of picture restore,
       // rendering and fallback. Do not overwrite a reusable edition here.
@@ -2340,7 +2342,14 @@ export class ExportService {
         const stopSampling = beginProcessSampling('audio-mix', mixSignal);
         mixing = (async () => {
           try {
-            await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal);
+            await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal, {
+              parallel: deferRenderer === true && availableParallelism() >= 6,
+              // Submitting the job is itself recorded as input. Recheck
+              // demand just before starting the parallel encoders.
+              canStartEncoders: () => record.drawing?.mode !== 'quiet' &&
+                !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(),
+              intervals,
+            });
             return mixed;
           } catch {
             return undefined;
@@ -3086,7 +3095,9 @@ export class ExportService {
         }
         if (!reusedSoundtrack) {
           if (hasSoundtrack) await stageDeferredAudio();
+          const waitStarted = performance.now();
           let preparedSoundtrack = await mixing;
+          if (mixing) intervals.waitForSoundtrackMs = Math.round(performance.now() - waitStarted);
           this.throwIfCancelled(active);
           if (mixing && !preparedSoundtrack) fallbacks.push('independent-soundtrack');
           if (preparedSoundtrack && adapter.attachVerifiedSoundtrack) {
