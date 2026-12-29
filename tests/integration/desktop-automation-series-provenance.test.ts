@@ -1579,6 +1579,8 @@ it('orders only verified approved experience by explicit repetition intent and n
     expect(order(await query('balanced'))).toEqual(['unknown', 'fresh', 'repeat']);
     await send(pick('signature'));
     expect(order(await query('stable'))[0]).toBe('repeat');
+    expect(order(await query('least-adjustment', { recommendationTarget: target, limit: 2 }))).toEqual(['fresh', 'repeat']);
+    expect(order(await query('least-adjustment'))[0]).toBe('repeat');
     const mute = { action: 'exclude-resource', resourceRecordId: 'repeat', scope: { kind: 'work', episodeId: 'fresh' } };
     await send({ ...mute, excluded: true });
     await expect(send(pick('signature'))).rejects.toThrow();

@@ -3195,6 +3195,7 @@ export function createDesktopAutomationSeries(options: {
         if (saved) row.repetition = saved.preference;
       }
       if (intent !== 'intentional-echo') balancedRows.sort((a, b) =>
+        (intent === 'least-adjustment' ? adjustmentOrder(a, b) : 0) ||
         (a.repetition ? order[a.repetition] : 0) - (b.repetition ? order[b.repetition] : 0));
     }
     const rankedPage = balancedRows.slice(0, command.limit ?? 6);
