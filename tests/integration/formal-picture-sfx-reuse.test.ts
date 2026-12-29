@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -239,6 +239,28 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
       await deliver('delivery-unchecked', project, impact1);
       expect(probes.mock.calls.map(args => args[2])).toEqual([720, undefined]);
       noDelivery.mockRestore();
+      // Even a fully decodable, same-size, same-duration movie is the wrong
+      // delivery when its picture differs from the one checked before mux.
+      const other = path.join(root, 'red.mp4');
+      await run(ffmpegPath, ['-v', 'error', '-n', '-f', 'lavfi', '-i', 'color=red:s=24x16:r=24:d=30',
+        '-threads', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', other]);
+      const attach = adapter.attachVerifiedSoundtrack.bind(adapter);
+      const original = await checkTrack(first.outputPath, 'v:0');
+      for (const mode of ['wrong-mux', 'replaced-warm-source', 'replaced-source'] as const) {
+        if (mode === 'replaced-source') sameSession = createService();
+        const mux = vi.spyOn(adapter, 'attachVerifiedSoundtrack').mockImplementationOnce(async (video, sound, out, signal) => {
+          // Swap the staged path without changing the linked cache file so
+          // the next test can also inject an in-place change after restart.
+          if (mode === 'replaced-warm-source') await unlink(video);
+          if (mode !== 'wrong-mux') await copyFile(other, video);
+          await attach(mode === 'wrong-mux' ? other : video, sound, out, signal);
+        });
+        await expect(deliver(mode, project, impact2)).rejects.toThrow(/画面不一致/u);
+        expect(mux).toHaveBeenCalledOnce();
+        mux.mockRestore();
+        await expect(readFile(path.join(root, mode + '.mp4'))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await checkTrack(first.outputPath, 'v:0')).toEqual(original);
+      }
       // Neither a failed commit nor a cancelled probe can grant the next
       // process a shortened check, even if it left a valid private track.
       const dropCache = async () => {

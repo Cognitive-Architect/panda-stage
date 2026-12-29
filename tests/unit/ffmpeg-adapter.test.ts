@@ -218,12 +218,12 @@ describe('FFmpegAdapter', () => {
     expect(await match(source.replace('6be04667', '8be04667'))).toBe(false);
     expect(await match(source.replace('-2000', '-1000'))).toBe(false);
     expect(await match(source.replace('c59384f7', '759384f7'))).toBe(false);
-    expect(await match(source, 3)).toBe(false);
+    expect(await match(source, 3)).toBeUndefined();
     const incomplete = source.replace('CRC32:a08fb1ee', 'N/A');
-    expect(await match(incomplete, 2, incomplete)).toBe(false);
+    expect(await match(incomplete, 2, incomplete)).toBeUndefined();
     const saved = source.trim().split('\n');
     expect(await match(source, 2, saved)).toBe(true);
-    expect(await match(source, 2, saved.slice(1))).toBe(false);
+    expect(await match(source, 2, saved.slice(1))).toBeUndefined();
     expect(await match(source.replace('6be04667', '8be04667'), 2, saved)).toBe(false);
     expect(await match(source.replace('1/24000', '1/12288'), 2, saved)).toBe(false);
   });

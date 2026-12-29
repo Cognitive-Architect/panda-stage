@@ -1459,19 +1459,21 @@ export class FFmpegAdapter {
     return rows;
   }
 
-  async matchesMp4Picture(source: string | string[], delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
+  /** Only complete, contradictory tables prove a mismatch. Missing data
+   * still permits a full decode of the staged movie. */
+  async matchesMp4Picture(source: string | string[], delivery: string, frames: number, signal: AbortSignal): Promise<boolean | undefined> {
     try {
       const [original, copy] = await Promise.allSettled([
         typeof source === 'string' ? this.mp4PictureTable(source, frames, signal) : this.validPictureRows(source, frames),
         this.mp4PictureTable(delivery, frames, signal),
       ]);
       signal.throwIfAborted();
-      if (original.status !== 'fulfilled' || copy.status !== 'fulfilled' || !original.value || !copy.value) return false;
+      if (original.status !== 'fulfilled' || copy.status !== 'fulfilled' || !original.value || !copy.value) return;
       const rows = copy.value;
       return original.value.every((row, i) => row === rows[i]);
     } catch {
       signal.throwIfAborted();
-      return false;
+      return;
     }
   }
 
