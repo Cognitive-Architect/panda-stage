@@ -51,6 +51,49 @@ it('shortens a quiet middle tail without touching an ordinary locked backdrop', 
     .toEqual(project.editorialSequences);
 });
 
+it('trims only the staged occurrence between full lines and leaves the source performance editable', async () => {
+  const { project, sourceId, review, requests } = museWatchFixture({ acting: true });
+  const shot = project.shots[1]!, actor = shot.layers[2]!, source = project.genesisScriptSources![0]!;
+  const updateBaseline = () => { source.shots[1]!.snapshot = stableReceiptJson(shot); };
+  actor.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: actor.id }, property: 'transform.offsetX',
+    keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 875, value: 10, interpolationToNext: 'linear' }] }] };
+  shot.camera = { mode: 'manual', keys: [{ timeMs: 625, centerX: 960, centerY: 540, zoom: 1.1, rotationDeg: 0, interpolationToNext: 'linear' }] };
+  shot.timelineEvents.push({ id: crypto.randomUUID(), layerId: actor.id, startMs: 700, endMs: 700,
+    type: 'expression', expressionId: IDS.expressionAngry });
+  const last = { ...shot.dialogues[0]!, id: crypto.randomUUID(), startMs: 500, endMs: 950, text: '再看一下。' };
+  shot.dialogues.push(last);
+  const sound = { id: crypto.randomUUID(), assetId: crypto.randomUUID(), name: '叮', startMs: 500, endMs: 850,
+    offsetMs: 0, volume: 1, role: 'sfx' as const };
+  project.assets.push({ id: sound.assetId, name: sound.name, kind: 'audio', usage: 'sfx', durationMs: 1000,
+    relativePath: 'ding.wav', mimeType: 'audio/wav' });
+  shot.audioClips.push(sound);
+  updateBaseline();
+  const request = { sourceId, review, operationId: crypto.randomUUID(), sourceOutMs: 500,
+    middle: { reason: '省去重复叮嘱', emotion: '留第一次反应', decisions: [], trimPerformance: true as const } };
+  const trial = planMuseCausalShorten(project, request);
+  expect(trial.receipt.middle?.durationMs).toBe(2500);
+  expect(trial.project.shots).toEqual(project.shots);
+  const opened = await reopen(trial.project);
+  expect(withdrawMuseCausalShorten(opened, sourceId, request.operationId).editorialSequences).toEqual(project.editorialSequences);
+  const landing = museLandingOptions(project, source, source.causalBindings![1]!)[0]!;
+  const decision = { kind: 'move' as const, target: landing.target, bindingOperationId: requests[1]!.operationId, atMs: 650 };
+  expect(planMuseCausalShorten(project, { ...request, sourceOutMs: undefined, removeOccurrence: true,
+    middle: { ...request.middle, decisions: [decision] } }).receipt.middle?.durationMs).toBe(2000);
+  expect(() => planMuseCausalShorten(project, { ...request, middle: { ...request.middle, trimPerformance: undefined } })).toThrow();
+  expect(() => planMuseCausalShorten(project, { ...request, sourceOutMs: 400 })).toThrow(/对白/);
+  sound.startMs = 460;
+  updateBaseline();
+  expect(() => planMuseCausalShorten(project, request)).toThrow(/声音/);
+  sound.startMs = 500;
+  last.subtitleWindow = { startMs: 420, endMs: 925 };
+  updateBaseline();
+  expect(() => planMuseCausalShorten(project, request)).toThrow(/字幕/);
+  delete last.subtitleWindow;
+  actor.locked = true;
+  updateBaseline();
+  expect(() => planMuseCausalShorten(project, request)).toThrow();
+});
+
 it('plays, saves, undoes and restores the middle occurrence with its clues and witness evidence', async () => {
   const { project, sourceId, sequenceId, review, requests, occurrences, assetId } = museWatchFixture();
   const middle = occurrences[1]!;

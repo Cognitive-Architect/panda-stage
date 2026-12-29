@@ -4,7 +4,7 @@ import type { MuseCausalReview, MuseCausalShorten } from '../../../domain/models
 import type { Project } from '../../../domain/models/project';
 import { museSequenceAdaptation } from '../../../domain/scene/museAdaptation';
 import { planMuseCausalShorten } from '../../../domain/scene/museCausalCut';
-import { museLandingOptions } from '../../../domain/scene/museMiddleCut';
+import { museLandingOptions, museMiddleOmissions } from '../../../domain/scene/museMiddleCut';
 import { editorialClock, editorialView, type EditorialSpan } from '../../../domain/selectors/editorialClock';
 import { revealPlayPosition } from '../../../domain/services/EditorialRevealService';
 import { Button } from '../../ui';
@@ -13,7 +13,7 @@ import { STORY_STATES } from './museStoryLabels';
 
 type Cut = ReturnType<typeof planMuseCausalShorten>;
 type Decision = NonNullable<MuseCausalShorten['middle']>['decisions'][number];
-type Branch = { name: string; cut?: Cut; blocked?: string };
+type Branch = { name: string; cut?: Cut; blocked?: string; omissions?: string };
 type Pick = { landing: string; at: string };
 
 export function MuseMiddleChoices({ project, source, request, span, unknown, current, adopt }: {
@@ -46,9 +46,13 @@ export function MuseMiddleChoices({ project, source, request, span, unknown, cur
         const atMs = target.at ? Number(target.at) : option.originalMs - (option.later ? span.sourceOutMs - end : 0);
         return [{ kind: 'move', bindingOperationId: row.id, target: option.target, atMs }];
       });
+      const { lines, clips, motion, camera } = museMiddleOmissions(span, end);
+      const omissions = [...lines.map(line => '“' + line.text + '”'), clips.length && clips.length + ' 段声音',
+        motion && '动作', camera && '运镜'].filter(Boolean).join('、');
       const cut = planMuseCausalShorten(project, { sourceId: source.id, review: request, operationId: crypto.randomUUID(),
-        middle: { reason, emotion, decisions }, ...(remove ? { removeOccurrence: true as const } : { sourceOutMs: end }) });
-      return { name, cut };
+        middle: { reason, emotion, decisions, ...(omissions && { trimPerformance: true as const }) },
+        ...(remove ? { removeOccurrence: true as const } : { sourceOutMs: end }) });
+      return { name, cut, omissions };
     } catch (failure) { return { name, blocked: failure instanceof Error ? failure.message : '落点待确认' }; }
   };
   const original = editorialClock(editorialView(project, request.sequenceId));
@@ -80,7 +84,7 @@ export function MuseMiddleChoices({ project, source, request, span, unknown, cur
     </div>
     <Button disabled={!reason.trim() || !emotion.trim()} onClick={() => setBranches([compare(true), compare(false), { name: '保留原场' }])}>对照三案</Button>
     {!!branches.length && <p>首次分歧 · {first}ms</p>}
-    {branches.map(({ name, cut, blocked }) => {
+    {branches.map(({ name, cut, blocked, omissions }) => {
       const candidate = cut?.project ?? project;
       const owner = candidate.genesisScriptSources!.find(row => row.id === source.id)!;
       const adaptation = museSequenceAdaptation(owner, request.sequenceId)!;
@@ -91,6 +95,7 @@ export function MuseMiddleChoices({ project, source, request, span, unknown, cur
         {' · '}{cut?.receipt.middle?.durationMs ?? original.durationMs}ms
         <Button variant="secondary" disabled={!viewer} onClick={() => play(candidate)}>从分歧连看</Button>
         {cut && <p>复看 {Array.from(shots).join('、')} · {emotion}</p>}
+        {omissions && <p>本剪法省去 {omissions}，原镜保留。</p>}
         {rows.map(row => {
           const item = owner.causalBindings?.find(item => item.request.operationId === row.id);
           const clue = adaptation.clues.find(clue => clue.key === row.binding.clueKey);

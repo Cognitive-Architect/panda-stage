@@ -136,6 +136,7 @@ const middleDecision = z.discriminatedUnion('kind', [
 ]);
 const middleChoice = z.strictObject({
   reason: note, emotion: note,
+  trimPerformance: z.literal(true).optional(),
   decisions: z.array(middleDecision).max(64).refine(rows => unique(rows.map(item => item.bindingOperationId))),
 });
 const roleChoice = z.strictObject({

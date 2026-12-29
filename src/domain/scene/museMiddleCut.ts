@@ -2,7 +2,7 @@ import type { GenesisScriptSource } from '../models/genesisScriptSource';
 import { MuseCausalBindingReceiptSchema, type MuseCausalShorten, type MuseMiddleReceipt } from '../models/museAdaptation';
 import type { RevealPoint } from '../models/editorialReveal';
 import { ProjectSchema, type Project } from '../models/project';
-import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { saveEditorialSequence } from '../services/EditorialSequenceService';
 import { museSequenceAdaptation, previewMuseCausalReview } from './museAdaptation';
 import { stableReceiptJson } from './stable-receipt-json';
@@ -35,6 +35,18 @@ export function museLandingOptions(project: Project, source: GenesisScriptSource
         span.startMs + item.localMs - span.sourceInMs, later: span.index > origin.index,
     }));
   }).sort((a,b) => a.distance - b.distance);
+}
+
+/** The omitted material belongs to the original Shot, not the saved sequence. */
+export function museMiddleOmissions({ shot, sourceOutMs }: EditorialSpan, out: number) {
+  const omitted = (item: { startMs: number; endMs: number }) => item.endMs > out && item.startMs < sourceOutMs;
+  return {
+    lines: shot.dialogues.filter(line => omitted(line) || line.subtitleWindow && omitted(line.subtitleWindow)),
+    clips: shot.audioClips.filter(omitted),
+    motion: shot.layers.some(layer => layer.shotMotion?.tracks.length) ||
+      shot.timelineEvents.some(event => event.startMs >= out || 'endMs' in event && typeof event.endMs === 'number' && event.endMs > out),
+    camera: shot.camera?.keys.some(key => key.timeMs >= out) ?? false,
+  };
 }
 
 export function editMuseMiddle(project: Project, request: MuseCausalShorten) {
@@ -76,16 +88,20 @@ export function editMuseMiddle(project: Project, request: MuseCausalShorten) {
   const lost = (time: number) => time >= start && time < end;
   const shift = (time: number) => time >= end ? time - delta : time;
   const shot = span.shot;
-  // Trimming an occurrence leaves the original plate and its lock untouched.
-  // Keep the independent performance checks below, including animated plates.
-  if (shot.layers.some(layer => (layer.locked && (layer.id !== shot.backgroundLayerId || layer.source.kind !== 'asset')) ||
-      layer.contactPasses?.length || layer.endEffectorLocks ||
-      layer.shotMotion?.tracks.length || layer.creativeActionBindings?.length) ||
-      shot.dialogues.some(line => line.endMs > out && line.startMs < span.sourceOutMs) ||
-      shot.audioClips.some(clip => clip.endMs > out && clip.startMs < span.sourceOutMs) ||
-      shot.timelineEvents.some(event => event.startMs >= out || 'endMs' in event && typeof event.endMs === 'number' && event.endMs > out) ||
-      shot.camera?.keys.some(key => key.timeMs >= out) || shot.reviewMarks?.length || shot.timelineMarkers?.some(row => row.timeMs >= out))
-    throw Error('剪点会截掉已有表演、对白、声音或镜头，先在保留版安排落点。');
+  if (shot.layers.some(layer => (layer.locked && (layer.id !== shot.backgroundLayerId || layer.source.kind !== 'asset' ||
+      layer.shotMotion?.tracks.length)) || layer.contactPasses?.length || layer.endEffectorLocks || layer.creativeActionBindings?.length) ||
+      shot.reviewMarks?.length || shot.timelineMarkers?.some(row => row.timeMs >= out))
+    throw Error('剪点涉及锁定内容、接触关系、已绑定动作或审阅标记，请先核实。');
+  const { lines, clips, motion, camera } = museMiddleOmissions(span, out);
+  if (!choice.trimPerformance && (lines.length || clips.length || motion || camera))
+    throw Error('请先确认仅在剪辑中省去这些表演、对白、声音或镜头。');
+  if (!request.removeOccurrence) {
+    const split = (item: { startMs: number; endMs: number }) => item.startMs < out && out < item.endMs;
+    if (lines.some(split)) throw Error('剪点切在对白中间，请移到整句边界。');
+    if (lines.some(line => line.subtitleWindow && split(line.subtitleWindow)))
+      throw Error('剪点切在字幕中间，请移到整句边界。');
+    if (clips.some(split)) throw Error('剪点切在声音中间，请移到音频片段边界。');
+  }
 
   const priorBindings = source.causalBindings?.filter(row => row.request.sequenceId === sequence.id) ?? [];
   const selected = priorBindings.filter(row => row.request.binding.occurrenceId === occurrence.id);
