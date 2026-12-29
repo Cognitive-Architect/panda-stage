@@ -5,6 +5,34 @@ import type { PandaStageBridge } from '../../../shared/ipc/panda-stage-bridge';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 import { createAnimationImageBlob } from './animationImageBytes';
 import type { PreviewRect } from './animationPreviewGeometry';
+import { flaGraphicImageReference, isFlaGraphicNodeTransformable } from '../../../domain/models/flaGraphicStructure';
+import type { EvaluatedFlaGraphicNode } from '../../../domain/evaluate-fla-graphic';
+
+export interface FrameComparison {
+  reference?: HTMLImageElement;
+  loss: string;
+  incomplete: boolean;
+}
+
+function compareParts(visual: EvaluatedFlaGraphicVisual, images: CanvasImageState['images']): FrameComparison {
+  const flat = new Set<string>();
+  const missing = new Set<string>();
+  function inspect(node: EvaluatedFlaGraphicNode, layer: string) {
+    const source = node.source;
+    if (!node.staticText && !node.vectorVisual) {
+      const image = flaGraphicImageReference(source);
+      if (image?.drawable && !images.has(image.id)) missing.add(layer);
+      else if (source.type === 'opaque' && source.fallbackScope && !source.editableText && !isFlaGraphicNodeTransformable(source)) flat.add(layer);
+    }
+    for (const child of node.children) inspect(child, layer);
+  }
+  for (const layer of visual.layers ?? []) for (const node of layer.nodes) inspect(node, layer.name);
+  const loss = [
+    missing.size && `${[...missing].join('、')} · 缺图`,
+    flat.size && `${[...flat].join('、')} · 局部画面不可拆改`,
+  ].filter(Boolean).join('　');
+  return { loss, incomplete: missing.size > 0 };
+}
 
 /** A preview dialog draws the live parts directly. Keep only the current
  * frame's sources, so a walk can reuse its shoes without encoding a PNG. */
@@ -13,12 +41,19 @@ export class GraphicPlaybackImages {
   private cancel?: () => void;
   private sources = new Map<string, string>();
 
-  async draw(visual: EvaluatedFlaGraphicVisual, project: Project, projectRoot: string) {
+  async draw(visual: EvaluatedFlaGraphicVisual, project: Project, projectRoot: string, referenceSha?: string) {
     this.cancel?.();
     const assets = visual.resourceAssetIds.flatMap(id => {
       const asset = project.assets.find(row => row.id === id && row.kind === 'image');
       return asset?.sha256 ? [{ id, sha256: asset.sha256 }] : [];
     });
+    // Wait for the imported frame and current parts in the same cancellable request.
+    const reference = referenceSha && visual.frameAssetId
+      ? project.assets.find(asset => asset.id === visual.frameAssetId && asset.kind === 'image' && asset.sha256 === referenceSha)
+      : undefined;
+    if (reference?.sha256 && !assets.some(asset => asset.id === reference.id)) {
+      assets.push({ id: reference.id, sha256: reference.sha256 });
+    }
     this.sources = new Map(assets.map(asset => [asset.id, asset.sha256]));
     const images = await new Promise<CanvasImageState['images']>((resolve, reject) => {
       this.cancel = () => reject(new Error('Animation frame superseded.'));
@@ -32,7 +67,11 @@ export class GraphicPlaybackImages {
     });
     const surface = renderFlaGraphicCanvas(visual, images);
     if (!surface) throw new Error('FLA Graphic structure could not be rendered.');
-    return surface;
+    const comparison = referenceSha ? {
+      ...compareParts(visual, images),
+      reference: reference ? images.get(reference.id) : undefined,
+    } : null;
+    return { ...surface, comparison };
   }
 
   invalidate(projectRoot: string, changes: AssetCanvasImageSourceChanges): boolean {

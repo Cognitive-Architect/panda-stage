@@ -48,6 +48,72 @@ describe("FLA animation preview geometry and structured raster reuse", () => {
     expect(revoke).toHaveBeenCalledTimes(2);
   });
 
+  it('compares the same imported frame on demand and names only the flattened area', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const { project, animation } = makeMultiFrameTextGraphic();
+    const affected = animation.structure!.frames[0]!.layers[0]!;
+    affected.name = '冰碎片右';
+    const item = affected.nodes[0]!;
+    if (item.type !== 'opaque') throw new Error('Expected local image');
+    item.opaqueKind = 'filter';
+    delete item.editableText;
+    const missingId = '70000000-0000-4000-8000-000000000868';
+    animation.structure!.frames[0]!.layers.push({ ...affected, name: '星形',
+      nodes: [{ ...item, id: 'lost', fallbackAssetId: missingId }] });
+    const frame = animation.frames[0]!;
+    const original = project.assets.find(asset => asset.id === frame.assetId)!;
+    frame.assetId = '70000000-0000-4000-8000-000000000867';
+    project.assets.push({ ...original, id: frame.assetId });
+    animation.frames[1]!.sha256 = 'e'.repeat(64);
+    const readCanvasImage = vi.fn(async () => ({ ok: true, status: 'ready',
+      mimeType: 'image/png', bytes: new Uint8Array([137, 80, 78, 71]) }));
+    vi.stubGlobal('pandaStage', { assets: { readCanvasImage } });
+    vi.stubGlobal('Image', function () {
+      const img = document.createElement('img');
+      Object.defineProperty(img, 'src', { set: () => queueMicrotask(() => img.dispatchEvent(new Event('load'))) });
+      return img;
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:source');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const rect = { x: -100, y: -50, width: 200, height: 100 };
+    vi.spyOn(flaRaster, 'renderFlaGraphicCanvas').mockImplementation(() => ({
+      canvas: document.createElement('canvas'), rect, visibleRect: rect,
+    }));
+    const container = document.body.appendChild(document.createElement('div'));
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(createElement(AnimationPreview, {
+        animation, project, projectRoot: 'D:/demo.pandastage', titleId: 'ice',
+      }));
+    });
+    const toggle = container.querySelector<HTMLButtonElement>('[data-testid="animation-compare"]');
+    expect(toggle?.textContent).toContain('并排对照');
+    expect(readCanvasImage).not.toHaveBeenCalledWith(expect.objectContaining({ assetId: frame.assetId }));
+    await act(async () => toggle!.click());
+    expect(readCanvasImage).toHaveBeenCalledWith(expect.objectContaining({ assetId: frame.assetId, sha256: frame.sha256 }));
+    const stage = container.querySelector<HTMLElement>('[data-testid="animation-preview-stage"]')!;
+    expect(stage.querySelector('img')?.alt).toContain('第 1 帧');
+    expect(stage.querySelector('canvas')).not.toBeNull();
+    expect(container.textContent).toContain('冰碎片右');
+    expect(container.textContent).toContain('局部画面');
+    expect(container.textContent).toContain('星形 · 缺图');
+    const seek = container.querySelector<HTMLInputElement>('[data-testid="animation-preview-seek"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(seek, '1');
+      seek.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(stage.querySelector('img')).toBeNull();
+    expect(stage.textContent).toContain('导入帧不可用');
+    expect(container.textContent).not.toContain('冰碎片右');
+    expect(container.textContent).not.toContain('TextLayer');
+    expect(container.textContent).not.toContain('缺图');
+    expect(stage.querySelector('canvas')).not.toBeNull();
+    await act(async () => toggle!.click());
+    expect(stage.textContent).not.toContain('导入帧不可用');
+  });
+
   it('R04: measures multi-frame staticText exceeding canvas and prevents clipping in unmeasured fallback', () => {
     const { project, animation } = makeMultiFrameTextGraphic();
     const fakeMeasurer = (text: string, run: { size: number }) => ({
