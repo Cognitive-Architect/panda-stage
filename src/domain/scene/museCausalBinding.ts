@@ -44,6 +44,8 @@ export function confirmMuseCausalBinding(project: Project, request: MuseCausalBi
 
 export function withdrawMuseCausalBinding(project: Project, sourceId: string, operationId: string) {
   const source = owner(project, sourceId);
+  if (source.propRevisions?.some(receipt => receipt.members?.some(member => member.priorBinding.request.operationId === operationId)))
+    throw Error('此绑定仍有道具修订，请先撤回对应版本。');
   if (source.causalCuts?.some(row=>row.bindingMigration?.after.request.operationId===operationId ||
       row.middle?.priorBindings.some(binding => binding.request.operationId === operationId) ||
       row.merge?.priorBindings.some(binding => binding.request.operationId === operationId)))

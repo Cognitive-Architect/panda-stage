@@ -16,6 +16,7 @@ import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
 import { MuseCausalTrace } from './MuseCausalTrace';
 import { MuseMiddleChoices } from './MuseMiddleChoices';
 import { MuseRoleChoices } from './MuseRoleChoices';
+import { MusePropGroupControl } from './MusePropGroupControl';
 import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite, sameMuseSnapshot, getPendingMuseWrite, subscribePendingMuseWrites, reconcileMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
@@ -272,7 +273,7 @@ function Review({ snapshot, source, disabled }: {
     // for the prop-specific retained-version reconstruction; its strict domain
     // preview decides whether the full original basis still proves the binding.
     if (row.role !== 'prop' || !affected.includes(row.occurrenceId)) return [];
-    const shot = project.shots.find(item => item.id === row.shotId);
+    const shot = spanFor(row.occurrenceId)?.shot;
     const layer = shot?.layers.find(item => item.id === row.targetId);
     if (layer?.source.kind !== 'asset') return [];
     return [{ key, row, layer, assetId: layer.source.assetId }];
@@ -280,7 +281,9 @@ function Review({ snapshot, source, disabled }: {
   const selectedProp = propSelection && propOptions.find(item => propIdentity(item.row) === propIdentity(propSelection.row));
   const propAsset = selectedProp && project.assets.find(row => row.id === selectedProp.assetId);
   const priorVersion = selectedProp && (source.propRevisions ?? []).filter(receipt =>
-    receipt.request.review.occurrenceId === selectedProp.row.occurrenceId && receipt.request.review.targetId === selectedProp.row.targetId)
+    receipt.members ? receipt.members.some(member => member.occurrenceId === selectedProp.row.occurrenceId &&
+      member.targetId === selectedProp.row.targetId) :
+      receipt.request.review.occurrenceId === selectedProp.row.occurrenceId && receipt.request.review.targetId === selectedProp.row.targetId)
     .at(-1)?.request.review.compare.version;
   const migrationBinding=affected.length===1&&source.causalBindings?.filter(row=>row.request.sequenceId===sequenceId&&
     row.request.binding.occurrenceId===affected[0]&&row.pictureAsset);
@@ -400,8 +403,16 @@ function Review({ snapshot, source, disabled }: {
           const latest = index === source.propRevisions!.length - 1;
           return <div key={receipt.request.operationId}>
             <p>记录 {index + 1} · {shot?.name ?? '原镜头'} · {layer?.name ?? '原道具'} · {name ?? '替换素材'} · 版本 {review.compare.version}</p>
+            {receipt.members && <details><summary>{receipt.members.length} 镜 · {review.baseVersion ?? adaptation.version} 到 {review.compare.version}</summary>
+              {receipt.members.map((member, i) => {
+                const item = receipt.request.group![i]!;
+                return <p key={item.bindingOperationId}>{project.shots.find(row => row.id === member.shotId)?.name} ·
+                  {item.reason} · {member.priorBinding.atMs}ms{item.grip && ' · ' + item.grip.material}
+                  {item.grip?.motion && (item.grip.motion.action === 'unfold' ? ' · 展开' : ' · 折叠')}</p>;
+              })}
+            </details>}
             {withdrawal === receipt.request.operationId ? <>
-              <p>待核验：仅将此道具由 {name ?? '替换素材'} 还原为 {priorName ?? '原素材'}（原依据版本 {review.baseVersion ?? adaptation.version}）。正式工程尚未写入。</p>
+              <p>待核验：{receipt.members ? '整组 ' + receipt.members.length + ' 镜连同握点和动作，将道具' : '仅将此道具'}由 {name ?? '替换素材'} 还原为 {priorName ?? '原素材'}（原依据版本 {review.baseVersion ?? adaptation.version}）。正式工程尚未写入。</p>
               <Button disabled={unknown} onClick={() => void run(async () => {
                 setWithdrawal(undefined); setPropPlan(undefined);
                 await invokeProp(snapshot, { kind: 'withdraw', sourceId: source.id, operationId: receipt.request.operationId, confirm: true }, isCurrent);
@@ -529,7 +540,16 @@ function Review({ snapshot, source, disabled }: {
               </select></label>
               <MuseSourceRevisionControl multiple key={propIdentity(selectedProp.row)} snapshot={snapshot} source={source} disabled={disabled} value={revision}
                 onChange={value => { setRevision(value); setPropPreview(undefined); setPropPlan(undefined); setError(''); }} />
-              <Button variant="secondary" disabled={!preview || !replacement || !revision} onClick={() => void run(async () => {
+              {selectedProp.row.confirmationId ? preview && revision && replacement && <MusePropGroupControl
+                key={stableReceiptJson([selectedProp.row.confirmationId, revision, replacement])}
+                project={project} source={source} review={preview.request} baseVersion={priorVersion} current={isCurrent}
+                compare={revision} anchorId={selectedProp.row.confirmationId} replacementAssetId={replacement} unknown={unknown}
+                adopt={receipt => void run(async () => {
+                  actual();
+                  if (getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
+                  await invokeProp(snapshot, { kind: 'apply', request: receipt.request, expectedDigest: receipt.beforeDigest, confirm: true }, isCurrent);
+                  invalidate();
+                })} /> : <Button variant="secondary" disabled={!preview || !replacement || !revision} onClick={() => void run(async () => {
                 actual(); if (!preview) throw Error('请重新比较因果依据。');
                 setPropPreview(undefined); setPropPlan(undefined);
                 const parsed = MusePropRevisionReviewSchema.safeParse({ causalReview: preview.request, compare: revision,
@@ -542,7 +562,7 @@ function Review({ snapshot, source, disabled }: {
                   const request: MusePropRevisionRequest = { sourceId: source.id, operationId: crypto.randomUUID(), review: parsed.data };
                   setPropPlan(await planPropRevisionFromWorkbench(snapshot, request, isCurrent));
                 }
-              })}>比较道具修订</Button>
+              })}>比较道具修订</Button>}
             </>}
             {propPreview && <><p>{propPreview.status === 'native-candidate-unverified' ? '原生可比候选，素材未核验' : '保留原版'} ·
               {propPreview.impactedClues.map(key => adaptation.clues.find(row => row.key === key)?.text ?? '原著依据不可查').join(' / ')} ·

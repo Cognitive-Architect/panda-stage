@@ -3401,13 +3401,20 @@ export async function startDesktopAutomation(options: {
                 !isDeepStrictEqual(live(), project)) {
               reply(failure('REVISION_CONFLICT', '道具实际文件版本已变化或不可读。')); return;
             }
-            readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
-              if (!current.ok) { reply(current); return; }
-              if (current.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed) {
-                if (!socket.destroyed) reply(failure('STALE_SESSION', '工程已切换。')); return;
+            const current = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, command.session, command.expectedRevision, resolve));
+            if (!current.ok) { reply(current); return; }
+            if (current.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed) {
+              if (!socket.destroyed) reply(failure('STALE_SESSION', '工程已切换。')); return;
+            }
+            if (action.kind === 'apply' ? action.request.group : receipt?.members) {
+              const final = await pinProjectMediaForCommit(scope.root, project, new Set([before.id, after.id]));
+              if (socket.destroyed) return;
+              if (!final || !isDeepStrictEqual(live(), project) || !isDeepStrictEqual(final.pin, pin) || !final.stillCurrent()) {
+                reply(failure('REVISION_CONFLICT', '组内道具文件或工程已变化，整组保留。')); return;
               }
-              dispatch(readyWindow, { ...command, name: 'script.prop-revision.verified', action });
-            });
+            }
+            dispatch(readyWindow, { ...command, name: 'script.prop-revision.verified', action });
           })().catch(() => { if (!socket.destroyed) reply(failure('UNAVAILABLE', '实际道具素材核验失败。')); });
         });
         return;

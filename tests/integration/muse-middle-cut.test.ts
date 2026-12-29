@@ -9,6 +9,11 @@ import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { previewMuseCausalReview } from '../../src/domain/scene/museAdaptation';
 import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten, museCausalCutPicturePins } from '../../src/domain/scene/museCausalCut';
 import { museLandingOptions } from '../../src/domain/scene/museMiddleCut';
+import { applyMusePropRevision, planMusePropRevision, withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
+import { MusePropRevisionRequestSchema } from '../../src/domain/models/museAdaptation';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { resolveLayerContactMarkStagePoint } from '../../src/domain/services/LayerContactMarkService';
 import { saveEditorialReveal } from '../../src/domain/services/EditorialRevealService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -129,4 +134,64 @@ it('assigns speech, performance, possession and knowledge only to the chosen app
   const view = editorialClock(editorialView(handoff.project, sequenceId)).spans[1]!.shot;
   expect(view.layers).toEqual(together.shots[1]!.layers);
   expect(view.dialogues[0]).toMatchObject({ characterId, speakerLayerId: second.id });
+});
+
+function propFixture() {
+  const { project: base, review, sourceId, workId, occurrences, assetId, requests } = museWatchFixture({ grips: true });
+  const v2 = crypto.randomUUID(), v3 = crypto.randomUUID();
+  const old = base.assets.find(asset => asset.id === assetId)!;
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets,
+    { ...old, id: v2, name: '收据', width: 200, height: 120, relativePath: 'assets/v2.png', sha256: 'b'.repeat(64) },
+    { ...old, id: v3, name: '折痕收据', width: 220, height: 120, relativePath: 'assets/v3.png', sha256: 'c'.repeat(64) }],
+    shots: base.shots.map((shot, i) => i ? shot : { ...shot, layers: [...shot.layers,
+      { ...shot.layers[1]!, id: crypto.randomUUID(), zIndex: 9 }] }) });
+  const group = requests.slice(0,2).map((row, i) => ({
+    bindingOperationId: row.operationId, reason: '纸张由左向右展开',
+    grip: { markId: project.shots[i]!.layers[1]!.contactMarks![0]!.id,
+      point: { x: -60, y: 4 }, material: '薄纸', motion: { action: 'unfold', startFrame: 2, endFrame: 12 } },
+  }));
+  const request = MusePropRevisionRequestSchema.parse({ sourceId, operationId: crypto.randomUUID(), group,
+    review: { sourceAssetId: assetId, replacementAssetId: v2, occurrenceId: occurrences[0]!.id,
+      targetId: project.shots[0]!.layers[1]!.id, causalReview: { ...review, affectedOccurrenceIds: occurrences.slice(0,2).map(row => row.id) },
+      compare: { workId, version: 'V2', removedKeys: [], replacements: [
+        { key: 'seen', text: '交接收据', at: { chapter: '第35章', start: 35, end: 35 } }] } } });
+  return { project, sourceId, request, v2, v3, assetId };
+}
+
+it('keeps a bound reverse-shot pair atomic and the marked grip fixed through an actual unfolding take', async () => {
+  const { project, sourceId, request, v2 } = propFixture();
+  const original = structuredClone(project);
+  const broken = structuredClone(request);
+  broken.group![1]!.grip!.point.x = -150;
+  expect(() => planMusePropRevision(project, broken)).toThrow(/整组.*中场.*握点/u);
+  broken.group!.pop();
+  expect(() => planMusePropRevision(project, broken)).toThrow(/缩选/u);
+  broken.review.causalReview.affectedOccurrenceIds.pop();
+  const narrow = planMusePropRevision(project, broken);
+  expect(narrow.project.shots[1]).toEqual(project.shots[1]);
+  const plan = planMusePropRevision(project, request);
+  expect(project).toEqual(original);
+  const next = applyMusePropRevision(project, request, plan.receipt.beforeDigest).project;
+  expect(next.shots[2]).toEqual(project.shots[2]);
+  expect(next.shots[0]!.layers[3]).toEqual(project.shots[0]!.layers[3]);
+  const opened = await reopen(next);
+  expect(applyMusePropRevision(opened, request, plan.receipt.beforeDigest).project).toBe(opened);
+  const report = previewMuseCausalReview(opened, opened.genesisScriptSources![0]!, request.review.causalReview);
+  expect(report.unresolved).toEqual([]);
+  for (const i of [0,1]) {
+    const shot = opened.shots[i]!, prop = shot.layers[1]!;
+    expect(prop.source).toMatchObject({ assetId: v2 });
+    const scale = [];
+    for (const f of [2,5,8,12]) {
+      const live = evaluateShotAtTime(shot, frameTimeMs(f), opened).layers.find(row => row.id === prop.id)!;
+      const at = resolveLayerContactMarkStagePoint(prop, live, prop.contactMarks![0]!);
+      expect(at.x).toBeCloseTo(514);
+      expect(at.y).toBeCloseTo(603);
+      scale.push(live.scaleX);
+    }
+    expect(scale[0]).toBeLessThan(scale[2]!);
+    expect(scale[3]).toBeCloseTo(1);
+  }
+  const undone = withdrawMusePropRevision(opened, sourceId, request.operationId);
+  expect(undone.shots).toEqual(original.shots);
 });

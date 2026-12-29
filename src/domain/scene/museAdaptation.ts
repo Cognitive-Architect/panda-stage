@@ -404,7 +404,10 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
       })();
       const oldLayer = original && original.success ? original.data.layers.find(row => row.id === binding.targetId) : undefined;
       const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
-      if (!assetId || oldLayer?.source.kind !== 'asset' || oldLayer.source.assetId !== assetId)
+      const revision = source.propRevisions?.filter(row => row.request.review.causalReview.sequenceId === sequence.id &&
+        row.members?.some(member => member.occurrenceId === binding.occurrenceId && member.shotId === binding.shotId &&
+          member.targetId === binding.targetId && member.takeId === binding.takeId)).at(-1);
+      if (!assetId || oldLayer?.source.kind !== 'asset' || (revision?.request.review.replacementAssetId ?? oldLayer.source.assetId) !== assetId)
         return unknown('原著画面所用原始图层素材已改变或无法核实。');
       const asset = project.assets.find(row => row.id === assetId);
       if (asset?.kind !== 'image' || !asset.sha256) return unknown('原著图像素材缺失或未登记摘要。');
@@ -415,8 +418,8 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
       const receiptHashes = (source.propRevisions ?? []).filter(row => row.shotId === span.shot.id &&
         row.request.review.targetId === binding.targetId && row.request.review.sourceAssetId === assetId &&
         (row.request.review.baseVersion ?? adaptation.version) === adaptation.version).map(row => row.sourceSha256);
-      const historicalHash = historical?.sha256 ?? receiptHashes[0];
-      if (historical && historical.assetId !== assetId || historicalHash && historicalHash !== asset.sha256 ||
+      const historicalHash = revision?.replacementSha256 ?? historical?.sha256 ?? receiptHashes[0];
+      if (historical && historical.assetId !== oldLayer.source.assetId || historicalHash && historicalHash !== asset.sha256 ||
           receiptHashes.some(hash => hash !== asset.sha256))
         return unknown('原著图像的登记内容版本已经变化。');
       // Legacy authors can explicitly choose an original baseline prop in the
@@ -488,14 +491,13 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
     ], affectedOccurrenceIds: request.affectedOccurrenceIds };
 }
 
-/** Native feasibility preview only: source/asset metadata is not a managed-file
- * proof, and the author binding in the request is not a persisted authorization. */
-export function previewMusePropRevision(project: Project, source: GenesisScriptSource, request: MusePropRevisionReview) {
+export function musePropEdition(source: GenesisScriptSource, request: MusePropRevisionReview) {
   const adaptation = source.adaptation;
   if (!adaptation || request.compare.workId !== adaptation.workId)
     throw Error('请选择同一作品的明确新版本。');
-  const history = (source.propRevisions ?? []).filter(row => row.request.review.occurrenceId === request.occurrenceId &&
-    row.request.review.targetId === request.targetId);
+  const history = (source.propRevisions ?? []).filter(row => row.members ? row.members.some(item =>
+    item.occurrenceId === request.occurrenceId && item.targetId === request.targetId) :
+    row.request.review.occurrenceId === request.occurrenceId && row.request.review.targetId === request.targetId);
   const prior = history.at(-1);
   const sourceVersion = prior?.request.review.compare.version ?? adaptation.version;
   if ((request.baseVersion ?? adaptation.version) !== sourceVersion || request.compare.version === adaptation.version ||
@@ -530,7 +532,6 @@ export function previewMusePropRevision(project: Project, source: GenesisScriptS
     throw Error('同一新版本的来源版本或摘录证据不一致。');
   if ([...request.compare.removedKeys, ...request.compare.replacements.map(row => row.key)]
       .some(key => !adaptation.excerpts.some(row => row.key === key))) throw Error('只可修订原著已记录的确切摘录。');
-  const basis = reconstructPropRevisionBasis(project, source);
   if (request.compare.replacements.some(row => row.at.end > adaptation.readThrough.end))
     throw Error('摘录超出已记录阅读边界。');
   const excerpts = new Map(adaptation.excerpts.map(row => [row.key, row]));
@@ -546,6 +547,14 @@ export function previewMusePropRevision(project: Project, source: GenesisScriptS
   }).map(row => row.key);
   const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(key => changedExcerptKeys.includes(key))).map(row => row.key);
   const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(key => impactedClaims.includes(key))).map(row => row.key);
+  return { sourceVersion, changedExcerptKeys, impactedClaims, impactedClues, prior };
+}
+
+/** Native feasibility preview only: source/asset metadata is not a managed-file
+ * proof, and the author binding in the request is not a persisted authorization. */
+export function previewMusePropRevision(project: Project, source: GenesisScriptSource, request: MusePropRevisionReview) {
+  const { sourceVersion, changedExcerptKeys, impactedClaims, impactedClues } = musePropEdition(source, request);
+  const basis = reconstructPropRevisionBasis(project, source);
   const causal = previewMuseCausalReview(basis, source, request.causalReview, true);
   const bindings = causal.rows.filter(row => row.role === 'prop' && row.occurrenceId === request.occurrenceId &&
     row.targetId === request.targetId && row.status === 'located');

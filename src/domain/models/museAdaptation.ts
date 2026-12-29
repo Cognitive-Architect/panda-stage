@@ -1,5 +1,7 @@
 import { EditorialMarkerSchema, EditorialOccurrenceSchema } from './editorialSequence';
 import { EditorialSubtitleSchema } from './editorialPresentation';
+import { LayerContactPointSchema } from './layerContactMark';
+import { AnimationTrackSchema } from './animationCore';
 import { DisclosureSchema, EditorialRevealSchema, StoryFunctionSchema, StoryKnowledgeStateSchema } from './editorialReveal';
 import { z } from 'zod';
 
@@ -206,16 +208,38 @@ export const MusePropRevisionReviewSchema = z.strictObject({
   occurrenceId: z.uuid(), targetId: z.uuid(), sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
+const propPerformance = z.strictObject({
+  bindingOperationId: z.uuid(), reason: note,
+  grip: z.strictObject({ markId: z.uuid(), point: LayerContactPointSchema, material: key,
+    motion: z.strictObject({ action: z.enum(['fold', 'unfold']), startFrame: z.int().nonnegative(),
+      endFrame: z.int().positive() }).refine(row => row.startFrame < row.endFrame).optional() }).optional(),
+});
+const group = z.array(propPerformance).min(1).max(64).refine(rows => unique(rows.map(row => row.bindingOperationId)));
+const propPose = z.strictObject({
+  x: z.number().finite(), y: z.number().finite(), point: LayerContactPointSchema.optional(),
+  tracks: z.array(AnimationTrackSchema).max(3).optional(),
+});
+const propMember = z.strictObject({
+  occurrenceId: z.uuid(), shotId: z.uuid(), targetId: z.uuid(), takeId: z.uuid().nullable(),
+  before: propPose, after: propPose, priorBinding: MuseCausalBindingReceiptSchema,
+  layerDigest: z.hash('sha256'),
+});
+export type MusePropMember = z.infer<typeof propMember>;
 export const MusePropRevisionRequestSchema = z.strictObject({
-  sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema,
+  sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema, group: group.optional(),
 });
 export type MusePropRevisionRequest = z.infer<typeof MusePropRevisionRequestSchema>;
 export const MusePropRevisionReceiptSchema = z.strictObject({
   request: MusePropRevisionRequestSchema, projectId: z.uuid(), shotId: z.uuid(),
   sourceSha256: z.hash('sha256'), replacementSha256: z.hash('sha256'),
   sourceKeys: z.array(key).max(24).optional(),
+  members: z.array(propMember).min(1).max(64).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
-});
+}).refine(row => row.members?.length === row.request.group?.length &&
+  (!row.members || row.members.every((item,i) => item.priorBinding.request.operationId === row.request.group?.[i]?.bindingOperationId &&
+    item.priorBinding.request.binding.occurrenceId === item.occurrenceId && item.priorBinding.request.binding.targetId === item.targetId &&
+    item.priorBinding.request.binding.shotId === item.shotId && item.priorBinding.request.binding.takeId === item.takeId)));
+export type MusePropRevisionReceipt = z.infer<typeof MusePropRevisionReceiptSchema>;
 
 
 export const MuseAdaptationReportQuerySchema = z.strictObject({
