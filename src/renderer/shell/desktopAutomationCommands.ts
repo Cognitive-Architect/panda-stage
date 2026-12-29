@@ -112,6 +112,7 @@ import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { findBorrowableMotions } from '../../domain/services/CharacterMotionSources';
 import { planMotionJoin } from '../../domain/services/MotionJoinService';
+import { planShotMix, adoptShotMix } from '../../domain/services/ShotMixService';
 import { confirmMotionJoin, rejectedMotionJoin, reviewMotionJoin } from './motionJoinReview';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
@@ -1051,6 +1052,17 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'subtitle.style.edit') {
       editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
       return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'shot.mix.plan') {
+      const { project, ...plan } = planShotMix(current.project, command.shotId, command.input);
+      const previewed = !!command.previewInEditor && previewDraft(project, command.shotId, 'shot');
+      return { ok: true, data: { revision: current.revision, ...plan, previewed } };
+    }
+    if (command.name === 'shot.mix.apply') {
+      const project = adoptShotMix(current.project, command.shotId, command.input, command.signature, command.takeName, command.activate);
+      editorProjectStore.updateProject(project, '镜头混搭');
+      return outcome(current.revision, { command: command.name, signature: command.signature, activated: command.activate,
+        takeId: project.shotTakes?.find(set => set.shotId === command.shotId)?.takes.at(-1)?.id });
     }
     if (command.name === 'motion.join.plan') {
       const { project, ...plan } = planMotionJoin(current.project, command.shotId, command.input);

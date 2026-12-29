@@ -14,8 +14,8 @@ import { useProductPreviewImages } from '../../shell/productPreviewImages';
 import type { CameraView } from '../../../domain/camera-projection';
 import { TrialRegionInspector } from './TrialRegionInspector';
 
-function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera, frame, seek }: {
-  project: Project; shot: Shot; root: string; trial: { camera: CameraView }; timeMs: number; actualCamera: boolean; frame: number; seek(frame: number): void;
+function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera, frame, seek, pickLayer }: {
+  project: Project; shot: Shot; root: string; trial: { camera: CameraView }; timeMs: number; actualCamera: boolean; frame: number; seek(frame: number): void; pickLayer?(id: string): void;
 }) {
   const evaluated = useMemo(() => evaluateExportShotAtTime(project, shot, timeMs), [project, shot, timeMs]);
   const camera = useMemo(() => prepareShotCamera(project, shot, 'static'), [project, shot]);
@@ -24,7 +24,7 @@ function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera, f
   const [failed, setFailed] = useState<number>();
   return <>
     <TrialRegionInspector key={String(actualCamera)} project={project} shot={shot} root={root}
-      frame={frame} seek={seek} camera={actualCamera ? undefined : trial.camera}>
+      frame={frame} seek={seek} pickLayer={pickLayer} camera={actualCamera ? undefined : trial.camera}>
     {failed === timeMs || assets.status === 'error' || assets.status === 'degraded' ? <p role="alert">当前帧素材未完整显示</p>
       : assets.status !== 'ready' ? <p role="status">读取本次候选画面素材中</p>
         : <CanvasStage project={project} evaluatedShot={evaluated} camera={actualCamera ? camera(timeMs) : trial.camera} assetUrls={assets.urls}
@@ -47,8 +47,8 @@ export type TrialLane = {
   project: Project; shot: Shot; next?: Shot; trial: { camera: CameraView };
   performances: readonly PlannedPerformanceRow[];
 };
-export function GenesisTrialPlayback({ a, b, root, onJoin, initialFrame = 0 }: {
-  a: TrialLane; b: TrialLane; root: string; initialFrame?: number; onJoin?(frame: number): void;
+export function GenesisTrialPlayback({ a, b, root, onJoin, pickLayer, initialFrame = 0 }: {
+  a: TrialLane; b: TrialLane; root: string; initialFrame?: number; onJoin?(frame: number): void; pickLayer?(id: string): void;
 }) {
   const fps = a.project.fps;
   const end = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
@@ -132,7 +132,8 @@ export function GenesisTrialPlayback({ a, b, root, onJoin, initialFrame = 0 }: {
         const current = cues.find(c => c.side === (index ? 'B' : 'A') && c.frame === frame);
         return <section key={label} aria-label={label}>
           <strong>{label}</strong>
-          {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={timeMs} actualCamera={actualCamera} frame={frame} seek={seek} /> :
+          {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={timeMs} actualCamera={actualCamera} frame={frame} seek={seek}
+            pickLayer={!index && !acrossCut ? pickLayer : undefined} /> :
             <p>{source ? '本段已结束' : '无下镜'}</p>}
           {current && <div>{current.labels.join(' · ')} {current.names.join('、')} {current.issues.join('、')}</div>}
           {[lane.shot, lane.next].map(part => part && <div key={part.id} hidden={shot !== part}>

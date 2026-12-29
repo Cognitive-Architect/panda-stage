@@ -9,6 +9,7 @@ import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import { ShotAudition } from './ShotAudition';
 import { MotionJoinControl } from './MotionJoinControl';
+import { actionJoinTracks } from '../../../domain/services/LayeredActionJoin';
 
 interface Props {
   project: Project;
@@ -26,7 +27,7 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
   const [choice, setChoice] = useState<AuditionChoice>();
   const [joining, setJoining] = useState<{ frame?: number }>();
   const adjustable = shot.layers.some(layer => layer.shotMotion?.tracks.some(track =>
-    track.property.startsWith('transform.') && track.keys.length > 1));
+    track.property.startsWith('transform.') && track.keys.length > 1)) || actionJoinTracks(project, shot).length > 0;
   const input = useRef<HTMLInputElement>(null);
   const takes = listShotTakes(project, shot.id);
   const choices = [
@@ -87,6 +88,12 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
         </select>}
         {projectRoot && !joining && choice && <ShotAudition key={key(choice)} project={project} root={projectRoot}
           shotId={shot.id} choice={choice} onClose={onClose} onJoin={adjustable ? frame => setJoining({ frame }) : undefined} />}
+        {project.shotTakes?.find(s => s.shotId === shot.id)?.takes.some(t => t.mix) &&
+          <details><summary>混搭来源</summary>
+            {project.shotTakes.find(s => s.shotId === shot.id)?.takes.map(t => t.mix && <div key={t.id} title={t.mix.signature}>
+              {t.name} ← {t.mix.sourceName} · {t.mix.all ? '整套' : '局部'} {t.mix.affected.map(id => shot.layers.find(l => l.id === id)?.name).filter(Boolean).join('、')}
+            </div>)}
+          </details>}
         {takes && (
           <ul className="shot-template-list">
             {takes.map(take => (

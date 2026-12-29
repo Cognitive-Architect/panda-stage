@@ -656,6 +656,8 @@ export function resolveStagePickStack(input: {
   readonly throughCamera?: boolean;
   readonly location?: Partial<StagePickOccurrenceLocation>;
   readonly includeBackground?: boolean;
+  /** Fixed framing used for A/B auditions, even while the shot camera moves. */
+  readonly auditionCamera?: import('../camera-projection').CameraView;
 }): StagePickStackResult {
   const {
     project,
@@ -684,7 +686,7 @@ export function resolveStagePickStack(input: {
     if (!layer || !visual || !evaluated.visible || evaluated.opacity <= 0) continue;
     if (!includeBackground && layer.id === shot.backgroundLayerId) continue;
     const projection = throughCamera
-      ? resolveLayerCameraTransform(evaluated, camera, project.width, project.height)
+      ? resolveLayerCameraTransform(evaluated, input.auditionCamera ?? camera, project.width, project.height)
       : null;
     if (throughCamera && !projection) continue;
     const worldMatrix = evaluatedLayerWorldMatrix(evaluated);

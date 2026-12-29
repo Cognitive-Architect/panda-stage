@@ -4,6 +4,7 @@ import { shotAudition, shotAuditionNotes, type AuditionChoice } from '../../../d
 import { Button } from '../../ui';
 import { GenesisScriptContext } from './GenesisScriptContext';
 import { GenesisTrialPlayback } from './GenesisTrialPlayback';
+import { ShotMixControl } from './ShotMixControl';
 
 interface Props {
   project: Project;
@@ -17,6 +18,7 @@ interface Props {
 export function ShotAudition({ project, root, shotId, choice, onClose, onJoin }: Props) {
   const preview = useContext(GenesisScriptContext);
   const [error, setError] = useState('');
+  const [mix, setMix] = useState(false);
   const comparison = useMemo(() => {
     try {
       const pair = shotAudition(project, shotId, choice);
@@ -25,10 +27,15 @@ export function ShotAudition({ project, root, shotId, choice, onClose, onJoin }:
   }, [project, shotId, choice]);
   if (!comparison) return <p role="alert">方案已变化，请重选对照。</p>;
   const { pair, notes } = comparison;
+  if (mix) return <section className="shot-audition">
+    <Button variant="secondary" onClick={() => setMix(false)}>取消混搭</Button>
+    <ShotMixControl pair={pair} choice={choice} root={root} close={onClose} />
+  </section>;
   return <section className="shot-audition">
     <GenesisTrialPlayback a={pair.a} b={pair.b} root={root} onJoin={onJoin} />
     <div className="genesis-trial-controls">
       <strong>{notes.changed.join(' · ') || '所查项目未见改动'}</strong>
+      <Button onClick={() => setMix(true)}>局部重选</Button>
       {preview && [pair.a, pair.b].map((lane, i) => <Button key={i} variant="secondary" onClick={() => {
         if (preview.preview(lane.project, lane.shot.id, 'shot', {
           width: project.width, height: project.height, fit: 'contain', readOnlySource: project,

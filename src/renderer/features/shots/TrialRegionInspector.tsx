@@ -7,13 +7,15 @@ import { inspectRegionOcclusion, type RegionOcclusionCheckReport, type StageRect
 import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { readOcclusionBounds } from '../../shell/regionOcclusionSource';
 import { Button } from '../../ui';
+import { resolveStagePickStack } from '../../../domain/services/StagePickService';
 
 type Props = {
   project: Project; shot: Shot; root: string; frame: number; camera?: CameraView;
   seek(frame: number): void; children: ReactNode;
+  pickLayer?(id: string): void;
 };
 
-export function TrialRegionInspector({ project, shot, frame, camera, root, seek, children }: Props) {
+export function TrialRegionInspector({ project, shot, frame, camera, root, seek, children, pickLayer }: Props) {
   const [open, setOpen] = useState(false);
   const [subject, setSubject] = useState(shot.layers.find(layer => layer.source.kind === 'character')?.id ?? '');
   const [front, setFront] = useState(shot.layers.find(layer => layer.id !== subject && layer.id !== shot.backgroundLayerId)?.id ?? '');
@@ -67,6 +69,18 @@ export function TrialRegionInspector({ project, shot, frame, camera, root, seek,
   return <>
     <div className="genesis-trial-picture">
       {children}
+      {pickLayer && !open && <svg viewBox={'0 0 ' + project.width + ' ' + project.height} aria-label="点选重选对象"
+        onPointerDown={event => {
+          if (event.button !== 0 || !event.isPrimary) return;
+          const point = position(event);
+          if (!point) return;
+          seek(frame);
+          try {
+            const stack = resolveStagePickStack({ project, shotId: shot.id, timeMs: frameTimeMs(frame, project.fps),
+              point, auditionCamera: camera, includeBackground: true });
+            pickLayer(stack.items[0]?.layerId ?? '');
+          } catch { pickLayer(''); }
+        }} />}
       {open && <svg viewBox={'0 0 ' + project.width + ' ' + project.height} aria-label={'框选' + area}
         onPointerDown={e => {
           if (e.button !== 0 || !e.isPrimary) return;

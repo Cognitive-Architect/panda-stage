@@ -3,6 +3,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeActionSchema, ShotTakeSetSchema, type ShotTakeAction, type ShotTakeSet } from '../models/shotTake';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { readImageSourceEvidence } from './PartSourceEvidenceService';
 
 export function listShotTakes(project: Project, shotId: string) {
   const set = project.shotTakes?.find(item => item.shotId === shotId);
@@ -61,13 +62,22 @@ export function editShotTake(project: Project, shotId: string, input: ShotTakeAc
       set = { ...stored, takes: stored.takes.filter(t => t !== target) };
     } else {
       if (stored.activeId === target.id) return project;
+      for (const image of target.mix?.images ?? []) {
+        const asset = project.assets.find(a => a.id === image.id && a.kind === 'image');
+        if (!asset || asset.sha256 !== image.version) throw Error('混搭来源已变化，请重新试演。');
+        if (readImageSourceEvidence(project, image.id, 'project-use').status === 'restricted')
+          throw Error('“' + asset.name + '”已限制工程使用，请换源。');
+      }
       if (shot.sharedSceneLink) throw new Error('请先将共享场景转为独立镜头。');
       try {
         next = ShotSchema.parse(readShotTake(shot, target.overrides));
         set = rebase(stored, shot, next, target.id);
       } catch { throw new Error('此方案的镜头内容已失效，请核对引用。'); }
       for (const layer of shot.layers) {
-        if (layer.locked && JSON.stringify(next.layers.find(l => l.id === layer.id)) !== JSON.stringify(layer)) {
+        if (!layer.locked) continue;
+        const actions = (s: typeof shot) => s.timelineEvents.filter(e => 'layerId' in e && e.layerId === layer.id);
+        if (JSON.stringify(next.layers.find(l => l.id === layer.id)) !== JSON.stringify(layer) ||
+          JSON.stringify(actions(shot)) !== JSON.stringify(actions(next))) {
           throw new Error('方案会改变已锁定的图层“' + layer.name + '”，请先解除图层锁定。');
         }
       }
