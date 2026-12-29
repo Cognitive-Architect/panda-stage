@@ -282,6 +282,104 @@ it('persists clean navigation through the same UI preference owner without a Pro
 });
 
 
+it('restores the local camera and timeline without importing another take’s track focus', () => {
+  const saved = fixture();
+  const data = new Map<string, string>();
+  const storage = { getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => { data.set(key, value); } };
+  const owner = bindWorkbenchReturnAddresses(storage, saved);
+  saved.timeline.setFocusedTrackLayerId(IDS.layerChar);
+  saved.timeline.setExpanded(false);
+  saved.timeline.setViewMode('graph');
+  saved.timeline.setZoom(3, 140);
+  saved.viewport.setMode('actual');
+  saved.viewport.navigate(1.2, { x: 11, y: -2 });
+  owner.dispose();
+  const next = fixture();
+  const before = next.editor.getSnapshot();
+  const reopened = bindWorkbenchReturnAddresses(storage, next);
+  expect(next.editor.getSnapshot()).toBe(before);
+  expect(next.timeline.getSnapshot()).toMatchObject({ focusedTrackLayerId: IDS.layerChar,
+    expanded: false, viewMode: 'graph', zoom: 3, scrollPx: 140 });
+  expect(next.viewport.getSnapshot()).toMatchObject({ mode: 'actual', navigation: { zoom: 1.2, pan: { x: 11, y: -2 } } });
+  reopened.dispose();
+  const [key, value] = [...data][0]!;
+  const addresses = JSON.parse(value);
+  addresses[0].view.canvasZoom = 9_000;
+  data.set(key, JSON.stringify(addresses));
+  const invalid = fixture();
+  invalid.timeline.seek(1_000, 3_000);
+  const fallback = bindWorkbenchReturnAddresses(storage, invalid);
+  expect(invalid.timeline.getSnapshot().currentTimeMs).toBe(250);
+  expect(invalid.viewport.getSnapshot().mode).toBe('fit');
+  fallback.dispose();
+  addresses[0].view.canvasZoom = 1.2;
+  addresses[0].context.scopeKey = 'another-take';
+  data.set(key, JSON.stringify(addresses));
+  const changed = fixture();
+  const home = bindWorkbenchReturnAddresses(storage, changed);
+  expect(changed.timeline.getSnapshot()).toMatchObject({ focusedTrackLayerId: null, zoom: 2 });
+  expect(changed.viewport.getSnapshot().mode).toBe('fit');
+  home.dispose();
+});
+
+it.each([true, false])('keeps the previous project’s close-up out of a new project (closed first: %s)', closed => {
+  const stores = fixture();
+  const data = new Map<string, string>();
+  const storage = { getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => { data.set(key, value); } };
+  const first = stores.editor.getSnapshot()!.project;
+  // Even a copied project can have the same project, shot and layer IDs.
+  const owner = bindWorkbenchReturnAddresses(storage, stores);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ zoom: 2, currentTimeMs: 250 });
+  stores.timeline.setFocusedTrackLayerId(IDS.layerChar);
+  stores.timeline.setZoom(4, 360);
+  stores.timeline.setExpanded(false);
+  stores.timeline.setViewMode('graph');
+  stores.viewport.setMode('actual');
+  stores.viewport.navigate(8, { x: 3000, y: -1700 });
+  stores.editor.clear();
+  stores.viewport.reset();
+  stores.timeline.resetProjectView();
+  stores.editor.open('project', first);
+  expect(stores.viewport.getSnapshot().navigation.zoom).toBe(8);
+  if (closed) stores.editor.clear();
+  stores.editor.open('copy', first);
+  const expectFresh = () => {
+    expect(stores.viewport.getSnapshot()).toMatchObject({ mode: 'fit', navigation: { zoom: 1, pan: { x: 0, y: 0 } } });
+    expect(stores.timeline.getSnapshot()).toMatchObject({
+      zoom: 1, scrollPx: 0, expanded: true, viewMode: 'dopesheet', focusedTrackLayerId: null,
+    });
+    expect(stores.editor.getSnapshot()?.dirty).toBe(false);
+  };
+  expectFresh();
+  stores.editor.clear();
+  stores.editor.open('project', first);
+  expect(stores.viewport.getSnapshot().navigation.zoom).toBe(8);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ viewMode: 'graph', zoom: 4 });
+  stores.editor.open('copy', first);
+  expectFresh();
+  owner.dispose();
+});
+
+it('keeps a legacy project’s playhead and selection when changing from another project’s graph view', () => {
+  const stores = fixture();
+  const project = stores.editor.getSnapshot()!.project;
+  const context = captureRecoveryEditingContext(project, stores)!;
+  let serialized = JSON.stringify([{ projectRoot: 'legacy', projectId: project.id, savedAtMs: 1, context }]);
+  const owner = bindWorkbenchReturnAddresses({
+    getItem: () => serialized, setItem: (_key, value) => { serialized = value; },
+  }, stores);
+  stores.timeline.setViewMode('graph');
+  stores.timeline.seek(1_000, 3_000);
+  stores.viewport.navigate(8, { x: 3000, y: -1700 });
+  stores.editor.open('legacy', project);
+  expect(stores.viewport.getSnapshot().navigation.zoom).toBe(1);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ currentTimeMs: 250, zoom: 1, viewMode: 'dopesheet' });
+  expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerAsset);
+  owner.dispose();
+});
+
 it('flushes the browser-owned return address on pagehide and removes its listener on disposal', () => {
   vi.useFakeTimers();
   const stores = fixture();

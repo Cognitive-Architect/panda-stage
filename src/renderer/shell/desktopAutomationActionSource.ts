@@ -132,7 +132,7 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       });
       if (!context || layer.locked) throw new Error('Choose an unlocked instance copy for grouped source key edits.');
       const targets = edit.targets.map(row => ({
-        target: row.boneId ? { boneId: row.boneId } : row.partId!, sourceTimesMs: row.sourceTimesMs,
+        target: row.boneId ? { boneId: row.boneId } : row.partId!, sourceTimesMs: row.sourceTimesMs, property: row.property,
       }));
       updated = edit.kind === 'keys.group-move-shot'
         ? retimeCharacterActionShotGroup(project, shotId, context, targets, edit.nodes, edit.deltaFrames, edit.occurrence)
@@ -185,8 +185,8 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       break;
     }
   }
-  return { project: (edit.kind === 'keys.refine-amplitude' || edit.kind === 'keys.borrow-root-translation') && edit.preview ? project : updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
-    ...(edit.kind === 'keys.refine-amplitude' && { preview: !!edit.preview }),
+  return { project: 'preview' in edit && edit.preview ? project : updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
+    ...((edit.kind === 'keys.refine-amplitude' || edit.kind === 'keys.group-move-shot' || edit.kind === 'keys.group-move') && { preview: !!edit.preview }),
     ...(edit.kind === 'keys.borrow-root-translation' && { preview: !!edit.preview, rootBorrow }),
     ...(edit.kind === 'keys.group-move-shot' && { clock: 'shot-local', ...(edit.occurrence && { occurrence: edit.occurrence }) }) } };
 }

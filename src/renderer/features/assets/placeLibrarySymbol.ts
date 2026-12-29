@@ -27,7 +27,7 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
       ui.currentTimeMs === (destination.playheadMs ?? destination.timeMs) && ui.characterMotionAutoKey === destination.autoKey;
   };
   if (!targetCurrent()) throw Error(stale);
-  if (destination?.kind === 'part' && (input.mode !== 'graphic' || destination.autoKey && (destination.timeMs < 0 || destination.timeMs >= shot.durationMs))) throw Error('换件须选择可用的原生元件。');
+  if (destination?.kind === 'part' && ((input.mode !== 'graphic' && input.mode !== 'definition') || destination.autoKey && (destination.timeMs < 0 || destination.timeMs >= shot.durationMs))) throw Error('换件须选择可用的原生元件。');
   if (destination?.kind === 'timeline' && (input.mode === 'snapshot' || destination.timeMs < 0 || destination.timeMs >= shot.durationMs))
     throw Error('请选择时间轴范围内的动态片段。');
   const startTimeMs = destination?.kind === 'timeline' || destination?.kind === 'part' ? destination.timeMs :
@@ -41,11 +41,11 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
     if (shotStore.getCurrentShotId() !== shotId) shotStore.select(shotId);
     selectionStore.select(layerId);
   };
-  if (input.mode === 'graphic') {
+  if (input.mode === 'graphic' || input.mode === 'definition') {
     const response = await commitFlaGraphicInstanceWithLease({ store, snapshot, openInstanceId, shotId,
       placement: destination?.kind === 'part' ? undefined : placement,
       ...(destination?.kind === 'part' && { partReplacement: { layerId: destination.layerId, partId: destination.partId, autoKey: destination.autoKey } }),
-      ...(destination?.kind === 'timeline' && { insertNewInstance: true as const }),
+      ...((destination?.kind === 'timeline' || destination?.kind === 'canvas' && destination.prop) && { insertNewInstance: true as const }),
       preview: input.plan, unitId: input.plan.unitId, startTimeMs,
       commandLabel: destination?.kind === 'part' ? '采用角色换件' : destination?.kind === 'timeline' ? '插入原生动画片段' : '放入原生元件',
       staleSnapshotMessage: stale, mismatchedSessionMessage: stale, beforeCommit,

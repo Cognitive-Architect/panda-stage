@@ -1,7 +1,26 @@
 /// <reference lib="dom" />
 /// <reference lib="dom.iterable" />
-import { type AnimatedImageFrame, type AnimatedImageInfo, AnimatedImageRequest } from '../shared/animated-image-api';
-import { FLA_FRAME_SEQUENCE_LIMITS } from '../shared/fla-frame-sequence-api';
+import type { AnimatedImageFrame, AnimatedImageInfo, AnimatedImageRequest } from '../shared/animated-image-api';
+import { FLA_FRAME_SEQUENCE_LIMITS } from '../domain/models/animation-limits';
+
+// Main already validates the request. Check its exact wire shape before
+// handing bytes to WebCodecs without loading the project graph in the sandbox.
+function readRequest(raw: unknown): AnimatedImageRequest {
+  const value = raw as AnimatedImageRequest;
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).some(key => !['bytes', 'format', 'mode', 'range'].includes(key))
+      || !(value.bytes instanceof Uint8Array) || !['apng', 'webp', 'gif'].includes(value.format)
+      || !['cover', 'motion', 'still', 'frames'].includes(value.mode)) throw new TypeError('Invalid animated image.');
+  if (value.range !== undefined) {
+    const range = value.range;
+    if (!range || typeof range !== 'object' || Array.isArray(range)
+        || Object.keys(range).some(key => key !== 'startMs' && key !== 'endMs')
+        || !Number.isInteger(range.startMs) || !Number.isInteger(range.endMs)
+        || range.startMs < 0 || range.endMs > 86_400_000 || range.endMs <= range.startMs
+        || range.endMs - range.startMs > 60_000) throw new TypeError('Invalid animated image range.');
+  }
+  return value;
+}
 
 async function encodePng(image: VideoFrame, longEdge?: number) {
   const factor = longEdge ? Math.min(1, longEdge / Math.max(image.displayWidth, image.displayHeight)) : 1;
@@ -71,7 +90,7 @@ export async function decodeAnimatedImage(request: AnimatedImageRequest,
 /** A private port for one selected image. The page never sees paths, bytes, or the port. */
 export async function serveAnimatedImage(port: MessagePort, raw: unknown) {
   try {
-    const request = AnimatedImageRequest.parse(raw);
+    const request = readRequest(raw);
     const info = await decodeAnimatedImage(request, frame => new Promise<void>((resolve, reject) => {
       // The next picture waits until Main has consumed this one.
       const timer = setTimeout(() => reject(Error('等待接收画面超时。')), FLA_FRAME_SEQUENCE_LIMITS.perFrameTimeoutMs);

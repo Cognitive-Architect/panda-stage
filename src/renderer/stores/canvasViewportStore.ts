@@ -5,6 +5,7 @@ import type {
 } from '../../domain';
 
 export interface CanvasViewportSnapshot {
+  lightPlayback?: boolean;
   mode: CanvasViewportMode;
   navigation: ViewportNavigation;
   lastStagePoint: Point | null;
@@ -29,6 +30,13 @@ export class CanvasViewportStore {
   private readonly listeners = new Set<Listener>();
 
   readonly getSnapshot = (): CanvasViewportSnapshot => this.snapshot;
+  readonly getLightPlayback = () => this.snapshot.lightPlayback ?? false;
+
+  readonly setLightPlayback = (lightPlayback: boolean): void => {
+    if (lightPlayback === this.getLightPlayback()) return;
+    this.snapshot = { ...this.snapshot, lightPlayback };
+    this.emit();
+  };
 
   readonly subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -64,6 +72,7 @@ export class CanvasViewportStore {
 
   reset(): void {
     if (
+      !this.getLightPlayback() &&
       this.snapshot.mode === INITIAL_SNAPSHOT.mode &&
       this.snapshot.navigation === DEFAULT_NAVIGATION &&
       this.snapshot.lastStagePoint === null

@@ -6,7 +6,7 @@ import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialKn
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
-const KNOWLEDGE = { saw: '看见', heard: '听见', misread: '误会', pretends: '装不知', unaware: '不知情（此处）' } as const;
+import { STORY_STATES as KNOWLEDGE, DISCLOSURES, STORY_FUNCTIONS } from './museStoryLabels';
 type CharacterState = keyof typeof KNOWLEDGE;
 const orderLabel: Record<string, string> = { 'audience-earlier': '观众先知', simultaneous: '同时', 'audience-later': '观众后知' };
 
@@ -87,6 +87,9 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
   const [state, setState] = useState<CharacterState>('saw');
   const [note, setNote] = useState('');
   const [intentional, setIntentional] = useState(false);
+  const [inference, setInference] = useState(false);
+  const [disclosure, setDisclosure] = useState<keyof typeof DISCLOSURES>();
+  const [storyFunction, setStoryFunction] = useState<keyof typeof STORY_FUNCTIONS>();
   const [message, setMessage] = useState('');
   const [knowledgeMode, setKnowledgeMode] = useState(false);
   const [trialActor, setTrialActor] = useState('');
@@ -232,23 +235,44 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
         <option value="">叙述者／无指定人物</option>
         {project.characters.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
       </select></label>
-      {actor && <label>知情状态<select value={state} onChange={event => setState(event.target.value as CharacterState)}>
+      {actor && <><label>知情状态<select value={state} onChange={event => setState(event.target.value as CharacterState)}>
         {Object.entries(KNOWLEDGE).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-      </select></label>}
+      </select></label><label><input type="checkbox" checked={inference} onChange={event => setInference(event.target.checked)} />推测，待导演判断</label></>}
       <label>依据／反应说明<input maxLength={240} value={note} onChange={event => setNote(event.target.value)} /></label>
       <button type="button" onClick={() => save(() => ({ ...clue, knowledge: [...clue.knowledge,
-        actor ? { kind: 'character', characterId: actor, state, at: point(), note: note.trim() || undefined }
+        actor ? { kind: 'character', characterId: actor, state, at: point(), note: note.trim() || undefined,
+          inference: inference || undefined }
           : { kind: 'narrator', at: point(), note: note.trim() || undefined }] }), '知情记录已添加。')}>添加人物／叙述者记录</button>
+      <label>剧情作用<select value={storyFunction ?? ''} onChange={event => setStoryFunction(event.target.value as keyof typeof STORY_FUNCTIONS || undefined)}>
+        <option value="">未注明</option>{Object.entries(STORY_FUNCTIONS).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+      </select></label>
+      <label>透露程度<select value={disclosure ?? ''} onChange={event => setDisclosure(event.target.value as keyof typeof DISCLOSURES || undefined)}>
+        <option value="">未核实</option>{Object.entries(DISCLOSURES).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+      </select></label>
       <label><input type="checkbox" checked={intentional} onChange={event => setIntentional(event.target.checked)} />刻意让观众提前知道</label>
       <button type="button" disabled={!note.trim()} onClick={() => save(() => ({ ...clue, evidence: [...clue.evidence, {
-        id: crypto.randomUUID(), at: point(), note: note.trim(),
+        id: crypto.randomUUID(), at: point(), note: note.trim(), storyFunction, disclosure,
         channel: ['frame','marker','visual'].includes(source.split(':')[0]!) ? 'picture' :
           source.startsWith('audio:') && span?.shot.audioClips.find(row => row.id === source.slice(6))?.role === 'sfx' ||
           source.startsWith('mix:') && sequence?.audioMix?.clips?.find(row => row.id === source.slice(4))?.bus === 'effects' ? 'sound' : undefined, disposition: intentional ? 'intentional-early' : 'review',
       }] }), '观众依据已添加。')}>添加观众依据</button>
       <button type="button" disabled={!note.trim()} onClick={() => save(() => ({ ...clue, reactions: [...clue.reactions, {
         id: crypto.randomUUID(), at: point(), note: note.trim(), characterId: actor || undefined,
+        storyFunction, disclosure, disposition: intentional ? 'intentional-early' : 'review',
       }] }), '只登记这处依赖，不修改演法。')}>添加依赖反应／镜头</button>
+      <details key={JSON.stringify([clue.id, clue.directorNote, clue.audienceFeedback])}>
+        <summary>看片记录</summary>
+        <form onSubmit={event => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          const entry = (name: string) => String(data.get(name) ?? '').trim() || undefined;
+          save(() => ({ ...clue, directorNote: entry('directorNote'), audienceFeedback: entry('audienceFeedback') }), '看片记录已更新。');
+        }}>
+          <label>导演判断<input name="directorNote" maxLength={240} defaultValue={clue.directorNote} /></label>
+          <label>实际观众反馈<input name="audienceFeedback" maxLength={240} defaultValue={clue.audienceFeedback} /></label>
+          <button type="submit">保存看片记录</button>
+        </form>
+      </details>
     </>}
     {report && <>
       {report.source && <><p>{report.source.title} · {report.source.version} · 原著发生 {report.source.clue.occurred} · 原著揭晓 {report.source.clue.sourceReveal} · 原改编计划 {report.source.clue.adaptationRevealMs}ms</p>
@@ -264,10 +288,12 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
         <p>未在已标依据中找到提前泄底，不代表尚未检查的素材没有泄底。</p>}
       <ul>{report.knowledge.map((row, index) => <li key={index}>
         {row.kind === 'narrator' ? '叙述者独立知情' : `${row.characterName ?? '原人物缺失'}：${KNOWLEDGE[row.state]}`}
+        {row.kind === 'character' && row.inference && ' · 推测，待导演判断'}
         {row.note && ` · ${row.note}`}{row.audienceOrder && ` · ${orderLabel[row.audienceOrder]}`} {locate(row.resolution)}
         <button type="button" onClick={() => save(() => ({ ...report.clue, knowledge: report.clue.knowledge.filter((_, i) => i !== index) }),
           '知情记录已移除。')}>移除知情记录</button></li>)}</ul>
       <ul>{report.evidence.map(row => <li key={row.id}>{row.note}
+        {row.storyFunction && ' · ' + STORY_FUNCTIONS[row.storyFunction]}{row.disclosure && ' · ' + DISCLOSURES[row.disclosure]}
         {row.channel === null && ' · 通道未标明'}
         {row.disposition === 'intentional-early' ? ' · 刻意提前' : row.finding === 'possible-spoiler' ? ' · 疑似泄底' : ''}
         {row.resolution.status === 'located' && row.resolution.basis === 'scheduled-subtitle' && ' · 字幕调度（请看片）'}
@@ -291,6 +317,8 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
         <button type="button" onClick={() => save(() => ({ ...report.clue, evidence: report.clue.evidence.filter(item => item.id !== row.id) }),
           '观众依据已移除。')}>移除观众依据</button></li>)}</ul>
       <ul>{report.reactions.map(row => <li key={row.id}>依赖：{row.note} {locate(row.resolution)}
+        {row.storyFunction && ' · ' + STORY_FUNCTIONS[row.storyFunction]}{row.disclosure && ' · ' + DISCLOSURES[row.disclosure]}
+        {row.finding === 'intentional-early' ? ' · 刻意提前' : row.finding === 'possible-spoiler' ? ' · 疑似泄底' : ''}
         <button type="button" onClick={() => save(() => ({ ...report.clue, reactions: report.clue.reactions.filter(item => item.id !== row.id) }),
           '依赖已移除，未修改原演法。')}>移除依赖</button></li>)}</ul>
     </>}

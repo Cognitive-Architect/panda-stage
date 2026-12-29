@@ -96,9 +96,51 @@
 .fla-symbol-adopt .arsenal-frame-clip:has(input) { flex-basis: 100%; }
 .arsenal-frame-clip input[type=number] { width: 9ch; min-width: 0; padding-inline: var(--ui-space-1); }
 .arsenal-frame-clip span { white-space: nowrap; }
+.arsenal-motion-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+  flex-basis: 100%;
+  min-width: 0;
+  max-height: 7rem;
+  overflow: auto;
+}
+.arsenal-motion-choices button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .arsenal-material-links { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); align-items: center; flex-basis: 100%; min-width: 0; }
 .arsenal-material-link { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); align-items: center; flex-basis: 100%; min-width: 0; }
 .arsenal-material-link > span { flex: 1; overflow-wrap: anywhere; min-width: 0; }
 .arsenal-material-note { flex-basis: 100%; overflow-wrap: anywhere; }
 .arsenal-material-description { flex-basis: 100%; max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.fla-occurrences {
+  width: min(92vw, 500px);
+  max-height: 88vh;
+  padding: var(--ui-space-4);
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-overlay);
+  border: 1px solid var(--ui-color-border);
+  border-radius: 10px;
+  overflow: auto;
+}
+.fla-occurrences::backdrop { background: rgb(0 0 0 / 60%); }
+.fla-occurrences[data-pick="true"] { width: min(92vw, 1120px); }
+.fla-pick-stage { display: block; width: auto; height: auto; max-width: 100%; max-height: 72vh; margin: auto; cursor: crosshair; }
+.fla-pick-stage:has(+ div) { max-height: 46vh; margin-bottom: var(--ui-space-3); }
+.fla-occurrences > header { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--ui-space-3); }
+.fla-occurrences > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: var(--ui-space-2); }
+.fla-occurrences > div > button {
+  padding: var(--ui-space-2);
+  display: grid;
+  align-content: start;
+  gap: var(--ui-space-1);
+  text-align: left;
+  color: inherit;
+  background: var(--ui-color-surface-work);
+  border: 1px solid var(--ui-color-border);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.fla-occurrences > div > button:is(:hover, :focus-visible) { border-color: var(--ui-color-selected-border); background: var(--ui-color-selected-surface); }
+.fla-occurrences button img { width: 100%; height: 112px; object-fit: contain; }
+.fla-occurrences span { color: var(--ui-color-text-secondary); }

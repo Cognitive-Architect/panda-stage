@@ -18,7 +18,7 @@ import {
   type AnimationPlaybackTimeline,
 } from './animationPlayback';
 import { createAnimationImageBlob } from './animationImageBytes';
-import { GraphicPlaybackImages, readFlaGraphicFramePreview } from './flaGraphicFramePreview';
+import { GraphicPlaybackImages, readFlaGraphicFramePreview, type FrameComparison } from './flaGraphicFramePreview';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { shotStore } from '../../stores/shotStore';
@@ -32,6 +32,7 @@ import {
   rasterRectToCanvasCoords,
   refineSingleFramePreviewViewport,
   resolveAnimationPreviewSessionViewport,
+  unionPreviewRects,
   type PreviewRect,
 } from './animationPreviewGeometry';
 
@@ -787,6 +788,8 @@ export function AnimationPreview({
 }: AnimationPreviewProps): React.JSX.Element {
   const [frameIndex, setFrameIndex] = useState(0);
   const [display, setDisplay] = useState<PreviewFrame | null>(null);
+  const compareRef = useRef(false);
+  const [comparison, setComparison] = useState<FrameComparison | null>(null);
   const [frameRasterBounds, setFrameRasterBounds] = useState<{
     rect: PreviewRect;
     visibleRect: PreviewRect | null;
@@ -818,8 +821,8 @@ export function AnimationPreview({
   const lastFrameIndex = Math.max(0, totalPreviewFrames - 1);
 
   useEffect(() => {
-    onFrameRead?.(active && !loading && !error && display !== null);
-  }, [active, display, error, loading, onFrameRead]);
+    onFrameRead?.(active && !loading && !error && display !== null && !comparison?.incomplete);
+  }, [active, display, error, loading, onFrameRead, comparison]);
 
   const replaceDisplay = useCallback((next: PreviewFrame | null): void => {
     if (typeof displayRef.current === 'string') URL.revokeObjectURL(displayRef.current);
@@ -854,13 +857,16 @@ export function AnimationPreview({
         }
       }
       let next: PreviewFrame;
+      let pair: FrameComparison | null = null;
       let nextRasterBounds: { rect: PreviewRect; visibleRect: PreviewRect | null } | null = null;
       if (structuredFrame && 'kind' in animation && animation.kind === 'fla-graphic') {
         const visual = evaluateFlaGraphicVisual({ definition: animation, frameOrdinal: frame.ordinal,
           mode: 'definition', internalTimeMs: sample.internalTimeMs });
         if (!visual?.structureFrame) throw new Error('无法读取当前动作帧。');
         const session = graphicImages.current ??= new GraphicPlaybackImages();
-        const raster = await session.draw(visual, project, projectRoot);
+        const compare = compareRef.current;
+        const raster = await session.draw(visual, project, projectRoot, compare ? frame.sha256 : undefined);
+        pair = raster.comparison;
         next = raster.canvas;
         nextRasterBounds = { rect: raster.rect, visibleRect: raster.visibleRect };
       } else {
@@ -884,6 +890,7 @@ export function AnimationPreview({
         return 'stale';
       }
       replaceDisplay(next);
+      setComparison(pair);
       setFrameRasterBounds(nextRasterBounds);
       frameIndexRef.current = requestedIndex;
       setFrameIndex(requestedIndex);
@@ -892,6 +899,7 @@ export function AnimationPreview({
     } catch (loadError) {
       if (requestId !== loadRequestRef.current) return 'stale';
       replaceDisplay(null);
+      setComparison(null);
       setFrameRasterBounds(null);
       setLoading(false);
       setError(
@@ -910,6 +918,8 @@ export function AnimationPreview({
     frameIndexRef.current = 0;
     setFrameIndex(0);
     setPlaying(false);
+    compareRef.current = false;
+    setComparison(null);
     replaceDisplay(null);
     const stop = window.pandaStage?.assets?.onCanvasImageSourceChanges?.(changes => {
       if (graphicImages.current?.invalidate(projectRoot, changes) && activeRef.current) {
@@ -1112,51 +1122,82 @@ export function AnimationPreview({
         : baseSessionViewport,
     [baseSessionViewport, animation.source.canvas, totalPreviewFrames, frameRasterBounds],
   );
-  const displaySize = useMemo(
-    () => computeAnimationPreviewDisplaySize(sessionViewport.viewport, windowSize),
-    [sessionViewport.viewport, windowSize],
-  );
-  const frameImageRect: PreviewRect =
-    displayedFrameIsStructured && frameRasterBounds
-      ? rasterRectToCanvasCoords(frameRasterBounds.rect, animation.source.canvas)
-      : displayedFrame
-        ? {
-            x: displayedFrame.offset.x,
-            y: displayedFrame.offset.y,
-            width: displayedFrame.sourceViewport.width,
-            height: displayedFrame.sourceViewport.height,
-          }
-        : sessionViewport.viewport;
+  const importedRect = displayedFrame ? {
+    x: displayedFrame.offset.x,
+    y: displayedFrame.offset.y,
+    width: displayedFrame.sourceViewport.width,
+    height: displayedFrame.sourceViewport.height,
+  } : sessionViewport.viewport;
+  const frameImageRect = displayedFrameIsStructured && frameRasterBounds
+    ? rasterRectToCanvasCoords(frameRasterBounds.rect, animation.source.canvas)
+    : importedRect;
+  // Both panes share one scale, including artwork moved outside the imported canvas.
+  const viewport = comparison ? unionPreviewRects(
+    unionPreviewRects(sessionViewport.viewport, { x: 0, y: 0, ...animation.source.canvas }),
+    unionPreviewRects(importedRect, frameImageRect),
+  ) ?? sessionViewport.viewport : sessionViewport.viewport;
+  const displaySize = computeAnimationPreviewDisplaySize(viewport, comparison
+    ? { width: windowSize.width / 2 + 24, height: windowSize.height - 40 } : windowSize);
+  const canvasStyle = {
+    aspectRatio: `${viewport.width} / ${viewport.height}`,
+    width: `${displaySize.width}px`,
+    height: `${displaySize.height}px`,
+  };
   const framePlacement = computePreviewFramePlacement(
-    frameImageRect,
-    sessionViewport.viewport,
-    sessionViewport.mode === 'fit-canvas' && sessionViewport.hasUnmeasuredNodes,
+    frameImageRect, viewport,
+    !comparison && sessionViewport.mode === 'fit-canvas' && sessionViewport.hasUnmeasuredNodes,
   );
+  const canCompare = displayedFrameIsStructured && !!displayedFrame?.assetId && !isNativeFlaGraphicDefinition(animation);
+  const origin = `${animation.source.basename} · ${animation.source.targetName} · 第 ${(displayedFrame?.sourceFrameIndex ?? displayedSourceFrame) + 1} 帧`;
 
   return (
     <section className="animation-preview" data-animation-id={animation.id} data-testid="animation-preview">
       <header className="animation-preview-header">
         <div title={animation.name}>
           <strong id={titleId}>{animation.name}</strong>
+          {comparison?.loss && <span className="animation-compare-loss"
+            title={`${comparison.loss}，可修改原件后重新导入。\n${origin}`}>
+            {comparison.loss}
+          </span>}
         </div>
+        {canCompare || comparison ? <button type="button" data-testid="animation-compare"
+          aria-pressed={Boolean(comparison)} disabled={!display || !active || loading}
+          onClick={() => {
+            compareRef.current = !comparison;
+            seek(frameIndexRef.current);
+          }}>
+          {comparison ? '收起对照' : '并排对照'}
+        </button> : null}
       </header>
       <div
         aria-busy={loading}
         className="animation-preview-stage"
+        data-comparing={comparison ? 'true' : undefined}
         data-fit-mode={sessionViewport.mode}
         data-frame-index={displayedSourceFrame}
         data-testid="animation-preview-stage"
       >
+        {comparison && <>
+          <span title={origin}>导入原帧</span>
+          <span>当前结构</span>
+          <div className="animation-preview-canvas animation-compare-source" style={canvasStyle}>
+            {comparison.reference ? <div style={computePreviewFramePlacement(importedRect, viewport, false)}
+              className="animation-preview-raster"
+              ref={container => {
+                const reference = comparison.reference;
+                if (!container || !reference) return;
+                reference.alt = `导入原帧 · ${origin}`;
+                if (container.firstChild !== reference) container.replaceChildren(reference);
+              }}
+            /> : <span>导入帧不可用</span>}
+          </div>
+        </>}
         {display ? (
           <div
             className="animation-preview-canvas"
             data-fit-mode={sessionViewport.mode}
             data-testid="animation-preview-canvas"
-            style={{
-              aspectRatio: `${sessionViewport.viewport.width} / ${sessionViewport.viewport.height}`,
-              width: `${displaySize.width}px`,
-              height: `${displaySize.height}px`,
-            }}
+            style={canvasStyle}
           >
             {typeof display === 'string' ? <img
               alt={`${animation.name}，第 ${displayedSourceFrame + 1} 帧`}

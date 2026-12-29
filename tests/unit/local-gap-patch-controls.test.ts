@@ -65,5 +65,13 @@ it('lists only the registered hidden PNG and requires explicit inferred provenan
     await act(async () => button('预演独立缺口补片').click());
     expect(GenesisVisualEditSchema.parse(preview.mock.calls.at(-1)?.[0])).toMatchObject({ kind: 'gap-patch',
       fill: { kind: 'inferred-color', confirmedNoSuitableOriginal: true, note: '没有适用的原画，先临时补色' } });
+    await act(async () => { select('补片依据').value = 'nearby'; select('补片依据').dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => button('借右侧').click());
+    await act(async () => { select('纹理方向').value = 'mirror-x'; select('纹理方向').dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => button('预演独立缺口补片').click());
+    expect(GenesisVisualEditSchema.parse(preview.mock.calls.at(-1)?.[0])).toMatchObject({ kind: 'gap-patch',
+      fill: { kind: 'nearby', sourceX: 4, sourceY: 2 }, finish: { direction: 'mirror-x' } });
+    await act(async () => { select('重看方案').value = '0'; select('重看方案').dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(preview.mock.calls.at(-1)?.[0]).toEqual(preview.mock.calls[0]![0]);
   } finally { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); }
 });

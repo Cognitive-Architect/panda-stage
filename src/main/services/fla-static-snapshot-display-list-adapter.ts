@@ -1,5 +1,6 @@
 import { FLA_SOURCE_LAYER_EVIDENCE_FRAME_LIMIT, type FlaGraphicSourceLayerRow, type FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { decodeFlaEdgeData, FLA_EDGE_COORDINATE_SCALE } from '../../shared/fla-edge-decoder';
 /**
  * P0-C03 narrow Main-side adapter from the existing bounded XFL archive
  * reader's DOMTimeline/DOMLayer/DOMFrame display elements to the Panda-owned
@@ -147,6 +148,7 @@ export interface FlaXflGraphicSymbolDescriptor extends FlaGraphicSymbolDefinitio
   readonly frameSpanIndex: FlaTimelineFrameSpanIndex<FlaXflElementBlock>;
   readonly hasNestedSymbol: boolean;
   readonly hasPotentialDisplayElements: boolean;
+  readonly isolatedHiddenLayer?: true;
   readonly timelineXml: string;
   readonly movieClipHasScript?: boolean;
   readonly movieClipStopFrames?: readonly number[];
@@ -612,11 +614,12 @@ type ClassicMotionColorParseResult =
 
 function readSymbolColorTransform(
   target: FlaXflElementBlock,
-  mode: 'classic-motion' | 'object-motion' | 'static',
+  mode: 'classic-motion' | 'object-motion' | 'static' | 'frame',
 ): ClassicMotionColorParseResult {
-  const supportsTint = mode !== 'classic-motion';
+  const supportsTint = mode === 'object-motion' || mode === 'static';
+  const wrapperName = mode === 'frame' ? 'frameColor' : 'color';
   const colorWrappers = getFlaXflDirectChildren(target.xml, target.name)
-    .filter((child) => child.name === 'color');
+    .filter((child) => child.name === wrapperName);
   if (colorWrappers.length === 0) return { ok: true, transform: null };
   const unsupported = (reason: string): ClassicMotionColorParseResult => ({
     ok: false,
@@ -1147,6 +1150,7 @@ function parseDisplayElements(
       ...(transformationPoint ? { transformationPoint } : {}),
       libraryItemName: resolvedName,
       symbolType,
+      ...(child.attributes.name?.trim() && { instanceName: child.attributes.name }),
       ...(projection3D !== undefined ? { projection3D } : {}),
       ...(movieClipRun ? { movieClipRun } : {}),
       ...(child.attributes.loop !== undefined ? { playbackMode: child.attributes.loop } : {}),
@@ -1508,11 +1512,16 @@ function readMorphFill(shape: FlaXflElementBlock, mask: boolean): readonly numbe
   return readMorphSolidColor(paint);
 }
 
+function readRgbChannels(value: string) {
+  const color = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/iu.exec(value);
+  return color?.slice(1).map((hex) => Number.parseInt(hex, 16));
+}
+
 function readMorphSolidColor(paint: FlaXflElementBlock): readonly number[] | null {
-  const color = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/iu.exec(paint.attributes.color ?? '#000000');
+  const color = readRgbChannels(paint.attributes.color ?? '#000000');
   const alpha = Number(paint.attributes.alpha ?? '1');
   if (!color || !Number.isFinite(alpha) || alpha < 0 || alpha > 1) return null;
-  return [...color.slice(1).map((hex) => Number.parseInt(hex, 16)), alpha];
+  return [...color, alpha];
 }
 
 type MorphPoint = readonly [number, number];
@@ -1523,9 +1532,42 @@ function morphEdgeKey(start: MorphPoint, control: MorphPoint | null, end: MorphP
   return JSON.stringify([start, control, end]);
 }
 
+type MorphPoses = readonly [FlaDisplayListMatrix, FlaDisplayListMatrix];
+
+// A floating drawing's Edge coordinates are local. Its paired MorphCurves are
+// already in layer twips. Account for rounding at both ends without changing
+// the authored tween geometry or choosing between ambiguous nearby points.
+function floatingMorphPoint(contours: readonly MorphContour[], side: 'A' | 'B', pose: FlaDisplayListMatrix) {
+  const points = new Map<string, MorphPoint>();
+  const add = (raw?: string) => {
+    const point = readMorphPoint(raw);
+    if (point) points.set(point.join(','), point);
+  };
+  for (const { contour, curves } of contours) {
+    add(contour.attributes['startPoint' + side]);
+    for (const curve of curves) {
+      add(curve.attributes['anchorPoint' + side]);
+      if (curve.attributes.isLine !== 'true') add(curve.attributes['controlPoint' + side]);
+    }
+  }
+  return (x: number, y: number): MorphPoint | null => {
+    const tx = Math.round((pose.a * x + pose.tx) * FLA_EDGE_COORDINATE_SCALE);
+    const ty = Math.round((pose.d * y + pose.ty) * FLA_EDGE_COORDINATE_SCALE);
+    let match: MorphPoint | null = null;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const point = points.get((tx + dx) + ',' + (ty + dy));
+      if (!point) continue;
+      if (match) return null;
+      match = point;
+    }
+    return match;
+  };
+}
+
 /** Read exact authored quadratic/line geometry so style sides come from the
  * endpoint Edge, not from interpreting a MorphSegment index as a fill side. */
-function readMorphEndpointEdges(shape: FlaXflElementBlock) {
+function readMorphEndpointEdges(shape: FlaXflElementBlock, project?: ReturnType<typeof floatingMorphPoint>) {
+  const readPoint = project ?? ((x: number, y: number): MorphPoint => [x * FLA_EDGE_COORDINATE_SCALE, y * FLA_EDGE_COORDINATE_SCALE]);
   const edges = directChild(shape.xml, shape.name, 'edges');
   if (!edges) return null;
   const blocks = getFlaXflDirectChildren(edges.xml, edges.name, MAX_SHAPE_TWEEN_CURVES + 1);
@@ -1539,25 +1581,17 @@ function readMorphEndpointEdges(shape: FlaXflElementBlock) {
     const styles = ['fillStyle0', 'fillStyle1', 'strokeStyle'].map((key) => Number(block.attributes[key] ?? '0'));
     if (styles.some((index) => !Number.isSafeInteger(index) || index < 0)) return null;
     const [left, right, stroke] = styles as [number, number, number];
-    const tokens = raw.match(/[!|[]|[^!|[\s,]+/gu) ?? [];
+    if (project && stroke) return null;
+    const { commands, error } = decodeFlaEdgeData(raw, { maxCommands: MAX_SHAPE_TWEEN_CURVES * 2 + 1 });
+    if (error) return null;
     let current: MorphPoint | null = null;
-    const readPoint = (i: number): MorphPoint | null => {
-      const point = [tokens[i], tokens[i + 1]].map((coordinate) => {
-        if (!coordinate) return NaN;
-        if (coordinate.startsWith('#')) return morphCoordinateInTwips(coordinate) / 256;
-        return /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/u.test(coordinate) ? Number(coordinate) : NaN;
-      });
-      return point.every(Number.isFinite) ? [point[0]!, point[1]!] : null;
-    };
-    for (let index = 0; index < tokens.length;) {
-      const command = tokens[index++];
-      if (command !== '!' && command !== '|' && command !== '[') return null;
-      const first = readPoint(index);
-      const control = command === '[' ? first : null;
-      const next = command === '[' ? readPoint(index + 2) : first;
-      index += command === '[' ? 4 : 2;
-      if (!first || !next) return null;
-      if (command !== '!') {
+    for (const command of commands) {
+      if (command.type === 'Z') continue; // The explicit return edge has already been paired.
+      if (command.type === 'C') return null;
+      const next = readPoint(command.x, command.y);
+      const control = command.type === 'Q' ? readPoint(command.cx, command.cy) : null;
+      if (!next || (command.type === 'Q' && !control)) return null;
+      if (command.type !== 'M') {
         if (!current || count >= MAX_SHAPE_TWEEN_CURVES) return null;
         const forward = morphEdgeKey(current, control, next);
         const reverse = morphEdgeKey(next, control, current);
@@ -1597,12 +1631,15 @@ function sampleMorphColorChannels(a: FlaXflElementBlock, b: FlaXflElementBlock, 
   const left = readMorphSolidColor(a);
   const right = readMorphSolidColor(b);
   if (!left || !right) return null;
-  const color = left.slice(0, 3).map((value, i) =>
-    Math.round(lerp(value, right[i]!)).toString(16).padStart(2, '0')).join('');
-  return `color="#${color}" alpha="${lerp(left[3]!, right[3]!)}"`;
+  return `color="${sampleRgb(left, right, lerp)}" alpha="${lerp(left[3]!, right[3]!)}"`;
 }
 
-function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp: (a: number, b: number) => number) {
+function sampleRgb(left: readonly number[], right: readonly number[], lerp: (a: number, b: number) => number) {
+  return '#' + left.slice(0, 3).map((value, i) =>
+    Math.round(lerp(value, right[i]!)).toString(16).padStart(2, '0')).join('');
+}
+
+function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp: (a: number, b: number) => number, poses?: MorphPoses) {
   if (a.name === 'SolidColor') return sampleMorphSolidPaint(a, b, lerp);
   if (a.name !== b.name || (a.name !== 'LinearGradient' && a.name !== 'RadialGradient')) return null;
   const radial = a.name === 'RadialGradient';
@@ -1619,8 +1656,11 @@ function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp
   const matrixB = readDirectMatrix(b);
   if (!matrixA.ok || !matrixB.ok || !matrixA.present || !matrixB.present) return null;
   const keys = ['a', 'b', 'c', 'd', 'tx', 'ty'] as const;
-  if (keys.some((key) => Math.abs(matrixA.matrix[key]) > 1_000_000 || Math.abs(matrixB.matrix[key]) > 1_000_000)) return null;
-  const matrix = keys.map((key) => `${key}="${lerp(matrixA.matrix[key], matrixB.matrix[key])}"`).join(' ');
+  const leftMatrix = poses ? multiplyAffineMatrices(poses[0], matrixA.matrix) : matrixA.matrix;
+  const rightMatrix = poses ? multiplyAffineMatrices(poses[1], matrixB.matrix) : matrixB.matrix;
+  if (keys.some((key) => !Number.isFinite(leftMatrix[key]) || !Number.isFinite(rightMatrix[key]) ||
+      Math.abs(leftMatrix[key]) > 1_000_000 || Math.abs(rightMatrix[key]) > 1_000_000)) return null;
+  const matrix = keys.map((key) => `${key}="${lerp(leftMatrix[key], rightMatrix[key])}"`).join(' ');
   const readStops = (gradient: FlaXflElementBlock) => {
     const children = getFlaXflDirectChildren(gradient.xml, gradient.name, 34);
     const stops = children.filter((entry) => entry.name === 'GradientEntry');
@@ -1719,9 +1759,10 @@ function samplePairedMorphStyles(
   contours: readonly MorphContour[],
   lerp: (a: number, b: number) => number,
   interpolatePoint: (a: MorphPoint, b: MorphPoint) => string,
+  poses?: MorphPoses,
 ): ShapeTweenSampleResult {
-  const startEdges = readMorphEndpointEdges(start);
-  const endEdges = readMorphEndpointEdges(end);
+  const startEdges = readMorphEndpointEdges(start, poses && floatingMorphPoint(contours, 'A', poses[0]));
+  const endEdges = readMorphEndpointEdges(end, poses && floatingMorphPoint(contours, 'B', poses[1]));
   if (!startEdges || !endEdges || startEdges.count !== endEdges.count) {
     return { ok: false, reason: 'contour/edge pairing mismatch' };
   }
@@ -1756,7 +1797,7 @@ function samplePairedMorphStyles(
     const firstChild = firstChildren[0]!;
     const lastChild = lastChildren[0]!;
     const paint = stroke ? sampleMorphSolidStroke(firstChild, lastChild, lerp)
-      : sampleMorphFillPaint(firstChild, lastChild, lerp);
+      : sampleMorphFillPaint(firstChild, lastChild, lerp, poses);
     if (!paint || ids.size >= 256) {
       const detail = stroke
         ? 'stroke style mismatch'
@@ -1820,7 +1861,7 @@ function samplePairedMorphStyles(
   if (usedStart.size !== startEdges.count || usedEnd.size !== endEdges.count) {
     return { ok: false, reason: 'contour/edge pairing incomplete' };
   }
-  const matrix = directChild(start.xml, start.name, 'matrix')?.xml ?? '';
+  const matrix = poses ? '' : directChild(start.xml, start.name, 'matrix')?.xml ?? '';
   return {
     ok: true,
     xml: `<DOMShape>${matrix}${fills.length ? `<fills>${fills.join('')}</fills>` : ''}` +
@@ -1839,9 +1880,13 @@ function sampleSolidShapeTween(
   const endFill = readMorphFill(end, mask);
   const startMatrix = readDirectMatrix(start);
   const endMatrix = readDirectMatrix(end);
-  if (!startMatrix.ok || !endMatrix.ok ||
-      !Object.entries(startMatrix.matrix).every(([key, value]) =>
-        endMatrix.matrix[key as keyof FlaDisplayListMatrix] === value)) {
+  if (!startMatrix.ok || !endMatrix.ok) return { ok: false, reason: 'endpoint shape transform mismatch' };
+  const matrices: MorphPoses = [startMatrix.matrix, endMatrix.matrix];
+  const poses = Object.entries(startMatrix.matrix).every(([key, value]) =>
+    endMatrix.matrix[key as keyof FlaDisplayListMatrix] === value) ? undefined : matrices;
+  const canProject = !mask && (start.attributes.isFloating === 'true' || end.attributes.isFloating === 'true') &&
+    matrices.every(m => m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0);
+  if (poses && !canProject) {
     return { ok: false, reason: 'endpoint shape transform mismatch' };
   }
 
@@ -1876,10 +1921,17 @@ function sampleSolidShapeTween(
     lerp(a[0], b[0]) + ' ' + lerp(a[1], b[1]);
   const hasLegacyIndices = contours.every(({ attributes }) => attributes.fillIndex1 === '0' &&
     attributes.fillIndex2 === '0' && (mask || (attributes.strokeIndex1 === '0' && attributes.strokeIndex2 === '0')));
-  if (!startFill || !endFill || !hasLegacyIndices) {
-    return mask
-      ? { ok: false, reason: 'unsupported mask shape tween style' }
-      : samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint);
+  if (poses || !startFill || !endFill || !hasLegacyIndices) {
+    if (mask) return { ok: false, reason: 'unsupported mask shape tween style' };
+    const paired = samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint, poses);
+    // Equal poses may still have layer-space curves. Prefer exact local pairs
+    // and only try the shared transform if edge matching failed.
+    const m = startMatrix.matrix;
+    if (!paired.ok && paired.reason === 'contour/edge pairing mismatch' && !poses && canProject &&
+        (m.a !== 1 || m.d !== 1 || m.tx !== 0 || m.ty !== 0)) {
+      return samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint, matrices);
+    }
+    return paired;
   }
   const commands: string[] = [];
   for (const { contour, curves } of boundedContours) {
@@ -1962,20 +2014,20 @@ function classicMotionFrameFilter(
   };
 }
 
-// A single Graphic can carry both an instance transform and the opacity
-// of its enclosing frame. These are independent tracks, each sampled first.
-function frameOpacity(frame: FlaXflElementBlock): number | null {
-  if (!frame.xml.includes('<frameColor')) return 1;
-  const wrappers = getFlaXflDirectChildren(frame.xml, 'DOMFrame').filter(child => child.name === 'frameColor');
-  if (!wrappers.length) return 1;
-  if (wrappers.length !== 1) return null;
-  const values = getFlaXflDirectChildren(wrappers[0]!.xml, 'frameColor');
-  const color = values[0];
-  if (values.length !== 1 || color?.name !== 'Color' ||
-      Object.keys(color.attributes).some(key => key !== 'alphaMultiplier')) return null;
-  const raw = color.attributes.alphaMultiplier;
-  const opacity = raw === undefined ? 1 : raw.trim() ? Number(raw) : Number.NaN;
-  return Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : null;
+// Sample the frame and its Graphic independently before composing them.
+function frameColor(frame: FlaXflElementBlock): ClassicMotionColorTransform | null {
+  if (!frame.xml.includes('<frameColor')) return {};
+  const parsed = readSymbolColorTransform(frame, 'frame');
+  return parsed.ok ? parsed.transform ?? {} : null;
+}
+
+function tweenBrightness(
+  start: FlaDisplayListRgbTransform | undefined, end: FlaDisplayListRgbTransform | undefined, progress: number,
+): FlaDisplayListRgbTransform | undefined {
+  if (!start && !end) return undefined;
+  const multiplier = (start?.multiplier ?? 1) + ((end?.multiplier ?? 1) - (start?.multiplier ?? 1)) * progress;
+  const offset = (start?.offset ?? 0) + ((end?.offset ?? 0) - (start?.offset ?? 0)) * progress;
+  return multiplier === 1 && offset === 0 ? undefined : { multiplier, offset };
 }
 
 function classicMotionFrameStructureRejectionReason(
@@ -1989,7 +2041,7 @@ function classicMotionFrameStructureRejectionReason(
   }
   const unsupportedFrameChildren = frameChildren.filter((child) =>
     child.name !== 'elements' && child.name !== 'frameFilters' && child.name !== 'tweens' &&
-      !(child.name === 'frameColor' && frameOpacity(frame) !== null));
+      !(child.name === 'frameColor' && frameColor(frame) !== null));
   if (unsupportedFrameChildren.length > 0) {
     return `${endpoint} frame contains unsupported direct child: ${unsupportedFrameChildren
       .map((child) => child.name).join(', ')}`;
@@ -2012,14 +2064,26 @@ function interpolateClassicMotionFrameFilter(
   if (!Number.isFinite(progress) || progress < 0 || progress > 1) {
     return { ok: false, message: 'motion filter progress must be finite and within 0..1' };
   }
-  if (startFilter.filter?.kind === 'glow' || endFilter.filter?.kind === 'glow') {
-    // The two radii follow the same eased tween as Blur. Preserve the
-    // authored colour, opacity and composition only if both ends agree.
-    const a = startFilter.filter, b = endFilter.filter;
-    if (a?.kind !== 'glow' || b?.kind !== 'glow' ||
-        !classicMotionStaticFiltersMatch([{ ...a, blurX: b.blurX, blurY: b.blurY }], [b])) {
+  const lerp = (a: number, b: number) => a + (b - a) * progress;
+  const glow = startFilter.filter?.kind === 'glow' ? startFilter.filter : endFilter.filter;
+  if (glow?.kind === 'glow') {
+    // A missing outer glow key is Animate's matching no-effect endpoint.
+    // A knockout key cannot safely stand in for the unchanged picture.
+    const neutral = { ...glow, blurX: 0, blurY: 0, strength: 0 };
+    const a = startFilter.filter ?? neutral, b = endFilter.filter ?? neutral;
+    if (a.kind !== 'glow' || b.kind !== 'glow' ||
+        !!a.inner !== !!b.inner || !!a.knockout !== !!b.knockout ||
+        ((a === neutral || b === neutral) && (glow.knockout || glow.inner))) {
       return { ok: false, message: 'unsupported frame filter interpolation: changing GlowFilter' };
     }
+    const left = readRgbChannels(a.color), right = readRgbChannels(b.color);
+    if (!left || !right) return { ok: false, message: 'invalid glow color' };
+    return { ok: true, filter: {
+      ...b,
+      blurX: lerp(a.blurX, b.blurX), blurY: lerp(a.blurY, b.blurY),
+      strength: lerp(a.strength, b.strength), alpha: lerp(a.alpha, b.alpha),
+      color: a.color === b.color ? b.color : sampleRgb(left, right, lerp),
+    } };
   }
   const from = startFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
   const to = endFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
@@ -2027,8 +2091,8 @@ function interpolateClassicMotionFrameFilter(
     ok: true,
     filter: {
       ...to,
-      blurX: from.blurX + (to.blurX - from.blurX) * progress,
-      blurY: from.blurY + (to.blurY - from.blurY) * progress,
+      blurX: lerp(from.blurX, to.blurX),
+      blurY: lerp(from.blurY, to.blurY),
     },
   };
 }
@@ -2280,6 +2344,7 @@ type RigCalculationResult<T> =
   | { readonly ok: false; readonly message: string; readonly fromObjectMotion?: true; readonly budgetExceeded?: true };
 
 interface RigEvaluationContext {
+  readonly parentLocalKeys: boolean;
   readonly timelineXml: string;
   readonly state: SourceBuildState;
   readonly frameSpanIndex: FlaTimelineFrameSpanIndex<FlaXflElementBlock>;
@@ -2287,6 +2352,13 @@ interface RigEvaluationContext {
   /** Scoped to one Graphic frame build; never shared across timelines or requests. */
   readonly matrixCache: Map<string, RigLayerMatrixEvaluation>;
   readonly onMatrixComputed?: (layerIndex: number, frameIndex: number) => void;
+}
+
+// Advanced-layer XFL stores each child in the parent's coordinate system.
+// Removing the parent pose again detaches a held child as well as a tweened
+// one. Preserve the original absolute-key handling on ordinary timelines.
+function rigKeyToParentSpace(context: RigEvaluationContext, parent: FlaDisplayListMatrix) {
+  return context.parentLocalKeys ? FLA_DISPLAY_LIST_IDENTITY_MATRIX : inverse(parent);
 }
 
 interface RigLayerMatrixEvaluation {
@@ -2568,7 +2640,10 @@ function computeRigLayerObjectMatrix(
   if (span.tweenType === 'shape' && frameIndex > span.index) {
     return { ok: false, message: `Rig parent layer ${layerIndex} uses unsupported Shape Tween interpolation` };
   }
-  if (span.tweenType === 'motion') {
+  // Animate can leave the Motion flag on the final one-frame key. It supplies
+  // the authored endpoint for a child tween, with no outgoing interval to sample.
+  const terminalKey = span.duration === 1 && span === indexedLayer.spans.at(-1);
+  if (span.tweenType === 'motion' && !terminalKey) {
     const endSpan = indexedLayer.spans.find((candidate) => candidate.index === span.endExclusive);
     if (!endSpan) return { ok: false, message: `Rig parent layer ${layerIndex} is missing its Motion endpoint` };
     const pairRejection = classicMotionFramePairRejectionReason(
@@ -2608,8 +2683,8 @@ function computeRigLayerObjectMatrix(
     let from = startObject.value.matrix;
     let to = endObject.value.matrix;
     if (parentPoses.value) {
-      const parentStartInverse = inverse(parentPoses.value.start.matrix);
-      const parentEndInverse = inverse(parentPoses.value.end.matrix);
+      const parentStartInverse = rigKeyToParentSpace(context, parentPoses.value.start.matrix);
+      const parentEndInverse = rigKeyToParentSpace(context, parentPoses.value.end.matrix);
       if (!parentStartInverse || !parentEndInverse) {
         return { ok: false, message: 'Rig parent endpoint matrix is singular' };
       }
@@ -2662,7 +2737,7 @@ function computeRigLayerObjectMatrix(
   if (!parentAtStart.ok) return parentAtStart;
   const parentAtFrame = evaluateRigLayerObjectMatrix(context, parent.value, frameIndex, nextAncestry);
   if (!parentAtFrame.ok) return parentAtFrame;
-  const startInverse = inverse(parentAtStart.value.matrix);
+  const startInverse = rigKeyToParentSpace(context, parentAtStart.value.matrix);
   if (!startInverse) return { ok: false, message: 'Rig parent keyframe matrix is singular' };
   return {
     ok: true,
@@ -2723,7 +2798,7 @@ function applyRigCorrectionToElements(
   if (!parentAtStart.ok) return parentAtStart;
   const parentAtFrame = evaluateRigLayerObjectMatrix(context, parent.value, frameIndex, ancestry);
   if (!parentAtFrame.ok) return parentAtFrame;
-  const startInverse = inverse(parentAtStart.value.matrix);
+  const startInverse = rigKeyToParentSpace(context, parentAtStart.value.matrix);
   if (!startInverse) return { ok: false, message: 'Rig parent keyframe matrix is singular' };
   const correction = multiplyAffineMatrices(parentAtFrame.value.matrix, startInverse);
   return {
@@ -3220,6 +3295,8 @@ function buildGraphicFrameContext(
     return { ok: true, value: { frameIndex, layers: [], unsupportedDisplayReason: stageViews.message } };
   }
   const rigContext: RigEvaluationContext = {
+    parentLocalKeys: layers.some(layer => layer.attributes.layerRiggingIndex !== undefined) &&
+      nextTagToken(timelineXml, 0)?.attributes.layerDepthEnabled === 'true',
     timelineXml,
     state,
     frameSpanIndex,
@@ -3253,6 +3330,7 @@ function buildGraphicFrameContext(
     let elements: readonly FlaDisplayListElement[] = [];
     let frameFilter: FlaDisplayListFrameFilter | undefined;
     let opacity = 1;
+    let brightness: FlaDisplayListRgbTransform | undefined;
     if (selection.kind === 'ik-pose' && sampleVisible) {
       const sampled = buildIkPoseFrameElements(selection.sourceFrame, selection.span, frameIndex,
         scope, selection.layerIndex, state, layerReasons);
@@ -3318,9 +3396,11 @@ function buildGraphicFrameContext(
       elements = rigged.value;
     } else if (selection.kind === 'authored-frame') {
       const frame = selection.sourceFrame;
-      const authoredOpacity = frameOpacity(frame);
-      if (authoredOpacity !== null) opacity = authoredOpacity;
-      else layerReasons.push('Unsupported frame color transform');
+      const authoredColor = frameColor(frame);
+      if (authoredColor) {
+        opacity = authoredColor.alphaMultiplier ?? 1;
+        brightness = authoredColor.rgbTransform;
+      } else layerReasons.push('Unsupported frame color transform');
       const elementContainer = directChild(frame.xml, 'DOMFrame', 'elements') ?? frame;
       const indexedLayer = frameSpanIndex.layers[selection.layerIndex];
       const selectedLayerSpan = indexedLayer?.spans.find((span) => span.index === selection.span.index);
@@ -3476,13 +3556,15 @@ function buildGraphicFrameContext(
       );
       if (!evaluatedProgress.ok) return rejectTween(evaluatedProgress.message);
       const progress = evaluatedProgress.progress;
-      const startOpacity = frameOpacity(startFrame), endOpacity = frameOpacity(endFrame);
-      if (startOpacity === null || endOpacity === null) return rejectTween('Unsupported frame color transform');
-      opacity = startOpacity + (endOpacity - startOpacity) * progress;
+      const startColor = frameColor(startFrame), endColor = frameColor(endFrame);
+      if (!startColor || !endColor) return rejectTween('Unsupported frame color transform');
+      const startOpacity = startColor.alphaMultiplier ?? 1;
+      opacity = startOpacity + ((endColor.alphaMultiplier ?? 1) - startOpacity) * progress;
+      brightness = tweenBrightness(startColor.rgbTransform, endColor.rgbTransform, progress);
       const rawSync = startFrame.attributes.motionTweenSync;
       const sourceMotionSync = rawSync === undefined ? undefined : rawSync === 'true';
-      const rigStartInverse = rigParentPoses.value ? inverse(rigParentPoses.value.start.matrix) : null;
-      const rigEndInverse = rigParentPoses.value ? inverse(rigParentPoses.value.end.matrix) : null;
+      const rigStartInverse = rigParentPoses.value ? rigKeyToParentSpace(rigContext, rigParentPoses.value.start.matrix) : null;
+      const rigEndInverse = rigParentPoses.value ? rigKeyToParentSpace(rigContext, rigParentPoses.value.end.matrix) : null;
       if (rigParentPoses.value && (!rigStartInverse || !rigEndInverse)) {
         return rejectTween('Rig parent endpoint matrix is singular');
       }
@@ -3558,15 +3640,7 @@ function buildGraphicFrameContext(
         const startAlpha = startTarget.alphaMultiplier ?? 1;
         const endAlpha = endTarget.alphaMultiplier ?? 1;
         const interpolatedAlpha = startAlpha + (endAlpha - startAlpha) * progress;
-        const rgbTransform = {
-          multiplier: (startTarget.rgbTransform?.multiplier ?? 1) +
-            ((endTarget.rgbTransform?.multiplier ?? 1) - (startTarget.rgbTransform?.multiplier ?? 1)) * progress,
-          offset: (startTarget.rgbTransform?.offset ?? 0) +
-            ((endTarget.rgbTransform?.offset ?? 0) - (startTarget.rgbTransform?.offset ?? 0)) * progress,
-        };
-        const effectiveRgbTransform = rgbTransform.multiplier === 1 && rgbTransform.offset === 0
-          ? undefined
-          : rgbTransform;
+        const effectiveRgbTransform = tweenBrightness(startTarget.rgbTransform, endTarget.rgbTransform, progress);
         interpolatedElements.push({
           ...startTarget,
           ...(interpolatedAlpha !== 1 ? { alphaMultiplier: interpolatedAlpha } : {}),
@@ -3575,6 +3649,14 @@ function buildGraphicFrameContext(
         });
       }
       elements = interpolatedElements;
+    }
+    if (brightness && elements.length) {
+      const item = elements[0];
+      // Don't distribute a layer correction across siblings or overwrite an instance effect.
+      if (elements.length === 1 && item?.kind === 'symbol' && item.symbolType === 'graphic' &&
+          !item.rgbTransform && !item.rgbaTransform && !item.instanceFilters?.some(filter => filter.enabled)) {
+        elements = [{ ...item, rgbTransform: brightness }];
+      } else layerReasons.push('Unsupported frame color transform');
     }
     if (opacity !== 1 && elements.length) {
       const item = elements[0];
@@ -3686,6 +3768,17 @@ function timelineHasPotentialDisplayElements(
   return frameSpanIndex.layers.some((layer) =>
     layer.visible && layer.spans.some((span) => frameHasPotentialDisplayElements(span.sourceFrame)),
   );
+}
+
+/** An explicitly named definition can still be inspected if its only
+ * artwork was switched off. Never reveal guides, masks, folders or siblings. */
+function singleHiddenDrawing(xml: string, index: FlaTimelineFrameSpanIndex<FlaXflElementBlock>) {
+  const layer = index.layers[0];
+  if (index.layers.length !== 1 || !layer || layer.visible ||
+    !layer.spans.some(span => frameHasPotentialDisplayElements(span.sourceFrame))) return false;
+  const attrs = layersForTimeline(xml)[0]?.attributes;
+  return Boolean(attrs && sourceLayerIsHidden(attrs) && !attrs.parentLayerIndex &&
+    (!attrs.layerType || attrs.layerType.toLowerCase() === 'normal'));
 }
 
 function timelineDescriptors(
@@ -4069,6 +4162,7 @@ export interface FlaStaticSnapshotDisplaySourceExecution {
 function* adaptFlaXflDisplaySourceSteps(
   docXml: string,
   libraryXmlEntries: readonly { readonly name: string; readonly xml: string }[],
+  inspectDrawing?: string,
 ): Generator<void, FlaStaticSnapshotDisplaySourceBuildResult, void> {
   const shapeBlocks = new Map<string, string>();
   const staticTextBlocks = new Map<string, FlaStaticTextDescriptor>();
@@ -4122,12 +4216,15 @@ function* adaptFlaXflDisplaySourceSteps(
         ? analyzeMovieClipSymbolScripts(library.xml, timeline.xml, timeline.frameSpanIndex, timeline.frameCount)
         : { kind: 'none' };
     const scale9Grid = readFlaScale9Grid(root.attributes);
+    const isolated = inspectDrawing === sourceLibraryItemName && symbolType === 'graphic' &&
+      singleHiddenDrawing(timeline.xml, timeline.frameSpanIndex);
     shells.push({
       sourceLibraryItemName,
       userLabel,
       timelineXml: timeline.xml,
       frameCount: timeline.frameCount,
-      frameSpanIndex: timeline.frameSpanIndex,
+      frameSpanIndex: isolated ? { ...timeline.frameSpanIndex,
+        layers: timeline.frameSpanIndex.layers.map(layer => ({ ...layer, visible: true })) } : timeline.frameSpanIndex,
       ...(scale9Grid ? { scale9Grid } : {}),
       ...(symbolType ? { symbolType } : {}),
       ...(scriptAnalysis.kind === 'unsupported' ? { movieClipHasScript: true } : {}),
@@ -4175,6 +4272,8 @@ function* adaptFlaXflDisplaySourceSteps(
       frameSpanIndex: shell.frameSpanIndex,
       hasNestedSymbol: countNestedSymbols(frameContext.layers.flatMap((layer) => layer.elements)),
       hasPotentialDisplayElements: timelineHasPotentialDisplayElements(shell.frameSpanIndex),
+      ...(shell.symbolType === 'graphic' && singleHiddenDrawing(shell.timelineXml, shell.frameSpanIndex)
+        ? { isolatedHiddenLayer: true as const } : {}),
       timelineXml: shell.timelineXml,
       ...(shell.movieClipHasScript ? { movieClipHasScript: true } : {}),
       ...(shell.movieClipStopFrames ? { movieClipStopFrames: shell.movieClipStopFrames } : {}),
@@ -4300,8 +4399,9 @@ export async function adaptFlaXflDisplaySourceCooperatively(
   docXml: string,
   libraryXmlEntries: readonly { readonly name: string; readonly xml: string }[],
   execution: FlaStaticSnapshotDisplaySourceExecution,
+  inspectDrawing?: string,
 ): Promise<FlaStaticSnapshotDisplaySourceBuildResult> {
-  const steps = adaptFlaXflDisplaySourceSteps(docXml, libraryXmlEntries);
+  const steps = adaptFlaXflDisplaySourceSteps(docXml, libraryXmlEntries, inspectDrawing);
   while (true) {
     if (!execution.shouldContinue()) {
       return fail('RENDER_FAILED', 'Catalog operation was cancelled');

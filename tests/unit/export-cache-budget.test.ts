@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -71,6 +71,53 @@ it('rejects corrupted session bytes without replacing any existing delivery', as
   expect(await readFile(source, 'utf8')).toBe('film');
   expect(await slot.restoreBytes(output, Buffer.from('film'), expected, signal)).toBe(true);
   expect(await readFile(output, 'utf8')).toBe('film');
+});
+
+it('only reuses a protected picture proof with the same owner, bytes, tool and published packet clock', async () => {
+  const { dir, root, retain, cache } = await fixture();
+  const owner = cacheOwner('C:/movie', '1');
+  const first = await retain('track', owner);
+  const folder = path.join(root, 'frames');
+  const marker = path.join(folder, 'silent.json');
+  const rows = ['packet|0|0|1000|1203|K__|CRC32:f98d8a78', 'stream|h264|avc1|1/24000|CRC32:22222222'];
+  const signal = new AbortController().signal;
+  const tokens = new Map<string, string>();
+  const protection = {
+    isEncryptionAvailable: () => true,
+    encryptStringAsync: async (hash: string) => {
+      const token = randomUUID();
+      tokens.set(token, hash);
+      return Buffer.from(token);
+    },
+    decryptStringAsync: async (bytes: Buffer) => {
+      const result = tokens.get(bytes.toString());
+      if (!result) throw new Error('Invalid proof');
+      return { result, shouldReEncrypt: false };
+    },
+  };
+  const check = async (tool = 'ffprobe', packets = rows, by = owner, available = true) => {
+    const reopened = new EncodedExportCheckpoint(folder, 'keytrack', undefined, by);
+    expect(await reopened.restore(path.join(dir, randomUUID()), signal)).toBe(true);
+    return reopened.matchesPublishedPicture({ ...protection, isEncryptionAvailable: () => available }, tool, async () => packets);
+  };
+  expect(await check()).toBe(false);
+  await first.rememberPublishedPicture({ ...protection, encryptStringAsync: async () => Buffer.alloc(512) }, 'ffprobe', rows);
+  expect(await check()).toBe(false);
+  await first.rememberPublishedPicture(protection, 'ffprobe', rows);
+  expect(await check()).toBe(true);
+  expect(await check('updated')).toBe(false);
+  expect(await check('ffprobe', [rows[0]!.replace('|1000|', '|1001|'), rows[1]!])).toBe(false);
+  expect(await check('ffprobe', rows, cacheOwner('C:/movie', '2'))).toBe(false);
+  expect(await check('ffprobe', rows, owner, false)).toBe(false);
+  const previous = JSON.parse(await readFile(marker, 'utf8'));
+  await writeFile(marker, JSON.stringify({ ...previous, proof: Buffer.from('forged').toString('base64') }));
+  expect(await check()).toBe(false);
+  // Same filename and size and an updated digest in the mutable marker.
+  await writeFile(path.join(folder, 'silent.track'), 'fake');
+  await writeFile(marker, JSON.stringify({ ...previous, digest: createHash('sha256').update('fake').digest('hex') }));
+  expect(await check()).toBe(false);
+  await cache.manage({ kind: 'clear', scope: 'all', confirm: true }, owner);
+  await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('restricts clear to the selected cache records and retains unknown names and the original file', async () => {

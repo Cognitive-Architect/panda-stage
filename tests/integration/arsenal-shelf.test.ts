@@ -33,10 +33,14 @@ it('leaves oversized or deadline-exhausted retained source evidence explicitly u
     const db = new (process.getBuiltinModule('node:sqlite')!.DatabaseSync)(path.join(root, 'arsenal-choices-v1.sqlite'));
     try {
       const insert = db.prepare('INSERT INTO choices(id,root,identity,card,image) VALUES(?,?,?,?,?)');
+      // Populate the fixture in one transaction. Separate disk flushes per
+      // row test the runner's storage, outside the evidence lookup budget.
+      db.exec('BEGIN');
       for (let frameIndex = 1; frameIndex <= 256; frameIndex++) {
         const card = { ...kept.items[0]!, id: randomUUID(), frameIndex };
         insert.run(card.id, root, keyFor(card.candidate, frameIndex, digest), JSON.stringify(card), Buffer.from([1]));
       }
+      db.exec('COMMIT');
     } finally { db.close(); }
     shelf = createArsenalShelf(root);
     expect(shelf.sourceEvidence(source, 'director', performance.now() + 1000)).toBeUndefined();

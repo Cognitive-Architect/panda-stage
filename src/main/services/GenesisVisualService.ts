@@ -1,3 +1,10 @@
+import { controlledImagesGateway, type ImagesBroker } from './supplement-images';
+import { SupplementOrderService, type SupplementGateway } from './SupplementOrderService';
+import { manageSupplementShelf, readSupplement, supplementDirectory } from './supplement-candidates';
+import { materializeSupplement, withdrawSupplement } from '../../domain/services/SupplementPlacement';
+import type { SupplementShelfRequest, SupplementShelfResponse } from '../../shared/genesis-visual-api';
+import { prepareSupplementTrial, remainingSupplementPieces } from './supplement-trial';
+import { reviewSupplement } from './supplement-materials';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -25,6 +32,8 @@ import type { ProjectService } from './ProjectService';
 type Options = {
   projects: ProjectService;
   userData?: string;
+  supplementGateway?: SupplementGateway;
+  imagesBroker?: ImagesBroker;
   importer: AssetImportService;
   getSnapshot(root: string): AssetImportRevisionSnapshot | null;
   getSavedProject(root: string): Project | null;
@@ -35,7 +44,7 @@ type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisua
   staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset; skinImages?: ImageAsset[] };
 
 function needsFreshImageIds(edit: GenesisVisualPlanRequest['edit']) {
-  return edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor' || edit.kind === 'gap-patch';
+  return edit.kind === 'supplement-try' || edit.kind === 'expression-tone' || edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor' || edit.kind === 'gap-patch';
 }
 
 // Match the exact white paper and its version before doing any pixel work.
@@ -54,7 +63,10 @@ export class GenesisVisualService {
   private readonly plans = new Map<string, Planned>();
   private settling: string | null = null;
   private readonly trialBudget;
+  private readonly orders: SupplementOrderService;
   constructor(private readonly options: Options) {
+    this.orders = new SupplementOrderService(options.userData,
+      options.imagesBroker ? controlledImagesGateway(options.imagesBroker) : options.supplementGateway);
     this.trialBudget = options.userData ? createRepairBudgetStore(options.userData) : undefined;
   }
 
@@ -67,7 +79,23 @@ export class GenesisVisualService {
     }
   }
 
-  private exactTrialScope(request: GenesisVisualPlanRequest) {
+  async shelf(request: SupplementShelfRequest): Promise<SupplementShelfResponse> {
+    try {
+      const active = this.exactTrialScope(request);
+      if (request.action.kind === 'order') {
+        if (!active.shots.some(shot => shot.id === request.shotId)) throw new Error('镜头已不存在。');
+        return await this.orders.execute({ ...request, project: active }, request.action.command, () => this.exactTrialScope(request));
+      }
+      const referenced = (project: Project | null, id: string) => project?.supplementPlacements?.some(
+        row => row.sources.some(source => source.candidate.id === id)) || project?.supplementArtwork?.some(row=>row.candidate.id===id);
+      return await manageSupplementShelf(this.options.userData, { ...request, project: active },
+        () => this.exactTrialScope(request), id => Boolean(referenced(active, id) ||
+          referenced(this.options.getSavedProject(request.projectRoot), id) ||
+          (this.settling && this.plans.get(this.settling)?.result.supplementCandidates?.some(row => row.id === id))));
+    } catch { return { ok: false, message: '临时稿仍被引用、已变化或不可读取，请重新核对。' }; }
+  }
+
+  private exactTrialScope(request: GenesisVisualPlanRequest | SupplementShelfRequest) {
     const active = this.options.getSnapshot(request.projectRoot);
     if (!active || active.openInstanceId !== request.openInstanceId || active.revision !== request.baseRevision ||
       stableReceiptJson(active.project) !== stableReceiptJson(request.project)) throw new Error('工程范围尚未同步，请重新核对。');
@@ -288,6 +316,42 @@ export class GenesisVisualService {
       };
       const token = recovered?.token ?? randomUUID();
       let trialPins: LocalPropPngPin[] | undefined;
+      if (edit.kind === 'supplement-withdraw' || edit.kind === 'supplement-try') {
+        let actual = this.exactTrialScope(request);
+        let pieces;
+        if (edit.kind === 'supplement-withdraw') {
+          const restored = withdrawSupplement(actual, edit.shotId, edit.placementId);
+          if (edit.sourceIndex === undefined) {
+            const result = { ok: true as const, shotId: edit.shotId, token, project: restored.project, layerId: restored.layer.id };
+            this.rememberPlan(token, { request, staged, result });
+            return result;
+          }
+          const placement = actual.supplementPlacements?.find(row => row.id === edit.placementId);
+          if (!placement) throw new Error('单件道具或补片请整件撤回。');
+          actual = restored.project;
+          pieces = await remainingSupplementPieces({ ...request, project: actual }, placement, edit.sourceIndex);
+        } else pieces = edit.pieces;
+        const trial = await prepareSupplementTrial({ ...request, project: actual }, pieces, token,
+          this.options.userData, () => this.exactTrialScope(request));
+        this.exactTrialScope(request);
+        const result = { ok: true as const, shotId: edit.shotId, token, project: trial.project,
+          ...(pieces[0]?.brief.target.kind === 'part' ? {skinId: token} : {}),
+          layerId: trial.layerId, supplementCandidates: trial.candidates };
+        // Store only private candidate references, never the renderer's file payload.
+        const captured = { ...request, edit: { kind: 'supplement-try' as const, shotId: edit.shotId, pieces: pieces.map(
+          (piece, index) => ({ ...piece, input: { kind: 'candidate' as const, id: trial.candidates[index]!.id } })) } };
+        this.rememberPlan(token, { request: captured, staged: trial.staged, result, trialPins: trial.pins });
+        return result;
+      }
+      if (edit.kind === 'supplement-review') {
+        const actual = this.exactTrialScope(request);
+        const { review } = await reviewSupplement({ ...request, project: actual }, edit.brief);
+        this.exactTrialScope(request);
+        const target = edit.brief.target;
+        // A review can never be committed as a project edit.
+        return { ok: true, shotId: edit.shotId, token, project: actual, supplementReview: review,
+          layerId: target.kind === 'new' ? token : target.layerId };
+      }
       if (edit.kind === 'prop-external-review') {
         // Trust only the tracked editor snapshot, not rights records supplied
         // in a preview request from a renderer or automation caller.
@@ -372,20 +436,22 @@ export class GenesisVisualService {
       } else if (edit.kind === 'gap-patch') {
         const scope = resolveGapPatchSource(project, edit);
         const pins: LocalPropPngPin[] = [];
-        await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+        const basePixels = await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+        if (scope.prior) await readLocalPropPng(request.projectRoot, scope.prior, check => pins.push(check));
         let bytes: Uint8Array;
         if (edit.fill.kind !== 'inferred-color') {
-          const pixels = await readLocalPropPng(request.projectRoot, scope.donor!.asset, check => pins.push(check));
-          const crop = edit.crop;
+          const pixels = scope.donor ? await readLocalPropPng(request.projectRoot, scope.donor.asset, check => pins.push(check)) : basePixels;
+          const crop = scope.sourceCrop;
           let nonempty = false;
           for (let y = crop.y; !nonempty && y < crop.y + crop.height; y++)
             for (let x = crop.x; x < crop.x + crop.width; x++) if (pixels.data[(y * pixels.width + x) * 4 + 3]) { nonempty = true; break; }
           if (!nonempty) throw new Error('登记隐藏裁片为空，不能当作恢复原画。');
-          bytes = cropLocalPropPng(pixels, crop);
-        } else bytes = paintLocalPropPlaceholder(edit.crop, edit.fill.color);
+          bytes = cropLocalPropPng(pixels, crop, edit.finish);
+        } else bytes = paintLocalPropPlaceholder(edit.crop, edit.fill.color, edit.finish);
         if (!(await Promise.all(pins.map(check => check.localNow()))).every(Boolean) || !pins.every(check => check.stillCurrent()))
           throw new Error('所选原图尚未确认在本机或登记已变化，请重新预演。');
-        image = await prepare(bytes, scope.frameDonor ? '登记序列画格 · 裁片' : scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
+        image = await prepare(bytes, edit.fill.kind === 'nearby' ? '缺口 · 邻近纹理' : edit.fill.kind === 'borrowed' ? '缺口 · 借图'
+          : scope.frameDonor ? '登记序列画格 · 裁片' : scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
       } else if (edit.kind === 'prop-cutout') {
         original = localPropCropSource(project, edit).asset;
         const pixels = edit.foreground.kind === 'crop' || edit.repair.kind === 'color-fill'
@@ -419,14 +485,18 @@ export class GenesisVisualService {
       const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: recovered ? { ...plan.project, updatedAt: recovered.candidateAt } : plan.project,
         ...(edit.kind === 'skin-recolor' ? { skinId: token } : {}),
         ...(plan.note ? { note: plan.note } : {}) };
-      this.plans.set(token, { request, staged, result, image, repair, original, skinImages, tones, trialPins });
-      for (const old of this.plans.keys()) {
-        if (this.plans.size <= 6) break;
-        if (old !== this.settling) this.plans.delete(old);
-      }
+      this.rememberPlan(token, { request, staged, result, image, repair, original, skinImages, tones, trialPins });
       return result;
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : '不能预演此图层。' };
+    }
+  }
+
+  private rememberPlan(token: string, plan: Planned) {
+    this.plans.set(token, plan);
+    for (const old of this.plans.keys()) {
+      if (this.plans.size <= 6) break;
+      if (old !== this.settling) this.plans.delete(old);
     }
   }
 
@@ -489,6 +559,34 @@ export class GenesisVisualService {
               JSON.stringify({ ...actual, source: expected.source }) === JSON.stringify(expected)
               : JSON.stringify(actual) === JSON.stringify(expected);
           };
+          if (captured.edit.kind === 'supplement-withdraw')
+            return stableReceiptJson(project.supplementPlacements) === stableReceiptJson(result.project.supplementPlacements) &&
+              stableReceiptJson(project.supplementArtwork) === stableReceiptJson(result.project.supplementArtwork) &&
+              stableReceiptJson(project.shots) === stableReceiptJson(result.project.shots);
+          if (captured.edit.kind === 'supplement-try') {
+            const draftArt = result.project.supplementArtwork?.find(row => row.id===request.token);
+            if (draftArt) {
+              const saved=project.supplementArtwork?.find(row=>row.id===request.token);
+              const image=project.assets.find(row=>row.id===saved?.assetId);
+              if (image?.kind!=='image' || image.sha256!==draftArt.sha256 || captured.project.assets.some(row=>row.id===image.id) ||
+                  stableReceiptJson(image.derivedSource)!==stableReceiptJson(staged[0]?.image.derivedSource)) return false;
+              const restored=materializeSupplement(project,result.project,request.token,new Map([[draftArt.assetId,image]]));
+              return stableReceiptJson(project)===stableReceiptJson(restored);
+            }
+            const receipt = project.supplementPlacements?.find(row => row.id === request.token);
+            const proposed = result.project.supplementPlacements?.find(row => row.id === request.token);
+            if (!receipt || !proposed || receipt.slots.length !== proposed.slots.length) return false;
+            const mapped = new Map<string, ImageAsset>();
+            for (const [index, slot] of proposed.slots.entries()) {
+              const image = project.assets.find(row => row.id === receipt.slots[index]?.assetId);
+              const isNew = staged.some(entry => entry.image.id === slot.assetId);
+              if (image?.kind !== 'image' || image.sha256 !== slot.sha256 ||
+                  (isNew ? captured.project.assets.some(row => row.id === image.id) : image.id !== slot.assetId)) return false;
+              mapped.set(slot.assetId, image);
+            }
+            const expected = materializeSupplement(project, result.project, request.token, mapped);
+            return stableReceiptJson(project) === stableReceiptJson(expected);
+          }
           if (captured.edit.kind === 'expression-tone') {
             if (!tones || JSON.stringify(project.shots) !== JSON.stringify(captured.project.shots)) return false;
             const scope = resolveExpressionTone(captured.project, captured.edit);
@@ -548,7 +646,7 @@ export class GenesisVisualService {
             const actualAsset = project.assets.find(row => row.id === actualId);
             const expectedAsset = result.project.assets.find(row => row.id === image?.id);
             if (!sameLayer(result.layerId) || !sameLayer(captured.edit.layerId) ||
-              (fill.kind !== 'inferred-color' && !sameLayer(fill.layerId)) ||
+              ((fill.kind === 'registered-hidden' || fill.kind === 'registered-frame') && !sameLayer(fill.layerId)) ||
               (fill.kind === 'registered-frame' && stableReceiptJson(project.animations.find(row=>row.id===fill.animationId)) !==
                 stableReceiptJson(captured.project.animations.find(row=>row.id===fill.animationId))) ||
               actualAsset?.kind !== 'image' || expectedAsset?.kind !== 'image' ||
@@ -560,7 +658,10 @@ export class GenesisVisualService {
           return sameLayer(result.layerId) && (captured.edit.kind !== 'prop-cutout' || sameLayer(captured.edit.backgroundLayerId));
         },
         success: project => ({ ok: true as const, operationId: request.token, shotId: result.shotId,
-          visualLayerId: result.layerId, savedRevision: request.baseRevision + 1, project }),
+          visualLayerId: result.layerId,
+          ...(captured.edit.kind==='supplement-withdraw' && project.supplementArtwork?.some(row=>
+            row.withdrawn && row.shotId===result.shotId && row.layerId===result.layerId) ? {removed:true as const} : {}),
+          savedRevision: request.baseRevision + 1, project }),
         create: async settle => {
           const directory = staged.length ? await mkdtemp(path.join(tmpdir(), 'panda-genesis-visual-')) : undefined;
           try {
@@ -589,6 +690,19 @@ export class GenesisVisualService {
                 const newRows = new Map([...mapped.values()].map(asset => [asset.id, asset]));
                 const base = { ...project, assets: project.assets.map(row => newRows.get(row.id) ?? row) };
                 if (original) await this.assertAvailable(request.projectRoot, original);
+                if (captured.edit.kind === 'supplement-withdraw') {
+                  this.exactTrialScope(captured);
+                  return withdrawSupplement(base, captured.edit.shotId, captured.edit.placementId).project;
+                }
+                if (captured.edit.kind === 'supplement-try') {
+                  for (const candidate of result.supplementCandidates ?? []) {
+                    const current = await readSupplement(supplementDirectory(this.options.userData, captured), candidate.id);
+                    if (stableReceiptJson(current.candidate) !== stableReceiptJson(candidate)) throw new Error('候选来源已变化。');
+                  }
+                  await this.verifyTrialPins(prepared.trialPins ?? []);
+                  this.exactTrialScope(captured);
+                  return materializeSupplement(base, result.project, request.token, mapped);
+                }
                 if (captured.edit.kind === 'expression-tone') {
                   const scope = resolveExpressionTone(base, captured.edit);
                   const images = new Map<string, ImageAsset>();
@@ -627,6 +741,7 @@ export class GenesisVisualService {
                   const scope = resolveGapPatchSource(base, captured.edit);
                   const pins: LocalPropPngPin[] = [];
                   await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+                  if (scope.prior) await readLocalPropPng(request.projectRoot, scope.prior, check => pins.push(check));
                   if (scope.donor) await readLocalPropPng(request.projectRoot, scope.donor.asset, check => pins.push(check));
                   // After all bounded byte reads, ensure neither pathname or
                   // identity changed while the other source was checked.

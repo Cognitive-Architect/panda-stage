@@ -44,6 +44,56 @@ function fixture() {
 }
 
 describe('character gait templates', () => {
+  it('measures each full-stage FLA leg by its verified ink and holds the requested stop', () => {
+    const { project, layer, parts, character } = fixture();
+    const source = project.assets.find(asset => asset.id === IDS.assetChar);
+    if (source?.kind !== 'image' || character.mode !== 'adaptive-parts') throw Error('Missing images');
+    const images = character.parts.map((_, i) => ({
+      ...source, id: randomUUID(), sha256: String(i + 1).repeat(64),
+      relativePath: `assets/leg-${i}.png`, width: 400, height: 800,
+    }));
+    const padded = ProjectSchema.parse({ ...project, assets: [...project.assets, ...images],
+      characters: project.characters.map(row => row.id !== character.id ? row : { ...character,
+        parts: character.parts.map((part, i) => ({ ...part, assetId: images[i]!.id,
+          restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+          imageMapping: { sourceWidth: 400, sourceHeight: 800, crop: { x: 0, y: 0, width: 400, height: 800 }, exportScale: 1 },
+          source: { kind: 'source-instance', sourceId: `part-${i}`, sourcePoseFrame: 0, effectiveFrame: 0,
+            semanticBounds: { x: i < 3 ? 110 : 190, y: [405, 550, 725][i % 3], width: 70,
+              height: [184, 195, 60][i % 3], imageSha256: images[i]!.sha256 } },
+        })),
+      }),
+    });
+    const input = { shotId: IDS.shot, layerId: layer.id, gait: 'walk' as const, startMs: 250, endMs: 1750,
+      steps: 3, firstSide: 'left' as const, direction: -1 as const, distance: 180, parts };
+    const result = planCharacterSteps(padded, input);
+    const steps = result.characters.find(row => row.id === character.id)!.actions!;
+    for (const index of [0, 2]) {
+      const step = steps[index]!;
+      if (!('kind' in step)) throw Error('Expected generated part tracks');
+      const support = step.tracks.filter(track => track.partId === parts.right.foot);
+      const x = support.find(track => track.property === 'transform.offsetX')!.keys;
+      const y = support.find(track => track.property === 'transform.offsetY')!.keys;
+      for (const [frame, key] of x.entries()) {
+        const at = input.startMs + index * 500 + key.timeMs;
+        const pose = evaluateShotAtTime(result.shots[0]!, at, result).layers.find(item => item.id === layer.id)!;
+        expect(Math.abs(pose.x + key.value - (layer.x - (index ? 180 : 0)))).toBeLessThan(0.2);
+        expect(Math.abs(y[frame]!.value)).toBeLessThan(0.1);
+      }
+    }
+    for (const time of [1750, 2500]) {
+      const pose = evaluateShotAtTime(result.shots[0]!, time, result).layers.find(item => item.id === layer.id)!;
+      expect(pose.x).toBeCloseTo(layer.x - 180);
+    }
+    // With two longer steps the initial support foot has to reach farther
+    // behind the hip than a repeating, already moving walk cycle.
+    const longer = planCharacterSteps(padded, { ...input, steps: 2, distance: 230, direction: 1, firstSide: 'right' });
+    expect(evaluateShotAtTime(longer.shots[0]!, 2000, longer).layers.find(item => item.id === layer.id)?.x)
+      .toBeCloseTo(layer.x + 230);
+    const changed = new Set<string>(images.map(image => image.id));
+    const stale = { ...padded, assets: padded.assets.map(asset => changed.has(asset.id) ? { ...asset, sha256: 'a'.repeat(64) } : asset) };
+    expect(() => planCharacterSteps(stale, input)).toThrow('站立姿势');
+  });
+
   it('keeps travel feet planted on native frame keys and emits different walk and run cycles', () => {
     const { project, layer, character, parts } = fixture();
     const input = { shotId: IDS.shot, layerId: layer.id, startMs: 0, endMs: 1000, cycles: 1,

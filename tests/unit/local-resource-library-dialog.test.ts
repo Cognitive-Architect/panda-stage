@@ -21,6 +21,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     companions: [{ relativePath: 'folder/item.png', sourceVersion: 'pic1' }],
     code: '0000ABCD', location: 'nested', stageOwner: '大侠', frame: 30, layer: '演员', scene: '外景', occurrences: 1 };
   let waitForFrame: Promise<void> | undefined;
+  let definitionAvailable = false;
   let detached = false;
   let rejectKeep = false;
   const submitted = vi.fn(async (request: ResourceLibraryNativeRequest) => {
@@ -56,6 +57,10 @@ it('looks up a symbol by board code, previews another frame and places only on e
       skipped: 0, next: null, items: [{ ...item.companions[0], related: [item.relativePath] }] } };
     if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
     if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB', companionDigest: 'a'.repeat(64) } };
+    if (op.kind === 'motion-ranges') return { status: 'fla-symbols', result: { kind: 'motion-ranges', items: [
+      { startFrameIndex: 40, endFrameIndex: 59, turns: [46], keyframes: [40, 50, 55], pathLength: 20,
+        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40, windowEnd: 59 } },
+    ] } };
     if (op.kind === 'rehearse') return { status: 'fla-symbols', result: { kind: 'rehearsal', sequenceId: version,
       fps: 30, canvas: { width: 120, height: 60 }, frames: Array.from({ length: 60 }, (_, frameIndex) => ({
         frameIndex, x: frameIndex, y: 0, width: 60, height: 60, pngBase64: frameIndex === 0 ? 'EEEE' : 'FFFF',
@@ -64,7 +69,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     const name = op.kind === 'inspect' ? op.libraryItemName : item.libraryItemName;
     return { status: 'fla-symbols', result: { kind: 'preview', jobId: entryId, previewId: version,
       code: name === '乙/打坐' ? '0000ABCE' : item.code,
-      pngBase64: 'AAAA', modes: ['snapshot', 'sequence', 'graphic'], target: { sourceLibraryItemName: name,
+      pngBase64: 'AAAA', modes: ['snapshot', 'sequence', 'graphic', ...(definitionAvailable ? ['definition'] : [])], target: { sourceLibraryItemName: name,
         frameCount: 60, selectedFrameIndex: op.kind === 'frame' || op.kind === 'inspect' ? op.frameIndex ?? 0 : 0 } } };
   });
   vi.stubGlobal('pandaStage', { projectResourceImport: { library: submitted } });
@@ -132,6 +137,17 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(timelineTrial.textContent).toContain('00:00.500');
     expect([...timelineTrial.querySelector<HTMLSelectElement>('[aria-label="试摆采用方式"]')!.options].map(row => row.value)).toEqual(['graphic', 'sequence']);
     await act(async () => timelineTrial.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    // A shelf handoff may not include the source's stage occurrence.
+    definitionAvailable = true;
+    item.location = 'unknown';
+    await act(async () => button('乙/背面').click());
+    await dragCandidate(actor);
+    const part = document.querySelector('[role="dialog"][aria-label="替换实例部件"]')!;
+    expect(part.querySelector<HTMLSelectElement>('[aria-label="试摆采用方式"]')?.value).toBe('definition');
+    await act(async () => part.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    definitionAvailable = false;
+    item.location = 'nested';
+    await act(async () => button('乙/背面').click());
     expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     await act(async () => button('展开百宝阁').click());
@@ -404,6 +420,19 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(button('试播逐帧动画')).toBeTruthy();
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
+    const control = (name: string) => trial.querySelector<HTMLButtonElement>('[aria-label="' + name + '"]')!;
+    await act(async () => control('查找部件动作').click());
+    await act(async () => control('手 · 伸手 · 41–60').click());
+    await act(async () => control('选取 51–55').click());
+    await act(async () => control('查找部件动作').click());
+    await act(async () => control('查找部件动作').click());
+    expect(control('手 · 伸手 · 41–60').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => control('选取 56–60').click());
+    await act(async () => button('试播逐帧动画').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 50, endFrameIndex: 59,
+        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40, windowEnd: 59 } } } });
+    await act(async () => button('暂停试播').click());
     await act(async () => { mode.value = 'snapshot'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     submitted.mockRejectedValueOnce(Error('来源已变化，请重新精查。'));

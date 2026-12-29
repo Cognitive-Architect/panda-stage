@@ -17,12 +17,14 @@ import { applyCharacterActionEventSourceMapping, type CharacterActionInstanceAdd
 import { characterActionSourceExtentMs, characterActionSourceFrameIndexForTimeMs, resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { CharacterActionEvent } from '../models/timeline-event';
 import { retargetCharacterBoneChannels } from './UniversalMotionService';
+import { motionChannelOverlaps } from './CharacterPerformanceEvidence';
 
 export type MotionMappingPlacementScope =
   | { kind: 'source-shot' }
   | { kind: 'occurrence'; sequenceId: string; occurrenceId: string };
 
 type MappingInput = {
+  overlapPolicy?: 'prefer-existing' | 'prefer-new' | 'mix';
   placementScope?: MotionMappingPlacementScope;
   sourceCharacterId: string;
   sourceActionId: string;
@@ -88,10 +90,13 @@ export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, ac
   return ids.map(sourcePartId => {
     const name = normalize(sources.find(({ partId }) => partId === sourcePartId)?.displayName);
     const candidates = name ? targets.filter(part => normalize(part.displayName) === name) : [];
-    const candidateId = candidates.length === 1 ? candidates[0]?.partId : undefined;
+    const samePart = source.id === target.id && sources.some(part => part.partId === sourcePartId)
+      && targets.some(part => part.partId === sourcePartId);
+    const candidateId = samePart ? sourcePartId : candidates.length === 1 ? candidates[0]?.partId : undefined;
     const targetPartId = candidateId && !selected.has(candidateId) ? candidateId : undefined;
     if (targetPartId) selected.add(targetPartId);
-    return { sourcePartId, targetPartId, mirror: false, translationScale: 1, pivotOffset: { x: 0, y: 0 },
+    const pivot = samePart ? action.partPivotOffsets?.find(row => row.partId === sourcePartId)?.offset : undefined;
+    return { sourcePartId, targetPartId, mirror: false, translationScale: 1, pivotOffset: pivot ?? { x: 0, y: 0 },
       properties: [...TransformAnimationPropertySchema.options,
         ...new Set(action.tracks.filter(track => track.partId === sourcePartId)
           .map(track => track.property)
@@ -109,7 +114,8 @@ export function suggestCharacterBoneMotionMapping(source: AdaptivePartsCharacter
   const used = new Set<string>();
   return [...new Set(tracks.map(track => track.boneId))].map(sourceBoneId => {
     const slot = sourceSlots.get(sourceBoneId)?.slot;
-    const match = slot && !ambiguousSource.has(slot) && !ambiguousTarget.has(slot) ? targets.get(slot)?.boneId : undefined;
+    const match = source.id === target.id && target.bones?.some(bone => bone.id === sourceBoneId) ? sourceBoneId :
+      slot && !ambiguousSource.has(slot) && !ambiguousTarget.has(slot) ? targets.get(slot)?.boneId : undefined;
     const targetBoneId = match && !used.has(match) ? match : undefined;
     if (targetBoneId) used.add(targetBoneId);
     return { sourceBoneId, targetBoneId, ...(slot ? { semanticRole: slot } : {}), mirror: false,
@@ -137,6 +143,12 @@ export function retargetNativeActionBoneTracks(source: AdaptivePartsCharacter, a
     if (!sourceBone || !targetBone) continue;
     const allowed = authored.filter(track => track.boneId === sourceBone.id && rule.properties.includes(track.property));
     if (!allowed.length) continue;
+    if (source.id === target.id && sourceBone.id === targetBone.id && !rule.mirror &&
+      (rule.translationScaleMode !== 'explicit' || rule.translationScale === 1)) {
+      boneTracks.push(...structuredClone(allowed));
+      missingSourceBoneIds.delete(rule.sourceBoneId);
+      continue;
+    }
     const input = {
       channels: new Map(allowed.map(track => [track.property, track])),
       targetBone,
@@ -249,8 +261,9 @@ function planMappedCharacterMotionNative(project: Project, shotId: string, layer
   const target = project.characters.find(({ id }) => id === targetId);
   const source = project.characters.find(({ id }) => id === input.sourceCharacterId);
   const selectedAction = source?.actions?.find(({ id }) => id === input.sourceActionId);
-  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || source.id === target.id ||
-    !selectedAction || !('kind' in selectedAction) || !shot || !layer || layer.locked) throw new Error('请选择另一分件角色的可用身体动作。');
+  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' ||
+    !selectedAction || !('kind' in selectedAction) || !shot || !layer || layer.locked) throw new Error('请选择分件角色的可用身体动作和未锁定的目标。');
+  const sameActor = source.id === target.id;
   const sourceAction: LayeredCharacterAction = selectedAction;
   let sourceEvent: CharacterActionEvent | undefined;
   if (sourceAction.instanceScope || input.sourceOccurrence) {
@@ -286,7 +299,7 @@ function planMappedCharacterMotionNative(project: Project, shotId: string, layer
       ? { boneRules: savedBoneRules } : {}),
     generatedActionId: previous?.generatedActionId ?? createId() });
   if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
-  if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
+  if (!sameActor && !previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
   const rules = checked.data.rules;
   const targetPartIds = new Set(usableParts(target).map(({ partId }) => partId));
   const sourcePartIds = new Set(usableParts(source).map(({ partId }) => partId));
@@ -333,13 +346,15 @@ function planMappedCharacterMotionNative(project: Project, shotId: string, layer
     const rule = bySource.get(partId);
     if (!rule?.targetPartId || !tracks.some(track => track.partId === rule.targetPartId &&
       (track.property === 'transform.rotationDeg' || track.property === 'transform.scaleX' || track.property === 'transform.scaleY'))) return [];
+    if (sameActor && partId === rule.targetPartId && offset.x === rule.pivotOffset.x && offset.y === rule.pivotOffset.y) return [];
     // Local source coordinates are not a trustworthy target contact point
     // when the artwork or rig proportions differ. Keep the selected target
     // calibration and make this explicit during confirmation.
     return [{ sourcePartId: partId, targetPartId: rule.targetPartId, sourceOffset: offset, targetOffset: rule.pivotOffset }];
   });
   const actions = target.actions ?? [];
-  const reusable = actions.find(action => action.id === previous?.generatedActionId && 'kind' in action);
+  const reusable = sameActor ? (sourceAction.instanceScope ? undefined : sourceAction) :
+    actions.find(action => action.id === previous?.generatedActionId && 'kind' in action);
   const matches = reusable && 'kind' in reusable && JSON.stringify(reusable.tracks) === JSON.stringify(tracks) &&
     JSON.stringify(reusable.boneTracks ?? []) === JSON.stringify(bones.boneTracks) &&
     reusable.headAnchorPartId === headAnchorPartId && JSON.stringify(reusable.partPivotOffsets ?? []) === JSON.stringify(partPivotOffsets);
@@ -356,7 +371,7 @@ function planMappedCharacterMotionNative(project: Project, shotId: string, layer
   const mapping = { ...checked.data, generatedActionId: actionId };
   const next = ProjectSchema.parse({ ...project, characters: project.characters.map(character => character !== target ? character : {
     ...target, actions: matches ? actions : [...actions, mapped],
-    motionMappings: previous ? records.map(entry => entry === previous ? mapping : entry) : [...records, mapping],
+    ...(!sameActor ? { motionMappings: previous ? records.map(entry => entry === previous ? mapping : entry) : [...records, mapping] } : {}),
   }) });
   const durationMs = [...tracks, ...bones.boneTracks].reduce((duration, track) =>
     Math.max(duration, track.keys.at(-1)?.timeMs ?? 0), frameTimeMs(1));
@@ -368,14 +383,23 @@ function planMappedCharacterMotionNative(project: Project, shotId: string, layer
     : Math.min(shot.durationMs, startMs + durationMs);
   if (endMs > shot.durationMs) throw new Error('所选源片段放不进当前镜头，请缩短片段或调整起点。');
   const eventId = createId();
-  const placed = upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, () => eventId);
+  const overlaps = motionChannelOverlaps(target, shot, layer, mapped, startMs, endMs);
+  const overlapPolicy = input.overlapPolicy ?? 'prefer-existing';
+  const priorities = overlaps.map(row => row.priority);
+  const priority = !priorities.length || overlapPolicy === 'mix' ? undefined : overlapPolicy === 'prefer-new'
+    ? Math.max(...priorities) + 1 : Math.min(...priorities) - 1;
+  if (priority !== undefined && Math.abs(priority) > 1000) {
+    throw new Error('重叠属性已到混合优先级边界，请改用混合或调整重叠时段。');
+  }
+  const placed = upsertCharacterActionEvent(next, shotId, layerId,
+    { actionId, startMs, endMs, ...(priority === undefined ? {} : { blend: { priority } }) }, () => eventId);
   const projectWithRange = sourceRange ? applyCharacterActionEventSourceMapping(placed,
     { shotId, layerId, eventId, expectedActionId: actionId },
     { sourceStartMs: sourceRange.startMs, sourceEndMs: sourceRange.endMs }) : placed;
   return { project: projectWithRange, actionId, eventId,
     ...(input.sourceOccurrence ? { sourceOccurrence: input.sourceOccurrence } : {}),
     ...(sourceRange ? { sourceRange } : {}),
-    sourcePivotRecalibrations,
+    sourcePivotRecalibrations, overlaps, overlapPolicy,
     missingSourcePartIds: [...missingSourcePartIds], missingSourceBoneIds: bones.missingSourceBoneIds,
     boneRules, skippedSourceBoneProperties: bones.skippedSourceBoneProperties, boneMappingWarnings: bones.warnings, startMs, endMs };
 }

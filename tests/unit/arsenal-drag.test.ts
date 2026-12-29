@@ -67,6 +67,20 @@ it('keeps actor and timeline destinations distinct and rejects a changed shot be
   expect(audition.mock.calls).toEqual([[part], [timeline]]);
 });
 
+it('never sends a recording into a hand or a visual into the sound lane', () => {
+  const sound = new DataTransfer(), visual = new DataTransfer(), play = vi.fn();
+  const marker = { kind: 'timeline' as const, timeMs: 3000, sound: [{ kind: 'marker' as const, id: crypto.randomUUID() }] };
+  beginTrialDrag(sound, target, play, 'sound');
+  expect(dropTrial(sound, target, point)).toBe(false);
+  expect(dropTrial(sound, target, { kind: 'timeline', timeMs: 3000 })).toBe(false);
+  expect(dropTrial(sound, target, marker)).toBe(true);
+  beginTrialDrag(visual, target, play);
+  expect(dropTrial(visual, target, marker)).toBe(false);
+  const action = { kind: 'timeline' as const, timeMs: 3000, label: '掌柜 · 接碗', layerId: 'actor' };
+  expect(dropTrial(visual, target, action)).toBe(true);
+  expect(play.mock.calls).toEqual([[marker], [action]]);
+});
+
 it('snaps the timeline destination against the real scrolled track and refuses the labels or end boundary', () => {
   const track = { trackLeft: -100, labelWidth: 200, pixelsPerMs: .5, durationMs: 1000, fps: 24 };
   expect(timelineTrialTime({ ...track, clientX: 99 })).toBeNull();

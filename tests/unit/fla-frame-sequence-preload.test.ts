@@ -44,9 +44,11 @@ if (!ProjectSchema.safeParse(migratedProject).success) {
 }
 
 // Importing the preload registers the pandaStage surface.
+import { createWindowAPI } from '../../src/renderer/window-api';
+import type { WindowPort } from '../../src/shared/ipc/window-port';
 await import('../../src/preload/index');
 
-const pandaStage = preloadMocks.exposed.pandaStage as {
+const pandaStage = createWindowAPI(preloadMocks.exposed.pandaStagePort as WindowPort) as unknown as {
   fla: {
     frameSequenceRender: (r: unknown) => Promise<unknown>;
     frameSequenceCancel: (r: unknown) => Promise<unknown>;

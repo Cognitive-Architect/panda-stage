@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { rankAuditions, type CastingPreference } from '../../domain/scene/castingPreference';
 import type { CastingAuditionInput } from '../../domain/models/castingAudition';
 import type { Project, Shot } from '../../domain/models';
 import type { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
@@ -11,20 +12,22 @@ export type CastingAuditionReceipt = {
   requestId: string;
   revision: number;
   input: CastingAuditionInput;
-  audition: { name?: string; characterId: string; unavailable?: string; evidence?: ReturnType<typeof assessCastingAudition> }[];
+  audition: { name?: string; characterId: string; candidateId?: string; styleNote?: string; unavailable?: string; evidence?: ReturnType<typeof assessCastingAudition> }[];
   context: ReturnType<typeof auditionReferenceContext>;
 };
 const roles = { 'table-slam': '拍桌', kneel: '下跪', grip: '握住' } as const;
 const statusLabels = { supported: '此场接触已验证', 'needs-alternative': '需替代', missing: '缺件', 'not-tried': '未试' };
 
-export function CastingAuditionControls({ shot, characters, revision, disabled, submit, receipt }: {
+export function CastingAuditionControls({ shot, characters, revision, disabled, submit, receipt, preview }: {
   shot: Shot; characters: Project['characters']; revision: number; disabled: boolean;
   submit(input: CastingAuditionInput, requestId: string): void;
   receipt?: CastingAuditionReceipt;
+  preview?(candidateId: string): void;
 }) {
   const actorLayers = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character');
   const [actorLayerId, setActorLayerId] = useState(actorLayers[0]?.id ?? '');
   const [preference, setPreference] = useState('');
+  const [order, setOrder] = useState<CastingPreference>('effect');
   const [voice, setVoice] = useState('');
   const [bakedTable, setBakedTable] = useState(false);
   const [requestId, setRequestId] = useState<string>();
@@ -149,8 +152,19 @@ export function CastingAuditionControls({ shot, characters, revision, disabled, 
         {matchedReceipt.context.table.candidates.length > 0 && <p>待试桌子变体：{matchedReceipt.context.table.candidates.map(row => row.name).join('、')}</p>}
         <ul>{matchedReceipt.context.table.options.map(option => <li key={option}>{option}</li>)}</ul>
       </div>}
-      {matchedReceipt.audition.map(row => <details open key={row.characterId}>
-        <summary>{row.name ?? '未找到候选'}</summary>
+      {matchedReceipt.audition.length > 1 && <label>试镜排序 <select aria-label="试镜排序" value={order}
+        onChange={event => setOrder(event.currentTarget.value as CastingPreference)}>
+        <option value="effect">综合效果</option><option value="appearance">外形优先</option>
+        <option value="performance">表演优先</option><option value="effort">少返工</option>
+      </select></label>}
+      {rankAuditions(matchedReceipt.audition, order, matchedReceipt.input.stylePreference, selected.length)
+        .map(({ row, supported, fixes, unknown, fit }) => <div key={row.characterId}>
+        {row.candidateId && preview && <Button variant="secondary" disabled={disabled}
+          onClick={() => preview(row.candidateId!)}>试播 {row.name}</Button>}
+        <details open={matchedReceipt.audition.length === 1}>
+        <summary>{row.name ?? '未找到候选'} · 已核接触 {supported}/{selected.length}
+          {fixes > 0 && ' · 待修 ' + fixes}{unknown > 0 && ' · 未核 ' + unknown}
+          {matchedReceipt.input.stylePreference && (fit.appearanceGaps ? ' · 造型词未全匹配' : ' · 造型词匹配')}</summary>
         {row.unavailable && <p>{row.unavailable}</p>}
         {row.evidence?.map(beat => <div key={beat.kind}>
           <p>{roles[beat.kind]} · 第 {frameIndexForTimeMs(beat.timeMs)} 帧 · {statusLabels[beat.status]}：{beat.reason}</p>
@@ -158,7 +172,7 @@ export function CastingAuditionControls({ shot, characters, revision, disabled, 
             Math.round(beat.layout.bounds.bottom - beat.layout.bounds.top)}；{beat.layout.possibleOccluderLayerIds.length > 0
             ? '有前景对象可能遮挡，请看片。' : '同深度未发现前景边界相交。'}</p>}
         </div>)}
-      </details>)}
+      </details></div>)}
     </>}
   </details>;
 }

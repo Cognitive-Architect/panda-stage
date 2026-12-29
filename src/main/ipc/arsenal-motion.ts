@@ -6,6 +6,8 @@ import type { FlaImportService } from '../services/FlaImportService';
 import { createFlaFrameCache } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import { HashService } from '../services/HashService';
+import { findCoveringSpan } from '../services/fla-timeline-frame-span-resolver';
+import type { FlaResolvedDisplayList, FlaResolvedDisplayNode } from '../services/fla-display-list-resolver';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import type { FlaStaticSnapshotRasterizer } from '../services/fla-static-snapshot-render-session';
 import {
@@ -18,6 +20,27 @@ type Compare = Extract<FlaLibraryOperation, { kind: 'motion-compare' }>;
 type Compared = Extract<FlaLibraryResult, { kind: 'motion-compare' }>;
 type Sample = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Painter = Pick<FlaStaticSnapshotRasterizer, 'rasterize' | 'cancel'> & { isBusy(): boolean };
+
+/** Only unique authored paths identify an attachment across adjacent frames.
+ * Ambiguous or flattened drawings remain available for visual tracking. */
+export function auditionParts(display: FlaResolvedDisplayList): NonNullable<Sample['parts']> {
+  type Part = NonNullable<Sample['parts']>[number];
+  const found = new Map<string, Part | null>();
+  function collect(nodes: readonly FlaResolvedDisplayNode[], parents: string[]) {
+    for (const node of nodes) {
+      if (node.kind === 'group' && (node.opaque || node.opacity === 0 || node.scale9Grid)) continue;
+      const name = node.kind === 'group' ? node.symbolLibraryItemName : node.kind === 'bitmap' ? node.libraryItemName : undefined;
+      const path = name ? [...parents, name] : parents;
+      const key = JSON.stringify(path);
+      if ((name || node.kind === 'shape' && parents.length === 1 && nodes.length === 1 && /手|腕|眼|腿|脚|袖|骨|hand|eye|foot|bone/iu.test(parents[0]!)) &&
+          key.length <= 500 && (found.size < 64 || found.has(key)))
+        found.set(key, found.has(key) ? null : { path: key, matrix: node.worldTransform });
+      if (node.kind === 'group') collect(node.children, path);
+    }
+  }
+  for (const layer of display.layers) collect(layer.children, [layer.name]);
+  return [...found.values()].filter(part => part !== null);
+}
 
 async function prepare(path: string, version: string, signal: AbortSignal) {
   const { bytes, basename, sha256 } = await readFlaSourceBytes(path, signal, version);
@@ -101,16 +124,18 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
       const { target } = matches[0]!.descriptor;
       const frameIndex = Math.round((target.frameCount - 1) * position);
       const frame = { ...target, selectedFrameIndex: frameIndex };
+      let parts: Sample['parts'];
+      const observeDisplayList = (display: FlaResolvedDisplayList) => { parts = auditionParts(display); };
       let needsBitmap = false;
       let result = await prepared.run(() => buildSvgForRenderTarget(bytes, frame, prepared.media ?? (() => {
         needsBitmap = true;
         return { ok: false, reason: 'missing' };
-      }), source));
+      }), source, { observeDisplayList }));
       if (needsBitmap && loadMedia && !signal.aborted && authorized()) {
         const media = await loadMedia(bytes, prepared.basename, signal);
         if (signal.aborted || !media.length || !authorized()) return null;
         prepared.media = createFlaStaticSnapshotBitmapMediaLookup(media);
-        result = await prepared.run(() => buildSvgForRenderTarget(bytes, frame, prepared.media, source));
+        result = await prepared.run(() => buildSvgForRenderTarget(bytes, frame, prepared.media, source, { observeDisplayList }));
       }
       if (!result.ok || signal.aborted || painter.isBusy() || result.staticTexts?.length || !authorized()) return null;
       // Only change the outer viewport of the trusted, Main-generated SVG.
@@ -133,7 +158,17 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
               splitSelectedSourceVersion(final.selectedVersion).digest !== expectedDigest || !authorized()) return null;
         }
         const fps = source.sourceFrameRate;
+        const timeline = target.kind === 'graphic-symbol'
+          ? source.graphicSymbols.find(row => row.sourceLibraryItemName === target.sourceLibraryItemName)
+          : source.sceneTimelines.find(row => row.index === target.sourceTimelineIndex);
+        const spans = timeline?.frameSpanIndex?.layers.filter(layer => layer.visible)
+          .map(layer => findCoveringSpan(layer.spans, frameIndex)).filter(span => span !== null);
+        // A direct held span can still contain a nested animation. The player
+        // labels a hold only if successive source poses also actually match.
+        const held = spans?.length && spans.every(span => span.index < frameIndex && span.tweenType === 'none');
         return remember(key, { kind: 'motion', frameIndex, frameCount: target.frameCount,
+          sourceRect: result.composition.framing.viewBox, ...(held && { heldSpan: true as const }),
+          ...(parts?.length && { parts }),
           ...(fps && Number.isFinite(fps) && fps > 0 && { fps }),
           originalSize: { width: result.width, height: result.height }, pngBase64: Buffer.from(image.pngBytes).toString('base64') });
       } finally { signal.removeEventListener('abort', cancel); }

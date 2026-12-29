@@ -1,4 +1,8 @@
-import { EditorialOccurrenceSchema } from './editorialSequence';
+import { EditorialMarkerSchema, EditorialOccurrenceSchema } from './editorialSequence';
+import { EditorialSubtitleSchema } from './editorialPresentation';
+import { LayerContactPointSchema } from './layerContactMark';
+import { AnimationTrackSchema } from './animationCore';
+import { DisclosureSchema, EditorialRevealSchema, StoryFunctionSchema, StoryKnowledgeStateSchema } from './editorialReveal';
 import { z } from 'zod';
 
 const key = z.string().trim().min(1).max(120);
@@ -28,11 +32,16 @@ const claim = z.strictObject({
   .refine(row => !row.story || row.kind !== 'testimony' || !!row.story.speakerId,
     'A time-linked testimony needs an explicit speaker identity.');
 const beat = z.number().int().nonnegative().max(86_400_000);
+const knowledge = z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key,
+  state: StoryKnowledgeStateSchema.optional(), inference: z.literal(true).optional(),
+})).max(16);
 const clue = z.strictObject({
   key, text: note, claimKeys: z.array(key).min(1).max(12),
   occurred: ordinal, sourceReveal: ordinal, adaptationRevealMs: beat,
-  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  dependsOn: z.array(key).max(15).refine(unique).optional(),
+  knowledge,
   cues: z.array(z.strictObject({ channel: MuseChannelSchema, atMs: beat, reference: note,
+    storyFunction: StoryFunctionSchema.optional(), disclosure: DisclosureSchema.optional(),
     disposition: z.enum(['check', 'intentional-early']) })).max(24),
 }).refine(row => row.occurred <= row.sourceReveal, 'Source reveal precedes the event.');
 export const MuseAdaptationModeSchema = z.enum(['faithful', 'compressed', 'free']);
@@ -62,6 +71,8 @@ export const MuseRecordedAdaptationSchema = z.strictObject({
   if (row.claims.some(item => !item.sourceKeys.every(id => sourceIds.has(id)))) invalid('Claim references a missing excerpt.');
   if (row.clues.some(item => !item.claimKeys.every(id => claimIds.has(id)) || item.sourceReveal > row.readThrough.end))
     invalid('Clue references missing or unread source evidence.');
+  if (row.clues.some(item => item.dependsOn?.some(id => id === item.key || !clueIds.has(id))))
+    invalid('Clue dependencies must reference another recorded clue.');
   if (!unique(row.links.filter(item => !item.actionOutcome).map(item => item.block + '/' + (item.dialogueOrdinal ?? '') + '/' + item.action)))
     invalid('Duplicate adaptation links.');
   if (row.links.some(item => item.actionOutcome && item.dialogueOrdinal !== undefined) ||
@@ -111,7 +122,7 @@ export const MuseCausalBindingReceiptSchema = z.strictObject({
   request: MuseCausalBindingRequestSchema, proof: z.hash('sha256'),
   channel: MuseChannelSchema, atMs: beat,
   sourceKeys: z.array(key).max(24), sourceOccurred: ordinal, sourceReveal: ordinal,
-  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  knowledge,
   disposition: z.enum(['check','intentional-early']),
   pictureAsset: z.strictObject({ assetId: z.uuid(), sha256: z.hash('sha256') }).optional(),
 });
@@ -119,18 +130,64 @@ export type MuseCausalBindingRequest = z.infer<typeof MuseCausalBindingRequestSc
 export type MuseCausalBindingReceipt = z.infer<typeof MuseCausalBindingReceiptSchema>;
 
 
+const middleDecision = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('move'), bindingOperationId: z.uuid(), target: MuseCausalBindingSchema, atMs: beat }),
+  z.strictObject({ kind: z.literal('omit'), bindingOperationId: z.uuid(), reason: note }),
+]);
+const middleChoice = z.strictObject({
+  reason: note, emotion: note,
+  trimPerformance: z.literal(true).optional(),
+  decisions: z.array(middleDecision).max(64).refine(rows => unique(rows.map(item => item.bindingOperationId))),
+});
+const roleChoice = z.strictObject({
+  characterId: z.uuid(), explanation: note,
+  scenes: z.array(z.strictObject({
+    occurrenceId: z.uuid(), layerId: z.uuid(), actorId: z.uuid(),
+    takeId: z.uuid(), originalTakeId: z.uuid(), speakerLayerId: z.uuid().optional(),
+    motivation: note, relationship: note, dialogueIds: z.array(z.uuid()).max(256).refine(unique),
+    heldLayerIds: z.array(z.uuid()).max(128).refine(unique),
+    knowledge: z.array(z.strictObject({ clueKey: key, confirmationId: z.uuid().optional(),
+      state: StoryKnowledgeStateSchema, atMs: beat, opportunity: note })).max(16),
+  })).min(1).max(64).refine(rows => unique(rows.map(row => row.occurrenceId))),
+});
+export type MuseRoleChoice = z.infer<typeof roleChoice>;
+const roleReceipt = z.strictObject({
+  priorBindings: z.array(MuseCausalBindingReceiptSchema).max(64),
+  priorOccurrences: z.array(EditorialOccurrenceSchema).min(1).max(64),
+  createdSets: z.array(z.uuid()).max(64), firstDifferenceMs: beat,
+});
+export type MuseRoleReceipt = z.infer<typeof roleReceipt>;
 export const MuseCausalShortenSchema = z.strictObject({
   sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
   sourceOutMs: beat.optional(), removeOccurrence: z.literal(true).optional(),
+  middle: middleChoice.optional(),
+  merge: roleChoice.optional(),
   migration: z.strictObject({bindingOperationId:z.uuid(),target:MuseCausalBindingSchema,atMs:beat}).optional(),
-}).refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration, 'Choose either exact duplicate-tail removal or shortening.');
+}).refine(row => !row.middle || !row.migration)
+  .refine(row => row.merge ? !row.middle && !row.migration && !row.removeOccurrence && row.sourceOutMs === undefined &&
+    row.review.operation === 'merge-role' : row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration,
+  'Choose one edit to compare.');
 export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
+const middleReceipt = z.strictObject({
+  index: z.int().positive(), firstDifferenceMs: beat, durationMs: beat,
+  priorBindings: z.array(MuseCausalBindingReceiptSchema).max(64),
+  bindingOrder: z.array(z.uuid()).max(64).refine(unique),
+  priorMarkers: z.array(EditorialMarkerSchema).max(512).optional(),
+  priorReveals: z.array(EditorialRevealSchema).max(48).optional(),
+  priorSubtitles: z.array(EditorialSubtitleSchema).max(4096).optional(),
+  clocks: z.array(z.strictObject({ clueKey: key, revealMs: beat,
+    knowledgeMs: z.array(beat).max(16), cueMs: z.array(beat.nullable()).max(24) })).max(16),
+});
+export type MuseMiddleReceipt = z.infer<typeof middleReceipt>;
 export const MuseCausalCutReceiptSchema = z.strictObject({
   request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
+  middle: middleReceipt.optional(),
+  merge: roleReceipt.optional(),
   removedOccurrence: EditorialOccurrenceSchema.optional(),
   bindingMigration: z.strictObject({before:MuseCausalBindingReceiptSchema,after:MuseCausalBindingReceiptSchema}).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
-}).refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
+}).refine(row => !!row.request.middle === !!row.middle && !!row.request.merge === !!row.merge)
+  .refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
   row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.').refine(row=>Boolean(row.bindingMigration)===Boolean(row.request.migration),
 'Migration must retain both exact author binding versions.').refine(row=>{
   const migration=row.request.migration, pair=row.bindingMigration;
@@ -153,16 +210,40 @@ export const MusePropRevisionReviewSchema = z.strictObject({
   occurrenceId: z.uuid(), targetId: z.uuid(), sourceAssetId: z.uuid(), replacementAssetId: z.uuid(),
 });
 export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
-export const MusePropRevisionRequestSchema = z.strictObject({
-  sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema,
+const propPerformance = z.strictObject({
+  bindingOperationId: z.uuid(), reason: note,
+  keepGripEdits: z.literal(true).optional(),
+  grip: z.strictObject({ markId: z.uuid(), point: LayerContactPointSchema, material: key,
+    motion: z.strictObject({ action: z.enum(['fold', 'unfold', 'roll']), startFrame: z.int().nonnegative(),
+      endFrame: z.int().positive() }).refine(row => row.startFrame < row.endFrame).optional() }).optional(),
 });
+const group = z.array(propPerformance).min(1).max(64).refine(rows => unique(rows.map(row => row.bindingOperationId)));
+const propPose = z.strictObject({
+  x: z.number().finite(), y: z.number().finite(), point: LayerContactPointSchema.optional(),
+  tracks: z.array(AnimationTrackSchema).max(3).optional(),
+});
+const propMember = z.strictObject({
+  occurrenceId: z.uuid(), shotId: z.uuid(), targetId: z.uuid(), takeId: z.uuid().nullable(),
+  before: propPose, after: propPose, priorBinding: MuseCausalBindingReceiptSchema,
+  layerDigest: z.hash('sha256'),
+});
+export type MusePropMember = z.infer<typeof propMember>;
+export const MusePropRevisionRequestSchema = z.strictObject({
+  sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema, group: group.optional(),
+  reviewOnly: z.enum(['retain', 'candidate']).optional(),
+}).refine(row => !row.reviewOnly || !!row.group);
 export type MusePropRevisionRequest = z.infer<typeof MusePropRevisionRequestSchema>;
 export const MusePropRevisionReceiptSchema = z.strictObject({
   request: MusePropRevisionRequestSchema, projectId: z.uuid(), shotId: z.uuid(),
   sourceSha256: z.hash('sha256'), replacementSha256: z.hash('sha256'),
   sourceKeys: z.array(key).max(24).optional(),
+  members: z.array(propMember).min(1).max(64).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
-});
+}).refine(row => row.members?.length === row.request.group?.length &&
+  (!row.members || row.members.every((item,i) => item.priorBinding.request.operationId === row.request.group?.[i]?.bindingOperationId &&
+    item.priorBinding.request.binding.occurrenceId === item.occurrenceId && item.priorBinding.request.binding.targetId === item.targetId &&
+    item.priorBinding.request.binding.shotId === item.shotId && item.priorBinding.request.binding.takeId === item.takeId)));
+export type MusePropRevisionReceipt = z.infer<typeof MusePropRevisionReceiptSchema>;
 
 
 export const MuseAdaptationReportQuerySchema = z.strictObject({

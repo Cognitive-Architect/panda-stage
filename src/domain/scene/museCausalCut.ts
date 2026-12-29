@@ -7,6 +7,8 @@ import { readShotTake } from '../services/RehearsalChanges';
 import type { Shot } from '../models/shot';
 import { saveEditorialSequence } from '../services/EditorialSequenceService';
 import { previewMuseCausalReview } from './museAdaptation';
+import { editMuseMiddle, restoreMuseMiddle } from './museMiddleCut';
+import { editMuseRoles, restoreMuseRoles } from './museRoleMerge';
 import { stableReceiptJson } from './stable-receipt-json';
 
 const digest = (value: unknown) => bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson(value))));
@@ -63,9 +65,31 @@ function identity(project: Project, request: MuseCausalShorten) {
   return digest([project.id, source.adaptation, source.adaptationBindings, source.shots, sequence,
     project.assets, project.characters, project.animations, project.shots, project.shotTakes,
     project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id).map(row => ({ ...row, causalBindings: undefined })),
-    ...(request.migration?[source.causalBindings?.find(row=>row.request.operationId===request.migration!.bindingOperationId)]:[])]);
+    ...(request.migration?[source.causalBindings?.find(row=>row.request.operationId===request.migration!.bindingOperationId)]:[]),
+    ...(request.middle || request.merge ? [request, source.causalBindings, source.originalPictureAssets] : [])]);
 }
 export function planMuseCausalShorten(project: Project, request: MuseCausalShorten) {
+  if (request.merge) {
+    const { next, merge } = editMuseRoles(project, request);
+    const receipt = MuseCausalCutReceiptSchema.parse({ request, projectId: project.id, merge,
+      priorOutMs: merge.priorOccurrences[0]!.sourceOutMs, beforeDigest: identity(project, request), afterDigest: identity(next, request) });
+    return { receipt, project: ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(row =>
+      row.id === request.sourceId ? { ...row, causalCuts: [...(row.causalCuts ?? []), receipt] } : row) }) };
+  }
+  if (request.middle) {
+    assertNoSavedDependants(project, request.review.sequenceId);
+    const { next, middle, occurrence } = editMuseMiddle(project, request);
+    const receipt = MuseCausalCutReceiptSchema.parse({ request, projectId: project.id, priorOutMs: occurrence.sourceOutMs,
+      ...(request.removeOccurrence && { removedOccurrence: occurrence }), middle,
+      beforeDigest: identity(project, request), afterDigest: identity(next, request) });
+    const candidate = ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(row => row.id === request.sourceId
+      ? { ...row, causalCuts: [...(row.causalCuts ?? []), receipt] } : row) });
+    const final = previewMuseCausalReview(candidate, candidate.genesisScriptSources!.find(row => row.id === request.sourceId)!,
+      { ...request.review, affectedOccurrenceIds: [editorialSequence(candidate, request.review.sequenceId)!.occurrences[middle.index]!.id], bindings: [] });
+    if (final.unresolved.length || final.rows.some(row => row.status !== 'located'))
+      throw Error('剪后仍有未核线索，保留原版。');
+    return { project: candidate, receipt };
+  }
   const { source, adaptation, sequence, occurrence, shot } = basis(project, request);
   assertNoSavedDependants(project, sequence.id);
   if (source.causalCuts?.some(row => row.request.operationId === request.operationId)) throw Error('操作编号已使用。');
@@ -205,8 +229,10 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
   if (!source || !receipt || receipt.projectId !== project.id || receipt.afterDigest !== identity(project, receipt.request))
     throw Error('原采纳记录已变化，保留手修。');
   const sequence = editorialSequence(project, receipt.request.review.sequenceId)!;
-  assertNoSavedDependants(project, sequence.id);
-  let next = receipt.removedOccurrence ? saveEditorialSequence(project, { ...sequence,
+  if (!receipt.merge) assertNoSavedDependants(project, sequence.id);
+  let next = receipt.merge ? restoreMuseRoles(project, source, receipt) :
+    receipt.middle ? restoreMuseMiddle(project, source, receipt) :
+    receipt.removedOccurrence ? saveEditorialSequence(project, { ...sequence,
     occurrences: [...sequence.occurrences, receipt.removedOccurrence] }) :
     saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row =>
       row.id === receipt.request.review.affectedOccurrenceIds[0] ? { ...row, sourceOutMs: receipt.priorOutMs } : row) });
@@ -237,6 +263,8 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
       sequenceId: sequence.id, affectedOccurrenceIds: [sequence.occurrences[0]!.id], operation:'delete-scene', bindings:[] });
     for (const binding of before.rows) {
       if (!binding.confirmationId || binding.status !== 'located'||
+          receipt.middle?.priorBindings.some(row => row.request.operationId === binding.confirmationId) ||
+          receipt.merge?.priorBindings.some(row => row.request.operationId === binding.confirmationId) ||
           binding.confirmationId===receipt.bindingMigration?.after.request.operationId) continue;
       const restored = after.rows.find(row => row.confirmationId === binding.confirmationId);
       if (!restored || restored.status !== 'located' || restored.proof !== binding.proof)
@@ -267,7 +295,7 @@ export function museCausalCutPicturePins(before: Project, after: Project, reques
       const report = previewMuseCausalReview(project, source, {
         ...request.review, sourceVersion: owner ? request.review.sourceVersion : source.adaptation.version,
         affectedOccurrenceIds,
-        bindings: owner ? request.review.bindings.filter(row => occurrences.has(row.occurrenceId)) : [],
+        bindings: owner && !request.middle && !request.merge ? request.review.bindings.filter(row => occurrences.has(row.occurrenceId)) : [],
       });
       if (owner && report.unresolved.some(row => row.channel === 'picture'))
         throw Error('原著图片线索尚未核实。');

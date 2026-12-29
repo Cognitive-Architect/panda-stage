@@ -1,6 +1,9 @@
+import { SupplementCandidateSchema, SupplementTryEditSchema, SupplementReviewEditSchema, SupplementReviewSchema } from './part-supplement-api';
 import { CompositionCropSchema } from '../domain/models/compositionCrop';
+import { GapBorrowRoute, GapFinishSchema, GapFollowSchema, GapIntervalSchema } from '../domain/models/asset';
 import { SourceVersionSchema } from '../domain/models/localProp';
 import { z } from 'zod';
+import { SupplementOrderCommand, SupplementOrders } from './supplement-order-api';
 import { GENESIS_BACKGROUNDS, GENESIS_PROPS } from '../domain/scene/genesisSceneNeeds';
 import { ProjectSchema } from '../domain/models/project';
 import { AssetImportProjectRequestSchema } from './asset-import-api';
@@ -16,6 +19,8 @@ const ExternalBounds = z.strictObject({ allowedCrop: CompositionCropSchema, curr
   maxCostMinor: z.int().nonnegative().max(1_000_000_000), maxAttempts: z.int().min(1).max(32) });
 const Scope = { shotId: z.uuid() };
 export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
+  SupplementReviewEditSchema, SupplementTryEditSchema,
+  z.strictObject({ kind: z.literal('supplement-withdraw'), shotId: z.uuid(), placementId: z.uuid(), sourceIndex: z.int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal('expression-tone'), ...Scope, layerId: z.uuid(), color: Color,
     expressionIds: z.array(z.uuid()).min(1).optional(), alsoCharacterIds: z.array(z.uuid()).optional() }),
   z.strictObject({ kind: z.literal('skin-recolor'), ...Scope, layerId: z.uuid(),
@@ -48,7 +53,12 @@ export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
     ]),
   }),
   z.strictObject({ kind: z.literal('gap-patch'), ...Scope, layerId: z.uuid(), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema,
+    replace: z.strictObject({ layerId: z.uuid(), assetSha256: z.hash('sha256') }).optional(),
+    finish: GapFinishSchema.optional(), interval: GapIntervalSchema.optional(), follow: GapFollowSchema.optional(),
     fill: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('nearby'), sourceX: z.int().nonnegative(), sourceY: z.int().nonnegative() }),
+      z.strictObject({ kind: z.literal('borrowed'), route: GapBorrowRoute, shotId: z.uuid(), takeId: z.uuid().optional(),
+        layerId: z.uuid(), sourceSha256: z.hash('sha256'), sourceX: z.int().nonnegative(), sourceY: z.int().nonnegative() }),
       z.strictObject({ kind: z.literal('registered-hidden'), layerId: z.uuid(), sourceSha256: z.hash('sha256') }),
       z.strictObject({ kind: z.literal('registered-frame'), layerId: z.uuid(), animationId: z.uuid(),
         animationSha256: z.hash('sha256'), sourceFrameIndex: z.int().nonnegative(), sourceSha256: z.hash('sha256') }),
@@ -81,9 +91,10 @@ export const GenesisVisualPlanRequestSchema = Session.extend({ edit: GenesisVisu
 export const GenesisVisualCommitRequestSchema = Session.extend({ token: z.uuid(), checkOnly: z.boolean().optional() }).strict();
 export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failure.extend({ localTrialBudget: LocalTrialBudget.optional(), localTrialVersionConflict: z.literal(true).optional() }), z.strictObject({
   ok: z.literal(true), localTrialBudget: LocalTrialBudget.optional(), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, skinId: z.uuid().optional(), note: z.string().optional(), externalReview: PropExternalReviewSchema.optional(),
+  supplementReview: SupplementReviewSchema.optional(), supplementCandidates: z.array(SupplementCandidateSchema).optional(),
 })]);
 export const GenesisVisualCommitResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
-  ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(),
+  ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(), removed: z.literal(true).optional(),
   savedRevision: z.number().int().nonnegative(), project: ProjectSchema,
 })]);
 export type GenesisVisualArt = z.infer<typeof GenesisVisualArtSchema>;
@@ -92,3 +103,17 @@ export type GenesisVisualPlanRequest = z.infer<typeof GenesisVisualPlanRequestSc
 export type GenesisVisualPlanResponse = z.infer<typeof GenesisVisualPlanResponseSchema>;
 export type GenesisVisualCommitRequest = z.infer<typeof GenesisVisualCommitRequestSchema>;
 export type GenesisVisualCommitResponse = z.infer<typeof GenesisVisualCommitResponseSchema>;
+
+export const SupplementShelfRequestSchema = Session.extend({
+  shotId: z.uuid(), action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('list') }),
+    z.strictObject({ kind: z.literal('order'), command: SupplementOrderCommand }),
+    z.strictObject({ kind: z.literal('inspect'), id: z.uuid() }),
+    z.strictObject({ kind: z.literal('remove'), id: z.uuid(), sha256: z.hash('sha256') }),
+  ]),
+}).strict();
+export const SupplementShelfResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
+  ok: z.literal(true), candidates: z.array(SupplementCandidateSchema), orders: SupplementOrders.optional(), png: z.string().optional(), skipped: z.int().optional(),
+})]);
+export type SupplementShelfRequest = z.infer<typeof SupplementShelfRequestSchema>;
+export type SupplementShelfResponse = z.infer<typeof SupplementShelfResponseSchema>;

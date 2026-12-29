@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
+import { ShotMixReceiptSchema } from './shotMix';
+import { EnvironmentReceiptSchema } from './environmentTake';
 
 export const RehearsalSelectorSchema = z.union([z.strictObject({ field: z.string().min(1).max(100)
   .refine(field => !['__proto__', 'constructor', 'prototype'].includes(field)) }),
@@ -18,7 +20,8 @@ const Override = z.strictObject({
 export const ShotTakeSetSchema = z.strictObject({
   shotId: IdSchema,
   activeId: IdSchema,
-  takes: z.array(z.strictObject({ id: IdSchema, name: NameSchema, overrides: z.array(Override) })).min(1),
+  takes: z.array(z.strictObject({ id: IdSchema, name: NameSchema, overrides: z.array(Override),
+    mix: ShotMixReceiptSchema.optional(), environment: EnvironmentReceiptSchema.optional() })).min(1),
 }).refine(({ activeId, takes }) =>
   takes.some(item => item.id === activeId && !item.overrides.length) &&
   new Set(takes.map(item => item.id)).size === takes.length &&

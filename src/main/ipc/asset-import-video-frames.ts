@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { VideoExtractSource } from '../../domain/models/asset';
@@ -10,6 +10,8 @@ import { safeUtf16Slice } from '../../shared/asset-name';
 import type { AssetImportCompletion } from '../services/AssetImportService';
 import { declaredMimeTypeForAssetPath, type AssetImportCandidate, type ReferenceMediaRange } from '../../shared/asset-import-api';
 import { FLA_FRAME_SEQUENCE_LIMITS } from '../../shared/fla-frame-sequence-api';
+import { readVideoPicture } from '../../shared/video-picture';
+import { decodeRgbaPng, encodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { VideoAudioImport, VideoFramesImport } from '../../shared/library-image-sequence-api';
 import { animatedImageKind, readGifPlayCount, type AnimatedImageKind } from '../services/animated-image-header';
 import { videoFrameIntervals } from '../services/fla-native-video-probe';
@@ -64,7 +66,7 @@ export async function withVideoFrames<T>(
   input: { file: string; expectedSourceVersion?: string; referenceRange?: ReferenceMediaRange;
     extract: Extract; openInstanceId: number },
   commit: (sequence: ReturnType<typeof prepareFrameSequence>) => Promise<T>,
-) {
+): Promise<T> {
   const source = await realpath(input.file);
   const version = input.expectedSourceVersion ?? selectedSourceVersion(await lstat(source, { bigint: true }));
   const changed = () => Error('选中的视频已变化，请重新预览后再导入。');
@@ -121,7 +123,11 @@ export async function withVideoFrames<T>(
       const time = Math.round(mediaRange.startMs + startMs);
       const label = still ? time / 1000 + ' 秒' : time + ' ms · ' + (index + 1);
       const sourcePath = path.join(outputDirectory, stem + ' · ' + label + '.png');
-      await rename(framePaths[index]!, sourcePath);
+      if (input.extract.picture) {
+        const original = decodeRgbaPng(await readFile(framePaths[index]!));
+        const pixels = readVideoPicture(original, input.extract.picture);
+        await writeFile(sourcePath, encodeRgbaPng(pixels), { flag: 'wx' });
+      } else await rename(framePaths[index]!, sourcePath);
       const metadata = selectedSourceVersion(await lstat(sourcePath, { bigint: true }));
       const { hex } = await hashes.hashFile(sourcePath);
       imageHashes.add(hex);
@@ -133,10 +139,30 @@ export async function withVideoFrames<T>(
       return await commit({ candidates,
         completion: extractCompletion(input.openInstanceId, source, input.extract, imageHashes) });
     }
-    return await commit(prepareFrameSequence(candidates, imageHashes, input.openInstanceId, {
+    const sequence = prepareFrameSequence(candidates, imageHashes, input.openInstanceId, {
       ...input.extract, kind: 'video', prefix: title(mediaRange), basename, sha256, mediaRange, playCount,
       frames: frames.map(({ startMs, durationMs }) => ({ startMs, durationMs })),
-    }));
+    });
+    if (!input.extract.withAudio) return await commit(sequence);
+    // Reuse the exact audio extraction and its late-start handling. Prepare
+    // both temporary sets before the single project save / undo entry.
+    const place = input.extract.placement;
+    return await withVideoFrames<T>(video, { ...input,
+      expectedSourceVersion: withSelectedSourceDigest(splitSelectedSourceVersion(version).metadata, sha256),
+      extract: { mode: 'audio', placement: place && { shotId: place.shotId, startTimeMs: place.startTimeMs } },
+    }, async sound => {
+      const source = sound.completion.videoExtract?.source;
+      if (source?.startMs !== mediaRange.startMs || source.endMs !== mediaRange.endMs || source.sourceSha256 !== sha256)
+        throw changed();
+      return commit({ candidates: [...sequence.candidates, ...sound.candidates], completion: {
+        ...sequence.completion, videoExtract: sound.completion.videoExtract,
+        imageHashes: new Set([...imageHashes, ...sound.completion.imageHashes]),
+        async apply(project, results) {
+          const next = await sequence.completion.apply(project, results.slice(0, candidates.length));
+          return sound.completion.apply(next, results.slice(candidates.length));
+        },
+      } });
+    });
   } finally {
     // A delayed temporary-file lock must not report a committed Project as failed.
     await rm(outputDirectory, { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);

@@ -18,6 +18,27 @@ vi.mock('electron', () => ({
   },
 }));
 
+it('rejects a malformed nested project before consuming a destination selection', async () => {
+  const id = 5;
+  const service = new ExportPreparationService({ getCurrentProjectSnapshot: () => null });
+  const prepare = vi.spyOn(service, 'prepare');
+  const remove = registerExportPreparationIpcHandlers({
+    service, getMainWindow: () => ({ isDestroyed: () => false, webContents: { id } }) as unknown as BrowserWindow,
+    selectOutputPath: async () => null,
+  });
+  try {
+    const invoke = handlers.get(IPC_CHANNELS.EXPORT_PREPARATION_START)!;
+    const event = { sender: { id } } as IpcMainInvokeEvent;
+    await expect(invoke(event, {
+      selectionId: '00000000-0000-4000-8000-000000000001',
+      attemptId: '00000000-0000-4000-8000-000000000002',
+      projectRoot: 'C:/demo.pandastage', projectId: migrateProject(example as never).id,
+      openInstanceId: 7, revision: 3, dirty: false, cameraMode: 'static', project: {},
+    })).rejects.toThrow();
+    expect(prepare).not.toHaveBeenCalled();
+  } finally { remove(); await service.dispose(); }
+});
+
 it('waits for queue recovery and rejects a window replaced before recovery finished', async () => {
   let finish!: () => void;
   const queueReady = new Promise<void>(resolve => { finish = resolve; });

@@ -1,4 +1,5 @@
 import type { CompositionClockDirection } from './composition-source-time';
+import { findShotById } from './selectors/projectCollectionIndex';
 import { sampleLayerProceduralController, sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
 import { prepareLayerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
@@ -182,6 +183,8 @@ export interface EvaluatedLayer {
     /** Present for overlaps or partial-weight playback; each source keeps its own clock. */
     mix?: readonly CharacterActionMixSegment[];
     channelMix?: readonly CharacterActionChannelMix[];
+    /** Pre-constraint authored values, only when observing the mix. */
+    observedPose?: readonly EvaluatedAnimationValue[];
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
@@ -226,7 +229,11 @@ export interface EvaluatedHeadGroupTransform {
   rotationDeg: number;
 }
 
+// Editorial takes keep the same Shot and Layer IDs. Keep the selected source
+// through transient frame projections without adding a Shot to JSON payloads.
+export const evaluatedTakeSource = Symbol('evaluatedTakeSource');
 export interface EvaluatedShot {
+  readonly [evaluatedTakeSource]?: Shot;
   shotId: string;
   timeMs: number;
   backgroundLayerId: string | null;
@@ -1298,6 +1305,7 @@ function evaluatePreparedShot(
     let actionMixedBoneValues: EvaluatedAnimationValue[] | undefined;
     let actionMixedPartValues: EvaluatedAnimationValue[] | undefined;
     let channelMix: readonly CharacterActionChannelMix[] | undefined;
+    let observedPose: readonly EvaluatedAnimationValue[] | undefined;
     let mixedPartActions: ReadonlyMap<string, LayeredCharacterAction> | undefined;
     let mixedHeadAnchorPartId: string | null | undefined;
     const activeLayeredSegments: CharacterActionMixSegment[] = [];
@@ -1360,7 +1368,10 @@ function evaluatePreparedShot(
           baseValues: animationValues ?? [],
           observe: options?.observeActionMix || needsPartAnchors,
         });
-        if (options?.observeActionMix) channelMix = mixed.channelMix;
+        if (options?.observeActionMix) {
+          channelMix = mixed.channelMix;
+          observedPose = mixed.values;
+        }
         if (needsPartAnchors) {
           const segments = new Map(activeLayeredSegments.map(segment => [segment.eventId, segment]));
           const drivers = new Map<string, CharacterActionMixSegment>();
@@ -1493,7 +1504,7 @@ function evaluatePreparedShot(
       ...(primaryLayeredAction ? {
         layeredCharacterAction: {
           ...primaryLayeredAction,
-          ...(channelMix ? { channelMix } : {}),
+          ...(channelMix ? { channelMix, observedPose } : {}),
           ...(mixedPartActions ? { mixedPartActions, mixedHeadAnchorPartId } : {}),
           ...(actionMixedPartValues ? { mixedPartValues: actionMixedPartValues } : {}),
           ...(options?.observeActionMix || activeLayeredSegments.length > 1 || activeLayeredSegments.some(segment => segment.weight < 1)
@@ -1626,6 +1637,8 @@ function evaluatePreparedShot(
   // the retained pose solve so edits/seeks do not invalidate unrelated poses.
   const adjustmentsFor = prepareLayerAdjustmentPasses(shot, timeMs);
   return {
+    ...(project.activeEditorialSequenceId && project.shotTakes?.length &&
+      findShotById(project.shots, shot.id) !== shot && { [evaluatedTakeSource]: shot }),
     shotId: shot.id,
     timeMs,
     backgroundLayerId: shot.backgroundLayerId,

@@ -361,11 +361,13 @@ export function characterActionSourceKeyFrameTimes(
   action: LayeredCharacterAction,
   partId: CharacterActionSourceTarget,
   mapping: CharacterActionSourceMapping,
+  property?: LayeredCharacterAction['tracks'][number]['property'],
 ): number[] {
   return [
     ...new Set(
       (typeof partId === 'string' ? action.tracks.filter(track => track.partId === partId)
         : (action.boneTracks ?? []).filter(track => track.boneId === partId.boneId))
+        .filter(track => property === undefined || track.property === property)
         .flatMap((track) => track.keys.map((key) => key.timeMs))
         .filter((timeMs) =>
           timeMs >= mapping.sourceStartMs &&

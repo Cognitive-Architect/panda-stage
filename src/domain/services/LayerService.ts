@@ -1743,7 +1743,7 @@ export class LayerService {
       changedFrames: changed.size, changedRegions, chain: { status: 'ready', steps } } };
   }
 
-  private async planGraphicPaletteStep(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
+  async planGraphicPaletteStep(project: Project, input: GraphicPaletteInput, read: ReadDrawing, cache?: PaletteDrawingCache) {
     const { shot, layerIndex, layer, definition } = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
     if (input.animationId !== definition.id) throw Error('元件已更换，请重新取色。');
     const { changes, report, visibility, changedOrdinals, matchedPairIndexes } = await planInstanceColors(definition, layer, input, read, (node, svgText) => {
@@ -1851,7 +1851,7 @@ export class LayerService {
     ])));
   }
 
-  private replayGraphicExtraction(project: Project, input: GraphicPaletteInput, step: GraphicPaletteRecipe) {
+  replayGraphicExtraction(project: Project, input: GraphicPaletteInput, step: GraphicPaletteRecipe) {
     const extraction = step.extraction!;
     const context = this.resolveEditableFlaGraphicContext(project, input.shotId, input.layerId);
     if (context.definition.id !== extraction.definitionId) throw Error('拆件仅支持原确切元件的独立实例。');

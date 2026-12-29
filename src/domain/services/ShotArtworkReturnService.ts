@@ -4,6 +4,8 @@ import { readImageSourceEvidence } from './PartSourceEvidenceService';
 import { rehearseComicPerfCue } from './ComicPerfCueService';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { readHandoffTiming } from './PropHandoffService';
+import { artworkPixel } from '../scene/artworkGripReview';
+import { handoffCheckpoints } from '../scene/handoffContactRole';
 import { ArtworkCalibrationSchema, ArtworkRegistrationSchema, type ArtworkCalibration, type ArtworkRegistration } from '../models/artworkRegistration';
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type CharacterPart } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
@@ -114,6 +116,14 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
     const owner = shot.layers.find(row => row.id === binding.parentLayerId);
     const target = binding.parentAttachment?.target;
     if (!owner || target?.kind !== 'character-part') return [];
+    // The same actor may keep the prop on a thigh after releasing it.
+    // Only that recorded support transition is exempt from the palm check.
+    if (layer.contactPasses?.some(pass => {
+      const timing = pass.handoffTiming;
+      return pass.kind === 'handoff' && pass.shotId === shot.id && pass.layerId === layer.id &&
+        timing?.releaseMode === 'place' && timing.second.actorId === owner.id && timing.supportPartId === target.partId &&
+        frameTimeMs(Math.max(timing.first.releaseFrame, timing.second.releaseFrame)) === start;
+    })) return [];
     const rig = resolveLayerCharacter(project, owner);
     const bones = rig?.mode === 'adaptive-parts' ? rig.bones ?? [] : [];
     // Unlike an IK solver, this read-only attachment proof permits a mapped
@@ -129,11 +139,8 @@ function attachedPropReview(project: Project, shot: Shot, layer: Layer,
   if (hasIndependentHeldContact(layer))
     return { frames, blocked: '此持握含独立接触方案；请在原持握入口核对后再换图，保留原道具。' };
   // A mark outside the newly registered pixels cannot be a genuine grip.
-  const fit = registration ?? { x: -replacement.width / 2, y: -replacement.height / 2, scale: 1, rotationDeg: 0 };
-  const angle = fit.rotationDeg * Math.PI / 180;
   const onImage = (point: { x: number; y: number }) => {
-    const x = (point.x - fit.x) / fit.scale, y = (point.y - fit.y) / fit.scale;
-    const u = x * Math.cos(angle) + y * Math.sin(angle), v = -x * Math.sin(angle) + y * Math.cos(angle);
+    const { x: u, y: v } = artworkPixel(point, replacement, registration);
     return u >= -1e-6 && v >= -1e-6 && u <= replacement.width + 1e-6 && v <= replacement.height + 1e-6;
   };
   const issues = new Set<string>();
@@ -312,6 +319,14 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
         const handoff = layer.contactPasses?.flatMap(pass => {
           const timing = readHandoffTiming(project, shot, layer, pass);
           if (!timing) return [];
+          if (timing.releaseMode === 'place') {
+            const frames = new Map<number, string>();
+            for (const { label, frame } of handoffCheckpoints(timing)) {
+              const ms = frameTimeMs(frame);
+              if (ms < shot.durationMs) frames.set(ms, [frames.get(ms), label].filter(Boolean).join(' · '));
+            }
+            return [...frames].map(([timeMs, label]) => ({ timeMs, label }));
+          }
           return [{ label: '握住', timeMs: frameTimeMs(timing.first.graspFrame) },
             { label: '转交/旋转', timeMs: frameTimeMs(timing.leadSwitchFrame ?? timing.second.graspFrame) },
             { label: '放开', timeMs: frameTimeMs(Math.max(timing.first.releaseFrame, timing.second.releaseFrame)) },

@@ -392,6 +392,7 @@ type Job = {
   stillKey?: string; stillEpoch?: string; stillScope?: string; stillSource?: Job; stillBorrowed?: true;
   stillConsumers?: number; consumerCancelled?: true;
   recordMotionFrames?: true;
+  foregroundFrames?: true;
   motionFrameKeys?: Map<number, string>;
   cancelling: boolean; waitingForRenderer?: AbortController; repair?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   ordinaryMedia?: FrozenObservationMedia;
@@ -967,6 +968,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   let priorityOvertakes = 0;
   let lendingForeground = false;
 
+  const agentAwaited = (job: Job) => job.count === 1 || job.foregroundFrames === true;
+
   // Only classify actual hidden-renderer consumers here. Stage interactions
   // and geometry already use the visible editor/CPU, not this capture queue.
   function renderPriority(request: RenderRequest): number {
@@ -974,17 +977,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (request.priorityFrames?.length) return 0; // explicit key frames
       return request.continuousFrames ? 2 : 3; // playback, batch analysis
     }
-    return request.count === 1 ? 1 : 3; // synchronous-looking Agent still vs analysis
+    return agentAwaited(request) ? 1 : 3; // Explicit small frame request vs analysis
   }
 
   // Existing render queue loans one finished native turn to the oldest
-  // foreground request: an Agent still or a validated target-local comparison
+  // foreground request: a small frame request or a target-local comparison
   // (bounded by the normal observation budgets). It must return to the
   // preceding context at the next stage, never recursively lend a turn.
   async function serveWaitingForeground(batch?: Batch) {
     if (disposed || batch?.cancelling || activeBatch !== batch || active || lendingForeground) return;
     const selected = [...waiting.entries()].find(([owner]) => 'assessment' in owner
-      ? owner.foregroundTarget : owner.count === 1);
+      ? owner.foregroundTarget : agentAwaited(owner));
     if (!selected) return;
     const [owner, entry] = selected;
     waiting.delete(owner);
@@ -1992,7 +1995,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
 
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
     prior?: Job, workspace = preparation, editorial?: EditorialObservation,
-    priority: ForegroundRenderPriority = job.count === 1 ? 'agent-awaited' : 'batch-analysis', stageFreeze?: StageFreeze) {
+    priority: ForegroundRenderPriority = agentAwaited(job)
+      ? 'agent-awaited' : 'batch-analysis', stageFreeze?: StageFreeze) {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
     let keepFreeze: StageFreezeLease | undefined;
@@ -2543,6 +2547,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const job: Job = {
       id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
+      ...(cmd.samples.kind === 'frames' && times.length <= 3 && { foregroundFrames: true }),
       region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow, soundScope: saved?.soundScope,
     };
     if (!saved && !geometryOnly && !cmd.silhouetteProbe && !prior && !milestones && times.length === 1 &&

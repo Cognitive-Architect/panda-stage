@@ -1159,6 +1159,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       }} />
     <CastingAuditionControls key={shot.id} shot={shot} characters={characters} revision={revision} disabled={!session || pending || !visible}
       receipt={candidates[0]?.castingOnly ? audition : undefined}
+        preview={candidateId => handle(async run => {
+          if (setId && candidates.some(row => row.id === candidateId && row.castingOnly))
+            await run({ kind: 'preview', setId, candidateId, shotId: shot.id });
+        })}
       submit={(input, requestId) => handle(async run => {
         const proposal = await run({ kind: 'casting-audition', input, expectedRevision: revision });
         setAudition({ input, requestId, revision, audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });
@@ -1399,7 +1403,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
       }} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
-      assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
+      snapshot={currentSnapshot} assets={currentProject?.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && currentProject?.id === projectId && onEditorialPreview && <EditorialStorySearch
       project={currentProject} revision={revision} blocked={pending || !visible} openHistory={onStoryHistory}
       preview={(target, observedRevision) => {

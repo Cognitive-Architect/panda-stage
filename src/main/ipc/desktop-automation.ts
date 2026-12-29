@@ -377,7 +377,7 @@ function commandExamples(name: string, schema: z.ZodType) {
       note: 'Discover a bounded source page of stage, nested and unused FLA symbols without names. Compare first frames locally; continue with discovery.nextCursor verbatim. Unseen frames/sources remain unknown.' },
   ] : name === 'library.motion' ? [
     { parameters: { roots: ['C:/素材库'], direction: 'right', minDisplacement: 20, limit: 3 },
-      note: 'Bounded measured translation of local FLA spans, independent of labels. Use nextOffset for sources and nextCommand for the exact interval. Pose/contact/sound/loop are not verified.' },
+      note: 'Measured FLA movement. Use minPathLength, minExcursion and minTurns for out-and-back motion. Follow continuations for remaining spans, nextOffset for more files and nextCommand for the exact interval.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
     { parameters: { roots: ['C:/素材库'], scope: 'image-sequences', search: '风车' },
@@ -2214,7 +2214,8 @@ export async function startDesktopAutomation(options: {
         else if (command.name === 'library.inspect.frame') {
           reply(jobs.changeSymbolFrame(command.jobId, command.previewId, command.frameIndex));
         } else {
-          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit, command.motionRange, source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2))
+          void jobs.symbolFrames(command.jobId, command.previewId, command.search, command.offset, command.sampleLimit, command.motionRange,
+            source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2), command.motionCuts)
             .then(reply, () => reply(failure('COMMAND_FAILED', 'Cannot read the selected timeline.')));
         }
         return;
@@ -3400,13 +3401,20 @@ export async function startDesktopAutomation(options: {
                 !isDeepStrictEqual(live(), project)) {
               reply(failure('REVISION_CONFLICT', '道具实际文件版本已变化或不可读。')); return;
             }
-            readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
-              if (!current.ok) { reply(current); return; }
-              if (current.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed) {
-                if (!socket.destroyed) reply(failure('STALE_SESSION', '工程已切换。')); return;
+            const current = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, command.session, command.expectedRevision, resolve));
+            if (!current.ok) { reply(current); return; }
+            if (current.root !== scope.root || !isDeepStrictEqual(live(), project) || socket.destroyed) {
+              if (!socket.destroyed) reply(failure('STALE_SESSION', '工程已切换。')); return;
+            }
+            if (action.kind === 'apply' ? action.request.group : receipt?.members) {
+              const final = await pinProjectMediaForCommit(scope.root, project, new Set([before.id, after.id]));
+              if (socket.destroyed) return;
+              if (!final || !isDeepStrictEqual(live(), project) || !isDeepStrictEqual(final.pin, pin) || !final.stillCurrent()) {
+                reply(failure('REVISION_CONFLICT', '组内道具文件或工程已变化，整组保留。')); return;
               }
-              dispatch(readyWindow, { ...command, name: 'script.prop-revision.verified', action });
-            });
+            }
+            dispatch(readyWindow, { ...command, name: 'script.prop-revision.verified', action });
           })().catch(() => { if (!socket.destroyed) reply(failure('UNAVAILABLE', '实际道具素材核验失败。')); });
         });
         return;
@@ -6033,7 +6041,10 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        dispatch(target, { name: 'query', target: { kind: 'project' } }, AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+        // A real operation must wait for the editor's live project check. The
+        // short availability hint can expire while a newly opened project mounts.
+        dispatch(target, { name: 'query', target: { kind: 'project' } }, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+          if (socket.destroyed) return;
           const scope = checkedProjectRoot(result, requested, revision);
           return scope.ok ? run(scope.root) : scope;
         });

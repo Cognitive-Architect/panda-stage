@@ -8,8 +8,12 @@ export interface AnimationCurveDraft {
   shotId: string;
   layerId: string;
   timeMs: number;
-  /** Private source curve changes (amplitude or root translation) compete directly with the docked preview. */
-  owner?: 'character-source-amplitude' | 'native-amplitude';
+  /** Private source curve changes compete directly with the docked preview. */
+  owner?: 'character-source-amplitude' | 'character-source-retime' | 'native-amplitude';
+}
+
+function isSourceCurve(draft: AnimationCurveDraft | null) {
+  return draft?.owner === 'character-source-amplitude' || draft?.owner === 'character-source-retime';
 }
 
 export const AnimationCurveDraftDispatch = createContext<((draft: AnimationCurveDraft | null) => void) | undefined>(undefined);
@@ -24,10 +28,10 @@ export function useExclusiveAnimationCurveDrafts() {
   const [drafts, setDrafts] = useState<{ source: AnimationCurveDraft | null; docked: AnimationCurveDraft | null }>({ source: null, docked: null });
   const publishSource = useCallback((draft: AnimationCurveDraft | null) => {
     setDrafts(current => {
-      if (draft?.owner === 'character-source-amplitude') {
+      if (isSourceCurve(draft)) {
         // A previously published template/arm/etc. has no new ownership
         // contract. Don't hide that still-actionable candidate.
-        if ((current.source && current.source.owner !== 'character-source-amplitude') ||
+        if ((current.source && !isSourceCurve(current.source)) ||
             (current.docked && current.docked.owner !== 'native-amplitude')) return current;
         return { source: draft, docked: null };
       }
@@ -36,7 +40,7 @@ export function useExclusiveAnimationCurveDrafts() {
   }, []);
   const publishDocked = useCallback((draft: AnimationCurveDraft | null) => {
     setDrafts(current => ({
-      source: draft && current.source?.owner === 'character-source-amplitude' ? null : current.source,
+      source: draft && isSourceCurve(current.source) ? null : current.source,
       docked: draft,
     }));
   }, []);

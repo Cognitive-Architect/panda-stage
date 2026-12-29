@@ -3,7 +3,7 @@ import type { ArsenalRehearsal } from '../../shared/fla-library-api';
 import { buildAnimationGeometry } from '../services/FlaFrameSequenceCommitService';
 import type { ConfirmedSequenceFrame } from '../services/fla-frame-sequence-service';
 
-export type Shrink = (bytes: Uint8Array, edge: number) => string;
+export type Shrink = (bytes: Uint8Array, edge: number, crop?: Electron.Rectangle) => string;
 
 export async function makeRehearsal(sequenceId: string, source: { frames: ConfirmedSequenceFrame[]; fps: number },
   shrink: Shrink, signal: AbortSignal): Promise<ArsenalRehearsal> {

@@ -35,6 +35,8 @@ export interface CanvasViewportProps {
   mode: CanvasViewportMode;
   navigation: ViewportNavigation;
   stageSize?: { width: number; height: number };
+  /** A direct frame already has its own backing pixel ratio. */
+  displaySized?: boolean;
   children: (transform: ViewportTransform) => ReactNode;
   viewportOverlay?: ReactNode;
   viewportChrome?: ReactNode;
@@ -70,6 +72,7 @@ export function CanvasViewport({
   mode,
   navigation,
   stageSize,
+  displaySized = false,
   children,
   viewportOverlay = null,
   viewportChrome = null,
@@ -365,10 +368,18 @@ export function CanvasViewport({
           style={{
             left: transform.offsetX,
             top: transform.offsetY,
-            width: transform.logical.width,
-            height: transform.logical.height,
-            transform: `scale(${transform.scale})`,
-          }}
+            // Keep Konva's logical stage for editing. Scaling a second, full-size
+            // compositing surface here is costly on the Windows software backend.
+            ...(displaySized ? {
+              width: transform.displayWidth,
+              height: transform.displayHeight,
+              '--canvas-unit': transform.scale + 'px',
+            } : {
+              width: transform.logical.width,
+              height: transform.logical.height,
+              transform: `scale(${transform.scale})`,
+            }),
+          } as CSSProperties}
         >
           {children(transform)}
         </div>

@@ -6,7 +6,7 @@ import { useExportForegroundPlayback } from '../../shell/exportForegroundPlaybac
 
 type PreviewState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
-export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose, readSavedRecording }: {
+export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose, onPlayed, readSavedRecording }: {
   projectRoot: string;
   assetId: string;
   sha256: string;
@@ -14,6 +14,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
   startMs?: number;
   endMs?: number;
   onClose(): void;
+  onPlayed?(): void;
   readSavedRecording?(): Promise<{ bytes: Uint8Array; mimeType: string }>;
 }): React.JSX.Element {
   const [state, setState] = useState<PreviewState>('idle');
@@ -23,6 +24,8 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
   const loading = useRef(false);
   const [position, setPosition] = useState<{ current: number; duration: number }>();
   const player = useRef<{ element: HTMLAudioElement; dispose(): void } | null>(null);
+  const playedRef = useRef(onPlayed);
+  playedRef.current = onPlayed;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const readSavedRef = useRef(readSavedRecording);
@@ -95,7 +98,13 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
       const url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
       const onPlay = () => { if (isCurrent()) { loading.current = false; setState('playing'); } };
       const onPause = () => { if (isCurrent() && !element.ended) { loading.current = false; setState('paused'); } };
-      const onEnd = () => { if (isCurrent()) { stop(); setState('idle'); closeRef.current(); } };
+      const onEnd = () => {
+        if (!isCurrent()) return;
+        // A stopped or skipped audition never graduates to a full listen.
+        if (playedRef.current && element.played?.length === 1 && element.played.start(0)*1000 <= startMs+1 &&
+          element.played.end(0)*1000 >= (endMs ?? element.duration*1000)-1) playedRef.current();
+        stop(); setState('idle'); closeRef.current();
+      };
       const onError = () => { if (isCurrent()) fail('此音频无法播放，请检查文件后重试。'); };
       const onMetadata = () => {
         if (!isCurrent()) return;

@@ -514,7 +514,17 @@ describe('R2-H.1 frame sequence cancel IPC', () => {
       version: 1,
     });
     expect(FlaFrameSequenceCancelResponseSchema.safeParse(response).success).toBe(true);
-    expect(mocks.sequenceService.cancel).toHaveBeenCalledWith('', undefined);
+    expect(response).toEqual({ accepted: false });
+    expect(mocks.sequenceService.cancel).not.toHaveBeenCalled();
+  });
+
+  it('cannot cancel an active session with a malformed envelope', async () => {
+    const mocks = makeMocks();
+    register(mocks);
+    for (const raw of [{ sessionId }, { format: 'fla-frame-sequence-cancel', version: 1, sessionId, extra: 0 }]) {
+      expect(await handler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL)(event(), raw)).toEqual({ accepted: false });
+    }
+    expect(mocks.sequenceService.cancel).not.toHaveBeenCalled();
   });
 
   it('rejects an untrusted sender', async () => {

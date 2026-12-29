@@ -48,8 +48,10 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     const sample = await motion.sample(root, target);
     expect(sample).toMatchObject({ kind: 'motion', frameCount: 30, frameIndex: 0, pngBase64: 'AQID' });
     expect(sample?.originalSize?.width).toBeGreaterThan(1000);
+    expect(sample?.sourceRect).toMatchObject({ x: -4, y: -4 });
+    expect(sample?.heldSpan).toBeUndefined();
     expect(loadMedia).not.toHaveBeenCalled();
-    expect(await motion.sample(root, { ...target, position: 1 })).toMatchObject({ frameIndex: 29 });
+    expect(await motion.sample(root, { ...target, position: 1 })).toMatchObject({ frameIndex: 29, heldSpan: true });
     const [first, last] = rasterize.mock.calls.map(([input]) => input);
     expect(first!.width).toBe(320);
     expect(first!.height).toBeLessThan(170);
@@ -64,7 +66,10 @@ it('samples a real symbol at reduced size without preempting a formal render, ac
     expect(rasterize).toHaveBeenCalledTimes(2);
     expect(await motion.sample(root, { ...target, libraryItemName: '鸟' })).toBeNull();
     const scene = { kind: 'motion' as const, relativePath: target.relativePath, sourceVersion, sourceTimelineIndex: 0, position: 0 };
-    expect(await motion.sample(root, scene)).toMatchObject({ frameIndex: 0, originalSize: { width: 2400, height: 1800 } });
+    const sceneSample = await motion.sample(root, scene);
+    expect(sceneSample).toMatchObject({ frameIndex: 0, originalSize: { width: 2400, height: 1800 } });
+    expect(sceneSample?.parts?.[0]?.path).toContain('飞鸟');
+    expect(sceneSample?.parts?.[0]?.matrix).toMatchObject({ tx: 0, ty: 0 });
     expect(await motion.sample(root, { ...scene, sourceTimelineIndex: 1 })).toBeNull();
     const expectedDigest = createHash('sha256').update(await readFile(source)).digest('hex');
     const guarded = { ...target, expectedDigest };

@@ -52,6 +52,14 @@ function verifyGeneratedContactPass(project: Project, address: Address) {
     locks.set(item.layerId, [...(locks.get(item.layerId) ?? []), item.value]);
   }
   const parentKeys = restoreKeys(owner.parentKeys, pass.parents);
+  if (pass.lean) {
+    const actor = shot.layers.find(row => row.id === pass.lean!.layerId);
+    if (!actor || actor.locked || actor.id !== pass.handoffTiming?.second.actorId ||
+      !pass.lean.tracks.every(track => track.target.layerId === actor.id &&
+        ((track.target.kind === 'character-bone' && positionAxes.some(axis => axis === track.property)) ||
+         (track.target.kind === 'character-part' && track.property === 'transform.rotationDeg')) &&
+        actor.shotMotion?.tracks.some(current => same(current, track)))) throw conflict();
+  }
   const restoredPosition = new Map(pass.positions.map(({ property, keys }) =>
     [property, restoreKeys(positionTrack(owner, property)?.keys, keys)]));
   const tracks = owner.shotMotion?.tracks.flatMap(track => {
@@ -80,6 +88,10 @@ export function clearGeneratedContactPass(project: Project, address: Address): P
     const removedLocks = locks.get(layer.id);
     const endEffectorLocks = removedLocks ? layer.endEffectorLocks!.filter(row => !removedLocks.some(item => item.id === row.id)) : undefined;
     const prepared = endEffectorLocks ? { ...layer, endEffectorLocks: endEffectorLocks.length ? endEffectorLocks : undefined } : layer;
+    if (pass.lean?.layerId === layer.id && layer.shotMotion) {
+      const kept = layer.shotMotion.tracks.filter(track => !pass.lean!.tracks.some(row => same(row, track)));
+      return { ...prepared, shotMotion: pass.lean.createdMotion && !kept.length ? undefined : { ...layer.shotMotion, tracks: kept } };
+    }
     return layer.id === owner.id ? {
       ...prepared, parentKeys: parentKeys.length ? parentKeys : undefined,
       ...(owner.shotMotion && { shotMotion: pass.createdMotion && !tracks?.length ? undefined : { ...owner.shotMotion, tracks: tracks! } }),
@@ -89,7 +101,7 @@ export function clearGeneratedContactPass(project: Project, address: Address): P
 }
 
 export function recordGeneratedContactPass(before: Project, after: Project, address: Address &
-  Pick<Partial<ContactPass>, 'handoffLink' | 'handoffSource' | 'handoffTiming' | 'catchTiming' | 'seatTiming'>): Project {
+  Pick<Partial<ContactPass>, 'handoffLink' | 'handoffSource' | 'handoffTiming' | 'catchTiming' | 'seatTiming' | 'lean'>): Project {
   const first = sourceShot(before, address.shotId), last = sourceShot(after, address.shotId);
   const old = first.layers.find(layer => layer.id === address.layerId)!;
   const owner = last.layers.find(layer => layer.id === address.layerId)!;

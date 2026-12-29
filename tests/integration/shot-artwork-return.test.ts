@@ -716,6 +716,33 @@ it.each([false, true])('reverses the first fitted shoulder key and hand artwork 
 });
 
 
+it('calibrates only the bowl without treating its thigh support as a missing palm or changing either locked actor', () => {
+  const { project, shotId, input, supportBone } = handoffFixture({ withSupportPart: true });
+  const rig = project.characters.find(row => row.mode === 'adaptive-parts')!;
+  if (rig.mode !== 'adaptive-parts') throw Error('missing rig');
+  const supportPartId = rig.bones!.find(row => row.id === supportBone)!.partId!;
+  const held = planPropHandoff(project, shotId, { ...input, releaseMode: 'place', releasePush: undefined, supportPartId }).project;
+  const shot = held.shots.find(row => row.id === shotId)!;
+  const bowl = shot.layers.find(row => row.id === input.propId)!;
+  for (const { actorId } of [input.first, input.second]) shot.layers.find(row => row.id === actorId)!.locked = true;
+  const old = held.assets.find(a => bowl.source.kind === 'asset' && a.id === bowl.source.assetId)!;
+  if (old.kind !== 'image') throw Error('missing prop');
+  const replacementAssetId = randomUUID();
+  const base = ProjectSchema.parse({ ...held, assets: [
+    ...held.assets.map(a => a.id === old.id ? { ...a, sha256: 'a'.repeat(64) } : a),
+    { ...old, id: replacementAssetId, relativePath: 'assets/bowl.png', width: old.width + 100, sha256: 'b'.repeat(64) },
+  ] });
+  const result = planShotArtworkReturn(base, { originalAssetId: old.id, replacementAssetId,
+    targets: [{ layerId: bowl.id }], calibration: { original: [{ x: 0, y: 0 }, { x: 1, y: 0 }],
+      replacement: [{ x: 50, y: 0 }, { x: 51, y: 0 }] } }, shotId);
+  expect(result.rows[0]?.reviewFrames?.map(row => row.label)).toEqual([
+    '起手握住', '接手握住', '换到接手主控', '起手松开', '接手松开 · 转到支撑', '放稳',
+  ]);
+  const changed = result.project.shots.find(row => row.id === shotId)!;
+  expect(changed.layers.find(row => row.id === bowl.id)?.source).toMatchObject({ assetId: replacementAssetId, artworkRegistration: { scale: 1 } });
+  expect(changed.layers.map(row => row.id === bowl.id ? { ...row, source: bowl.source } : row)).toEqual(shot.layers);
+});
+
 it('preserves the already supported direct same-size source replacement on a native linked handoff', () => {
   const { project, shotId, input } = handoffFixture();
   const sequenceId = randomUUID(), occurrenceId = randomUUID();

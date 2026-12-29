@@ -44,7 +44,7 @@
  */
 
 import { z } from 'zod';
-import { ANIMATION_MAX_FRAMES } from '../domain/models/animation';
+import { FLA_FRAME_SEQUENCE_LIMITS } from '../domain/models/animation-limits';
 import { ImageAssetSchema } from '../domain/models/asset';
 import { ProjectSchema } from '../domain/models/project';
 import {
@@ -55,18 +55,7 @@ import {
   FlaStaticSnapshotPreviewSuccessSchema,
 } from './fla-static-snapshot-api';
 
-// #1223 separates the selectable frame count from the existing resource budgets.
-export const FLA_FRAME_SEQUENCE_LIMITS = {
-  MAX_SEQUENCE_FRAMES: ANIMATION_MAX_FRAMES,
-  MAX_FRAME_WIDTH: 4_096,
-  MAX_FRAME_HEIGHT: 4_096,
-  MAX_FRAME_PIXELS: 16_777_216,
-  MAX_SEQUENCE_TOTAL_PIXELS: 402_653_184,
-  MAX_SEQUENCE_ENCODED_BYTES: 1_610_612_736,
-  perFrameTimeoutMs: 30_000,
-  sequenceTimeoutMs: 720_000,
-  maxActualRasterConcurrency: 1,
-} as const;
+export { FLA_FRAME_SEQUENCE_LIMITS };
 
 // Absolute, zero-based index within a render target of at most 100,000 frames.
 const MAX_SOURCE_FRAME_INDEX = 99_999;

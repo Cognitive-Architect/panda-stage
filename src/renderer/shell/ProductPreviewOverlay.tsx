@@ -307,7 +307,8 @@ export function ProductPreviewOverlay({
       ...(outgoingShot ? listProductPreviewAssetIds(project, outgoingShot) : [])])],
     [project, shot, outgoingShot],
   );
-  const nextShot = range === 'project' && activeShotIndex !== null ? editorialClock(project).spans[activeShotIndex + 1]?.shot ?? null : null;
+  const spans = range === 'project' ? editorialClock(project).spans : undefined;
+  const nextShot = spans && activeShotIndex !== null ? spans[activeShotIndex + 1]?.shot ?? null : null;
   const nextAssetIds = useMemo(
     () => (nextShot ? listProductPreviewAssetIds(project, nextShot) : []),
     [nextShot, project],
@@ -1223,7 +1224,7 @@ export function ProductPreviewOverlay({
                 className="product-preview-transport-meta"
                 data-testid="product-preview-range"
               >
-                {audition && (range === 'project' || soundAudition?.kind === 'voice-revision') && <div className="product-preview-header-actions" aria-label={soundAudition?.kind === 'voice-revision' ? '本句原速试听' : soundAudition?.kind === 'listener-expression' ? '本次出场反应原速试演' : soundAudition ? '出场响点原速试演' : '未决演法原速试映'}>
+                {audition && (range === 'project' || soundAudition?.kind === 'voice-revision' || soundAudition?.kind === 'shot-audio') && <div className="product-preview-header-actions" aria-label={soundAudition?.kind === 'voice-revision' ? '本句原速试听' : soundAudition?.kind === 'listener-expression' ? '本次出场反应原速试演' : soundAudition ? '出场响点原速试演' : '未决演法原速试映'}>
                   <SegmentedTabs aria-label={soundAudition?.kind === 'voice-revision' ? '原版与换录候选' : soundAudition?.kind === 'listener-expression' ? '原版与反应候选' : soundAudition ? '同一时钟的响点方案' : '同一时钟的原版和三个候选'} options={audition.variants.map(row => ({ value: row.id, label: row.label }))}
                     value={auditionVersion} onChange={value => {
                       if (value === auditionVersion) return;
@@ -1270,7 +1271,7 @@ export function ProductPreviewOverlay({
                     onClick={() => writeCut(cutAngle)}>写入当前帧机位</button></>}
                   {cutNotice && <span role="status">{cutNotice}</span>}
                 </div>}
-                {soundAudition?.kind !== 'voice-revision' && <SegmentedTabs
+                {soundAudition?.kind !== 'voice-revision' && soundAudition?.kind !== 'shot-audio' && <SegmentedTabs
                   aria-label="预览范围"
                   className="product-preview-range-control"
                   onChange={(value) => switchPreviewRange(value as ProductPreviewRange)}
@@ -1640,7 +1641,7 @@ export function ProductPreviewOverlay({
                   data-testid="product-preview-timecode"
                 >
                   {activeShotIndex !== null && activeShotIndex >= 0
-                    ? `镜头 ${activeShotIndex + 1} / ${project.shots.length} · `
+                    ? `镜头 ${activeShotIndex + 1} / ${spans?.length ?? project.shots.length} · `
                     : ''}
                   <input aria-label="跳转时间码" aria-invalid={timecodeInvalid} title="分:秒.毫秒，按 Enter 跳转"
                     value={timecodeDraft ?? formatProductPreviewTimecode(displayedTimeMs)}

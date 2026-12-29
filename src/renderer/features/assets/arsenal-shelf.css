@@ -18,6 +18,10 @@
   padding-bottom: var(--ui-space-2);
   background: var(--ui-color-surface-overlay);
 }
+.fla-symbol-browser[data-docked=true] .arsenal-shelf { scroll-padding-top: 0; overflow-wrap: anywhere; }
+.fla-symbol-browser[data-docked=true] .arsenal-shelf-bar { position: static; }
+.fla-symbol-browser[data-docked=true] .arsenal-shelf :is(input, select) { min-width: 0; max-width: 100%; }
+.fla-symbol-browser[data-docked=true] .arsenal-shelf-bar-search { min-width: 0; max-width: 100%; }
 .arsenal-source {
   margin-bottom: var(--ui-space-3);
   overflow-wrap: anywhere;

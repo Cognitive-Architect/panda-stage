@@ -1,3 +1,5 @@
+import './start-main';
+import './install-window-api';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';

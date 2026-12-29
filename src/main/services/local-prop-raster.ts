@@ -5,6 +5,7 @@ import path from 'node:path';
 import { matchesSelectedSourceSync, selectedSourceVersion } from './selected-source-version';
 import type { ImageAsset } from '../../domain';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
+import type { GapPatchEdit } from '../../domain/services/LocalGapPatchService';
 import { LOCAL_PROP_PIXEL_LIMIT } from '../../domain/services/LocalPropService';
 import { decodePngBufferToRgba, encodeRgbaToPngBuffer } from './autorig/RgbaImageCodec';
 import { isInsideDirectory, resolveProjectAssetPath } from './project-asset-path';
@@ -72,22 +73,39 @@ function colorValues(color: string) {
   return [1, 3, 5].map(index => Number.parseInt(color.slice(index, index + 2), 16)) as [number, number, number];
 }
 
-export function paintLocalPropPlaceholder(crop: Pick<CompositionCrop, 'width' | 'height'>, color: string) {
+function finishCrop(data: Uint8ClampedArray, width: number, height: number, finish?: GapPatchEdit['finish']) {
+  if (!finish) return encodeRgbaToPngBuffer({ width, height, data });
+  const result = new Uint8ClampedArray(data.length);
+  const mirrorX = finish.direction === 'mirror-x' || finish.direction === 'turn';
+  const mirrorY = finish.direction === 'mirror-y' || finish.direction === 'turn';
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const source = ((mirrorY ? height - 1 - y : y) * width + (mirrorX ? width - 1 - x : x)) * 4;
+    const i = (y * width + x) * 4;
+    const distance = Math.min(x + 1, y + 1, width - x, height - y);
+    result[i] = data[source]! + finish.red;
+    result[i + 1] = data[source + 1]! + finish.green;
+    result[i + 2] = data[source + 2]! + finish.blue;
+    result[i + 3] = data[source + 3]! * Math.min(1, distance / (finish.feather + 1));
+  }
+  return encodeRgbaToPngBuffer({ width, height, data: result });
+}
+
+export function paintLocalPropPlaceholder(crop: Pick<CompositionCrop, 'width' | 'height'>, color: string, finish?: GapPatchEdit['finish']) {
   const { width, height } = crop;
   if (width * height > LOCAL_PROP_PIXEL_LIMIT) throw new Error('占位尺寸超出像素上限。');
   const pixels = new Uint8ClampedArray(width * height * 4);
   const fill = [...colorValues(color), 255];
   for (let i = 0; i < pixels.length; i += 4) pixels.set(fill, i);
-  return encodeRgbaToPngBuffer({ width, height, data: pixels });
+  return finishCrop(pixels, width, height, finish);
 }
 
-export function cropLocalPropPng(original: Awaited<ReturnType<typeof readLocalPropPng>>, crop: CompositionCrop) {
+export function cropLocalPropPng(original: Awaited<ReturnType<typeof readLocalPropPng>>, crop: CompositionCrop, finish?: GapPatchEdit['finish']) {
   const data = new Uint8ClampedArray(crop.width * crop.height * 4);
   for (let y = 0; y < crop.height; y++) {
     const first = ((crop.y + y) * original.width + crop.x) * 4;
     data.set(original.data.subarray(first, first + crop.width * 4), y * crop.width * 4);
   }
-  return encodeRgbaToPngBuffer({ width: crop.width, height: crop.height, data });
+  return finishCrop(data, crop.width, crop.height, finish);
 }
 
 export function coverLocalPropHole(original: Awaited<ReturnType<typeof readLocalPropPng>>, crop: CompositionCrop, color: string) {

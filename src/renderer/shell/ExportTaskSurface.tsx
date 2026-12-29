@@ -362,7 +362,7 @@ export function ExportTaskSurface({
                   void window.pandaStage.exportPreparation.resources({ operation: 'drawing', jobId: task.jobId!, mode })
                     .catch(() => undefined);
                 }}>
-                <option value="quiet">安静</option><option value="balanced">均衡</option><option value="full">全速</option>
+                <option value="quiet">安静</option><option value="balanced">均衡</option><option value="full">交片优先</option>
               </select>}
             {prepared && <>
               <Button onClick={onCancel} variant="secondary">取消</Button>

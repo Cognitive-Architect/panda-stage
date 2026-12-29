@@ -84,6 +84,26 @@ describe('Classic Motion static instance filter preservation (S01-A)', () => {
     }
   });
 
+  it.each([
+    ['', 'blurX="60" blurY="60" color="#66FFCC"', 15, '#66FFCC', 0.5],
+    ['blurX="60" blurY="60" color="#66FFCC"', '', 15, '#66FFCC', 0.5],
+    ['blurX="30" blurY="30" color="#66FFFF"', 'blurX="100" blurY="100" color="#FFFFFF"', 32.5, '#b3ffff', 1],
+    ['blurX="20" blurY="20" strength="0"', 'blurX="20" blurY="20"', 10, '#FF0000', 0.5],
+  ] as const)('samples a single frame glow between [%s] and [%s]', async (left, right, radius, color, alpha) => {
+    const glow = (value: string) => value ? '<frameFilters><GlowFilter ' + value + '/></frameFilters>' : '';
+    const bytes = await buildClassicMotionFla({ frameStart: glow(left), frameEnd: glow(right) });
+    const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview');
+    if (!prepared.ok) throw Error(prepared.message);
+    const catalog = await buildRenderableTargetCatalog(bytes, undefined, {}, prepared.source);
+    if (!catalog.ok) throw Error(catalog.message);
+    const target = catalog.entries.find(entry => entry.target.sourceLibraryItemName === 'MotionRoot')!.target;
+    const result = await buildSvgForRenderTarget(bytes, { ...target, selectedFrameIndex: 2 }, undefined, prepared.source);
+    if (!result.ok) throw Error(result.message);
+    expect(result.svg).toContain('stdDeviation="' + radius + ' ' + radius + '"');
+    expect(result.svg).toContain('flood-color="' + color + '" flood-opacity="' + alpha + '"');
+    expect(result.svg).toContain('SourceGraphic');
+  });
+
   it.each(['inner', 'knockout'])('distinguishes a change to %s from a change in glow radius', async flag => {
     const bytes = await buildClassicMotionFla({ frameStart: '<frameFilters><GlowFilter blurX="10"/></frameFilters>',
       frameEnd: '<frameFilters><GlowFilter blurX="50" ' + flag + '="true"/></frameFilters>' });

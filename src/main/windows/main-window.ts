@@ -7,6 +7,7 @@ export interface MainWindowOptions {
   gateA?: boolean;
   issue816Acceptance?: boolean;
   show?: boolean;
+  waitForServices?: boolean;
   onCreated?: (window: BrowserWindow) => void;
 }
 
@@ -26,6 +27,7 @@ export async function createMainWindow(
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      ...(options.waitForServices ? { additionalArguments: ['--panda-wait-for-editor-services'] } : {}),
     },
   });
   if (options.show !== false) {

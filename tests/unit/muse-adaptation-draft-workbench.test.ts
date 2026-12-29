@@ -13,6 +13,20 @@ import { GenesisScriptUpdatePanel } from '../../src/renderer/features/shots/Gene
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject } from './domain/testProject';
 
+import { performanceCheckpoints } from '../../src/domain/scene/performanceReview';
+
+it('jumps to a missing target at its intended frame and keeps the rest playable (#2569)', () => {
+  const base = buildProject();
+  const plan = planScriptPerformance({ ...base, shots: [] },
+    '镜头：上菜\n背景：背景\n出场：熊猫\n时长：4s\n表演：镜头时间=700ms｜移动｜目标=道具2｜x=700｜y=360');
+  const shot = plan.candidateProject!.shots[0]!;
+  const rows = plan.blocks[0]!.performances;
+  expect(rows[0]).toMatchObject({ status: 'issue', startMs: null });
+  const cues = performanceCheckpoints(shot, base.fps, rows);
+  expect(cues.find(row => row.issues.length)).toMatchObject({ frame: 17 });
+  expect(cues.at(-1)?.labels).toContain('收势');
+});
+
 function fixture() {
   const base = buildProject(), script = '镜头：原版\n背景：背景\n出场：熊猫\n时长：3s\n对白：\n熊猫：你好。';
   const plan = planScriptPerformance({ ...base, shots: [] }, script);
@@ -230,6 +244,15 @@ it('retains an actual current planning token as A and compares the newly selecte
     expect(host.querySelector('[aria-label="试摆 A"]')).toBeTruthy();
     expect(host.querySelector('[aria-label="试摆 B"]')).toBeTruthy();
     expect(readImage).toHaveBeenCalled();
+    const clock = host.querySelector<HTMLInputElement>('[aria-label="双方案播放帧"]')!;
+    expect(clock.value).toBe('0');
+    const control = (name: string) => host.querySelector<HTMLButtonElement>('[aria-label="' + name + '"]')!;
+    await act(async () => control('对照下一帧').click());
+    expect(clock.value).toBe('1');
+    await act(async () => control('对照上一帧').click());
+    expect(clock.value).toBe('0');
+    expect(control('同步试播')).toBeTruthy();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     await act(async () => button('关闭并排试摆').click());
     await act(async () => deferred.forEach(resolve => resolve()));
     expect(host.querySelector('[aria-label="固定机位开场试摆"]')).toBeNull();

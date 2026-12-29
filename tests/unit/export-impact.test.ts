@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,8 @@ import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { matchSegmentSlots, planShotSegments, segmentSchedule } from '../../src/main/services/export-independent-mp4';
+import { planDirectBatchSegments } from '../../src/main/services/export-direct-batch';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { iterateFormalProjectFrameSchedule } from '../../src/shared/export-types';
@@ -39,6 +41,38 @@ async function plan(project: Project, changeAsset?: string, fonts = 'original', 
   expect(result).toHaveLength(4);
   return result!;
 }
+
+it('invalidates only the segment containing changed picture samples when moving an expression two frames', async () => {
+  const project = sample();
+  const shot = project.shots[0]!;
+  // Keep one-second direct segments rather than short-delivery subdivisions.
+  project.shots[1]!.durationMs = 5000;
+  const cue = { id: randomUUID(), type: 'expression' as const, layerId: IDS.layerChar, startMs: 542, endMs: 542, expressionId: IDS.expressionAngry };
+  shot.timelineEvents = [cue];
+  const media = project.assets.map((a, i) => ({ assetId: a.id, kind: a.kind, mimeType: a.mimeType,
+    bytes: encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(60 * (i + 1)) }) }));
+  const candidate = (project: Project) => ({ project, projectId: project.id, projectRoot: 'test-root', dirtyAtCapture: false,
+    cameraMode: 'static', renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
+    mediaManifest: media.map(({ bytes, ...row }) => ({ ...row, sha256: createHash('sha256').update(bytes).digest('hex') })),
+  }) as FrozenExportInput['candidate'];
+  const direct = async (p: Project) => {
+    const frames = [...iterateFormalProjectFrameSchedule(p, 24)];
+    const input = { candidate: candidate(p), media } as unknown as FrozenExportInput;
+    return (await planDirectBatchSegments(input, p.shots, frames, frames.length, 'gpu', 'encoder', 'same fonts'))!;
+  };
+  const prior = await direct(project);
+  const moved = structuredClone(project);
+  moved.shots[0]!.timelineEvents = [{ ...cue, id: randomUUID(), startMs: 458, endMs: 458 }];
+  const next = await direct(moved);
+  expect(next.every(row => row.cacheable)).toBe(true);
+  expect(next.length).toBeGreaterThan(2);
+  expect(next.filter((chunk, i) => chunk.cacheKey !== prior[i]!.cacheKey).map(chunk => chunk.from)).toEqual([0]);
+  expect(next[0]?.count).toEqual(24);
+  const delayed = structuredClone(moved);
+  delayed.shots[0]!.timelineEvents = [{ ...cue, startMs: 1083, endMs: 1083 }];
+  const crossing = await direct(delayed);
+  expect(crossing.filter((chunk, i) => chunk.cacheKey !== prior[i]!.cacheKey).map(chunk => chunk.from)).toEqual([0, 24]);
+});
 
 it('keeps the same encoded shots when a saved review drawing is added', async () => {
   const project = sample();
@@ -147,6 +181,11 @@ it('renders approved shots first in the background, retaining authored clocks, l
   expect(focus.layout[0]).toEqual(current[3]);
   expect([...focus.frames()][0]).toEqual(original[current[3]!.from]);
   expect([...focus.frames()].sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
+  const returning = segmentSchedule(current, frames, true, {
+    focus: { shotId: IDS.shot, timeMs: 0 }, nearby: [hints.focus, { shotId: IDS.shot, timeMs: 2300 }],
+  }, 2);
+  expect(returning.layout).toEqual([current[0], current[3], current[1], current[2]]);
+  expect([...returning.frames()].sort((a, b) => a.frameIndex - b.frameIndex)).toEqual(original);
   const predicted = segmentSchedule(current, frames, true, { focus: { shotId: IDS.shot, timeMs: 0 } }, 2);
   expect(predicted.predictions?.map(chunk => chunk.from)).toEqual([current[2]!.from]);
   expect(predicted.layout.map(chunk => chunk.from)).toEqual([current[0]!.from, current[2]!.from, current[3]!.from, current[1]!.from]);

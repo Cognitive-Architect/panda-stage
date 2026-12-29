@@ -1,10 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
-import type { Project, Shot } from '../../../domain';
-import { evaluateExportShotAtTime } from '../../../export-renderer/evaluateExportShotAtTime';
+import { useRef, useState } from 'react';
+import { GenesisTrialPlayback } from './GenesisTrialPlayback';
 import type { ScriptPerformancePlan } from '../../../domain/scene/scriptPerformancePlanner';
-import { CanvasStage } from '../../stage/CanvasStage';
-import { buildProductPreviewImagePlan } from '../../shell/productPreviewModel';
-import { useProductPreviewImages } from '../../shell/productPreviewImages';
 import type { GenesisScriptCompareResponse } from '../../../shared/genesis-script-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui/Button';
@@ -13,28 +9,15 @@ import type { GenesisScriptActions } from './GenesisScriptContext';
 type Receipt = Extract<GenesisScriptCompareResponse, { ok: true }>;
 type Selection = { snapshot: EditorProjectSnapshot; scope: string; token: string; plan: ScriptPerformancePlan };
 
-function GenesisTrialFrame({ project, shot, root, trial, label }: {
-  project: Project; shot: Shot; root: string; trial: NonNullable<Receipt['a']['trial']>; label: string;
-}) {
-  const evaluated = useMemo(() => evaluateExportShotAtTime(project, shot, trial.timeMs), [project, shot, trial.timeMs]);
-  const imagePlan = useMemo(() => buildProductPreviewImagePlan(project, shot, evaluated), [project, shot, evaluated]);
-  const assets = useProductPreviewImages(root, project, imagePlan);
-  const [failed, setFailed] = useState(false);
-  return <section aria-label={label}>
-    <strong>{label}</strong>
-    {failed || assets.status === 'error' || assets.status === 'degraded' ? <p role="alert">素材或画面未能完整显示，不能确认试摆效果。</p>
-      : assets.status !== 'ready' ? <p role="status">读取本次候选画面素材中</p>
-        : <CanvasStage project={project} evaluatedShot={evaluated} camera={trial.camera} assetUrls={assets.urls}
-          caption={null} onError={() => setFailed(true)} onImageResourceFailure={() => setFailed(true)} />}
-  </section>;
-}
-
 function trialShot(plan: ScriptPerformancePlan | undefined, blockIndex: number, trial?: Receipt['a']['trial']) {
   const project = plan?.candidateProject;
   if (!project || !trial || !plan?.createdShotIds.includes(trial.shotId) ||
       plan.blocks.find(row => row.scene.blockIndex === blockIndex)?.scene.createdShotId !== trial.shotId) return;
   const shot = project.shots.find(row => row.id === trial.shotId);
-  return shot && { project, shot };
+  const at = plan.blocks.findIndex(row => row.scene.blockIndex === blockIndex);
+  const nextId = plan.blocks[at + 1]?.scene.createdShotId;
+  return shot && { project, shot, trial, performances: plan.blocks[at]!.performances,
+    next: nextId && plan.createdShotIds.includes(nextId) ? project.shots.find(row => row.id === nextId) : undefined };
 }
 const optionName = { borrow: '借用 / 换角', adapt: '改造', supply: '补件', stage: '摆姿 / 构图 / 借镜头' };
 
@@ -131,10 +114,7 @@ export function GenesisPlanCompareControl({ snapshot, instanceId, scope, token, 
           {trialKey === key ? '关闭并排试摆' : '固定全景机位并排试摆'}
         </Button>
         {!disabled && trialKey === key && left && right && receipt.a.trial && receipt.b.trial &&
-          <div className="genesis-plan-trial-grid" aria-label="固定机位开场试摆">
-            <GenesisTrialFrame key={key + ':a'} root={snapshot.projectRoot} {...left} trial={receipt.a.trial} label="试摆 A" />
-            <GenesisTrialFrame key={key + ':b'} root={snapshot.projectRoot} {...right} trial={receipt.b.trial} label="试摆 B" />
-          </div>}
+          <GenesisTrialPlayback key={key} root={snapshot.projectRoot} a={left} b={right} />}
       </>}
       {side('方案 A', receipt.a)}{side('方案 B', receipt.b)}
     </div>}

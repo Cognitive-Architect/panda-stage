@@ -309,7 +309,8 @@ export function planCharacterArmIk(
   const { segments, rest, limits } = calibrate(instance, entry.chain);
   const localSeed = seed ?? segments.map(({ values }, index) => values['transform.rotationDeg'] -
     (segments[index - 1]?.values['transform.rotationDeg'] ?? 0));
-  const solved = solveRigidArm(rest, transformPoint(inverse, stagePoint), limits, localSeed);
+  const namedArm = entry.kind === 'left-arm' || entry.kind === 'right-arm';
+  const solved = solveRigidArm(rest, transformPoint(inverse, stagePoint), limits, localSeed, namedArm ? 'keep-wrist' : undefined);
   const service = new CharacterMotionService();
   let next = project, inverted = false;
   segments.forEach(({ segment, basis, values }, index) => {

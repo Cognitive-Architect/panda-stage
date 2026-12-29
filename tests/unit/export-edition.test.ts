@@ -72,3 +72,25 @@ it('separates exact deliveries from reusable audio and evicts only private mixed
     expect(await readFile(output, 'utf8')).toBe('audiovisual');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it('keeps the previous edition until the independent picture and new mix pass their final probe', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-edition-check-'));
+  try {
+    const source = path.join(dir, 'original.mp4');
+    const owner = cacheOwner(dir, 'pilot');
+    const prior = (await openEditionCheckpoint(dir, 'frame', 'old', owner, true))!;
+    const next = (await openEditionCheckpoint(dir, 'frame', 'new', owner, true))!;
+    const { signal } = new AbortController();
+    await writeFile(source, 'verified');
+    await prior.retain(source, signal);
+    await writeFile(source, 'rejected');
+    await next.retain(source, signal, Promise.resolve(false));
+    expect(next.verifiedDigest).toBeUndefined();
+    const oldMovie = path.join(dir, 'old.mp4');
+    expect(await prior.restore(oldMovie, signal)).toBe(true);
+    expect(await readFile(oldMovie, 'utf8')).toBe('verified');
+    await writeFile(source, 'accepted');
+    await next.retain(source, signal, Promise.resolve(true));
+    expect(await next.restore(path.join(dir, 'new.mp4'), signal)).toBe(true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

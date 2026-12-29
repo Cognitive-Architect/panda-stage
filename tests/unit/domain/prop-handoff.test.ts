@@ -6,21 +6,95 @@ import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/charac
 import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
 import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
 import { LayerMotionService } from '../../../src/domain/services/LayerMotionService';
+import { CharacterBoneService } from '../../../src/domain/services/CharacterBoneService';
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
 import { orderedEffectDefaults } from '../../../src/domain/models/layerEffectStack';
 import type { Layer } from '../../../src/domain/models/layer';
 import { ProjectSchema } from '../../../src/domain/models/project';
-import { planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
+import { HandoffReachError, planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
 import { upsertCharacterActionEvent } from '../../../src/domain/services/CharacterActionEventService';
 import { ShotService } from '../../../src/domain/services/ShotService';
 import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
 import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { handoffFixture } from '../../helpers/propHandoffFixture';
+import { contactRun, performanceCheckpoints } from '../../../src/domain/scene/performanceReview';
 
 describe('local prop handoff', () => {
+  it('keeps the original pose and identifies the first missed grip or a locked giver', () => {
+    const { project, shotId, input } = handoffFixture();
+    const shot = project.shots.find(row => row.id === shotId)!;
+    const giver = shot.layers.find(row => row.id === input.first.actorId)!;
+    giver.locked = true;
+    expect(() => planPropHandoff(project, shotId, input)).toThrow('已锁定');
+    giver.locked = false;
+    giver.x -= 400;
+    const original = structuredClone(project);
+    try {
+      planPropHandoff(project, shotId, input);
+      expect.fail('out of reach');
+    } catch (error) {
+      expect(error).toBeInstanceOf(HandoffReachError);
+      expect(error).toMatchObject({ shotId, propId: input.propId, frame: input.first.graspFrame });
+    }
+    expect(project).toEqual(original);
+  });
+  it('allows the supporting grip only during the shared hold, including the lead switch', () => {
+    const { project, shotId, input } = handoffFixture();
+    const { project: trial, checkpoints } = planPropHandoff(project, shotId, input);
+    expect(checkpoints.map(row => row.frame)).toEqual([1, 2, 4, 7, 10, 14]);
+    const shot = trial.shots.find(row => row.id === shotId)!;
+    const cues = performanceCheckpoints(shot, trial.fps);
+    for (const step of checkpoints) expect(cues.find(c => c.frame === step.frame)?.labels).toContain(step.label);
+    for (const grip of [input.first, input.second]) {
+      const actor = shot.layers.find(l => l.id === grip.actorId)!;
+      const palm = { kind: 'grip' as const, id: randomUUID(), name: '掌心', anchorBoneId: grip.handId, start: { x: 0, y: 0 } };
+      actor.contactMarks = [palm];
+      const run = (markId: string) => contactRun(trial, shot, { first: 2, last: 7,
+        hand: { layerId: actor.id, markId: palm.id }, prop: { layerId: input.propId, markId } });
+      expect(run(grip.markId).slice(0, 5).every(f => f.status === 'confirmed')).toBe(true);
+      const other = grip === input.first ? input.second : input.first;
+      expect(run(other.markId).some(f => f.reason === 'wrong-owner')).toBe(true);
+      if (grip === input.first) expect(run(grip.markId).at(-1)?.reason).toBe('wrong-owner');
+    }
+  });
+  it('preserves the handoff pose then follows the selected receiver support through a leg move, reopen and replan', () => {
+    const { project, shotId, input, supportBone, handPart } = handoffFixture({ withSupportPart: true });
+    const actor = project.characters.find(row => row.mode === 'adaptive-parts')!;
+    if (actor.mode !== 'adaptive-parts') throw Error('expected rig');
+    const supportPartId = actor.bones!.find(b => b.id === supportBone)!.partId!;
+    const placement = { ...input, releaseMode: 'place' as const, releasePush: undefined, supportPartId };
+    const service = new CharacterBoneService();
+    const staged = [10, 14].reduce((draft, frame) => service.applyBonePose(draft,
+      { shotId, layerId: input.second.actorId, boneId: supportBone!, timeMs: frameTimeMs(frame), autoKey: true },
+      { 'transform.offsetX': (frame - 10) * 3 }), project);
+    const plan = planPropHandoff(staged, shotId, placement);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
+    const shot = reopened.shots.find(row => row.id === shotId)!;
+    const prop = shot.layers.find(row => row.id === input.propId)!;
+    expect(prop.contactPasses?.[0]?.handoffTiming?.supportPartId).toBe(supportPartId);
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(9)).parentAttachment).toBeUndefined();
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(10))).toMatchObject({
+      parentLayerId: input.second.actorId, parentAttachment: { target: { kind: 'character-part', partId: supportPartId } },
+    });
+    const sample = (frame: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(shot, frameTimeMs(frame), reopened)
+      .layers.find(l => l.id === input.propId)!);
+    expect(sample(10).tx).toBeCloseTo(plan.launch.x, 5);
+    const center = createCharacterPartAnimationClip(reopened, shotId, input.second.actorId).adaptiveBasis.fixedCharacterCenter;
+    const supportAt = (frame: number) => {
+      const actor = evaluateShotAtTime(shot, frameTimeMs(frame), reopened).layers.find(l => l.id === input.second.actorId)!;
+      const bone = actor.characterBonePose!.find(row => row.boneId === supportBone)!.world;
+      return pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(actor, center), { x: bone.tx, y: bone.ty });
+    };
+    const shift = supportAt(14).x - supportAt(10).x;
+    expect(shift).toBeGreaterThan(1);
+    expect(sample(14).tx - sample(10).tx).toBeCloseTo(shift, 4);
+    expect(planPropHandoff(reopened, shotId, placement).changes.at(-1)?.ownerId).toBe(input.second.actorId);
+    expect(() => planPropHandoff(staged, shotId, { ...placement, supportPartId: handPart })).toThrow(/松开的手/);
+    expect(() => planPropHandoff(staged, shotId, { ...placement, releaseMode: undefined })).toThrow(/放稳/);
+  });
   it('plays two named hand contacts, preserves hand authoring and flies on the native editable track', () => {
     const { project, shotId, input } = handoffFixture();
     const plan = planPropHandoff(project, shotId, input);

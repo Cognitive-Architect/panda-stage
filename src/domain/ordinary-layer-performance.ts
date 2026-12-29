@@ -363,7 +363,17 @@ export function applyOrdinaryPositionRangeRetime(project: Project, shotId: strin
   const actual = track?.keys.filter(key => key.timeMs >= start && key.timeMs <= end);
   if (!track || track.localControllerBakeId || stableReceiptJson(actual) !== stableReceiptJson(input.expectedKeys) ||
     input.expectedKeys.some(key => key.dialogueAnchorId)) throw Error('Selected native keys have changed.');
-  if (input.mode !== 'reverse') {
+  if (input.mode === 'move') {
+    // The recoil may interpolate into both neighbours. Keep their exact keys
+    // fixed and let the same curve editor reject crossings and collisions.
+    const first = track.keys.findIndex(key => key.timeMs === start);
+    const before = track.keys[first - 1], after = track.keys[first + input.expectedKeys.length];
+    if (input.property !== 'transform.offsetX' || !before || !after ||
+        stableReceiptJson({ before, after }) !== stableReceiptJson(input.fixedEdges))
+      throw Error('选段两端的相邻关键帧已变化，请核对击中和收尾。');
+    if ((project.editorialSequences ?? []).flatMap(seq => seq.occurrences.filter(row => row.shotId === shotId)).length > 1)
+      throw Error('同一镜头有多次出场，请先另存选中的演法。');
+  } else if (input.mode !== 'reverse') {
     const last = input.expectedKeys.at(-1)!;
     const effective = shotWithRetainedInterpolation(image.shot).layers.find(layer => layer.id === layerId)
       ?.shotMotion?.tracks.find(row => row.property === input.property && row.target.kind === 'layer' && row.target.layerId === layerId);

@@ -3087,6 +3087,8 @@ export function CanvasStage({
     temporalCanvasModel,
   ]);
   const directPlaybackActive = directStagePlan !== null;
+  const displaySized = directPlaybackActive && !dropPreview && !hasNonBackgroundVisualIssue && !missingBackground &&
+    (playbackActive || !scopedArmChain || rigToolsSuspended);
   useEffect(() => {
     directPainterRef.current?.clearCaches(false);
   }, [projectInstanceId, currentShotId]);
@@ -3094,10 +3096,11 @@ export function CanvasStage({
     directPainterRef.current?.dispose();
     directPainterRef.current = null;
   }, []);
-  const directPixelRatio =
+  const fullPixelRatio =
     toolbarTransform.scale > 0
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
+  const directPixelRatio = playbackActive && viewport.lightPlayback ? fullPixelRatio / 2 : fullPixelRatio;
   useLayoutEffect(() => {
     const konvaCanvas = konvaArtworkCanvasRef.current;
     const directCanvas = directCanvasRef.current;
@@ -3146,6 +3149,7 @@ export function CanvasStage({
       </div> : null}
       <CanvasViewport
         stageSize={compositionViewportSize}
+        displaySized={displaySized}
         onActionDrop={creativeWorkbench && !objectToolbarSuspended && !displayCamera ? (presetId, point) => {
           const layerId = stageHitLayerId(point);
           if (!layerId || !creativeWorkbench.openPreset(presetId, layerId)) {
@@ -3154,11 +3158,22 @@ export function CanvasStage({
         } : undefined}
         resolveTrialDestination={point => {
           if (!snapshot || !shot || playbackActive || assemblingArm || cameraTool || pickingParent) return null;
-          if (!displayCamera) {
-            const hit = konvaStageRef.current?.getIntersection(point) ?? null;
+          // Konva already projects character parts through the active
+          // camera. Their IDs and hit bounds remain in the displayed shot.
+          if (konvaStageRef.current) {
+            const hit = konvaStageRef.current.getIntersection(point);
             const layerNode = hit?.findAncestor('.selectable-canvas-layer', true);
             const partId = characterInstancePartIdForHit(hit);
             const layer = shot.layers.find(row => layerNode?.id() === `canvas-layer-${row.id}`);
+            const bounds = (partId ? hit : layerNode)?.getClientRect({ relativeTo: konvaStageRef.current ?? undefined });
+            const box = bounds && bounds.width > 0 && bounds.height > 0 ? {
+              point: { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+              fit: { width: bounds.width, height: bounds.height },
+            } : undefined;
+            if (!displayCamera && box && layer && shot.backgroundLayerId !== layer.id && (layer.source.kind === 'asset' || layer.source.kind === 'animation')) {
+              if (layer.locked || activeCharacterInstanceScope) return null;
+              return { kind: 'canvas', point: box.point, prop: { layerId: layer.id, label: layer.name, fit: box.fit } };
+            }
             if (partId && layer?.source.kind === 'character') {
               if (layer.locked || activeCharacterInstanceScope && activeCharacterInstanceScope.layerId !== layer.id) return null;
               const characterId = layer.source.characterId;
@@ -3168,7 +3183,7 @@ export function CanvasStage({
               if (!part || !actual || characterBoneProtectedPartIds(actual).has(partId)) return null;
               const ui = timelineUiStore.getSnapshot();
               if (ui.characterMotionAutoKey && ui.currentTimeMs >= shot.durationMs) return null;
-              return { kind: 'part', point, layerId: layer.id, partId,
+              return { kind: 'part', point, ...box, layerId: layer.id, partId,
                 label: layer.name + ' · ' + (part.displayName ?? ('部件 ' + (actual.parts.indexOf(part) + 1))),
                 timeMs: ui.characterMotionAutoKey
                   ? Math.min(resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs), lastValidFrameTime(shot.durationMs - 1))
@@ -3439,7 +3454,7 @@ export function CanvasStage({
               data-camera-tool={cameraTool ? 'active' : undefined}
               id="project-canvas-stage"
               ref={canvasStageElementRef}
-              style={{ position: 'relative' }}
+              style={{ position: 'relative', height: displaySized ? '100%' : undefined }}
               onKeyDownCapture={(event) => {
                 if (event.key === 'Escape' && pickingParent) {
                   setParentPick(null);
@@ -4269,8 +4284,8 @@ export function CanvasStage({
                   position: 'absolute',
                   inset: 0,
                   display: directPlaybackActive ? 'block' : 'none',
-                  width: stageWidth,
-                  height: stageHeight,
+                  width: displaySized ? '100%' : stageWidth,
+                  height: displaySized ? '100%' : stageHeight,
                   pointerEvents: 'none',
                 }}
               />

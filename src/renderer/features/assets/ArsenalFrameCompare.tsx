@@ -2,6 +2,8 @@ import { useState } from 'react';
 import type { FlaLibraryCandidate } from '../../../shared/fla-library-api';
 import { Button } from '../../ui';
 import type { GuardedMotionItem, useArsenalMotion } from './useArsenalMotion';
+import type { Invoke } from './FlaPictureGrid';
+import { ArsenalAudition } from './ArsenalAudition';
 
 type Pair = [GuardedMotionItem, GuardedMotionItem];
 type Mode = 'relative' | 'time' | 'individual';
@@ -9,8 +11,9 @@ type Motion = ReturnType<typeof useArsenalMotion>;
 
 // Native frame sampling uses the existing board, not a continuous player.
 // The comparison only claims observations of the explicitly requested frames.
-export function ArsenalFrameCompare({ pairs, motion, disabled, pauseGroundPicking, onLocate }: {
+export function ArsenalFrameCompare({ pairs, motion, disabled, pauseGroundPicking, onLocate, invoke }: {
   pairs: Pair[]; motion: Motion; disabled: boolean; pauseGroundPicking(): void;
+  invoke?: Invoke;
   onLocate?(candidate: FlaLibraryCandidate, frameIndex: number, digest: string): void;
 }) {
   const [choice, setChoice] = useState(0);
@@ -53,6 +56,9 @@ export function ArsenalFrameCompare({ pairs, motion, disabled, pauseGroundPickin
       onChange={event => { reset(); setChoice(Number(event.target.value)); }}>
       {pairs.map((rows, index) => <option key={rows.map(row => row.id).join(':')} value={index}>{rows.map(name).join(' ↔ ')}</option>)}
     </select></label>
+    {invoke && <ArsenalAudition key={choice} cards={pair} invoke={invoke} disabled={busy}
+      onStart={() => { reset(); pauseGroundPicking(); }}
+      onLocate={onLocate && ((card, frame) => onLocate(card.candidate, frame, card.expectedDigest!))} />}
     {!active ? <Button disabled={busy} variant="secondary" onClick={() => { reset(); run([0, 0]); }}>开始精确逐帧抽查</Button> : <>
       <Button variant="secondary" onClick={reset}>结束逐帧抽查</Button>
       <label>对照方式<select aria-label="逐帧对照方式" value={mode} disabled={busy}
@@ -95,6 +101,5 @@ export function ArsenalFrameCompare({ pairs, motion, disabled, pauseGroundPickin
         </p>)}
       {!manual.pending && samples[0] && samples[1] && <p>{samples[0].pngBase64 === samples[1].pngBase64 ? '本次缩略 PNG 字节相同' : '本次缩略 PNG 字节不同'}；非像素完整、姿势或接触等价证明。</p>}
     </>}
-    <small>只抽查当前原生帧，不是连续、原速或慢放播放。按当帧可见轮廓底缘辅助对齐，不继承静帧手标地面。无法证明的差异、接触与中间帧留未知。</small>
   </section>;
 }

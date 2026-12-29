@@ -56,7 +56,20 @@
   font: var(--ui-font-secondary);
 }
 
-.shot-template-dialog input:not([type='checkbox']) {
+.shot-template-dialog[data-comparing='true'] {
+  width: min(100%, 1120px);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.shot-audition {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-dialog > select,
+.shot-template-dialog input:not([type='checkbox'], [type='range']) {
+  max-width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-medium);

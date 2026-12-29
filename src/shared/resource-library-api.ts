@@ -144,6 +144,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('arsenal-cache'), ...NativeScope, action: z.enum(['status', 'choose', 'configure', 'clear', 'cancel-clear', 'choose-knowledge', 'cancel-knowledge', 'initialize-knowledge-queue', 'recover-knowledge-queue', 'choose-results', 'cancel-results']),
     budgetMiB: z.int().min(16).max(192).optional(), visualWorkload: ArsenalVisualWorkloadSchema.optional(), visualDevicePreference: ArsenalVisualDevicePreferenceSchema.optional() }),
   z.strictObject({ kind: z.literal('shelf-transfer'), ...NativeScope, mode: z.enum(['backup', 'restore', 'relocate']),
+    adoptDossier: z.uuid().optional(),
     plan: z.uuid().optional(), apply: z.boolean().optional(), includeKnowledge: z.boolean().optional(), knowledgeOnly: z.boolean().optional(), ids: z.array(z.uuid()).min(1).optional(),
     knowledgeHandoff: z.literal(true).optional(), knowledgeDossierIds: z.array(z.hash('sha256')).min(1).max(48).refine(ids => new Set(ids).size === ids.length).optional(),
     sampleOffset: z.int().nonnegative().optional(), issueOffset: z.int().nonnegative().optional(), knowledgeSourceOffset: z.int().nonnegative().optional() }),

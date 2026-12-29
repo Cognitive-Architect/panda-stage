@@ -11,6 +11,7 @@ import { LayerMotionLane } from './LayerMotionLane';
 import { ShotCameraLane } from './ShotCameraLane';
 import {
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -46,7 +47,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { discretePropertyKeyId, frameIndexForTimeMs, frameTimeMs, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch, type Project } from '../../../domain';
-import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation, timelineTrialTime } from '../assets/arsenalDrag';
+import { effectDrivers } from '../../../domain/services/EffectCueService';
+import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, isSoundTrial, subscribeTrialInvalidation, timelineTrialTime, type TrialDestination } from '../assets/arsenalDrag';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -422,15 +424,17 @@ export function TimelineDock({
     : desktopLabelWidth(viewportWidth || 650);
   const contentWidth = Math.max(0, viewportWidth - laneLabelWidth);
   const outerTrackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
-  const timelineCharacterScope = !clipGesturesSuspended && instanceScope?.shotId === currentShotId
-    && instanceScope.projectInstanceId === projectInstance
-    ? ({ layerId: instanceScope.layerId, selection: instanceSelection } satisfies TimelineCharacterScope)
-    : undefined;
+  const timelineCharacterScope = useMemo<TimelineCharacterScope | undefined>(() =>
+    !clipGesturesSuspended && instanceScope?.shotId === currentShotId && instanceScope.projectInstanceId === projectInstance
+      ? { layerId: instanceScope.layerId, selection: instanceSelection }
+      : undefined, [clipGesturesSuspended, currentShotId, instanceScope, instanceSelection, projectInstance]);
   // Retain scoped/outer view identity while temporarily suspended by playback or the host.
   const trackScopeKey = instanceScope?.layerId
     ? `${outerTrackScopeKey}:character:${instanceScope.layerId}` : outerTrackScopeKey;
   const expandedTrackIds = ui.expandedTracksByScope[trackScopeKey] ?? [];
-  const trackProjection =
+  // The ruler and current-key markers move during scrubbing, but the tracks
+  // and their authored key/clip snap points stay put until the shot changes.
+  const trackProjection = useMemo(() =>
     shot && snapshot
       ? buildTimelineTrackProjection({
           project: snapshot.project,
@@ -441,7 +445,13 @@ export function TimelineDock({
           searchQuery: timelineCharacterScope ? '' : ui.trackSearchQuery,
           characterScope: timelineCharacterScope,
         })
-      : null;
+      : null, [shot, snapshot, selectedLayerId, batchLayerIds, timelineCharacterScope, ui.trackFilter, ui.trackSearchQuery]);
+  const rulerSnapCandidates = useMemo(() => shot ? collectShotSnapCandidates({
+    shot,
+    playheadMs: 0,
+    includePlayhead: false,
+    includeTicks: false,
+  }) : [], [shot]);
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (instanceScope && !scopedScroll.current) {
@@ -489,8 +499,10 @@ export function TimelineDock({
     item.kind === 'part-attachment' && visibleAttachmentIds.has(timelineTimeSelectionKey(item)));
   const attachmentClipboard = useSyncExternalStore(subscribeDopeSheetClipboard, getPartAttachmentClipboard);
   const [spacerRulerHost, setSpacerRulerHost] = useState<HTMLDivElement | null>(null);
-  const visiblePropertyRefs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
-  const timeKeyRefs = new Map(visiblePropertyRefs.map((ref) => [timelineTimeSelectionKey(ref), ref]));
+  const { visiblePropertyRefs, timeKeyRefs } = useMemo(() => {
+    const refs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
+    return { visiblePropertyRefs: refs, timeKeyRefs: new Map(refs.map(ref => [timelineTimeSelectionKey(ref), ref])) };
+  }, [trackProjection]);
   const findButton = useRef<HTMLButtonElement>(null);
   const batchTimeButton = useRef<HTMLButtonElement>(null);
   const {
@@ -606,11 +618,29 @@ export function TimelineDock({
   const arsenalContext = snapshot && shot && projectInstance !== null && !clipGesturesSuspended &&
     !isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext)
     ? { projectId: snapshot.project.id, projectInstanceId: projectInstance, projectRevision: snapshot.revision, shotId: shot.id } : null;
-  function arsenalTime(event: DragEvent<HTMLDivElement>) {
+  function arsenalTarget(event: DragEvent<HTMLDivElement>): Extract<TrialDestination, {kind:'timeline'}> | null {
     if (!arsenalContext || !snapshot || !shot || !hasCurrentTrialDrag(event.dataTransfer, arsenalContext)) return null;
     if (event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer, .timeline-names-resizer, .timeline-loop-handle')) return null;
-    return timelineTrialTime({ clientX: event.clientX, trackLeft: event.currentTarget.getBoundingClientRect().left,
+    const timeMs = timelineTrialTime({ clientX: event.clientX, trackLeft: event.currentTarget.getBoundingClientRect().left,
       visibleTrackLeft: scrollRef.current?.getBoundingClientRect().left, labelWidth: laneLabelWidth, pixelsPerMs, durationMs, fps: snapshot.project.fps });
+    if (timeMs === null || !(event.target instanceof Element)) return null;
+    const track = event.target.closest<HTMLElement>('[data-track-kind]')?.dataset.trackKind;
+    const ruler = event.target.closest('[data-timeline-layer="ruler"]');
+    const action = event.target.closest<HTMLElement>('[data-timeline-clip-kind="character-action"]')?.dataset.actionId;
+    if (isSoundTrial()) {
+      if (!ruler && track !== 'sfx' && !action) return null;
+      const matches = effectDrivers(shot).filter(row => row.driver.kind !== 'audio' && (action ?
+        row.driver.kind === 'event' && row.driver.id === action : Math.abs(row.timeMs - timeMs) * pixelsPerMs <= 7));
+      if (action && !matches.length) return null;
+      const only = matches.length === 1 ? matches[0] : undefined;
+      return { kind: 'timeline', timeMs: only?.timeMs ?? timeMs, sound: matches.map(row => row.driver), label: only?.label };
+    }
+    if (track) return null;
+    const layerId = event.target.closest<HTMLElement>('[data-layer-group]')?.dataset.layerGroup;
+    const layer = shot.layers.find(item => item.id === layerId);
+    if (layerId && (!layer || layer.locked)) return null;
+    const actor = layer?.source.kind === 'character' || layer?.source.kind === 'animation';
+    return { kind: 'timeline', timeMs, ...(actor && { layerId, label: layer.name + (action ? ' · 动作' : '') }) };
   }
 
   const groupDrag = useTimelineGroupDrag({
@@ -628,10 +658,8 @@ export function TimelineDock({
     Math.ceil(trackWidth / 86),
     ui.timeDisplayMode,
   );
-  const navigableKeyTimes = collectNavigableKeyTimes(
-    shot,
-    ui.focusedTrackLayerId ?? selectedLayerId,
-  );
+  const focusLayerId = ui.focusedTrackLayerId ?? selectedLayerId;
+  const navigableKeyTimes = useMemo(() => collectNavigableKeyTimes(shot, focusLayerId), [shot, focusLayerId]);
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (viewport?.clientWidth) syncTimelineRulerScroll(viewport, ui.scrollPx);
@@ -744,15 +772,7 @@ export function TimelineDock({
         snapEnabled: timelineUiStore.getSnapshot().snapEnabled,
         bypassAuxiliarySnap: bypassAuxSnap,
         alignToFrameGrid: true,
-        candidates: collectShotSnapCandidates({
-          shot,
-          playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
-          ticks,
-          includePlayhead: false,
-          includeKeys: true,
-          includeClipEdges: true,
-          includeTicks: false,
-        }),
+        candidates: rulerSnapCandidates,
       });
       targetTime = snapResult.timeMs;
       timelineUiStore.setSnapGuideTimeMs(snapResult.guideTimeMs);
@@ -783,9 +803,14 @@ export function TimelineDock({
   };
 
   const handleRulerPointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (rulerDragRef.current?.pointerId === event.pointerId) {
-      endRulerDrag(event.type !== 'pointerup');
+    const drag = rulerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    // The last pointermove can be coalesced before release. Cancel/lost
+    // capture coordinates do not describe a requested seek.
+    if (event.type === 'pointerup' && event.clientX !== drag.lastClientX) {
+      seekFromClientX(event.clientX, event.altKey);
     }
+    endRulerDrag(event.type !== 'pointerup');
   };
 
   const handleNamesResizerPointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
@@ -1624,16 +1649,16 @@ export function TimelineDock({
               onDragOverCapture={event => {
                 if (!hasTrialDrag(event.dataTransfer)) return;
                 event.preventDefault(); event.stopPropagation();
-                const time = arsenalTime(event);
-                setArsenalDropTime(time);
-                event.dataTransfer.dropEffect = time === null ? 'none' : 'copy';
+                const target = arsenalTarget(event);
+                setArsenalDropTime(target?.timeMs ?? null);
+                event.dataTransfer.dropEffect = target ? 'copy' : 'none';
               }}
               onDropCapture={event => {
                 if (!hasTrialDrag(event.dataTransfer)) return;
                 event.preventDefault(); event.stopPropagation();
-                const time = arsenalTime(event);
+                const target = arsenalTarget(event);
                 setArsenalDropTime(null);
-                if (time !== null) dropTrial(event.dataTransfer, arsenalContext, { kind: 'timeline', timeMs: time });
+                if (target) dropTrial(event.dataTransfer, arsenalContext, target);
               }}
               onDragLeave={event => {
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setArsenalDropTime(null);
@@ -1641,7 +1666,7 @@ export function TimelineDock({
             >
               {arsenalDropTime !== null && <div className="timeline-arsenal-trial-marker" aria-live="polite"
                 style={{ left: laneLabelWidth + timeToPx(arsenalDropTime, pixelsPerMs) }}>
-                <span>插入片段 · {formatTimecode(arsenalDropTime)}（不写入）</span>
+                <span>{isSoundTrial() ? '试听' : '插入片段'} · {formatTimecode(arsenalDropTime)}（不写入）</span>
               </div>}
               <div
                 aria-label="时间标尺"

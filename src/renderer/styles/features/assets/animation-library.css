@@ -35,6 +35,7 @@
 }
 
 .animation-library-item:focus-visible,
+.animation-preview-header button:focus-visible,
 .animation-preview-controls button:focus-visible,
 .animation-preview-seek input:focus-visible {
   outline: 3px solid var(--ui-color-focus-ring, rgb(149 224 172 / 80%));
@@ -80,6 +81,47 @@
   display: grid;
   min-width: 0;
   gap: 2px;
+}
+
+.animation-preview-header button {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium, 10px);
+  color: var(--ui-color-text-primary, #eef6f0);
+  background: var(--ui-color-surface-raised, #17211b);
+  cursor: pointer;
+}
+
+.animation-preview-header button[aria-pressed="true"] {
+  border-color: var(--ui-color-selected-border, #7fc794);
+}
+
+.animation-compare-loss {
+  overflow: hidden;
+  color: var(--ui-color-text-secondary, #aebfb4);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.animation-preview-stage[data-comparing] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto 1fr;
+  gap: 8px 14px;
+  color: var(--ui-color-text-secondary, #aebfb4);
+  font-size: 12px;
+}
+
+.animation-preview-stage .animation-compare-source {
+  display: grid;
+  place-items: center;
+}
+
+.animation-compare-source .animation-preview-raster img {
+  position: static;
+  width: 100%;
+  height: 100%;
 }
 
 .animation-preview-stage {

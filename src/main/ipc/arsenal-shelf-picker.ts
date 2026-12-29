@@ -10,7 +10,7 @@ export type ShelfTools = Pick<ArsenalShelf, 'transfer'> & {
 };
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
 type Plan = { mode: Request['mode']; libraryToken: string; id: string; location: string; copied: boolean; knowledgeHandoff?: boolean;
-  preview?: { idsKey: string; sourceVersion?: string; destinationVersion?: string }; destinationVersion?: string };
+  preview?: { idsKey: string; sourceVersion?: string; destinationVersion?: string; priorId?: string }; destinationVersion?: string };
 
 const selectionKey = (ids?: string[], knowledge = false, knowledgeOnly = false, knowledgeDossierIds?: string[], knowledgeHandoff = false) => JSON.stringify([ids ? [...new Set(ids)].sort() : null, knowledge, knowledgeOnly, knowledgeDossierIds ? [...knowledgeDossierIds].sort() : null, knowledgeHandoff]);
 
@@ -52,6 +52,9 @@ export function createShelfPicker(tools: ShelfTools) {
       const selected = current;
       const idsKey = selectionKey(ids, includeKnowledge, knowledgeOnly, knowledgeDossierIds, knowledgeHandoff);
       const preview = selected.preview;
+      if (request.adoptDossier && (!apply || mode !== 'restore' || knowledgeDossierIds?.length !== 1 ||
+          preview?.priorId !== request.adoptDossier))
+        throw new ShelfNotice('请先单独预览一组有分歧的档案。');
       if (apply && ((knowledgeHandoff && !knowledgeDossierIds?.length) || !preview || preview.idsKey !== idsKey || !preview.sourceVersion || (mode !== 'backup' && !preview.destinationVersion)))
         throw new ShelfNotice('请先预览本次所选范围。');
       // A failed re-preview or interrupted valid apply cannot reuse authority
@@ -60,10 +63,12 @@ export function createShelfPicker(tools: ShelfTools) {
       const params = { ids, issueOffset, sampleOffset, knowledgeSourceOffset, apply, includeKnowledge, knowledgeOnly, ...(knowledgeDossierIds && { knowledgeDossierIds }), ...(knowledgeHandoff && { knowledgeHandoff }), ...(apply && { expectedSourceVersion: preview?.sourceVersion, ...(mode !== 'backup' && { expectedDestinationVersion: preview?.destinationVersion }) }) };
       const report = await tools.transfer(directory, mode === 'relocate'
         ? { type: mode, destination: selected.location, ...params }
-        : { type: mode, file: selected.location, ...params }, controller.signal);
+        : { type: mode, file: selected.location, ...params,
+          ...(request.adoptDossier && { correctionPriorId: request.adoptDossier }) }, controller.signal);
       if (controller.signal.aborted) return { status: 'cancelled' };
       if (apply) { selected.copied = true; selected.destinationVersion = report.destinationVersion; }
-      else selected.preview = { idsKey, sourceVersion: report.sourceVersion, destinationVersion: report.destinationVersion };
+      else selected.preview = { idsKey, sourceVersion: report.sourceVersion, destinationVersion: report.destinationVersion,
+        priorId: report.knowledgeDossiers?.samples[0]?.comparison?.priorId };
       return { status: 'shelf-transfer', label: path.basename(selected.location), plan: selected.id, report };
     } catch (error) {
       if (controller.signal.aborted) return { status: 'cancelled' };

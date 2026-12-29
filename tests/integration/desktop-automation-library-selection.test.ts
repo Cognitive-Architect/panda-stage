@@ -20,10 +20,11 @@ import type { Project } from '../../src/domain/models/project';
 import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
 import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import * as windowsVolume from '../../src/main/services/windows-volume';
+import * as motionRanges from '../../src/main/services/fla-source-motion-range';
 import * as selectedVersions from '../../src/main/services/selected-source-version';
 import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
-import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { searchDesktopLibrary, searchDesktopLibraryMotion } from '../../src/main/ipc/desktop-automation-library';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema, type ArsenalHandoffPresentationPins } from '../../src/shared/fla-library-api';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -323,6 +324,118 @@ it('previews the second of two identically named scenes, follows the first visib
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it('finds the named hand moving after F23 and returning to its start without stitching in a different hand', async () => {
+  // Library search resolves its root before calling the permission probe.
+  // Windows TEMP may spell the same directory with different casing or a short name.
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-returning-hand-')));
+  const archive = await JSZip.loadAsync(await twoActors());
+  const document = await archive.file('DOMDocument.xml')!.async('string');
+  const key = (frame: number, duration: number, name: string, x: number) =>
+    `<DOMFrame index="${frame}" duration="${duration}"><elements>` +
+    `<DOMSymbolInstance name="${name}" libraryItemName="甲/背面" symbolType="graphic" loop="single frame">` +
+    `<matrix><Matrix a="1" b="0" c="0" d="1" tx="${x}" ty="40"/></matrix></DOMSymbolInstance></elements></DOMFrame>`;
+  const hand = (layer: string, middle: string) => `<DOMLayer name="${layer}"><frames>` +
+    key(0, 24, 'right', 0) + key(24, 1, 'right', 0) + key(25, 1, middle, 10) +
+    key(26, 10, 'right', 0) + '</frames></DOMLayer>';
+  archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+    '<layers>' + hand('右手', 'right') + hand('换人', 'other') +
+    '<DOMLayer name="身体"><frames>' + key(0, 36, 'body', 0) + '</frames></DOMLayer></layers>'));
+  const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '0.1.0', getWindow: () => null, libraryShelf: shelf });
+  try {
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    await shelf.setAgentAccess(dir, { level: 5 });
+    const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(dir, descriptor));
+    const result = (await run('library.motion', { roots: [dir], minPathLength: 20, maxDisplacement: 0 })).data;
+    expect(result.candidates).toMatchObject([{ range: { sourceLayerName: '右手' },
+      motion: { delta: { x: 0, y: 0 }, pathLength: 20, maxExcursion: 10, turns: [25], frameRate: 30 } }]);
+    const boundary = key(0, 24, 'left', 0) + key(24, 2, 'left', 10) + key(26, 1, 'left', 0) + key(27, 9, 'other', 50);
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+      '<layers><DOMLayer name="左手"><frames>' + boundary + '</frames></DOMLayer></layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    expect((await run('library.motion', { roots: [dir], minPathLength: 20, maxDisplacement: 0 })).data.candidates)
+      .toMatchObject([{ range: { startFrameIndex: 23, endFrameIndex: 26 }, motion: { turns: [25], pathLength: 20 } }]);
+    const layers = Array.from({ length: 13 }, (_, i) =>
+      `<DOMLayer name="背景${i}"><frames>${key(0, 36, 'still', 0)}</frames></DOMLayer>`).join('');
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
+      '<layers>' + layers + hand('右手', 'right') + '</layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    let page = (await run('library.motion', { roots: [dir], minPathLength: 20, minTurns: 1 })).data;
+    expect(page.candidates).toEqual([]);
+    const first = page.continuations[0];
+    const originalDiscover = motionRanges.discoverFlaSourceMotionRanges;
+    const discover = vi.spyOn(motionRanges, 'discoverFlaSourceMotionRanges');
+    const time = vi.spyOn(Date, 'now');
+    try {
+      discover.mockImplementationOnce(async (source, execution, cursor) =>
+        originalDiscover(source, { ...execution, yieldToEventLoop: async () => {
+          await execution.yieldToEventLoop();
+          time.mockReturnValue(Date.now() + 9000);
+        } }, cursor));
+      const expired = (await run('library.motion', { roots: [dir] })).data;
+      expect(expired).toMatchObject({ coverage: { budgetLimited: true },
+        continuations: [{ name: 'library.motion', params: { resume: { relativePath: 'return.fla', element: 0 } } }] });
+    } finally { time.mockRestore(); discover.mockRestore(); }
+    for (let i = 0; i < 4 && page.continuations.length; i++) {
+      const next = page.continuations[0];
+      page = (await run(next.name, next.params)).data;
+    }
+    expect(page.candidates).toMatchObject([{ range: { sourceLayerName: '右手' }, motion: { turns: [25] } }]);
+    const secondFile = path.join(dir, 'z.fla');
+    await writeFile(secondFile, await twoActors());
+    let revoked = false;
+    const index = createDesktopLibraryDirectoryIndex();
+    try {
+      const response = await searchDesktopLibraryMotion({ name: 'library.motion', roots: [dir], minPathLength: 20 },
+        new AbortController().signal, index, file => {
+          if (file === secondFile) revoked = true;
+          return !revoked || file === secondFile;
+        });
+      expect(revoked).toBe(true);
+      expect(response).toMatchObject({ ok: true, data: { continuations: [] } });
+    } finally { index.close(); }
+    await writeFile(path.join(dir, 'return.fla'), await twoActors());
+    expect((await run(first.name, first.params)).data).toMatchObject({ candidates: [], coverage: { sourcesUnknown: 1 } });
+    const extra = (frame: number, x: number) => key(frame, 1, 'still', 0).replace('</elements>',
+      key(frame, 1, 'late', x).split('<elements>')[1]!.split('</elements>')[0]!.replace('甲/背面', '乙/背面') + '</elements>');
+    const cases = [
+      ['临界折返', key(0, 23, 'right', 0) + key(23, 1, 'right', 10) + key(24, 12, 'right', 0)],
+      ['末帧', key(0, 35, 'right', 0) + key(35, 1, 'right', 10)],
+      ['同层追加', key(0, 2, 'still', 0) + extra(2, 0) + extra(3, 10) + extra(4, 0)],
+      ['落点近', key(0, 1, 'arm', 0) + key(1, 1, 'arm', 10) + key(2, 3, 'arm', 15)],
+      ['落点远', key(0, 1, 'arm', 0) + key(1, 1, 'arm', 10) + key(2, 3, 'arm', 25)],
+    ];
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u, '<layers>' +
+      cases.map(([name, frames]) => `<DOMLayer name="${name}"><frames>${frames}</frames></DOMLayer>`).join('') + '</layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    const moving = (await run('library.motion', { roots: [dir], minPathLength: 10 })).data;
+    expect(moving.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ motion: expect.objectContaining({ turns: [23], pathLength: 20 }) }),
+      expect.objectContaining({ range: expect.objectContaining({ sourceLayerName: '末帧', endFrameIndex: 35 }) }),
+      expect.objectContaining({ range: expect.objectContaining({ sourceLayerName: '同层追加', occurrenceSymbol: '乙/背面' }) }),
+    ]));
+    const landings = moving.candidates.filter((row: { range: { sourceLayerName: string } }) => row.range.sourceLayerName.startsWith('落点'));
+    expect(landings).toMatchObject([15, 25].map(x => ({ motion: { replay: {
+      poses: [{ frameIndex: 0, x: 0 }, { frameIndex: 2, x }, { frameIndex: 4, x }],
+      neighbourhoods: [{ frameIndex: 2, startFrameIndex: 1, endFrameIndex: 3 }],
+    } } })));
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u, '<layers><DOMLayer name="长动作"><frames>' +
+      key(0, 80, 'long', 0) + '</frames></DOMLayer><DOMLayer name="折返保持"><frames>' +
+      key(0, 22, 'held', 0) + key(22, 2, 'held', 10) + key(24, 12, 'held', 0) +
+      '</frames></DOMLayer><DOMLayer name="逐帧保持"><frames>' + key(0, 22, 'held', 0) +
+      key(22, 1, 'held', 10) + key(23, 1, 'held', 10) + key(24, 12, 'held', 0) + '</frames></DOMLayer></layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    const all = (await run('library.motion', { roots: [dir] })).data.candidates;
+    const tested = new Set(all.filter((c: { range: { sourceLayerName: string } }) => c.range.sourceLayerName === '长动作')
+      .flatMap((c: { motion: { samples: { frameIndex: number }[] } }) => c.motion.samples.map(s => s.frameIndex)));
+    expect.soft([...tested]).toEqual(Array.from({ length: 80 }, (_, index) => index));
+    expect(all.filter((c: { motion: { pathLength: number } }) => c.motion.pathLength === 20)).toHaveLength(2);
+  } finally { await close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translation across one authored span on the native socket (%s fps)', async frameRate => {
   const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-source-motion-'));
   const source = path.join(dir, 'movement.fla');
@@ -335,7 +448,11 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
     '</elements></DOMFrame><DOMFrame index="8" duration="1" keyMode="15872"><elements>' + occurrence(to, 40) +
     '</elements></DOMFrame></frames></DOMLayer>';
   archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
-    '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) + '</layers>'));
+    '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) +
+    '<DOMLayer name="再出场"><frames>' + [0, 3, 6].map(frame =>
+      '<DOMFrame index="' + frame + '" duration="3"><elements>' +
+      (frame === 3 ? '' : occurrence(10, 60).replace('甲/背面', '乙/背面').replace(' libraryItemName', ' name="same" libraryItemName')) +
+      '</elements></DOMFrame>').join('') + '</frames></DOMLayer></layers>'));
   const raw = await archive.generateAsync({ type: 'nodebuffer' });
   await writeFile(source, raw);
   const service = inspector(frameRate);
@@ -379,6 +496,29 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
       const precise = (await run('library.inspect.frames', preciseParams)).data;
       expect(precise).toMatchObject({ range: { startFrameIndex: 0, endFrameIndex: 7, occurrenceSymbol: '甲/背面', sourceLayerName: '向右' },
         motion: { direction: 'right' }, nextCommand: selectedStatus.actions.sequence });
+      const cut = (await run('library.inspect.frames', { ...preciseParams, motionCuts: [
+        { label: '准备', startFrameIndex: 0, endFrameIndex: 2 }, { label: '伸手', startFrameIndex: 3, endFrameIndex: 6 },
+      ] })).data;
+      expect(cut.segments).toMatchObject([
+        { label: '准备', motion: { pathLength: 20 }, nextCommand: { params: { frameIndex: 0, motionSelection: { endFrameIndex: 2 } } } },
+        { label: '伸手', motion: { pathLength: 30 }, nextCommand: { params: { frameIndex: 3, expectedSource: match.sourceVersion,
+          motionSelection: { digest: match.sourceDigest, sourceLayerName: '向右', startFrameIndex: 3, endFrameIndex: 6 } } } },
+      ]);
+      expect(cut.context).toMatchObject({ before: null, after: 8 });
+      expect(cut.nextCommand).toBeUndefined();
+      expect(cut.combinedNextCommand?.params.motionSelection).toMatchObject({
+        digest: match.sourceDigest, startFrameIndex: 0, endFrameIndex: 6, sourceLayerName: '向右',
+      });
+      const gap = (await run('library.inspect.frames', { ...preciseParams, motionCuts: [
+        { startFrameIndex: 0, endFrameIndex: 2 }, { startFrameIndex: 4, endFrameIndex: 7 },
+      ] })).data;
+      expect(gap.combinedNextCommand).toBeUndefined();
+      expect(precise.motion.replay).toMatchObject({ keyframes: [0], poses: [
+        { frameIndex: 0, x: 20 }, { frameIndex: 7, x: 90 },
+      ], emotion: 'unknown', contact: 'unknown' });
+      await expect(run('library.inspect.frames', { ...preciseParams, motionCuts: [
+        { startFrameIndex: 0, endFrameIndex: 8 },
+      ] })).rejects.toThrow();
       await expect(run('library.inspect.frames', { ...preciseParams, motionRange: { ...precise.range, sourceLayerName: '向左' } })).rejects.toThrow();
       await expect(run('library.inspect.frames', { ...preciseParams, motionRange: { ...precise.range, endFrameIndex: 6 } })).rejects.toThrow();
       const sequenceAction = precise.nextCommand;
@@ -387,6 +527,60 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
       await vi.waitFor(async () => expect((await run('fla.inspect.sequence.status', { jobId: selected.jobId, sequenceId: selectedSequenceId })).data)
         .toMatchObject({ status: 'completed', completedFrameCount: 8 }));
       expect(jobs.sequenceManifest(selected.jobId, selectedSequenceId)?.range).toMatchObject({ startFrameIndex: 0, endFrameIndex: 7 });
+      const sessionId = jobs.sequenceManifest(selected.jobId, selectedSequenceId)!.sessionId;
+      expect(await jobs.motionForSequence(sessionId, selectedSequenceId, () => true)).toMatchObject({
+        layerName: '向右', symbol: '甲/背面', sourceTimelineIndex: 0,
+      });
+      expect(await jobs.motionForSequence(sessionId, selectedSequenceId, () => false)).toBeNull();
+      const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf });
+      try {
+        const read = async (operation: unknown) => FlaLibraryResultSchema.parse(
+          await browser.read(dir, FlaLibraryOperationSchema.parse(operation)));
+        const preview = await read({ kind: 'inspect', relativePath: 'movement.fla',
+          sourceVersion: match.sourceVersion, sourceTimelineIndex: 0 });
+        if (preview.kind !== 'preview') throw Error('Missing scene');
+        const ref = { jobId: preview.jobId, previewId: preview.previewId };
+        const choices = await read({ ...ref, kind: 'motion-ranges' });
+        if (choices.kind !== 'motion-ranges') throw Error('Missing motion choices');
+        expect(choices.items.map(row => row.subject.sourceLayerName)).toEqual(['向右', '向左', '再出场', '再出场']);
+        const clip = { startFrameIndex: 1, endFrameIndex: 6, subject: choices.items[0]!.subject };
+        const inspectMotion = jobs.symbolFrames.bind(jobs);
+        let enter!: () => void, release!: () => void;
+        const began = new Promise<void>(resolve => { enter = resolve; });
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const pending = vi.spyOn(jobs, 'symbolFrames').mockImplementationOnce(async (...args) => {
+          enter();
+          await gate;
+          return inspectMotion(...args);
+        });
+        const started = vi.spyOn(jobs, 'startSequence');
+        try {
+          const play = browser.read(dir, { kind: 'rehearse', ...ref, clip });
+          await began;
+          await browser.read(dir, { kind: 'rehearsal-stop', ...ref });
+          release();
+          expect(await play.catch(() => 'error')).toBeNull();
+          expect(started).not.toHaveBeenCalled();
+        } finally { release(); pending.mockRestore(); started.mockRestore(); }
+        const adopt = async (subject: typeof clip.subject) => {
+          const adopted = await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: { ...clip, subject } });
+          if (adopted.kind !== 'ready' || adopted.prepared.mode !== 'sequence') throw Error('Missing sequence');
+          const { manifest } = adopted.prepared;
+          expect(manifest.range).toMatchObject({ startFrameIndex: 1, endFrameIndex: 6 });
+          expect(await jobs.motionForSequence(manifest.sessionId, manifest.sequence.requestId, () => false))
+            .toMatchObject({ layerName: subject.sourceLayerName, sourceTimelineIndex: 0, symbol: '甲/背面' });
+          return manifest.sequence.requestId;
+        };
+        expect(await adopt(clip.subject)).not.toBe(await adopt(choices.items[1]!.subject));
+        await expect(adopt({ ...clip.subject, sourceLayerName: '不存在' })).rejects.toThrow();
+        await expect(adopt({ ...clip.subject, sourceAddress: 'scene:0/layer-0-instance-other/0' })).rejects.toThrow();
+        await expect(read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
+          startFrameIndex: 6, endFrameIndex: 8, subject: choices.items[2]!.subject,
+        } })).rejects.toThrow();
+        expect((await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
+          startFrameIndex: 6, endFrameIndex: 8, subject: choices.items[3]!.subject,
+        } })).kind).toBe('ready');
+      } finally { browser.close(); }
       await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
         digest: '0'.repeat(64) } })).rejects.toThrow();
       await shelf.setAgentAccess(dir, { level: 1 });
@@ -475,6 +669,35 @@ async function consumerQueueFixture() {
   }
   return { open, dir, materials, cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
+
+it('keeps exact scene-board ranges and gaps on the same authorized cast rows across reopen', async () => {
+  const fixture = await consumerQueueFixture();
+  let session = await fixture.open();
+  try {
+    const batchId = randomUUID(), cues = [
+      { role: '掌柜', beat: '接碗', tier: 'chain', direction: 'performance', sounds: ['碰桌'], gaps: ['缺收手'],
+        range: { startFrameIndex: 0, endFrameIndex: 0 } },
+      { role: '掌柜', beat: '侧身', tier: 'alternate', direction: 'explore' },
+    ];
+    const request = { type: 'submit', batchId, retain: true, candidates: session.candidates.slice(0, 2), cues };
+    expect(await session.queue(request)).toMatchObject({ batch: { batchId } });
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ completed: 2 }), { timeout: 10_000 });
+    session.close(); session = await fixture.open();
+    await expect(session.queue({ ...request, cues: [...cues].reverse() })).rejects.toThrow(/identity changed/u);
+    const browser = createFlaSymbolBrowser(() => session.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const read = async () => FlaLibraryResultSchema.parse(await browser.read(fixture.materials, { kind: 'inspection-handoff', batchId }));
+      expect(await read()).toMatchObject({ rows: [
+        { status: 'retained', card: { candidate: { libraryItemName: '甲/背面' } }, cue: cues[0] },
+        { status: 'retained', card: { candidate: { libraryItemName: '乙/背面' } }, cue: cues[1] },
+      ] });
+      await session.shelf.setAgentPreview(fixture.materials, false);
+      const denied = await read();
+      expect(denied).toMatchObject({ rows: [{ status: 'unavailable' }, { status: 'unavailable' }] });
+      expect(JSON.stringify(denied)).not.toMatch(/掌柜|收手|侧身|碰桌|背面/u);
+    } finally { browser.close(); }
+  } finally { session.close(); await fixture.cleanup(); }
+}, 20_000);
 
 it('blocks queue native dispatch after a late L2 downgrade and denies lexical aliases before probing or hashing', async () => {
   const fixture = await consumerQueueFixture();
@@ -2370,6 +2593,31 @@ it('records native actor trial success and failure and preserves the old evidenc
   } finally { await close(); }
 });
 
+it('pins the original FLA for assistant handoff while preserving the repaired preview for adoption', async () => {
+  const { dir, browser, close } = await rehearsalFixture(3);
+  try {
+    // A legacy export declares an extra 54 bytes for the ZIP directory.
+    // The existing importer fixes only this length in its private copy.
+    const file = path.join(dir, 'trial.fla');
+    const bytes = await readFile(file);
+    const normalized = createHash('sha256').update(bytes).digest('hex');
+    bytes.writeUInt32LE(bytes.readUInt32LE(bytes.length - 10) + 54, bytes.length - 10);
+    await writeFile(file, bytes);
+    const expectedDigest = createHash('sha256').update(bytes).digest('hex');
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing recovered candidate');
+    const { relativePath, libraryItemName, sourceVersion } = search.items[0];
+    const inspect = { kind: 'inspect' as const, relativePath, libraryItemName, sourceVersion };
+    await expect(browser.read(dir, { ...inspect, expectedDigest: normalized })).rejects.toThrow('来源已更新');
+    const item = await browser.read(dir, { ...inspect, expectedDigest });
+    if (item?.kind !== 'preview') throw Error('Missing recovered preview');
+    const { jobId, previewId } = item;
+    expect(await browser.read(dir, { kind: 'prepare', jobId, previewId, mode: 'snapshot' }))
+      .toMatchObject({ kind: 'ready', prepared: { source: { sha256: normalized } } });
+    expect(await readFile(file)).toEqual(bytes);
+  } finally { await close(); }
+}, 15_000);
+
 it('withholds an exact handoff rehearsal when its grant is revoked during native frame rendering', async () => {
   const { dir, jobs, shelf, pause, pending, resume, close } = await rehearsalFixture(3);
   const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
@@ -3563,6 +3811,61 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       return response;
     });
     expect(unplacedPreview.actions.snapshot).toBeTruthy();
+    // Taking the selected library definition is a separate operation. It
+    // must keep its own editable tree, without a made-up Scene occurrence.
+    const lookup = unplacedPreview.actions.parts;
+    const ownPreview = await run(lookup.name, lookup.params);
+    const standalone = await vi.waitFor(async () => {
+      const response = (await run('fla.inspect.parts.status',{jobId:unplacedJob,previewId:ownPreview.data.previewId})).data;
+      expect(response.status).toBe('completed');
+      return response;
+    });
+    expect(standalone.definitionCommand?.name).toBe('fla.graphic.import');
+    const take = standalone.definitionCommand;
+    const standaloneImport = await run(take.name,{...take.params,shotId,startTimeMs:0,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},
+      expectedRevision:store.getSnapshot()!.revision});
+    expect(standaloneImport.data).toMatchObject({layerId:expect.any(String),animationId:expect.any(String)});
+    const adopted = (await projects.open(target.projectRoot)).project;
+    expect(adopted.animations.find(row => row.id === standaloneImport.data.animationId)).toMatchObject({
+      kind:'fla-graphic',source:{sourceLibraryItemName:'道具/空闲'},structure:{frames:expect.any(Array)},
+    });
+    const newLayer = adopted.shots[0]!.layers.find(row => row.id === standaloneImport.data.layerId);
+    expect(newLayer?.source).toMatchObject({kind:'animation',animationId:standaloneImport.data.animationId});
+    expect(newLayer?.source).not.toHaveProperty('flaOccurrence');
+    expect(newLayer).toMatchObject({x:960,y:540});
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project.shots[0]!.layers.some(row => row.id === newLayer?.id)).toBe(false);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()!.project.shots[0]!.layers.at(-1)).toEqual(newLayer);
+    const second = await run(take.name,{...take.params,shotId,startTimeMs:200,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},
+      expectedRevision:store.getSnapshot()!.revision});
+    expect(second.data).toMatchObject({animationId:standaloneImport.data.animationId,layerId:expect.any(String)});
+    expect(second.data.layerId).not.toEqual(newLayer!.id);
+    const repeated = (await projects.open(target.projectRoot)).project;
+    expect(repeated.assets).toEqual(adopted.assets);
+    expect(repeated.animations).toEqual(adopted.animations);
+    expect(repeated.shots[0]!.layers.slice(0,-1)).toEqual(adopted.shots[0]!.layers);
+    // A shared recolour is an edit to both placed layers. Taking the
+    // original library drawing again must leave those edits alone.
+    const placed = repeated.animations.find(row => row.id === second.data.animationId)!;
+    if (!('kind' in placed) || placed.kind !== 'fla-graphic') throw Error('Missing placed Graphic');
+    const paint = placed.structure?.frames[0]?.layers[0]?.nodes[0];
+    if (paint?.type !== 'opaque' || paint.fallbackScope !== 'subtree') throw Error('Missing editable shape');
+    const art = repeated.assets.find(row => row.id === paint.fallbackAssetId)!;
+    layerStore.updateFlaGraphicShapeRegionFillColor({ layerId:newLayer!.id,frameOrdinal:0,nodePath:[paint.id],
+      svgText:await readFile(path.join(target.projectRoot,art.relativePath),'utf8'),mode:'definition',color:'#E53844' });
+    const recoloured = store.getSnapshot()!.project;
+    expect(recoloured.animations.find(row => row.id === placed.id)).toHaveProperty('flaGraphicSharedShapeOverrides.0');
+    const pristine = await run(take.name,{...take.params,shotId,startTimeMs:400,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},
+      expectedRevision:store.getSnapshot()!.revision});
+    expect(pristine.data).toMatchObject({animationId:expect.any(String),layerId:expect.any(String)});
+    expect(pristine.data.animationId).not.toBe(placed.id);
+    const fresh = (await projects.open(target.projectRoot)).project;
+    expect(fresh.animations.find(row => row.id === pristine.data.animationId)).not.toHaveProperty('flaGraphicSharedShapeOverrides');
+    expect(fresh.animations.slice(0,-1)).toEqual(recoloured.animations);
     const rejected = await run(unplacedPreview.actions.graphic.name,unplacedPreview.actions.graphic.params);
     await vi.waitFor(async () => {
       const response = (await run('fla.inspect.parts.status',{jobId:unplacedJob,previewId:rejected.data.previewId})).data;
@@ -3570,6 +3873,62 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       expect(response.nextCommand).toBeUndefined();
     });
     expect(await readFile(file)).toEqual(original);
+    // The asset browser used to offer only pixels for these two native occurrences.
+    const browser = createFlaSymbolBrowser(() => jobs);
+    try {
+      const selectGraphic = async (relativePath: string, frameIndex: number, timeline: { sourceTimelineIndex: number } | { libraryItemName: string }) => {
+        const page = await browser.read(dir, { kind: 'search', file: relativePath, search: '', scenes: 'sourceTimelineIndex' in timeline });
+        if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing drawing');
+        const preview = await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion: page.items[0].sourceVersion, frameIndex, ...timeline });
+        if (preview?.kind !== 'preview') throw Error('Missing preview');
+        const request = { kind: 'prepare', mode: 'graphic', jobId: preview.jobId, previewId: preview.previewId } as const;
+        const list = FlaLibraryResultSchema.parse(await browser.read(dir, request));
+        expect(list).toMatchObject({ kind: 'occurrences', frameIndex, items: [{}, {}] });
+        if (list.kind !== 'occurrences') throw Error('Expected a choice');
+        expect(list.items[0]!.unitId).not.toBe(list.items[1]!.unitId);
+        expect(list.items[0]!.x).toBeLessThan(list.items[1]!.x);
+        const choose = (unitId: string) => browser.read(dir, FlaLibraryOperationSchema.parse({ ...request, unitId }));
+        await expect(choose('part-999-missing0000')).rejects.toThrow();
+        expect(await choose(list.items[1]!.unitId)).toMatchObject({ kind: 'ready', prepared: {
+          mode: 'graphic', plan: { unitId: list.items[1]!.unitId },
+        } });
+      };
+      const pair = await JSZip.loadAsync(await twoActors());
+      pair.file('DOMDocument.xml', doc.replace('<DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/>',
+        instance(0, 10) + instance(0, 150)));
+      await writeFile(path.join(dir, 'pair.fla'), await pair.generateAsync({ type: 'nodebuffer' }));
+      await selectGraphic('pair.fla', 0, { libraryItemName: '乙/背面' });
+      await selectGraphic('later.fla', 2, { sourceTimelineIndex: 1 });
+      const listing = await browser.read(dir, {kind:'search',file:'later.fla',search:'空闲',includeLibrary:true});
+      if (listing?.kind !== 'page' || !listing.items[0]) throw Error('Missing library listing');
+      const raw = await browser.read(dir, { kind:'inspect', relativePath:'later.fla',
+        sourceVersion:listing.items[0].sourceVersion,libraryItemName:'道具/空闲' });
+      if (raw?.kind !== 'preview') throw Error('Missing library definition');
+      expect(raw.modes).toContain('definition');
+      const definition = FlaLibraryOperationSchema.parse({kind:'prepare',mode:'definition',jobId:raw.jobId,previewId:raw.previewId});
+      expect(FlaLibraryResultSchema.parse(await browser.read(dir, definition))).toMatchObject({
+        kind:'ready',prepared:{mode:'definition',plan:{unitId:take.params.plan.unitId}},
+      });
+      // A crowded sheet exceeds the Part raster budget. The source
+      // occurrence under a pixel is still addressable on its original frame.
+      const sheet = await JSZip.loadAsync(original);
+      sheet.file('DOMDocument.xml',(await sheet.file('DOMDocument.xml')!.async('string'))
+        .replace(instance(1,20) + instance(1,150),instance(1,20).repeat(32) + instance(1,150)));
+      await writeFile(path.join(dir,'sheet.fla'),await sheet.generateAsync({type:'nodebuffer'}));
+      const scenes = await browser.read(dir,{kind:'search',file:'sheet.fla',search:'',scenes:true});
+      if (scenes?.kind !== 'page' || !scenes.items[0]) throw Error('Missing crowded scene');
+      const stage = await browser.read(dir,{kind:'inspect',relativePath:'sheet.fla',
+        sourceVersion:scenes.items[0].sourceVersion,sourceTimelineIndex:1,frameIndex:2});
+      if (stage?.kind !== 'preview') throw Error('Missing crowded frame');
+      const drop = {kind:'prepare',mode:'graphic',jobId:stage.jobId,previewId:stage.previewId} as const;
+      expect(FlaLibraryResultSchema.parse(await browser.read(dir,drop))).toMatchObject({kind:'pick-occurrence',frameIndex:2});
+      const at = (x: number) => browser.read(dir,FlaLibraryOperationSchema.parse({...drop,pick:{x,y:52}}));
+      await expect(at(360)).rejects.toThrow();
+      const hit = FlaLibraryResultSchema.parse(await at(171));
+      expect(hit).toMatchObject({kind:'occurrences',frameIndex:2,items:[{address:'scene:1/layer-0-frame-2/32',firstFrame:1}]});
+      if (hit.kind !== 'occurrences') throw Error('Expected exact occurrence');
+      expect(await browser.read(dir,{...drop,unitId:hit.items[0]!.unitId})).toMatchObject({kind:'ready',prepared:{mode:'graphic'}});
+    } finally { browser.close(); }
   } finally {
     close(); parts.close(); snapshots.close(); shelf.close(); store.clear();
     await rm(dir,{recursive:true,force:true});

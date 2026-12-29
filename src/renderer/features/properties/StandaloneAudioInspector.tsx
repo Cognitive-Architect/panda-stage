@@ -16,6 +16,7 @@ export function StandaloneAudioInspector({ clip, title, snapshot, shotId, suspen
   const [error, setError] = useState('');
   const { resolveTrim, confirmDialog } = useImpactTrim(shotId, clip, setError);
   const panelRef = useRef<HTMLElement>(null);
+  const asset = snapshot.project.assets.find(row => row.id === clip.assetId);
   const instance = editorProjectStore.getProjectInstanceId();
   const scope = JSON.stringify([instance, shotId, clip.id, snapshot.revision, suspended]);
   const run = (command: () => void) => {
@@ -51,6 +52,12 @@ export function StandaloneAudioInspector({ clip, title, snapshot, shotId, suspen
       {field('裁剪入点', 'ms', clip.startMs, start => audioClipStore.trimStart(clip.id, Math.round(start)))}
       {field('裁剪出点', 'ms', clip.endMs, end => audioClipStore.trimEnd(clip.id, Math.round(end)))}
     </details>
+    {clip.syncPointSourceMs !== undefined && <details className="right-inspector-section">
+      <summary>响点与原录音</summary>
+      <p>{asset?.name} · {clip.offsetMs}–{clip.offsetMs+clip.endMs-clip.startMs} ms</p>
+      <p>原声 {clip.syncPointSourceMs} · 镜头 {clip.startMs+clip.syncPointSourceMs-clip.offsetMs} ms</p>
+      <small title={asset?.sha256}>版本 {asset?.sha256?.slice(0,12) ?? '待核'}</small>
+    </details>}
     {confirmDialog}
     {error && <p role="alert">{error}</p>}
   </section>;

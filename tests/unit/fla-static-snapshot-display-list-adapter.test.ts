@@ -490,11 +490,13 @@ function buildSnapAdapterFixture(
 }
 
 function buildRiggingAdapterFixtureResult(options: {
+  readonly layerDepthEnabled?: boolean;
   readonly childTween?: boolean;
   readonly childRigParent?: string;
   readonly parentRigId?: string;
   readonly childRigId?: string;
   readonly parentTween?: boolean;
+  readonly parentEndMotionDuration?: number;
   readonly parentFrameParent?: string;
   readonly withGrandparent?: boolean;
   readonly parentObjectCount?: number;
@@ -534,7 +536,9 @@ function buildRiggingAdapterFixtureResult(options: {
     : '';
   const parentEndAttributes = [
     'index="4"',
-    'keyMode="9728"',
+    options.parentEndMotionDuration === undefined
+      ? 'keyMode="9728"'
+      : `keyMode="22017" tweenType="motion" motionTweenSnap="true" duration="${options.parentEndMotionDuration}"`,
     ...(parentFrameParent !== undefined ? [`parentLayerIndex="${parentFrameParent}"`] : []),
     `rigPropagationMatrix="${rigPropagationMatrix}"`,
   ].join(' ');
@@ -561,7 +565,9 @@ function buildRiggingAdapterFixtureResult(options: {
   ])}</timelines></DOMDocument>`;
   const adapted = adaptFlaXflDisplaySource(documentXml, [{
     name: 'LIBRARY/rig-root.xml',
-    xml: graphic('rig-root', rootLayers),
+    xml: options.layerDepthEnabled
+      ? graphic('rig-root', rootLayers).replace('<DOMTimeline ', '<DOMTimeline layerDepthEnabled="true" ')
+      : graphic('rig-root', rootLayers),
   }, {
     name: 'LIBRARY/child-art.xml',
     xml: graphic('child-art', [layer('art', frame(0, shape()))]),
@@ -900,7 +906,8 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
 
   it('rejects unsupported BlurFilter combinations and interpolates an authored start filter', () => {
     const unsupportedEndFilters = [
-      '<frameFilters><GlowFilter/></frameFilters>',
+      '<frameFilters><GlowFilter knockout="true"/></frameFilters>',
+      '<frameFilters><GlowFilter inner="true"/></frameFilters>',
       '<frameFilters><BlurFilter blurX="0" blurY="33" quality="low"/></frameFilters>',
       '<frameFilters><BlurFilter blurX="0" blurY="256"/></frameFilters>',
       '<frameFilters><BlurFilter blurX="0" blurY="33"><Unsupported/></BlurFilter></frameFilters>',
@@ -918,6 +925,18 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
       expect(selected.ok).toBe(false);
       if (!selected.ok) expect(selected.message).toContain('unsupported frame filter interpolation');
     }
+
+    const glowSource = buildMotionAdapterFixture('', '<frameFilters><GlowFilter/></frameFilters>',
+      'moving-target', 13, true, { keyMode: '9728' });
+    const glowTarget = descriptor(glowSource, 'motion-root');
+    const glowResult = glowSource.buildGraphicFrameContext(
+      glowTarget.timelineXml, glowTarget.frameSpanIndex, 1, 'motion-frame-with-outer-glow',
+    );
+    if (!glowResult.ok) throw Error(glowResult.message);
+    const glow = glowResult.value.layers[0]?.frameFilter;
+    expect(glow?.kind).toBe('glow');
+    expect(glow?.blurX).toBeCloseTo(5 / 13, 12);
+    expect(glow?.kind === 'glow' && glow.strength).toBeCloseTo(1 / 13, 12);
 
     const startSource = buildMotionAdapterFixture(
       '<frameFilters><BlurFilter blurX="0" blurY="1"/></frameFilters>',
@@ -1160,6 +1179,21 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
       const result = source.buildGraphicFrameContext(target.timelineXml, target.frameSpanIndex, frame, 'frame-opacity');
       if (!result.ok) throw Error(result.message);
       expect(result.value.layers[0]?.elements[0]).toMatchObject({ kind: 'symbol', alphaMultiplier: alpha });
+    }
+  });
+
+  it('keeps a frame brightness correction on one Graphic through the whole motion', () => {
+    const source = buildMotionAdapterFixture('<frameColor><Color brightness="-0.01"/></frameColor>',
+      '<frameColor><Color brightness="-0.01"/></frameColor>', 'moving-target', 4, false, {}, '22017',
+      {}, false, 'loop', '0.5');
+    const target = descriptor(source, 'motion-root');
+    for (const [frame, alpha] of [[0, 1], [2, 0.75], [4, 0.5]] as const) {
+      const result = source.buildGraphicFrameContext(target.timelineXml, target.frameSpanIndex, frame, 'frame-light');
+      if (!result.ok) throw Error(result.message);
+      expect(result.value.unsupportedDisplayReason).toBeUndefined();
+      const item = result.value.layers[0]?.elements[0];
+      expect(item).toMatchObject({ kind: 'symbol', rgbTransform: { multiplier: 0.99, offset: 0 } });
+      expect(item?.kind === 'symbol' && (item.alphaMultiplier ?? 1)).toBe(alpha);
     }
   });
 
@@ -1856,6 +1890,51 @@ describe('per-keyframe Rig parent matrix evaluation (#1061)', () => {
         expect(result.element.localTransform).toMatchObject({ tx: 0, ty: 10, a: 0, b: 1 });
       }
     }
+  });
+
+  it.each([false, true])('places an advanced layer in parent space with two ancestors (child tween %s)', childTween => {
+    const source = buildRiggingAdapterFixture({
+      layerDepthEnabled: true, childTween, childRigParent: '0', parentRigId: '0', parentFrameParent: '8',
+      withGrandparent: true, grandparentMatrix: matrix(40, 5),
+      parentStartMatrix: matrix(17.9, 258.7), parentMatrix: matrix(17.9, 252.7),
+      childStartMatrix: matrix(-19.3, -254.7),
+    });
+    for (const i of [0, 2, 4]) {
+      const result = childAt(source, i);
+      if (!result.ok) throw Error(result.message);
+      const pose = result.element?.localTransform;
+      const t = childTween ? i / 4 : 0;
+      expect(pose?.tx).toBeCloseTo(40 + 17.9 - 19.3 * (1 - t), 6);
+      expect(pose?.ty).toBeCloseTo(5 + 258.7 - i * 1.5 - 254.7 * (1 - t) + 10 * t, 6);
+    }
+  });
+
+  it('uses a terminal one-frame Motion key as the Rig parent pose without losing sibling layers', () => {
+    const rig = { childRigParent: '0', parentRigId: '0', withGrandparent: true, parentFrameParent: '8' };
+    const reference = buildRiggingAdapterFixture(rig);
+    const flagged = buildRiggingAdapterFixture({ ...rig, parentEndMotionDuration: 1 });
+    for (const index of [0, 1, 2, 3, 4]) {
+      const expected = childAt(reference, index);
+      const actual = childAt(flagged, index);
+      expect(expected.ok && actual.ok, `frame ${index + 1}`).toBe(true);
+      if (!expected.ok || !actual.ok) continue;
+      expect(actual.value.layers.map(layer => layer.name)).toEqual(['grandparent', 'parent', 'child']);
+      for (const [i, layer] of actual.value.layers.entries()) {
+        const instance = layer.elements[0];
+        const target = expected.value.layers[i]?.elements[0];
+        expect(instance?.kind).toBe('symbol');
+        expect(target?.kind).toBe('symbol');
+        if (instance?.kind === 'symbol' && target?.kind === 'symbol') {
+          expect(instance.localTransform).toEqual(target.localTransform);
+        }
+      }
+    }
+  });
+
+  it('keeps rejecting a Rig parent Motion span with interior frames and no endpoint', () => {
+    const result = childAt(buildRiggingAdapterFixture({ parentEndMotionDuration: 2 }), 2);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.message).toContain('is missing its Motion endpoint');
   });
 
   it('moves the projection pivot with the animated Rig parent', () => {

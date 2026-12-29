@@ -1507,6 +1507,9 @@ it('orders only verified approved experience by explicit repetition intent and n
     expect((stable.recommendations as { adjustmentCost: { observed: object } }[])[0]!.adjustmentCost.observed).not.toHaveProperty('modifiedBorrow');
     const target = { ...fresh.selection, endMs: 350 };
     const estimated = await query('stable', { recommendationTarget: target });
+    const economical = await query('least-adjustment', { recommendationTarget: target, limit: 1 });
+    expect(economical).toMatchObject({ recommendations: [{ resourceRecordId: 'fresh',
+      adjustmentCost: { estimate: { status: 'estimated', stepCount: 3 } } }] });
     const rows = estimated.recommendations as { resourceRecordId: string; adjustmentCost: unknown }[];
     expect(rows.find(row => row.resourceRecordId === 'fresh')).toMatchObject({ adjustmentCost: { elapsed: 'unknown',
       estimate: { status: 'estimated', stepCount: 3, steps: [{ kind: 'review-conditions' },
@@ -1547,6 +1550,46 @@ it('orders only verified approved experience by explicit repetition intent and n
     } });
     expect(await readFile(path.join(fresh.root, 'project.json'))).toEqual(freshBytes);
     expect(await readFile(path.join(repeat.root, 'project.json'))).toEqual(repeatBytes);
+    const pick = (preference: string, ref = echo) => ({
+      action: 'set-repetition', episodeId: 'fresh', reference: ref, preference,
+    });
+    const order = (result: Record<string, unknown>) =>
+      (result.recommendations as { resourceRecordId: string }[]).map(row => row.resourceRecordId);
+    const discounted = WorkbenchPerformanceRequestSchema.parse({
+      ...workbench, command: { name: 'series.continuity', seriesId: 'series', ...pick('avoid-repeat') },
+    });
+    expect(await series(discounted.command, workbench.editor)).toMatchObject({ ok: true });
+    expect(order(await query('stable'))).toEqual(['fresh', 'unknown', 'repeat']);
+    expect(order(await query('intentional-echo', { recommendationEcho: echo }))).toEqual(['repeat']);
+    const reopened = createDesktopAutomationSeries({ userData: path.join(folder, 'app'), projectService: projects });
+    const readBack = (episodeId: string) => reopened(DesktopSeriesCommandSchema.parse({
+      name: 'series.continuity', seriesId: 'series', action: 'query', episodeId,
+      recommendResources: true, recommendationIntent: 'balanced',
+    }));
+    const local = await readBack('fresh'), elsewhere = await readBack('repeat');
+    if (!local.ok || !elsewhere.ok) throw Error('failed to reopen the saved preference');
+    expect(order(local.data).at(-1)).toBe('repeat');
+    expect(JSON.stringify(elsewhere.data)).not.toContain('avoid-repeat');
+    expect(order(elsewhere.data)[0]).toBe('repeat');
+    const wrongWork = DesktopSeriesCommandSchema.parse({ ...discounted.command, episodeId: 'repeat' });
+    expect(await series(wrongWork, workbench.editor)).toMatchObject({ ok: false });
+    await expect(send(pick('signature', { ...echo, version: 'f'.repeat(64) }))).rejects.toThrow();
+    const freshEcho = (explore.recommendations as { echoRef: typeof echo }[])[0]!.echoRef;
+    await send(pick('occasional', freshEcho));
+    expect(order(await query('balanced'))).toEqual(['unknown', 'fresh', 'repeat']);
+    await send(pick('signature'));
+    expect(order(await query('stable'))[0]).toBe('repeat');
+    expect(order(await query('least-adjustment', { recommendationTarget: target, limit: 2 }))).toEqual(['fresh', 'repeat']);
+    expect(order(await query('least-adjustment'))[0]).toBe('repeat');
+    const mute = { action: 'exclude-resource', resourceRecordId: 'repeat', scope: { kind: 'work', episodeId: 'fresh' } };
+    await send({ ...mute, excluded: true });
+    await expect(send(pick('signature'))).rejects.toThrow();
+    expect(order(await query('intentional-echo', { recommendationEcho: echo }))).toEqual([]);
+    await send({ ...mute, excluded: false });
+    await send(pick('auto'));
+    await send(pick('auto', freshEcho));
+    expect(order(await query('balanced'))).toEqual(['repeat', 'fresh', 'unknown']);
+    expect(await readFile(path.join(fresh.root, 'project.json'))).toEqual(freshBytes);
     // A target edit during a later source read must not publish the old
     // estimate. Source recommendation remains available and no false zero.
     const readOriginal = projects.openReadOnly.bind(projects);

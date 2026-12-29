@@ -3,7 +3,7 @@ import {
 } from '../character-part-animation';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluateLayerMotionAtTime } from '../evaluate-layer-motion';
-import { characterPartSourceBounds } from '../geometry/characterPartLayout';
+import { measuredPartSourceBounds } from '../geometry/characterPartLayout';
 import { solveRigidArm, type ArmPoint } from '../geometry/rigidArmIk';
 import type { AdaptiveShotMotion, CharacterPartTargetBasis } from '../models/animationCore';
 import {
@@ -63,7 +63,7 @@ function calibrateLeg(project: Project, character: AdaptivePartsCharacter, clip:
   const readPart = (partId: string) => {
     const part = character.parts.find((entry) => entry.partId === partId);
     const basis = clip.adaptiveBasis.parts.find((entry) => entry.target.partId === partId);
-    const bounds = part && characterPartSourceBounds(part, project.animations, project.assets);
+    const bounds = part && basis && measuredPartSourceBounds(project, { ...part, visualSource: basis.visualSource });
     if (!basis || !bounds || bounds.height <= 0 || bounds.width <= 0) throw new Error('无法读取腿部尺寸。');
     const m = basis.baseTransform;
     const center = clip.adaptiveBasis.fixedCharacterCenter;
@@ -96,6 +96,10 @@ function cycleTracks(legs: readonly Leg[], clip: AdaptiveShotMotion, input: Gait
   LayeredCharacterAction['tracks'] {
   const running = input.gait === 'run';
   const duty = running ? 0.38 : 0.58;
+  // A bounded walk with at least one step per foot starts and ends in the
+  // authored stance. Its first and last support points are not mid-stride.
+  const plantedEnds = !!stepClock && !running && input.cycles >= 1;
+  const landing = (cycle: number) => cycle <= 0 ? 0 : cycle >= input.cycles - 0.5 ? input.cycles : cycle + duty / 2;
   const transitionFrames = Math.min(4, Math.floor(frames / input.cycles / 4));
   const properties = ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg'] as const;
   return legs.flatMap((leg, legIndex) => {
@@ -110,20 +114,30 @@ function cycleTracks(legs: readonly Leg[], clip: AdaptiveShotMotion, input: Gait
       const cycle = stepClock?.(frame) ?? frame * input.cycles / frames;
       const phase = (cycle + (firstSide === 'left' ? 1 - legIndex : legIndex) / 2) % 1;
       const swing = phase >= duty ? (phase - duty) / (1 - duty) : 0;
-      const stride = phase < duty ? distance * (duty / 2 - phase) :
-        distance * duty * (swing * swing * (3 - 2 * swing) - 0.5);
+      const progress = swing * swing * (3 - 2 * swing);
+      const last = Math.round((cycle - phase) * 2) / 2;
+      const stride = plantedEnds
+        ? distance * (landing(last) + (landing(last + 1) - landing(last)) * progress - cycle)
+        : phase < duty ? distance * (duty / 2 - phase) : distance * duty * (progress - 0.5);
       const flight = Math.sin(Math.PI * swing) ** 2 * leg.length * (running ? 0.26 : 0.14);
-      const dip = leg.length * ((running ? 0.10 : 0.055) + (running ? 0.05 : 0.035) * Math.cos(4 * Math.PI * cycle) ** 2);
+      // Ease the hip before solving a planted step. Easing its solved angles
+      // instead would pull the supporting shoe along with the moving root.
+      const target = { x: leg.rest[2].x + input.direction * stride, y: leg.rest[2].y - flight };
+      const bounce = leg.length * (plantedEnds ? weight : 1) *
+        ((running ? 0.10 : 0.055) + (running ? 0.05 : 0.035) * Math.cos(4 * Math.PI * cycle) ** 2);
+      // A longer planted step needs a lower hip to reach the same ankle
+      // without lengthening either segment or dragging the shoe.
+      const verticalReach = Math.sqrt(Math.max(0, leg.length ** 2 - (target.x - leg.rest[0].x) ** 2));
+      const dip = plantedEnds ? Math.max(bounce, target.y - leg.rest[0].y - verticalReach) : bounce;
       const hip = { x: leg.rest[0].x, y: leg.rest[0].y + dip };
       const knee = { x: leg.rest[1].x, y: leg.rest[1].y + dip };
       const ankle = { x: leg.rest[2].x, y: leg.rest[2].y + dip };
-      const target = { x: leg.rest[2].x + input.direction * stride, y: leg.rest[2].y - flight };
       const solution = solveRigidArm([hip, knee, ankle], target, [{ minDeg: -110, maxDeg: 110 }, knees],
         [0, input.direction * 18 - restBend]);
       if (solution.distance > 0.08) throw new Error('当前腿部比例无法完成此步态，请检查部件与站立姿势。');
-      const rotations = solution.rotationsDeg.map((rotation) => rotation * weight);
+      const rotations = solution.rotationsDeg.map((rotation) => plantedEnds ? rotation : rotation * weight);
       let joints = solution.joints;
-      if (weight < 1) {
+      if (!plantedEnds && weight < 1) {
         // Rebuild the chain at the blended angles so the knee and ankle stay attached.
         joints = [{ x: hip.x, y: leg.rest[0].y + dip * weight }];
         rotations.forEach((rotation, index) => {

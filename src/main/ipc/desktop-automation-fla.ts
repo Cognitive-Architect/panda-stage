@@ -1,4 +1,7 @@
-import { summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
+import { discoverFlaSourceMotionRanges, summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
+import { prepareFlaStaticSnapshotDisplaySource } from '../services/fla-static-snapshot-svg-builder';
+import type { FlaMotionCursor } from '../../shared/fla-static-snapshot-api';
+import { AnimationMotionOccurrenceSchema, type AnimationMotionOccurrence } from '../../domain/models/animation';
 import { randomUUID } from 'node:crypto';
 import type { ArsenalHandoffPresentationPins, ArsenalInspectionHandoff } from '../../shared/fla-library-api';
 import { isDeepStrictEqual } from 'node:util';
@@ -17,12 +20,13 @@ import type { FlaInspectionResponse } from '../../shared/fla-import-api';
 import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse, FlaSymbolVisibility, FlaSourceMotionRange } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
-import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
+import { FLA_DEFINITION_UNIT_ID, type FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
 import { FLA_PART_PREVIEW_LIMITS, type FlaPartPreviewRequest, type FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
 
 type SequenceJob = {
+  directorMotion?: { range: FlaSourceMotionRange; guarded: boolean };
   id: string;
   range: FlaFrameSequenceRange;
   completedFrameCount: number;
@@ -69,7 +73,7 @@ type PartPreview = {
   target: NonNullable<FlaCastingEvidence['partTarget']>;
   response?: Exclude<FlaPartPreviewResponse, EditableParts | WholePose | { status: 'CHOICES_READY' }>
     | Pick<EditableParts, 'ok' | 'status' | 'capability' | 'planId' | 'poseIdentity' | 'target'>
-    | Pick<WholePose, 'ok' | 'status' | 'capability' | 'reason' | 'canPickPart' | 'stage'>;
+    | Pick<WholePose, 'ok' | 'status' | 'capability' | 'reason' | 'canPickPart' | 'stage' | 'planId' | 'poseIdentity'>;
   cancelled?: boolean;
   failed?: boolean;
 };
@@ -98,8 +102,13 @@ function visiblePartBounds({ bytes, width, height }: { bytes: Uint8Array; width:
 const partImage = (bytes: Uint8Array) => ({
   mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
 });
-type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number; motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
+type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: string; frameIndex?: number; sourceTimelineIndex?: number;
+  motionOrigin?: { root: string; relativePath: string };
+  motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
 
+function motionTarget({ sourceTimelineIndex, libraryItemName }: SymbolSelection) {
+  return sourceTimelineIndex === undefined ? { sourceLibraryItemName: libraryItemName } : { sourceTimelineIndex };
+}
 function matchesSelection(target: FlaRenderTarget, selection: SymbolSelection) {
   return selection.sourceTimelineIndex === undefined
     ? target.kind === 'graphic-symbol' && target.sourceLibraryItemName === selection.libraryItemName
@@ -148,6 +157,7 @@ function inspectionReceipt(result: FlaInspectionResponse) {
   const sounds = (ir.sounds ?? []).map(({ id, name, format }) => ({ id, name, format, kind: 'sound' }));
   const videos = (ir.videos ?? []).map(({ name, width, height, fps, duration }) => ({ id: name, name, width, height, fps, duration, kind: 'video' }));
   return { ok: true as const, sessionId, candidates: [...raster, ...sounds, ...videos],
+    originalSourceSha256: trace?.originalSourceSha256 ?? ir.source.sha256,
     details: { sourceLabel: ir.source.basename, sourceSha256: ir.source.sha256,
       document: ir.document, summary: ir.summary, ...(ir.structure ? { structure: ir.structure } : {}),
       ...(trace ? { ingestMode: trace.ingestMode } : {}),
@@ -351,7 +361,34 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return undefined;
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
+    originalDigestForPreview(id: string, previewDigest: string) {
+      // Compatibility recovery can change the parser's private copy. Keep
+      // its digest on the preview and compare the handoff to the input file.
+      const result = live(id)?.result;
+      return result?.details.sourceSha256 === previewDigest ? result.originalSourceSha256 : undefined;
+    },
     isMotionSelectionJob(id: string) { return !!jobs.get(id)?.symbol?.motionSelection; },
+    // Never take an authoring address from renderer input. Recheck the live
+    // source and the exact interval when an inspected motion is committed.
+    async motionForSequence(sessionId: string, sequenceId: string, mayPreview: (source: string) => boolean):
+      Promise<AnimationMotionOccurrence | null | undefined> {
+      for (const job of jobs.values()) {
+        if (!job.result?.ok || job.result.sessionId !== sessionId || !job.symbol) continue;
+        const direct = job.sequence?.directorMotion;
+        if (!job.symbol.motionSelection && !direct) continue;
+        const { previewId, sourceTimelineIndex } = job.symbol;
+        const sequence = job.sequence;
+        if (!previewId || sequence?.id !== sequenceId || sequence.status !== 'completed') return null;
+        const allowed = direct && !direct.guarded ? () => true : mayPreview;
+        const result = await this.symbolFrames(job.id, previewId, '', 0, 5, direct?.range, allowed);
+        if (!result.ok || job.sequence !== sequence || !allowed(job.sourcePath)) return null;
+        const motion = result.data.motion as ReturnType<typeof summarizeFlaSourceMotion>;
+        if (motion?.status !== 'measured') return null;
+        return AnimationMotionOccurrenceSchema.parse({ ...motion.occurrence,
+          ...(sourceTimelineIndex !== undefined && { sourceTimelineIndex }) });
+      }
+      return undefined;
+    },
     start(sourcePath: string, expectedSourceVersion?: string, symbol?: SymbolSelection, resumeId?: string, reuse?: { jobId: string; resumeId: string; previewId: string }): DesktopAutomationResult {
       const prior = resumeId && [...jobs.values()].find(job => job.resume?.id === resumeId);
       if (prior) {
@@ -550,15 +587,17 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         originalSize: { width: shown.preview.width, height: shown.preview.height }, pngBase64: result.data.pngBase64 };
     },
     async symbolFrames(id: string, previewId: string, search = '', offset = 0, sampleLimit = 5, motionRange?: FlaSourceMotionRange,
-      mayPreview?: (source: string) => boolean): Promise<DesktopAutomationResult> {
+      mayPreview?: (source: string) => boolean,
+      cuts?: { label?: string; startFrameIndex: number; endFrameIndex: number }[]): Promise<DesktopAutomationResult> {
       const current = live(id);
       const selected = current?.job.symbol;
       const shown = current?.job.shown?.get(previewId);
       if (!snapshots || !current || !selected || selected.previewId !== previewId || !shown) return missing();
       const { frameCount, renderTargetId } = shown.snapshot.target;
       if (!matchesSelection(shown.snapshot.target, selected)) return missing();
-      const identity = selected.sourceTimelineIndex === undefined
-        ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
+      const identity = motionTarget(selected);
+      if (cuts && (!selected.motionSelection || !selected.motionOrigin))
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select an exact motion candidate before cutting.' };
       if (selected.motionSelection) {
         const { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName } = selected.motionSelection;
         const bound = { startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName };
@@ -599,9 +638,29 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         const motion = summarizeFlaSourceMotion(observed.motionRangeEvidence, frameRate);
         if (!motion) return unknownMotion('MOTION_UNSUPPORTED');
         const first = motion.samples[0]!, last = motion.samples.at(-1)!;
+        const context = { before: first.frameIndex > 0 ? first.frameIndex - 1 : null,
+          after: last.frameIndex + 1 < frameCount ? last.frameIndex + 1 : null };
+        if (cuts && selected.motionSelection && selected.motionOrigin) {
+          if (cuts.some(cut => cut.startFrameIndex < first.frameIndex || cut.endFrameIndex > last.frameIndex))
+            return { ok: false, code: 'INVALID_REQUEST', message: 'Inspect the extended interval before cutting.' };
+          const target = selected.sourceTimelineIndex === undefined ? { libraryItemName: selected.libraryItemName }
+            : { sourceTimelineIndex: selected.sourceTimelineIndex };
+          const segments = cuts.map(({ label, startFrameIndex, endFrameIndex }) => {
+            const samples = motion.samples.slice(startFrameIndex - first.frameIndex, endFrameIndex - first.frameIndex + 1);
+            return { label, motion: summarizeFlaSourceMotion({ status: 'measured', occurrence: motion.occurrence, samples }, frameRate),
+              nextCommand: { name: 'library.inspect', params: { ...selected.motionOrigin, ...target, expectedSource: pin.metadata,
+                frameIndex: startFrameIndex, motionSelection: { ...selected.motionSelection, startFrameIndex, endFrameIndex } } } };
+          });
+          const adjacent = cuts.length > 1 && cuts.every((cut, i) => !i || cut.startFrameIndex === cuts[i - 1]!.endFrameIndex + 1);
+          const begin = segments[0]!.nextCommand;
+          const combinedNextCommand = adjacent ? { name: begin.name, params: { ...begin.params,
+            motionSelection: { ...begin.params.motionSelection, endFrameIndex: cuts.at(-1)!.endFrameIndex } } } : undefined;
+          return ok({ jobId: id, previewId, ...identity, frameCount, frameRate, context, segments, sourceDigest: pin.digest,
+            ...(combinedNextCommand && { combinedNextCommand }) });
+        }
         const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId, startFrameIndex: first.frameIndex, endFrameIndex: last.frameIndex });
         return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
-          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion,
+          sourceDigest: pin.digest, sourceVersion: pin.metadata, range: motionRange, motion, context,
           ...(range.success && sequences && { nextCommand: { name: 'fla.inspect.sequence', params: { jobId: id, range: range.data } } }) });
       }
       const response = await snapshots.catalog(current.result.sessionId, {
@@ -773,7 +832,28 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, previewId, status: preview.status, accepted: preview.status === 'cancelled' });
     },
     hasFrameSequence: Boolean(sequences && snapshots),
-    startSequence(id: string, range: FlaFrameSequenceRange): DesktopAutomationResult {
+    async motionChoices(id: string, previewId: string, signal: AbortSignal, cursor?: FlaMotionCursor) {
+      const current = live(id);
+      const symbol = current?.job.symbol;
+      if (!current || !symbol || symbol.previewId !== previewId) return;
+      const bytes = service.getSession(current.result.sessionId)?.sourceBytes;
+      if (!bytes || !/\.fla$/iu.test(current.job.sourcePath) || symbol.archiveEntry) return;
+      const execution = { shouldContinue: () => !signal.aborted && live(id)?.job === current.job && symbol.previewId === previewId,
+        yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
+      const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'catalog', execution);
+      if (!prepared.ok || !execution.shouldContinue()) return;
+      const target = motionTarget(symbol);
+      const page = await discoverFlaSourceMotionRanges(prepared.source, execution, cursor, target);
+      if (!execution.shouldContinue() || !await this.verifyLibrarySource(id) || !execution.shouldContinue()) return;
+      return { kind: 'motion-ranges' as const, next: page.next, items: page.rows.flatMap(({ query, motion }) => {
+        const { occurrenceSymbol, sourceLayerName, startFrameIndex, endFrameIndex } = query;
+        return sourceLayerName && occurrenceSymbol.length <= 500 && sourceLayerName.length <= 500
+          ? [{ subject: { occurrenceSymbol, sourceLayerName, sourceAddress: motion.occurrence.sourceAddress,
+            windowStart: startFrameIndex, windowEnd: endFrameIndex }, startFrameIndex, endFrameIndex,
+            pathLength: motion.pathLength, turns: motion.turns, keyframes: motion.replay.keyframes }] : [];
+      }).sort((a, b) => b.pathLength - a.pathLength) };
+    },
+    startSequence(id: string, range: FlaFrameSequenceRange, directorMotion?: SequenceJob['directorMotion']): DesktopAutomationResult {
       const current = live(id);
       if (!current) return missing();
       if (!sequences || !snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA frame sequence renderer is unavailable.' };
@@ -786,7 +866,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (range.endFrameIndex >= target.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The range exceeds the source frame count.' };
       if (job.sequence?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current frame sequence first.' };
       if (job.sequence) sequences.store.releaseSequence(job.sequence.id);
-      const sequence: SequenceJob = { id: randomUUID(), range, completedFrameCount: 0, status: 'running' };
+      const sequence: SequenceJob = { id: randomUUID(), range, completedFrameCount: 0, status: 'running', directorMotion };
       job.sequence = sequence;
       const stopListening = sequences.store.subscribe(progress => {
         if (progress.sessionId === result.sessionId && progress.requestId === sequence.id) {
@@ -976,7 +1056,6 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     },
     startParts(id: string, candidateId: string, purpose: 'parts' | 'graphic-instance', frameIndex?: number,
       pick?: FlaPartPreviewRequest['pick']): DesktopAutomationResult {
-      if (pick && purpose !== 'parts') return { ok: false, code: 'INVALID_REQUEST', message: 'Choose parts to pick a pose member.' };
       const current = live(id);
       if (!current) return missing();
       if (!parts) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA Part preview is unavailable.' };
@@ -1028,14 +1107,15 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
           const { ok, status, capability, planId, poseIdentity, target } = response;
           preview.response = { ok, status, capability, planId, poseIdentity, target };
         } else if (response.ok && response.capability === 'WHOLE_IMAGE_ONLY') {
-          const { ok, status, capability, reason, canPickPart, stage } = response;
-          preview.response = { ok, status, capability, reason, canPickPart, stage };
+          const { ok, status, capability, reason, canPickPart, stage, planId, poseIdentity } = response;
+          preview.response = { ok, status, capability, reason, canPickPart, stage, planId, poseIdentity };
         } else preview.response = response;
       },
         () => { preview.failed = true; });
       return ok({ jobId: id, previewId: idPreview, status: 'running' });
     },
-    partStatus(id: string, previewId: string, unitId?: string, includeVisibleBounds = false): DesktopAutomationResult {
+    partStatus(id: string, previewId: string, unitId?: string, includeVisibleBounds = false,
+      chooser?: { thumbnail?: (bytes: Uint8Array, edge: number, crop?: NonNullable<PartBounds>) => string }): DesktopAutomationResult {
       const current = live(id);
       const preview = current?.job.parts?.get(previewId);
       if (!current || !preview || preview.id !== previewId) return missing();
@@ -1044,20 +1124,26 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const response = preview.response;
       if (!response) return ok({ jobId: id, previewId, status: 'running' });
       if (!response.ok) return ok({ jobId: id, previewId, status: 'failed', error: response.error });
+      const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
+      const plan = parts?.getPlan(response.planId, current.result.sessionId, preview.generation);
+      const symbol = current.job.symbol;
+      const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
+      const root = preview.purpose === 'parts' && shown && plan?.target?.kind === 'graphic-symbol' &&
+        plan.target.renderTargetId === shown.snapshot.target.renderTargetId &&
+        plan.target.selectedFrameIndex === shown.snapshot.target.selectedFrameIndex
+        ? { definitionCommand: { name: 'fla.graphic.import', params: { jobId: id, previewId,
+          plan: { ...identity, unitId: FLA_DEFINITION_UNIT_ID } } } } : {};
       if (response.capability === 'WHOLE_IMAGE_ONLY') return ok({
         jobId: id, previewId, status: 'completed', capability: response.capability, reason: response.reason,
+        ...root,
         ...(response.canPickPart ? { canPickPart: true, width: response.stage.width, height: response.stage.height } : {}),
       });
-      const plan = parts?.getPlan(response.planId, current.result.sessionId, preview.generation);
       const units = response.capability === 'EDITABLE_PARTS_READY'
         ? parts?.getPreviewParts(response.planId, current.result.sessionId, preview.generation)
         : plan && response.partPreviews;
       if (!units) return missing();
       const unit = unitId ? units.find(part => part.unitId === unitId) : undefined;
       if (unitId && !unit) return { ok: false, code: 'NOT_FOUND', message: 'The unit is not in the retained Part preview.' };
-      const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
-      const symbol = current.job.symbol;
-      const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
       const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId &&
         preview.target.selectedFrameIndex === 0
         ? plan?.units.filter(item => item.sourceKind === 'graphic-symbol-occurrence' &&
@@ -1067,8 +1153,27 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const canPlace = selected && selected.sourceAddress && selected.selectedEffectiveChildFrameIndex === shown?.snapshot.target.selectedFrameIndex &&
         units.some(item => item.unitId === selected.unitId && item.sourceAddress === selected.sourceAddress && item.graphicInstanceImportable);
       const explicitScene = preview.purpose === 'graphic-instance' && !matching;
+      // Only the window choosing an occurrence needs pictures. Reuse this exact
+      // plan, including its compatibility filter and authored playback phase.
+      if (chooser && plan && (explicitScene || (matching && matching.length > 1))) {
+        const choices = new Map((matching ?? plan.units).map(item => [item.unitId, item]));
+        const items = units.flatMap(part => {
+          const item = choices.get(part.unitId);
+          if (!item || !part.graphicInstanceImportable || !item.sourceSymbolId || !item.sourceAddress) return [];
+          let pngBase64: string | undefined;
+          try {
+            pngBase64 = chooser.thumbnail?.(part.image.bytes, 192, visiblePartBounds(part.image) ?? undefined);
+          } catch { /* A failed thumbnail leaves the layer and coordinates selectable. */ }
+          return [{ unitId: part.unitId, name: item.sourceSymbolId, address: item.sourceAddress,
+            layer: part.layerName, x: part.pivot?.x ?? item.worldTransform.tx, y: part.pivot?.y ?? item.worldTransform.ty,
+            firstFrame: item.selectedEffectiveChildFrameIndex ?? 0, ...(pngBase64 && { pngBase64 }) }];
+        });
+        if (items.length) return ok({ status: 'completed', plan: identity, occurrences: {
+          kind: 'occurrences', frameIndex: preview.target.selectedFrameIndex, items,
+        } });
+      }
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
-        plan: identity,
+        plan: identity, ...root,
         ...(explicitScene ? { selectionIssue: 'EXPLICIT_OCCURRENCE_REQUIRED' } : {}),
         ...(canPlace ? { nextCommand: { name: 'fla.graphic.import',
           params: { jobId: id, previewId, plan: { ...identity, unitId: selected.unitId } } } } : {}),
@@ -1129,14 +1234,21 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const current = live(id);
       const holder = current?.job.parts?.get(previewId);
       const response = holder?.response;
-      return Boolean(current && holder?.id === previewId && !holder.cancelled &&
-        response?.ok && response.status === 'PREVIEW_READY' && response.capability !== 'WHOLE_IMAGE_ONLY' &&
-        response.planId === plan.planId && holder.generation === plan.generation &&
-        current.result.sessionId === plan.sessionId && response.poseIdentity === plan.poseIdentity &&
-        (response.capability === 'EDITABLE_PARTS_READY'
-          ? parts?.getPreviewParts(response.planId, plan.sessionId, holder.generation)
-          : response.partPreviews)?.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true) &&
-        parts?.getPlan(plan.planId, plan.sessionId, plan.generation));
+      if (!current || holder?.id !== previewId || holder.cancelled || !response?.ok ||
+          response.status !== 'PREVIEW_READY' || response.planId !== plan.planId || holder.generation !== plan.generation ||
+          current.result.sessionId !== plan.sessionId || response.poseIdentity !== plan.poseIdentity) return false;
+      const retained = parts?.getPlan(plan.planId, plan.sessionId, plan.generation);
+      if (!retained) return false;
+      if (plan.unitId === FLA_DEFINITION_UNIT_ID) {
+        const symbol = current.job.symbol;
+        const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId)?.snapshot.target : undefined;
+        return holder.purpose === 'parts' && retained.target.kind === 'graphic-symbol' &&
+          retained.target.renderTargetId === shown?.renderTargetId && retained.target.selectedFrameIndex === shown.selectedFrameIndex;
+      }
+      const units = response.capability === 'EDITABLE_PARTS_READY'
+        ? parts?.getPreviewParts(response.planId, plan.sessionId, holder.generation)
+        : response.capability === 'GRAPHIC_INSTANCES_READY' ? response.partPreviews : undefined;
+      return !!units?.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true);
     },
     hasSound(sessionId: string, soundId: string): boolean {
       return [...jobs.values()].some(({ cancelled, result }) => !cancelled && result?.ok &&

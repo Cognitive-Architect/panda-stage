@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
+import { setImmediate } from 'node:timers/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
@@ -8,6 +9,7 @@ import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import type { Shot } from '../../domain/models';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
+import type { ExportSegmentEvidence, SegmentEvidenceRow, SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
 import type { ExportRenderSettings } from '../../shared/export-output-profile';
 import type {
   ExportEncodePngBatchRequest,
@@ -21,10 +23,13 @@ import type {
 import { expandAvccGopWithPSkip, type AvccUniqueFrameRun } from '../../shared/h264-pskip';
 import type { FrozenExportInput } from './ExportPreparationService';
 import type { FrameFileSystem } from './FileSystemService';
+import { prepareRepeatFrame } from './export-repeat-frame';
+import type { VerifiedSegmentSlot } from './export-independent-mp4';
 import {
   existingCacheFolder,
   MAX_EXPORT_SEGMENTS,
   readSegmentSlots,
+  segmentReadBatchSize,
   SEGMENT_CACHE_BYTES,
 } from './export-cache-budget';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
@@ -46,6 +51,7 @@ async function ownedFolder(folder: string): Promise<boolean> {
 
 export interface DirectBatchSegmentPlan {
   readonly segmentIndex: number;
+  readonly localStartMs?: number;
   readonly from: number;
   readonly count: number;
   readonly shotId: string;
@@ -68,6 +74,11 @@ export interface DirectBatchRunResult {
   readonly hardwareAccelerated: boolean;
   readonly codec: string;
   readonly closedStarts: number[];
+  readonly segmentEvidence: ExportSegmentEvidence;
+  readonly segmentRecoveryRanges: SegmentRecoveryRange[];
+  readonly segmentRedrawReasons: SegmentRedrawReasons;
+  readonly renderedByShot: ReadonlyMap<string, number>;
+  readonly intervals: Record<string, number>;
   readonly paintMs: number;
   readonly encodeMs: number;
 }
@@ -132,7 +143,7 @@ function shotSegmentInputs(shot: Shot, cameraMode: FrozenExportInput['candidate'
  * Partition the frozen export schedule into adaptive shot-aligned closed GOP segments
  * with deterministic per-segment cache identities for Track A (Direct WebCodecs).
  */
-export function planDirectBatchSegments(
+export async function planDirectBatchSegments(
   input: FrozenExportInput,
   shots: readonly Shot[],
   frames: Iterable<ProjectFrameScheduleEntry>,
@@ -140,7 +151,8 @@ export function planDirectBatchSegments(
   route: string,
   encoderIdentity: string,
   fontEnvironment?: string,
-): DirectBatchSegmentPlan[] | undefined {
+  signal?: AbortSignal,
+): Promise<DirectBatchSegmentPlan[] | undefined> {
   const { candidate } = input;
   const settings = pictureSettings(candidate.renderSettings);
   const fps = settings.fps;
@@ -148,6 +160,8 @@ export function planDirectBatchSegments(
   const maxGop = fps * 2;
   const visual = frozenVisualInputs(input, [...shots], fontEnvironment);
   const cacheableAll = !visual.reason;
+  const images = cacheableAll ? Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')])) : undefined;
+  let drawingAt: ReturnType<typeof prepareRepeatFrame>;
   const sources = new Map((visual.visualShots ?? []).map((s) => [s.id, s]));
   const originals = new Map(candidate.project.shots.map((s) => [s.id, s]));
   const approved = approvedShotIds(candidate.project);
@@ -159,7 +173,7 @@ export function planDirectBatchSegments(
   let keyFor: ((times: number[]) => string) | undefined;
   let shotGroups: ProjectFrameScheduleEntry[][] = [];
 
-  const flushShot = () => {
+  const flushShot = async () => {
     if (!shotGroups.length || !currentShotId) return true;
     // Avoid 1-2 frame trailing stubs if they fit inside the 2s cap of their neighbor.
     if (shotGroups.length > 1 && shotGroups[shotGroups.length - 1]!.length < 3) {
@@ -175,12 +189,24 @@ export function planDirectBatchSegments(
       const times = group.map((f) => f.shotLocalTimeMs);
       const compositionTimes = group.some(f => f.compositionSampleTimeMs !== undefined)
         ? group.map(f => f.compositionSampleTimeMs ?? f.shotLocalTimeMs) : undefined;
+      let drawings: (string | undefined)[] | undefined;
+      if (drawingAt) {
+        signal?.throwIfAborted();
+        try { drawings = times.map(drawingAt); }
+        catch { drawingAt = undefined; }
+        await setImmediate();
+      }
+      // Share the formal bitmap projection with the independent MP4 route.
+      // Unsupported effects or incomplete samples retain the authored inputs.
       const cacheKey = cacheableAll && keyFor
-        ? hash(['direct-webcodecs-seg-v2', currentCommon, keyFor(times), compositionTimes])
+        ? drawings?.every(Boolean)
+          ? hash(['direct-webcodecs-drawings-v1', currentCommon, drawings, compositionTimes])
+          : hash(['direct-webcodecs-seg-v2', currentCommon, keyFor(times), compositionTimes])
         : hash(['direct-webcodecs-ephemeral', currentShotId, segmentIndex, times]);
       layout.push({
         segmentIndex,
         from: group[0]!.frameIndex,
+        localStartMs: times[0],
         count: group.length,
         shotId: currentShotId,
         name: `segment-${String(segmentIndex).padStart(3, '0')}.mp4`,
@@ -206,7 +232,7 @@ export function planDirectBatchSegments(
   for (const frame of frames) {
     if (frame.frameIndex !== index) return undefined;
     if (frame.shotId !== currentShotId) {
-      if (!flushShot()) return undefined;
+      if (!await flushShot()) return undefined;
       currentShotId = frame.shotId;
       const sourceShot = sources.get(frame.shotId) ?? originals.get(frame.shotId);
       const originalShot = originals.get(frame.shotId);
@@ -227,6 +253,8 @@ export function planDirectBatchSegments(
         settings,
       ]);
       keyFor = shotSegmentInputs(sourceShot, candidate.cameraMode);
+      try { drawingAt = images ? prepareRepeatFrame(candidate, originalShot, images, visual.fontSession) : undefined; }
+      catch { drawingAt = undefined; }
     }
     const bucket = Math.floor(frameIndexForTimeMs(frame.shotLocalTimeMs, fps) / gopSize);
     const active = shotGroups[shotGroups.length - 1];
@@ -240,7 +268,7 @@ export function planDirectBatchSegments(
     }
     index++;
   }
-  if (!flushShot()) return undefined;
+  if (!await flushShot()) return undefined;
   return index === totalFrames && layout.length >= 1 ? layout : undefined;
 }
 
@@ -275,7 +303,7 @@ function unpackEncodedSegmentRuns(seg: ExportEncodedVideoBatchSegment): AvccUniq
 /**
  * Track A end-to-end execution in Main:
  * 1. Restores & verifies any matching cached segments from disk (`0.02 ms` each).
- * 2. Dispatches ONLY missing closed GOP segments in ONE zero-copy batch to the single
+ * 2. Dispatches only missing closed GOPs in bounded zero-copy batches to the single
  *    hidden Chromium window's multi-worker WebCodecs pool.
  * 3. Expands held frames via spec-compliant 8-byte H.264 P-Skip slices, muxes each
  *    segment into `+faststart` MP4 in-process, verifies IDR/clock/avcC parity, retains
@@ -286,6 +314,7 @@ export async function runDirectWebCodecsBatch(options: {
   readonly idle?: boolean;
   readonly maxWorkers?: number;
   readonly beforeBatch?: () => Promise<void> | undefined;
+  readonly drawingMode?: () => 'quiet' | 'balanced' | 'full' | 'playback';
   readonly onRetainedIdleSegment?: (range: {
     readonly shotId: string;
     readonly fromFrame: number;
@@ -294,6 +323,8 @@ export async function runDirectWebCodecsBatch(options: {
   }) => void;
   readonly input: FrozenExportInput;
   readonly layout: readonly DirectBatchSegmentPlan[];
+  readonly idleOrder?: readonly DirectBatchSegmentPlan[];
+  readonly verifiedSlot?: (slot: VerifiedSegmentSlot, kind: 'read' | 'written' | 'stale-write') => void;
   readonly directory: string;
   readonly outputPath: string;
   readonly cacheRoot?: string;
@@ -310,7 +341,7 @@ export async function runDirectWebCodecsBatch(options: {
   readonly fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>;
   readonly signal: AbortSignal;
   readonly verifyRoute: () => boolean;
-  readonly onProgress?: (completedFrames: number) => void;
+  readonly onProgress?: (completedFrames: number, painted?: number, workers?: number) => void;
 }): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
   const {
     jobId,
@@ -336,6 +367,7 @@ export async function runDirectWebCodecsBatch(options: {
     onProgress,
   } = options;
 
+  const started = performance.now();
   const { width, height, fps } = renderSettings;
   const totalFrames = layout.reduce((sum, s) => sum + s.count, 0);
   const slotLimit = cachePlan?.slotLimit ?? MAX_EXPORT_SEGMENTS;
@@ -393,6 +425,25 @@ export async function runDirectWebCodecsBatch(options: {
     }
   }
 
+  const renderedByShot = new Map<string, number>();
+  const rows: SegmentEvidenceRow[] = slotAssignments.map(({ plan, slot, hit, repeatOf }) => {
+    const estimated = repeatOf !== undefined ? 'same-job' : hit ? 'retained' : slot >= 0 ? 'no-indexed-match' : 'slot-budget';
+    return {
+      shotId: plan.shotId, fromFrame: plan.from, endFrameExclusive: plan.from + plan.count,
+      cacheIdentity: plan.cacheKey, estimated, outcome: 'encoded',
+      redrawReason: estimated === 'same-job' ? 'repeat-link-unavailable' :
+        estimated === 'retained' ? 'checkpoint-verification' : estimated,
+      retention: !plan.cacheable ? 'not-eligible' : !privateCache ? 'cache-unavailable' :
+        slot < 0 ? 'slot-budget' : 'write-budget',
+    };
+  });
+  const reused = (plan: DirectBatchSegmentPlan, source: 'same-job' | 'retained', bytes?: number) => {
+    const row = rows[plan.segmentIndex]!;
+    row.outcome = source;
+    row.retention = source === 'same-job' ? 'same-job-only' : 'retained-read';
+    row.bytes = bytes;
+    delete row.redrawReason;
+  };
   let signature: string | undefined;
   let encodedSegmentsReused = 0;
   let encodedFramesReused = 0;
@@ -407,11 +458,12 @@ export async function runDirectWebCodecsBatch(options: {
     await fs.cleanupFinalOutputStaging(outputPath);
   };
 
-  // 1. Restore & verify durable cached segments in parallel (~0.05 ms each!).
+  // 1. Verify staged bytes and decoder configuration before claiming a hit.
   const candidateRestores = slotAssignments.filter((item) => item.hit && item.slot >= 0 && privateCache);
-  await Promise.all(
-    candidateRestores.map(async (item) => {
-      signal.throwIfAborted();
+  const batchSize = segmentReadBatchSize();
+  while (candidateRestores.length) {
+    signal.throwIfAborted();
+    await Promise.all(candidateRestores.splice(0, batchSize).map(async (item) => {
       const folder = path.join(privateCache!, String(item.slot));
       if (!(await existingCacheFolder(folder))) return;
       const segPath = path.join(directory, item.plan.name);
@@ -422,9 +474,9 @@ export async function runDirectWebCodecsBatch(options: {
         cacheOwner,
         item.plan.priority,
       );
-      if (!(await checkpoint.restore(segPath, signal))) return;
-      try {
-        const bytes = Uint8Array.from(await readFile(segPath));
+      let size = 0;
+      const restored = await checkpoint.restore(segPath, signal, false, bytes => {
+        size = bytes.byteLength;
         const sig = inspectIndependentMp4Bytes(bytes, {
           fps,
           width,
@@ -433,10 +485,15 @@ export async function runDirectWebCodecsBatch(options: {
           keyFrames: [0],
         });
         if (!signature) signature = sig;
-        if (sig !== signature) {
-          await unlink(segPath).catch(() => undefined);
-          return;
-        }
+        if (sig !== signature) throw new Error('Segment decoder mismatch.');
+      });
+      if (!restored) return;
+      try {
+        if (!idle && checkpoint.verifiedDigest) options.verifiedSlot?.({
+          shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
+          frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
+        }, 'read');
+        reused(item.plan, 'retained', size);
         restoredSet.add(item.plan.segmentIndex);
         writtenSegmentPaths.add(segPath);
         encodedSegmentsReused++;
@@ -453,8 +510,9 @@ export async function runDirectWebCodecsBatch(options: {
       } catch {
         await unlink(segPath).catch(() => undefined);
       }
-    }),
-  );
+    }));
+  }
+  signal.throwIfAborted();
 
   // Also link any same-job repeated segments whose master was restored from cache.
   const missingSpecs: ExportVideoBatchSegmentSpec[] = [];
@@ -470,6 +528,7 @@ export async function runDirectWebCodecsBatch(options: {
             linkedPath,
           );
           writtenSegmentPaths.add(linkedPath);
+          reused(item.plan, 'same-job', rows[item.repeatOf]!.bytes);
           restoredSet.add(item.plan.segmentIndex);
           encodedSegmentsReused++;
           encodedFramesReused += item.plan.count;
@@ -485,8 +544,14 @@ export async function runDirectWebCodecsBatch(options: {
     }
     missingSpecs.push(item.plan.spec);
   }
+  if (idle && options.idleOrder && options.idleOrder !== layout) {
+    const rank = new Map(options.idleOrder.map((row, index) => [row.segmentIndex, index]));
+    // Keep timeline indices, file names and mux order intact.
+    missingSpecs.sort((a, b) => rank.get(a.segmentIndex)! - rank.get(b.segmentIndex)!);
+  }
   if (completedFrames > 0) onProgress?.(completedFrames);
 
+  const restoredAt = performance.now();
   let paintedFrames = 0;
   let uniqueFrames = 0;
   let pskipFrames = 0;
@@ -496,27 +561,32 @@ export async function runDirectWebCodecsBatch(options: {
   let paintMs = 0;
   let encodeMs = 0;
 
-  // 2. Encode all missing segments via zero-copy multi-worker WebCodecs!
-  // During background idle pre-compilation, dispatch in small 2-segment batches
-  // so foreground observations or edits preempt cleanly while preserving sealed slots.
+  // 2. Encode only missing segments. The idle plan still seals two at a time.
   if (missingSpecs.length > 0) {
-    const batchStride = idle ? 2 : missingSpecs.length;
-    for (let batchStart = 0; batchStart < missingSpecs.length; batchStart += batchStride) {
+    let previousRequestId: string | undefined;
+    for (let batchStart = 0; batchStart < missingSpecs.length;) {
       signal.throwIfAborted();
       const yieldPromise = beforeBatch?.();
       if (yieldPromise) await yieldPromise;
       signal.throwIfAborted();
-      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + batchStride);
+      // Serve foreground requests only between complete, independently decodable
+      // segments. Changing the share never changes the frozen inputs or output order.
+      const mode = options.drawingMode?.();
+      const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? 4 : maxWorkers;
+      const stride = idle ? 2 : mode ? cap ?? 8 : missingSpecs.length;
+      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + stride);
+      batchStart += sliceSpecs.length;
       const batchResult = await encodeDirectVideoBatch(
         {
           jobId,
+          ...(previousRequestId && { previousRequestId }),
           project: input.candidate.project,
           cameraMode: input.candidate.cameraMode,
           renderSettings,
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           ...(solidClear ? { solidClear: true } : {}),
           bitrateKbps,
-          ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+          ...(cap !== undefined ? { maxWorkers: cap } : {}),
           media,
           segments: sliceSpecs,
         },
@@ -535,6 +605,8 @@ export async function runDirectWebCodecsBatch(options: {
         };
       }
 
+      // Only this invocation shares one frozen input, including its exact media.
+      previousRequestId = batchResult.requestId;
       workerCount = Math.max(workerCount, batchResult.workerCount);
       hardwareAccelerated = batchResult.hardwareAccelerated;
       codec = batchResult.codec;
@@ -590,8 +662,12 @@ export async function runDirectWebCodecsBatch(options: {
         uniqueFrames += seg.uniqueFrames;
         pskipFrames += seg.totalFrames - seg.chunkSizes.length;
         completedFrames += item.plan.count;
-        onProgress?.(completedFrames);
+        onProgress?.(completedFrames, paintedFrames, batchResult.workerCount);
 
+        renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
+        const row = rows[item.plan.segmentIndex]!;
+        row.bytes = segMp4.byteLength;
+        if (row.bytes > SEGMENT_CACHE_BYTES) row.retention = 'size-limit';
         // Retain into durable segment cache slot if eligible.
         if (privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES) {
           const slotDir = path.join(privateCache, String(item.slot));
@@ -605,6 +681,11 @@ export async function runDirectWebCodecsBatch(options: {
               item.plan.priority,
             );
             const retained = await checkpoint.retain(segPath, signal).catch(() => false);
+            row.retention = retained ? 'retained-written' : 'write-failed';
+            if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
+              shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
+              frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
+            }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
             if (retained && idle && !signal.aborted && verifyRoute()) {
               onRetainedIdleSegment?.({
                 shotId: item.plan.shotId,
@@ -624,6 +705,7 @@ export async function runDirectWebCodecsBatch(options: {
       const dstPath = path.join(directory, pending.plan.name);
       await link(srcPath, dstPath);
       writtenSegmentPaths.add(dstPath);
+      reused(pending.plan, 'same-job', rows[pending.repeatOf]!.bytes);
       encodedSegmentsReused++;
       encodedFramesReused += pending.plan.count;
       completedFrames += pending.plan.count;
@@ -638,6 +720,8 @@ export async function runDirectWebCodecsBatch(options: {
   }
 
   // 3. Single-pass in-process +faststart concat (or direct move for 1 segment) + strict verify.
+  const encodedAt = performance.now();
+  let joinedAt = encodedAt;
   const closedStarts = layout.map((s) => s.from);
   if (layout.length === 1) {
     const singlePath = path.join(directory, layout[0]!.name);
@@ -650,8 +734,9 @@ export async function runDirectWebCodecsBatch(options: {
       frameCounts: layout.map((s) => s.count),
       fps,
       outputPath,
-    });
-    const assembledBytes = Uint8Array.from(await readFile(outputPath));
+    }, signal);
+    joinedAt = performance.now();
+    const assembledBytes = await readFile(outputPath, { signal });
     const assembledSig = inspectIndependentMp4Bytes(assembledBytes, {
       fps,
       width,
@@ -665,8 +750,28 @@ export async function runDirectWebCodecsBatch(options: {
     }
   }
 
+  const segmentRedrawReasons: SegmentRedrawReasons = {};
+  const segmentRecoveryRanges: SegmentRecoveryRange[] = [];
+  for (const { shotId, fromFrame, endFrameExclusive, redrawReason: reason, outcome } of rows) {
+    if (reason) segmentRedrawReasons[reason] = (segmentRedrawReasons[reason] ?? 0) + endFrameExclusive - fromFrame;
+    const range = { shotId, fromFrame, endFrameExclusive };
+    segmentRecoveryRanges.push(outcome === 'encoded'
+      ? { ...range, outcome, reason: reason! }
+      : { ...range, outcome: 'reused', source: outcome });
+  }
+  const segmentEvidence: ExportSegmentEvidence = {
+    targetVideoBitrateKbps: bitrateKbps, segmentByteLimit: SEGMENT_CACHE_BYTES,
+    profileKey: hash([renderSettings, bitrateKbps, solidClear]), segments: rows,
+  };
   return {
     status: 'completed',
+    renderedByShot, segmentEvidence, segmentRecoveryRanges, segmentRedrawReasons,
+    intervals: {
+      directRestoreMs: Math.round(restoredAt - started),
+      directEncodeAndRetainMs: Math.round(encodedAt - restoredAt),
+      directJoinMs: Math.round(joinedAt - encodedAt),
+      directCheckMs: Math.round(performance.now() - joinedAt),
+    },
     totalFrames,
     paintedFrames,
     uniqueFrames,

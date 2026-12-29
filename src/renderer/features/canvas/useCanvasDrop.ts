@@ -1,5 +1,5 @@
 import type { ActionPresetId } from '../../../domain';
-import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation, type TrialDestination } from '../assets/arsenalDrag';
+import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, isSoundTrial, subscribeTrialInvalidation, type TrialDestination } from '../assets/arsenalDrag';
 import { hasActionPresetDrag, readActionPresetDrag } from '../actions/actionWorkbench';
 import {
   useLayoutEffect, useRef, useState,
@@ -160,14 +160,15 @@ export function useCanvasDrop({
   };
 
   function previewTrial(event: DragEvent<HTMLDivElement>) {
-    const point = hasCurrentTrialDrag(event.dataTransfer, animationDropTarget) ? pointFor(event) : null;
+    const point = !isSoundTrial() && hasCurrentTrialDrag(event.dataTransfer, animationDropTarget) ? pointFor(event) : null;
     const destination = point && resolveTrialDestination(point);
     event.preventDefault();
     event.dataTransfer.dropEffect = destination ? 'copy' : 'none';
     trialMarker.current = !!destination;
     setDragOver(!!destination);
     onPreview(destination ? { payload: null, point: destination.point, trial: true,
-      ...(destination.kind === 'part' && { trialLabel: '换件 · ' + destination.label }) } : null);
+      ...(destination.kind === 'part' && { trialLabel: '换件 · ' + destination.label }),
+      ...(destination.kind === 'canvas' && destination.prop && { trialLabel: '道具试装 · ' + destination.prop.label }) } : null);
   }
 
   const characterDrag = (event: DragEvent<HTMLDivElement>) =>
@@ -219,6 +220,7 @@ export function useCanvasDrop({
         trialMarker.current = false;
         setDragOver(false);
         onPreview(null);
+        if (isSoundTrial()) return;
         const point = pointFor(event);
         const destination = point && resolveTrialDestination(point);
         if (!destination || !dropTrial(event.dataTransfer, animationDropTarget, destination)) {

@@ -2,6 +2,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import { MusePropRevisionReceiptSchema, type MusePropRevisionRequest } from '../models/museAdaptation';
 import { planGenesisVisual } from '../services/GenesisVisualService';
 import { previewMusePropRevision } from './museAdaptation';
+import { planMusePropGroup, withdrawMusePropGroup } from './musePropGroup';
 import { propRevisionDigest as digest, propRevisionIdentity as identity, reconstructPropRevisionBasis } from './musePropRevisionChain';
 
 function sourceOf(project: Project, sourceId: string) {
@@ -11,7 +12,16 @@ function sourceOf(project: Project, sourceId: string) {
 }
 export function planMusePropRevision(project: Project, request: MusePropRevisionRequest) {
   const source = sourceOf(project, request.sourceId);
+  const restore = source.withdrawnPropRevisions?.find(row => row.request.operationId === request.operationId);
+  if (restore && digest(restore.request) !== digest(request)) throw Error('请使用原撤回记录恢复。');
   if ((source.propRevisions?.length ?? 0) >= 24) throw Error('已达到局部版本记录上限。');
+  if (request.group) {
+    const result = planMusePropGroup(project, source, request);
+    if (restore && digest(result.receipt) !== digest(restore)) throw Error('撤回后同一道具已变动，请保留手修。');
+    return result;
+  }
+  if (request.review.causalReview.affectedOccurrenceIds.length !== 1)
+    throw Error('请逐镜明确绑定道具，或明确缩选后再提交。');
   const report = previewMusePropRevision(project, source, request.review);
   if (!report.candidate || report.unresolved.length) throw Error('未获得单独道具的完整采纳依据；保留原版。');
   const { selected } = report;
@@ -45,6 +55,13 @@ export function planMusePropRevision(project: Project, request: MusePropRevision
 export function applyMusePropRevision(project: Project, request: MusePropRevisionRequest, expectedDigest: string) {
   const prior = sourceOf(project, request.sourceId).propRevisions?.find(row => row.request.operationId === request.operationId);
   if (prior) {
+    if (prior.members) {
+      if (prior.projectId !== project.id || digest(prior.request) !== digest(request) || prior.beforeDigest !== expectedDigest ||
+          prior.members.some(item => sourceOf(project, request.sourceId).propRevisions?.filter(receipt =>
+            receipt.members?.some(row => row.targetId === item.targetId && row.occurrenceId === item.occurrenceId)).at(-1) !== prior))
+        throw Error('已有采纳依据已变化或已被后续版本替代。');
+      return { project, receipt: prior };
+    }
     reconstructPropRevisionBasis(project, sourceOf(project, request.sourceId));
     const latest = sourceOf(project, request.sourceId).propRevisions?.filter(row =>
       row.request.review.occurrenceId === request.review.occurrenceId && row.request.review.targetId === request.review.targetId).at(-1);
@@ -58,6 +75,8 @@ export function applyMusePropRevision(project: Project, request: MusePropRevisio
 }
 export function withdrawMusePropRevision(project: Project, sourceId: string, operationId: string) {
   const source = sourceOf(project, sourceId);
+  const group = source.propRevisions?.find(row => row.request.operationId === operationId && row.members);
+  if (group) return withdrawMusePropGroup(project, source, group);
   const receipt = source.propRevisions?.at(-1);
   if (!receipt || receipt.request.operationId !== operationId || receipt.projectId !== project.id || receipt.afterDigest !== identity(project, receipt.request))
     throw Error('原采纳记录已变化；保留手修。');

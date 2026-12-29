@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { VideoPictureSchema } from './video-picture';
 import { FlaShotPlacementSchema } from './fla-static-snapshot-api';
 import { FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { ANIMATION_MAX_FRAMES } from '../domain/models/animation';
@@ -50,8 +51,9 @@ export const VideoAudioImport = z.strictObject({
 });
 export type VideoAudioImport = z.infer<typeof VideoAudioImport>;
 export const VideoFramesImport = z.union([
-  ImageSequenceImport.pick({ name: true, placement: true }).extend({ mode: z.literal('animation').optional() }),
-  z.strictObject({ mode: z.literal('still'), placement: FlaShotPlacementSchema.optional() }),
+  ImageSequenceImport.pick({ name: true, placement: true }).extend({ mode: z.literal('animation').optional(),
+    withAudio: z.literal(true).optional(), picture: VideoPictureSchema.optional() }),
+  z.strictObject({ mode: z.literal('still'), placement: FlaShotPlacementSchema.optional(), picture: VideoPictureSchema.optional() }),
 ]);
 export type VideoFramesImport = z.infer<typeof VideoFramesImport>;
 export type ImageSequenceImport = z.infer<typeof ImageSequenceImport>;

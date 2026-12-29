@@ -3,6 +3,7 @@ import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { scanAssetReferences, indexProjectAssetReferences } from '../../src/domain/validators/referenceScanner';
 import { migrateProject, ProjectSchema, ShotService } from '../../src/domain';
 import { editShotTake, listShotTakes } from '../../src/domain/services/ShotTakeService';
+import { shotAudition, shotAuditionNotes } from '../../src/domain/scene/shotAudition';
 import { type ShotTakeAction } from '../../src/domain/models/shotTake';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -21,6 +22,43 @@ function setup() {
 }
 
 describe('named Shot takes', () => {
+  it('distinguishes a moved backdrop from changes to actor placement under a shared camera', () => {
+    const project = setup().read();
+    const a = project.shots[0]!;
+    const b = structuredClone(a);
+    const background = b.layers.find(l => l.id === b.backgroundLayerId)!;
+    background.x += 20;
+    background.scaleX *= 0.85;
+    expect(shotAuditionNotes(a, b, project.fps).changed).toEqual(['布景']);
+    b.layers.find(l => l.id === IDS.layerChar)!.flipX = true;
+    expect(shotAuditionNotes(a, b, project.fps).changed).toEqual(['布景', '站位与朝向']);
+  });
+
+  it('rehearses a locked alternate with a shared real opening camera without switching takes or writing history', () => {
+    const { store, read, edit, move, layer } = setup();
+    const original = layer().x;
+    edit({ kind: 'fork', name: '远处' });
+    move(original + 64);
+    const live = structuredClone(read());
+    layer(live).locked = true;
+    live.shots[0]!.camera = { mode: 'manual', keys: [
+      { centerX: 920, centerY: 500, zoom: 2, rotationDeg: 0, timeMs: 0, interpolationToNext: 'linear' },
+    ] };
+    store.updateProject(live);
+    const before = store.getSnapshot();
+    const set = read().shotTakes![0]!;
+    const audition = shotAudition(read(), IDS.shot, { kind: 'take', id: set.takes[0]!.id })!;
+    expect(audition.a.trial.camera).toMatchObject({ centerX: 920, zoom: 2 });
+    expect(audition.b.trial.camera).toEqual(audition.a.trial.camera);
+    expect(layer(audition.b.project).x).toBe(original);
+    expect(layer().x).toBe(original + 64);
+    expect(shotAuditionNotes(audition.a.shot, audition.b.shot, live.fps).changed).toEqual(['站位与朝向', '镜头']);
+    expect(shotAudition(read(), IDS.shot, { kind: 'take', id: set.activeId })).toBeUndefined();
+    expect(shotAudition(read(), IDS.shot, { kind: 'shot', id: IDS.shot })).toBeUndefined();
+    expect(store.getSnapshot()).toBe(before);
+    expect(store.undo()).toBe(true);
+    expect(layer().locked).toBe(false);
+  });
   it('shares unmodified content and preserves all three live performances through undo and a file round-trip', () => {
     const { store, read, edit, move, layer } = setup();
     const original = layer().x;

@@ -235,16 +235,8 @@ export function registerFlaFrameSequenceIpcHandlers(
 
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
     requireTrustedSender(event, getMainWindow());
-    // The R2-A cancel contract (FlaFrameSequenceCancelRequestSchema)
-    // takes only { format, version, sessionId?, requestId? }. We
-    // accept either the typed cancel shape or any { sessionId,
-    // requestId } forward-compat shape the renderer might have in
-    // hand. A malformed request is treated as "no sessionId /
-    // requestId", which the service maps to a no-op.
-    const candidate = (rawRequest ?? {}) as { sessionId?: string; requestId?: string };
-    const sessionId = typeof candidate.sessionId === 'string' ? candidate.sessionId : '';
-    const requestId = typeof candidate.requestId === 'string' ? candidate.requestId : undefined;
-    const accepted = sequenceService.cancel(sessionId, requestId);
+    const parsed = flaInvoke.frameSequenceCancel.request.safeParse(rawRequest);
+    const accepted = parsed.success && sequenceService.cancel(parsed.data.sessionId ?? '', parsed.data.requestId);
     return flaInvoke.frameSequenceCancel.response.parse({
       accepted,
     });

@@ -43,6 +43,7 @@ import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sc
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
+import { planAssistedHandoff } from '../../domain/services/HandoffReachService';
 import { planPropMouthAction } from '../../domain/services/PropMouthActionService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
@@ -110,6 +111,11 @@ import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomatio
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
+import { findBorrowableMotions } from '../../domain/services/CharacterMotionSources';
+import { planMotionJoin } from '../../domain/services/MotionJoinService';
+import { planShotMix, adoptShotMix } from '../../domain/services/ShotMixService';
+import { planEnvironment, saveEnvironment } from '../../domain/services/EnvironmentTakeService';
+import { confirmMotionJoin, rejectedMotionJoin, reviewMotionJoin } from './motionJoinReview';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
 import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
@@ -534,6 +540,9 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'audio.mix.preview' || command.name === 'audio.mix.apply' || command.name === 'audio.marker.remove' ||
+      command.name === 'audio.search' || command.name === 'audio.event.preview' || command.name === 'audio.event.apply')
+    return fail('UNAVAILABLE', '请通过本机工作台核对原录音。');
   if (command.name === 'audio.onset') return fail('UNAVAILABLE', '起音分析需要读取本地录音。');
   if (command.name === 'dialogue.voice.splice.analyze' || command.name === 'dialogue.voice.splice.preview') return fail('UNAVAILABLE', '口型分析需要本地录音读取。');
   if (command.name === 'graphic.palette.plan' || command.name === 'graphic.palette.apply')
@@ -550,7 +559,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   if (command.name === 'completion.plan' || command.name === 'completion.apply') {
     return fail('UNAVAILABLE', '批量完善需要正式桌面会话。');
   }
-  if (command.name === 'visual.plan' || command.name === 'visual.apply') {
+  if (command.name === 'visual.plan' || command.name === 'visual.apply' || command.name === 'visual.supplement') {
     return { ok: false, code: 'UNAVAILABLE', message: '视觉编辑需要正式桌面会话。' };
   }
   if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply' || command.name === 'character.appearance.source') {
@@ -934,7 +943,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
-      const { project, ...receipt } = planPropHandoff(current.project, command.shotId, command.input);
+      const assisted = command.reach && planAssistedHandoff(current.project, command.shotId, command.input, command.reach);
+      if (assisted?.status === 'constraint') {
+        if (command.name === 'prop.handoff.apply') throw Error(assisted.message);
+        const previewed = command.previewInEditor === true && assisted.firstMiss !== undefined &&
+          previewDraft(current.project, command.shotId, 'shot', { width: current.project.width, height: current.project.height,
+            fit: 'contain', startTimeMs: frameTimeMs(assisted.firstMiss) });
+        return { ok: true, data: { ...assisted, revision: current.revision, previewed, changed: false } };
+      }
+      const { project, ...native } = assisted?.plan ?? planPropHandoff(current.project, command.shotId, command.input);
+      const receipt = { ...native, ...(assisted && { attempts: assisted.attempts, chosen: assisted.chosen }) };
       if (command.name === 'prop.handoff.plan') {
         const previewed = command.previewInEditor === true && previewDraft(receipt.split ? editorialView(project, receipt.split.sequenceId) : project,
           command.shotId, receipt.split || receipt.transfer ? 'project' : 'shot');
@@ -1045,6 +1063,58 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'subtitle.style.edit') {
       editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
       return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'shot.environment.plan') {
+      const { project, ...plan } = planEnvironment(current.project, command.shotId, command.input);
+      const previewed = !!command.previewInEditor && !!plan.applied.length && previewDraft(project, command.shotId, 'shot');
+      return { ok: true, data: { revision: current.revision, ...plan, previewed } };
+    }
+    if (command.name === 'shot.environment.apply') {
+      const project = saveEnvironment(current.project, command.shotId, command.input, command.signature, command.takeName, command.activate);
+      editorProjectStore.updateProject(project, '布景切版');
+      return outcome(current.revision, { command: command.name, signature: command.signature, activated: command.activate,
+        takeId: project.shotTakes?.find(set => set.shotId === command.shotId)?.takes.at(-1)?.id });
+    }
+    if (command.name === 'shot.mix.plan') {
+      const { project, ...plan } = planShotMix(current.project, command.shotId, command.input);
+      const previewed = !!command.previewInEditor && previewDraft(project, command.shotId, 'shot');
+      return { ok: true, data: { revision: current.revision, ...plan, previewed } };
+    }
+    if (command.name === 'shot.mix.apply') {
+      const project = adoptShotMix(current.project, command.shotId, command.input, command.signature, command.takeName, command.activate);
+      editorProjectStore.updateProject(project, '镜头混搭');
+      return outcome(current.revision, { command: command.name, signature: command.signature, activated: command.activate,
+        takeId: project.shotTakes?.find(set => set.shotId === command.shotId)?.takes.at(-1)?.id });
+    }
+    if (command.name === 'motion.join.plan') {
+      const { project, ...plan } = planMotionJoin(current.project, command.shotId, command.input);
+      const rejected = rejectedMotionJoin(plan.signature);
+      const previewed = !rejected && plan.status !== 'short' && !!command.previewInEditor &&
+        previewDraft(project, command.shotId, 'shot');
+      return { ok: true, data: { revision: current.revision, ...plan, rejected, previewed } };
+    }
+    if (command.name === 'motion.join.review') {
+      reviewMotionJoin(current.project, command.shotId, command.input, command.signature, command.reject);
+      return { ok: true, data: { revision: current.revision, rejected: command.reject } };
+    }
+    if (command.name === 'motion.join.apply') {
+      const project = confirmMotionJoin(current.project, command.shotId, command.input, command.signature, command.saveAs);
+      editorProjectStore.updateProject(project, '过渡试演');
+      return outcome(current.revision, { command: command.name, signature: command.signature, saveAs: command.saveAs });
+    }
+    if (command.name === 'motion.mapping.sources') {
+      const layer = current.project.shots.find(s => s.id === command.shotId)?.layers.find(l => l.id === command.layerId);
+      const id = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+      const target = current.project.characters.find(c => c.id === id);
+      if (target?.mode !== 'adaptive-parts') return fail('COMMAND_FAILED', '请选择分件角色。');
+      const { sources, references, fallback } = findBorrowableMotions(current.project, target, command.query);
+      const offset = command.offset ?? 0;
+      const rows = sources.slice(offset, offset + 40).map(({ character, action, group, occurrence, window, matched, channels }) => ({
+        sourceCharacterId: character.id, sourceActionId: action.id, character: character.name, action: action.name,
+        group, sourceOccurrence: occurrence, window, matched, channels,
+      }));
+      return { ok: true, data: { revision: current.revision, sources: rows, references: references.slice(offset, offset + 40),
+        sourceCount: sources.length, referenceCount: references.length, fallback } };
     }
     if (command.name === 'motion.mapping.plan' || command.name === 'motion.mapping.apply') {
       const { project, receipt, actionId, eventId } = prepareMotionMapping(current.project, command);
@@ -1553,7 +1623,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         return outcome(current.revision,{status:'withdrawn'});
       }
       const result=applyMuseCausalShorten(current.project,action.request,action.expectedDigest);
-      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,action.request.migration?'采纳原著删场因果迁移':
+      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,action.request.merge ? '采纳逐场并角' :
+        action.request.middle ? '采纳中场剪法及线索' : action.request.migration?'采纳原著删场因果迁移':
         action.request.removeOccurrence?'删除原著重复末场':'采纳原著因果缩短');
       return outcome(current.revision,{status:'applied',receipt:result.receipt});
     }

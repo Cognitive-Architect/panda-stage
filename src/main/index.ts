@@ -15,7 +15,6 @@ import {
   nativeImage,
   Menu,
   powerMonitor,
-  protocol,
   session,
   safeStorage,
   shell,
@@ -49,6 +48,7 @@ import { FFmpegAdapter } from './services/FFmpegAdapter';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
+import { registerAssetScheme, type StartingEditor } from './windows/start-editor';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { resolveMediaToolPaths } from './services/production-resources';
@@ -274,7 +274,17 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 }
 
+let startingEditor: StartingEditor | undefined;
+export function useStartingEditor(start: StartingEditor): void {
+  startingEditor = start;
+}
+
 async function createApplicationWindows(): Promise<void> {
+  if (startingEditor) {
+    const start = startingEditor;
+    startingEditor = undefined;
+    return start(bindEditorWindow);
+  }
   await createMainWindow({
     onCreated: bindEditorWindow,
     show: process.env.PANDA_STAGE_ISSUE762_PROFILE !== '1',
@@ -283,9 +293,9 @@ async function createApplicationWindows(): Promise<void> {
   });
 }
 
-function bindEditorWindow(window: BrowserWindow): void {
+function bindEditorWindow(window: BrowserWindow, painted = false): void {
   mainWindow = window;
-  window.once('ready-to-show', () => {
+  const warm = () => {
     if (mainWindow !== window || quitting) return;
     arsenalForeground.activity();
     arsenalForeground.warmOnIdle(() => {
@@ -294,10 +304,13 @@ function bindEditorWindow(window: BrowserWindow): void {
         // A probe or failed warmup leaves on-demand rendering available.
       });
     });
-  });
+  };
   flaSnapshotWindowManager.setEditorOpen(true);
   bindArsenalForegroundWindowActivity(window.webContents, () => mainWindow === window,
     arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
+  // Binding clears the previous editor's warmup. Queue the current one afterwards.
+  if (painted) warm();
+  else window.once('ready-to-show', warm);
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
@@ -430,7 +443,7 @@ async function initialize(): Promise<void> {
         asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
       // Allow for each media set, its upload and the window itself.
       return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
-    }, event => idleRendering?.predictionSlot(event));
+    }, event => idleRendering?.predictionSlot(event), since => arsenalForeground.foregroundWork(since), safeStorage);
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
@@ -451,28 +464,34 @@ async function initialize(): Promise<void> {
     }
   });
   async function startFormalExport(request: ExportStartFormalRequest,
-    onMedia?: (metadata: FullProbeExportResult['probe']) => void): Promise<ExportStartResponse> {
+    onMedia?: (metadata: FullProbeExportResult['probe']) => void, cancellation?: AbortSignal): Promise<ExportStartResponse> {
     const preparation = exportPreparationService;
     if (!preparation || !exportService) {
       throw new Error('Formal export is unavailable.');
     }
     recordForegroundInteraction();
+    const owner = mainWindow;
+    const service = exportService;
     const releasePreparationHold = arsenalForeground.holdExportPreparation();
     const input = await preparation.acquireCandidateForExport(
       request.snapshotId,
       request.reuseSnapshot,
     ).catch(error => { releasePreparationHold(); throw error; });
+    const closed = new AbortController();
+    const onClosed = () => closed.abort();
+    const signal = cancellation ? AbortSignal.any([closed.signal, cancellation]) : closed.signal;
     let handle;
     try {
-      if (frameObservationJobs?.hasActiveCapture()) {
-        throw new Error('正式取帧正在使用渲染器，请在取帧结束后再导出。');
-      }
+      if (quitting || owner !== mainWindow || owner?.isDestroyed()) closed.abort();
+      else owner?.once('closed', onClosed);
+      signal.throwIfAborted();
       recordForegroundInteraction();
-      await exportService.interruptIdle();
+      await service.interruptIdle();
       await frameObservationJobs?.discardPreparedFrame();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
-      handle = input.candidate.pngSequence ? exportService.startPngSequenceExport(input, assertTarget)
-        : exportService.startFormalExport(input, assertTarget);
+      handle = await service.startAfterForeground(() => input.candidate.pngSequence
+        ? service.startPngSequenceExport(input, assertTarget)
+        : service.startFormalExport(input, assertTarget), signal);
     } catch (error) {
       formalOutputNameSeries.discardOutput(
         input.candidate.outputIntent.targetPath,
@@ -483,7 +502,10 @@ async function initialize(): Promise<void> {
         console.error('Export snapshot release failed.', cleanupError);
       }
       throw error;
-    } finally { releasePreparationHold(); }
+    } finally {
+      owner?.off('closed', onClosed);
+      releasePreparationHold();
+    }
     const finalizeCandidate = async () => {
       try {
         await preparation.finalizeCandidateExport(request.snapshotId);
@@ -959,7 +981,8 @@ async function initialize(): Promise<void> {
     new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
     nativeImage,
   );
-  const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
+  // Use the same manager bindEditorWindow shuts down. A second warm renderer
+  // here would keep the app alive after the editor's last visible window closed.
   const libraryShelf = createArsenalShelf(arsenalStorage.knowledgeDirectory, undefined,
     createVerifiedRelatedUse(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null),
     createVerifiedSavedProject(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null), arsenalStorage.assertKnowledgeDirectory);
@@ -1008,11 +1031,12 @@ async function initialize(): Promise<void> {
       },
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
         { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf, media: libraryMedia,
-          shrink(bytes, edge) {
-            const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+          shrink(bytes, edge, crop) {
+            const source = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+            const image = crop ? source.crop(crop) : source;
             const { width, height } = image.getSize();
             if (!width || !height) throw Error('无法读取动画帧。');
-            if (Math.max(width, height) <= edge) return Buffer.from(bytes).toString('base64');
+            if (Math.max(width, height) <= edge) return (crop ? image.toPNG() : Buffer.from(bytes)).toString('base64');
             return image.resize(width >= height ? { width: edge } : { height: edge }).toPNG().toString('base64');
           },
           motion: createArsenalMotion(flaSnapshotWindowManager, flaImportService.readPreviewMedia.bind(flaImportService)) }),
@@ -1274,7 +1298,7 @@ async function initialize(): Promise<void> {
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
-    getAnimationContext: async (sessionId, renderTargetId) => {
+    getAnimationContext: async (sessionId, renderTargetId, sequenceId) => {
       const session = flaImportService.getSession(sessionId);
       const bytes = session?.sourceBytes;
       if (!session || !bytes) return null;
@@ -1289,7 +1313,11 @@ async function initialize(): Promise<void> {
       };
       const target = await findTarget(false) ?? await findTarget(true);
       if (!target) return null;
+      const motionOccurrence = await libraryInspection.motionForSequence(sessionId, sequenceId,
+        source => libraryShelf.mayPreview(source) && libraryShelf.canOperateLexical(source, 2));
+      if (motionOccurrence === null) return null;
       return {
+        ...(motionOccurrence && { motionOccurrence }),
         source: {
           basename: session.ir.source.basename,
           sha256: session.ir.source.sha256,
@@ -1542,9 +1570,8 @@ async function initialize(): Promise<void> {
   });
 }
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'panda-asset',
-  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
-}]);
+// The installed Windows launcher registers this before app.ready.
+if (!app.isReady()) registerAssetScheme();
 
 void app
   .whenReady()

@@ -72,6 +72,22 @@ function buildBagFlightFixture() {
 }
 
 describe('region occlusion inspection (#2139)', () => {
+  it('respects a clear centre inside a moving prop and the actual trial viewpoint (#2569)', () => {
+    const f = buildBagFlightFixture();
+    const input = { shotId: f.shotId, occluderLayerId: f.bagLayerId,
+      eyeRegion: { x: 470, y: 270, width: 60, height: 60 }, firstFrame: 10, lastFrame: 10,
+      opaqueBoundsByAssetId: { [f.bagAssetId]: { x: 0, y: 0, width: 1, height: 1 } } };
+    const pixels = { width: 200, height: 200, data: new Uint8ClampedArray(200 * 200 * 4) };
+    pixels.data[3] = 255;
+    pixels.data[pixels.data.length - 1] = 255;
+    const alpha = { [f.bagAssetId]: pixels };
+    const inspect = (centerX = f.project.width / 2) => inspectRegionOcclusion(f.project, input,
+      new Set(), 'static', { alpha, camera: { centerX, centerY: f.project.height / 2, zoom: 1, rotationDeg: 0 } });
+    expect(inspect().status).toBe('clear');
+    pixels.data[(100 * 200 + 100) * 4 + 3] = 194;
+    expect(inspect()).toMatchObject({ status: 'occluded', evidence: 'geometric-suspicion' });
+    expect(inspect(f.project.width / 2 + 300).status).toBe('clear');
+  });
   it('flags suspicious range, jumps to peak occluded frame, compares across takes, and excludes transparent margins', () => {
     const f = buildBagFlightFixture();
     // Eye region centered at (500, 300)

@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { multiplyAffineMatrices, projectAffinePoint } from '../../shared/affine-matrix';
+import type { CameraView } from '../camera-projection';
+import { invertAffineMatrix, multiplyAffineMatrices, projectAffinePoint } from '../../shared/affine-matrix';
 import { resolveShotCoverageMasks } from '../coverage-mask';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { resolveVisualWorldMatrix } from '../layout/layerAlignDistribute';
@@ -167,12 +168,39 @@ function groupUnverified(entries: readonly { frame: number; reason: string }[]):
   return ranges;
 }
 
+interface TrialView {
+  camera?: CameraView;
+  alpha?: Readonly<Record<string, Pick<ImageData, 'width' | 'height' | 'data'>>>;
+}
+
+/** Reject only fully transparent patches. A non-empty alpha sample is
+ * still a geometric warning, not proof of what the viewer actually sees. */
+function hasInk(pixels: Pick<ImageData, 'width' | 'height' | 'data'>, bounds: NormalizedOpaqueBounds,
+  corners: Point[], region: Point[]) {
+  const p = corners[0]!, right = corners[1]!, down = corners[3]!;
+  const inverse = invertAffineMatrix({
+    a: right.x - p.x, b: right.y - p.y, c: down.x - p.x, d: down.y - p.y, tx: p.x, ty: p.y,
+  });
+  if (!inverse) return true;
+  const local = region.map(point => projectAffinePoint(inverse, point));
+  const xs = local.map(v => (bounds.x + bounds.width * v.x) * pixels.width);
+  const ys = local.map(v => (bounds.y + bounds.height * v.y) * pixels.height);
+  const rightEdge = Math.min(pixels.width, Math.ceil(Math.max(...xs)));
+  const bottom = Math.min(pixels.height, Math.ceil(Math.max(...ys)));
+  const left = Math.max(0, Math.floor(Math.min(...xs)));
+  for (let y = Math.max(0, Math.floor(Math.min(...ys))); y < bottom; y++)
+    for (let x = left; x < rightEdge; x++)
+      if (pixels.data[(y * pixels.width + x) * 4 + 3]) return true;
+  return false;
+}
+
 function evaluateShotOcclusion(
   project: Project,
   shot: Shot,
   input: RegionOcclusionCheckInput,
   unavailableAssets: ReadonlySet<string> | undefined,
   legacyCameraMode: 'static' | 'speaker-focus',
+  view?: TrialView,
 ): SingleVersionOcclusionReport {
   const { occluderLayerId, subjectLayerId, eyeRegion, firstFrame, lastFrame } = input;
   const occluder = shot.layers.find(layer => layer.id === occluderLayerId);
@@ -185,6 +213,7 @@ function evaluateShotOcclusion(
     shotId: shot.id,
     durationMs: shot.durationMs,
     camera: shot.camera,
+    ...(view && { fixedCamera: view.camera, sampledAlpha: Object.keys(view.alpha ?? {}) }),
     layers: shot.layers,
     timelineEvents: shot.timelineEvents,
     eyeRegion,
@@ -252,7 +281,7 @@ function evaluateShotOcclusion(
       unverifiedEntries.push({ frame, reason: '当前帧缺少角色求值结果。' });
       continue;
     }
-    const camera = cameraAt(timeMs);
+    const camera = view?.camera ?? cameraAt(timeMs);
     const projection = resolveLayerCameraTransform(evaluated, camera, project.width, project.height);
     if (!projection) continue;
     if (evaluated.adjustments?.length) {
@@ -317,6 +346,8 @@ function evaluateShotOcclusion(
       const maxX = Math.max(...corners.map(c => c.x));
       const maxY = Math.max(...corners.map(c => c.y));
       const area = overlapArea(corners, eyes);
+      const pixels = part.assetId && view?.alpha?.[part.assetId];
+      if (area && pixels && !hasInk(pixels, opaque, corners, eyes)) continue;
       const dist = Math.hypot((minX + maxX) / 2 - eyeCenterX, (minY + maxY) / 2 - eyeCenterY);
       if (area > maxOverlapArea || (area === maxOverlapArea && dist < bestCenterDistancePx)) {
         maxOverlapArea = area;
@@ -368,7 +399,7 @@ function evaluateShotOcclusion(
 
 /** Read-only eye/face occlusion inspection between an authored eye region and an explicit occluder layer.
  * Never mutates the project and never blocks saving, previewing, or exporting. */
-export function inspectRegionOcclusion(project: Project, input: RegionOcclusionCheckInput, unavailableAssets?: ReadonlySet<string>, legacyCameraMode: 'static' | 'speaker-focus' = 'static'): RegionOcclusionCheckReport {
+export function inspectRegionOcclusion(project: Project, input: RegionOcclusionCheckInput, unavailableAssets?: ReadonlySet<string>, legacyCameraMode: 'static' | 'speaker-focus' = 'static', view?: TrialView): RegionOcclusionCheckReport {
   const shot = project.shots.find(row => row.id === input.shotId);
   if (!shot) throw new Error('找不到目标镜头。');
   if (!Number.isSafeInteger(input.firstFrame) || !Number.isSafeInteger(input.lastFrame) ||
@@ -380,7 +411,7 @@ export function inspectRegionOcclusion(project: Project, input: RegionOcclusionC
     throw new Error('请框选有效的眼部区域。');
   }
 
-  const primary = evaluateShotOcclusion(project, shot, input, unavailableAssets, legacyCameraMode);
+  const primary = evaluateShotOcclusion(project, shot, input, unavailableAssets, legacyCameraMode, view);
   let comparison: RegionOcclusionCheckReport['comparison'];
   if (input.compareTakeId) {
     const set = project.shotTakes?.find(row => row.shotId === input.shotId);
@@ -388,7 +419,7 @@ export function inspectRegionOcclusion(project: Project, input: RegionOcclusionC
     if (!set || !take) throw new Error('找不到要对比的候选演法。');
     const compareShot = take.id === set.activeId ? shot : ShotSchema.parse(readShotTake(shot, take.overrides));
     comparison = {
-      ...evaluateShotOcclusion(project, compareShot, input, unavailableAssets, legacyCameraMode),
+      ...evaluateShotOcclusion(project, compareShot, input, unavailableAssets, legacyCameraMode, view),
       takeId: take.id,
       takeName: take.name,
     };

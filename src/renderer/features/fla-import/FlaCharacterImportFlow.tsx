@@ -6,6 +6,7 @@ import { posePixel } from './pose-pixel';
 import { DecorativeIcon, Button } from '../../ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { isFlaGraphicDefinition } from '../../../domain';
 import type {
   FlaCharacterCreateOutcome,
   FlaCharacterCreateErrorCode,
@@ -229,6 +230,7 @@ function availablePoseName(label: string, snapshot: EditorProjectSnapshot): stri
 
 interface GraphicCharacterTarget {
   readonly unitId: string;
+  readonly sourceSymbolId: string | null;
   readonly label: string;
   readonly frameCount: number;
 }
@@ -240,9 +242,28 @@ function graphicTarget(
   const tail = (part.sourceSymbolId ?? part.layerName ?? '').split(/[\\/]/u).pop()?.trim();
   return {
     unitId: part.unitId,
+    sourceSymbolId: part.sourceSymbolId,
     label: (tail || getSuggestedName(basename) || '元件').slice(0, 100),
     frameCount: part.sourceDefinitionFrameCount ?? 1,
   };
+}
+
+function importedGraphicActors(snapshot: EditorProjectSnapshot | null, sha: string | null, symbol: string | null) {
+  if (!snapshot || !sha || !symbol) return [];
+  // This picker splits frame zero. A display name (or the basename of a library path)
+  // is not an identity. Retain edits to the actor, but never borrow a mixed-source rig.
+  const definitions = new Set(snapshot.project.animations.flatMap(animation =>
+    isFlaGraphicDefinition(animation) && animation.source.sha256 === sha &&
+    animation.source.targetKind === 'graphic-symbol' && animation.source.sourceLibraryItemName === symbol &&
+    animation.source.startFrameIndex === 0 ? [animation.id] : []));
+  if (!definitions.size) return [];
+  return snapshot.project.characters.filter(actor => {
+    if (actor.mode !== 'adaptive-parts') return false;
+    const first = actor.parts[0]?.visualSource;
+    return first?.kind === 'fla-graphic' && definitions.has(first.animationId) &&
+      actor.parts.every(({ visualSource }) => visualSource?.kind === 'fla-graphic' &&
+        visualSource.animationId === first.animationId && visualSource.poseFrameOrdinal === 0);
+  });
 }
 
 function safeCreateErrorMessage(code: FlaCharacterCreateErrorCode | undefined): string {
@@ -340,6 +361,7 @@ export function FlaCharacterImportFlow({
   const [candidateEntries, setCandidateEntries] = useState<readonly FlaRenderableTargetCatalogEntry[]>([]);
   const [graphicTargets, setGraphicTargets] = useState<readonly GraphicCharacterTarget[]>([]);
   const [activeGraphicTargetId, setActiveGraphicTargetId] = useState<string | null>(null);
+  const [graphicActorChoice, setGraphicActorChoice] = useState<string | null>(null);
   const [graphicThumbnailUrls, setGraphicThumbnailUrls] = useState<Readonly<Record<string, string>>>({});
   const graphicThumbnailUrlsRef = useRef(new Map<string, string>());
   const graphicPreviewRef = useRef<EditableFlaGraphicInstancePreview | null>(null);
@@ -923,6 +945,7 @@ export function FlaCharacterImportFlow({
 
   useEffect(() => {
     const generation = ++flowGenerationRef.current;
+    setGraphicActorChoice(null);
     sessionIdRef.current = null;
     setCandidateEntries([]);
     setGraphicTargets([]);
@@ -1153,6 +1176,7 @@ export function FlaCharacterImportFlow({
     setSelectedTargetId(null);
     setPreview(null);
     setActiveGraphicTargetId(target.unitId);
+    setGraphicActorChoice(null);
     setGraphicErrorRetryable(false);
     if (!nameTouchedRef.current && target.label) {
       setName(target.label);
@@ -1928,10 +1952,16 @@ export function FlaCharacterImportFlow({
     (phase === 'preview-ready' || (phase === 'error' && graphicErrorRetryable)) &&
     name.trim().length > 0 &&
     !invalidatedRef.current;
+  const importedActors = activeGraphicTarget && phase === 'preview-ready' && !hasPendingOperation
+    ? importedGraphicActors(baselineSnapshotRef.current, sourceSha256Ref.current, activeGraphicTarget.sourceSymbolId)
+    : [];
+  const chosenActor = graphicActorChoice === null && importedActors.length === 1
+    ? importedActors[0]
+    : importedActors.find(actor => actor.id === graphicActorChoice);
   const existingPose = selectedTarget && !activeGraphicTarget && !picked && !hasPendingOperation
     ? findPersistedPose(selectedTarget, selectedFrameIndex, baselineSnapshotRef.current,
         sourceSha256Ref.current, preview ?? undefined)
-    : undefined;
+    : chosenActor?.id;
   const canCreate = (!hasPendingOperation && !refetchingUnitId &&
     (phase === 'preview-ready' || phase === 'whole-image-only') &&
     canConfirmFlaCharacterPreview(preview) &&
@@ -2529,22 +2559,37 @@ export function FlaCharacterImportFlow({
         </div>
 
         <footer className="fla-character-import-footer">
-          <label className="fla-character-import-name">
-            <span>角色名称</span>
-            <input
-              aria-label="角色名称"
-              data-testid="fla-character-import-name"
-              disabled={phase === 'committing' || phase === 'created' || hasPendingOperation}
-              maxLength={100}
-              onChange={(event) => {
-                if (phaseRef.current !== 'committing' && !pendingCreateOperationRef.current) {
-                  nameTouchedRef.current = true;
-                  setName(event.currentTarget.value);
-                }
-              }}
-              value={name}
-            />
-          </label>
+          <div className="fla-character-import-fields">
+            {importedActors.length > 0 && (
+              <label className="fla-character-import-name">
+                <span>已导入角色</span>
+                <select
+                  aria-label="已导入角色"
+                  value={chosenActor?.id ?? ''}
+                  onChange={event => setGraphicActorChoice(event.currentTarget.value)}
+                >
+                  {importedActors.map(actor => <option key={actor.id} value={actor.id}>{actor.name}</option>)}
+                  <option value="">另建角色</option>
+                </select>
+              </label>
+            )}
+            {!chosenActor && <label className="fla-character-import-name">
+              <span>角色名称</span>
+              <input
+                aria-label="角色名称"
+                data-testid="fla-character-import-name"
+                disabled={phase === 'committing' || phase === 'created' || hasPendingOperation}
+                maxLength={100}
+                onChange={(event) => {
+                  if (phaseRef.current !== 'committing' && !pendingCreateOperationRef.current) {
+                    nameTouchedRef.current = true;
+                    setName(event.currentTarget.value);
+                  }
+                }}
+                value={name}
+              />
+            </label>}
+          </div>
           <div className="fla-character-import-footer-actions">
             {pendingCredential && operationOutcome !== 'IN_PROGRESS' ? (
               <div className="fla-character-import-recovery-receipt" data-testid="fla-character-import-recovery-receipt">

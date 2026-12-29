@@ -2,6 +2,8 @@ import { FLA_SNAPSHOT_CHANNELS } from './fla-snapshot-channels';
 
 export const IPC_CHANNELS = Object.freeze({
   APP_PING: 'app:ping',
+  EDITOR_MODULES_LOADED: 'app:editor-modules-loaded',
+  EDITOR_SERVICES_READY: 'app:editor-services-ready',
   ARSENAL_ANIMATED_IMAGE: 'arsenal:decode-animated-image',
   HIDDEN_READY: 'hidden:ready',
   EXPORT_LOAD_PROBE: 'export:load-probe',
@@ -51,6 +53,7 @@ export const IPC_CHANNELS = Object.freeze({
   ASSET_FOLDER_RELINK_APPLY: 'assets:folder-relink-apply',
   GENESIS_PLAN_VISUAL: 'genesis:plan-visual',
   GENESIS_COMMIT_VISUAL: 'genesis:commit-visual',
+  GENESIS_SUPPLEMENT_SHELF: 'genesis:supplement-shelf',
   GENESIS_PLAN_SCRIPT: 'genesis:plan-script',
   GENESIS_COMPARE_SCRIPT: 'genesis:compare-script',
   GENESIS_COMMIT_SCRIPT: 'genesis:commit-script',

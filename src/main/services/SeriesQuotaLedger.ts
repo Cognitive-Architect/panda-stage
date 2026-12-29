@@ -9,7 +9,10 @@ const requestedAmountMatches = (left: readonly SeriesQuotaAmount[], right: reado
 
 type Entry = SeriesQuotaJournal['entries'][number];
 
-function totals(limits: readonly SeriesQuotaAmount[], rows: readonly Entry[]) {
+type QuotaRow = Pick<Entry,'amounts'> & ({ state: 'reserved'|'unknown'|'released' } |
+  { state: 'settled'; charged: SeriesQuotaAmount[] });
+
+export function totals(limits: readonly SeriesQuotaAmount[], rows: readonly QuotaRow[]) {
   return limits.map(({ metric, units: limit }) => {
     const key = quotaMetricKey(metric);
     let used = 0, reserved = 0, unknown = 0;

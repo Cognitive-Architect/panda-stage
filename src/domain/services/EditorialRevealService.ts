@@ -125,19 +125,26 @@ export function inspectEditorialReveal(project: Project, sequenceId: string, clu
       finding: early ? row.disposition === 'intentional-early' ? 'intentional-early' as const : 'possible-spoiler' as const :
         resolution.status === 'unresolved' || !target ? 'unknown' as const : 'not-flagged' as const };
   });
-  const earliest = evidence.flatMap(row => row.finding === 'possible-spoiler' && row.resolution.status === 'located'
+  const reactions = clue.reactions.map(row => {
+    const resolution = resolve(row.at);
+    // Historical dependencies were not necessarily visible clues.
+    const finding = !target || resolution.status !== 'located' || (!row.disposition && !row.disclosure) ? 'unknown' as const :
+      resolution.location.atMs >= target.atMs ? 'not-flagged' as const :
+      row.disposition === 'intentional-early' ? 'intentional-early' as const : 'possible-spoiler' as const;
+    return { ...row, resolution, finding };
+  });
+  const earliest = [...evidence, ...reactions].flatMap(row => row.finding === 'possible-spoiler' && row.resolution.status === 'located'
     ? [{ id: row.id, note: row.note, basis: row.resolution.basis, ...row.resolution.location }] : [])
     .sort((a, b) => a.atMs - b.atMs)[0];
   const knowledge = clue.knowledge.map(row => {
     const resolution = resolve(row.at);
     const character = row.kind === 'character' ? project.characters.find(item => item.id === row.characterId) : undefined;
     const relation = row.kind === 'character' && character && target && resolution.status === 'located' &&
-      (row.state === 'saw' || row.state === 'heard')
+      !row.inference && ['saw', 'heard', 'confirmed', 'concealed'].includes(row.state)
       ? Math.sign(target.atMs - resolution.location.atMs) : undefined;
     return { ...row, resolution, characterName: character?.name, audienceOrder: relation === undefined ? undefined :
       relation === 0 ? 'simultaneous' : relation > 0 ? 'audience-later' : 'audience-earlier' };
   });
-  const reactions = clue.reactions.map(row => ({ ...row, resolution: resolve(row.at) }));
   const channels = (['picture', 'dialogue', 'narration', 'subtitle', 'sound'] as const).map(channel => {
     const marked = evidence.filter(row => row.channel === channel);
     const located = marked.filter(row => row.resolution.status === 'located');
@@ -177,7 +184,7 @@ export function inspectEditorialKnowledgeAt(project: Project, sequenceId: string
   const audio = resolveEditorialAudioMix(view);
   const past = [];
   for (const row of clue.knowledge) {
-    if (row.kind !== 'character' || row.characterId !== input.characterId) continue;
+    if (row.kind !== 'character' || row.characterId !== input.characterId || row.inference) continue;
     if ('occurrenceId' in row.at && row.at.occurrenceId !== input.occurrenceId) continue;
     const resolution = resolvePoint(view, clock, row.at, audio);
     // Unresolved markers for this role cannot support an inferred state (or

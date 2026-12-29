@@ -531,6 +531,10 @@ it('shares one editor frame across inspector rows and invalidates it on time or 
   for (const row of first.layers) expect(editorLayerAtTime(shot, 42, project, row.id)).toBe(row);
   expect(editorShotAtTime(shot, 42, project)).toBe(first);
   expect(editorShotAtTime(shot, 43, project)).not.toBe(first);
+  for (let i = 2; i <= 24; i++) editorShotAtTime(shot, Math.round(i * 1000 / 24), project);
+  expect(editorShotAtTime(shot, 42, project)).toBe(first);
+  expect(editorLayerAtTime(shot, 42, project, first.layers[0]!.id)).toBe(first.layers[0]);
+  expect(editorShotAtTime(shot, 42, { ...project })).not.toBe(first);
   expect(editorShotAtTime(shot, 43, { ...project })).not.toBe(editorShotAtTime(shot, 43, project));
   expect(editorShotAtTime({ ...shot }, 42, project)).toEqual(evaluateShotAtTime(shot, 42, project));
 });

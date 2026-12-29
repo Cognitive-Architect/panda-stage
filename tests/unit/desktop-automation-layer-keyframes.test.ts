@@ -795,6 +795,49 @@ it('composes two authored disjoint transform ranges into the same image free tai
   expect(view.snapshot().project).toEqual(base.project);
 });
 
+it('moves only the X recoil between exact impact and return keys, leaving simultaneous tracks and later edits intact', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const placed = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+    shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x: 500, y: 200 } });
+  if (!placed.ok) throw Error(placed.message);
+  const id = placed.data.layerId as string, property = 'transform.offsetX';
+  const write = (frame: number, x: number) => expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(frame), values: {
+    [property]: x, 'transform.offsetY': 72, 'transform.rotationDeg': 15, 'transform.scaleX': 0.6, 'transform.scaleY': 0.6,
+  } }, view.snapshot().revision, id).ok).toBe(true);
+  for (const [frame, value] of [[32, -1680], [34, -468], [38, 71], [42, 35], [48, -350], [49, -1680]] as const) write(frame, value);
+  const keys = (p: Project) => p.shots[0]!.layers.find(item => item.id === id)!.shotMotion!.tracks
+    .find(row => row.property === property)!.keys;
+  const original = keys(view.snapshot().project);
+  const edit = { kind: 'retime-position-range', property, mode: 'move', frames: -1,
+    expectedKeys: original.slice(-3, -1), fixedEdges: { before: original.at(-4), after: original.at(-1) } };
+  write(54, -1600);
+  const before = view.snapshot();
+  const move = (patch = {}) => view.keyframe({ ...edit, ...patch }, view.snapshot().revision, id);
+  expect(move({ preview: true })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(view.snapshot()).toBe(before);
+  expect(move({ frames: -4 }).ok).toBe(false);
+  expect(move({ frames: 1 }).ok).toBe(false);
+  expect(() => move({ fixedEdges: undefined })).toThrow();
+  expect(view.snapshot()).toBe(before);
+  expect(move()).toMatchObject({ ok: true, data: { changed: true } });
+  const expected = structuredClone(before.project);
+  keys(expected).find(key => key.timeMs === 1750)!.timeMs = 1708;
+  keys(expected).find(key => key.timeMs === 2000)!.timeMs = 1958;
+  expect(view.snapshot().project.shots).toEqual(expected.shots);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+  write(38, 72);
+  const manual = view.snapshot();
+  expect(move().ok).toBe(false);
+  expect(view.snapshot()).toBe(manual);
+  expect(editorProjectStore.undo()).toBe(true);
+  editorProjectStore.editProject(p => ({ ...p, shots: p.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === id ? { ...layer, locked: true } : layer) })) }), '保护拳头');
+  const locked = view.snapshot();
+  expect(move().ok).toBe(false);
+  expect(view.snapshot()).toBe(locked);
+});
+
 it('retimes a closed ordinary pulse only from exact native keys and leaves the next repeat intact', () => {
   const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
   const placed = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,

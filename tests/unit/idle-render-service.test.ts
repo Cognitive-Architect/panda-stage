@@ -3,7 +3,7 @@ import { IdleRenderService } from '../../src/main/services/IdleRenderService';
 import type { IdleProgress, IdleRenderResult } from '../../src/main/services/ExportService';
 import { IdleRenderActionSchema } from '../../src/shared/export-idle';
 import { ExportResourceResponseSchema } from '../../src/shared/export-resources';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 const target = { root: 'D:/a', projectId: 'id', instanceId: 5, revision: 1 };
 const schedule = { kind: 'schedule', scope: { kind: 'project' }, mode: 'full' } as const;
@@ -27,6 +27,61 @@ it('updates focus only for a following plan, preserving a pause and manual shot 
   expect(service.command({ ...target, instanceId: 99 }, move)).toEqual({ phase: 'inactive' });
   expect(service.command(target, move)).toMatchObject({ phase: 'paused', hints: { ...hints, focus: move.focus } });
   expect(service.command(target, { kind: 'resume' })).toMatchObject({ phase: 'waiting', hints: { ...hints, focus: move.focus } });
+  service.stop();
+});
+
+it('prepares changed speech, both sides of contact and the recent alternate shot from the current revision', async () => {
+  vi.useFakeTimers();
+  let project = buildProject();
+  const shot = project.shots[0]!;
+  const alternate = { ...structuredClone(shot), id: crypto.randomUUID() };
+  project.shots.push(alternate);
+  shot.dialogues = [{ id: crypto.randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+    subtitleStyleId: IDS.subtitle, startMs: 100, endMs: 300, text: '刚才' }];
+  shot.layers[2]!.endEffectorLocks = [{ id: crypto.randomUUID(), boneId: crypto.randomUUID(), space: 'character',
+    target: { x: 1, y: 1 }, activeRange: { startMs: 1000, endMs: 1700 } }];
+  const here = { ...target, projectId: project.id };
+  let revision = here.revision;
+  const observed: unknown[] = [];
+  const service = new IdleRenderService(async work => {
+    observed.push([work.revision, work.nearby]);
+    return ready;
+  }, () => true, () => ({ project, revision, openInstanceId: here.instanceId, dirty: true }));
+  const focus = { shotId: shot.id, timeMs: 990 };
+  const other = { shotId: alternate.id, timeMs: 1750 };
+  service.command(here, { ...schedule, hints: { focus, followEditor: true } });
+  service.command(here, { kind: 'focus', focus: other });
+  service.command(here, { kind: 'focus', focus });
+  project = structuredClone(project);
+  project.shots[0]!.dialogues[0]!.text = '此刻';
+  service.changed(here.root, here.projectId, here.instanceId, ++revision);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(observed).toEqual([[revision, [
+    ...[100, 299, 958, 1042].map(timeMs => ({ shotId: shot.id, timeMs })), other,
+  ]]]);
+  service.stop();
+});
+
+it('warms the frames adjacent to a hand change inside a long shared grip', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  const prop = shot.layers[1]!;
+  const hold = (graspFrame: number, releaseFrame: number) => ({ graspFrame, releaseFrame,
+    actorId: crypto.randomUUID(), handId: crypto.randomUUID(), markId: crypto.randomUUID() });
+  prop.contactPasses = [{ kind: 'handoff', shotId: shot.id, layerId: prop.id, startMs: 417, endMs: 3333,
+    positions: [], parents: [], locks: [], createdMotion: false,
+    handoffTiming: { first: hold(10, 55), second: hold(38, 72), leadSwitchFrame: 46,
+      flightEndFrame: 80, releaseMode: 'place', depthMode: 'preserve' } }];
+  const observed: number[] = [];
+  const service = new IdleRenderService(async work => {
+    observed.push(...(work.nearby ?? []).map(point => point.timeMs));
+    return ready;
+  }, () => true, () => ({ project, revision: target.revision, openInstanceId: target.instanceId, dirty: false }));
+  service.command({ ...target, projectId: project.id }, { ...schedule,
+    hints: { focus: { shotId: shot.id, timeMs: 1917 }, followEditor: true } });
+  await vi.advanceTimersByTimeAsync(400);
+  expect(observed).toEqual([1875, 1958]);
   service.stop();
 });
 

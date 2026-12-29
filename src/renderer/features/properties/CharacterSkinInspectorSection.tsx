@@ -1,3 +1,4 @@
+import { SupplementControls } from './SupplementControls';
 import { CharacterSkinRecolorControls } from './CharacterSkinRecolorControls';
 import { useLayoutEffect, useState } from 'react';
 import { previewCharacterReplacementMotion } from '../../../domain/services/CharacterSkinAndMigrationService';
@@ -145,6 +146,7 @@ export function CharacterSkinInspectorSection({
         </details>
       ) : null}
 
+      <SupplementControls project={project} shot={shot} layer={layer} disabled={disabled}/>
       {character.mode === 'adaptive-parts' && <CharacterSkinRecolorControls
         key={`${project.id}:${shot.id}:${layer.id}:${resolveActiveSkinIdAtTime(character, layer, shot.timelineEvents, currentTimeMs)}`}
         project={project} shot={shot} layer={layer} sourceSkinId={resolveActiveSkinIdAtTime(character, layer, shot.timelineEvents, currentTimeMs)}

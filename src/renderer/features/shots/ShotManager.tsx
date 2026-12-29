@@ -1049,6 +1049,7 @@ export function ShotManager({
         <ShotTakesDialog
           key={takeRequest.shotId}
           project={project}
+          projectRoot={snapshot?.projectRoot}
           shot={takeShot}
           onClose={() => setTakeRequest(null)}
           onCommit={action => {

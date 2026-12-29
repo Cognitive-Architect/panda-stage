@@ -26,7 +26,7 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
   const snapshot = () => ({ project, revision, dirty: true, openInstanceId: 4 });
   const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: snapshot, estimateReuse });
   cleanups.push(() => preparation.dispose());
-  const start = vi.fn(async ({ snapshotId }: { snapshotId: string }) => {
+  const start = vi.fn<Parameters<typeof createDesktopExportJobs>[2]>(async ({ snapshotId }) => {
     const input = await preparation.acquireCandidateForExport(snapshotId);
     await preparation.finalizeCandidateExport(snapshotId);
     expect(input.candidate.revision).toBe(3);
@@ -71,6 +71,31 @@ describe('CLI over formal export preparation (native renderer start observed at 
     await vi.waitFor(() => expect(h.request(speed)).toMatchObject({ ok: true, data: { accepted: true } }));
     expect(h.setDrawingMode).toHaveBeenCalledWith(native.jobId, 'quiet');
     expect(h.request({ ...speed, session: { ...h.session, instanceId: 8 } })).toMatchObject({ ok: false });
+  });
+
+  it('cancels a pending launch during an immediate frame request and releases the snapshot', async () => {
+    const h = await harness();
+    const jobId = randomUUID();
+    h.start.mockImplementationOnce(async ({ snapshotId }, _onMedia, signal) => {
+      await h.preparation.acquireCandidateForExport(snapshotId);
+      try {
+        if (!signal) throw Error('No cancellation signal');
+        signal.throwIfAborted();
+        return await new Promise<never>((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      } finally { await h.preparation.retainCandidateForRetry(snapshotId); }
+    });
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'pending-start.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } });
+    await h.jobs.whenPrepared(jobId);
+    h.request({ name: 'export.start', jobId, session: h.session });
+    expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'starting' } });
+    const discard = vi.spyOn(h.preparation, 'discard');
+    expect(h.request({ name: 'job.cancel', jobId })).toMatchObject({ ok: true, data: { accepted: true } });
+    await h.jobs.whenExportSettled(jobId);
+    expect(h.status(jobId)).toMatchObject({ ok: true, data: { status: 'cancelled', cancelling: false } });
+    expect(discard).toHaveBeenCalledOnce();
+    expect(h.start).toHaveBeenCalledOnce();
   });
 
   it('waits for cancelled snapshot cleanup before sealing immutable diagnostics', async () => {

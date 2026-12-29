@@ -1485,7 +1485,9 @@ export function StageRenderer({
               isBackground: render.isBackground,
             });
             const pinWarp = pinWarpPlan.kind === 'pin-warp' ? pinWarpPlan.mesh : null;
-            if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {
+            // Adjusted backgrounds use the same local part and effect cache as all
+            // other images. The plain fast path would silently drop the grade.
+            if ((render.isBackground && layer.visual?.kind !== 'fla-graphic' && !layer.visual?.adjustedEffects?.length) || !layer.visual) {
               if (!image) return null;
               return (
                 <Fragment key={layer.id}>

@@ -728,6 +728,54 @@ describe('R1-B SVG builder: catalog discovery', () => {
     expect(authoredCatalog.omittedCandidateCount).toBe(0);
   });
 
+  it('can inspect a single hidden ordinary drawing by exact name without revealing it in the scene (#2609)', async () => {
+    const zip = await JSZip.loadAsync(await buildSyntheticFla({
+      symbolNames: ['表情', '表情2'], graphicFrameCount: 2, includeSceneShape: false,
+    }));
+    const path = 'LIBRARY/表情.xml';
+    zip.file(path, (await zip.file(path)!.async('string')).replace('<DOMLayer ', '<DOMLayer visible="false" ')
+      .replaceAll('#336699', '#cc3355'));
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const id = '00000000-0000-4000-8000-000000002609';
+    const session = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: () => ({ bytes, basename: 'hidden.fla', sha256: 'a'.repeat(64), loadMedia: vi.fn() }) },
+      rasterizer: { rasterize: vi.fn(), cancel: vi.fn(), close: vi.fn() },
+    });
+    try {
+      const read = async (search: string) => {
+        const page = await session.catalog(id, { includeAuthoredStates: false, directoryFor: { search, offset: 0 } });
+        if (!page.ok || !page.directory) throw new Error('Directory unavailable');
+        return page.directory.items.map(row => row.target);
+      };
+      const normal = await read('');
+      expect(normal.some(item => item.sourceLibraryItemName === '表情')).toBe(false);
+      const targets = await read('表情');
+      const hidden = targets.find(t => t.sourceLibraryItemName === '表情');
+      expect(hidden).toMatchObject({ isolatedHiddenLayer: true, frameCount: 2 });
+      for (const selectedFrameIndex of [0, 1]) {
+        const one = await buildSvgForRenderTarget(bytes, { ...hidden!, selectedFrameIndex });
+        if (!one.ok) throw new Error(one.message);
+        expect(one.svg).toContain('#cc3355');
+        expect(one.svg).not.toContain('#336699');
+      }
+      const stage = await buildSvgForRenderTarget(bytes, normal.find(t => t.kind === 'scene')!);
+      if (!stage.ok) throw new Error(stage.message);
+      expect(stage.svg).toContain('#336699');
+      expect(stage.svg).not.toContain('#cc3355');
+      expect((await read('表')).some(item => item.isolatedHiddenLayer)).toBe(false);
+      const execution = { shouldContinue: () => true, yieldToEventLoop: async () => {} };
+      const isolated = await session.prepareDisplaySourceForPartPreview(id, execution, '表情');
+      const normalAgain = await session.prepareDisplaySourceForPartPreview(id, execution);
+      if (!isolated.ok || !normalAgain.ok) throw new Error('Missing definition source');
+      const active = isolated.source.graphicSymbols.find(item => item.sourceLibraryItemName === '表情')!;
+      expect(active.frameSpanIndex.layers[0]?.visible).toBe(true);
+      expect(active.frameContext.layers[0]?.elements.length).toBeGreaterThan(0);
+      const authored = normalAgain.source.graphicSymbols.find(item => item.sourceLibraryItemName === '表情')!;
+      expect(authored.frameSpanIndex.layers[0]?.visible).toBe(false);
+      expect(authored.frameContext.layers[0]?.elements).toHaveLength(0);
+    } finally { session.close(); }
+  });
+
   it('pages over all discoverable roots and authored states without checking or rasterizing them', async () => {
     const sessionId = '00000000-0000-4000-8000-000000000196';
     const symbolNames = Array.from({ length: 137 }, (_, index) => `cast-${String(index).padStart(3, '0')}`);

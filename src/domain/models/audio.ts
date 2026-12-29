@@ -20,6 +20,10 @@ export const AudioClipSchema = z
     muted: z.literal(true).optional(),
     role: AudioClipRoleSchema,
     syncPointSourceMs: MillisecondsSchema.optional(),
+    missingSoundEvent: z.strictObject({
+      driverId: IdSchema, lastDriverMs: MillisecondsSchema,
+      offsetMs: z.int(), fixed: z.boolean(),
+    }).optional(),
   })
   .strict()
   .superRefine((clip, context) => {

@@ -118,6 +118,7 @@ export interface FlaFrameSequenceProjectSnapshot {
 }
 
 export interface FlaFrameSequenceAnimationContext {
+  motionOccurrence?: import('../../domain/models/animation').AnimationMotionOccurrence;
   source: { basename: string; sha256: string };
   /** Raw-file identity; the request source SHA remains the recovered bytes' identity. */
   originalSourceSha256?: string;
@@ -138,6 +139,7 @@ export interface FlaFrameSequenceCommitServiceOptions {
   getAnimationContext: (
     sessionId: string,
     renderTargetId: string,
+    sequenceId: string,
   ) => Promise<FlaFrameSequenceAnimationContext | null>;
   sequenceStore: FlaFrameSequenceStore;
   fileSystem?: AssetImportFileSystemService;
@@ -267,6 +269,7 @@ export class FlaFrameSequenceCommitService {
       animationContext = await this.getAnimationContext(
         request.sessionId,
         request.range.renderTargetId,
+        request.confirmedSequenceRequestId,
       );
     } catch {
       animationContext = null;
@@ -356,6 +359,7 @@ export class FlaFrameSequenceCommitService {
               !animation || !savedAnimation || isFlaGraphicDefinition(animation) || savedLayer?.source.kind !== 'animation' || savedLayer.source.animationId !== sourceId ||
               animation.source.sha256 !== (animationContext.originalSourceSha256 ?? animationContext.source.sha256) ||
               animation.source.renderTargetId !== request.range.renderTargetId ||
+              JSON.stringify(animation.source.motionOccurrence) !== JSON.stringify(animationContext.motionOccurrence) ||
               animation.source.startFrameIndex !== request.range.startFrameIndex || animation.source.endFrameIndex !== request.range.endFrameIndex ||
               animation.frames.length !== confirmed.length || JSON.stringify(savedAnimation.source) !== JSON.stringify(animation.source) ||
               JSON.stringify(savedAnimation.frames) !== JSON.stringify(animation.frames)) {
@@ -575,6 +579,7 @@ export class FlaFrameSequenceCommitService {
             animationContext.source.sha256,
           renderTargetId: animationContext.target.renderTargetId,
           targetKind: animationContext.target.kind,
+          ...(animationContext.motionOccurrence && { motionOccurrence: animationContext.motionOccurrence }),
           targetName,
           ...(animationContext.target.kind === 'graphic-symbol' && animationContext.target.sourceLibraryItemName
             ? { sourceLibraryItemName: animationContext.target.sourceLibraryItemName } : {}),

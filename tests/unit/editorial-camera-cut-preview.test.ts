@@ -48,6 +48,9 @@ it.each([false, true])('switches lenses without changing position, audio or seek
     const original = observed.value!;
     const shotTime = mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time');
     expect(shotTime).toBe('1075');
+    const counter = () => mount.querySelector('[data-testid="product-preview-timecode"]')?.textContent;
+    // Three occurrences reuse two source shots. Camera edits do not add occurrences.
+    expect(counter()).toContain('镜头 2 / 3');
     expect(original.project.activeEditorialSequenceId).toBe(input.sourceSequenceId);
     const clock = original.readMasterSnapshot(performance.now());
     for (const name of ['悬疑', '热血', '喜剧']) {
@@ -80,6 +83,10 @@ it.each([false, true])('switches lenses without changing position, audio or seek
     expect(observed.value?.project).toBe(original.project);
     await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="首帧"]')!.click());
     expect(mount.querySelector('[aria-label="同一画格的可用机位"]')).toBeNull();
+    await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="末帧"]')!.click());
+    expect(counter()).toContain('镜头 3 / 3');
+    await act(async () => [...mount.querySelectorAll('button')].find(button => button.textContent === '当前镜头')!.click());
+    expect(counter()).toContain('镜头 1 / 2');
   } finally {
     await act(async () => root.unmount());
     mount.remove(); context.mockRestore(); vi.unstubAllGlobals();

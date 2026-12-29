@@ -358,6 +358,59 @@ it('explains live command availability without replaying a command or exposing e
   }
 });
 
+it('waits for a freshly opened editor to authorize export and drops a disconnected request', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-opening-'));
+  const mainFrame = { routingId: 19 };
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const projectId = crypto.randomUUID();
+  const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
+  let instanceId = 3;
+  let resolveQuery!: () => void;
+  const sender = { id: 11, mainFrame, isLoadingMainFrame: () => false, send: vi.fn((_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    expect(request.command).toEqual({ name: 'query', target: { kind: 'project' } });
+    resolveQuery = () => ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: mainFrame }, {
+      requestId: request.requestId,
+      result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId },
+        project: { root: dir }, revision: 7, desktopAvailability: { hasProject: true, dirty: false, paused: false,
+          busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true } } },
+    });
+  }) };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: 'test', appVersion: '1.2.3', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    exportJobs: { request: vi.fn(), inspect: vi.fn(), cache, has: () => false, whenCopySettled: () => undefined,
+      whenPrepared: () => undefined, whenExportSettled: async () => {} } });
+  try {
+    const descriptor = path.join(dir, (await readdir(dir))[0]!);
+    const send = await desktopAutomationSocket(descriptor);
+    const identity = (await send('session.info')).data;
+    const params = { session: { sessionId: identity.sessionId, projectId, instanceId }, action: { kind: 'inspect' } };
+    const impatient = await desktopAutomationSocket(descriptor, 300);
+    await expect(impatient('export.cache', params)).rejects.toThrow('timed out');
+    expect(sender.send).toHaveBeenCalledTimes(1);
+    await send('session.info');
+    resolveQuery();
+    await send('session.info');
+    expect(cache).not.toHaveBeenCalled();
+    const switched = expect(send('export.cache', params)).rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
+    await vi.waitFor(() => expect(sender.send).toHaveBeenCalledTimes(2));
+    instanceId++;
+    resolveQuery();
+    await switched;
+    expect(cache).not.toHaveBeenCalled();
+    // A cold workbench can still be mounting after the 750 ms discovery window.
+    const delayed = send('export.cache', { ...params, session: { ...params.session, instanceId } }).catch(error => error);
+    await vi.waitFor(() => expect(sender.send).toHaveBeenCalledTimes(3));
+    await new Promise(resolve => setTimeout(resolve, 800));
+    resolveQuery();
+    expect(await delayed).toMatchObject({ ok: true });
+    expect(cache).toHaveBeenCalledExactlyOnceWith(params.action, dir, projectId);
+  } finally {
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('routes formal export jobs only after authenticating the live project, and polls without moving editor state', async () => {
   const { randomUUID } = await import('node:crypto');
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-export-'));

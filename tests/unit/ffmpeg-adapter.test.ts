@@ -153,6 +153,30 @@ describe('FFmpegAdapter', () => {
     expect((await check(JSON.stringify({ streams, packets: [] })))).not.toHaveProperty('probe');
   });
 
+  it('overlaps a long cold decode and packet inspection only when both proofs are valid', async () => {
+    const frames = 720;
+    const packets = Array.from({ length: frames }, (_, i) =>
+      'packet|' + i * 1000 + '|' + i * 1000 + '|1000|592|' + (i % 24 ? '___' : 'K__') + '|CRC32:a08fb1ee');
+    const table = packets.concat('stream|h264|avc1|1/24000|CRC32:c59384f7').join('\n');
+    const check = async (count = frames, stderr = '', rows = table) => {
+      const runner = new FakeRunner([
+        { code: 0, signal: null, stdout: rows, stderr: '' },
+        { code: 0, signal: null, stderr, stdout: JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264',
+          nb_read_frames: String(count), nb_frames: String(frames) }] }) },
+      ]);
+      const pending = new FFmpegAdapter({ runner }).checkMp4Revision(
+        'cold.mp4', frames, 24, [0, 24], undefined, new AbortController().signal, true);
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[0]?.args).toContain('-show_data_hash');
+      expect(runner.calls[1]?.args).toContain('-count_frames');
+      return pending;
+    };
+    expect(await check()).toMatchObject({ decoded: true, probe: { frameCount: frames } });
+    expect(await check(frames - 1)).toEqual({ decoded: false });
+    expect(await check(frames, 'decode failed')).toEqual({ decoded: false });
+    expect(await check(frames, '', table.replace('K__', '___'))).toEqual({ decoded: false });
+  });
+
   it('decodes the entire changed group and falls back on wrong seeks, missing frames, changed cuts or aborts', async () => {
     const rows = Array.from({ length: 8 }, (_, i) =>
       'packet|' + i * 1000 + '|' + (i - 2) * 1000 + '|1000|592|' + (i % 2 ? '___' : 'K__') + '|CRC32:a08fb1ee');
@@ -183,18 +207,25 @@ describe('FFmpegAdapter', () => {
   it('compares copied H.264 packets including timing and decoding parameters before reusing a count', async () => {
     const source = 'packet|0|-2000|1000|251992|K__|CRC32:6be04667\n' +
       'packet|1000|-1000|1000|51292|___|CRC32:a08fb1ee\nstream|h264|avc1|1/24000|CRC32:c59384f7\n';
-    const match = async (output: string, frames = 2, input = source) => {
-      const runner = new FakeRunner([input, output].map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
+    const match = async (output: string, frames = 2, input: string | string[] = source) => {
+      const results = typeof input === 'string' ? [input, output] : [output];
+      const runner = new FakeRunner(results.map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
       const adapter = new FFmpegAdapter({ runner });
-      return adapter.matchesMp4Picture('silent.mp4', 'with-audio.mp4', frames, new AbortController().signal);
+      const silent = typeof input === 'string' ? 'silent.mp4' : input;
+      return adapter.matchesMp4Picture(silent, 'with-audio.mp4', frames, new AbortController().signal);
     };
     expect(await match(source)).toBe(true);
     expect(await match(source.replace('6be04667', '8be04667'))).toBe(false);
     expect(await match(source.replace('-2000', '-1000'))).toBe(false);
     expect(await match(source.replace('c59384f7', '759384f7'))).toBe(false);
-    expect(await match(source, 3)).toBe(false);
+    expect(await match(source, 3)).toBeUndefined();
     const incomplete = source.replace('CRC32:a08fb1ee', 'N/A');
-    expect(await match(incomplete, 2, incomplete)).toBe(false);
+    expect(await match(incomplete, 2, incomplete)).toBeUndefined();
+    const saved = source.trim().split('\n');
+    expect(await match(source, 2, saved)).toBe(true);
+    expect(await match(source, 2, saved.slice(1))).toBeUndefined();
+    expect(await match(source.replace('6be04667', '8be04667'), 2, saved)).toBe(false);
+    expect(await match(source.replace('1/24000', '1/12288'), 2, saved)).toBe(false);
   });
 
   it.each(['success', 'retry', 'partial-final', 'abort', 'occupied'] as const)('joins contiguous MP4 groups in order and drains work on %s', async scenario => {

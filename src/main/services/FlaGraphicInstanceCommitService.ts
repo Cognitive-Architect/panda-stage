@@ -28,6 +28,7 @@ import { fitLayerScale } from '../../domain/services/LayerPlacementService';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
   FlaGraphicInstanceCommitRequestSchema,
+  FLA_DEFINITION_UNIT_ID,
   FlaGraphicInstanceCommitResponseSchema,
   type FlaGraphicGroupEditPreview,
   type FlaGraphicInstanceCommitErrorCode,
@@ -282,6 +283,9 @@ function instancePlayback(batch: FlaGraphicDefinitionFrameBatch): {
   firstFrameIndex: number;
   playback: { mode: 'once' | 'loop' | 'single-frame'; endBehavior: 'hold' };
 } | null {
+  if (batch.unit.occurrenceId === null) {
+    return { firstFrameIndex: batch.plan.target.selectedFrameIndex, playback: { mode: 'loop', endBehavior: 'hold' } };
+  }
   const sourceFrame = batch.unit.sourceFrame;
   if (!isGraphicPlaybackRangeRepresentable(
     sourceFrame.lastFrame,
@@ -307,6 +311,13 @@ function placementTransform(
   position: { x: number; y: number };
   transform: { scaleX: number; scaleY: number; rotationDeg: number; flipX: boolean };
 } | null {
+  if (batch.unit.occurrenceId === null) {
+    const scale = placement?.fit ? fitLayerScale(definition.source.canvas, placement.fit) : placement?.initialScale ?? 1;
+    return {
+      position: placement?.position ?? { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 },
+      transform: { scaleX: scale, scaleY: scale, rotationDeg: 0, flipX: false },
+    };
+  }
   const matrix = batch.unit.worldTransform;
   const scaleXSource = Math.hypot(matrix.a, matrix.b);
   const scaleYSource = Math.hypot(matrix.c, matrix.d);
@@ -374,7 +385,7 @@ function existingDefinition(
   batch: FlaGraphicDefinitionFrameBatch,
   shotId: string | undefined,
 ): { definition: FlaGraphicDefinition; upgrade: boolean } | null {
-  const occurrence = project.shots.find((shot) => shot.id === shotId)?.layers.find((layer) =>
+  const occurrence = batch.unit.occurrenceId === null ? undefined : project.shots.find((shot) => shot.id === shotId)?.layers.find((layer) =>
     layer.source.kind === 'animation' &&
     layer.source.flaOccurrence?.occurrenceId === batch.unit.occurrenceId &&
     layer.source.flaOccurrence.sourceAddress === batch.unit.sourceAddress,
@@ -386,6 +397,13 @@ function existingDefinition(
     animation.source.sha256 === batch.source.rawSha256 &&
     animation.source.targetKind === 'graphic-symbol' &&
     animation.source.targetName === batch.target.name &&
+    // Taking the library original must not bring back a recolour shared by
+    // existing layers. Authored occurrences still follow their existing edit.
+    (batch.unit.occurrenceId !== null || (
+      animation.source.renderTargetId === batch.target.renderTargetId &&
+      animation.source.sourceLibraryItemName === batch.target.sourceLibraryItemName &&
+      !Object.keys(animation.flaGraphicSharedShapeOverrides ?? {}).length
+    )) &&
     animation.source.sourceFps === batch.target.sourceFps &&
     animation.frames.length === batch.frames.length &&
     animation.frames.every((frame, index) =>
@@ -546,7 +564,9 @@ export class FlaGraphicInstanceCommitService {
             (request.insertNewInstance || request.partReplacement?.autoKey) && request.startTimeMs >= shot.durationMs)) {
             return this.failure('SHOT_NOT_FOUND', request.projectRoot, 'The selected Shot is unavailable.', request);
           }
-          if (request.shotId && (request.partReplacement || request.insertNewInstance)) assertShotEditable(current.project, request.shotId);
+          if (request.shotId && (request.partReplacement || request.insertNewInstance || request.plan.unitId === FLA_DEFINITION_UNIT_ID)) {
+            assertShotEditable(current.project, request.shotId);
+          }
           const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch({
             sessionId: request.plan.sessionId,
             planId: request.plan.planId,
@@ -673,7 +693,7 @@ export class FlaGraphicInstanceCommitService {
         return this.failure('INVALID_REQUEST', transaction.projectRoot, 'The reserved Graphic Layer cannot be verified in this Shot. Check the saved Project; no write was made.', request);
       }
     }
-    const matchingOccurrence = !request.partReplacement && !request.insertNewInstance ? previousShot?.layers.find((layer) =>
+    const matchingOccurrence = batch.unit.occurrenceId && !request.partReplacement && !request.insertNewInstance ? previousShot?.layers.find((layer) =>
       layer.source.kind === 'animation' &&
       layer.source.flaOccurrence?.occurrenceId === batch.unit.occurrenceId &&
       layer.source.flaOccurrence.sourceAddress === batch.unit.sourceAddress) : undefined;
@@ -688,7 +708,7 @@ export class FlaGraphicInstanceCommitService {
       animation.source.sha256 === batch.source.rawSha256);
     const existingLayer = previousDefinition ? matchingOccurrence : undefined;
     const reusedMatch = existingDefinition(current.project, batch, request.shotId);
-    const explicitTarget = !!request.partReplacement || !!request.insertNewInstance;
+    const explicitTarget = !!request.partReplacement || !!request.insertNewInstance || batch.unit.occurrenceId === null;
     const sourceEvidenceUpgrade = (definition: FlaGraphicDefinition) => !definition.sourceLayerEvidence && batch.sourceLayerEvidence &&
       definition.source.renderTargetId === batch.target.renderTargetId && definition.source.sourceLibraryItemName === batch.target.sourceLibraryItemName &&
       definition.source.startFrameIndex === 0 && definition.source.endFrameIndex === batch.target.frameCount - 1;
@@ -937,7 +957,7 @@ export class FlaGraphicInstanceCommitService {
         firstFrameIndex: playback!.firstFrameIndex,
         playback: playback!.playback,
         transform: transform!.transform,
-        flaOccurrence: {
+        flaOccurrence: batch.unit.occurrenceId === null ? undefined : {
           occurrenceId: batch.unit.occurrenceId,
           sourceAddress: batch.unit.sourceAddress!,
           adapterIdentity: batch.unit.adapterIdentity!,
@@ -1050,7 +1070,8 @@ export class FlaGraphicInstanceCommitService {
       request.plan.planId, request.plan.sessionId, request.plan.generation,
     );
     if (!plan || plan.poseIdentity !== request.plan.poseIdentity ||
-        (plan.capability !== 'GRAPHIC_INSTANCES_READY' && plan.capability !== 'EDITABLE_PARTS_READY')) {
+        (request.plan.unitId === FLA_DEFINITION_UNIT_ID ? plan.target.kind !== 'graphic-symbol'
+          : plan.capability !== 'GRAPHIC_INSTANCES_READY' && plan.capability !== 'EDITABLE_PARTS_READY')) {
       throw new FlaGraphicInstanceCommitError(
         'STALE_PLAN', request.projectRoot, 'The FLA source or preview plan changed. Reset the preview and retry.',
       );

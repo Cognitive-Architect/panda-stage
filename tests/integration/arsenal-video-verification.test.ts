@@ -78,6 +78,18 @@ it('verifies the selected original WebM alpha frame and separately reports an op
     const actual = decodeRgbaPng(await readFile(path.join(doc.projectRoot, asset.relativePath))).data;
     expect(actual[3]).toBe(0);
     expect(actual[(31 * 4) + 3]).toBe(255);
+    const keyed = await projectService.createAt(root, '绿幕局部', { name: '绿幕局部' });
+    store.open(keyed.projectRoot, keyed.project);
+    const keySession = { sessionId: randomUUID(), projectId: keyed.project.id, instanceId: store.getProjectInstanceId()! };
+    expect(await importer(keyed.projectRoot, { name: 'asset.import', session: keySession, expectedRevision: 0,
+      paths: [green], expectedSourceVersion: opaque.videoSourceVersion, referenceRange: range,
+      videoFrames: { mode: 'still', picture: { crop: { left: 0.25, top: 0, right: 0.75, bottom: 1 }, removeGreen: true } },
+    })).toMatchObject({ ok: true, status: 'completed' });
+    const extracted = (await projectService.openReadOnly(keyed.projectRoot)).project.assets[0]!;
+    const cut = decodeRgbaPng(await readFile(path.join(keyed.projectRoot, extracted.relativePath)));
+    expect(cut).toMatchObject({ width: 16, height: 16 });
+    expect(cut.data[3]).toBe(0);
+    expect((await verify(green)).videoSourceVersion).toBe(opaque.videoSourceVersion);
     const refDoc = await projectService.createAt(root, '视频参考', { name: '视频参考' });
     store.open(refDoc.projectRoot, refDoc.project);
     const refSession = { sessionId: randomUUID(), projectId: refDoc.project.id, instanceId: store.getProjectInstanceId()! };

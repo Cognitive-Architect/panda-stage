@@ -1,9 +1,11 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Project } from '../models/project';
+import { isFlaGraphicDefinition } from '../models/animation';
 import { ShotSchema, type Shot } from '../models/shot';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { evaluatePreparedShotObjectAtTime } from '../evaluate-shot-at-time';
+import { prepareShot } from '../prepared-shot';
 import { frameTimeMs } from '../timeline/frame-grid';
 import { animatedContactPoints, type AnimatedContactPoint } from './AnimatedContactComparisonService';
 import { resolveLayerContactMarkStagePoint } from './LayerContactMarkService';
@@ -82,8 +84,10 @@ export function resolveGripSlipVersions(project: Project, shot: Shot, input: Pic
   return { baseline, candidate };
 }
 
-function sampleGripPoint(project: Project, shot: Shot, point: GripCheckPoint, timeMs: number) {
-  const layer = evaluateShotAtTime(shot, timeMs, project).layers.find(row => row.id === point.layerId);
+export function sampleGripPoint(project: Project, shot: Shot, point: GripCheckPoint, timeMs: number, prepared = prepareShot(project, shot)) {
+  // Query the grip's actual parent and lock scope. Unrelated graphic
+  // attachments (for example facial details) can contain thousands of paths.
+  const layer = evaluatePreparedShotObjectAtTime(prepared, point.layerId, timeMs)?.layer;
   if (!layer) return { reason: '握点所在图层缺失。' } as const;
   if (!layer.visible || layer.opacity <= 0) return { reason: '握点所在图层当前帧不可见。' } as const;
   if ('markId' in point) {
@@ -93,14 +97,22 @@ function sampleGripPoint(project: Project, shot: Shot, point: GripCheckPoint, ti
     const target = source.source;
     const asset = target.kind === 'asset' ? project.assets.find(row => row.id === target.assetId) : undefined;
     const actor = target.kind === 'character' ? project.characters.find(row => row.id === target.characterId) : undefined;
-    if ((!asset && !actor) || layer.control || layer.coverageMask?.role === 'mask-layer' || layer.parentSpaceUnavailable ||
+    const animation = target.kind === 'animation' && layer.animationFrame?.animationId === target.animationId
+      ? project.animations.find(row => row.id === target.animationId) : undefined;
+    const graphic = animation && isFlaGraphicDefinition(animation) ? animation : undefined;
+    if ((!asset && !actor && !graphic) || layer.control || layer.coverageMask?.role === 'mask-layer' || layer.parentSpaceUnavailable ||
       layer.parentAttachmentFallback || layer.effectiveCameraSpace === 'screen' ||
       (mark.anchorBoneId && !layer.characterBonePose?.some(row => row.boneId === mark.anchorBoneId))) {
       return { reason: '握点依附的对象、场景位置或骨骼无法核对。' } as const;
     }
     const position = resolveLayerContactMarkStagePoint(source, layer, mark);
     if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return { reason: '握点坐标无法可靠核对。' } as const;
-    const binding = stableReceiptJson([target.kind, asset?.id ?? actor?.id, mark.anchorBoneId ?? null, mark.start]);
+    // An explicit mark belongs to this instance and source frame. A native
+    // graphic need not have baked media. Never infer a hand from its artwork.
+    const identity = graphic
+      ? [target, graphic.source, layer.animationFrame!.frameOrdinal, source.flaGraphicInstanceTransformOverrides]
+      : asset?.id ?? actor?.id;
+    const binding = stableReceiptJson([target.kind, identity, mark.anchorBoneId ?? null, mark.start]);
     return { position, binding, assetIdentity: { binding, sha256: asset?.sha256 ?? null } } as const;
   }
   const parts = animatedContactPoints(project, shot, point.layerId, timeMs);
@@ -194,6 +206,8 @@ export function inspectGripSlipVersions(
     else hi = mid;
   }
   const endFrame = lo;
+  const prior = prepareShot(baseline.project, baselineShot);
+  const next = prepareShot(project, candidateShot);
   // Strictly [gripStartFrame, releaseFrame): releaseFrame and later free-fall frames are excluded.
   for (let frame = input.gripStartFrame; frame < endFrame; frame++) {
     const timeMs = frameTimeMs(frame, project.fps);
@@ -202,10 +216,10 @@ export function inspectGripSlipVersions(
       continue;
     }
     const baselineMs = frameTimeMs(frame + baselineFrameOffset, project.fps);
-    const bh = sampleGripPoint(baseline.project, baselineShot, input.handPoint, baselineMs);
-    const bp = sampleGripPoint(baseline.project, baselineShot, input.propPoint, baselineMs);
-    const ch = sampleGripPoint(project, candidateShot, input.handPoint, timeMs);
-    const cp = sampleGripPoint(project, candidateShot, input.propPoint, timeMs);
+    const bh = sampleGripPoint(baseline.project, baselineShot, input.handPoint, baselineMs, prior);
+    const bp = sampleGripPoint(baseline.project, baselineShot, input.propPoint, baselineMs, prior);
+    const ch = sampleGripPoint(project, candidateShot, input.handPoint, timeMs, next);
+    const cp = sampleGripPoint(project, candidateShot, input.propPoint, timeMs, next);
     if (!bh.position || !bp.position || !ch.position || !cp.position) {
       const reason = [bh, bp, ch, cp].flatMap((sample, i) => sample.reason
         ? [`${['基准手', '基准道具', '候选手', '候选道具'][i]}：${sample.reason}`] : []).join(' ');

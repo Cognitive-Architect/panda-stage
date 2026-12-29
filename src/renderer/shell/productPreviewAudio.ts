@@ -176,6 +176,14 @@ interface PlannedVoice {
   priority: number;
 }
 
+function prepareVoiceOrder(a: PlannedVoice, b: PlannedVoice): number {
+  // Preserve the mix order of audible voices. Within the lookahead, load the
+  // next cue first and prefer its dialogue when several sources start together.
+  if (a.priority !== b.priority || a.priority !== PREFETCH_PRIORITY) return a.priority - b.priority;
+  return a.clipStartMasterMs - b.clipStartMasterMs ||
+    Number(b.selection.clip.role === 'dialogue') - Number(a.selection.clip.role === 'dialogue');
+}
+
 interface Voice extends PlannedVoice {
   reversePcmBytes?: number;
   key: string;
@@ -525,7 +533,7 @@ export class ProductPreviewAudioTransport {
 
     const snapshot = this.snapshotAtStart(input, clockSample.snapshot, startTimeMs);
     let plan = this.planFor(input, snapshot, PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS, false)
-      .sort((left, right) => left.priority - right.priority);
+      .sort(prepareVoiceOrder);
     if (plan.length === 0) {
       this.startupWarning = false;
       this.publishWarning();
@@ -547,7 +555,7 @@ export class ProductPreviewAudioTransport {
       return { ready: false, reason: 'cancelled', waitedMs: Math.max(0, performance.now() - startedAt) };
     }
     plan = this.planFor(input, snapshot, PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS, true)
-      .sort((left, right) => left.priority - right.priority);
+      .sort(prepareVoiceOrder);
     let context: ProductPreviewAudioContext;
     try {
       context = this.context ??= this.createContext();
@@ -658,14 +666,14 @@ export class ProductPreviewAudioTransport {
 
     const position = this.masterPosition(snapshot, input);
     const candidatePlan = this.planFor(input, snapshot, PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS, false)
-      .sort((left, right) => left.priority - right.priority);
+      .sort(prepareVoiceOrder);
     if (this.hasAudioInfoProvider) void this.preflightWaveSourceSizes(candidatePlan, input, true);
     const pendingSourceSize = this.hasAudioInfoProvider && candidatePlan.some((item) => this.needsWaveSourceSize(item.selection, input) &&
       !this.waveStreamDecisions.has(this.assetKey(item.selection, input)) &&
       this.sourceInfoTasks.has(this.sourceInfoKey({ projectRoot: input.projectRoot,
         assetId: item.selection.asset.id, sha256: item.selection.asset.sha256! })));
     const planned = this.planFor(input, snapshot, PRODUCT_PREVIEW_AUDIO_LOOKAHEAD_MS, !pendingSourceSize)
-      .sort((left, right) => left.priority - right.priority);
+      .sort(prepareVoiceOrder);
     const desired = new Set(planned.map((item) => this.voiceKey(item, input.range)));
     for (const [key, voice] of this.voices) {
       if (!desired.has(key)) {

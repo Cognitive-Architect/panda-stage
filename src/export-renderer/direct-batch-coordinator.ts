@@ -13,6 +13,7 @@ import type {
   DirectBatchWorkerInitMessage,
   DirectBatchWorkerOutMessage,
 } from './direct-batch.worker';
+import { rasterizeSvg } from '../renderer/stage/direct-painter/rasterizeSvg';
 
 type AvcVideoEncoderConfig = VideoEncoderConfig & {
   avc?: { format: 'avc' | 'annexb' };
@@ -75,30 +76,9 @@ async function selectWebCodecsH264Config(
 
 async function rasterizeSvgToPngBytes(bytes: Uint8Array): Promise<Uint8Array | null> {
   try {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const url = URL.createObjectURL(new Blob([copy], { type: 'image/svg+xml' }));
-    try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('SVG decode failed.'));
-        el.src = url;
-      });
-      const w = Math.max(1, img.naturalWidth || img.width || 1);
-      const h = Math.max(1, img.naturalHeight || img.height || 1);
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.drawImage(img, 0, 0, w, h);
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-      if (!blob) return null;
-      return new Uint8Array(await blob.arrayBuffer());
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    const canvas = await rasterizeSvg(new Blob([new Uint8Array(bytes)], { type: 'image/svg+xml' }));
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
   } catch {
     return null;
   }
@@ -122,6 +102,7 @@ export class DirectBatchCoordinator {
     projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
     entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>;
   };
+  private videoPool?: { jobId: string; requestId: string; pool: Set<Worker> };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
@@ -180,6 +161,8 @@ export class DirectBatchCoordinator {
 
   private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
     this.pngMedia = undefined;
+    const previous = this.videoPool;
+    this.videoPool = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -347,6 +330,12 @@ export class DirectBatchCoordinator {
             }
           };
 
+          // A serial continuation from the same frozen Main invocation may
+          // skip loading media again. New workers and interrupted turns reload.
+          if (previous?.jobId === jobId && request.previousRequestId === previous.requestId && previous.pool.has(worker)) {
+            dispatchNext(worker);
+            continue;
+          }
           worker.postMessage({
             type: 'init',
             jobId,
@@ -381,6 +370,7 @@ export class DirectBatchCoordinator {
       }
 
       results.sort((a, b) => a.segmentIndex - b.segmentIndex);
+      this.videoPool = { jobId, requestId, pool: new Set(pool) };
       return {
         requestId,
         jobId,
@@ -400,6 +390,7 @@ export class DirectBatchCoordinator {
 
   async encodePngBatch(message: PngBatchMessage): Promise<ExportEncodePngBatchResult> {
     return this.runSerialized(async () => {
+      this.videoPool = undefined;
       const isContinuation = 'previousRequestId' in message;
       const request = isContinuation ? applyPngOffsets(this.pngMedia?.request, message) : message;
       if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
@@ -693,6 +684,7 @@ export class DirectBatchCoordinator {
   }
 
   dispose(): void {
+    this.videoPool = undefined;
     this.pngMedia = undefined;
     for (const worker of this.workers) {
       try {

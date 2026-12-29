@@ -724,7 +724,9 @@ export async function inspectDesktopLibrary(command: Inspect, signal: AbortSigna
     return { ok: false, code: 'INVALID_REQUEST', message: 'SOURCE_CHANGED' };
   }
   const target = { code: libraryTargetCode(resolved.source, resolved.sourceVersion, libraryItemName, sourceTimelineIndex),
-    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex, ...(command.motionSelection && { motionSelection: command.motionSelection }),
+    ...(sourceTimelineIndex !== undefined ? { sourceTimelineIndex } : {}), libraryItemName, frameIndex: command.frameIndex,
+    ...(command.motionSelection && { motionSelection: command.motionSelection,
+      motionOrigin: { root: command.root, relativePath: command.relativePath } }),
     ...(command.archiveEntry ? { archiveEntry: command.archiveEntry } : {}),
   };
   if (!command.resume) return start(resolved.source, resolved.selectedVersion, target);
@@ -964,7 +966,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader, localPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean,
   externalAnalysis?: (source: string) => boolean): Promise<DesktopAutomationResult> {
-  if (command.candidates.some(item => item.videoCue && (!item.verifyVideo || item.referenceRange || item.motion || item.sequence || item.flaJobId || command.purpose))) {
+  if (command.candidates.some(item => item.videoCue && (!item.verifyVideo || (item.referenceRange && item.videoCue !== 'analysis') || item.motion || item.sequence || item.flaJobId || command.purpose))) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Search cues only in a pinned local video.' };
   }
   const external = command.purpose === 'external-analysis';
@@ -1202,7 +1204,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             ? await gifCover(source, sourceVersion, video.readAnimatedImage, signal).catch(() => { signal.throwIfAborted(); return undefined; })
             : undefined;
           const videoCueResult = candidate.videoCue && (video
-            ? await discoverLibraryVideoCues(source, candidate.videoCue, video, signal)
+            ? await discoverLibraryVideoCues(source, candidate.videoCue, video, signal, candidate.referenceRange)
             : { cue: candidate.videoCue, status: 'unknown', candidates: [] });
           const frame = cover ?? (generator && video
             ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion, candidate.verifyVideo).catch(() => undefined)
@@ -1454,14 +1456,23 @@ export async function compareDesktopLibraryAudio(root: string, command: Extract<
 export async function searchDesktopLibraryMotion(command: Extract<DesktopLibraryCommand, {name:'library.motion'}>,
   signal: AbortSignal, directoryIndex: typeof inMemoryDirectoryIndex, mayPreview: (source: string) => boolean): Promise<DesktopAutomationResult> {
   const found = await searchDesktopLibrary({ name: 'library.search', roots: command.roots, extensions: ['fla'],
-    offset: command.offset, limit: command.limit ?? 3 }, signal, directoryIndex);
+    offset: command.offset, limit: command.resume ? 1 : command.limit ?? 3 }, signal, directoryIndex);
   if (!found.ok) return found;
   const files = found.data.candidates as {root: string; relativePath: string; sourcePath: string; sourceVersion: string; bytes: number}[];
   const deadline = Date.now() + 8_000;
   const results: { row: object; lexical: string; canonical: string; version: string }[] = [];
   let sourcesObserved = 0, sourcesUnknown = 0, rangesUnknown = 0, budgetLimited = false;
-  for (const file of files) {
-    if (signal.aborted || Date.now() >= deadline) { budgetLimited = true; sourcesUnknown++; continue; }
+  const pending: typeof results = [];
+  let nextOffset = found.data.nextOffset;
+  for (const [fileIndex, file] of files.entries()) {
+    const timedOut = () => {
+      if (Date.now() < deadline) return false;
+      budgetLimited = true;
+      nextOffset = (command.offset ?? 0) + fileIndex;
+      sourcesUnknown += files.length - fileIndex;
+      return true;
+    };
+    if (signal.aborted || timedOut()) break;
     if (!mayPreview(file.sourcePath) || file.bytes > 64 * 1024 * 1024) { sourcesUnknown++; continue; }
     try {
       const resolved = await resolveLibrarySource({ root: file.root, relativePath: file.relativePath, expectedSource: file.sourceVersion },
@@ -1469,22 +1480,37 @@ export async function searchDesktopLibraryMotion(command: Extract<DesktopLibrary
       if (resolved.reason || resolved.kind !== 'fla' || Number(resolved.before.size) > 64 * 1024 * 1024) { sourcesUnknown++; continue; }
       const execution = { shouldContinue: () => !signal.aborted && Date.now() < deadline && mayPreview(resolved.source),
         yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
+      if (timedOut()) break;
       if (!execution.shouldContinue()) { sourcesUnknown++; continue; }
       const raw = await readFlaSourceBytes(resolved.source, signal, resolved.sourceVersion);
+      if (command.resume && (command.resume.digest !== raw.sha256 || command.resume.relativePath !== file.relativePath)) {
+        sourcesUnknown++;
+        continue;
+      }
+      if (timedOut()) break;
       if (!execution.shouldContinue()) { sourcesUnknown++; continue; }
       const prepared = await prepareFlaStaticSnapshotDisplaySource(raw.bytes, 'catalog', execution);
+      if (!prepared.ok && timedOut()) break;
       if (!prepared.ok) { sourcesUnknown++; continue; }
-      const observed = await discoverFlaSourceMotionRanges(prepared.source, execution);
+      const observed = await discoverFlaSourceMotionRanges(prepared.source, execution, command.resume);
       const local = await queryWindowsFileAvailability(resolved.source, signal);
-      if (!execution.shouldContinue() || local !== 'local' ||
+      if (signal.aborted || !mayPreview(resolved.source) || local !== 'local' ||
         !matchesSelectedSourceSync(file.sourcePath, resolved.sourceVersion, resolved.source)) { sourcesUnknown++; continue; }
       sourcesObserved++;
       rangesUnknown += observed.unknownRanges;
       budgetLimited ||= observed.truncated;
+      if (observed.next) {
+        const { name, ...params } = command;
+        pending.push({ lexical: file.sourcePath, canonical: resolved.source, version: resolved.sourceVersion,
+          row: { name, params: { ...params, offset: (command.offset ?? 0) + fileIndex, limit: 1,
+            resume: { ...observed.next, relativePath: file.relativePath, digest: raw.sha256 } } } });
+      }
       for (const {query, motion} of observed.rows) {
         const displacement = Math.hypot(motion.delta.x, motion.delta.y);
         if (command.direction && motion.direction !== command.direction ||
           displacement < (command.minDisplacement ?? 0) || displacement > (command.maxDisplacement ?? Infinity) ||
+          motion.pathLength < (command.minPathLength ?? 0) || motion.maxExcursion < (command.minExcursion ?? 0) ||
+          motion.turns.length < (command.minTurns ?? 0) ||
           motion.speed.mean < (command.minSpeed ?? 0) || motion.speed.mean > (command.maxSpeed ?? Infinity)) continue;
         const {startFrameIndex, endFrameIndex, occurrenceSymbol, sourceLayerName} = query;
         if (!occurrenceSymbol || occurrenceSymbol.length > 500 || !sourceLayerName || sourceLayerName.length > 500) { rangesUnknown++; continue; }
@@ -1497,12 +1523,14 @@ export async function searchDesktopLibraryMotion(command: Extract<DesktopLibrary
     } catch { sourcesUnknown++; }
   }
   const localPaths = new Set<string>();
-  for (const canonical of new Set(results.map(entry => entry.canonical))) {
+  for (const canonical of new Set([...results, ...pending].map(entry => entry.canonical))) {
     if (mayPreview(canonical) && await queryWindowsFileAvailability(canonical, signal).catch(() => 'unknown') === 'local') localPaths.add(canonical);
   }
-  const candidates = results.filter(entry => !signal.aborted && localPaths.has(entry.canonical) && mayPreview(entry.canonical) &&
-    matchesSelectedSourceSync(entry.lexical, entry.version, entry.canonical)).map(entry => entry.row);
-  return {ok: true, data: { candidates, nextOffset: found.data.nextOffset, coverage: {
+  const current = (entry: typeof results[number]) => !signal.aborted && localPaths.has(entry.canonical) &&
+    mayPreview(entry.lexical) && mayPreview(entry.canonical) && matchesSelectedSourceSync(entry.lexical, entry.version, entry.canonical);
+  const candidates = results.filter(current).map(entry => entry.row);
+  const continuations = pending.filter(current).map(entry => entry.row);
+  return {ok: true, data: { candidates, continuations, nextOffset, coverage: {
     sourcesObserved, sourcesUnknown, rangesUnknown, budgetLimited, complete: false,
     scope: 'ordinary-local-fla-authored-spans', unknown: ['startPose','endPose','contact','loop','sound','untested-spans'] } }};
 }

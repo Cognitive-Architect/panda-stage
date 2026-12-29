@@ -1,8 +1,9 @@
 import { contactHandBones } from '../character-semantic-slots';
+import { handoffCheckpoints } from '../scene/handoffContactRole';
 import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
-import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
+import { evaluatedLayerWorldMatrix, layerPoseMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { ContactPass, HandoffLink, Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { AuthoredPropCatchSchema, type AuthoredPropCatch, PropHandoffSchema, PropHandoffTimingSchema, type PropHandoff } from '../models/propHandoff';
@@ -122,11 +123,20 @@ export function readHandoffTiming(project: Project, shot: Shot, prop: Layer, pas
   } catch { /* Unverifiable legacy evidence must not become a replacement draft. */ }
 }
 
+export class HandoffReachError extends Error {
+  constructor(readonly shotId: string, readonly propId: string, readonly frame: number, grip: string, readonly residual: number,
+    readonly actorId: string, readonly actual: Point, readonly target: Point) {
+    super(grip + '在第 ' + frame + ' 帧够不到（差 ' + residual.toFixed(1) + ' px）。'
+      + '先调腕、臂、肩。坐姿可保持支撑稍前倾，再试换握点、让未锁定的递物人递近或换接法。仅站姿可走近，起身或蹲下另排。');
+  }
+}
+
 function handDefinition(project: Project, actor: Layer, handId: string, allowExistingLock = false) {
   const character = actor.source.kind === 'character'
     ? project.characters.find(row => actor.source.kind === 'character' && actor.source.characterId === row.id)
     : undefined;
-  if (actor.locked || character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) {
+  if (actor.locked) throw new Error(actor.name + '已锁定。保留原动作，可另试握点或换接法。');
+  if (character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) {
     throw new Error('请使用未锁定且有真实手部骨骼的分件人物。');
   }
   const bone = contactHandBones(resolveEffectiveRig(character, actor)).find(item => item.id === handId);
@@ -150,7 +160,8 @@ function assertVisibleMappedPalm(project: Project, shot: Shot, actor: Layer,
 
 /** Native owner transitions and child pose continuity, then bounded IK on the
  * two hand pivots. The prop never reads either solved hand as its parent. */
-export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId: () => string = () => crypto.randomUUID()): HandoffResult {
+export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId: () => string = () => crypto.randomUUID(),
+  stage?: (clean: Project) => { project: Project; lean?: ContactPass['lean'] }): HandoffResult {
   const input = PropHandoffSchema.parse(raw);
   assertShotEditable(saved, shotId);
   const initial = saved.shots.find(row => row.id === shotId);
@@ -198,6 +209,11 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
   });
   const first = grips[0]!, second = grips[1]!;
   const placeOnRelease = input.releaseMode === 'place';
+  const support = input.supportPartId ? { kind: 'character-part' as const, partId: input.supportPartId } : undefined;
+  if (support && (!placeOnRelease || second.releaseFrame < first.releaseFrame))
+    throw new Error('随接手者放稳时，请让递物人先松手或同时松手。');
+  if (support && support.partId === second.palmPartId)
+    throw new Error('请选松手后承托道具的部件，不能仍绑在松开的手上。');
   if (placeOnRelease && input.releasePush && (input.releasePush.x !== 0 || input.releasePush.y !== 0))
     throw new Error('放稳不能同时推出；请移除推出偏移，或改用飞出。');
   const start = Math.min(first.graspFrame, second.graspFrame), release = Math.max(first.releaseFrame, second.releaseFrame);
@@ -214,16 +230,19 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
       : active(first) ? first : active(second) ? second : undefined;
   };
 
-  let next = project;
+  const staged = stage?.(project);
+  let next = staged?.project ?? project;
   const changes: { frame: number; ownerId: string | null; name: string }[] = [];
   let previous: string | null | undefined;
   for (let frame = start; frame <= release; frame++) {
     const lead = roleAt(frame);
-    const ownerId = lead?.actorId ?? null;
-    if (ownerId === previous) continue;
-    // Bind to performer layer, and never to a hand part controlled by these targets.
-    next = layers.setParentKey(next, shotId, prop.id, frameTimeMs(frame), ownerId, { depthMode: input.depthMode });
-    changes.push({ frame, ownerId, name: lead?.actor.name ?? (placeOnRelease ? '放稳' : '自由飞行') });
+    const target = frame === release ? support : undefined;
+    const ownerId = lead?.actorId ?? (target ? second.actorId : null);
+    if (ownerId === previous && !target) continue;
+    // Hand constraints only run before release. The support key preserves
+    // the release pose, even when the same actor was already the lead.
+    next = layers.setParentKey(next, shotId, prop.id, frameTimeMs(frame), ownerId, { depthMode: input.depthMode, target });
+    changes.push({ frame, ownerId, name: lead?.actor.name ?? (target ? '放稳 · ' + second.actor.name : placeOnRelease ? '放稳' : '自由飞行') });
     previous = ownerId;
   }
   const shotIn = (from: Project) => from.shots.find(row => row.id === shotId)!;
@@ -234,11 +253,15 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     y: launch.y - before.y + (input.releasePush?.y ?? 0) };
   if (!placeOnRelease && Math.hypot(velocity.x, velocity.y) < 0.5) throw new Error('最后脱手没有飞出方向，请保留前一帧施力或输入明确的推出偏移。');
   next = motion.applyStagedPositionSamples(next, { shotId, layerId: prop.id }, Array.from(
-    { length: input.flightEndFrame - release + 1 }, (_, i) => ({
-      timeMs: frameTimeMs(release + i), point: { x: launch.x + velocity.x * i, y: launch.y + velocity.y * i },
-    })), false);
+    { length: input.flightEndFrame - release + 1 }, (_, i) => {
+      const space = support && propPose(release + i).parentSpace;
+      const point = space ? pointThroughContactMatrix(space, edge)
+        : { x: launch.x + velocity.x * i, y: launch.y + velocity.y * i };
+      return { timeMs: frameTimeMs(release + i), point };
+    }), false);
   if (placeOnRelease) {
-    const expected = evaluatedLayerWorldMatrix(edge);
+    const measure = support ? layerPoseMatrix : evaluatedLayerWorldMatrix;
+    const expected = measure(edge);
     const placedShot = shotIn(next);
     const layer = placedShot.layers.find(row => row.id === prop.id)!;
     const startMs = frameTimeMs(release), endMs = frameTimeMs(input.flightEndFrame);
@@ -259,8 +282,18 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     if (times.size > 128) throw new Error('放稳区间的道具关键点过密；请缩短区间或保留原演法。');
     for (const time of [...times].sort((a, b) => a - b)) {
       const failure = `第 ${frameIndexForTimeMs(time)} 帧（${time} ms）道具仍在运动、挂接或不可见，无法在松手位置放稳；原演法未改动。`;
-      const actual = evaluatedLayerWorldMatrix(visible(pose(next, placedShot, time), layer, failure));
-      if (resolveLayerParentBindingAtTime(layer, time).parentLayerId ||
+      const at = pose(next, placedShot, time);
+      const held = visible(at, layer, failure);
+      const actual = measure(held);
+      const binding = resolveLayerParentBindingAtTime(layer, time);
+      if (support) {
+        const receiver = visible(at, second.actor, failure);
+        const target = binding.parentAttachment?.target;
+        if (target?.kind !== 'character-part' || target.partId !== support.partId || !held.parentSpace ||
+            !hasVisibleMappedPalm(next, placedShot, receiver, support.partId, time))
+          throw new Error('第 ' + frameIndexForTimeMs(time) + ' 帧承托部件不可见或已失接，请重选支撑。');
+      }
+      if (binding.parentLayerId !== (support ? second.actorId : undefined) ||
           Math.hypot(actual.tx - expected.tx, actual.ty - expected.ty) > 0.01 ||
           Math.max(Math.abs(actual.a - expected.a), Math.abs(actual.b - expected.b),
             Math.abs(actual.c - expected.c), Math.abs(actual.d - expected.d)) > 0.001) {
@@ -307,7 +340,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
         const actual = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(performer, center), { x: leaf.tx, y: leaf.ty });
         const residual = Math.hypot(actual.x - target.x, actual.y - target.y);
         if (residual > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) {
-          throw new Error(grip.actor.name + ' · ' + grip.mark.name + '在第 ' + frame + ' 帧够不到（差 ' + residual.toFixed(1) + ' px）。');
+          throw new HandoffReachError(shotId, prop.id, frame, grip.actor.name + ' · ' + grip.mark.name, residual, grip.actorId, actual, target);
         }
         maxResidual = Math.max(maxResidual, residual);
       }
@@ -345,15 +378,19 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     transfer = linked.receipt;
   }
   const { first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode } = input;
-  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link, handoffTiming: {
+  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link,
+    ...(staged?.lean && { lean: staged.lean }), handoffTiming: {
     first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode,
+    ...(support && { supportPartId: support.partId }),
   } }),
-    changes, launch, velocity, maxResidual, ...(placeOnRelease && { releaseMode: 'place' as const }), ...(transfer && { transfer }) };
+    changes, checkpoints: handoffCheckpoints(input), launch, velocity, maxResidual,
+    ...(placeOnRelease && { releaseMode: 'place' as const }), ...(transfer && { transfer }) };
 }
 
 type PassAddress = Pick<ContactPass, 'kind' | 'shotId' | 'layerId' | 'startMs' | 'endMs'>;
 type EditorialLink = Extract<HandoffLink, { kind: 'editorial' }>;
 type HandoffResult = { project: Project; changes: { frame: number; ownerId: string | null; name: string }[];
+  checkpoints: ReturnType<typeof handoffCheckpoints>;
   launch: Point; velocity: Point; maxResidual: number; releaseMode?: 'place'; transfer?: ReturnType<typeof verifyCut>['receipt'];
   split?: Omit<EditorialLink, 'kind' | 'frame' | 'rightPropId' | 'actorPairs'> };
 

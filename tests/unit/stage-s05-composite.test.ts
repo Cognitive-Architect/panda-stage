@@ -7,6 +7,9 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
+import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildProject, IDS } from './domain/testProject';
 
 const SECOND_LAYER_ID = '60000000-0000-4000-8000-000000000004';
@@ -121,6 +124,34 @@ const assetUrls = {
 };
 
 describe('BFM-S05 shared Stage composite Character model', () => {
+  it('renders the body of the selected take in preview and export even when the original shares its layer ID', () => {
+    const base = compositeProject();
+    const actor = crypto.randomUUID(), voice = crypto.randomUUID();
+    const take = crypto.randomUUID(), original = crypto.randomUUID(), sequence = crypto.randomUUID();
+    const shot = { ...base.shots[0]!, backgroundLayerId: null,
+      layers: base.shots[0]!.layers.filter(layer => layer.id === IDS.layerChar) };
+    const alternate = { ...shot, layers: shot.layers.map(layer => ({ ...layer,
+      source: { kind: 'character' as const, characterId: actor, expressionId: IDS.expressionNormal } })) };
+    const project = ProjectSchema.parse({ ...base, shots: [shot],
+      assets: [...base.assets, { ...base.assets[1]!, id: HEAD_ID, name: '接演造型', relativePath: 'new-body.png' }],
+      characters: [...base.characters, { ...base.characters[0]!, id: actor, name: '接演', defaultVoiceProfileId: voice, bodyAssetId: HEAD_ID }],
+      voiceProfiles: [...base.voiceProfiles, { ...base.voiceProfiles[0]!, id: voice, name: '接演配音', characterId: actor }],
+      shotTakes: [{ shotId: shot.id, activeId: original, takes: [{ id: original, name: '原版', overrides: [] },
+        { id: take, name: '接演', overrides: shotTakeOverrides(shot, alternate) }] }],
+      activeEditorialSequenceId: sequence, editorialSequences: [{ id: sequence, name: '对照',
+        occurrences: [take,original].map(takeId => ({ takeId, id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 900 })) }],
+    });
+    for (const span of editorialClock(project).spans) {
+      const bodyId = span.index ? IDS.assetChar : HEAD_ID;
+      const urls = { [bodyId]: 'blob:body', [IDS.assetChar2]: 'blob:face' };
+      for (const frame of [evaluateShotAtTime(span.shot, 0, project),
+        evaluateFormalExportFrame(project, span.shot, 0, [], undefined, undefined, undefined, span.occurrence!.id).evaluatedShot]) {
+        const model = buildStageRenderModel(project, frame, urls);
+        expect(model.layers[0]!.parts.find(part => part.slot === 'body')?.asset.id).toBe(bodyId);
+      }
+    }
+  });
+
   it('keeps Body and Face under one logical Layer with stable part ids', () => {
     const project = compositeProject();
     const shot = project.shots[0]!;

@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import type { Project } from '../../src/domain';
 import {
   planMillisecondAlignedWebmGops,
@@ -196,6 +197,45 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(encodeCalls).toBe(1); // ZERO new worker batch calls!
       expect(res2.encodedSegmentsReused).toBe(2);
       expect(res2.encodedFramesReused).toBe(48);
+      expect(res2.segmentEvidence.segments.map(row => row.outcome)).toEqual(['retained', 'retained']);
+      expect(res1.renderedByShot.get(shotId)).toBe(6);
+      expect(res2.renderedByShot.size).toBe(0);
+      // A bad byte must not invalidate its neighbor or alter the delivered movie.
+      const { readdir, writeFile } = await import('node:fs/promises');
+      const folders = path.join(cacheRoot, 'segments');
+      const slots = await readdir(folders);
+      let damaged = false;
+      for (const id of slots) {
+        const folder = path.join(folders, id);
+        const record = JSON.parse(await readFile(path.join(folder, 'silent.json'), 'utf8'));
+        if (record.key !== layout[0]!.cacheKey) continue;
+        const file = path.join(folder, 'silent.track');
+        const bytes = await readFile(file);
+        bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+        await writeFile(file, bytes);
+        damaged = true;
+      }
+      expect(damaged).toBe(true);
+      const dir3 = path.join(root, 'job3');
+      const outputPath = path.join(root, 'repaired.mp4');
+      await mkdir(dir3);
+      const repaired = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000012', input: fakeInput, layout,
+        directory: dir3, outputPath, cacheRoot, cacheOwner: 'test-owner', bitrateKbps: 1500,
+        solidClear: true, media: [], renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch: mockEncode, fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal, verifyRoute: () => true,
+      });
+      expect(repaired).toMatchObject({
+        status: 'completed', paintedFrames: 3, uniqueFrames: 3, encodedFramesReused: 24,
+        segmentRedrawReasons: { 'checkpoint-verification': 24 },
+        segmentEvidence: { segments: [
+          { fromFrame: 0, endFrameExclusive: 24, outcome: 'encoded', retention: 'retained-written' },
+          { fromFrame: 24, endFrameExclusive: 48, outcome: 'retained', retention: 'retained-read' },
+        ] },
+      });
+      expect(Buffer.compare(await readFile(outputPath), outBytes)).toBe(0);
+      expect(Buffer.compare(await readFile(out1), outBytes)).toBe(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -385,12 +425,12 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         width: 320,
         height: 180,
         fps: 24,
-        shots: [{ id: shotId, name: 'Shot 1', durationMs: 3000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
+        shots: [{ id: shotId, name: 'Shot 1', durationMs: 5000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
         assets: [],
         characters: [],
         subtitleStyles: [],
       } as unknown as Project;
-      const layout: DirectBatchSegmentPlan[] = [0, 1, 2].map((segIdx) => ({
+      const layout: DirectBatchSegmentPlan[] = [0, 1, 2, 3, 4].map((segIdx) => ({
         segmentIndex: segIdx,
         from: segIdx * 24,
         count: 24,
@@ -424,11 +464,12 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       await Promise.all([mkdir(idleDir, { recursive: true }), mkdir(fgDir, { recursive: true })]);
 
       const batchSizes: number[] = [];
+      const idleWorkers: (number | undefined)[] = [];
       const retainedIdle: Array<{ fromFrame: number; endFrameExclusive: number; source: string }> = [];
       let yieldChecks = 0;
       const mockEncode = async (req: Parameters<Parameters<typeof runDirectWebCodecsBatch>[0]['encodeDirectVideoBatch']>[0]) => {
         batchSizes.push(req.segments.length);
-        expect(req.maxWorkers).toBe(2);
+        idleWorkers.push(req.maxWorkers);
         return {
           requestId: '00000000-0000-4000-8000-000000000031',
           jobId: req.jobId,
@@ -460,6 +501,7 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         maxWorkers: 2,
         beforeBatch: () => { yieldChecks++; return undefined; },
         onRetainedIdleSegment: (range) => retainedIdle.push(range),
+        idleOrder: [layout[2]!, layout[0]!, layout[1]!, layout[3]!, layout[4]!],
         input: fakeInput,
         layout,
         directory: idleDir,
@@ -476,12 +518,22 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         verifyRoute: () => true,
       });
       expect(idleRes.status).toBe('completed');
-      expect(batchSizes).toEqual([2, 1]); // Bounded 2-segment batches!
-      expect(yieldChecks).toBe(2);
-      expect(retainedIdle).toHaveLength(3);
+      expect(batchSizes).toEqual([2, 2, 1]); // Bounded 2-segment batches!
+      expect(yieldChecks).toBe(3);
+      expect(retainedIdle.map(slot => slot.fromFrame)).toEqual([48, 0, 24, 72, 96]);
+      expect(idleWorkers).toEqual([2, 2, 2]);
 
-      // Foreground export immediately reuses all 3 speculative GOPs with 0 encode calls!
-      let fgEncodes = 0;
+      // Restoring a long cached cut never buffers more than four GOPs
+      // for verification at once, even when every checkpoint matches.
+      let fgEncodes = 0, reading = 0, peak = 0;
+      const restore = EncodedExportCheckpoint.prototype.restore;
+      const reader = vi.spyOn(EncodedExportCheckpoint.prototype, 'restore').mockImplementation(
+        async function (this: EncodedExportCheckpoint, ...args) {
+          peak = Math.max(peak, ++reading);
+          try { return await restore.call(this, ...args); }
+          finally { reading--; }
+        },
+      );
       const fgRes = await runDirectWebCodecsBatch({
         jobId: '00000000-0000-4000-8000-000000000032',
         input: fakeInput,
@@ -499,11 +551,39 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         signal: new AbortController().signal,
         verifyRoute: () => true,
       });
+      reader.mockRestore();
+      expect(peak).toBeGreaterThan(0);
+      expect(peak).toBeLessThanOrEqual(4);
       expect(fgRes.status).toBe('completed');
       if (fgRes.status !== 'completed') return;
       expect(fgEncodes).toBe(0);
-      expect(fgRes.encodedSegmentsReused).toBe(3);
-      expect(fgRes.encodedFramesReused).toBe(72);
+      expect(fgRes.encodedSegmentsReused).toBe(5);
+      expect(fgRes.encodedFramesReused).toBe(120);
+      // A live delivery can change speed without changing its snapshot or frame order.
+      const batches: Array<{ count: number; cap?: number }> = [];
+      const offeredAfter: number[] = [];
+      let done = 0;
+      const delivered = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000033', input: fakeInput, layout, directory: fgDir,
+        outputPath: path.join(root, 'live.mp4'), bitrateKbps: 1500, solidClear: true, media: [],
+        renderSettings: fakeInput.candidate.renderSettings,
+        drawingMode: () => done ? 'full' : 'quiet',
+        beforeBatch: () => { offeredAfter.push(done); return undefined; },
+        onProgress: count => { done = count; },
+        encodeDirectVideoBatch: req => {
+          expect(req.project).toBe(project);
+          batches.push({ count: req.segments.length, cap: req.maxWorkers });
+          return mockEncode(req);
+        },
+        fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal, verifyRoute: () => true,
+      });
+      expect(delivered.status).toBe('completed');
+      expect(batches).toEqual([{ count: 1, cap: 1 }, { count: 4, cap: undefined }]);
+      expect(offeredAfter).toEqual([0, 24]);
+      expect(done).toBe(120);
+      expect(await readFile(path.join(root, 'live.mp4'))).toEqual(await readFile(path.join(root, 'fg.mp4')));
+
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { BitmapSkinAffineMatrixSchema } from '../domain/models/characterBitmapSkin';
 import { BundleLinkSummary } from './arsenal-bundle';
 import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './library-image-sequence-api';
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
 import { FlaFrameIntervalSchema, FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
-import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
+import { FlaPartPickSchema } from './fla-part-preview-api';
+import { FlaMotionCursorSchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 
 export const MAX_LIBRARY_COVER_BYTES = 2 * 1024 * 1024;
 const FileIdentity = {
@@ -115,7 +117,12 @@ const ActorTrials = z.strictObject({ kind: z.literal('actor-trials'), items: z.a
   version: z.enum(['current','needs-recheck']),
 })).max(24), next: z.int().nonnegative().nullable() });
 
-export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
+const MotionSubject = z.strictObject({
+  occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500),
+  sourceAddress: z.string().min(1).max(16_384), windowStart: z.int().nonnegative(), windowEnd: z.int().nonnegative(),
+});
+const LibraryClip = FlaFrameIntervalSchema.safeExtend({ subject: MotionSubject.optional() });
+export type FlaLibraryClip = z.infer<typeof LibraryClip>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
   actor: ActorName.nullable().optional(),
@@ -137,6 +144,16 @@ const ArsenalHandoffPresentationPinsSchema = z.array(z.strictObject({
   frameIndex: z.int().nonnegative(), cardId: z.uuid().optional(),
 })).max(12).refine(pins => new Set(pins.map(pin => pin.id)).size === pins.length);
 export type ArsenalHandoffPresentationPins = z.infer<typeof ArsenalHandoffPresentationPinsSchema>;
+// Assistant staging notes travel with one exact inspection, never with a
+// similarly named shelf entry or an unverified source.
+const CueText = z.string().trim().min(1).max(260);
+export const ArsenalSceneCueSchema = z.strictObject({
+  role: CueText, beat: CueText, tier: z.enum(['chain', 'alternate']),
+  direction: z.enum(['faithful', 'performance', 'explore']).optional(),
+  range: FlaFrameIntervalSchema.optional(),
+  sounds: z.array(CueText).max(12).optional(), gaps: z.array(CueText).max(12).optional(),
+});
+export type ArsenalSceneCue = z.infer<typeof ArsenalSceneCueSchema>;
 export const ArsenalInspectionHandoffSchema = z.strictObject({
   kind: z.literal('inspection-handoff'), batchId: z.uuid(),
   presentationBasis: z.literal('retained-receipt-metadata-only').optional(),
@@ -148,9 +165,9 @@ export const ArsenalInspectionHandoffSchema = z.strictObject({
   }).optional(),
   rows: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['retained','pending','failed','unavailable']),
     reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside','no-consumers']).optional(),
-    candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(),
+    candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(), cue: ArsenalSceneCueSchema.optional(),
   }).refine(row => Boolean(row.card) === (row.status === 'retained') &&
-    (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card))).max(12),
+    (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card && !row.cue))).max(12),
 });
 export type ArsenalInspectionHandoff = z.infer<typeof ArsenalInspectionHandoffSchema>;
 const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'preferred', 'avoided', 'locked', 'all']);
@@ -192,6 +209,7 @@ const TransferLinkIssue = z.strictObject({
   companionPath: FileIdentity.relativePath, records: z.int().positive(),
 });
 export type ArsenalTransferLinkIssue = z.infer<typeof TransferLinkIssue>;
+const DossierValue = z.union([z.string().trim().min(1).max(400), z.number().finite()]);
 export const ArsenalTransferReportSchema = z.strictObject({
   total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
   missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
@@ -209,10 +227,12 @@ export const ArsenalTransferReportSchema = z.strictObject({
   knowledgeDossiers: z.strictObject({ total: z.int().nonnegative(), samples: z.array(z.strictObject({
     id: z.hash('sha256'), relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
     sourceDigest: z.hash('sha256'), category: z.string(), field: z.string(), records: z.int().positive(),
+    // Only the explicitly selected, verified field. Never expose private notes.
+    comparison: z.strictObject({ priorId: z.uuid(), local: DossierValue, incoming: z.array(DossierValue).min(1).max(64) }).optional(),
     // Present only after explicit handoff selection, with [] for omitted
     // chains. Preview includes the entire outgoing semantic history, not notes.
     handoffValues: z.array(z.strictObject({
-      value: z.union([z.string().trim().min(1).max(400), z.number().finite()]),
+      value: DossierValue,
       basis: z.enum(['observed', 'trial-reported']), enteredBy: z.enum(['director', 'agent']),
       recordedAt: z.int().nonnegative(),
     })).max(64).optional(),
@@ -425,7 +445,8 @@ export function shelfApproval(card: ArsenalCard, source: ArsenalCard['source']) 
   return card.approved && (card.approvedBy === source || card.approvedBy === 'both');
 }
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
-const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
+const Mode = z.enum(['snapshot', 'sequence', 'graphic', 'definition']);
+const GraphicUnitId = FlaGraphicInstanceCommitRequestSchema.shape.plan.shape.unitId;
 export const ArsenalProfileSchema = z.strictObject({
   kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), recordedAssignment: z.literal(true).optional(),
   selectedAssignmentVerified: z.literal(true).optional(), total: z.int().positive(),
@@ -459,10 +480,22 @@ export const LibraryVideoEvidenceSchema = z.strictObject({
   sample: z.strictObject({ pixels: z.int().positive(), transparent: z.int().nonnegative(), translucent: z.int().nonnegative(),
     greenDominantOpaque: z.int().nonnegative() }).optional(),
 });
-export const LibraryVideoCueSchema = z.enum(['movement', 'shot-change']);
+export const LibraryVideoCueSchema = z.enum(['movement', 'shot-change', 'analysis']);
+const videoFraction = z.number().min(0).max(1);
+export const VideoMotionFrameSchema = z.strictObject({
+  startMs: z.number().nonnegative(), endMs: z.number().positive(),
+  changed: videoFraction.optional(), green: videoFraction.optional(), alpha: videoFraction.optional(),
+  cut: z.boolean().optional(),
+  // Screen-space shifts of the background, independent of camera interpretation.
+  background: z.strictObject({ x: z.number(), y: z.number(), scale: z.number().positive() }).optional(),
+  // Centroid of moving pixels and displacement left after background alignment.
+  subject: z.strictObject({ x: videoFraction, y: videoFraction, dx: z.number(), dy: z.number() }).optional(),
+});
+export type VideoMotionFrame = z.infer<typeof VideoMotionFrameSchema>;
 export const LibraryVideoCueResultSchema = z.strictObject({
   cue: LibraryVideoCueSchema,
   status: z.enum(['observed', 'no-observed-cue', 'unknown']),
+  frames: z.array(VideoMotionFrameSchema).max(1200).optional(),
   candidates: z.array(z.strictObject({ range: ReferenceMediaRangeSchema, changedFraction: z.number().min(0).max(1) })).max(12),
 });
 export const LibraryAudioComparisonSchema = z.strictObject({
@@ -536,11 +569,14 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional(), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
-  z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: FlaFrameIntervalSchema.optional() }),
+  z.strictObject({ kind: z.literal('motion-ranges'), ...Selection, cursor: FlaMotionCursorSchema.optional() }),
+  z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: LibraryClip.optional() }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
   z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
-  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: FlaFrameIntervalSchema.optional() })
-    .refine(op => !op.clip || op.mode === 'sequence'),
+  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: LibraryClip.optional(),
+    unitId: GraphicUnitId.optional(), pick: FlaPartPickSchema.optional() })
+    .refine(op => (!op.clip || op.mode === 'sequence') && (!op.unitId || op.mode === 'graphic') &&
+      (!op.pick || op.mode === 'graphic' && !op.unitId)),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
 ]);
 
@@ -554,6 +590,7 @@ const Prepared = z.discriminatedUnion('mode', [
     source: snapshot.source, target: snapshot.target, preview: snapshot.preview }),
   z.strictObject({ mode: z.literal('sequence'), manifest: FlaLibrarySequenceManifestSchema }),
   z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
+  z.strictObject({ mode: z.literal('definition'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
 ]);
 const extent = { width: z.number().positive(), height: z.number().positive() };
 const Rehearsal = z.strictObject({
@@ -573,9 +610,16 @@ export const LibraryVisualExecutionSchema = z.strictObject({
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 const MotionSample = z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
+  sourceRect: z.strictObject({ x: z.number(), y: z.number(), ...extent }).optional(),
+  parts: z.array(z.strictObject({ path: z.string().max(500), matrix: BitmapSkinAffineMatrixSchema })).max(64).optional(),
+  heldSpan: z.literal(true).optional(),
   fps: z.number().positive().optional(), originalSize: OriginalSize.optional(), pngBase64: z.base64() });
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
+  z.strictObject({ kind: z.literal('motion-ranges'), next: FlaMotionCursorSchema.optional(), items: z.array(z.strictObject({
+    subject: MotionSubject, startFrameIndex: z.int().nonnegative(), endFrameIndex: z.int().nonnegative(),
+    turns: z.array(z.int().nonnegative()), keyframes: z.array(z.int().nonnegative()), pathLength: z.number().nonnegative(),
+  })).max(12) }),
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('audio-similar'), results: z.array(LibraryAudioComparisonSchema).max(12),
@@ -613,8 +657,13 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable(), coverage: LibraryScanCoverageSchema.optional() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
-    pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
+    pngBase64: z.base64(), modes: z.array(Mode).max(4), suggestedClip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('pick-occurrence'), frameIndex: z.int().nonnegative() }),
+  z.strictObject({ kind: z.literal('occurrences'), frameIndex: z.int().nonnegative(), items: z.array(z.strictObject({
+    unitId: GraphicUnitId, name: z.string(), layer: z.string(), address: z.string(),
+    x: z.number(), y: z.number(), firstFrame: z.int().nonnegative(), pngBase64: z.base64().optional(),
+  })).min(1) }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;

@@ -12,12 +12,23 @@ export const PropHandoffSchema = z.strictObject({
   leadSwitchFrame: Frame.optional(),
   flightEndFrame: Frame,
   releaseMode: z.literal('place').optional(),
+  /** On release keep the prop at its authored contact on a receiver's Part. */
+  supportPartId: IdSchema.optional(),
   releasePush: z.strictObject({ x: z.number().min(-100).max(100), y: z.number().min(-100).max(100) }).optional(),
   depthMode: z.enum(['preserve', 'inherit']).default('preserve'),
   editorialCut: PropFlightEditorialCutSchema.optional(),
   cut: z.strictObject({ shotId: IdSchema, propId: IdSchema, afterFrame: Frame, ownerId: IdSchema.nullable(), carry: z.literal(true).optional() }).optional(),
 });
 export type PropHandoff = z.input<typeof PropHandoffSchema>;
+
+/** Explicit trial allowances. A seated actor never receives a root translation. */
+export const HandoffReachSchema = z.strictObject({
+  posture: z.enum(['seated', 'standing', 'unknown']),
+  torsoPartId: IdSchema.optional(),
+  maxLeanDeg: z.number().min(0).max(15).default(9),
+  maxOfferPx: z.number().min(0).max(120).default(32),
+});
+export type HandoffReach = z.input<typeof HandoffReachSchema>;
 
 export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, outputFps: true, editorialCut: true, cut: true });
 

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -9,6 +9,8 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FFmpegThumbnailGenerator } from '../../src/main/services/ThumbnailService';
 import { selectedSourceVersion } from '../../src/main/services/selected-source-version';
 import { DesktopLibraryCommandSchema } from '../../src/shared/desktop-automation-api';
+import { LibraryVideoCueResultSchema } from '../../src/shared/fla-library-api';
+import { motionPicture } from '../fixtures/arsenalMotionPicture';
 
 const exec = promisify(execFile);
 const ffmpeg = process.env.PANDA_TEST_FFMPEG ?? (process.platform === 'win32'
@@ -50,5 +52,24 @@ it('locates an actual cut without a start time and reopens the exact pinned rang
       videoCueResult: { status: 'observed', candidates: expect.arrayContaining([{ range: { startMs: 0, endMs: 950 }, changedFraction: expect.any(Number) }]) } });
     expect(await preview('hold.mp4', { videoCue: 'movement' })).toMatchObject({
       videoCueResult: { status: 'no-observed-cue', candidates: [] } });
+    const raw = path.join(root, 'raw.rgba');
+    await writeFile(raw, Buffer.concat(Array.from({ length: 48 }, (_, i) => motionPicture(i).data)));
+    await exec(ffmpeg, ['-loglevel', 'error', '-f', 'rawvideo', '-s', '96x64', '-r', '12', '-pix_fmt', 'rgba',
+      '-i', raw, '-c:v', 'mpeg4', '-q:v', '1', path.join(root, 'camera.mp4')]);
+    const profile = await preview('camera.mp4', { videoCue: 'analysis' });
+    const frames = LibraryVideoCueResultSchema.parse(profile.videoCueResult).frames!;
+    expect(frames).toHaveLength(48);
+    expect(frames[5]).toMatchObject({ background: { x: 0, y: 0, scale: 1 } });
+    expect(frames.slice(1, 12).every(f => (f.subject?.dx ?? 0) > 0)).toBe(true);
+    expect(frames[18]).toMatchObject({ background: { x: -3 / 96, y: 0, scale: 1 }, cut: false });
+    expect(frames.slice(24, 36).filter(f => (f.background?.scale ?? 1) > 1)).toHaveLength(12);
+    expect(frames.slice(24, 36).every(f => !f.subject)).toBe(true);
+    expect(frames[36]).toMatchObject({ cut: true, green: 1, startMs: 3000 });
+    const revised = await preview('camera.mp4', { expectedSource: profile.videoSourceVersion, videoCue: 'analysis',
+      referenceRange: { startMs: 1500, endMs: 2250 } });
+    const selectedFrames = LibraryVideoCueResultSchema.parse(revised.videoCueResult).frames!;
+    expect(selectedFrames).toHaveLength(9);
+    expect(selectedFrames[0]).toMatchObject({ startMs: 1500 });
+    expect(selectedFrames.at(-1)?.endMs).toBeCloseTo(2250);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 20_000);

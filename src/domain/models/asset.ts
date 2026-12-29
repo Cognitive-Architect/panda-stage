@@ -114,9 +114,25 @@ const ImageAssetV16Shape = {
       .optional(),
 };
 
+export const GapFinishSchema = z.strictObject({
+  feather: z.int().nonnegative(), direction: z.enum(['original', 'mirror-x', 'mirror-y', 'turn']),
+  red: z.int().min(-255).max(255), green: z.int().min(-255).max(255), blue: z.int().min(-255).max(255),
+  note: z.string().trim().min(1).max(400).optional(),
+});
+export const GapIntervalSchema = z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive() })
+  .refine(row => row.endMs > row.startMs);
+export const GapFollowSchema = z.strictObject({ layerId: IdSchema, timeMs: z.int().nonnegative(),
+  attachment: z.string().min(1).optional() });
+export const GapBorrowRoute = z.enum(['registered-shot','registered-version','similar']);
 const GapPatchContext = { projectId: IdSchema, shotId: IdSchema, targetLayerId: IdSchema, targetAssetId: IdSchema,
+  finish: GapFinishSchema.optional(), interval: GapIntervalSchema.optional(), follow: GapFollowSchema.optional(),
+  priorAssetId: IdSchema.optional(), priorSha256: z.hash('sha256').optional(),
   targetSha256: z.hash('sha256'), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema };
 const GapPatchProvenance = z.discriminatedUnion('basis', [
+  z.strictObject({ ...GapPatchContext, basis: z.literal('nearby'), sourceX: z.int().nonnegative(), sourceY: z.int().nonnegative() }),
+  z.strictObject({ ...GapPatchContext, basis: z.literal('borrowed'), route: GapBorrowRoute, donorShotId: IdSchema,
+    takeId: IdSchema.optional(), donorLayerId: IdSchema, sourceX: z.int().nonnegative(), sourceY: z.int().nonnegative() }),
+  z.strictObject({ ...GapPatchContext, basis:z.literal('supplement'), candidateId:IdSchema, candidateSha256:z.hash('sha256') }),
   z.strictObject({ ...GapPatchContext, basis: z.literal('registered-hidden'), donorLayerId: IdSchema }),
   z.strictObject({ ...GapPatchContext, basis: z.literal('registered-frame'), donorLayerId: IdSchema,
     animationId: IdSchema, animationSha256: z.hash('sha256'), sourceFrameIndex: z.int().nonnegative() }),

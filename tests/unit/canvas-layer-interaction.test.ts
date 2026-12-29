@@ -11,11 +11,28 @@ import {
 } from '../../src/domain';
 import { SelectableLayer } from '../../src/renderer/features/canvas/SelectableLayer';
 import { CanvasToolbar } from '../../src/renderer/features/canvas/CanvasToolbar';
-import { isViewportChromePointerTarget } from '../../src/renderer/features/canvas/CanvasViewport';
+import { CanvasViewport, isViewportChromePointerTarget } from '../../src/renderer/features/canvas/CanvasViewport';
 import { mapClientPointToLayerPosition } from '../../src/renderer/features/canvas/useCanvasDrop';
 import { parseLayerTransformDraft } from '../../src/renderer/features/properties/LayerTransformPanel';
 
 describe('canvas drop coordinate mapping', () => {
+  it('displays a pre-scaled direct frame at its visible size, keeping the same logical coordinates as editing', () => {
+    const render = (displaySized: boolean) => renderToStaticMarkup(createElement(CanvasViewport, {
+      mode: 'actual', displaySized, navigation: { zoom: .375, pan: { x: 7, y: -18 }, padding: 0 },
+      onStagePoint: () => undefined,
+      children: transform => {
+        expect(transform.logical).toEqual({ width: 1920, height: 1080 });
+        expect(stageToScreen({ x: 960, y: 540 }, transform)).toEqual({ x: 7, y: -18 });
+        return null;
+      },
+    }));
+    const direct = render(true);
+    expect(direct).toContain('width:720px;height:405px');
+    expect(direct).not.toContain('transform:scale(');
+    const editing = render(false);
+    expect(editing).toContain('width:1920px;height:1080px;transform:scale(0.375)');
+  });
+
   it.each([
     {
       label: '1.0',

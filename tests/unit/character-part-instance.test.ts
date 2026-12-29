@@ -35,6 +35,24 @@ function display(project: Project, layerId: string, timeMs = 0, unavailable?: (a
 }
 
 describe('#1639 stage Character Instance Part', () => {
+  it('fits a replacement to the verified ink of an isolated part rather than its shared pose canvas', () => {
+    const { project, layerId, characterId, imagePartId: partId } = characterPartAnimationFixture();
+    const character = project.characters.find(entry => entry.id === characterId);
+    const part = character?.mode === 'adaptive-parts' && character.parts.find(entry => entry.partId === partId);
+    const asset = project.assets.find(entry => entry.id === IDS.assetChar);
+    if (!part || part.source.kind !== 'source-instance' || asset?.kind !== 'image') throw Error('Expected a source image');
+    asset.sha256 = 'a'.repeat(64);
+    part.source.semanticBounds = { x: 140, y: 120, width: 80, height: 180, imageSha256: asset.sha256 };
+    const input = { shotId: IDS.shot, layerId, partId, source: image };
+    expect(instance.planReplacement(project, input).alignment).toMatchObject({ a: 0.125, tx: 140, ty: 170 });
+    // A fresh pixel measurement takes precedence. The source crop starts at
+    // (100, 80) and is exported at 2x in this fixture.
+    expect(instance.planReplacement(project, { ...input, originalVisibleBounds: { x: 0, y: 0, width: 320, height: 320 } })
+      .alignment).toMatchObject({ a: 0.25, tx: 100, ty: 80 });
+    asset.sha256 = 'b'.repeat(64);
+    expect(instance.planReplacement(project, input).alignment).toMatchObject({ a: 0.5, tx: 100, ty: 80 });
+  });
+
   it('fits the visible patch via the original mirrored affine map, never shifts B, and restores in one Undo', () => {
     const fixture = characterPartAnimationFixture();
     const project = structuredClone(fixture.project);

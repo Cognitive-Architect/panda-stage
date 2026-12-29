@@ -1057,6 +1057,19 @@ describe('Product Preview Shot-local multi-clip mixer — #659', () => {
 });
 
 describe('AU-02 bounded future audio preparation', () => {
+  it('prepares the next dialogue before equally near background audio without playing either', async () => {
+    const project = mixedProject();
+    const shot = project.shots[0]!;
+    const asset = project.assets.find(asset => asset.id === AUDIO_ID)!;
+    project.assets.push({ ...asset, id: AUDIO_B_ID, sha256: 'd'.repeat(64), relativePath: 'assets/bg.wav' });
+    shot.audioClips = [{ ...shot.audioClips[1]!, assetId: AUDIO_B_ID, startMs: 500 }, shot.audioClips[0]!];
+    const { context, readAudio, transport } = setup(project);
+    await transport.prepareForPlayback(syncInput(project, { timeMs: 200, playing: false }), 200);
+    expect(readAudio.mock.calls.map(([request]) => request.assetId)).toEqual([AUDIO_ID, AUDIO_B_ID]);
+    expect(context.sources).toHaveLength(0);
+    transport.dispose();
+  });
+
   it('does not create an AudioContext or wait when playback starts with no audio', async () => {
     const project = buildAudioProject();
     project.shots[0]!.audioClips = [];

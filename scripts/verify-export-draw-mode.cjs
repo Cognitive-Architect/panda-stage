@@ -231,7 +231,7 @@ async function main() {
         }
       }
     });
-    await mainWindow.loadURL('data:text/html,<html><body>Issue 848 export acceptance</body></html>');
+    await mainWindow.loadFile(path.resolve(__dirname, '../dist/renderer/bridge.html'));
     await mainWindow.webContents.executeJavaScript(`
       if (!window.pandaStage?.export || !window.pandaStage?.exportPreparation) {
         throw new Error('Panda Stage preload API did not load in the acceptance window.');

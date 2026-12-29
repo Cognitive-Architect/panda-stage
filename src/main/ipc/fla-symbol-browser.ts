@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryScanCoverageSchema, LibraryVisualProgressSchema, LibraryVisualExecutionSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
+import { LibraryMediaItem, LibraryMediaPreview, MAX_LIBRARY_COVER_BYTES, ArsenalProfileSchema, FlaLibrarySymbolSchema, LibraryScanCoverageSchema, LibraryVisualProgressSchema, LibraryVisualExecutionSchema, LibraryVisualLimitationSchema, LibraryVisualComparisonSchema, LibraryPartSuggestionSchema, FlaLibraryResultSchema, type FlaLibraryOperation, type FlaLibraryResult } from '../../shared/fla-library-api';
 import { FlaFrameSequenceRangeSchema } from '../../shared/fla-frame-sequence-api';
 import { FlaStaticSnapshotCommitRequestSchema } from '../../shared/fla-static-snapshot-api';
 import { FlaGraphicInstanceCommitRequestSchema } from '../../shared/fla-graphic-instance-api';
@@ -146,7 +146,8 @@ const Selection = z.object({
   actions: z.object({
     snapshot: z.object({ params: z.object({ inspectionSessionId: z.uuid() }) }),
     sequence: SequenceAction.optional(), sequenceSample: SequenceAction.optional(),
-    graphic: z.object({ params: z.object({ candidateId: z.string() }) }).optional(),
+    parts: z.object({ params: z.object({ candidateId: z.string(), frameIndex: z.int().nonnegative() }) }).optional(),
+    graphic: z.object({ params: z.object({ candidateId: z.string(), frameIndex: z.int().nonnegative().optional() }) }).optional(),
   }),
   snapshot: z.object({ source: Snapshot.source, target: Snapshot.target, preview: Snapshot.preview }),
 });
@@ -197,9 +198,10 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
-  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string; jobs: Jobs; sequenceId?: string } | undefined;
+  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string;
+    jobs: Jobs; sequenceId?: string; subjectKey?: string; choices?: { previewId: string; partId: string } } | undefined;
   let controller: AbortController | undefined;
-  let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
+  let rehearsal: { previewId: string; sequenceId?: string; signal: AbortSignal } | undefined;
   function close() {
     for (const entry of thumbnails) entry.abort();
     thumbnails.clear();
@@ -222,9 +224,10 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         !rehearsal || rehearsal.previewId !== operation.previewId || rehearsal.signal !== controller?.signal) return null;
       if (operation.kind === 'rehearsal-stop') {
         controller.abort();
-        active.jobs.cancelSequence(active.id, rehearsal.sequenceId);
+        if (rehearsal.sequenceId) active.jobs.cancelSequence(active.id, rehearsal.sequenceId);
         return null;
       }
+      if (!rehearsal.sequenceId) return null;
       const progress = active.jobs.sequenceStatus(active.id, rehearsal.sequenceId);
       if (!progress.ok) return null;
       const { completedFrameCount, totalFrameCount } = z.object({
@@ -328,6 +331,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
+    if (operation.kind === 'rehearse') rehearsal = { previewId: operation.previewId, signal };
     let trialEvidence: { selected: NonNullable<ReturnType<Jobs['shelfSelection']>>;
       jobId: string; previewId: string; sequenceId: string; range: { startFrameIndex: number; endFrameIndex: number };
       failure: 'render-failed' | 'preview-failed' } | undefined;
@@ -494,8 +498,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const { actions, snapshot, previewId } = selection;
       const guarded = active?.expectedDigest ? active : undefined;
       if (guarded) {
-        if (snapshot.source.sha256 !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        if (jobs.originalDigestForPreview(id, snapshot.source.sha256) !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
         (await pinHandoff(guarded))();
+      }
+      if (operation.kind === 'motion-ranges') {
+        if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
+        const choices = await jobs.motionChoices(id, previewId, signal, operation.cursor);
+        if (guarded) (await pinHandoff(guarded))();
+        if (!choices || active?.id !== id) throw Error('此来源的动作暂时无法连续核对。');
+        return choices;
       }
       if (operation.kind === 'companion') {
         // Companion media was not an exact submitted handoff candidate.
@@ -525,6 +536,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const sample = actions.sequenceSample?.params.range;
         if (actions.sequence || sample) modes.push('sequence');
         if (actions.graphic) modes.push('graphic');
+        if (actions.parts && snapshot.target.kind === 'graphic-symbol') modes.push('definition');
         return { kind: 'preview', jobId: id, previewId, code: selection.code, target: snapshot.target,
           pngBase64: selection.pngBase64, modes, ...(sample ? { suggestedClip: {
             startFrameIndex: sample.startFrameIndex, endFrameIndex: sample.endFrameIndex,
@@ -532,22 +544,45 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       }
       if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
       const mode = operation.kind === 'rehearse' ? 'sequence' : operation.mode;
-      let prepared: Extract<FlaLibraryResult, { kind: 'ready' }>['prepared'];
+      let prepared: Extract<FlaLibraryResult, { kind: 'ready' }>['prepared'] | undefined;
+      let choices: Extract<FlaLibraryResult, { kind: 'occurrences' | 'pick-occurrence' }> | undefined;
       if (mode === 'snapshot') {
         prepared = { mode, sessionId: actions.snapshot.params.inspectionSessionId,
           confirmedPreviewRequestId: previewId, ...snapshot };
       } else if (mode === 'sequence' && (actions.sequence || actions.sequenceSample)) {
         const chosen = operation.clip ?? actions.sequence?.params.range;
         if (!chosen) throw Error('请先设置选段的起止帧。');
-        const parsed = FlaFrameSequenceRangeSchema.safeParse({ ...chosen, renderTargetId: snapshot.target.renderTargetId });
+        const { startFrameIndex, endFrameIndex } = chosen;
+        const parsed = FlaFrameSequenceRangeSchema.safeParse({ startFrameIndex, endFrameIndex, renderTargetId: snapshot.target.renderTargetId });
         if (!parsed.success || parsed.data.endFrameIndex >= snapshot.target.frameCount) throw Error('请检查选段的起止帧。');
         const range = parsed.data;
         const session = active!;
         const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
-        const reuse = cached && cached.range.renderTargetId === range.renderTargetId &&
+        const subject = operation.clip?.subject;
+        const subjectKey = subject && JSON.stringify(subject);
+        const reuse = cached && session.subjectKey === subjectKey && cached.range.renderTargetId === range.renderTargetId &&
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
-        const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range)).sequenceId);
+        const direct = subject && { range: { startFrameIndex, endFrameIndex,
+          occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName }, guarded: !!guarded };
+        signal.throwIfAborted();
+        if (direct && subject && !reuse) {
+          // A named slot may be empty and reoccupied later. If the edit
+          // no longer overlaps the selected window, inspect the gap too.
+          const bridge = startFrameIndex > subject.windowEnd ? { startFrameIndex: subject.windowEnd, endFrameIndex: startFrameIndex }
+            : endFrameIndex < subject.windowStart ? { startFrameIndex: endFrameIndex, endFrameIndex: subject.windowStart } : undefined;
+          const verified = z.object({ status: z.literal('measured'), occurrence: z.object({ sourceAddress: z.literal(subject.sourceAddress) }) });
+          for (const check of bridge ? [bridge, direct.range] : [direct.range]) {
+            if (check.endFrameIndex - check.startFrameIndex >= 24) throw Error('请在新位置重新选取部件动作。');
+            const result = data(await jobs.symbolFrames(id, previewId, '', 0, 5, { ...direct.range, ...check }, guarded ? grant : () => true));
+            signal.throwIfAborted();
+            if (!verified.safeParse(result.motion).success) throw Error('选段中部件发生变化，请调整起止帧或重新选取动作。');
+          }
+          if (guarded) (await pinHandoff(guarded))();
+          signal.throwIfAborted();
+        }
+        const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range, direct)).sequenceId);
         session.sequenceId = sequenceId;
+        session.subjectKey = subjectKey;
         if (operation.kind === 'rehearse') {
           rehearsal = { previewId, sequenceId, signal };
           const selected = guarded ? undefined : jobs.shelfSelection(id, previewId);
@@ -559,18 +594,47 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const manifest = jobs.sequenceManifest(id, sequenceId);
         if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
         prepared = { mode, manifest };
-      } else if (mode === 'graphic' && actions.graphic) {
-        const started = data(jobs.startParts(id, actions.graphic.params.candidateId, 'graphic-instance'));
-        const partId = z.uuid().parse(started.previewId);
+      } else if (mode === 'definition' && actions.parts && snapshot.target.kind === 'graphic-symbol' && operation.kind === 'prepare') {
+        const { candidateId, frameIndex } = actions.parts.params;
+        const partId = z.uuid().parse(data(jobs.startParts(id, candidateId, 'parts', frameIndex)).previewId);
         const result = await ready(() => jobs.partStatus(id, partId), signal);
-        const native = nativePlan.safeParse(result);
-        if (!native.success) throw Error(result.selectionIssue === 'AMBIGUOUS_OCCURRENCE'
-          ? '场景里有多个相同实例，请改用逐帧动画或静帧。' : '场景首帧没有匹配的可编辑实例，请换一种方式。');
-        prepared = { mode, plan: native.data.nextCommand.params.plan };
+        const definition = nativePlan.safeParse({ nextCommand: result.definitionCommand });
+        if (!definition.success) throw Error('无法取得原始元件，请重新选择。');
+        prepared = { mode, plan: definition.data.nextCommand.params.plan };
+      } else if (mode === 'graphic' && actions.graphic && operation.kind === 'prepare') {
+        const session = active!;
+        const { candidateId, frameIndex } = actions.graphic.params;
+        const { unitId, pick } = operation;
+        if (pick && snapshot.target.kind !== 'scene') throw Error('请在原场景画面选取出场。');
+        if (unitId && session.choices?.previewId !== previewId) throw Error('出场列表已失效，请重新选择。');
+        const partId = unitId ? session.choices!.partId :
+          z.uuid().parse(data(jobs.startParts(id, candidateId, 'graphic-instance', frameIndex, pick)).previewId);
+        const result = await ready(() => jobs.partStatus(id, partId, undefined, false,
+          { thumbnail: unitId ? undefined : pictures.shrink }), signal);
+        if (result.canPickPart && !pick && !unitId && snapshot.target.kind === 'scene') {
+          choices = { kind: 'pick-occurrence', frameIndex: frameIndex ?? 0 };
+        } else if (result.occurrences) {
+          const list = FlaLibraryResultSchema.parse(result.occurrences);
+          if (list.kind !== 'occurrences') throw Error('出场列表已失效，请重新选择。');
+          if (unitId) {
+            if (!list.items.some(item => item.unitId === unitId)) throw Error('找不到所选出场，请重新选择。');
+            const plan = FlaGraphicInstanceCommitRequestSchema.shape.plan.omit({ unitId: true }).parse(result.plan);
+            prepared = { mode, plan: { ...plan, unitId } };
+          } else {
+            session.choices = { previewId, partId };
+            choices = list;
+          }
+        } else {
+          const native = nativePlan.safeParse(result);
+          if (unitId || !native.success) throw Error('当前画面没有匹配的可编辑实例，请换一种方式。');
+          prepared = { mode, plan: native.data.nextCommand.params.plan };
+        }
       } else throw Error('该元件不支持所选方式。');
       if (guarded) (await pinHandoff(guarded))();
       else if (!await jobs.verifyLibrarySource(id)) throw Error('来源已变化，请重新搜索。');
       signal.throwIfAborted();
+      if (choices) return choices;
+      if (!prepared) throw Error('请重新选择出场。');
       if (operation.kind === 'rehearse' && prepared.mode === 'sequence') {
         const sequenceId = prepared.manifest.sequence.requestId;
         const source = jobs.rehearsalSource(id, sequenceId);

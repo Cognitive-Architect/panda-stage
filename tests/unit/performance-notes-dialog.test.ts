@@ -579,6 +579,8 @@ it('changes recommendation intent through the existing query and keeps an unavai
     expect(mode.value).toBe('balanced');
     await act(async () => { mode.value = 'stable'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'stable' }));
+    await act(async () => { mode.value = 'least-adjustment'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'least-adjustment' }));
     expect(host.textContent).toContain('第一集 · 门口 · 演员 · 招牌动作 · 100–300 ms');
     expect(host.textContent).toContain('已核对动作使用 2 次');
     expect(host.textContent).not.toContain('制作成本未测');
@@ -595,6 +597,22 @@ it('changes recommendation intent through the existing query and keeps an unavai
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '解除指定呼应')!.click());
     expect(host.textContent).toContain('招牌动作');
     expect(calls.mock.calls.every(([request]) => ['performance-context', 'query'].includes(request.command.action))).toBe(true);
+    const setPreference = (value: string) => act(async () => {
+      const input = host.querySelector<HTMLSelectElement>('[aria-label="本集复用偏好 · 招牌动作"]')!;
+      input.value = value;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const before = calls.mock.calls.length;
+    await setPreference('skip');
+    expect(host.textContent).not.toContain('招牌动作');
+    expect(calls).toHaveBeenCalledTimes(before);
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '恢复本次略过')!.click());
+    expect(host.textContent).toContain('招牌动作');
+    await setPreference('signature');
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual({
+      name: 'series.continuity', seriesId: 'series', action: 'set-repetition',
+      episodeId: 'e1', reference: ref, preference: 'signature',
+    });
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }

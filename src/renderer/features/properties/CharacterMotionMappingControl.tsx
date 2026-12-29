@@ -1,13 +1,12 @@
 import type { MotionMappingPlacementScope } from '../../../domain/services/CharacterMotionMappingService';
-import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveTimelineFrameTime,
-  describeCharacterMotionSourceWindow, characterActionSourceFrameIndexForTimeMs, frameTimeMs,
-  type CharacterActionEvent,
-  type CharacterActionInstanceAddress,
+  characterActionSourceFrameIndexForTimeMs, frameTimeMs,
   suggestCharacterBoneMotionMapping, suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterBoneMotionMappingRule, type CharacterMotionMappingRule, type Layer,
-  type LayeredCharacterAction, type Shot,
+  type Shot,
 } from '../../../domain';
+import { borrowingGroups, findBorrowableMotions, type BorrowableMotion as Source } from '../../../domain/services/CharacterMotionSources';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -24,8 +23,6 @@ interface CharacterMotionMappingControlProps {
   embedded?: boolean;
 }
 
-type Source = { character: AdaptivePartsCharacter; action: LayeredCharacterAction;
-  occurrence?: CharacterActionInstanceAddress; occurrenceLabel?: string; event?: CharacterActionEvent };
 const sourceKey = ({ character, action, occurrence }: Source) =>
   `${character.id}:${action.id}${occurrence ? `:${occurrence.shotId}:${occurrence.eventId}` : ''}`;
 
@@ -52,7 +49,6 @@ function TargetMappingControl(props: CharacterMotionMappingControlProps & {
   targetKey: string;
 }): React.JSX.Element | null {
   const { embedded = false, taskActive = true, target, instance, targetKey } = props;
-  const targetId = target.id;
   const [sourceId, setSourceId] = useState('');
   const [open, setOpen] = useState(false);
   const [scopeChoice, setScopeChoice] = useState(() =>
@@ -67,31 +63,37 @@ function TargetMappingControl(props: CharacterMotionMappingControlProps & {
     else occurrenceScopes.delete(targetKey);
     setScopeChoice(choice);
   }
-  const sources: Source[] = props.snapshot.project.characters.flatMap((character) => {
-    if (character.mode !== 'adaptive-parts' || character.id === targetId) return [];
-    return (character.actions ?? []).flatMap((action): Source[] => {
-      if (!('kind' in action)) return [];
-      if (!action.instanceScope) return [{ character, action }];
-      return props.snapshot.project.shots.flatMap(shot => shot.timelineEvents.flatMap(event => {
-        if (event.type !== 'character-action' || event.actionId !== action.id ||
-          event.layerId !== action.instanceScope?.layerId) return [];
-        const sourceLayer = shot.layers.find(layer => layer.id === event.layerId);
-        return sourceLayer?.source.kind === 'character' && sourceLayer.source.characterId === character.id
-          ? [{ character, action, event, occurrence: { shotId: shot.id, layerId: sourceLayer.id, eventId: event.id },
-            occurrenceLabel: `${shot.name} · ${sourceLayer.name} @ ${characterActionSourceFrameIndexForTimeMs(event.startMs)}F` }]
-          : [];
-      }));
-    });
-  });
+  const [query, setQuery] = useState('');
+  const { sources, references, fallback } = useMemo(() =>
+    findBorrowableMotions(props.snapshot.project, target, query), [props.snapshot.project, target, query]);
   const source = sources.find(entry => sourceKey(entry) === sourceId);
-  if (!sources.length) return null;
+  if (!sources.length && !query && !references.length) return null;
   const formActive = taskActive && (embedded || open);
   const body = <>
+    <input type="search" aria-label="找动作或素材" placeholder="找动作或素材" value={query}
+      onChange={event => { setQuery(event.target.value); setSourceId(''); }} />
     <label>源角色动作<select value={source ? sourceKey(source) : ''} disabled={props.layer.locked}
       onChange={event => setSourceId(event.target.value)}>
       <option value="">选择动作</option>
-      {sources.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>{entry.character.name} · {entry.action.name}{entry.occurrenceLabel ? `（${entry.occurrenceLabel}）` : ''}</option>)}
+      {borrowingGroups.map(group => {
+        const rows = sources.filter(item => item.group === group);
+        return rows.length ? <optgroup key={group} label={group}>
+          {rows.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>
+            {entry.character.name} · {entry.action.name}{entry.occurrenceLabel ? `（${entry.occurrenceLabel}）` : ''}
+            {entry.matched < entry.channels ? ` · ${entry.matched}/${entry.channels} 轨` : ''}
+          </option>)}
+        </optgroup> : null;
+      })}
     </select></label>
+    {fallback && <p role="status">{fallback}</p>}
+    {!source && references.length > 0 && <details>
+      <summary>其他素材 · {references.length}</summary>
+      {references.slice(0, 20).map(item => <div key={item.id}>
+        {item.name} · {item.scope}
+        {item.kind === 'animation' && ` · F${item.first}–${item.last} · ${item.fps} fps`}
+      </div>)}
+      {references.length > 20 && <span>输入名称缩小范围</span>}
+    </details>}
     {source ? <MappingForm key={sourceKey(source)} {...props} taskActive={formActive} source={source} target={target} scopeChoice={scopeChoice} onScopeChoice={chooseScope} /> : null}
   </>;
   if (embedded) {
@@ -99,7 +101,7 @@ function TargetMappingControl(props: CharacterMotionMappingControlProps & {
   }
   return <details className="animation-key-selection" data-testid="character-motion-mapping"
     onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>跨角色动作</summary>
+    <summary>借用动作</summary>
     {body}
   </details>;
 }
@@ -131,10 +133,11 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
   const placementScope:MotionMappingPlacementScope|undefined=scopeChoice==='source-shot' || !scopeChoice && !needsExplicitScope
     ? {kind:'source-shot'} : pickedScope?{kind:'occurrence',sequenceId:pickedScope.sequence.id,occurrenceId:pickedScope.occurrence.id}:undefined;
   const [sourceFrames, setSourceFrames] = useState<{ first: number; last: number }>();
-  const sourceWindow = describeCharacterMotionSourceWindow(source.action, source.event);
+  const sourceWindow = source.window;
   const firstSourceFrame = characterActionSourceFrameIndexForTimeMs(sourceWindow.range.startMs);
   const lastSourceFrame = characterActionSourceFrameIndexForTimeMs(sourceWindow.range.endMs);
   const [pivotReviewed, setPivotReviewed] = useState(false);
+  const [overlapPolicy, setOverlapPolicy] = useState<'prefer-existing' | 'prefer-new' | 'mix'>('prefer-existing');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<{
@@ -203,7 +206,7 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
     try {
       const mapped = planMappedCharacterMotion(snapshot.project, shot.id, layer.id, timeMs, {
         sourceCharacterId: source.character.id, sourceActionId: source.action.id, rules, boneRules,
-        sourceOccurrence: source.occurrence, placementScope,
+        sourceOccurrence: source.occurrence, placementScope, overlapPolicy,
         ...(sourceFrames ? { sourceRange: { startMs: frameTimeMs(sourceFrames.first), endMs: frameTimeMs(sourceFrames.last) } } : {}),
       });
       activeDraft.current = true;
@@ -231,7 +234,7 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
       selectionStore.getSelectedLayerId() !== layer.id ||
       resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== timeMs
     ) return;
-    editorProjectStore.updateProject(preview.plan.project, '应用跨角色动作');
+    editorProjectStore.updateProject(preview.plan.project, '借用角色动作');
     cancel();
   }
 
@@ -304,11 +307,35 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
             {characterBoneDisplayName(bone, index)}
           </option>)}
         </select></label>
-        {rule.targetBoneId ? <label><input type="checkbox" disabled={layer.locked} checked={rule.mirror}
-          onChange={event => editBoneRule({ ...rule, mirror: event.target.checked })} />镜像方向</label> : null}
+        {rule.targetBoneId && <details>
+          <summary>属性</summary>
+          <label><input type="checkbox" disabled={layer.locked} checked={rule.mirror}
+            onChange={event => editBoneRule({ ...rule, mirror: event.target.checked })} />镜像方向</label>
+          {source.action.boneTracks?.filter(track => track.boneId === rule.sourceBoneId).map(({ property }) =>
+            <label key={property}><input type="checkbox" disabled={layer.locked} checked={rule.properties.includes(property)}
+              onChange={event => editBoneRule({ ...rule, properties: event.target.checked ? [...rule.properties, property]
+                : rule.properties.filter(item => item !== property) })} />{MOTION_PROPERTY_LABELS[property]}</label>)}
+        </details>}
       </div>)}
     </details> : null}
+    {shot.timelineEvents.some(event => event.type === 'character-action' && event.layerId === layer.id && event.endMs > timeMs) &&
+      <label>同属性重叠<select disabled={layer.locked} value={overlapPolicy}
+        onChange={event => { cancel(); setError(''); setOverlapPolicy(event.target.value as typeof overlapPolicy); }}>
+        <option value="prefer-existing">原动作优先</option><option value="prefer-new">借入优先</option>
+        <option value="mix">按原权重混合</option>
+      </select></label>}
     {preview ? <>
+      {preview.plan.overlaps.length > 0 && <details open>
+        <summary>重叠 {preview.plan.overlaps.length} 处</summary>
+        {preview.plan.overlaps.map(row => {
+          const index = target.bones?.findIndex(bone => bone.id === row.targetId) ?? -1;
+          const label = row.kind === 'character-bone' && index >= 0 ? characterBoneDisplayName(target.bones![index]!, index)
+            : target.parts.find(part => part.partId === row.targetId)?.displayName;
+          return <div key={[row.eventId, row.kind, row.targetId, row.property].join(':')}>
+            {label} · {MOTION_PROPERTY_LABELS[row.property]} · {row.startMs}–{row.endMs} ms · {row.name}
+          </div>;
+        })}
+      </details>}
       {preview.plan.sourcePivotRecalibrations.length > 0 && <div className="animation-curve-fields">
         <p>源动作的手调支点未自动迁移，请按目标角色校准后再采纳。</p>
         {preview.plan.sourcePivotRecalibrations.map(row => <div key={row.sourcePartId}>

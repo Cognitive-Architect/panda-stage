@@ -13,7 +13,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
-import type { DesktopSeriesCommand, SeriesRecommendationIntent, SeriesRecommendationEcho, SeriesRecommendationAdjustmentCost, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesRecommendationIntent, SeriesRepetition, SeriesRecommendationEcho, SeriesRecommendationAdjustmentCost, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { CharacterActionEvent } from '../../domain/models';
@@ -30,7 +30,7 @@ type Habit = { key: string; status: string; candidates: Recommendation[];
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
 type FinishProof = import('zod').infer<typeof import('../../shared/desktop-automation-series-api').SeriesFinishedPerformanceSchema>;
 type DisplayApproval = Approval & { finishedEvidence?: FinishProof; finishedEvidenceSource?: string };
-type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost;
+type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean; repetition?: SeriesRepetition; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost;
   usageEvidence?: { scope: 'action-resource'; verifiedCount: number; status: 'recorded-checked' | 'partial' | 'not-recorded' } };
 type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number; intent: string; finishedJobId: string; sceneContextHash?: string; finishedEvidence?: FinishProof; finishedEvidenceHash?: string };
 type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: DisplayApproval; scopedApprovals?: DisplayApproval[]; approvalHistory?: (DisplayApproval & { outcome: string })[]; useStatus?: string };
@@ -507,6 +507,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     (!classifiedHabit || classifiedValid);
   const echoContext = JSON.stringify([projectRoot, projectId, openInstanceId, seriesId, episodeId, shotId]);
   const echo = echoSelection?.context === echoContext ? echoSelection.reference : undefined;
+  const [ignored, setIgnored] = useState<string[]>([]);
+  const ignoreKey = (ref: SeriesRecommendationEcho) => JSON.stringify([echoContext, ref.resourceRecordId, ref.version]);
   const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, receivingHabit, storyTime, shotId, selectionKey, snapshot.dirty, refresh, recommendationMode, echo]);
   const currentRecommendations = records?.contextKey === recommendationContext ? records : undefined;
   const retainedOffset = methodPage?.context === recommendationContext ? methodPage.offset : 0;
@@ -591,6 +593,21 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     setShareScene(false);
     setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
     setRecords(undefined);
+  }
+
+  async function changeRepetition(reference: SeriesRecommendationEcho, preference: SeriesRepetition | 'auto' | 'skip') {
+    if (!seriesId || !episodeId || busy) return;
+    if (preference === 'skip') {
+      setIgnored(previous => [...previous, ignoreKey(reference)]);
+      return;
+    }
+    setBusy(true); setIssue('');
+    try {
+      await send(editorScope, { name: 'series.continuity', seriesId, action: 'set-repetition',
+        episodeId, reference, preference, ...(receivingStyleTag && { recommendationStyle: receivingStyleTag }) });
+      refreshRecords(value => value + 1);
+    } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
   }
 
   async function toggleRecommendation(id: string, excluded: boolean) {
@@ -958,14 +975,17 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           onChange={event => { const mode = event.target.value; if (mode === 'intentional-echo') return;
             setEchoSelection(undefined); setRecommendationMode(mode as typeof recommendationMode); }}>
           <option value="balanced">平衡</option><option value="stable">稳定复用</option><option value="explore">探索</option>
+          <option value="least-adjustment">少改动</option>
           {echo && <option value="intentional-echo">刻意呼应已选片段</option>}
         </select></label>
         {echo && <Button variant="secondary" onClick={() => setEchoSelection(undefined)}>解除指定呼应</Button>}
+        {!echo && currentRecommendations?.recommendations.some(row => row.echoRef && ignored.includes(ignoreKey(row.echoRef))) &&
+          <Button variant="secondary" onClick={() => setIgnored([])}>恢复本次略过</Button>}
         {currentRecommendations?.echoUnavailable && <p>指定的呼应片段已不可核对或不再适用，未替换为其他演法。</p>}
         {currentRecommendations?.recommendationIncomplete && <p>部分来源未能核对，本次仅比较已核对的获准候选。</p>}
       </section>
       {currentRecommendations && <section aria-label="可借演法">
-        {([['可借演法', currentRecommendations.recommendations], ['反例', currentRecommendations.counterexamples],
+        {([['可借演法', currentRecommendations.recommendations.filter(row => echo || !row.echoRef || !ignored.includes(ignoreKey(row.echoRef)))], ['反例', currentRecommendations.counterexamples],
           ['已停荐', currentRecommendations.excludedRecommendations]] as const).map(([title, rows]) =>
           rows.length > 0 && <div key={title}><h3>{title}</h3><ul>{rows.map((row, index) =>
             <li key={`${row.resourceRecordId}:${index}`}>
@@ -991,6 +1011,16 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
                   : <p><small>没有可核对的动作调整记录。</small></p>}
                 <small>已测为正式记录差异，不是人工工时；估计步骤不是时长或费用，实际制作耗时未知。</small>
               </details>}
+              {title === '可借演法' && row.echoRef && !echo && (
+                <select aria-label={'本集复用偏好 · ' + (row.sourceDetails?.actionName ?? row.resourceRecordId)}
+                  value={row.repetition ?? 'auto'} disabled={busy}
+                  onChange={event => row.echoRef && void changeRepetition(row.echoRef,
+                    event.currentTarget.value as SeriesRepetition | 'auto' | 'skip')}>
+                  <option value="auto">随推荐排序</option><option value="signature">招牌</option>
+                  <option value="occasional">偶用</option><option value="avoid-repeat">避免重复</option>
+                  <option value="skip">这次略过</option>
+                </select>
+              )}
               {title === '可借演法' && row.echoRef && !echo && <Button variant="secondary" disabled={busy}
                 onClick={() => row.echoRef && setEchoSelection({ context: echoContext, reference: row.echoRef })}>指定刻意呼应</Button>}
               {title !== '已停荐' || row.excludedInCurrentWork

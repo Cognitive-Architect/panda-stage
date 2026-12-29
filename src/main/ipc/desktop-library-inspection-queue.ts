@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { LibraryInspectionCandidateSchema, LibraryInspectionConsumerIdsSchema, LibrarySurveyRequestSchema, type DesktopAutomationResult, type LibraryInspectionQueueAction } from '../../shared/desktop-automation-api';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import type { ArsenalShelf } from './arsenal-shelf';
-import type { ArsenalHandoffPresentationPins, ArsenalInspectionHandoff, LibraryScanCoverage } from '../../shared/fla-library-api';
+import { ArsenalSceneCueSchema, type ArsenalHandoffPresentationPins, type ArsenalInspectionHandoff, type LibraryScanCoverage } from '../../shared/fla-library-api';
 import { matchesSelectedSourceSync, splitSelectedSourceVersion } from '../services/selected-source-version';
 import { inspectDesktopLibrary, resolveLibrarySource, openLibraryRoot, libraryTargetCode, searchDesktopLibrary, type SymbolSource } from './desktop-automation-library';
 import { stageSymbolMatcher } from '../services/fla-stage-symbols';
@@ -20,7 +20,7 @@ import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordin
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const Item = z.strictObject({
-  id: z.uuid(), candidate: LibraryInspectionCandidateSchema, consumerIds: LibraryInspectionConsumerIdsSchema.optional(),
+  id: z.uuid(), candidate: LibraryInspectionCandidateSchema, cue: ArsenalSceneCueSchema.optional(), consumerIds: LibraryInspectionConsumerIdsSchema.optional(),
   budgetRoot: z.string().min(1).max(32_767).refine(value => path.isAbsolute(value)).optional(), admitted: z.literal(true).optional(),
   state: z.enum(['pending', 'checking', 'completed', 'failed', 'retired']),
   phase: z.enum(['pinning', 'inspection', 'retaining']).optional(),
@@ -721,7 +721,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
             !matchesSelectedSourceSync(lexical, pin.selectedVersion, pin.source) ||
             !matchesSelectedSourceSync(opened, pin.selectedVersion, pin.source))
           return { id: item.id, status: 'unavailable', reason: 'source-unverified' };
-        const selection = { candidate: pin.candidate, frameIndex: item.candidate.frameIndex ?? 0,
+        const selection = { candidate: pin.candidate, frameIndex: item.candidate.frameIndex ?? 0, ...(item.cue && { cue: item.cue }),
           sourceDigest: splitSelectedSourceVersion(pin.selectedVersion).digest };
         if (item.state === 'completed') {
           // A presentation must not turn an unchecked or changed queue row
@@ -872,6 +872,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
           if (action.type === 'submit') {
             const prior = current.batches.find(batch => batch.id === action.batchId);
             if (prior) return isDeepStrictEqual(prior.items.map(item => item.candidate), action.candidates) &&
+                prior.items.every((item, index) => isDeepStrictEqual(item.cue, action.cues?.[index])) &&
                 isDeepStrictEqual(prior.consumerRevision === undefined ? undefined : prior.items.map(item => item.consumerIds), action.consumerIdsByCandidate) &&
                 prior.initialCurrentConsumerId === action.currentConsumerId &&
                 isDeepStrictEqual(prior.budgets?.map(row => [row.canonical, row.initialLimit, path.resolve(row.requestedRoot)]),
@@ -882,6 +883,7 @@ export function createDesktopLibraryInspectionQueue(userData: string, jobs: Jobs
               ...(budgets && { budgets }),
               ...(action.consumerIdsByCandidate && { consumerRevision: 0, removedConsumerIds: [], currentConsumerId: action.currentConsumerId, initialCurrentConsumerId: action.currentConsumerId }),
               items: action.candidates.map((candidate, index) => ({ id: randomUUID(), state: 'pending', candidate,
+                ...(action.cues && { cue: action.cues[index]! }),
                 ...(action.consumerIdsByCandidate && { consumerIds: action.consumerIdsByCandidate[index]! }),
                 ...(prepared && { budgetRoot: prepared.resolved.get(candidate.root) }) })) };
             current.batches.push(batch);

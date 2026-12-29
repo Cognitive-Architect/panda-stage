@@ -312,7 +312,8 @@ it.each(['workbench-and-cli', 'immediate-second-lease', 'queued-still-sharing'] 
         } })).data;
         const candidates = [trial.setId, ...trial.candidates.map((row: { id: string }) => row.id)];
         const rehearsalId = randomUUID(), pixelsId = randomUUID(), geometryId = randomUUID(), stillId = randomUUID();
-        observationIds.push(rehearsalId, pixelsId, geometryId, stillId);
+        const requestedId = randomUUID();
+        observationIds.push(rehearsalId, pixelsId, geometryId, stillId, requestedId);
         const action = { kind: 'observe', setId: trial.setId, shotId: original.id, candidateIds: candidates, expectedRevision: revision,
           jobId: rehearsalId, continuous: { startFrame: 10, endFrame: 11, priorityFrames: [10] }, output: { width, height } };
         expect(await submit(event, { name: 'rehearsal', session, action })).toEqual({ ok: true, data: { admitted: true } });
@@ -327,6 +328,9 @@ it.each(['workbench-and-cli', 'immediate-second-lease', 'queued-still-sharing'] 
           .toMatchObject({ jobId: pixelsId, status: 'running', phase: 'queued', waitingForRenderer: true });
         expect((await run('observe.frames', { ...ordinary, jobId: stillId, samples: { kind: 'times', timesMs: [125] }, output: { width, height } })).data)
           .toMatchObject({ jobId: stillId, status: 'running', phase: 'queued' });
+        expect((await run('observe.frames', { ...ordinary, jobId: requestedId,
+          samples: { kind: 'frames', frameIndexes: [6, 7, 8] }, output: { width, height } })).data)
+          .toMatchObject({ jobId: requestedId, status: 'running', phase: 'queued' });
         const joiners = sharing ? [randomUUID(), randomUUID(), randomUUID()] : [];
         const abandoned = sharing ? [randomUUID(), randomUUID()] : [];
         if (sharing) {
@@ -355,7 +359,7 @@ it.each(['workbench-and-cli', 'immediate-second-lease', 'queued-still-sharing'] 
         await expect(run('observe.frames', { ...ordinary, session: { ...session, instanceId: session.instanceId + 1 }, jobId: randomUUID() }))
           .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
         openGate();
-        await Promise.all([rehearsalId, pixelsId, stillId, ...joiners].map(id => observation.whenSettled(id)));
+        await Promise.all([rehearsalId, pixelsId, stillId, requestedId, ...joiners].map(id => observation.whenSettled(id)));
         const done = (await run('job.status', { jobId: rehearsalId })).data;
         expect(done).toMatchObject({ status: 'completed', completedCandidates: 4, priorityFramesReady: true });
         expect(done).not.toHaveProperty('queued');
@@ -372,16 +376,18 @@ it.each(['workbench-and-cli', 'immediate-second-lease', 'queued-still-sharing'] 
         } else {
           expect((await run('job.status', { jobId: stillId })).data).toMatchObject({ status: 'completed', completedFrames: 1 });
         }
-        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(sharing ? 12 : 11);
+        expect((await run('job.status', { jobId: requestedId })).data).toMatchObject({ status: 'completed', completedFrames: 3 });
+        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(sharing ? 15 : 14);
         const observationTimes = captureTimes.filter(row => row.jobId !== nativeJobId).map(row => row.time);
         // Four explicitly requested key frames first, then one urgent CLI
         // still before the remaining native lanes; old batch resumes intact.
         expect(observationTimes.indexOf(125)).toBe(4);
+        expect(observationTimes.indexOf(250)).toBeLessThan(observationTimes.indexOf(0));
         expect(requestedPriorities.slice(0, 5)).toEqual(['key-frame', 'key-frame', 'key-frame', 'key-frame', 'agent-awaited']);
         const remainingTurns = requestedPriorities.slice(5);
         expect(remainingTurns.filter(priority => priority !== 'agent-awaited'))
           .toEqual(['continuous', 'continuous', 'continuous', 'continuous', 'batch-analysis']);
-        expect(remainingTurns.filter(priority => priority === 'agent-awaited')).toHaveLength(sharing ? 1 : 0);
+        expect(remainingTurns.filter(priority => priority === 'agent-awaited')).toHaveLength(sharing ? 2 : 1);
         if (sharing) {
           // The second urgent landing is served before all continuous work
           // completes, while the long export still receives actual frames.

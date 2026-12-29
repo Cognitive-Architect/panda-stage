@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
 import { usageLabels } from '../../src/renderer/features/assets/ArsenalImpact';
-import { comparisonBox } from '../../src/renderer/features/assets/ArsenalCompare';
+import { comparisonBox, handoffCandidates, handoffObservation } from '../../src/renderer/features/assets/ArsenalCompare';
 import { editCard } from '../../src/renderer/features/assets/ArsenalBatch';
 import { ArsenalAccess } from '../../src/renderer/features/assets/ArsenalAccess';
 import { ArsenalShelf } from '../../src/renderer/features/assets/ArsenalShelf';
@@ -560,7 +560,7 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
   const invoke: Invoke = vi.fn(async op => {
     if (op.kind === 'inspection-handoff') return { kind: 'inspection-handoff' as const, batchId: op.batchId,
       ...(op.coverId && { cover: { cardId: op.coverId, pngBase64: 'AQID' } }), rows: [
-      ...rows.slice(0, 2).map(card => ({ id: crypto.randomUUID(), status: 'retained' as const, card, sourceDigest: digest })),
+      ...rows.slice(0, 2).map(card => ({ id: card.id, status: 'retained' as const, card, sourceDigest: digest })),
       { id: crypto.randomUUID(), status: 'failed' as const, reason: 'inspection-failed' as const, candidate: gap, frameIndex: 2, sourceDigest: digest },
       { id: crypto.randomUUID(), status: 'unavailable' as const, reason: 'restricted-or-outside' as const },
     ] };
@@ -588,7 +588,7 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
     await act(async () => button('核对该候选帧').click());
     expect(onGap).toHaveBeenCalledWith(gap, 2, digest);
     await act(async () => view.querySelector<HTMLButtonElement>('[aria-label="选集 甲 第 1 帧"]')!.click());
-    expect(onPick).toHaveBeenCalledWith(rows[0], expect.any(Function), digest);
+    expect(onPick).toHaveBeenCalledWith(rows[0], expect.any(Function), digest, expect.objectContaining({ verify: expect.any(Function) }));
     expect(await onPick.mock.calls[0]![1]()).toEqual(rows[0]!.candidate);
     expect(invoke).toHaveBeenCalledWith({ kind: 'inspection-handoff', batchId, coverId: rows[0]!.id });
     await act(async () => button('返回原选集').click());
@@ -597,6 +597,21 @@ it('opens the exact assistant handoff in the existing comparison, jumps to pinne
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'list', group: 'active', offset: 0, query: '原筛选' } });
     expect((invoke as ReturnType<typeof vi.fn>).mock.calls.some(([op]) => op.kind === 'shelf' && ['edit', 'batch', 'keep'].includes(op.action.type))).toBe(false);
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('ranks a scene chain before endorsements and actual alternatives while keeping its interval and missing beats searchable', () => {
+  const card: ArsenalCard = { id: crypto.randomUUID(), source: 'agent', frameIndex: 4, frameCount: 24,
+    decision: 'keep', approved: false, favorite: false, tags: [], note: '',
+    candidate: { code: '00000000', libraryItemName: '托碗', sourceVersion: 'v1', relativePath: '酒楼.fla' } };
+  const receipt = { id: crypto.randomUUID(), status: 'retained' as const, card, cue: { role: '掌柜', beat: '端出',
+    tier: 'chain' as const, range: { startFrameIndex: 4, endFrameIndex: 17 }, gaps: ['缺右手'], sounds: ['落桌'] } };
+  const chain = { ...card, receipt }, locked = { ...card, decision: 'locked' as const };
+  const alt = { ...card, receipt: { ...receipt, cue: { ...receipt.cue, tier: 'alternate' as const, sounds: [], gaps: [] } } };
+  expect(handoffCandidates([alt, locked, chain], 'all', '')).toEqual([chain, locked, alt]);
+  expect(handoffCandidates([alt, chain], 'action', '右手')).toEqual([chain]);
+  expect(handoffCandidates([alt, chain], 'sound', '')).toEqual([chain, alt]);
+  expect(handoffObservation(chain, 'sound')).toBe('落桌');
+  expect(handoffObservation(chain, 'all')).toBe('推荐连演 · 掌柜 · 端出 · 第 5–18 帧');
 });
 
 it('changes the purpose and bounded handoff groups with fresh source checks, preserving real gaps', async () => {
@@ -649,12 +664,13 @@ it('changes the purpose and bounded handoff groups with fresh source checks, pre
   const button = (label: string) => [...view().querySelectorAll('button')].find(node => node.textContent === label)!;
   try {
     await act(async () => root.render(createElement(ArsenalShelf, {
-      invoke, query: '', onPick, onGap, isSelected: () => false, locked: false, revision: 0,
+      invoke, query: '', onPick, onGap, isSelected: () => false, locked: false, revision: 0, draggable: true,
     })));
     const field = el.querySelector<HTMLInputElement>('[aria-label="助手精查批次 ID"]')!;
     field.value = batchId;
     await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(titles()).toHaveLength(4);
+    expect(view().querySelector<HTMLButtonElement>('.arsenal-shelf-item')?.getAttribute('draggable')).toBe('true');
     const calls = () => (invoke as ReturnType<typeof vi.fn>).mock.calls.flatMap(([op]) => op.kind === 'inspection-handoff' ? [op] : []);
     const covers = calls().filter(op => op.coverId).length;
     await select('观察目的', 'actor');
@@ -679,7 +695,7 @@ it('changes the purpose and bounded handoff groups with fresh source checks, pre
     expect(titles()).toEqual(['选集 可编辑侧面 第 3 帧']);
     expect(observed()).toEqual(['标签：侧面 · 朝向未核实']);
     await act(async () => view().querySelector<HTMLButtonElement>('.arsenal-shelf-item')!.click());
-    expect(onPick).toHaveBeenCalledWith(cards[2], expect.any(Function), digests[2]);
+    expect(onPick).toHaveBeenCalledWith(cards[2], expect.any(Function), digests[2], expect.objectContaining({ id: batchRows[2] }));
     await act(async () => button('核对该候选帧').click());
     expect(onGap).toHaveBeenCalledWith(failed.candidate, 1, failed.sourceDigest);
     await select('观察目的', 'trial');
@@ -688,6 +704,7 @@ it('changes the purpose and bounded handoff groups with fresh source checks, pre
     expect(view().textContent).toContain('接物 · 当时查找范围未发现');
     expect(view().textContent).toContain('放回 · 未知');
     expect(view().textContent).toContain('失败画格');
+    const picked = onPick.mock.calls.at(-1)![3];
     revoked = true;
     await select('每组候选数量', '4');
     expect(titles()).toHaveLength(0);
@@ -699,6 +716,7 @@ it('changes the purpose and bounded handoff groups with fresh source checks, pre
     expect(calls().filter(op => op.presentationPins)).toHaveLength(9);
     await act(async () => button('重新核对批次').click());
     expect(calls().filter(op => !op.coverId && !op.presentationPins)).toHaveLength(2);
+    await act(async () => { await expect(picked.verify()).rejects.toThrow(/许可/u); });
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
@@ -986,6 +1004,47 @@ it('B05 selects complete dossier chains across inventory pages and never restore
     await press('恢复所选 1 组档案');
     expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, libraryToken, mode: 'restore', apply: true, knowledgeDossierIds: [rows[48]!.id] }));
     expect(onRestore).toHaveBeenCalledOnce();
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
+it('offers a correction only on the live one-field preview and leaves the local choice untouched by default', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID(), id = 'a'.repeat(64), priorId = crypto.randomUUID();
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    return { status: 'shelf-transfer', plan, label: '传入.arsenal', report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0, filters: 0,
+      detached: 0, damaged: 0, bytes: 10, next: null, issues: [], samples: [],
+      knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: 2,
+        added: 0, existing: 0, pending: 0, conflicts: 2, damaged: 0 },
+      knowledgeDossiers: { total: 1, samples: [{ id, sourceDigest: 'b'.repeat(64), relativePath: '方块.png', category: 'prop', field: 'usage', records: 2,
+        ...(request.knowledgeDossierIds && { comparison: { priorId, local: '终点', incoming: ['定位块', '起点'] } }) }] },
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const button = (name: string) => [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name);
+  const press = async (name: string) => act(async () => button(name)!.click());
+  const check = () => act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+  const choose = '采用来件并保留历史';
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn() })));
+    for (const label of ['附带辅助知识', '仅辅助知识'])
+      await act(async () => el.querySelector<HTMLInputElement>('[aria-label=' + label + ']')!.click());
+    await press('恢复选集');
+    await press('只恢复选中的用途档案');
+    await check();
+    await press('预览所选 1 组档案');
+    expect(el.textContent).toContain('本机 · 终点');
+    expect(el.textContent).toContain('来件 · 定位块 → 起点');
+    expect(button('保留本机')).toBeDefined();
+    expect(api.mock.calls.some(([req]) => 'apply' in req && req.apply)).toBe(false);
+    await check();
+    expect(button(choose)).toBeUndefined();
+    await check();
+    await press(choose);
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, mode: 'restore', apply: true,
+      knowledgeDossierIds: [id], adoptDossier: priorId }));
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 

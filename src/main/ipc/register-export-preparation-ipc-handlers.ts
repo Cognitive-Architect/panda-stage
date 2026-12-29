@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { ProjectSchema } from '../../domain/models/project';
 import { actorOutput, actorSegment, projectActorDelivery } from '../../shared/actor-delivery';
 import type { BrowserWindow } from 'electron';
 import type { ReviewTarget } from '../../shared/export-review';
@@ -218,8 +219,11 @@ export function registerExportPreparationIpcHandlers(
         exportPreparationInvoke.prepare.channel,
       );
       const request = exportPreparationInvoke.prepare.request.parse(rawRequest);
+      // The wire envelope deliberately keeps project opaque. Reject bad projects
+      // before the service can consume the user's one-shot destination selection.
+      const project = ProjectSchema.parse(request.project);
       return exportPreparationInvoke.prepare.response.parse(
-        await dependencies.service.prepare(request),
+        await dependencies.service.prepare({ ...request, project }),
       );
     },
   );

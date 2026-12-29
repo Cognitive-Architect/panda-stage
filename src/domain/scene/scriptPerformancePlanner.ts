@@ -190,6 +190,8 @@ export interface PlannedPerformanceRow {
   readonly action: ParsedPerformanceDirective['action'];
   readonly actionLabel: string;
   readonly property: string | null;
+  /** Requested cue even if the performance could not be placed. */
+  readonly requestedAtMs?: number;
   readonly startMs: number | null;
   readonly endMs: number | null;
   readonly requiredShotDurationMs: number | null;
@@ -1045,6 +1047,7 @@ function planScriptPerformanceStyle(
       continue;
     }
 
+    const requestedAnchor = directive.shotTimeMs ?? (directive.anchor === 'end' ? targetDialogue?.endMs : targetDialogue?.startMs);
     const pushIssue = (
       issueCode: PlannedPerformanceIssueCode,
       issueMessage: string,
@@ -1069,6 +1072,7 @@ function planScriptPerformanceStyle(
         startMs: null,
         endMs: null,
         requiredShotDurationMs: null,
+        ...(requestedAnchor == null ? {} : { requestedAtMs: requestedAnchor + directive.offsetMs }),
         status: 'issue',
         eventIds: [],
         issueCode,

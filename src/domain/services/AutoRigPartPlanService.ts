@@ -23,12 +23,11 @@ import {
   semanticSlotLabel,
   type CharacterSemanticSlot,
 } from '../character-semantic-slots';
-import { characterPartSourceBounds } from '../geometry/characterPartLayout';
+import { measuredPartSourceBounds } from '../geometry/characterPartLayout';
 import {
   AdaptivePartsCharacterSchema,
   CHARACTER_BONE_MAX_COUNT,
   CharacterBoneSchema,
-  resolveCharacterPartVisualSource,
   type AdaptivePartsCharacter,
   type Character,
   type CharacterBitmapSkin,
@@ -158,13 +157,8 @@ function measurePartCharacterBounds(
   character: AdaptivePartsCharacter,
   part: CharacterPart,
 ): AutoRigRect | null {
-  const raster = characterPartSourceBounds(part, project.animations, project.assets);
-  if (!raster) return null;
-  const evidence = part.source.kind === 'source-instance' ? part.source.semanticBounds : undefined;
-  const visual = resolveCharacterPartVisualSource(part);
-  const image = visual.kind === 'image' ? project.assets.find(row => row.id === visual.assetId) : undefined;
-  const sourceBounds = evidence && image?.sha256 === evidence.imageSha256 && evidence.x >= raster.x && evidence.y >= raster.y &&
-    evidence.x + evidence.width <= raster.x + raster.width && evidence.y + evidence.height <= raster.y + raster.height ? evidence : raster;
+  const sourceBounds = measuredPartSourceBounds(project, part);
+  if (!sourceBounds) return null;
   const matrix = multiplyAffineMatrices(character.sourceRootTransform, part.restTransform);
   const corners: AutoRigPoint[] = [
     applyAffine(matrix, { x: sourceBounds.x, y: sourceBounds.y }),

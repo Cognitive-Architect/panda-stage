@@ -127,6 +127,7 @@ function makeRichGraphicProject(nodes: FlaGraphicStructureNode[], includeFrameCr
       renderTargetId: 'fla-render-target-12345678',
       targetKind: 'graphic-symbol',
       targetName: 'HeroRig',
+      sourceLibraryItemName: 'Lib/HeroRig',
       startFrameIndex: 0,
       endFrameIndex: 0,
       sourceFps: 24,
@@ -681,11 +682,12 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     const openedCharacters: string[] = [];
     const onClose = vi.fn();
 
-    await act(async () => {
+    let inspectionResult = attempt.operation.response;
+    const showPicker = async () => act(async () => {
       root.render(
         createElement(FlaCharacterImportFlow, {
           snapshot: editorProjectStore.getSnapshot(),
-          attempt,
+          attempt: { ...attempt, operation: { ...attempt.operation, response: inspectionResult } },
           onCreateCharacter: vi.fn(),
           onCreateCharacterFromGraphic: (input) =>
             createAdaptiveCharacterFromFlaGraphic({
@@ -705,6 +707,7 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
+    await showPicker();
     if (deferred) {
       const options = document.querySelectorAll<HTMLButtonElement>('[data-candidate-mode="graphic"]');
       expect(options).toHaveLength(2);
@@ -734,6 +737,55 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     expect(createdChar.parts).toHaveLength(partCount);
     expect(createdChar.parts.every((p) => p.visualSource?.kind === 'fla-graphic')).toBe(true);
     expect(IDS.shot).toBeDefined();
+
+    // Re-opening an unchanged symbol should offer the edited actor, even after a rename.
+    await act(async () => root.render(null));
+    const saved = editorProjectStore.getSnapshot()!.project;
+    const edited = {
+      ...createdChar, name: '修过的角色',
+      parts: createdChar.parts.map((part, index) => index ? part : {
+        ...part, staticAdjustment: { offsetX: 6, offsetY: 0, scale: 1, rotationDeg: 0 },
+      }),
+    };
+    const keep = saved.characters.filter(c => c.id !== createdChar.id);
+    const reopen = async (actors: AdaptivePartsCharacter[]) => {
+      const originalVoice = saved.voiceProfiles.find(profile => profile.id === edited.defaultVoiceProfileId)!;
+      const extraVoices = actors.slice(1).map(actor => ({
+        ...originalVoice, id: actor.defaultVoiceProfileId, characterId: actor.id,
+      }));
+      editorProjectStore.open('D:\\Temp\\FlowProject', {
+        ...saved, characters: [...keep, ...actors], voiceProfiles: [...saved.voiceProfiles, ...extraVoices],
+      });
+      await showPicker();
+      if (deferred) await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-candidate-mode="graphic"]')[1]!.click());
+    };
+    await reopen([edited]);
+    const choice = () => document.querySelector<HTMLSelectElement>('select[aria-label="已导入角色"]');
+    const action = () => document.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]')!;
+    expect(choice()?.value).toBe(edited.id);
+    expect(choice()?.textContent).toContain(edited.name);
+    expect(action().textContent).toContain('装到新出场');
+    await act(async () => {
+      choice()!.value = '';
+      choice()!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(action().textContent).toContain('创建角色');
+    expect(commitGraphicInstance).toHaveBeenCalledTimes(1);
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual([...keep, edited]);
+
+    if (!deferred) return;
+    await act(async () => root.render(null));
+    await reopen([edited, { ...edited, id: crypto.randomUUID(), defaultVoiceProfileId: crypto.randomUUID(), name: '另一个版本' }]);
+    expect(choice()?.value).toBe('');
+    expect(choice()?.options.length).toBe(3);
+    await act(async () => root.render(null));
+    inspectionResult = Promise.resolve({
+      ...inspectionResponse,
+      ir: { ...inspectionResponse.ir, source: { ...inspectionResponse.ir.source, sha256: SHA_B } },
+    });
+    await reopen([edited]);
+    expect(choice()).toBeNull();
+    expect(action().textContent).toContain('创建角色');
   });
 
   it('keeps legacy PNG character import path working when no Graphic instances exist (#1203 V1-A non-regression)', async () => {

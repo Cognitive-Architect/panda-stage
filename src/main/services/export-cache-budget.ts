@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readdir, rename, statfs, unlink } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import {
   exportCacheLimits, ExportCachePolicySchema, type ExportCacheAction, type ExportCachePolicy,
@@ -12,6 +13,9 @@ import { MAX_EXPORT_SEGMENT_COUNT } from '../../shared/export-production-check';
  * that fall between regular boundaries. Only derived files use these slots. */
 export const MAX_EXPORT_SEGMENTS = MAX_EXPORT_SEGMENT_COUNT;
 export const SEGMENT_CACHE_BYTES = 2 * 1024 * 1024;
+
+// Each reader may hold one complete GOP through digest and decoder checks.
+export const segmentReadBatchSize = () => Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
 
 const MiB = 1024 * 1024;
 const reserve = 256 * MiB;

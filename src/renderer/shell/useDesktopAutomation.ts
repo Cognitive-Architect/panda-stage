@@ -9,6 +9,7 @@ import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runRegionOcclusionSource } from './regionOcclusionSource';
+import { readArtworkGrips } from './artworkGripSource';
 import { runDesktopGraphicPalette } from './graphicPaletteSource';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
 import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
@@ -23,6 +24,7 @@ import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativ
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
 import type { DesktopAutomationAvailabilityContext, DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { executeRecordingCommand } from './desktopEventSound';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
@@ -141,6 +143,11 @@ export function useDesktopAutomation(state: EditorState): void {
                 return { ok: false as const, code: 'COMMAND_FAILED' as const, message: error instanceof Error ? error.message : '原件核对失败。' };
               }
             })()
+          : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'artwork-return-impact'
+          ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, latest.current.previewDraft), window.pandaStage.assets)
+          : !expired && (request.command.name === 'audio.mix.preview' || request.command.name === 'audio.mix.apply' ||
+            request.command.name === 'audio.marker.remove' || request.command.name === 'audio.search' || request.command.name === 'audio.event.preview' || request.command.name === 'audio.event.apply')
+          ? executeRecordingCommand(request,request.command,latest.current.previewDraft,canCommit)
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'dialogue.recording-review.decide'
@@ -198,7 +205,7 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply' || name === 'script.compare')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
-            : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
+            : genesisScript && (name === 'visual.plan' || name === 'visual.apply' || name === 'visual.supplement')
               ? executeGenesisVisualCommand(request, genesisScript, canCommit)
             : (name === 'arrangement.apply' || name === 'arrangement.plan')
               ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft)

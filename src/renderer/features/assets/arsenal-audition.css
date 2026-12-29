@@ -1,0 +1,32 @@
+.arsenal-audition {
+  width: min(94vw, 1120px);
+  max-height: 94vh;
+  padding: var(--ui-space-4);
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-overlay);
+  border: 1px solid var(--ui-color-border);
+  border-radius: 10px;
+  overflow: auto;
+}
+.arsenal-audition::backdrop { background: rgb(0 0 0 / 65%); }
+.arsenal-audition-tools { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); align-items: center; margin-block: var(--ui-space-2); }
+.arsenal-audition-tools > strong { margin-right: auto; }
+.arsenal-audition-tools input[type="number"] { width: 6em; }
+.arsenal-audition-tools input[type="range"] { flex: 1; min-width: 7em; }
+.arsenal-audition-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.arsenal-audition-pair > section > strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arsenal-audition-stage { position: relative; aspect-ratio: 1.5; overflow: hidden; background: #353941; }
+.arsenal-audition-stage::before { content: ""; position: absolute; top: 86%; width: 100%; border-bottom: 1px solid #bbc4ce; }
+.arsenal-audition-stage > img { position: absolute; max-width: none; max-height: none; pointer-events: none; }
+.arsenal-audition-stage > output:not(:empty) { position: absolute; top: 4px; left: 4px; padding: 2px 6px; color: white; background: #161820db; }
+.arsenal-audition-stage > output { pointer-events: none; }
+.arsenal-focus-pick { position: absolute; cursor: crosshair; touch-action: none; }
+.arsenal-focus-pick i { position: absolute; outline: 2px solid #ffe173; pointer-events: none; }
+.arsenal-focus-pick i[data-role="1"] { outline-color: #7bdfef; }
+.arsenal-focus-pick i[data-lost="true"] { outline: 2px dashed #ff998a; }
+.arsenal-audition-pair section[data-focusing="true"] { display: grid; grid-template-columns: 116px minmax(0, 1fr); }
+.arsenal-audition-pair section[data-focusing="true"] > :is(strong, .arsenal-audition-stage) { grid-column: 1 / -1; width: 100%; }
+.arsenal-focus-zoom { grid-row: 3 / span 2; position: relative; width: 108px; height: 108px; margin-top: 4px; overflow: hidden; background: #353941; }
+.arsenal-focus-zoom output { position: absolute; left: 3px; bottom: 3px; color: white; background: #161820db; padding: 0 4px; }
+.arsenal-focus-zoom > img { position: absolute; max-width: none; max-height: none; }
+.arsenal-focus-difference { display: inline-flex; align-items: center; gap: var(--ui-space-1); }
