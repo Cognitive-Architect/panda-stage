@@ -3158,8 +3158,10 @@ export function CanvasStage({
         } : undefined}
         resolveTrialDestination={point => {
           if (!snapshot || !shot || playbackActive || assemblingArm || cameraTool || pickingParent) return null;
-          if (!displayCamera) {
-            const hit = konvaStageRef.current?.getIntersection(point) ?? null;
+          // Konva already projects character parts through the active
+          // camera. Their IDs and hit bounds remain in the displayed shot.
+          if (konvaStageRef.current) {
+            const hit = konvaStageRef.current.getIntersection(point);
             const layerNode = hit?.findAncestor('.selectable-canvas-layer', true);
             const partId = characterInstancePartIdForHit(hit);
             const layer = shot.layers.find(row => layerNode?.id() === `canvas-layer-${row.id}`);
@@ -3168,7 +3170,7 @@ export function CanvasStage({
               point: { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
               fit: { width: bounds.width, height: bounds.height },
             } : undefined;
-            if (box && layer && shot.backgroundLayerId !== layer.id && (layer.source.kind === 'asset' || layer.source.kind === 'animation')) {
+            if (!displayCamera && box && layer && shot.backgroundLayerId !== layer.id && (layer.source.kind === 'asset' || layer.source.kind === 'animation')) {
               if (layer.locked || activeCharacterInstanceScope) return null;
               return { kind: 'canvas', point: box.point, prop: { layerId: layer.id, label: layer.name, fit: box.fit } };
             }

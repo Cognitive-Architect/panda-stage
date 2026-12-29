@@ -498,7 +498,10 @@ export function SelectableLayer({
     visual?.kind === 'composite-character' ||
     visual?.kind === 'adaptive-parts-character' ||
     visual?.kind === 'composition';
-  const compositeNodeSelection = visual?.kind === 'composite-character' && Boolean(characterView);
+  // Adaptive FLA parts can share a pose-sized transparent canvas. Use
+  // the same visible hit areas as composite face/body layers.
+  const compositeNodeSelection = (visual?.kind === 'composite-character' ||
+    visual?.kind === 'adaptive-parts-character') && Boolean(characterView);
   const animationVisual = visual?.parts.some(
     (part) => part.source.kind === 'animation-frame',
   ) ?? false;

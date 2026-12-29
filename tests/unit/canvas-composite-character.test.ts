@@ -2,6 +2,8 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Group, Image as KonvaImage, Rect } from 'react-konva';
 import {
+  CharacterService,
+  LayerService,
   evaluateShotAtTime,
   buildEditorStageRenderModel,
   projectShotMouth,
@@ -14,6 +16,7 @@ import { SelectableLayer } from '../../src/renderer/features/canvas/SelectableLa
 import { characterNodeForVisualPart, resolveCharacterView } from '../../src/renderer/features/characters/characterView';
 import * as alphaBounds from '../../src/renderer/features/characters/measureImageVisibleBounds';
 import * as graphicRaster from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
+import { adaptivePartsFixture, adaptivePartsSourceRootTransform } from '../helpers/adaptivePartsFixtures';
 import { faceSource, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { canvasImageResourceKey } from '../../src/renderer/features/canvas/canvasImageResources';
 import { buildEditorTemporalCanvasModel } from '../../src/renderer/features/canvas/editorTemporalCanvasModel';
@@ -365,6 +368,35 @@ function selectableComposite(
 
 describe('BFM-S04 composite Character Editor Canvas', () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it('keeps a shared pose canvas from routing a leg drop to the topmost adaptive head', () => {
+    const [foot, head] = adaptivePartsFixture(IDS.assetChar);
+    const actor = new CharacterService().createAdaptiveParts(buildProject(), {
+      name: '端碗', sourceRootTransform: adaptivePartsSourceRootTransform(),
+      parts: [foot!, { ...head!, assetId: IDS.assetChar2, restTransform: foot!.restTransform }],
+    });
+    const { project, layer } = new LayerService().createFromAdaptiveCharacter(actor, IDS.shot,
+      actor.characters.at(-1)!.id, { x: 960, y: 540 });
+    const shot = project.shots[0]!;
+    const model = buildEditorStageRenderModel(project, shot, evaluateShotAtTime(shot, 0, project))
+      .layers.find(row => row.layer.id === layer.id)!;
+    const images = imageMap([IDS.assetChar, IDS.assetChar2]);
+    vi.spyOn(alphaBounds, 'measureImageVisibleBounds').mockImplementation(image => ({
+      x: 0.25, width: 0.5, y: image === images.get(IDS.assetChar) ? 0.75 : 0, height: 0.25,
+    }));
+    const element = SelectableLayer({
+      images, layer, nodeRef: { current: null }, render: model.render, selected: true, visual: model.visual,
+      characterView: resolveCharacterView(project, layer, model.visual), onSelect: vi.fn(),
+      onCommitPosition: vi.fn(), onCommitTransform: vi.fn(), onError: vi.fn(),
+    });
+    type Hit = { characterInstancePartId?: string; offsetY: number; height: number };
+    const hits = childElements((element.props as { children: React.ReactNode }).children)
+      .map(child => child.props as Hit).filter(hit => hit.characterInstancePartId);
+    expect(hits).toMatchObject([
+      { characterInstancePartId: foot!.partId, offsetY: -480, height: 160 },
+      { characterInstancePartId: head!.partId, offsetY: 0, height: 160 },
+    ]);
+  });
 
   it('routes Body, Head and Face hits to stable nodes and highlights just the selected node', () => {
     vi.spyOn(alphaBounds, 'measureImageVisibleBounds').mockReturnValue({ x: 0, y: 0, width: 1, height: 1 });
