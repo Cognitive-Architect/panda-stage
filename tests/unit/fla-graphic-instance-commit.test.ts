@@ -536,6 +536,15 @@ describe('FLA Graphic instance commit', () => {
     await h.projectService.save(h.projectRoot, placed.project, 2);
     const before = h.current.project;
     const replacement = { layerId: placed.layer.id, partId: part.partId, autoKey: false };
+    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({
+      ok: true, batch: { ...frameBatch(), requiresFullFrame: true },
+    });
+    const withheld = await h.service.commit({ ...commitRequest(h, 2), partReplacement: replacement });
+    expect(withheld).toMatchObject({ ok: false, error: {
+      code: 'UNSUPPORTED_SOURCE', message: expect.stringMatching(/换件.*分层.*保留/),
+    } });
+    expect(h.current.project).toEqual(before);
+    expect(h.current.revision).toBe(2);
     const batch = { ...frameBatch(), structure: sampleStructure() };
     h.batchStructure.current = batch.structure;
     vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({
@@ -932,8 +941,13 @@ describe('FLA Graphic structured Definition (E1)', () => {
       }),
       requiresFullFrame: true,
     };
-    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({ ok: true, batch });
-    const second = await h.service.commit(commitRequest(h, 1, SECOND_UNIT_ID));
+    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch)
+      .mockResolvedValueOnce({ ok: true, batch }).mockResolvedValueOnce({ ok: true, batch });
+    const prompted = await h.service.commit(commitRequest(h, 1, SECOND_UNIT_ID));
+    expect(prompted).toMatchObject({ ok: false, error: { code: 'FULL_FRAME_REQUIRED' } });
+    expect(h.current.revision).toBe(1);
+    expect(h.current.project).toEqual(first.project);
+    const second = await h.service.commit({ ...commitRequest(h, 1, SECOND_UNIT_ID), acceptFullFrame: true });
     if (!second.ok) throw new Error(second.error.message);
 
     expect(second.animationId).not.toBe(first.animationId);

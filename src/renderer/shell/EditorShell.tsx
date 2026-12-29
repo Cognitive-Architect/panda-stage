@@ -163,7 +163,7 @@ import type { ProductPreviewMediaSource } from './ProductPreviewOverlay';
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import type { ProjectHandoffRecovery } from './ProjectHandoffDialog';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
-import { Button } from '../ui';
+import { Button, useConfirmDialog } from '../ui';
 import { bindBrowserWorkbenchReturnAddresses, captureRecoveryEditingContext, latestBrowserRecoveryReturnAddress, restoreRecoveryEditingContext } from './workbenchTaskContext';
 import { RightInspector, focusLayerParentBinding } from './RightInspector';
 import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
@@ -1074,6 +1074,10 @@ export function EditorShell(): React.JSX.Element {
     },
     [session],
   );
+  const { requestConfirm: askGraphic, confirmDialog: graphicFallbackDialog } = useConfirmDialog();
+  const confirmFullFrame = useCallback((description: string) => askGraphic({
+    title: '按整帧采用？', description, confirmLabel: '采用整帧画面', cancelLabel: '返回预览', danger: true,
+  }), [askGraphic]);
   const importFlaGraphicInstance = useCallback<ImportFlaGraphicInstance>(
     async (preview, unitId) => {
       session.assertNoControllerTransition();
@@ -1084,7 +1088,9 @@ export function EditorShell(): React.JSX.Element {
       if (!snapshot || openInstanceId === null) {
         throw new Error('请先打开项目。');
       }
+      const navigationGeneration = shotStore.getNavigationGeneration();
       const response = await commitFlaGraphicInstanceWithLease({
+        confirmFullFrame,
         store: editorProjectStore,
         snapshot,
         openInstanceId,
@@ -1099,6 +1105,7 @@ export function EditorShell(): React.JSX.Element {
           const sync = await session.syncAutosave(currentSnapshot);
           if (sync && !sync.ok) throw new Error(sync.error.message);
           session.assertNoControllerTransition();
+          if (shotStore.getNavigationGeneration() !== navigationGeneration) throw Error('镜头已切换，请重新选择。');
         },
         commitGraphicInstance: (request) => window.pandaStage.fla.commitGraphicInstance(request),
       });
@@ -1107,7 +1114,7 @@ export function EditorShell(): React.JSX.Element {
       }
       return response.projectChanged ? 'imported' : 'duplicate';
     },
-    [session],
+    [session, confirmFullFrame],
   );
   const queryFlaCreateStatus = useCallback<QueryFlaCharacterCreateStatus>(
     (operationId, preview, baseSnapshot, openInstanceId) =>
@@ -4481,7 +4488,7 @@ export function EditorShell(): React.JSX.Element {
                               const synced = await session.syncAutosave(current);
                               if (synced && !synced.ok) throw Error(synced.error.message);
                               session.assertNoControllerTransition();
-                            }, placement, destination)}
+                            }, placement, destination, confirmFullFrame)}
                             onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
                             flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
                             onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}
@@ -4699,6 +4706,7 @@ export function EditorShell(): React.JSX.Element {
               resourceCommands.current?.openAssetLibrary?.();
             }}
           /> : null}
+          {graphicFallbackDialog}
           {closeConfirmOpen ? (
             <CloseConfirmDialog
               busy={busy}

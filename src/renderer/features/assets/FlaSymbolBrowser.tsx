@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from 're
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
 import { FlaOccurrenceDialog, type GraphicChoices } from './FlaOccurrenceDialog';
+import { FlaGraphicImportError } from '../fla-import/fla-graphic-instance-import';
 import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect, LibraryScanCoverage } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -206,6 +207,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   };
   const failed = (e: unknown, id: number) => {
     if (generation.current !== id) return;
+    if (e instanceof FlaGraphicImportError && e.code === 'FULL_FRAME_CANCELLED') return;
     const message = e instanceof Error ? e.message : '未能读取元件。';
     if (message.includes('SOURCE_CHANGED_OR_RESTRICTED') || message.includes('助手候选、源段或许可已变化')) {
       setPreview(undefined); setSelected(undefined); setBoardPick(undefined); setClip(undefined);

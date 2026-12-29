@@ -1272,8 +1272,9 @@ export interface FlaGraphicDefinitionFrameBatch {
     };
   }[];
   readonly groupEditPreview?: FlaGraphicGroupEditPreview;
-  /** Static text requires finalized frames instead of the authored object tree. */
+  /** Local isolation failed; a new occurrence would lose its editable tree. */
   readonly requiresFullFrame?: true;
+  readonly failedIsolationFrameIndex?: number;
   /** Source-backed authored object tree captured before SVG baking (E1). */
   readonly structure?: FlaGraphicStructure;
   /** Decoded bitmap media items referenced by the structure, ready for project commit/reuse. */
@@ -2096,6 +2097,7 @@ export class FlaPartPreviewService {
     let totalBytes = 0;
     let expandedBytes = 0;
     let requiresFullFrame = false;
+    let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
       if (!execution.shouldContinue()) {
@@ -2335,6 +2337,7 @@ export class FlaPartPreviewService {
               // Preserve the usable prefix of ordinary artwork. Later
               // frames still have their own complete source images.
               partialIsolationFailed = anyFrameHasPartialFidelityFeatures || hasFilteredLayer;
+              if (partialIsolationFailed) failedIsolationFrameIndex = ordinal;
               break;
             }
             if (resolvedFrame.displayList.layers.some((layer) => Boolean(layer.frameFilter))) {
@@ -2588,6 +2591,7 @@ export class FlaPartPreviewService {
               capturedFrame.staticTextBlocks,
             );
           }
+          if (partialIsolationFailed) failedIsolationFrameIndex = capturedFrame.ordinal;
         }
 
         if (!partialIsolationFailed) {
@@ -2774,6 +2778,7 @@ export class FlaPartPreviewService {
         }
       } else if (anyFrameHasPartialFidelityFeatures) {
         requiresFullFrame = true;
+        failedIsolationFrameIndex = 0;
       }
       prepared.source.resetFrameBuildState();
       if (unit.sourceAddress && frameCount === 1 && !requiresFullFrame && !anyFrameHasPartialFidelityFeatures) {
@@ -2866,7 +2871,7 @@ export class FlaPartPreviewService {
         frames,
         ...(labels.size ? { sourceFrameLabels: [...labels].map(([sourceFrameIndex, text]) => ({ sourceFrameIndex, text })) } : {}),
         ...(groupEditPreview ? { groupEditPreview } : {}),
-        ...(requiresFullFrame ? { requiresFullFrame: true } : {}),
+        ...(requiresFullFrame ? { requiresFullFrame: true, failedIsolationFrameIndex } : {}),
         ...(structure ? { structure } : {}),
         ...(batchBitmaps.length ? { bitmaps: batchBitmaps } : {}),
         ...(isolatedFallbacks.size ? { fallbacks: [...isolatedFallbacks.values()] } : {}),

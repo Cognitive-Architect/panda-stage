@@ -13,7 +13,7 @@ import type {
 } from '../../stores/EditorProjectStore';
 
 export class FlaGraphicImportError extends Error {
-  constructor(readonly code: FlaGraphicInstanceCommitErrorCode | 'OUTCOME_UNKNOWN', message: string) {
+  constructor(readonly code: FlaGraphicInstanceCommitErrorCode | 'FULL_FRAME_CANCELLED' | 'OUTCOME_UNKNOWN', message: string) {
     super(message);
     this.name = 'FlaGraphicImportError';
   }
@@ -43,6 +43,7 @@ export interface CommitFlaGraphicInstanceWithLeaseOptions {
   readonly shotId?: string;
   readonly placement?: FlaGraphicInstanceCommitRequest['placement'];
   readonly insertNewInstance?: true;
+  readonly confirmFullFrame?: (description: string) => Promise<boolean>;
   readonly partReplacement?: FlaGraphicInstanceCommitRequest['partReplacement'];
   readonly startTimeMs: number;
   readonly commandLabel: string;
@@ -80,36 +81,46 @@ export async function commitFlaGraphicInstanceWithLease(
     openInstanceId,
   });
   try {
-    await options.beforeCommit?.(snapshot);
-    if (store.getSnapshot() !== snapshot) {
-      throw new FlaGraphicImportError(
-        'STALE_PROJECT_REVISION',
-        options.staleSnapshotMessage,
-      );
+    const submit = async (acceptFullFrame?: true) => {
+      await options.beforeCommit?.(snapshot);
+      if (store.getSnapshot() !== snapshot) {
+        throw new FlaGraphicImportError(
+          'STALE_PROJECT_REVISION',
+          options.staleSnapshotMessage,
+        );
+      }
+      return options.commitGraphicInstance({
+        format: 'fla-graphic-instance-commit',
+        version: 1,
+        requestId: crypto.randomUUID(),
+        projectRoot: snapshot.projectRoot,
+        projectId: snapshot.project.id,
+        baseRevision: snapshot.revision,
+        openInstanceId,
+        ...(options.shotId ? { shotId: options.shotId } : {}),
+        ...(options.placement ? { placement: options.placement } : {}),
+        ...(options.insertNewInstance ? { insertNewInstance: true as const } : {}),
+        ...(options.partReplacement ? { partReplacement: options.partReplacement } : {}),
+        ...(acceptFullFrame && { acceptFullFrame }),
+        startTimeMs: options.startTimeMs,
+        plan: {
+          sessionId: preview.sessionId,
+          planId: preview.planId,
+          generation: preview.generation,
+          poseIdentity: preview.poseIdentity,
+          unitId,
+        },
+      }).catch(error => {
+        throw new FlaGraphicImportError('OUTCOME_UNKNOWN', error instanceof Error ? error.message : '元件提交结果无法确认。');
+      });
+    };
+    let response = await submit();
+    if (!response.ok && response.error.code === 'FULL_FRAME_REQUIRED' && options.confirmFullFrame) {
+      if (!await options.confirmFullFrame(response.error.message)) {
+        throw new FlaGraphicImportError('FULL_FRAME_CANCELLED', '已保留原件，未采用整帧画面。');
+      }
+      response = await submit(true);
     }
-    const response = await options.commitGraphicInstance({
-      format: 'fla-graphic-instance-commit',
-      version: 1,
-      requestId: crypto.randomUUID(),
-      projectRoot: snapshot.projectRoot,
-      projectId: snapshot.project.id,
-      baseRevision: snapshot.revision,
-      openInstanceId,
-      ...(options.shotId ? { shotId: options.shotId } : {}),
-      ...(options.placement ? { placement: options.placement } : {}),
-      ...(options.insertNewInstance ? { insertNewInstance: true as const } : {}),
-      ...(options.partReplacement ? { partReplacement: options.partReplacement } : {}),
-      startTimeMs: options.startTimeMs,
-      plan: {
-        sessionId: preview.sessionId,
-        planId: preview.planId,
-        generation: preview.generation,
-        poseIdentity: preview.poseIdentity,
-        unitId,
-      },
-    }).catch(error => {
-      throw new FlaGraphicImportError('OUTCOME_UNKNOWN', error instanceof Error ? error.message : '元件提交结果无法确认。');
-    });
     if (!response.ok) {
       throw new FlaGraphicImportError(response.error.code, response.error.message);
     }

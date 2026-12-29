@@ -402,6 +402,10 @@ export function FlaGraphicInstanceWorkbench({
       imported = true;
       setStatusMessage('');
     } catch (error) {
+      if (error instanceof FlaGraphicImportError && error.code === 'FULL_FRAME_CANCELLED') {
+        setStatusMessage('');
+        return;
+      }
       const recoveryRequired = error instanceof FlaGraphicImportError && (error.code === 'ROLLBACK_FAILED' || error.code === 'OUTCOME_UNKNOWN');
       setPlanInvalidated(error instanceof FlaGraphicImportError &&
         (error.code === 'STALE_PLAN' || error.code === 'PROJECT_NOT_TRACKED' ||

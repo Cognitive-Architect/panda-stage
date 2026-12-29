@@ -113,6 +113,7 @@ export const FlaGraphicInstanceCommitRequestSchema = z.object({
   placement: GraphicPlacementSchema.optional(),
   /** Explicit native timeline insert is a new occurrence, even when the Definition is reused. */
   insertNewInstance: z.literal(true).optional(),
+  acceptFullFrame: z.literal(true).optional(),
   /** Register the selected Graphic and replace precisely one actor instance Part in the same save. */
   partReplacement: z.strictObject({ layerId: z.uuid(), partId: z.uuid(), autoKey: z.boolean() }).optional(),
   startTimeMs: z.number().finite().nonnegative().default(0),
@@ -131,6 +132,7 @@ export const FlaGraphicInstanceCommitErrorCodeSchema = z.enum([
   'STALE_PROJECT_REVISION',
   'STALE_PLAN',
   'UNSUPPORTED_SOURCE',
+  'FULL_FRAME_REQUIRED',
   'FRAME_RENDER_FAILED',
   'ASSET_COMMIT_FAILED',
   'ROLLBACK_FAILED',
