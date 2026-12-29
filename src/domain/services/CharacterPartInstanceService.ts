@@ -7,7 +7,7 @@ import {
   characterPartSourcePointFromCharacter, characterPartVisibleBoundsInSource,
   isCharacterPartInstanceSourceAvailable, NEUTRAL_PART_INSTANCE_ADJUSTMENT,
 } from '../character-part-instance';
-import type { CharacterPartSourceBounds } from '../geometry/characterPartLayout';
+import { measuredPartSourceBounds, type CharacterPartSourceBounds } from '../geometry/characterPartLayout';
 import {
   CharacterPartVisualSourceSchema,
   type CharacterPartVisualSource,
@@ -148,7 +148,13 @@ export class CharacterPartInstanceService {
     if (rigid && !boneId) throw new Error('新素材与原蒙皮不兼容，且没有可用的刚性绑定。请保留原件或在专业装配中处理。');
     if (rigid && !input.allowRigidFallback) throw new CharacterPartRigidFallbackRequired();
 
-    const oldVisible = characterPartVisibleBoundsInSource(base.source, input.originalVisibleBounds, originalBounds);
+    // Isolated FLA images often share a full transparent pose canvas. A
+    // frozen clip may use a different image, so check the exact base pixels.
+    const original = !input.originalVisibleBounds && base.source.kind === 'image'
+      ? character.parts.find(part => part.partId === input.partId) : undefined;
+    const recorded = original?.source.kind === 'source-instance' && original.source.semanticBounds
+      ? measuredPartSourceBounds(project, { ...original, visualSource: base.source }) : undefined;
+    const oldVisible = recorded ?? characterPartVisibleBoundsInSource(base.source, input.originalVisibleBounds, originalBounds);
     const newVisible = characterPartVisibleBoundsInSource(source, input.visibleBounds, replacementBounds);
     const bone = boneId ? evaluateCharacterBonePose({ character, values: [] }).get(boneId) : undefined;
     const oldBoneAnchor = bone ? characterPartSourcePointFromCharacter(base.transform, { x: bone.restWorld.tx, y: bone.restWorld.ty }) : undefined;

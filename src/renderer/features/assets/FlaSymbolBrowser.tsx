@@ -580,7 +580,10 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const trialModes = availableModes.filter(key => preview &&
     (!boardInterval || key === 'sequence' || preview.target.frameCount === 1) &&
     (trial?.destination?.kind === 'part' ? key === 'graphic' || key === 'definition' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
-  const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
+  // A saved shelf frame may have no direct scene occurrence. When its
+  // current mode cannot replace a part, prefer the exact library symbol.
+  const trialMode = trialModes.includes(mode) ? mode
+    : trial?.destination?.kind === 'part' && trialModes.includes('definition') ? 'definition' : trialModes[0] ?? mode;
   async function place(box?: TrialBox, selection?: string | { x: number; y: number }) {
     const unitId = typeof selection === 'string' ? selection : undefined;
     const target = trial?.shotId ?? shotId;
