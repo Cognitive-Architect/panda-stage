@@ -419,7 +419,7 @@ export class ExportService {
     private readonly publishedVisuals = new ExportVisualCache(),
     private readonly drawingHelper?: (project: FrozenExportInput['candidate']['project'], slot: 1 | 2) => FrameRenderer | undefined,
     private readonly onIdlePrediction?: (event: IdlePredictionEvent) => void,
-    private readonly foregroundWork?: () => 'editing' | 'playback' | undefined,
+    private readonly foregroundWork?: (since?: number) => 'editing' | 'playback' | undefined,
     private readonly pictureProtection?: PictureProtection,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
@@ -2385,10 +2385,10 @@ export class ExportService {
           try {
             await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal, {
               parallel: deferRenderer === true && availableParallelism() >= 6,
-              // Submitting the job is itself recorded as input. Recheck
-              // demand just before starting the parallel encoders.
+              // Ignore the submission itself, but check for new input and
+              // playback before the mixer and again before the encoders.
               canStartEncoders: () => record.drawing?.mode !== 'quiet' &&
-                !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(),
+                !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(startedAt),
               intervals,
             });
             return mixed;

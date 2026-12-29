@@ -11,7 +11,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { SegmentInput } from './export-encoder-write';
 import { stageTrack } from './export-encoded-checkpoint';
-import { trySegmentedSoundtrack, type SoundtrackTiming } from './export-aac-segments';
+import { planMixWindows, trySegmentedSoundtrack, type SoundtrackTiming } from './export-aac-segments';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
@@ -1105,7 +1105,28 @@ export class FFmpegAdapter {
           timing.intervals, async cmd => {
             const part = await this.runProcess(this.ffmpegPath, cmd, { signal });
             return part.code === 0 && !part.stderr.trim();
-          }, timing.canStartEncoders).catch(() => undefined);
+          }, timing.canStartEncoders, () => {
+            const { durationMs } = request.audioMixPlan;
+            const cuts = planMixWindows(audioInputs, durationMs);
+            if (!cuts || timing.canStartEncoders?.() === false || audioInputs.some(({ clip, sourcePath }) =>
+              clip.reverse || clip.playbackRate || clip.sourceEndMs !== undefined ||
+              audioProbes.get(sourcePath)?.codecName !== 'pcm_s16le' || path.extname(sourcePath).toLowerCase() !== '.wav')) return;
+            const lanes = planMixLanes(audioInputs, durationMs)?.lanes.length;
+            if (!lanes) return;
+            const parts = [];
+            for (const [i, endMs] of cuts.slice(1).entries()) {
+              const startMs = cuts[i]!;
+              const inputs = audioInputs.filter(({ clip }) => clip.startMs >= startMs && clip.startMs < endMs)
+                .map(input => ({ ...input, clip: { ...input.clip,
+                  startMs: input.clip.startMs - startMs, endMs: input.clip.endMs - startMs } }));
+              if (!planMixLanes(inputs, endMs - startMs)) return;
+              parts.push({ startMs, endMs, args: this.buildMuxAudioMixArguments({
+                audioInputs: inputs, reuseWaveInputs: true, durationMs: endMs - startMs, preserveSilentTail: true,
+                exactStereo, lanes, outputPath: temporaryOutputPath, overwrite: false,
+              }) });
+            }
+            return parts;
+          }).catch(() => undefined);
         signal.throwIfAborted();
       }
       if (segmented) {
@@ -2825,6 +2846,7 @@ export class FFmpegAdapter {
     preserveSilentTail: boolean;
     exactStereo?: boolean;
     reuseWaveInputs?: boolean;
+    lanes?: number;
     outputPath: string;
     overwrite: boolean;
   }): readonly string[] {
@@ -2927,6 +2949,15 @@ export class FFmpegAdapter {
       filters.push(`${sources}concat=n=${lane.length}:v=0:a=1[lane_${i}]`);
       return `[lane_${i}]`;
     }) : request.audioInputs.map((_, index) => `[clip_${index}]`);
+    // At a clear gap all prior lanes are available again. Repacking
+    // assigns the same lane order. Keep empty lanes for the exact same
+    // floating-point amix normalization and post-mix gain.
+    while (request.lanes && mixedInputs.length < request.lanes) {
+      const label = '[empty_' + mixedInputs.length + ']';
+      const layout = request.audioInputs[0]!.channels === 1 ? 'mono' : 'stereo';
+      filters.push(`anullsrc=r=48000:cl=${layout},atrim=end_sample=${durationSamples},asetpts=N/SR/TB${label}`);
+      mixedInputs.push(label);
+    }
     // The bundled FFmpeg predates amix's normalize option. Keep every input
     // alive through the selected mix end, then restore the linear sum after
     // amix's default N-way average.

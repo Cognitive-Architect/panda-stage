@@ -5,6 +5,23 @@ import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from '
 
 afterEach(() => { vi.useRealTimers(); });
 
+it('ignores the submission click only while playback and further interaction still take priority', () => {
+  vi.useFakeTimers();
+  const gate = new ArsenalForegroundActivity();
+  gate.setWindowOpen(true);
+  const submitted = performance.now();
+  expect(gate.foregroundWork(submitted)).toBeUndefined();
+  expect(gate.foregroundWork()).toBe('editing');
+  const identity = { root: 'D:/A', projectId: 'p1', instanceId: 1 };
+  gate.setPlayback(identity, true);
+  expect(gate.foregroundWork(submitted)).toBe('playback');
+  gate.setPlayback(identity, false);
+  vi.advanceTimersByTime(10);
+  gate.activity();
+  expect(gate.foregroundWork(submitted)).toBe('editing');
+  gate.stop();
+});
+
 it('warms once at a short pause after first paint without releasing the inspection queue', () => {
   vi.useFakeTimers();
   const gate = new ArsenalForegroundActivity();

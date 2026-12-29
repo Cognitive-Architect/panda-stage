@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { buildFaststartAudioM4a, parseMp4AudioFile } from './mp4-muxer';
 
@@ -30,6 +30,59 @@ export function planSilentAacCuts(pcm: Float32Array, channels: number, count = g
   return [...cuts, frames];
 }
 
+/** Divide the *mix* only between complete clips. No recording, fade or
+ * overlapping sound may cross the cut. Leave room for resampling tails,
+ * as in planMixLanes. Keep the usual graph if jobs cannot be balanced. */
+export function planMixWindows(inputs: readonly { clip: { startMs: number; endMs: number } }[], durationMs: number) {
+  if (inputs.length < groups * 8) return;
+  const clips = inputs.map(input => input.clip).sort((a, b) => a.startMs - b.startMs);
+  const boundaries: number[] = [];
+  let latest = 0;
+  for (const [i, clip] of clips.entries()) {
+    if (i && latest + 2 <= clip.startMs) boundaries.push(i);
+    latest = Math.max(latest, clip.endMs);
+  }
+  const span = clips.length / groups;
+  const times = [0];
+  for (let i = 1; i < groups; i++) {
+    const target = i * span;
+    const next = boundaries.reduce((best, n) => Math.abs(n - target) < Math.abs(best - target) ? n : best, 0);
+    if (Math.abs(next - target) > span / 4) return;
+    times.push(clips[next]!.startMs);
+  }
+  return [...times, durationMs];
+}
+
+type PcmWindow = { startMs: number; endMs: number; args: readonly string[] };
+
+async function mixSeparateWindows(windows: PcmWindow[], root: string, total: number, channels: number,
+  signal: AbortSignal, run: (args: string[]) => Promise<boolean>) {
+  const buffer = Buffer.alloc(total);
+  const jobs = await Promise.allSettled(windows.map(async ({ startMs, endMs, args }, i) => {
+    const file = path.join(root, i + '.f32');
+    const script = file + '.filters';
+    const filters = args.indexOf('-filter_complex');
+    if (filters < 0 || args.indexOf('-c:a') <= filters) return false;
+    await writeFile(script, args[filters + 1]!, { flag: 'wx', signal });
+    if (!await run([...args.slice(0, filters), '-loglevel', 'error', '-filter_complex_threads', '1',
+      '-filter_complex_script', script, '-map', '[mixed]', '-c:a', 'pcm_f32le', '-f', 'f32le', file])) return false;
+    signal.throwIfAborted();
+    const offset = startMs * 48 * channels * 4;
+    const length = (endMs - startMs) * 48 * channels * 4;
+    const handle = await open(file, 'r');
+    try {
+      return (await handle.stat()).size === length && (await handle.read(buffer, offset, length, 0)).bytesRead === length;
+    } finally {
+      await handle.close();
+      // Keep the temporary PCM budget at one soundtrack. The closed
+      // windows must be gone before writing their combined sample buffer.
+      await rm(file, { force: true });
+    }
+  }));
+  signal.throwIfAborted();
+  if (jobs.every(job => job.status === 'fulfilled' && job.value)) return buffer;
+}
+
 export interface SoundtrackTiming {
   parallel: boolean;
   canStartEncoders?: () => boolean;
@@ -40,7 +93,7 @@ export interface SoundtrackTiming {
  * is private to this invocation. No seam or sample clock is guessed. */
 export async function trySegmentedSoundtrack(args: readonly string[], durationMs: number, channels: number,
   signal: AbortSignal, intervals: Record<string, number>, run: (args: string[]) => Promise<boolean>,
-  canStartEncoders?: () => boolean) {
+  canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined) {
   const frames = durationMs * 48;
   const expectedBytes = frames * channels * 4;
   const codec = args.indexOf('-c:a');
@@ -51,9 +104,19 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
   try {
     const pcm = path.join(root, 'mix.f32');
     const started = performance.now();
-    if (!await run([...args.slice(0, codec), '-c:a', 'pcm_f32le', '-f', 'f32le', pcm])) return;
-    if ((await stat(pcm)).size !== expectedBytes) return;
-    const buffer = await readFile(pcm, { signal });
+    const parts = windows?.();
+    let buffer: Buffer;
+    if (parts) {
+      const combined = await mixSeparateWindows(parts, root, expectedBytes, channels, signal, run);
+      if (!combined) return;
+      buffer = combined;
+      await writeFile(pcm, buffer, { flag: 'wx', signal });
+      intervals.audioPcmWindowsMs = Math.round(performance.now() - started);
+    } else {
+      if (!await run([...args.slice(0, codec), '-c:a', 'pcm_f32le', '-f', 'f32le', pcm])) return;
+      if ((await stat(pcm)).size !== expectedBytes) return;
+      buffer = await readFile(pcm, { signal });
+    }
     if (buffer.length !== expectedBytes) return;
     const cuts = planSilentAacCuts(new Float32Array(buffer.buffer, buffer.byteOffset, frames * channels), channels);
     const ready = performance.now();

@@ -2,9 +2,16 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { planSilentAacCuts, trySegmentedSoundtrack } from '../../src/main/services/export-aac-segments';
+import { planMixWindows, planSilentAacCuts, trySegmentedSoundtrack } from '../../src/main/services/export-aac-segments';
 
 describe('formal AAC packet boundaries', () => {
+  it('never splits overlapping clips or their resampler tails into independent mixes', () => {
+    const clips = Array.from({ length: 48 }, (_, i) => ({ clip: { startMs: i * 1200, endMs: i * 1200 + 1000 } }));
+    expect(planMixWindows(clips, 60_000)).toEqual([0, 14_400, 28_800, 43_200, 60_000]);
+    expect(planMixWindows([...clips, { clip: { startMs: 0, endMs: 59_000 } }], 60_000)).toBeUndefined();
+    expect(planMixWindows(clips.map(({ clip }) => ({ clip: { ...clip, endMs: clip.startMs + 1199 } })), 60_000)).toBeUndefined();
+  });
+
   it('requires digital silence on every channel and aligns the cut to access units', () => {
     const frames = 1024 * 240;
     const pcm = new Float32Array(frames * 2).fill(0.125);
@@ -25,6 +32,29 @@ describe('formal AAC packet boundaries', () => {
     expect(planSilentAacCuts(pcm, 1, 2)).toBeUndefined();
     pcm.fill(0, 175 * 1024, 185 * 1024);
     expect(planSilentAacCuts(pcm, 1, 2)).toEqual([0, 180 * 1024, pcm.length]);
+  });
+
+  it('drains a partially failed PCM pass without publishing fragments or starting AAC', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-pcm-failure-'));
+    try {
+      const args = ['-n', '-filter_complex', 'unused', '-c:a', 'aac', path.join(root, 'out.m4a')];
+      const windows = Array.from({ length: 4 }, (_, i) => ({ startMs: i * 15_000, endMs: (i + 1) * 15_000, args }));
+      let pending = 0, launched = 0;
+      const run = async (cmd: string[]) => {
+        const i = launched++;
+        if (!i) throw Error('Failed to decode one group');
+        pending++;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await writeFile(cmd.at(-1)!, Buffer.from([1, 2]));
+        pending--;
+        return true;
+      };
+      await expect(trySegmentedSoundtrack(args, 60_000, 1, new AbortController().signal, {}, run,
+        () => true, () => windows)).resolves.toBeUndefined();
+      expect(launched).toBe(4);
+      expect(pending).toBe(0);
+      expect(await readdir(root)).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it.each([false, true])('drains all AAC readers before removing a failed mix (cancel=%s)', async cancel => {

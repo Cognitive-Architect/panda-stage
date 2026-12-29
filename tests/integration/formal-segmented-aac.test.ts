@@ -71,6 +71,35 @@ it.each([1, 2])('keeps one AAC delay, digital silence and sample clock with %s c
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 30_000);
 
+it('preserves the exact mix with overlaps, fades, clear gaps and silent lanes across windows', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-pcm-windows-'));
+  try {
+    const input = path.join(root, 'voice.wav');
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=f=320:r=22050:d=1', input]);
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const signal = new AbortController().signal;
+    const assetId = randomUUID();
+    const clips = Array.from({ length: 48 }, (_, i) => {
+      const startMs = i * 1300;
+      return { clipId: randomUUID(), role: 'sfx' as const, sourcePath: input, sourceOffsetMs: 27, assetId,
+        startMs, endMs: startMs + 741, volume: 0.61 };
+    });
+    const plan = { durationMs: 64_011, preserveSilentTail: true, clips: [...clips,
+      { ...clips[31]!, clipId: randomUUID(), gainEnvelope: [{ timeMs: 0, gain: 1 }, { timeMs: 700, gain: 0 }] }] };
+    const render = async (name: string, windows: boolean) => {
+      const file = path.join(root, name + '.m4a');
+      const intervals: Record<string, number> = {};
+      await adapter.renderFormalMp4Soundtrack(plan, file, signal, {
+        parallel: true, intervals, canStartEncoders: () => windows || intervals.audioPcmMixMs !== undefined,
+      });
+      expect(intervals.aacSegmentEncodeMs).toBeDefined();
+      expect(intervals.audioPcmWindowsMs !== undefined).toBe(windows);
+      return readFile(file);
+    };
+    expect((await render('windows', true)).equals(await render('serial', false))).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
 it('keeps the full-track encoder when the foreground needs capacity', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-aac-busy-'));
   try {

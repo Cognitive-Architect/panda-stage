@@ -118,9 +118,9 @@ export class ArsenalForegroundActivity {
 
   /** A short burst of editing yields fewer cores than sustained playback.
    * The longer idle grace period still applies to optional library analysis. */
-  foregroundWork() {
+  foregroundWork(since = -Infinity) {
     if (!this.windowOpen) return;
-    if (performance.now() - this.lastInput < 750) return 'editing' as const;
+    if (this.lastInput > since && performance.now() - this.lastInput < 750) return 'editing' as const;
     if (this.playback) return 'playback' as const;
   }
 
