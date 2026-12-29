@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import type { SupplementGrant, SupplementJob } from '../../src/shared/supplement-order-api';
-import { simulationAccount, supplementBalance } from '../../src/main/services/supplement-quota';
+import { accountBalance, simulationAccount, supplementBalance } from '../../src/main/services/supplement-quota';
 
 const cap = { requests:3, images:4, minor:12 };
 const available = { requests:2, images:2, minor:7 };
@@ -34,4 +34,12 @@ it('also applies the batch ceiling to a different episode, counting each order o
   const smaller = {...grant,limits:{requests:2,images:3,minor:8}};
   expect(supplementBalance(smaller,[other])).toEqual({requests:1,images:1,minor:3});
   expect(supplementBalance(grant,[{...job,grant}])).toEqual(available);
+});
+
+it('does not charge a simulated job to a controlled service with the same public labels', () => {
+  const account = simulationAccount();
+  account.offers = account.offers.map(offer => ({...offer,provider:'images'}));
+  const pending = accountBalance(account,[job]);
+  expect(pending).toMatchObject({pendingMicros:0,availableMicros:account.credit.allocatedMicros});
+  expect(accountBalance(account,[{...job,grant:{...job.grant,offer:account.offers[0]!}}]).pendingMicros).toBe(job.estimateMicros);
 });

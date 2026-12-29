@@ -7,8 +7,8 @@ import { decodeSupplement, stageSupplement } from './supplement-candidates';
 import { encodeRgbaToPngBuffer } from './autorig/RgbaImageCodec';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 
-const Id = z.string().regex(/^[\w.:-]{1,100}$/u);
-const Delivery = z.strictObject({
+const Id = z.string().regex(/^(?!sk-)[\w.:-]{1,100}$/iu);
+export const Delivery = z.strictObject({
   requestId: Id.optional(), receiptId: Id.optional(), usage: SupplementUsage.optional(),
   usageMicros: z.int().nonnegative().optional(), billedImages: z.int().min(0).max(3).optional(),
   bill: SupplementBill.optional(), images: z.array(z.string()).max(3).optional(),

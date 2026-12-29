@@ -86,7 +86,8 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
   const refresh = () => void issue({ kind: 'history' });
   const tool = current?.brief.target.kind === 'new' ? 'generate' : 'edit';
   const offer = status?.offers.find(row => row.tool === tool);
-  const grant = status?.grants.slice().reverse().find(row => !row.revoked && row.reviewId === current?.data.reviewId);
+  const grant = offer && status?.grants.slice().reverse().find(row => !row.revoked &&
+    row.reviewId === current?.data.reviewId && stableReceiptJson(row.offer) === stableReceiptJson(offer));
   const episodeId = scope.project.seriesTemplate?.episode?.episodeId;
   const budget = limits ?? grant?.limits ?? { requests: 1, images, minor: minorUnits(images * (offer?.perImageMicros ?? 0)) };
   const available = status?.balances.find(row => row.grantId === grant?.grantId)?.available;
@@ -143,8 +144,11 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
             <Button disabled={mostRecent?.state === 'unknown' || mostRecent?.state === 'reserved'} onClick={() => produce(grant)}>{mostRecent ? '明确另做一版' : simulation ? '模拟制作' : '确认制作'}</Button>
           </>}
         </fieldset>}
+      </>}
+      {status && !offer && <p role="status">未取得本机服务的{tool === 'generate' ? '新画' : '编辑'}报价，可继续本地试装。</p>}
+      {status && <>
         {[...status.grants].reverse().map(row => <details key={row.grantId}>
-          <summary>{supplementPurpose[row.brief.purpose]} · F{row.brief.first}–{row.brief.last} · {row.revoked ? '已撤权' : '授权记录'}</summary>
+          <summary>{row.offer.provider === 'simulation' ? '模拟' : '真实外制'} · {supplementPurpose[row.brief.purpose]} · F{row.brief.first}–{row.brief.last} · {row.revoked ? '已撤权' : '授权记录'}</summary>
           <p>{row.brief.must} · {row.offer.model}</p>
           <p>{row.batchId} · {clock(row.expiresAt)} 到期</p>
           {(row.brief.target.kind === 'new' ? !layerId : row.brief.target.kind === 'part' ? row.brief.target.layerId === layerId
