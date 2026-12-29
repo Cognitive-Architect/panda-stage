@@ -2233,6 +2233,7 @@ export class ExportService {
       const signal = active.controller.signal;
       const protection = audioMixPlan && record.totalFrames >= settings.fps * 30 ? this.pictureProtection : undefined;
       let publishedTool: string | undefined;
+      let publishedPackets: string[] | undefined;
       const probeMp4 = async (file: string, digest?: string, onCleanDecode?: (frames: number) => void) => {
         const old = this.previousMp4;
         const known = digest && digest === old?.edition && Date.now() < old.expiresAt ? old : this.lastMp4;
@@ -2253,6 +2254,8 @@ export class ExportService {
         if (digest && file === silentVideoPath && known?.verified?.packets && known.frames === record.totalFrames &&
             await probeIdentity() === known.verified.tool && await adapter.matchesMp4Picture?.(
               known.verified.packets, file, known.frames, signal)) {
+          publishedTool = known.verified.tool;
+          publishedPackets = known.verified.packets;
           return adapter.probeVideo(file, signal, known.frames);
         }
         if (digest && known && (known.picture === digest || known.edition === digest)) {
@@ -2262,12 +2265,16 @@ export class ExportService {
         // silent bytes and packet clocks against the last protected decode.
         if (digest && file === silentVideoPath && protection && retainedTrack?.verifiedDigest === digest && adapter.mp4PictureTable) {
           const tool = await probeIdentity();
-          if (tool && await retainedTrack.matchesPublishedPicture(protection, tool,
-            () => adapter.mp4PictureTable!(file, record.totalFrames, signal)) && tool === await probeIdentity()) {
+          let packets: string[] | undefined;
+          if (tool && await retainedTrack.matchesPublishedPicture(protection, tool, async () => {
+            packets = await adapter.mp4PictureTable!(file, record.totalFrames, signal);
+            return packets;
+          }) && tool === await probeIdentity()) {
             signal.throwIfAborted();
             const probe = await adapter.probeVideo(file, signal, record.totalFrames);
             if (tool === await probeIdentity()) {
               publishedTool = tool;
+              publishedPackets = packets;
               return probe;
             }
           }
@@ -2281,8 +2288,10 @@ export class ExportService {
       let inspectedEdition: { tool: string; file: string; packets?: string[] } | undefined;
       const probeIdentity = () => adapter.getProbeIdentity?.().catch(() => undefined);
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
+        // Compare the staged delivery with the rows actually checked against
+        // the published movie. Reopening the source could see a replacement.
         const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
-          checkedSilentPicture, file, record.totalFrames, signal);
+          publishedPackets ?? checkedSilentPicture, file, record.totalFrames, signal);
         const uncached = digest && digest !== this.lastMp4?.edition && digest !== this.previousMp4?.edition;
         const preparingProof = protection && retainingPicture && !closedStarts;
         const before = (closedStarts || uncached || preparingProof) && currentEdition() && adapter.getProbeIdentity

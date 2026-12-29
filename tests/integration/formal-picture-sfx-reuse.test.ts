@@ -210,7 +210,13 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
         expect(probes.mock.calls.map(args => args[2])).toEqual([count, 720]);
         return changed;
       };
+      const reads = vi.spyOn(adapter, 'mp4PictureTable');
       const changed = await cold('reopened-directly', impact2, 720);
+      // The protected receipt and the final comparison must refer to the
+      // same checked picture. Inspect the silent source and delivery once each.
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(reads.mock.calls[1]![0]).not.toEqual(reads.mock.calls[0]![0]);
+      reads.mockRestore();
       expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
       expect(await checkTrack(changed.outputPath, 'v:0')).toEqual(await checkTrack(first.outputPath, 'v:0'));
       expect(await checkTrack(changed.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
@@ -223,6 +229,16 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
       await cold('packet-mismatch', impact1);
       table.mockRestore();
       await cold('intact-again', impact2, 720);
+      // Even with a valid protected source, missing packet evidence on the
+      // actual delivery still requires a full decode.
+      const scan = adapter.mp4PictureTable.bind(adapter);
+      const noDelivery = vi.spyOn(adapter, 'mp4PictureTable').mockImplementationOnce(scan)
+        .mockResolvedValueOnce(undefined);
+      probes.mockClear();
+      sameSession = createService();
+      await deliver('delivery-unchecked', project, impact1);
+      expect(probes.mock.calls.map(args => args[2])).toEqual([720, undefined]);
+      noDelivery.mockRestore();
       // Neither a failed commit nor a cancelled probe can grant the next
       // process a shortened check, even if it left a valid private track.
       const dropCache = async () => {
@@ -254,7 +270,10 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
       expect(restored.result.exportStats?.route).toBe('edition');
       expect(probes.mock.calls.map(args => args[2])).toEqual([undefined]);
       probes.mockClear();
+      const reads = vi.spyOn(adapter, 'mp4PictureTable');
       const changed = await deliver('reopened-new-sound', project, impact2);
+      expect(reads).toHaveBeenCalledTimes(2);
+      reads.mockRestore();
       expect(changed.result.exportStats).toMatchObject({
         route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 720,
       });
