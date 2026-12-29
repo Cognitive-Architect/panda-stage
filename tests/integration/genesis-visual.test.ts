@@ -1,3 +1,6 @@
+import { simulationAccount, supplementBalance } from '../../src/main/services/supplement-quota';
+import type { SupplementGateway } from '../../src/main/services/SupplementOrderService';
+import { SupplementOrderCommand, type SupplementGrant, type SupplementJob } from '../../src/shared/supplement-order-api';
 import { pasteSupplement } from '../../src/main/services/supplement-candidates';
 import { resolveActiveSkinIdAtTime } from '../../src/domain/selectors/layerCharacterAppearance';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -1415,6 +1418,104 @@ it('assembles hand, fingers and cuff per phase, fixes one bad alignment, then wi
   const restored=await request(reduced.id);
   expect(restored.shots[0]!.layers.find(row=>row.id===body.layer.id)?.x).toBe(619);
   expect(restored.shots[0]!.timelineEvents).toEqual(base.shots[0]!.timelineEvents);
+},30000);
+
+async function orderWorkspace(newProp = false) {
+  const w = await localSkinTrialFixture();
+  const { shotId, capture, editor, sync } = w, { asset } = w.hand!;
+  let allowed = w.before;
+  for (const use of ['project-use', 'external-distribution'] as const) {
+    allowed = recordPartSourceEvidence(allowed, asset.id, asset.sha256!, {use,decision:'allowed',basis:'离线回放'});
+  }
+  editor.updateProject(allowed, '本机模拟'); await sync();
+  const brief: SupplementBrief = newProp ? { first:3,last:7,shotId,target:{kind:'new'},purpose:'prop',
+    must:'绘一只干净的白瓷碗',free:'',references:[],protect:[] } : handBrief(w);
+  const check = await w.visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief}});
+  if (!check.ok || !check.supplementReview) throw Error('missing review');
+  const { reviewId } = check.supplementReview;
+  const account = simulationAccount();
+  const sent = vi.fn<SupplementGateway['send']>(async job => ({requestId:'sim-'+job.clientId}));
+  const gateway: SupplementGateway = {account:()=>account,send:sent};
+  const createService = () => new GenesisVisualService({...w.options, supplementGateway:gateway});
+  const visual = createService();
+  const send = async (command: SupplementOrderCommand, service = visual) => service.shelf({...capture(),shotId,
+    action:{kind:'order',command:SupplementOrderCommand.parse(command)}});
+  const order = async (command: SupplementOrderCommand, service = visual) => {
+    const reply = await send(command,service);
+    if (!reply.ok || !reply.orders) throw Error(reply.ok?'no orders':reply.message);
+    return reply.orders;
+  };
+  const expiresAt = new Date(Date.now()+3600_000).toISOString(), grantId = randomUUID();
+  const authority = { kind:'authorize' as const, grantId, batchId:randomUUID(), brief, reviewId, confirmed:true as const,
+    offer:account.offers[newProp ? 1 : 0]!, limits:{requests:1,images:1,minor:5},expiresAt };
+  const run = {kind:'produce' as const,grantId,version:1,reviewId,operationId:randomUUID(),images:1};
+  return {...w,visual,brief,review:check.supplementReview,account,authority,send,order,run,sent,gateway,createService};
+}
+
+it('approves only reviewed materials against confirmed gift credit, enforces both caps and stops a last-minute revocation', async () => {
+  const w = await orderWorkspace();
+  const { brief, account, authority, send, order, gateway, createService, sent, run } = w;
+  const { grantId, limits, expiresAt } = authority;
+  const before = w.capture();
+  expect((await order({kind:'history'})).jobs).toEqual([]);
+  await send({...authority,brief:{...brief,free:'扩大用途'}}).then(result=>expect(result.ok).toBe(false));
+  for (const bad of [{episodeId:randomUUID()}, {offer:account.offers[1]!}, {offer:{...authority.offer,currency:'CNY' as const}},
+    {expiresAt:'2020-01-01T00:00:00.000Z'}]) expect((await send({...authority,...bad})).ok).toBe(false);
+  expect((await order(authority)).grants[0]?.episodeId).toBeUndefined();
+  expect((await send({...run,images:2})).ok).toBe(false);
+  expect((await send({...run,reviewId:'a'.repeat(64)})).ok).toBe(false);
+  for (const fault of [{giftOnly:false}, {dedicatedProject:false}, {benefit:'wrong-org'}, {concurrentMicros:9_999_999},
+    {expiresAt:'2020-01-01T00:00:00.000Z'}]) {
+    const backup = {...account.credit};
+    Object.assign(account.credit,fault);
+    expect((await send(run)).ok).toBe(false);
+    Object.assign(account.credit,backup);
+  }
+  const adjust = {kind:'revise' as const,grantId,version:1,limits:{...limits,minor:4},expiresAt,confirmed:true as const};
+  await order(adjust);
+  expect((await send({...run,version:2})).ok).toBe(false);
+  await order({...adjust,version:2,limits:{requests:2,images:3,minor:14}});
+  expect((await order({kind:'history'},createService())).jobs).toEqual([]);
+  expect(sent).not.toHaveBeenCalled();
+  const accepted = await order({...run,version:3,images:2});
+  expect(accepted.balances[0]?.available).toEqual({requests:1,images:1,minor:5});
+  expect(accepted.jobs[0]).toMatchObject({sent:true,state:'settled',images:2,estimateMicros:85000});
+  expect(sent).toHaveBeenCalledTimes(1);
+  const applied = accepted.grants[0]!;
+  const episodeId = randomUUID();
+  const episode: SupplementGrant = {...applied,episodeId,episodeLimits:{requests:1,images:1,minor:3}};
+  expect(supplementBalance(episode,accepted.jobs)).toEqual({requests:1,images:1,minor:3});
+  const pending: SupplementJob = {...accepted.jobs[0]!,grant:episode,state:'unknown',images:1};
+  expect(supplementBalance(episode,[pending])).toEqual({requests:0,images:0,minor:0});
+  const revoke = {kind:'revoke' as const,grantId,version:3};
+  gateway.beforeSend = async () => {
+    const mid = await order({kind:'history'},createService());
+    expect(mid.jobs[1]?.state).toBe('reserved');
+    await order(revoke,createService());
+  };
+  const next = {...run,version:3,previousId:run.operationId,operationId:randomUUID()};
+  const stopped = await order(next);
+  expect(stopped.jobs[1]).toMatchObject({state:'released',sent:false,reason:expect.stringContaining('撤回')});
+  expect(stopped.balances).toEqual(accepted.balances);
+  expect((await send({...next,operationId:randomUUID(),previousId:next.operationId})).ok).toBe(false);
+  expect(sent).toHaveBeenCalledTimes(1);
+  expect(w.capture()).toEqual(before);
+},30000);
+
+it('requires independent current project-use, adaptation and external permission and sends nothing on stale sessions', async () => {
+  const { authority, send, order, run, sent, editor, sync, capture, hand, visual, brief, shotId } = await orderWorkspace();
+  await order(authority);
+  const allowed = capture().project;
+  for (const use of ['project-use','adaptation','external-distribution'] as const) {
+    editor.updateProject(recordPartSourceEvidence(allowed,hand!.asset.id,hand!.asset.sha256!,{use,decision:'restricted',basis:'撤权'}),'撤权');
+    await sync();
+    expect((await send(run)).ok).toBe(false);
+    const check = await visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief}});
+    if (!check.ok) throw Error(check.message);
+    const response = await send({...authority,grantId:randomUUID(),reviewId:check.supplementReview!.reviewId});
+    expect(response).toMatchObject({ok:false,message:expect.stringContaining('使用权')});
+  }
+  expect(sent).not.toHaveBeenCalled();
 },30000);
 
 async function settledLocalSkinTrialFixture() {

@@ -198,7 +198,7 @@ export function useDesktopAutomation(state: EditorState): void {
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply' || name === 'script.compare')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
-            : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
+            : genesisScript && (name === 'visual.plan' || name === 'visual.apply' || name === 'visual.supplement')
               ? executeGenesisVisualCommand(request, genesisScript, canCommit)
             : (name === 'arrangement.apply' || name === 'arrangement.plan')
               ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft)

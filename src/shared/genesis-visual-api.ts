@@ -2,6 +2,7 @@ import { SupplementCandidateSchema, SupplementTryEditSchema, SupplementReviewEdi
 import { CompositionCropSchema } from '../domain/models/compositionCrop';
 import { SourceVersionSchema } from '../domain/models/localProp';
 import { z } from 'zod';
+import { SupplementOrderCommand, SupplementOrders } from './supplement-order-api';
 import { GENESIS_BACKGROUNDS, GENESIS_PROPS } from '../domain/scene/genesisSceneNeeds';
 import { ProjectSchema } from '../domain/models/project';
 import { AssetImportProjectRequestSchema } from './asset-import-api';
@@ -100,12 +101,13 @@ export type GenesisVisualCommitResponse = z.infer<typeof GenesisVisualCommitResp
 export const SupplementShelfRequestSchema = Session.extend({
   shotId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list') }),
+    z.strictObject({ kind: z.literal('order'), command: SupplementOrderCommand }),
     z.strictObject({ kind: z.literal('inspect'), id: z.uuid() }),
     z.strictObject({ kind: z.literal('remove'), id: z.uuid(), sha256: z.hash('sha256') }),
   ]),
 }).strict();
 export const SupplementShelfResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
-  ok: z.literal(true), candidates: z.array(SupplementCandidateSchema), png: z.string().optional(), skipped: z.int().optional(),
+  ok: z.literal(true), candidates: z.array(SupplementCandidateSchema), orders: SupplementOrders.optional(), png: z.string().optional(), skipped: z.int().optional(),
 })]);
 export type SupplementShelfRequest = z.infer<typeof SupplementShelfRequestSchema>;
 export type SupplementShelfResponse = z.infer<typeof SupplementShelfResponseSchema>;

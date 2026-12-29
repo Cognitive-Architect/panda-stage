@@ -1,3 +1,4 @@
+import { SupplementOrdersPanel } from './SupplementOrdersPanel';
 import { SupplementAssembly, assemblyLabel, type AssemblyEntry } from './SupplementAssembly';
 import { SupplementAdoptions, SupplementTrialControls } from './SupplementTrialControls';
 import { useContext, useEffect, useRef, useState } from 'react';
@@ -212,6 +213,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     {error && <p role="alert">{error}</p>}
     {reviewed && !current && <p role="status">工程版本已变，请重新核对。</p>}
     {current && <MaterialList review={current.data}/>}
+    <SupplementOrdersPanel key={current?.data.reviewId ?? scope.baseRevision} scope={scope}
+      active={active} disabled={disabled} shotId={shot.id} current={current}/>
     {current?.brief.target.kind === 'part' && <SupplementTrialControls key={current.data.reviewId} brief={current.brief} review={current.data}
       scope={scope} disabled={disabled} active={active} queue={queue} replacing={replacing !== undefined}/>}
     {entries.length > 0 && <SupplementAssembly scope={scope} shot={shot} active={active} entries={entries}

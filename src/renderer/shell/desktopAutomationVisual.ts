@@ -10,7 +10,7 @@ export async function executeGenesisVisualCommand(
   const fail = (message: string): DesktopAutomationResult => ({ ok: false, code: 'COMMAND_FAILED', message });
   const snapshot = editorProjectStore.getSnapshot();
   const instance = editorProjectStore.getProjectInstanceId();
-  if ((command.name !== 'visual.plan' && command.name !== 'visual.apply') || !actions.planVisual || !actions.commitVisual) {
+  if ((command.name !== 'visual.plan' && command.name !== 'visual.apply' && command.name !== 'visual.supplement') || !actions.planVisual || !actions.commitVisual) {
     return fail('视觉编辑入口不可用。');
   }
   if (!snapshot || instance === null || command.session.instanceId !== instance ||
@@ -42,6 +42,12 @@ export async function executeGenesisVisualCommand(
           ? { gapPatch: proposedAsset.derivedSource.gapPatch } : {}) } };
     }
     if (command.expectedRevision !== snapshot.revision || !canCommit()) return fail('工程已变更，请重新预演。');
+    if (command.name === 'visual.supplement') {
+      const response = await window.pandaStage.assets.supplementShelf({ ...scope, shotId: command.shotId,
+        action: { kind: 'order', command: command.order } });
+      if (!response.ok) return fail(response.message);
+      return { ok: true, data: { changed: false, revision: snapshot.revision, shotId: command.shotId, orders: response.orders } };
+    }
     const result = await actions.commitVisual({ ...scope, token: command.planToken });
     if (!result.ok) return fail(result.message);
     return { ok: true, data: { changed: true, shotId: result.shotId, layerId: result.visualLayerId,

@@ -1,0 +1,223 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { z } from 'zod';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
+import type { SupplementShelfRequest } from '../../shared/genesis-visual-api';
+import type { SupplementReview } from '../../shared/part-supplement-api';
+import { SupplementGrant, SupplementJob, SupplementOrders, minorUnits, type SupplementOrderCommand } from '../../shared/supplement-order-api';
+import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
+import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
+import { supplementDirectory } from './supplement-candidates';
+import { reviewSupplement } from './supplement-materials';
+import { accountBalance, simulationAccount, supplementBalance, type SupplementAccount } from './supplement-quota';
+
+const Owner = z.hash('sha256');
+const Journal = z.strictObject({
+  grants: z.array(z.strictObject({ owner: Owner, grant: SupplementGrant })),
+  jobs: z.array(z.strictObject({ owner: Owner, job: SupplementJob })),
+});
+type Journal = z.infer<typeof Journal>;
+type Run = Extract<SupplementOrderCommand, { kind: 'produce' }>;
+const lock = new ProjectOperationCoordinator();
+const bounds = { label: '本机补件账本', maxBytes: 32 * 1024 * 1024 };
+const same = (a: unknown, b: unknown) => stableReceiptJson(a) === stableReceiptJson(b);
+const allJobs = (journal: Journal) => journal.jobs.map(row => row.job);
+const refusal = (message: string): never => { throw new OrderRefusal(message); };
+class OrderRefusal extends Error {}
+
+export type SupplementGateway = {
+  account(): SupplementAccount;
+  beforeSend?(): Promise<void>;
+  send(job: SupplementJob, material: SupplementReview): Promise<{ requestId: string }>;
+};
+const offline: SupplementGateway = {
+  account: simulationAccount,
+  send: async job => ({ requestId: 'sim-' + job.clientId }),
+};
+
+function checkedGrant(journal: Journal, owner: string, action: { grantId: string; version: number }) {
+  const grant = journal.grants.find(row => row.owner === owner && row.grant.grantId === action.grantId)?.grant;
+  if (!grant || grant.revoked || grant.version !== action.version) return refusal('授权已变更或撤回，请刷新原单。');
+  return grant;
+}
+
+function verifyScope(scope: SupplementShelfRequest, grant: SupplementGrant, account: SupplementAccount) {
+  const { credit } = account, { offer, brief } = grant;
+  if (grant.episodeId !== scope.project.seriesTemplate?.episode?.episodeId || Boolean(grant.episodeLimits) !== Boolean(grant.episodeId))
+    refusal('请核对本工程实际分集与分集上限。');
+  if (brief.shotId !== scope.shotId || offer.tool !== (brief.target.kind === 'new' ? 'generate' : 'edit') ||
+      !account.offers.some(allowed => same(offer, allowed))) refusal('工具、型号、费率或镜头已变，请按当前图文另行授权。');
+  if (Date.parse(grant.expiresAt) <= Date.now()) refusal('本次授权已过期。');
+  if (!credit.dedicatedProject || credit.organization !== offer.organization || credit.project !== offer.project ||
+      credit.benefit !== offer.benefit || credit.currency !== offer.currency)
+    refusal('领取赠额的组织、独立项目或币种未核实。');
+}
+
+async function reviewed(scope: SupplementShelfRequest, grant: SupplementGrant) {
+  const { brief } = grant;
+  let checked;
+  try {
+    checked = await reviewSupplement({ ...scope, edit: { kind: 'supplement-review', shotId: scope.shotId, brief } }, brief);
+  } catch { return refusal('来源或裁片已变，请重新预览图文。'); }
+  if (checked.review.reviewId !== grant.reviewId) refusal('请重新预览本次实际图文与用途。');
+  const ids = [...(brief.target.kind === 'new' ? [] : [brief.target.assetId]), ...brief.references.map(row => row.assetId)];
+  if (checked.review.images.some(image => image.external !== 'allowed' || image.use !== 'allowed') ||
+      ids.some(id => readImageSourceEvidence(scope.project, id, 'adaptation').status === 'restricted'))
+    refusal('请分别核实目标及各参考的工程使用权、改编限制与外发权。');
+  return checked;
+}
+
+function capacity(account: SupplementAccount, jobs: SupplementJob[], grant: SupplementGrant, images: number) {
+  const { credit } = account;
+  if (credit.giftOnly !== true) refusal('未确认只扣赠额，未发送。');
+  if (!(Date.parse(credit.expiresAt) > Date.now())) refusal('Pro 赠额已过期或到期日未核实。');
+  const { availableMicros } = accountBalance(account, jobs);
+  const estimateMicros = grant.offer.perImageMicros * images;
+  if (![credit.concurrentMicros, credit.allocatedMicros].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      !(availableMicros >= estimateMicros)) refusal('扣除并发和未决预留后，赠额不足。');
+  const balance = supplementBalance(grant, jobs);
+  if (!balance.requests || balance.images < images || balance.minor < minorUnits(estimateMicros))
+    refusal('超过批次或分集剩余的请求次数、张数或金额。');
+  return estimateMicros;
+}
+
+export class SupplementOrderService {
+  constructor(private readonly userData?: string, private readonly gateway: SupplementGateway = offline) {}
+
+  private async transact<T>(run: (journal: Journal, save: () => Promise<void>) => Promise<T>) {
+    if (!this.userData) return refusal('本机账本不可用，请继续本地试装。');
+    const file = path.join(this.userData, 'part-supplements', 'orders.json');
+    return lock.runExclusive(file, async () => {
+      const journal = await readBoundedJsonFile(file, bounds.maxBytes, Journal, bounds.label) ?? { grants: [], jobs: [] };
+      const save = () => writeDurableJsonFile(Journal.parse(journal), { ...bounds, targetPath: file, temporaryPath: file + '.' + randomUUID() });
+      return run(journal, save);
+    });
+  }
+
+  private async manage(scope: SupplementShelfRequest, owner: string,
+    action: Exclude<SupplementOrderCommand, {kind:'produce'|'history'}>, live: () => void) {
+    await this.transact(async (journal, save) => {
+      live();
+      if (action.kind === 'authorize') {
+        const { grantId, batchId, episodeId, brief, reviewId, offer, limits, episodeLimits, expiresAt } = action;
+        const grant: SupplementGrant = { grantId, batchId, episodeId, brief, reviewId, offer, limits, episodeLimits, expiresAt,
+          version: 1, revoked: false };
+        const previous = journal.grants.find(row => row.grant.grantId === grantId);
+        if (previous) {
+          if (previous.owner === owner && same(previous.grant, grant)) return;
+          return refusal('此授权号已绑定原范围。');
+        }
+        verifyScope(scope, grant, this.gateway.account());
+        for (const { grant: other } of journal.grants) {
+          if (other.batchId !== batchId) continue;
+          if (other.offer.currency !== offer.currency || other.offer.project !== offer.project ||
+              !same(other.limits, limits) || (other.episodeId === episodeId && !same(other.episodeLimits, episodeLimits)))
+            refusal('请沿用同一批次的项目、币种和已核对上限。');
+        }
+        const { pins } = await reviewed(scope, grant);
+        live();
+        if (!pins.every(pin => pin.stillCurrent())) refusal('素材已变，请重新核对。');
+        journal.grants.push({ owner, grant });
+      } else {
+        const grant = checkedGrant(journal, owner, action);
+        if (action.kind === 'revoke') { grant.revoked = true; grant.version++; }
+        else {
+          const { expiresAt, limits, episodeLimits } = action;
+          verifyScope(scope, { ...grant, expiresAt, episodeLimits }, this.gateway.account());
+          grant.expiresAt = expiresAt;
+          for (const { grant: row } of journal.grants) if (row.batchId === grant.batchId && !row.revoked) {
+            row.limits = limits;
+            if (row.episodeId === grant.episodeId) row.episodeLimits = episodeLimits;
+            row.version++;
+          }
+        }
+      }
+      await save();
+    });
+  }
+
+  private async produce(scope: SupplementShelfRequest, owner: string, action: Run, live: () => void) {
+    const material = await this.transact(async (journal, save) => {
+      live();
+      const prior = journal.jobs.find(({ job }) => job.operationId === action.operationId);
+      if (prior) {
+        if (prior.owner !== owner || prior.job.grant.grantId !== action.grantId || prior.job.grant.reviewId !== action.reviewId ||
+            prior.job.grant.version !== action.version || prior.job.images !== action.images) refusal('操作号已用于另一份申请。');
+        return;
+      }
+      const grant = checkedGrant(journal, owner, action);
+      if (grant.reviewId !== action.reviewId) refusal('授权范围与实际图文不符。');
+      const last = journal.jobs.slice().reverse().find(row => row.job.grant.grantId === grant.grantId)?.job;
+      if (last?.state === 'unknown' || last?.state === 'reserved') refusal('原单还未核清，请先接回原单。');
+      if (action.previousId !== last?.operationId) refusal('请接回原单，明确另做一版时才重新制作。');
+      const account = this.gateway.account();
+      verifyScope(scope, grant, account);
+      const estimateMicros = capacity(account, allJobs(journal), grant, action.images);
+      const bundle = await reviewed(scope, grant);
+      live();
+      journal.jobs.push({ owner, job: { operationId: action.operationId, clientId: randomUUID(), createdAt: new Date().toISOString(),
+        grant, images: action.images, estimateMicros, state: 'reserved', sent: false } });
+      await save();
+      return bundle;
+    });
+    if (!material) return;
+    let sent = false;
+    try {
+      await this.gateway.beforeSend?.();
+      const delivery = await this.transact(async (journal, save) => {
+        const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
+        if (job.state !== 'reserved') return;
+        const grant = checkedGrant(journal, owner, action);
+        const assertCurrent = () => {
+          live();
+          const account = this.gateway.account();
+          verifyScope(scope, grant, account);
+          capacity(account, allJobs(journal).filter(row => row !== job), grant, job.images);
+          if (!material.pins.every(pin => pin.stillCurrent())) refusal('来源已变，已停止这一项。');
+        };
+        assertCurrent();
+        // From this durable transition onward a crash is ambiguous. Neither a
+        // reload nor another click may send the operation a second time.
+        job.state = 'unknown'; job.sent = true;
+        await save();
+        assertCurrent();
+        sent = true;
+        return { result: this.gateway.send(job, material.review) };
+      });
+      if (!delivery) return;
+      const result = await delivery.result;
+      await this.transact(async (journal, save) => {
+        const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
+        job.state = 'settled'; job.requestId = result.requestId;
+        await save();
+      });
+    } catch (error) {
+      await this.transact(async (journal, save) => {
+        const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
+        if (job.state === 'settled') return;
+        job.state = sent ? 'unknown' : 'released'; job.sent = sent;
+        job.reason = error instanceof OrderRefusal ? error.message : sent ? '结果未明，保留预留。' : '发送前条件变化，已释放预留。';
+        await save();
+      });
+    }
+  }
+
+  async execute(scope: SupplementShelfRequest, action: SupplementOrderCommand, live: () => void) {
+    try {
+      const owner = path.basename(supplementDirectory(this.userData, scope));
+      if (action.kind === 'produce') await this.produce(scope, owner, action, live);
+      else if (action.kind !== 'history') await this.manage(scope, owner, action, live);
+      return await this.transact(async journal => {
+        const account = this.gateway.account(), jobs = allJobs(journal);
+        const grants = journal.grants.filter(row => row.owner === owner).map(row => row.grant);
+        const orders = SupplementOrders.parse({ offers: account.offers, account: accountBalance(account, jobs), grants,
+          jobs: journal.jobs.filter(row => row.owner === owner).map(row => row.job),
+          balances: grants.map(grant => ({ grantId: grant.grantId, available: supplementBalance(grant, jobs) })) });
+        return { ok: true as const, candidates: [], orders };
+      });
+    } catch (error) {
+      return { ok: false as const, message: error instanceof OrderRefusal ? error.message : '当前版本、服务或原单暂不可核实。请刷新原单，继续本地试装。' };
+    }
+  }
+}

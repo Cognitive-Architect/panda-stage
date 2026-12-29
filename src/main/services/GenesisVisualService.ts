@@ -1,3 +1,4 @@
+import { SupplementOrderService, type SupplementGateway } from './SupplementOrderService';
 import { manageSupplementShelf, readSupplement, supplementDirectory } from './supplement-candidates';
 import { materializeSupplement, withdrawSupplement } from '../../domain/services/SupplementPlacement';
 import type { SupplementShelfRequest, SupplementShelfResponse } from '../../shared/genesis-visual-api';
@@ -30,6 +31,7 @@ import type { ProjectService } from './ProjectService';
 type Options = {
   projects: ProjectService;
   userData?: string;
+  supplementGateway?: SupplementGateway;
   importer: AssetImportService;
   getSnapshot(root: string): AssetImportRevisionSnapshot | null;
   getSavedProject(root: string): Project | null;
@@ -59,7 +61,9 @@ export class GenesisVisualService {
   private readonly plans = new Map<string, Planned>();
   private settling: string | null = null;
   private readonly trialBudget;
+  private readonly orders: SupplementOrderService;
   constructor(private readonly options: Options) {
+    this.orders = new SupplementOrderService(options.userData, options.supplementGateway);
     this.trialBudget = options.userData ? createRepairBudgetStore(options.userData) : undefined;
   }
 
@@ -75,6 +79,10 @@ export class GenesisVisualService {
   async shelf(request: SupplementShelfRequest): Promise<SupplementShelfResponse> {
     try {
       const active = this.exactTrialScope(request);
+      if (request.action.kind === 'order') {
+        if (!active.shots.some(shot => shot.id === request.shotId)) throw new Error('镜头已不存在。');
+        return await this.orders.execute({ ...request, project: active }, request.action.command, () => this.exactTrialScope(request));
+      }
       const referenced = (project: Project | null, id: string) => project?.supplementPlacements?.some(
         row => row.sources.some(source => source.candidate.id === id));
       return await manageSupplementShelf(this.options.userData, { ...request, project: active },

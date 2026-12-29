@@ -106,6 +106,7 @@ export async function manageSupplementShelf(userData: string | undefined, reques
   assertLive();
   if (!request.project.shots.some(shot => shot.id === shotId)) throw new Error('镜头已不存在。');
   const directory = supplementDirectory(userData, request);
+  if (action.kind === 'order') throw new Error('请从授权任务入口继续。');
   if (action.kind !== 'list') {
     const { candidate, bytes } = await readSupplement(directory, action.id);
     if (candidate.brief.shotId !== shotId) throw new Error('临时稿来自另一镜头。');

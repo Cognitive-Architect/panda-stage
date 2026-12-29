@@ -94,6 +94,7 @@ import { AnimationSourceRangeSchema } from '../domain/models/animationSourceRang
 import { ManualCameraPoseSchema, ShotCameraAutoFramingSchema, ShotCameraKeySchema, ShotCameraModeSchema } from '../domain/models/shotCamera';
 import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
+import { SupplementOrderCommand } from './supplement-order-api';
 import { GenesisVisualEditSchema, LocalTrialBudget } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
@@ -2006,6 +2007,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('completion.plan'), ...Scene, choices: z.array(GenesisCompletionChoiceSchema).min(1).max(40) }),
   z.strictObject({ name: z.literal('completion.apply'), ...Scene, choices: z.array(GenesisCompletionChoiceSchema).min(1).max(40),
     expectedRevision: TimeMsSchema, allowPartial: z.boolean().optional(), acceptActionChanges: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('visual.supplement'), shotId: z.uuid(), order: SupplementOrderCommand, expectedRevision: TimeMsSchema, ...Scene }),
   z.strictObject({ name: z.literal('visual.plan'), edit: GenesisVisualEditSchema, ...Scene }),
   z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
   z.strictObject({ name: z.literal('script.style.save'), ...Scene, expectedRevision: TimeMsSchema, style: DirectorStyleSchema }),

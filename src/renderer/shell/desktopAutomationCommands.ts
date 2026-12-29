@@ -550,7 +550,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   if (command.name === 'completion.plan' || command.name === 'completion.apply') {
     return fail('UNAVAILABLE', '批量完善需要正式桌面会话。');
   }
-  if (command.name === 'visual.plan' || command.name === 'visual.apply') {
+  if (command.name === 'visual.plan' || command.name === 'visual.apply' || command.name === 'visual.supplement') {
     return { ok: false, code: 'UNAVAILABLE', message: '视觉编辑需要正式桌面会话。' };
   }
   if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply' || command.name === 'character.appearance.source') {
