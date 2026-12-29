@@ -52,10 +52,11 @@ function contactGap(maximum: number, original?: number) {
 type SavedTiming = NonNullable<ReturnType<typeof readHandoffTiming>>;
 const handKey = (value: PropHandoff['first']) => value.actorId + ':' + value.handId;
 
-function handoffDraftTiming(at: number, last: number, release: number[], switchLead: boolean, newAdjacent: boolean, saved?: SavedTiming) {
+function handoffDraftTiming(at: number, last: number, release: number[], switchLead: boolean, newAdjacent: boolean,
+  grasp: number, switchAt: number, saved?: SavedTiming) {
   return {
-    graspFrames: saved ? [saved.first.graspFrame, saved.second.graspFrame] : [at, at + 1],
-    ...(switchLead && { leadSwitchFrame: saved?.leadSwitchFrame ?? at + 2 }),
+    graspFrames: [saved?.first.graspFrame ?? at, at + grasp],
+    ...(switchLead && { leadSwitchFrame: at + switchAt }),
     flightEndFrame: newAdjacent ? last : saved?.flightEndFrame ?? Math.min(last, at + Math.max(...release) + 4),
   };
 }
@@ -69,6 +70,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [settings, setSettings] = useState(() => ({
     hands: saved ? [handKey(saved.first), handKey(saved.second)] : ['', ''],
     marks: saved ? [saved.first.markId, saved.second.markId] : ['', ''],
+    supportPartId: saved?.supportPartId ?? '',
+    grasp: saved && originalStart !== undefined ? saved.second.graspFrame - originalStart : 1,
+    switchAt: saved?.leadSwitchFrame !== undefined && originalStart !== undefined ? saved.leadSwitchFrame - originalStart : 2,
     release: saved && originalStart !== undefined ? [saved.first.releaseFrame - originalStart, saved.second.releaseFrame - originalStart] : [7, 10],
     inherit: saved?.depthMode === 'inherit', switchLead: saved?.leadSwitchFrame !== undefined,
     cut: false, split: false, carry: false, place: saved?.releaseMode === 'place', push: saved ? saved.releasePush ?? { x: 0, y: 0 } : { x: 8, y: -3 },
@@ -108,7 +112,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     const character = snapshot.project.characters.find(row => row.id === definitionId);
     if (character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) return [];
     return contactHandBones(resolveEffectiveRig(character, actor)).map(bone =>
-      ({ actorId: actor.id, handId: bone.id, key: actor.id + ':' + bone.id, name: actor.name + ' · ' + (bone.name ?? '手') }));
+      ({ actorId: actor.id, handId: bone.id, key: actor.id + ':' + bone.id, name: actor.name + ' · ' + (bone.name ?? '手'),
+        supports: character.parts.filter(part => part.partId !== bone.partId) }));
   });
   const handoffAvailable = marks.length >= 2 && new Set(choices.map(row => row.actorId)).size >= 2;
   const mouthTargets = shot.layers.flatMap(actor => {
@@ -184,7 +189,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       ...(lockedCut.carriedPosition && { carry: true as const }),
     } : !lockedCut && settings.cut && next && copy ? { shotId: next.id, propId: copy.id, afterFrame: last,
       ownerId: resolveLayerParentBindingAtTime(copy, 0).parentLayerId ?? null, ...(settings.carry && { carry: true as const }) } : undefined;
-    const timing = handoffDraftTiming(at, last, settings.release, settings.switchLead, newAdjacent, saved);
+    const timing = handoffDraftTiming(at, last, settings.release, settings.switchLead, newAdjacent,
+      settings.grasp, settings.switchAt, saved);
     const grip = (hand: typeof first, i: number) => ({ actorId: hand.actorId, handId: hand.handId,
       markId: settings.marks[i] || marks[i]!.id, graspFrame: timing.graspFrames[i]!, releaseFrame: at + settings.release[i]! });
     const sequence = snapshot.project.editorialSequences?.find(row => row.id === snapshot.project.activeEditorialSequenceId);
@@ -197,7 +203,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     const input: PropHandoff = {
       propId: layer.id, first: grip(first, 0), second: grip(second, 1), ...(cut && { cut }), ...(editorialCut && { editorialCut }),
       leadSwitchFrame: timing.leadSwitchFrame, flightEndFrame: timing.flightEndFrame,
-      ...(settings.place ? { releaseMode: 'place' } : { releasePush: settings.push }),
+      ...(settings.place ? { releaseMode: 'place', ...(settings.supportPartId && { supportPartId: settings.supportPartId }) }
+        : { releasePush: settings.push }),
       depthMode: settings.inherit ? 'inherit' : 'preserve',
     };
     try { setPlan({ snapshot, shotId: shot.id, layerId: layer.id, instance, start: frameTimeMs(playhead), target: targetKey(active), result: planPropHandoff(snapshot.project, shot.id, input) }); }
@@ -286,7 +293,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       {settings.hands.map((value, index) => <div key={index}>
         <label>{index ? '接手人物' : '起手人物'}<select value={value} onChange={event => {
           const picked = event.currentTarget.value;
-          change({ hands: settings.hands.map((item, i) => index === i ? picked : item) });
+          change({ hands: settings.hands.map((item, i) => index === i ? picked : item), ...(index && { supportPartId: '' }) });
         }}><option value="">选择手</option>{choices.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}</select></label>
         <label>{index ? '接手握点' : '起手握点'}<select value={settings.marks[index] || marks[index]!.id} onChange={event => {
           const picked = event.currentTarget.value;
@@ -296,6 +303,10 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           scrubLabel={index ? '拖动调节接手者松手间隔帧' : '拖动调节起手者松手间隔帧'} scope={controlScope + ':release:' + index} value={String(settings.release[index])}
           min={2} max={120} step={1} onCommit={value => change({ release: settings.release.map((item, i) => i === index ? Math.round(value) : item) })} />
       </div>)}
+      <NumericField label="接手间隔帧" scrubLabel="拖动调节接手间隔帧" scope={controlScope + ':grasp'}
+        value={String(settings.grasp)} min={0} max={119} step={1} onCommit={v => change({ grasp: Math.round(v) })} />
+      {settings.switchLead && <NumericField label="换手间隔帧" scrubLabel="拖动调节换手间隔帧" scope={controlScope + ':switch'}
+        value={String(settings.switchAt)} min={0} max={119} step={1} onCommit={v => change({ switchAt: Math.round(v) })} />}
       {old && !saved && <p role="status">旧编排参数无法核实；未准备替换。请按原始参数从自动化入口重排。</p>}
       {lockedCut && <p>重排已采用的交接，沿用原切点 F{lockedCut.frame}；松手间隔从原起拍算起。
         {lockedCut.kind === 'adjacent' && (lockedCut.carriedPosition ? '采纳时会重算下一镜原有接续键。' : '下一镜只核对，不写入。')}</p>}
@@ -305,7 +316,12 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         onChange={event => change({ carry: event.currentTarget.checked })} />{settings.place ? '在下一镜未编排的同道具写入位置接续' : '在下一镜未编排的同道具写入飞出接续'}</label>}
       <label><input type="checkbox" checked={settings.place}
         onChange={event => change({ place: event.currentTarget.checked })} />在松手位置放稳</label>
-      {settings.place && <p>先摆好接手者的放置姿势；松手后保持当前位置，不自动找地面。</p>}
+      {settings.place && <label>松手后支撑<select value={settings.supportPartId}
+        onChange={event => change({ supportPartId: event.currentTarget.value })}>
+        <option value="">原地放稳</option>
+        {choices.find(c => c.key === settings.hands[1])?.supports.map(part =>
+          <option value={part.partId} key={part.partId}>随接手者 · {part.displayName}</option>)}
+      </select></label>}
       {!settings.place && (['x', 'y'] as const).map(axis => <NumericField key={axis} label={axis === 'x' ? '横向推出' : '纵向推出'}
         scrubLabel={axis === 'x' ? '拖动调节横向推出' : '拖动调节纵向推出'} scope={controlScope + ':push:' + axis} value={String(settings.push[axis])}
         min={-100} max={100} step={1} onCommit={value => change({ push: { ...settings.push, [axis]: value } })} />)}

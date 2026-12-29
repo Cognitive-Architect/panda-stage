@@ -12,6 +12,8 @@ export const PropHandoffSchema = z.strictObject({
   leadSwitchFrame: Frame.optional(),
   flightEndFrame: Frame,
   releaseMode: z.literal('place').optional(),
+  /** On release keep the prop at its authored contact on a receiver's Part. */
+  supportPartId: IdSchema.optional(),
   releasePush: z.strictObject({ x: z.number().min(-100).max(100), y: z.number().min(-100).max(100) }).optional(),
   depthMode: z.enum(['preserve', 'inherit']).default('preserve'),
   editorialCut: PropFlightEditorialCutSchema.optional(),

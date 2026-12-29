@@ -6,6 +6,7 @@ import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/charac
 import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
 import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
 import { LayerMotionService } from '../../../src/domain/services/LayerMotionService';
+import { CharacterBoneService } from '../../../src/domain/services/CharacterBoneService';
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
@@ -21,6 +22,41 @@ import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluate
 import { handoffFixture } from '../../helpers/propHandoffFixture';
 
 describe('local prop handoff', () => {
+  it('preserves the handoff pose then follows the selected receiver support through a leg move, reopen and replan', () => {
+    const { project, shotId, input, supportBone, handPart } = handoffFixture({ withSupportPart: true });
+    const actor = project.characters.find(row => row.mode === 'adaptive-parts')!;
+    if (actor.mode !== 'adaptive-parts') throw Error('expected rig');
+    const supportPartId = actor.bones!.find(b => b.id === supportBone)!.partId!;
+    const placement = { ...input, releaseMode: 'place' as const, releasePush: undefined, supportPartId };
+    const service = new CharacterBoneService();
+    const staged = [10, 14].reduce((draft, frame) => service.applyBonePose(draft,
+      { shotId, layerId: input.second.actorId, boneId: supportBone!, timeMs: frameTimeMs(frame), autoKey: true },
+      { 'transform.offsetX': (frame - 10) * 3 }), project);
+    const plan = planPropHandoff(staged, shotId, placement);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
+    const shot = reopened.shots.find(row => row.id === shotId)!;
+    const prop = shot.layers.find(row => row.id === input.propId)!;
+    expect(prop.contactPasses?.[0]?.handoffTiming?.supportPartId).toBe(supportPartId);
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(9)).parentAttachment).toBeUndefined();
+    expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(10))).toMatchObject({
+      parentLayerId: input.second.actorId, parentAttachment: { target: { kind: 'character-part', partId: supportPartId } },
+    });
+    const sample = (frame: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(shot, frameTimeMs(frame), reopened)
+      .layers.find(l => l.id === input.propId)!);
+    expect(sample(10).tx).toBeCloseTo(plan.launch.x, 5);
+    const center = createCharacterPartAnimationClip(reopened, shotId, input.second.actorId).adaptiveBasis.fixedCharacterCenter;
+    const supportAt = (frame: number) => {
+      const actor = evaluateShotAtTime(shot, frameTimeMs(frame), reopened).layers.find(l => l.id === input.second.actorId)!;
+      const bone = actor.characterBonePose!.find(row => row.boneId === supportBone)!.world;
+      return pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(actor, center), { x: bone.tx, y: bone.ty });
+    };
+    const shift = supportAt(14).x - supportAt(10).x;
+    expect(shift).toBeGreaterThan(1);
+    expect(sample(14).tx - sample(10).tx).toBeCloseTo(shift, 4);
+    expect(planPropHandoff(reopened, shotId, placement).changes.at(-1)?.ownerId).toBe(input.second.actorId);
+    expect(() => planPropHandoff(staged, shotId, { ...placement, supportPartId: handPart })).toThrow(/松开的手/);
+    expect(() => planPropHandoff(staged, shotId, { ...placement, releaseMode: undefined })).toThrow(/放稳/);
+  });
   it('plays two named hand contacts, preserves hand authoring and flies on the native editable track', () => {
     const { project, shotId, input } = handoffFixture();
     const plan = planPropHandoff(project, shotId, input);
