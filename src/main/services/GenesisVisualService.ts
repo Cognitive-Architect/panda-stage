@@ -1,3 +1,4 @@
+import { prepareSupplementTrial } from './supplement-trial';
 import { reviewSupplement } from './supplement-materials';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -289,6 +290,18 @@ export class GenesisVisualService {
       };
       const token = recovered?.token ?? randomUUID();
       let trialPins: LocalPropPngPin[] | undefined;
+      if (edit.kind === 'supplement-try') {
+        if (edit.pieces.length !== 1) throw new Error('请选择一件候选试装。');
+        const piece = edit.pieces[0]!;
+        const trial = await prepareSupplementTrial({ ...request, project: this.exactTrialScope(request) }, piece, token,
+          this.options.userData, () => this.exactTrialScope(request));
+        this.exactTrialScope(request);
+        const result = { ok: true as const, shotId: edit.shotId, token, project: trial.draft.project, skinId: token,
+          layerId: trial.draft.layer.id, supplementCandidates: [trial.candidate] };
+        const captured = { ...request, edit: { ...edit, pieces: [{ ...piece, input: { kind: 'candidate' as const, id: trial.candidate.id } }] } };
+        this.rememberPlan(token, { request: captured, staged: trial.staged, result, trialPins: trial.pins });
+        return result;
+      }
       if (edit.kind === 'supplement-review') {
         const actual = this.exactTrialScope(request);
         const { review } = await reviewSupplement({ ...request, project: actual }, edit.brief);
@@ -429,14 +442,18 @@ export class GenesisVisualService {
       const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: recovered ? { ...plan.project, updatedAt: recovered.candidateAt } : plan.project,
         ...(edit.kind === 'skin-recolor' ? { skinId: token } : {}),
         ...(plan.note ? { note: plan.note } : {}) };
-      this.plans.set(token, { request, staged, result, image, repair, original, skinImages, tones, trialPins });
-      for (const old of this.plans.keys()) {
-        if (this.plans.size <= 6) break;
-        if (old !== this.settling) this.plans.delete(old);
-      }
+      this.rememberPlan(token, { request, staged, result, image, repair, original, skinImages, tones, trialPins });
       return result;
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : '不能预演此图层。' };
+    }
+  }
+
+  private rememberPlan(token: string, plan: Planned) {
+    this.plans.set(token, plan);
+    for (const old of this.plans.keys()) {
+      if (this.plans.size <= 6) break;
+      if (old !== this.settling) this.plans.delete(old);
     }
   }
 
@@ -455,6 +472,7 @@ export class GenesisVisualService {
     const prepared = this.plans.get(request.token);
     if (!prepared) return { ok: false, message: '预演已过期，请重新预演。', ...(request.checkOnly ? { uncertain: true } : {}) };
     const { request: captured, result, staged, image, original, repair, skinImages, tones } = prepared;
+    if (captured.edit.kind === 'supplement-try') return { ok: false, message: '此候选只作本地试装。' };
     const freshImageIds = needsFreshImageIds(captured.edit);
     if (request.projectRoot !== captured.projectRoot || request.openInstanceId !== captured.openInstanceId ||
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {

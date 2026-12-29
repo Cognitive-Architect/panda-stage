@@ -26,7 +26,7 @@ export async function executeGenesisVisualCommand(
       const plan = await actions.planVisual({ ...scope, edit: command.edit });
       if (!plan.ok) return { ok: false, code: 'COMMAND_FAILED', message: plan.message, ...(plan.localTrialBudget ? { localTrialBudget: plan.localTrialBudget } : {}) };
       if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return fail('工程已变更。');
-      if (plan.supplementReview && navigation !== shotStore.getNavigationGeneration()) return fail('镜头已切换，请重新核对。');
+      if ((plan.supplementReview || plan.supplementCandidates) && navigation !== shotStore.getNavigationGeneration()) return fail('镜头已切换，请重新核对。');
       if (plan.supplementReview) return { ok: true, data: { changed: false, revision: snapshot.revision,
         shotId: plan.shotId, brief: command.edit.kind === 'supplement-review' ? command.edit.brief : undefined,
         supplementReview: plan.supplementReview } };
@@ -35,6 +35,7 @@ export async function executeGenesisVisualCommand(
       const proposedAssetId = proposed?.source.kind === 'asset' ? proposed.source.assetId : undefined;
       const proposedAsset = plan.project.assets.find(asset => asset.id === proposedAssetId);
       return { ok: true, data: { changed: false, token: plan.token, shotId: plan.shotId, layerId: plan.layerId,
+        ...(plan.supplementCandidates ? { supplementCandidates: plan.supplementCandidates } : {}),
         note: plan.note, ...(plan.localTrialBudget ? { localTrialBudget: plan.localTrialBudget } : {}), ...(plan.skinId ? { skinId: plan.skinId } : {}), revision: snapshot.revision, dirty: snapshot.dirty,
         ...(proposed?.localProp ? { prop: proposed.localProp, position: { x: proposed.x, y: proposed.y } } : {}),
         ...(command.edit.kind === 'gap-patch' && proposedAsset?.kind === 'image' && proposedAsset.derivedSource?.gapPatch

@@ -1,4 +1,7 @@
-import type { SupplementBrief } from '../../src/shared/part-supplement-api';
+import { pasteSupplement } from '../../src/main/services/supplement-candidates';
+import { resolveActiveSkinIdAtTime } from '../../src/domain/selectors/layerCharacterAppearance';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import type { SupplementPiece, SupplementBrief } from '../../src/shared/part-supplement-api';
 import { prepareSupplementPixels } from '../../src/main/services/supplement-materials';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import * as windowsVolume from '../../src/main/services/windows-volume';
@@ -1177,6 +1180,89 @@ it('re-encodes only the crop without hidden RGB, protects the mask and never inv
   const result = await visual.plan({ ...capture(), edit: { kind: 'supplement-review', shotId, brief } });
   expect(result).toMatchObject({ ok: true, supplementReview: { images: [], called: false } });
 });
+
+it('pastes exactly 896 pixels and preserves all four channels for 5,184 outer and 64 protected pixels', () => {
+  const width = 96, height = 64;
+  const crop = {x: 20, y: 11, width: 40, height: 24}, guard = {x:27,y:20,width:8,height:8};
+  const source = { width, height, data: new Uint8ClampedArray(width * height * 4) };
+  const patch = { width, height, data: source.data.slice() };
+  for (let i = 0; i < source.data.length; i += 4) {
+    source.data.set([i % 249,23,51, i % 31 ? 130 : 0], i);
+    patch.data.set([40,175,244,225], i);
+  }
+  const settings = { feather: 0, dx: 0, dy: 0 };
+  const out = pasteSupplement(source, patch, 'native', crop, [guard], settings);
+  const soft = pasteSupplement(source, patch, 'native', crop, [guard], { ...settings, feather: 3 });
+  let outer = 0, protectedPixels = 0, replaced = 0, mismatches = 0;
+  for (let y = 0; y < height; ++y) for (let x = 0; x < width; ++x) {
+    const i = (y * width + x) * 4;
+    const outside = x < 20 || y < 11 || x >= 60 || y >= 35;
+    const protectedPixel = x >= 27 && y >= 20 && x < 35 && y < 28;
+    if (outside) outer++; else if (protectedPixel) protectedPixels++; else replaced++;
+    for (let c = i; c < i + 4; ++c) {
+      if (out.data[c] !== (outside || protectedPixel ? source : patch).data[c]) mismatches++;
+      if ((outside || protectedPixel) && soft.data[c] !== source.data[c]) mismatches++;
+    }
+  }
+  expect({ outer, protectedPixels, replaced, mismatches }).toEqual({ outer:5184, protectedPixels:64, replaced:896, mismatches:0 });
+  expect(soft.data[(11 * width + 20) * 4 + 1]).toBeLessThan(175);
+  const padded = prepareSupplementPixels(patch, crop, [guard]);
+  const projected = pasteSupplement(source, decodePngBufferToRgba(Buffer.from(padded.png,'base64')), 'padded', crop, [guard], settings);
+  expect(Buffer.from(projected.data).equals(Buffer.from(out.data))).toBe(true);
+});
+
+async function trialWorkspace() {
+  const w = await localSkinTrialFixture();
+  const brief = handBrief(w);
+  const { asset } = w.hand!;
+  const source = recordPartSourceEvidence(w.before, asset.id, asset.sha256!, { use: 'project-use', decision: 'allowed', basis: '自制手稿' });
+  w.editor.updateProject(source,'登记许可'); await w.sync();
+  const { width, height } = asset;
+  const data = new Uint8ClampedArray(width * height * 4).fill(255);
+  data.fill(0,0,4);
+  const bytes = encodeRgbaToPngBuffer({width,height,data});
+  const review = await w.visual.plan({...w.capture(),edit:{kind:'supplement-review',shotId:w.shotId,brief}});
+  if (!review.ok || !review.supplementReview) throw Error('missing review');
+  const input = { kind:'import' as const, origin:'manual' as const, layout:'native' as const, png:bytes.toString('base64') };
+  const piece: SupplementPiece = { brief, input, reviewId:review.supplementReview.reviewId,
+    feather:0, dx:0, dy:0, useConfirmed:true, includesProp:false };
+  const planTrial = (one = piece, visual = w.visual) => visual.plan({...w.capture(),edit:{kind:'supplement-try',shotId:w.shotId,pieces:[one]}});
+  return { ...w, piece, input, planTrial, asset };
+}
+
+it('registers only a private same-size part for the affected frames and isolates bad, opaque or unwritable returns', async () => {
+  const w = await trialWorkspace();
+  const { shotId, root, options, asset, body, capture, piece, input, planTrial } = w;
+  const before = capture(), oldFiles = await readdir(path.join(root,'assets'));
+  const fit = await planTrial();
+  if (!fit.ok) throw Error(fit.message);
+  expect(fit.localTrialBudget).toBeUndefined();
+  expect(fit.project.assets.at(-1)).toMatchObject({ width:asset.width,height:asset.height });
+  const shot = fit.project.shots.find(row=>row.id===shotId)!;
+  const actor = fit.project.characters.find(row=>row.id===w.actor.id)!;
+  const observe = (frame: number) => resolveActiveSkinIdAtTime(actor,body.layer,shot.timelineEvents,frameTimeMs(frame,fit.project.fps));
+  expect([2,3,5,7,8].map(observe)).toEqual([null,fit.skinId,fit.skinId,fit.skinId,null]);
+  const candidate = fit.supplementCandidates![0]!;
+  expect(candidate.origin).toBe('manual');
+  const recovered = await planTrial({...piece,input:{kind:'candidate',id:candidate.id}},new GenesisVisualService(options));
+  expect(recovered).toMatchObject({ok:true,supplementCandidates:[candidate]});
+  expect(await planTrial({...piece,includesProp:true})).toMatchObject({ ok:false,message:expect.stringContaining('碗') });
+  expect(await planTrial({...piece,useConfirmed:false})).toMatchObject({ ok:false,message:expect.stringContaining('使用') });
+  const broken = new GenesisVisualService({...options,userData:path.join(root,'project.json')});
+  expect(await planTrial(piece,broken)).toMatchObject({ ok:false,message:expect.stringContaining('临时稿') });
+  for (const width of [asset.width - 1, asset.width]) {
+    const png = encodeRgbaToPngBuffer({width,height:asset.height,data:new Uint8ClampedArray(width*asset.height*4).fill(255)}).toString('base64');
+    expect(await planTrial({...piece,input:{...input,png}})).toMatchObject({ok:false,message:expect.stringContaining(width===asset.width?'透明':'PNG')});
+  }
+  expect(capture()).toEqual(before);
+  expect(await readdir(path.join(root,'assets'))).toEqual(oldFiles);
+  const image = fit.project.assets.at(-1)!;
+  const read = w.visual.readCandidateImage({projectRoot:root,assetId:image.id,sha256:image.sha256!});
+  expect(read).toMatchObject({ok:true,status:'ready',width:asset.width,height:asset.height});
+  const pending = planTrial();
+  w.editor.updateProject({...before.project,name:'换版'},'换版'); await w.sync();
+  expect(await pending).toMatchObject({ok:false});
+},20000);
 
 async function settledLocalSkinTrialFixture() {
   const context=await localSkinTrialFixture();

@@ -1,3 +1,4 @@
+import { SupplementTrialControls } from './SupplementTrialControls';
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { Layer, Project, Shot, ImageAsset } from '../../../domain';
 import type { CompositionCrop } from '../../../domain/models/compositionCrop';
@@ -191,5 +192,7 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     {error && <p role="alert">{error}</p>}
     {reviewed && !current && <p role="status">工程版本已变，请重新核对。</p>}
     {current && <MaterialList review={current.data}/>}
+    {current?.brief.target.kind === 'part' && <SupplementTrialControls key={current.data.reviewId} brief={current.brief} review={current.data}
+      scope={scope} disabled={disabled} active={active}/>}
   </div>;
 }

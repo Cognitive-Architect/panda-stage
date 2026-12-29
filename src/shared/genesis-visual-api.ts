@@ -1,4 +1,4 @@
-import { SupplementReviewEditSchema, SupplementReviewSchema } from './part-supplement-api';
+import { SupplementCandidateSchema, SupplementTryEditSchema, SupplementReviewEditSchema, SupplementReviewSchema } from './part-supplement-api';
 import { CompositionCropSchema } from '../domain/models/compositionCrop';
 import { SourceVersionSchema } from '../domain/models/localProp';
 import { z } from 'zod';
@@ -17,7 +17,7 @@ const ExternalBounds = z.strictObject({ allowedCrop: CompositionCropSchema, curr
   maxCostMinor: z.int().nonnegative().max(1_000_000_000), maxAttempts: z.int().min(1).max(32) });
 const Scope = { shotId: z.uuid() };
 export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
-  SupplementReviewEditSchema,
+  SupplementReviewEditSchema, SupplementTryEditSchema,
   z.strictObject({ kind: z.literal('expression-tone'), ...Scope, layerId: z.uuid(), color: Color,
     expressionIds: z.array(z.uuid()).min(1).optional(), alsoCharacterIds: z.array(z.uuid()).optional() }),
   z.strictObject({ kind: z.literal('skin-recolor'), ...Scope, layerId: z.uuid(),
@@ -83,7 +83,7 @@ export const GenesisVisualPlanRequestSchema = Session.extend({ edit: GenesisVisu
 export const GenesisVisualCommitRequestSchema = Session.extend({ token: z.uuid(), checkOnly: z.boolean().optional() }).strict();
 export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failure.extend({ localTrialBudget: LocalTrialBudget.optional(), localTrialVersionConflict: z.literal(true).optional() }), z.strictObject({
   ok: z.literal(true), localTrialBudget: LocalTrialBudget.optional(), token: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), project: ProjectSchema, skinId: z.uuid().optional(), note: z.string().optional(), externalReview: PropExternalReviewSchema.optional(),
-  supplementReview: SupplementReviewSchema.optional(),
+  supplementReview: SupplementReviewSchema.optional(), supplementCandidates: z.array(SupplementCandidateSchema).optional(),
 })]);
 export const GenesisVisualCommitResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
   ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(),
