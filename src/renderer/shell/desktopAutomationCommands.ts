@@ -43,6 +43,7 @@ import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sc
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
+import { planAssistedHandoff } from '../../domain/services/HandoffReachService';
 import { planPropMouthAction } from '../../domain/services/PropMouthActionService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
@@ -941,7 +942,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
-      const { project, ...receipt } = planPropHandoff(current.project, command.shotId, command.input);
+      const assisted = command.reach && planAssistedHandoff(current.project, command.shotId, command.input, command.reach);
+      if (assisted?.status === 'constraint') {
+        if (command.name === 'prop.handoff.apply') throw Error(assisted.message);
+        const previewed = command.previewInEditor === true && assisted.firstMiss !== undefined &&
+          previewDraft(current.project, command.shotId, 'shot', { width: current.project.width, height: current.project.height,
+            fit: 'contain', startTimeMs: frameTimeMs(assisted.firstMiss) });
+        return { ok: true, data: { ...assisted, revision: current.revision, previewed, changed: false } };
+      }
+      const { project, ...native } = assisted?.plan ?? planPropHandoff(current.project, command.shotId, command.input);
+      const receipt = { ...native, ...(assisted && { attempts: assisted.attempts, chosen: assisted.chosen }) };
       if (command.name === 'prop.handoff.plan') {
         const previewed = command.previewInEditor === true && previewDraft(receipt.split ? editorialView(project, receipt.split.sequenceId) : project,
           command.shotId, receipt.split || receipt.transfer ? 'project' : 'shot');

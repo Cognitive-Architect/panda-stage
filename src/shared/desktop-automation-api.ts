@@ -33,7 +33,7 @@ import { KneeAuditionSchema, KneePlaceholderSchema } from '../domain/models/knee
 import { DirectorCameraRequestSchema, SceneCutEditSchema, SceneCutRequestSchema } from '../domain/models/editorialCameraCut';
 import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
-import { AuthoredPropCatchSchema, PropHandoffSchema } from '../domain/models/propHandoff';
+import { AuthoredPropCatchSchema, HandoffReachSchema, PropHandoffSchema } from '../domain/models/propHandoff';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { CharacterReachInputSchema } from '../domain/models/characterReach';
 import { MotionJoinSchema } from '../domain/models/motionJoin';
@@ -1198,8 +1198,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     columns: z.number().int().min(1).max(99), spacing: z.number().positive().max(1920), reverse: z.boolean().optional() }) }),
   z.strictObject({ name: z.literal('prop.group.member'), ...GuardedScene, groupId: z.uuid(), memberId: z.uuid(),
     timeMs: TimeMsSchema, action: z.enum(['independent', 'return']) }),
-  z.strictObject({ name: z.literal('prop.handoff.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema, previewInEditor: z.literal(true).optional() }),
-  z.strictObject({ name: z.literal('prop.handoff.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema }),
+  z.strictObject({ name: z.literal('prop.handoff.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: PropHandoffSchema, reach: HandoffReachSchema.optional(), previewInEditor: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('prop.handoff.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: PropHandoffSchema, reach: HandoffReachSchema.optional() }),
   z.strictObject({ name: z.literal('prop.handoff.catch.plan'), ...GuardedScene, input: AuthoredPropCatchSchema,
     previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('prop.handoff.catch.apply'), ...GuardedScene, input: AuthoredPropCatchSchema }),

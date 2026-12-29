@@ -21,7 +21,7 @@ import { LayerVisualEffectsSchema } from './layerVisualEffects';
 import { LayerCoverageMaskTargetsSchema } from './layerCoverageMask';
 import { FlaInstanceColorSchema } from '../../shared/fla-instance-color';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
-import { ShotMotionSchema, type ShotMotion } from './animationCore';
+import { AnimationTrackSchema, ShotMotionSchema, type ShotMotion } from './animationCore';
 import { LAYER_ANCHOR } from '../constants';
 import { LAYER_DEPTH_MAX, LAYER_DEPTH_MIN } from '../constants';
 import { AnimationKeySchema } from './animationKeys';
@@ -379,6 +379,8 @@ const ContactPassSchema = z.strictObject({
     keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
       after: AnimationKeySchema.optional() })).max(320) })).max(2),
   locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
+  lean: z.strictObject({ layerId: IdSchema, createdMotion: z.boolean(),
+    tracks: z.array(AnimationTrackSchema).min(1).max(3) }).optional(),
   createdMotion: z.boolean(), seatTiming: SeatSupportInputSchema.omit({ shotId: true, layerId: true }).optional(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(), catchTiming: GeneratedPropCatchTimingSchema.optional(),
   handoffSource: z.strictObject({ shotId: IdSchema, propId: IdSchema }).optional(),
 });

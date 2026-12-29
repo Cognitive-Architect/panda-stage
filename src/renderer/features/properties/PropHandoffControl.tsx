@@ -7,6 +7,8 @@ import { editorialView } from '../../../domain/selectors/editorialClock';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { resolveLayerParentBindingAtTime } from '../../../domain/layer-parent-space';
 import { HandoffReachError, planAuthoredPropCatch, planPropHandoff, readHandoffTiming } from '../../../domain/services/PropHandoffService';
+import { planAssistedHandoff, type AssistedHandoff } from '../../../domain/services/HandoffReachService';
+import type { HandoffReach } from '../../../domain/models/propHandoff';
 import { planPropMouthAction } from '../../../domain/services/PropMouthActionService';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -71,6 +73,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     hands: saved ? [handKey(saved.first), handKey(saved.second)] : ['', ''],
     marks: saved ? [saved.first.markId, saved.second.markId] : ['', ''],
     supportPartId: saved?.supportPartId ?? '',
+    reachPosture: 'unknown' as HandoffReach['posture'], torsoPartId: '', maxOfferPx: 32,
     grasp: saved && originalStart !== undefined ? saved.second.graspFrame - originalStart : 1,
     switchAt: saved?.leadSwitchFrame !== undefined && originalStart !== undefined ? saved.leadSwitchFrame - originalStart : 2,
     release: saved && originalStart !== undefined ? [saved.first.releaseFrame - originalStart, saved.second.releaseFrame - originalStart] : [7, 10],
@@ -104,6 +107,8 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [mouthPlan, setMouthPlan] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number;
     value: ReturnType<typeof planPropMouthAction> }>();
   const [error, setError] = useState<string | HandoffReachError>('');
+  const [review, setAssistance] = useState<{ snapshot: EditorProjectSnapshot; trial: AssistedHandoff; time: number }>();
+  const assistance = review?.snapshot === snapshot && review.time === currentTimeMs ? review.trial : undefined;
   const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
   const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
   const choices = shot.layers.flatMap(actor => {
@@ -157,17 +162,20 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const atFrame = (time: number) => frameTimeMs(frameIndexForTimeMs(time, snapshot.project.fps), snapshot.project.fps);
   const lockedCut = active.kind === 'linked' ? active.cut : undefined;
   const canPrepare = active.kind !== 'ambiguous' && active.kind !== 'counterpart' && (!old || !!saved);
-  if (!choices.length && (!mouthCapableChoices.length || old || !canPrepare)) return null;
+  const lockedGiver = saved && shot.layers.some(actor => actor.id === saved.first.actorId && actor.locked);
+  if (!lockedGiver && !choices.length && (!mouthCapableChoices.length || old || !canPrepare)) return null;
   const exactFocus = () => {
     const now = timelineUiStore.getSnapshot().currentTimeMs;
     return atFrame(now) === atFrame(currentTimeMs) && targetKey(activeAtTime(layer, shot.id, now)) === targetKey(active);
   };
   const live = () => !suspended && shotStore.getCurrentShotId() === shot.id && selectionStore.getSelectedLayerId() === layer.id &&
     editorProjectStore.getProjectInstanceId() === instance && editorProjectStore.getEditingSnapshot() === snapshot && exactFocus();
-  const change = (patch: Partial<typeof settings>) => { setSettings(value => ({ ...value, ...patch })); setPlan(undefined); setCatchPlan(undefined); setError(''); };
-  const prepare = () => {
+  const change = (patch: Partial<typeof settings>) => {
+    setSettings(value => ({ ...value, ...patch })); setPlan(undefined); setCatchPlan(undefined); setError(''); setAssistance(undefined);
+  };
+  const prepare = (reach = false) => {
     if (!live() || !canPrepare) return;
-    setError(''); setPlan(undefined);
+    setError(''); setPlan(undefined); setAssistance(undefined);
     const first = choices.find(row => row.key === settings.hands[0]), second = choices.find(row => row.key === settings.hands[1]);
     if (!first || !second) { setError('请选择两人的手。'); return; }
     const playhead = frameIndexForTimeMs(currentTimeMs);
@@ -207,7 +215,15 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         : { releasePush: settings.push }),
       depthMode: settings.inherit ? 'inherit' : 'preserve',
     };
-    try { setPlan({ snapshot, shotId: shot.id, layerId: layer.id, instance, start: frameTimeMs(playhead), target: targetKey(active), result: planPropHandoff(snapshot.project, shot.id, input) }); }
+    try {
+      const trial = reach ? planAssistedHandoff(snapshot.project, shot.id, input, {
+        posture: settings.reachPosture, torsoPartId: settings.torsoPartId || undefined, maxOfferPx: settings.maxOfferPx,
+      }) : undefined;
+      if (trial) setAssistance({ snapshot, trial, time: currentTimeMs });
+      if (trial?.status === 'constraint') { setError(trial.message); return; }
+      setPlan({ snapshot, shotId: shot.id, layerId: layer.id, instance, start: frameTimeMs(playhead), target: targetKey(active),
+        result: trial?.plan ?? planPropHandoff(snapshot.project, shot.id, input) });
+    }
     catch (cause) { setError(cause instanceof HandoffReachError ? cause : cause instanceof Error ? cause.message : '无法准备交接。'); }
   };
   const prepareCatch = () => {
@@ -287,13 +303,18 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const result = plan?.snapshot === snapshot && plan.shotId === shot.id && plan.layerId === layer.id &&
     plan.instance === instance && plan.start === atFrame(currentTimeMs) && plan.target === targetKey(active) ? plan : undefined;
   return <details className="animation-curve-fields prop-handoff-control">
-    <summary>{handoffAvailable ? '双人道具争抢与交接' : choices.length ? '道具接住' : '道具与嘴边'}</summary>
+    <summary>{handoffAvailable || lockedGiver ? '双人道具争抢与交接' : choices.length ? '道具接住' : '道具与嘴边'}</summary>
     <fieldset disabled={suspended}>
+      {lockedGiver && <div role="status">原递物人已锁定，保留原演法。
+        {onPreview && <Button variant="secondary" onClick={() => {
+          if (live()) onPreview(snapshot.project, frameTimeMs(saved.second.graspFrame), false);
+        }}>回看原动作 · F{saved.second.graspFrame}</Button>}
+      </div>}
       {handoffAvailable && <>
       {settings.hands.map((value, index) => <div key={index}>
         <label>{index ? '接手人物' : '起手人物'}<select value={value} onChange={event => {
           const picked = event.currentTarget.value;
-          change({ hands: settings.hands.map((item, i) => index === i ? picked : item), ...(index && { supportPartId: '' }) });
+          change({ hands: settings.hands.map((item, i) => index === i ? picked : item), ...(index && { supportPartId: '', torsoPartId: '' }) });
         }}><option value="">选择手</option>{choices.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}</select></label>
         <label>{index ? '接手握点' : '起手握点'}<select value={settings.marks[index] || marks[index]!.id} onChange={event => {
           const picked = event.currentTarget.value;
@@ -327,7 +348,31 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         min={-100} max={100} step={1} onCommit={value => change({ push: { ...settings.push, [axis]: value } })} />)}
       {active.kind === 'ambiguous' && <p role="alert">播放头同时命中多段交接，未选择或覆盖任何旧段。</p>}
       {active.kind === 'counterpart' && <p role="status">这里是接续镜头；请从原镜头的交接道具重排。</p>}
-      <Button variant="secondary" disabled={!canPrepare} onClick={prepare}>从播放头检查握持与脱手</Button>
+      <Button variant="secondary" disabled={!canPrepare} onClick={() => prepare()}>从播放头检查握持与脱手</Button>
+      {!lockedCut && !settings.cut && !settings.split && <details>
+        <summary>够不到时试近取</summary>
+        <label>接手者姿势<select value={settings.reachPosture}
+          onChange={e => change({ reachPosture: e.currentTarget.value as HandoffReach['posture'] })}>
+          <option value="unknown">保持原姿</option><option value="seated">坐姿</option><option value="standing">站姿</option>
+        </select></label>
+        {settings.reachPosture === 'seated' && <label>前倾上身<select value={settings.torsoPartId}
+          onChange={e => change({ torsoPartId: e.currentTarget.value })}>
+          <option value="">不前倾</option>
+          {choices.find(c => c.key === settings.hands[1])?.supports.filter(p => p.partId !== settings.supportPartId).map(part =>
+            <option value={part.partId} key={part.partId}>{part.displayName}</option>)}
+        </select></label>}
+        <NumericField label="最多递近（像素）" scrubLabel="拖动调整递近距离" scope={controlScope + ':offer'}
+          value={String(settings.maxOfferPx)} min={0} max={120} step={1} onCommit={value => change({ maxOfferPx: value })} />
+        <Button variant="secondary" disabled={!canPrepare} onClick={() => prepare(true)}>按顺序试近取</Button>
+        {assistance?.attempts.map((attempt, i) => <div key={i}>
+          {attempt.step} · {attempt.message}
+          {attempt.status === 'reached' ? ' · 可接' : attempt.frame !== undefined &&
+            ' · F' + attempt.frame + ' 差 ' + attempt.residual?.toFixed(1) + ' px'}
+        </div>)}
+        {assistance?.attempts[0]?.frame !== undefined && onPreview && <Button variant="secondary" onClick={() => {
+          if (live()) onPreview(snapshot.project, frameTimeMs(assistance.attempts[0]!.frame!), false);
+        }}>回看原动作 · F{assistance.attempts[0].frame}</Button>}
+      </details>}
       {result && <>
         <output>{result.result.changes.map(row => row.frame + ' 帧 ' + row.name).join(' → ')}
           {result.result.transfer && ' · 下一镜衔接已核对'}

@@ -21,6 +21,15 @@ export const PropHandoffSchema = z.strictObject({
 });
 export type PropHandoff = z.input<typeof PropHandoffSchema>;
 
+/** Explicit trial allowances. A seated actor never receives a root translation. */
+export const HandoffReachSchema = z.strictObject({
+  posture: z.enum(['seated', 'standing', 'unknown']),
+  torsoPartId: IdSchema.optional(),
+  maxLeanDeg: z.number().min(0).max(15).default(9),
+  maxOfferPx: z.number().min(0).max(120).default(32),
+});
+export type HandoffReach = z.input<typeof HandoffReachSchema>;
+
 export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, outputFps: true, editorialCut: true, cut: true });
 
 /** Confirm an existing native flight where a named hand and grip already meet. */

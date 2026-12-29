@@ -19,6 +19,39 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { handoffFixture } from '../helpers/propHandoffFixture';
 import { mouthFixture } from '../helpers/propMouthFixture';
 
+it('rechecks nearby grip candidates on adoption and previews a constraint without writing', () => {
+  const { project, shotId, input } = handoffFixture();
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const marks = shot.layers.find(l => l.id === input.propId)!.contactMarks!;
+  marks.push({ ...structuredClone(marks[1]!), id: randomUUID() });
+  marks[1]!.start.x += 40;
+  const sessionId = randomUUID(), preview = vi.fn(() => true);
+  editor.open('/reach.pandastage', project);
+  try {
+    const run = (name: 'prop.handoff.plan' | 'prop.handoff.apply') =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+        command: { name, session: { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId() },
+          expectedRevision: editor.getSnapshot()!.revision, shotId, input, reach: { posture: 'unknown', maxOfferPx: 0 },
+          ...(name === 'prop.handoff.plan' && { previewInEditor: true }) },
+      }), preview);
+    const before = editor.getSnapshot()!;
+    expect(run('prop.handoff.plan')).toMatchObject({ ok: true, data: { chosen: '换握点', previewed: true } });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(run('prop.handoff.apply')).toMatchObject({ ok: true, data: { chosen: '换握点', status: 'applied' } });
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+    const far = structuredClone(project);
+    far.shots.find(s => s.id === shotId)!.layers.find(l => l.id === input.second.actorId)!.x -= 200;
+    editor.open('/far.pandastage', far);
+    const original = editor.getSnapshot()!;
+    expect(run('prop.handoff.plan')).toMatchObject({ ok: true, data: { status: 'constraint', previewed: true,
+      firstMiss: input.second.graspFrame, changed: false } });
+    expect(run('prop.handoff.apply')).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(original);
+  } finally { editor.clear(); }
+});
+
 it.each([false, true])('aligns an animated pair without changing the actor (palm hold %s)', carry => {
   const { project, shotId, input: baseInput, palm } = mouthFixture();
   const input = carry ? { ...baseInput, palmHold: { markId: palm.id, releaseFrame: 9 } } : baseInput;

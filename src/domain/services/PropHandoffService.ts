@@ -124,7 +124,8 @@ export function readHandoffTiming(project: Project, shot: Shot, prop: Layer, pas
 }
 
 export class HandoffReachError extends Error {
-  constructor(readonly shotId: string, readonly propId: string, readonly frame: number, grip: string, residual: number) {
+  constructor(readonly shotId: string, readonly propId: string, readonly frame: number, grip: string, readonly residual: number,
+    readonly actorId: string, readonly actual: Point, readonly target: Point) {
     super(grip + '在第 ' + frame + ' 帧够不到（差 ' + residual.toFixed(1) + ' px）。'
       + '先调腕、臂、肩。坐姿可保持支撑稍前倾，再试换握点、让未锁定的递物人递近或换接法。仅站姿可走近，起身或蹲下另排。');
   }
@@ -159,7 +160,8 @@ function assertVisibleMappedPalm(project: Project, shot: Shot, actor: Layer,
 
 /** Native owner transitions and child pose continuity, then bounded IK on the
  * two hand pivots. The prop never reads either solved hand as its parent. */
-export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId: () => string = () => crypto.randomUUID()): HandoffResult {
+export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff, createId: () => string = () => crypto.randomUUID(),
+  stage?: (clean: Project) => { project: Project; lean?: ContactPass['lean'] }): HandoffResult {
   const input = PropHandoffSchema.parse(raw);
   assertShotEditable(saved, shotId);
   const initial = saved.shots.find(row => row.id === shotId);
@@ -228,7 +230,8 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
       : active(first) ? first : active(second) ? second : undefined;
   };
 
-  let next = project;
+  const staged = stage?.(project);
+  let next = staged?.project ?? project;
   const changes: { frame: number; ownerId: string | null; name: string }[] = [];
   let previous: string | null | undefined;
   for (let frame = start; frame <= release; frame++) {
@@ -337,7 +340,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
         const actual = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(performer, center), { x: leaf.tx, y: leaf.ty });
         const residual = Math.hypot(actual.x - target.x, actual.y - target.y);
         if (residual > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) {
-          throw new HandoffReachError(shotId, prop.id, frame, grip.actor.name + ' · ' + grip.mark.name, residual);
+          throw new HandoffReachError(shotId, prop.id, frame, grip.actor.name + ' · ' + grip.mark.name, residual, grip.actorId, actual, target);
         }
         maxResidual = Math.max(maxResidual, residual);
       }
@@ -375,7 +378,8 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     transfer = linked.receipt;
   }
   const { first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode } = input;
-  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link, handoffTiming: {
+  return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link,
+    ...(staged?.lean && { lean: staged.lean }), handoffTiming: {
     first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode,
     ...(support && { supportPartId: support.partId }),
   } }),
