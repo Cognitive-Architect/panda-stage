@@ -351,6 +351,12 @@ export const SeriesRecommendationIntentSchema = z.enum(['balanced', 'stable', 'e
 export type SeriesRecommendationIntent = z.infer<typeof SeriesRecommendationIntentSchema>;
 export const SeriesRecommendationEchoSchema = z.strictObject({ resourceRecordId: id, version: reviewHash });
 export type SeriesRecommendationEcho = z.infer<typeof SeriesRecommendationEchoSchema>;
+export const SeriesRepetitionSchema = z.enum(['signature', 'occasional', 'avoid-repeat']);
+export type SeriesRepetition = z.infer<typeof SeriesRepetitionSchema>;
+const setRepetition = z.strictObject({
+  ...base, action: z.literal('set-repetition'), episodeId: id, reference: SeriesRecommendationEchoSchema,
+  preference: z.union([SeriesRepetitionSchema, z.literal('auto')]), recommendationStyle: label.optional(),
+});
 const recommendationTarget = performanceRange;
 export type SeriesRecommendationTarget = z.infer<typeof recommendationTarget>;
 export type SeriesRecommendationAdjustmentKind = 'review-conditions' | 'fit-duration' | 'review-playback' |
@@ -395,7 +401,7 @@ const query = z.strictObject({
     !row.resourceStatus && !row.includeMethodReferences),
   'Pair continuity requires two explicit identities, pinned story time and a saved Shot; use a separate query for recommendations.')
   .refine(validRecommendationIntent, 'Recommendation intent requires a receiving work; intentional echo requires an exact reference.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, SeriesAssemblyHandRepair, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, suggestCloseout, decideCloseout, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, prepareFlashback, locateResource, assetReferences, query, rejectStyleSuggestion, decideStyleSuggestion, withdrawStyleDecision, backupStyleDecisions, listStyleDecisionBackups, previewStyleDecisionBackup, restoreStyleDecisionBackup, inspectMethodEvidence, previewMethodEvidence, confirmMethodEvidence, prepareHandoff, previewHandoff, ...voiceActions]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, SeriesAssemblyHandRepair, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, suggestCloseout, decideCloseout, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, setRepetition, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, prepareFlashback, locateResource, assetReferences, query, rejectStyleSuggestion, decideStyleSuggestion, withdrawStyleDecision, backupStyleDecisions, listStyleDecisionBackups, previewStyleDecisionBackup, restoreStyleDecisionBackup, inspectMethodEvidence, previewMethodEvidence, confirmMethodEvidence, prepareHandoff, previewHandoff, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
@@ -415,7 +421,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
 });
 export const WorkbenchPerformanceCommandSchema = z.union([
   SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, SeriesAssemblyHandRepair,
-  projectContext, link, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
+  projectContext, link, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude, setRepetition,
   previewRemoval, clearPerformance, workbenchQuery, suggestCloseout, decideCloseout, rejectStyleSuggestion, decideStyleSuggestion, withdrawStyleDecision, backupStyleDecisions, listStyleDecisionBackups, previewStyleDecisionBackup, restoreStyleDecisionBackup, inspectMethodEvidence, previewMethodEvidence, confirmMethodEvidence, searchPerformances, observePerformance, prepareFlashback, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({

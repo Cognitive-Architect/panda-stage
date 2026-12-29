@@ -26,7 +26,7 @@ import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, snapToFrame } fro
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
-  DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
+  DesktopSeriesCommandSchema, SeriesRepetitionSchema, type SeriesRepetition, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
   type DesktopSeriesCommand, type SeriesRecommendationEcho, type SeriesRecommendationAdjustmentCost, type SeriesRecommendationTarget, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
@@ -66,6 +66,9 @@ const SeriesStoreSchema = z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
     assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
+    repetitionChoices: z.array(z.strictObject({
+      episodeId: z.string(), resourceRecordId: z.string(), version: z.hash('sha256'), preference: SeriesRepetitionSchema,
+    })).optional(),
     styleDecisions: z.array(SeriesStyleDecisionSchema).max(128).optional(),
     closeoutDismissals: z.array(z.strictObject({ token: z.hash('sha256'), episodeId: z.string(), shotId: z.uuid(), recordedBy: z.string().min(1).max(256) })).max(512).optional(),
     methodEvidenceLinks: z.array(SeriesMethodEvidenceLinkSchema).max(128).optional(),
@@ -647,7 +650,7 @@ function removeDecisionHabit(series: Series, decision: SeriesStyleDecision) {
 }
 
 function matchesRecommendationScope(scope: NonNullable<Resource['approval']>['scope'],
-  query: Extract<DesktopSeriesCommand, { action: 'query' }>) {
+  query: Extract<DesktopSeriesCommand, { action: 'query' | 'set-repetition' }>) {
   return scope.kind === 'series' || (scope.kind === 'work' ? scope.episodeId === query.episodeId :
     scope.kind === 'style' && scope.label === query.recommendationStyle);
 }
@@ -973,8 +976,8 @@ export function createDesktopAutomationSeries(options: {
         command.action === 'list-style-decision-backups' || command.action === 'preview-style-decision-backup' || command.action === 'restore-style-decision-backup';
       const methodEvidence = command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence';
       const closeout = command.action === 'suggest-closeout' || command.action === 'decide-closeout';
-      const forTarget = closeout || styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
-      const currentScope = ((closeout || command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision || methodEvidence) &&
+      const forTarget = command.action === 'set-repetition' || closeout || styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
+      const currentScope = ((command.action === 'set-repetition' || closeout || command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision || methodEvidence) &&
         command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
       if (closeout && editor?.dirty) return reject('先保存本集，再核对收工建议。');
@@ -1036,6 +1039,28 @@ export function createDesktopAutomationSeries(options: {
       return ok({ episodeId: command.episode.episodeId, projectId: command.episode.projectId });
     }
     if (!series) return reject('Link at least one episode before using its continuity.');
+    if (command.action === 'set-repetition') {
+      const { episodeId, reference, preference } = command;
+      const resource = series.resources.find(row => row.id === reference.resourceRecordId);
+      const source = series.episodes.find(row => row.episodeId === resource?.episodeId);
+      const approval = resource && approvalsOf(resource).find(row =>
+        row.performance?.usage === 'example' && row.performance.styleChoice?.motive !== 'constraint' &&
+        matchesRecommendationScope(row.scope, command) && fingerprint([resource.sourcePin, row]) === reference.version);
+      if (!series.episodes.some(row => row.episodeId === episodeId) || !resource || !source ||
+          !approval?.performance || !approval.performanceHash ||
+          resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command)))
+        return reject('本集已不可用此演法，请刷新场记。');
+      const verified = await pinnedPerformanceEpisode(source);
+      if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified' ||
+          performanceEvidence(verified.project, resource, approval.performance) !== approval.performanceHash)
+        return reject('来源已变化，请重新核对演法。');
+      const choices = (series.repetitionChoices ?? []).filter(row => row.episodeId !== episodeId ||
+        row.resourceRecordId !== resource.id || row.version !== reference.version);
+      if (preference !== 'auto') choices.push({ episodeId, ...reference, preference });
+      series.repetitionChoices = choices;
+      await save(store, workbench);
+      return ok({ reference, preference });
+    }
     if (isVoiceOperation(command)) {
       return handleSeriesVoice(command, { series, audioRenderer: options.voiceAuditionRenderer,
         validateEditor: workbench ? () => {
@@ -2684,7 +2709,7 @@ export function createDesktopAutomationSeries(options: {
     type Recommendation = { resourceRecordId: string; resourceId: string; episodeId: string;
       sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string };
       sourcePin: NonNullable<Resource['sourcePin']>; approval: Approval; excludedInCurrentWork?: boolean;
-      echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost };
+      repetition?: SeriesRepetition; echoRef?: SeriesRecommendationEcho; cost?: 'unmeasured'; adjustmentCost?: SeriesRecommendationAdjustmentCost };
     const intent = command.recommendationIntent;
     const usageSources = new Map<string, { resource: Resource; episode: Episode; source: Extract<Awaited<ReturnType<typeof pinnedPerformanceEpisode>>, { status: 'verified' }> }>();
     const usageChecks = new Map<string, { recorded: number; proofs: PerformancePresentation[];
@@ -3156,6 +3181,18 @@ export function createDesktopAutomationSeries(options: {
       }
       return [...mixed, ...scoped.filter(row => !known(row))];
     }) : rankedRows;
+    // Use only checked ranges, after choosing the closest applicable scope.
+    const localChoices = series.repetitionChoices?.filter(row => row.episodeId === current?.episodeId);
+    const order = { signature: -1, occasional: 1, 'avoid-repeat': 2 };
+    if (localChoices?.length) {
+      for (const row of balancedRows) {
+        const saved = localChoices.find(choice => choice.resourceRecordId === row.resourceRecordId &&
+          choice.version === row.echoRef?.version);
+        if (saved) row.repetition = saved.preference;
+      }
+      if (intent !== 'intentional-echo') balancedRows.sort((a, b) =>
+        (a.repetition ? order[a.repetition] : 0) - (b.repetition ? order[b.repetition] : 0));
+    }
     const rankedPage = balancedRows.slice(0, command.limit ?? 6);
     const describe = (item: Episode) => ({
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
@@ -3566,6 +3603,12 @@ export function createDesktopAutomationSeries(options: {
 
   async function save(store: Store, workbench?: WorkbenchPerformanceScope, beforePublish?: () => void | Promise<void>): Promise<void> {
     if (workbench && !matchedEditor(workbench)) throw new Error('The active editor scope changed before the continuity update.');
+    for (const series of store.series) if (series.repetitionChoices) {
+      series.repetitionChoices = series.repetitionChoices.filter(choice => {
+        const owner = series.resources.find(row => row.id === choice.resourceRecordId);
+        return owner && approvalsOf(owner).some(row => fingerprint([owner.sourcePin, row]) === choice.version);
+      });
+    }
     for (const series of store.series) if (series.methodEvidenceLinks) series.methodEvidenceLinks = series.methodEvidenceLinks.filter(link => {
       const owner = series.resources.find(row => row.id === link.resourceRecordId);
       return owner && retainedMethodRows(owner).some(row => row.methodRef === link.methodRef);

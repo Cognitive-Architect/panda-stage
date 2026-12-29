@@ -595,6 +595,22 @@ it('changes recommendation intent through the existing query and keeps an unavai
     await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '解除指定呼应')!.click());
     expect(host.textContent).toContain('招牌动作');
     expect(calls.mock.calls.every(([request]) => ['performance-context', 'query'].includes(request.command.action))).toBe(true);
+    const setPreference = (value: string) => act(async () => {
+      const input = host.querySelector<HTMLSelectElement>('[aria-label="本集复用偏好 · 招牌动作"]')!;
+      input.value = value;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const before = calls.mock.calls.length;
+    await setPreference('skip');
+    expect(host.textContent).not.toContain('招牌动作');
+    expect(calls).toHaveBeenCalledTimes(before);
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '恢复本次略过')!.click());
+    expect(host.textContent).toContain('招牌动作');
+    await setPreference('signature');
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual({
+      name: 'series.continuity', seriesId: 'series', action: 'set-repetition',
+      episodeId: 'e1', reference: ref, preference: 'signature',
+    });
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
