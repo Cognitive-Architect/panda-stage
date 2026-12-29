@@ -377,7 +377,7 @@ function commandExamples(name: string, schema: z.ZodType) {
       note: 'Discover a bounded source page of stage, nested and unused FLA symbols without names. Compare first frames locally; continue with discovery.nextCursor verbatim. Unseen frames/sources remain unknown.' },
   ] : name === 'library.motion' ? [
     { parameters: { roots: ['C:/素材库'], direction: 'right', minDisplacement: 20, limit: 3 },
-      note: 'Bounded measured translation of local FLA spans, independent of labels. Use nextOffset for sources and nextCommand for the exact interval. Pose/contact/sound/loop are not verified.' },
+      note: 'Measured FLA movement. Use minPathLength, minExcursion and minTurns for out-and-back motion. Follow continuations for remaining spans, nextOffset for more files and nextCommand for the exact interval.' },
   ] : name === 'library.search' ? [
     { parameters: { roots: ['C:/素材库'], search: '背景', limit: 20 }, note: 'Replace the example path with a directory authorized by the user.' },
     { parameters: { roots: ['C:/素材库'], scope: 'image-sequences', search: '风车' },

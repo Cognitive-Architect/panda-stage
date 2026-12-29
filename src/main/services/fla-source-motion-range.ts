@@ -1,8 +1,11 @@
 import type { FlaSourceMotionRangeEvidence, FlaSourceMotionRangeQuery } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotDisplaySource, FlaStaticSnapshotDisplaySourceExecution } from './fla-static-snapshot-display-list-adapter';
 import type { FlaDisplayListElement } from './fla-display-list-resolver';
+import type { DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 
 type SymbolElement = Extract<FlaDisplayListElement, { kind: 'symbol' }>;
+type Measured = Extract<FlaSourceMotionRangeEvidence, { status: 'measured' }>;
+type Cursor = Omit<NonNullable<Extract<DesktopLibraryCommand, { name: 'library.motion' }>['resume']>, 'relativePath' | 'digest'>;
 const unknown = (reason: string): FlaSourceMotionRangeEvidence => ({ status: 'unknown', reason });
 
 /** A held/tweened instance has a real authored address even when its selected
@@ -38,8 +41,8 @@ export async function observeFlaSourceMotionRange(source: FlaStaticSnapshotDispl
   if (scene?.playbackFrameCount !== undefined) return unknown('EXTENDED_SCENE_CLOCK_UNSUPPORTED');
   if (query.startFrameIndex < 0 || query.endFrameIndex <= query.startFrameIndex || query.endFrameIndex - query.startFrameIndex >= 24 ||
       query.endFrameIndex >= (graphic?.frameCount ?? scene!.frameCount)) return unknown('RANGE_UNAVAILABLE');
-  const samples: { frameIndex: number; x: number; y: number }[] = [];
-  let occurrence: Extract<FlaSourceMotionRangeEvidence, { status: 'measured' }>['occurrence'] | undefined;
+  const samples: Measured['samples'] = [];
+  let occurrence: Measured['occurrence'] | undefined;
   const stopped = (reason: string): FlaSourceMotionRangeEvidence =>
     allowMeasuredPrefix && samples.length >= 2 && occurrence ? { status: 'measured', occurrence, samples } : unknown(reason);
   for (let frameIndex = query.startFrameIndex; frameIndex <= query.endFrameIndex; frameIndex++) {
@@ -65,7 +68,7 @@ export async function observeFlaSourceMotionRange(source: FlaStaticSnapshotDispl
     const current = { symbol: element.libraryItemName, layerName: layer.name, authoredSpanStart: element.sourceParentFrameSpanStart, sourceAddress: address };
     if (occurrence && (occurrence.sourceAddress !== current.sourceAddress || occurrence.layerName !== current.layerName)) return stopped('AUTHORED_OCCURRENCE_CHANGED');
     occurrence ??= current;
-    samples.push({ frameIndex, x: matrix.tx, y: matrix.ty });
+    samples.push({ frameIndex, x: matrix.tx, y: matrix.ty, authoredSpanStart: current.authoredSpanStart });
     if (execution) await execution.yieldToEventLoop();
   }
   if (!occurrence || execution && !execution.shouldContinue()) return unknown('CONTEXT_CHANGED');
@@ -99,7 +102,8 @@ export function summarizeFlaSourceMotion(evidence: Extract<FlaSourceMotionRangeE
   if (![delta.x, delta.y, elapsedMs, pathLength * frameRate, ...distances.map(distance => distance * frameRate)].every(Number.isFinite))
     return undefined;
   return { status: 'measured', basis: 'source-origin-translation',
-    occurrence, samples, delta, direction, pathLength, elapsedMs, frameRate, turns, maxExcursion,
+    occurrence: { ...occurrence, authoredSpanStart: first.authoredSpanStart ?? occurrence.authoredSpanStart },
+    samples, delta, direction, pathLength, elapsedMs, frameRate, turns, maxExcursion,
     peakFrame: samples[excursions.indexOf(maxExcursion)]!.frameIndex,
     speed: { unit: 'source-units-per-second', mean: pathLength * frameRate / steps.length,
       min: Math.min(...distances) * frameRate, max: Math.max(...distances) * frameRate },
@@ -110,7 +114,7 @@ export function summarizeFlaSourceMotion(evidence: Extract<FlaSourceMotionRangeE
  * Each claimed displacement is then measured by the existing precise observer.
  * The unvisited spans and unsupported pose/loop/sound stay explicitly unknown. */
 export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDisplaySource, execution: FlaStaticSnapshotDisplaySourceExecution,
-  cursor?: { target: number; layer: number; span: number; window: number; element: number }) {
+  cursor?: Cursor) {
   const targets = [
     ...source.sceneTimelines.map(t => ({ identity: { sourceTimelineIndex: t.index }, spans: t.frameSpanIndex,
       build: (frame: number) => source.buildSceneFrameContext(t.xml, frame, 'scene:' + t.index) })),
@@ -125,25 +129,23 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
     for (let index = cursor?.layer ?? 0; index < target.spans.layers.length; index++) {
       const layer = target.spans.layers[index]!;
       if (!layer.visible) continue;
-      let coveredUntil = -1;
+      const covered = new Map<string, number>();
       for (let s = cursor?.span ?? 0; s < layer.spans.length; s++) {
         const span = layer.spans[s]!;
-        if (span.endExclusive <= coveredUntil) continue;
         const first = span.index;
         const last = span.endExclusive - 1;
-        // Prefer both ends of long holds/tweens. Overlap neighbours by a
-        // sample so a change at the window boundary remains measurable.
+        // Two shared samples preserve a reversal at a window boundary.
         const tail = Math.max(first, last - 23);
         const starts = [first];
         if (tail > first) starts.push(tail);
-        for (let at = first + 23; at < tail; at += 23) starts.push(at);
+        for (let at = first + 22; at < tail; at += 22) starts.push(at);
         for (let w = cursor?.window ?? 0; w < starts.length; w++) {
           const startFrameIndex = starts[w]!;
           const fromElement = cursor?.element ?? 0;
           cursor = undefined;
           const resume = (element: number) => ({ rows, attempts, representativeFrames, unknownRanges, truncated: true,
             next: { target: t, layer: index, span: s, window: w, element } });
-          if (startFrameIndex + 1 >= target.spans.frameCount) continue;
+          if (target.spans.frameCount < 2) continue;
           if (!execution.shouldContinue() || representativeFrames >= 24 || attempts >= 12)
             return resume(fromElement);
           const context = target.build(startFrameIndex);
@@ -158,30 +160,34 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
             if (!execution.shouldContinue() || attempts >= 12) return resume(e);
             const element = symbols[e]!;
             const spanEnd = Math.min(last, startFrameIndex + 23);
+            const address = JSON.stringify([element.libraryItemName, authoredAddress(element)]);
+            if ((covered.get(address) ?? -1) >= spanEnd) continue;
             const endFrameIndex = element.instanceName ? Math.min(target.spans.frameCount - 1, startFrameIndex + 23) : spanEnd;
-            if (endFrameIndex <= startFrameIndex) { unknownRanges++; continue; }
             const query: FlaSourceMotionRangeQuery = { ...target.identity, startFrameIndex, endFrameIndex,
               occurrenceSymbol: element.libraryItemName, sourceLayerName: visible.name };
             attempts++;
             // Include the preceding key's final sample when the slot can
             // prove continuity. A new instance starts a separate window.
             if (element.instanceName && startFrameIndex === span.index && startFrameIndex > 0) {
-              query.startFrameIndex--;
+              const previous = layer.spans[s - 1];
+              query.startFrameIndex = Math.max(0, startFrameIndex - (previous?.index === startFrameIndex - 1 ? 2 : 1));
               query.endFrameIndex = Math.min(query.endFrameIndex, query.startFrameIndex + 23);
             }
             let evidence = await observeFlaSourceMotionRange(source, query, execution, true);
-            if (evidence.status === 'unknown' && query.startFrameIndex < startFrameIndex) {
-              query.startFrameIndex = startFrameIndex;
-              query.endFrameIndex = endFrameIndex;
+            while ((evidence.status === 'unknown' || evidence.samples.at(-1)!.frameIndex < startFrameIndex) &&
+                query.startFrameIndex < startFrameIndex && execution.shouldContinue()) {
+              query.startFrameIndex++;
+              query.endFrameIndex = Math.min(endFrameIndex, query.startFrameIndex + 23);
               evidence = await observeFlaSourceMotionRange(source, query, execution, true);
             }
+            if (!execution.shouldContinue()) return resume(e);
             const motion = evidence.status === 'measured' ? summarizeFlaSourceMotion(evidence, source.sourceFrameRate ?? NaN) : undefined;
             if (!motion) { unknownRanges++; continue; }
             const measuredEnd = motion.samples.at(-1)!.frameIndex;
             if (measuredEnd < query.endFrameIndex) unknownRanges++;
             query.endFrameIndex = measuredEnd;
             rows.push({ query, motion });
-            if (symbols.length === 1) coveredUntil = Math.max(coveredUntil, query.endFrameIndex + 1);
+            covered.set(address, measuredEnd);
           }
         }
       }

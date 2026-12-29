@@ -145,7 +145,7 @@ export type FlaSourceMotionRange = z.infer<typeof FlaSourceMotionRangeSchema>;
 // Internal Main catalog request only, bound to the already inspected target.
 export type FlaSourceMotionRangeQuery = FlaSourceMotionRange & ({ sourceLibraryItemName: string } | { sourceTimelineIndex: number });
 export type FlaSourceMotionRangeEvidence = { status: 'measured'; occurrence: { symbol: string; layerName: string; authoredSpanStart: number; sourceAddress: string };
-  samples: { frameIndex: number; x: number; y: number }[] } | { status: 'unknown'; reason: string };
+  samples: { frameIndex: number; x: number; y: number; authoredSpanStart?: number }[] } | { status: 'unknown'; reason: string };
 
 export const FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE = 64;
 

@@ -23,7 +23,7 @@ import * as windowsVolume from '../../src/main/services/windows-volume';
 import * as selectedVersions from '../../src/main/services/selected-source-version';
 import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
-import { searchDesktopLibrary } from '../../src/main/ipc/desktop-automation-library';
+import { searchDesktopLibrary, searchDesktopLibraryMotion } from '../../src/main/ipc/desktop-automation-library';
 import { createDesktopLibraryDirectoryIndex } from '../../src/main/ipc/desktop-automation-library-index';
 import { FlaLibraryOperationSchema, FlaLibraryResultSchema, type ArsenalHandoffPresentationPins } from '../../src/shared/fla-library-api';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -368,8 +368,37 @@ it('finds the named hand moving after F23 and returning to its start without sti
       page = (await run(next.name, next.params)).data;
     }
     expect(page.candidates).toMatchObject([{ range: { sourceLayerName: '右手' }, motion: { turns: [25] } }]);
+    const secondFile = path.join(dir, 'z.fla');
+    await writeFile(secondFile, await twoActors());
+    let revoked = false;
+    const index = createDesktopLibraryDirectoryIndex();
+    try {
+      const response = await searchDesktopLibraryMotion({ name: 'library.motion', roots: [dir], minPathLength: 20 },
+        new AbortController().signal, index, file => {
+          if (file === secondFile) revoked = true;
+          return !revoked || file === secondFile;
+        });
+      expect(revoked).toBe(true);
+      expect(response).toMatchObject({ ok: true, data: { continuations: [] } });
+    } finally { index.close(); }
     await writeFile(path.join(dir, 'return.fla'), await twoActors());
     expect((await run(first.name, first.params)).data).toMatchObject({ candidates: [], coverage: { sourcesUnknown: 1 } });
+    const extra = (frame: number, x: number) => key(frame, 1, 'still', 0).replace('</elements>',
+      key(frame, 1, 'late', x).split('<elements>')[1]!.split('</elements>')[0]!.replace('甲/背面', '乙/背面') + '</elements>');
+    const cases = [
+      ['临界折返', key(0, 23, 'right', 0) + key(23, 1, 'right', 10) + key(24, 12, 'right', 0)],
+      ['末帧', key(0, 35, 'right', 0) + key(35, 1, 'right', 10)],
+      ['同层追加', key(0, 2, 'still', 0) + extra(2, 0) + extra(3, 10) + extra(4, 0)],
+    ];
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u, '<layers>' +
+      cases.map(([name, frames]) => `<DOMLayer name="${name}"><frames>${frames}</frames></DOMLayer>`).join('') + '</layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    const moving = (await run('library.motion', { roots: [dir], minPathLength: 10 })).data;
+    expect(moving.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ motion: expect.objectContaining({ turns: [23], pathLength: 20 }) }),
+      expect.objectContaining({ range: expect.objectContaining({ sourceLayerName: '末帧', endFrameIndex: 35 }) }),
+      expect.objectContaining({ range: expect.objectContaining({ sourceLayerName: '同层追加', occurrenceSymbol: '乙/背面' }) }),
+    ]));
   } finally { await close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
