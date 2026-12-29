@@ -45,7 +45,7 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
     const response = await commitFlaGraphicInstanceWithLease({ store, snapshot, openInstanceId, shotId,
       placement: destination?.kind === 'part' ? undefined : placement,
       ...(destination?.kind === 'part' && { partReplacement: { layerId: destination.layerId, partId: destination.partId, autoKey: destination.autoKey } }),
-      ...(destination?.kind === 'timeline' && { insertNewInstance: true as const }),
+      ...((destination?.kind === 'timeline' || destination?.kind === 'canvas' && destination.prop) && { insertNewInstance: true as const }),
       preview: input.plan, unitId: input.plan.unitId, startTimeMs,
       commandLabel: destination?.kind === 'part' ? '采用角色换件' : destination?.kind === 'timeline' ? '插入原生动画片段' : '放入原生元件',
       staleSnapshotMessage: stale, mismatchedSessionMessage: stale, beforeCommit,

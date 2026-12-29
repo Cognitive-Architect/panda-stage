@@ -104,7 +104,7 @@ import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
-import { ArsenalShelfActionSchema, LibraryAspectSchema, LibraryFrameRegion } from './fla-library-api';
+import { ArsenalSceneCueSchema, ArsenalShelfActionSchema, LibraryAspectSchema, LibraryFrameRegion } from './fla-library-api';
 import { ShotTakeActionSchema } from '../domain/models/shotTake';
 import { ProjectResourceImportRecoverySchema, ProjectResourceImportSelectionSchema, ProjectResourceImportReuseChoiceSchema } from './project-resource-import-api';
 import { FlaCharacterCreateRequestSchema } from './fla-character-create-api';
@@ -2192,8 +2192,12 @@ export const LibraryInspectionQueueActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('estimate'), candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12) }),
   z.strictObject({ type: z.literal('submit'), batchId: z.uuid(), retain: z.literal(true),
     candidates: z.array(LibraryInspectionCandidateSchema).min(1).max(12), budgets: z.array(LibraryInspectionBudget).min(1).max(12).optional(),
+    cues: z.array(ArsenalSceneCueSchema).min(1).max(12).optional(),
     consumerIdsByCandidate: z.array(LibraryInspectionConsumerIdsSchema).min(1).max(12).optional(), currentConsumerId: z.uuid().optional(),
-  }).refine(row => row.consumerIdsByCandidate
+  }).refine(row => !row.cues || row.cues.length === row.candidates.length && row.cues.every((cue, index) => {
+    const frame = row.candidates[index]!.frameIndex ?? 0;
+    return !cue.range || frame >= cue.range.startFrameIndex && frame <= cue.range.endFrameIndex;
+  }), 'Bind each scene cue to its exact inspected frame and source interval.').refine(row => row.consumerIdsByCandidate
     ? row.consumerIdsByCandidate.length === row.candidates.length &&
       (!row.currentConsumerId || row.consumerIdsByCandidate.some(ids => ids.includes(row.currentConsumerId!)))
     : row.currentConsumerId === undefined, 'Bind the exact submitted candidates to explicit consumer IDs.'),

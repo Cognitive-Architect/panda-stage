@@ -143,6 +143,16 @@ const ArsenalHandoffPresentationPinsSchema = z.array(z.strictObject({
   frameIndex: z.int().nonnegative(), cardId: z.uuid().optional(),
 })).max(12).refine(pins => new Set(pins.map(pin => pin.id)).size === pins.length);
 export type ArsenalHandoffPresentationPins = z.infer<typeof ArsenalHandoffPresentationPinsSchema>;
+// Assistant staging notes travel with one exact inspection, never with a
+// similarly named shelf entry or an unverified source.
+const CueText = z.string().trim().min(1).max(260);
+export const ArsenalSceneCueSchema = z.strictObject({
+  role: CueText, beat: CueText, tier: z.enum(['chain', 'alternate']),
+  direction: z.enum(['faithful', 'performance', 'explore']).optional(),
+  range: FlaFrameIntervalSchema.optional(),
+  sounds: z.array(CueText).max(12).optional(), gaps: z.array(CueText).max(12).optional(),
+});
+export type ArsenalSceneCue = z.infer<typeof ArsenalSceneCueSchema>;
 export const ArsenalInspectionHandoffSchema = z.strictObject({
   kind: z.literal('inspection-handoff'), batchId: z.uuid(),
   presentationBasis: z.literal('retained-receipt-metadata-only').optional(),
@@ -154,9 +164,9 @@ export const ArsenalInspectionHandoffSchema = z.strictObject({
   }).optional(),
   rows: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['retained','pending','failed','unavailable']),
     reason: z.enum(['not-started','checking','inspection-failed','retain-unverified','source-unverified','restricted-or-outside','no-consumers']).optional(),
-    candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(),
+    candidate: Candidate.optional(), frameIndex: z.int().nonnegative().optional(), sourceDigest: z.hash('sha256').optional(), card: ArsenalCardSchema.optional(), cue: ArsenalSceneCueSchema.optional(),
   }).refine(row => Boolean(row.card) === (row.status === 'retained') &&
-    (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card))).max(12),
+    (row.candidate ? row.frameIndex !== undefined && !!row.sourceDigest : row.frameIndex === undefined && !row.sourceDigest && !row.card && !row.cue))).max(12),
 });
 export type ArsenalInspectionHandoff = z.infer<typeof ArsenalInspectionHandoffSchema>;
 const ShelfGroup = z.enum(['active', 'excluded', 'favorites', 'approved', 'director-approved', 'recommended', 'preferred', 'avoided', 'locked', 'all']);

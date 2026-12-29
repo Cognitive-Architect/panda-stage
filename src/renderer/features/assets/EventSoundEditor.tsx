@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { type DragEvent, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { effectDrivers } from '../../../domain/services/EffectCueService';
 import { recordingPermission, type EventSound } from '../../../domain/services/EventSoundService';
 import { findAudioWindow } from '../../../shared/audio-recording-window';
@@ -7,6 +7,7 @@ import { stageEventSound } from '../../shell/desktopEventSound';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
+import { beginTrialDrag, type TrialDestination } from './arsenalDrag';
 import { AssetAudioPreview } from './AssetAudioPreview';
 import { readRecording } from './recordingSearch';
 import { Button } from '../../ui';
@@ -23,8 +24,30 @@ function waveform(pcm: Float32Array, start: number, end: number) {
   return path;
 }
 
-export function EventSoundEditor({assetId,version,range,sourceMs,disabled=false}:Pick<EventSound,'assetId'|'version'|'range'> & {
-  sourceMs?:number; disabled?:boolean;
+export type SoundDrop = Extract<TrialDestination,{kind:'timeline'}> & { shotId:string; navigation:number; revision:number; instance:number };
+export function useSoundDrag() {
+  const stop = useRef<(() => void) | undefined>(undefined);
+  useEffect(()=>()=>stop.current?.(),[]);
+  return (open:(target:SoundDrop)=>void)=>({
+    draggable:true,
+    onDragStart(event:DragEvent<HTMLElement>) {
+      const instance=editorProjectStore.getProjectInstanceId(), snapshot=editorProjectStore.getSnapshot();
+      const shotId=shotStore.getCurrentShotId(), navigation=shotStore.getNavigationGeneration();
+      if (!snapshot || !shotId || instance===null) {event.preventDefault();return;}
+      const source=event.currentTarget, revision=snapshot.revision;
+      stop.current=beginTrialDrag(event.dataTransfer,{projectId:snapshot.project.id,projectRevision:revision,
+        projectInstanceId:instance,shotId},destination=>{
+        if (!source.isConnected || !source.draggable || snapshot!==editorProjectStore.getSnapshot() ||
+          destination.kind!=='timeline' || !destination.sound) return;
+        open({...destination,shotId,navigation,revision,instance});
+      },'sound');
+    },
+    onDragEnd:()=>stop.current?.(),
+  });
+}
+
+export function EventSoundEditor({assetId,version,range,sourceMs,disabled=false,initial}:Pick<EventSound,'assetId'|'version'|'range'> & {
+  sourceMs?:number; disabled?:boolean; initial?:SoundDrop;
 }) {
   const snapshot=useSyncExternalStore(editorProjectStore.subscribePresentation,editorProjectStore.getSnapshot,editorProjectStore.getSnapshot);
   const shotId=useSyncExternalStore(shotStore.subscribe,shotStore.getCurrentShotId,shotStore.getCurrentShotId);
@@ -36,7 +59,10 @@ export function EventSoundEditor({assetId,version,range,sourceMs,disabled=false}
   const [pcm,setPcm]=useState<Float32Array>();
   const [playing,setPlaying]=useState(false);
   const [heard,setHeard]=useState('');
-  const [target,setTarget]=useState('');
+  const drag=useSoundDrag();
+  const [drop,setDrop]=useState(initial);
+  const [target,setTarget]=useState(initial?.sound?.length===1?JSON.stringify(initial.sound[0]):'');
+  const [pending,setPending]=useState(!!initial && (initial.sound?.length??0)<2);
   const [notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false);
   const active=useRef(0);
@@ -58,30 +84,43 @@ export function EventSoundEditor({assetId,version,range,sourceMs,disabled=false}
   const audio=useMemo(()=>pcm && start>=0 && end>start && end*24<=pcm.length+12 ? {
     path:waveform(pcm,start,end), suggested:findAudioWindow(pcm.subarray(start*24,end*24),start,'impact')?.sourceMs,
   }:undefined,[pcm,start,end]);
+  const live=()=>!drop || drop.navigation===shotStore.getNavigationGeneration() && drop.instance===instance &&
+    drop.shotId===shotId && drop.revision===snapshot?.revision;
+  const startTrial=useRef<(()=>void)|undefined>(undefined);
+  useEffect(()=>{
+    if (!pending || !audio || disabled || busy) return;
+    setPending(false);startTrial.current?.();
+  },[audio,pending,disabled,busy]);
   if (!actions || !snapshot || !shot || !asset) return null;
+  if (!live()) return <small role="alert">镜头或工程已变化，请重新拖入录音。</small>;
   if (!valid) return <small role="alert">{permission==='restricted'?'此版录音已限制在本工程使用。':'当前版本已变，请重新查找。'}</small>;
   const key=JSON.stringify([assetId,version,start,end]);
   const events=effectDrivers(shot).filter(r=>r.driver.kind!=='audio');
   const event=events.find(r=>JSON.stringify(r.driver)===target);
   const selectedMs=hit??audio?.suggested;
-  const point=event?.timeMs??timelineUiStore.getSnapshot().currentTimeMs;
+  const point=event?.timeMs??drop?.timeMs??timelineUiStore.getSnapshot().currentTimeMs;
   const planned=selectedMs===undefined?undefined:point+offset-selectedMs+start;
   const block=busy||disabled;
   const run=async(apply:boolean)=>{
-    if (block || selectedMs===undefined || (target&&!event)) return;
+    if (!live() || block || selectedMs===undefined || (target&&!event)) return;
     const token=active.current;
     setBusy(true); setPlaying(false);setNotice('');
     try {
       const result=await stageEventSound(snapshot,shot.id,{assetId,version,sourceMs:selectedMs,range:{startMs:start,endMs:end},
         offsetMs:offset,target:event?.driver??{kind:'point',timeMs:point},mode:offset?'relative':'follow'},apply,actions.preview,
-        ()=>token===active.current);
+        ()=>token===active.current && live());
+      if(result.applied) setDrop(undefined);
       setNotice(result.applied?'已放入音效':'');
     } catch(error) {setNotice(error instanceof Error?error.message:'试音失败。');}
     finally {setBusy(false);}
   };
+  startTrial.current=()=>void run(false);
   return <section className="recording-editor" aria-label="事件响点">
     <div>
-      <strong>{asset.name}</strong>
+      <strong {...(!block && audio && drag(next=>{
+        setDrop(next);setTarget(next.sound?.length===1?JSON.stringify(next.sound[0]):'');
+        setPending((next.sound?.length??0)<2);setNotice('');
+      }))} title="拖到音效轨、动作或时间尺试听">{asset.name}</strong>
       <small title={version}>{version.slice(0,8)} · {permission==='allowed'?'已准使用':'许可待核'}</small>
     </div>
     <div>
@@ -106,9 +145,10 @@ export function EventSoundEditor({assetId,version,range,sourceMs,disabled=false}
     </div>
     <div>
       <select disabled={block} aria-label="画面事件" value={target} onChange={e=>setTarget(e.target.value)}>
-        <option value="">播放头</option>
-        {events.map(row=><option key={JSON.stringify(row.driver)} value={JSON.stringify(row.driver)}>{row.label} · {row.timeMs} ms</option>)}
+        <option value="">{drop?'落点 · '+drop.timeMs+' ms':'播放头'}</option>
+        {events.filter(row=>!drop?.sound || drop.sound.length<2 || drop.sound.some(driver=>JSON.stringify(driver)===JSON.stringify(row.driver))).map(row=><option key={JSON.stringify(row.driver)} value={JSON.stringify(row.driver)}>{row.label} · {row.timeMs} ms</option>)}
       </select>
+      {drop&&<Button variant="secondary" disabled={block} onClick={()=>{setDrop(undefined);setTarget('');setPending(false);}}>取消落点</Button>}
       <label>错开 <input aria-label="错开毫秒" type="number" min={-60000} max={60000} value={offset} disabled={block}
         onChange={e=>setOffset(Number(e.target.value))}/> ms</label>
     </div>

@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { ZoomIn } from 'lucide-react';
-import type { ArsenalCard } from '../../../shared/fla-library-api';
+import type { ArsenalCard, ArsenalInspectionHandoff } from '../../../shared/fla-library-api';
 import { Button, IconButton } from '../../ui';
 import { backgrounds } from './ArsenalPreview';
 import { findVisibleImageBounds, type NormalizedOpaqueBounds } from '../../../shared/visible-image-bounds';
@@ -9,24 +9,37 @@ type Subject = { width: number; height: number; area: NormalizedOpaqueBounds; gr
 type Measured = Subject & { identity: string; imageKey: string; moving: boolean };
 type Displayed = { identity: string; mediaKey: string; imageKey: string };
 export const handoffPurposes = {
-  all: '原批次', actor: '演员', orientation: '朝向', expression: '表情',
-  parts: '部件', ratio: '道具比例', scene: '场景', trial: '试镜',
+  all: '整场', actor: '角色', action: '动作', expression: '表情', scene: '场景', sound: '声音', imported: '导入前后',
+  orientation: '朝向', parts: '部件', ratio: '道具比例', trial: '试镜',
 } as const;
 export type HandoffPurpose = keyof typeof handoffPurposes;
 const normal = (value: string) => value.normalize('NFC').toLowerCase();
 
 /** Manual observation, not a new recognition result. Reorder only the
  * already-authorized retained cards, and keep unknown evidence visible. */
-export function handoffCandidates(cards: readonly ArsenalCard[], purpose: HandoffPurpose, search: string) {
+type BoardCard = ArsenalCard & { receipt?: ArsenalInspectionHandoff['rows'][number]; usage?: string[] };
+export function handoffCandidates<T extends BoardCard>(cards: readonly T[], purpose: HandoffPurpose, search: string) {
   const phrase = normal(search.trim());
   const rows = cards.filter(card => !phrase ||
-    [card.candidate.libraryItemName, card.candidate.relativePath, card.actor ?? '', ...card.tags]
+    [card.candidate.libraryItemName, card.candidate.relativePath, card.actor ?? '', ...card.tags,
+      card.receipt?.cue?.role ?? '', card.receipt?.cue?.beat ?? '', ...card.receipt?.cue?.sounds ?? [], ...card.receipt?.cue?.gaps ?? []]
       .some(value => normal(value).includes(phrase)));
   const name = (card: ArsenalCard) => normal(card.candidate.libraryItemName);
   const knownFirst = (a: unknown, b: unknown) => Number(Boolean(b)) - Number(Boolean(a));
   switch (purpose) {
+    case 'all': {
+      const rank = (c: BoardCard) => c.decision === 'exclude' ? 5 : c.receipt?.cue?.tier === 'chain' ? 0 :
+        c.decision === 'locked' || c.approved ? 1 : c.receipt?.cue?.tier === 'alternate' ? 2 : 3;
+      return rows.sort((a, b) => rank(a) - rank(b));
+    }
+    case 'action':
+      return rows.sort((a, b) => knownFirst(a.receipt?.cue?.range, b.receipt?.cue?.range) || knownFirst(a.frameCount > 1, b.frameCount > 1));
+    case 'sound':
+      return rows.sort((a, b) => knownFirst(a.receipt?.cue?.sounds?.length, b.receipt?.cue?.sounds?.length));
+    case 'imported':
+      return rows.sort((a, b) => knownFirst(a.usage?.length, b.usage?.length));
     case 'actor':
-      return rows.sort((a, b) => knownFirst(a.actor, b.actor) ||
+      return rows.sort((a, b) => knownFirst(a.actor, b.actor) || knownFirst(a.receipt?.cue, b.receipt?.cue) ||
         (a.actor ?? '').localeCompare(b.actor ?? '') || name(a).localeCompare(name(b)));
     case 'orientation':
       return rows.sort((a, b) => name(a).localeCompare(name(b)));
@@ -51,9 +64,16 @@ export function handoffCandidates(cards: readonly ArsenalCard[], purpose: Handof
       return rows;
   }
 }
-export function handoffObservation(card: ArsenalCard, purpose: HandoffPurpose): string | undefined {
+export function handoffObservation(card: BoardCard, purpose: HandoffPurpose): string | undefined {
+  const cue = card.receipt?.cue, range = cue?.range;
+  const span = range ? '第 ' + (range.startFrameIndex + 1) + '–' + (range.endFrameIndex + 1) + ' 帧' : undefined;
   switch (purpose) {
-    case 'actor': return card.actor ? '演员归组：' + card.actor : '演员未归组';
+    case 'all': return cue && [cue.tier === 'chain' ? '推荐连演' : '备选',
+      cue.direction && ({ faithful: '还原', performance: '表演', explore: '探索' })[cue.direction], cue.role, cue.beat, span].filter(Boolean).join(' · ');
+    case 'sound': return cue?.sounds?.join('、') || '暂无声音提示';
+    case 'imported': return card.usage ? card.usage.length ? '已导入 · ' + card.usage.join('、') : '未见同源引用' : '来源待核';
+    case 'action': return [cue?.beat, span ?? ('第 ' + (card.frameIndex + 1) + ' 帧 · 未选段')].filter(Boolean).join(' · ');
+    case 'actor': return card.actor ? '演员归组：' + card.actor : cue?.role ?? '演员未归组';
     case 'orientation':
     case 'expression': return (card.tags.length ? '标签：' + card.tags.join('、') + ' · ' : '') +
       (purpose === 'orientation' ? '朝向未核实' : '表情未核实');
@@ -244,5 +264,5 @@ export function useComparison() {
       title={label} aria-pressed={id === background} variant={id === background ? 'primary' : 'secondary'}
       icon={<Icon size={16} />} onClick={() => setBackground(id)} />)}
   </>;
-  return { zoom, background, tools, setOriginal, measure, display, style, groundPicking, pickGround, adjustGround, groundValue, hasGround, clearGround, groundLine, resetGrounds, pauseGroundPicking, prune };
+  return { zoom, background, tools, original, setOriginal, measure, display, style, groundPicking, pickGround, adjustGround, groundValue, hasGround, clearGround, groundLine, resetGrounds, pauseGroundPicking, prune };
 }

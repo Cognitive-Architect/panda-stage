@@ -3159,6 +3159,15 @@ export function CanvasStage({
             const layerNode = hit?.findAncestor('.selectable-canvas-layer', true);
             const partId = characterInstancePartIdForHit(hit);
             const layer = shot.layers.find(row => layerNode?.id() === `canvas-layer-${row.id}`);
+            const bounds = (partId ? hit : layerNode)?.getClientRect({ relativeTo: konvaStageRef.current ?? undefined });
+            const box = bounds && bounds.width > 0 && bounds.height > 0 ? {
+              point: { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+              fit: { width: bounds.width, height: bounds.height },
+            } : undefined;
+            if (box && layer && shot.backgroundLayerId !== layer.id && (layer.source.kind === 'asset' || layer.source.kind === 'animation')) {
+              if (layer.locked || activeCharacterInstanceScope) return null;
+              return { kind: 'canvas', point: box.point, prop: { layerId: layer.id, label: layer.name, fit: box.fit } };
+            }
             if (partId && layer?.source.kind === 'character') {
               if (layer.locked || activeCharacterInstanceScope && activeCharacterInstanceScope.layerId !== layer.id) return null;
               const characterId = layer.source.characterId;
@@ -3168,7 +3177,7 @@ export function CanvasStage({
               if (!part || !actual || characterBoneProtectedPartIds(actual).has(partId)) return null;
               const ui = timelineUiStore.getSnapshot();
               if (ui.characterMotionAutoKey && ui.currentTimeMs >= shot.durationMs) return null;
-              return { kind: 'part', point, layerId: layer.id, partId,
+              return { kind: 'part', point, ...box, layerId: layer.id, partId,
                 label: layer.name + ' · ' + (part.displayName ?? ('部件 ' + (actual.parts.indexOf(part) + 1))),
                 timeMs: ui.characterMotionAutoKey
                   ? Math.min(resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs), lastValidFrameTime(shot.durationMs - 1))

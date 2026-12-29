@@ -1,5 +1,7 @@
 import { shotStore } from '../../stores/shotStore';
 import { selectionStore } from '../../stores/selectionStore';
+import type { EventSound } from '../../../domain/models/eventSound';
+import type { StageSize } from './arsenalStaging';
 import type { FlaLibraryCandidate } from '../../../shared/fla-library-api';
 import { lastValidFrameTime, resolveTimelineFrameTime } from '../../../domain/timeline/frame-grid';
 import { pxToTime } from '../timeline/timeGeometry';
@@ -8,9 +10,9 @@ import { isCurrentAssetBrowserDrop, sameAnimationDropTarget, writeAssetBrowserDr
 
 const mime = 'application/x-panda-stage-arsenal';
 export type TrialDestination =
-  | { kind: 'canvas'; point: Point }
-  | { kind: 'part'; point: Point; layerId: string; partId: string; label: string; timeMs: number; playheadMs?: number; autoKey: boolean; selection: ReturnType<typeof captureTrialPartSelection> }
-  | { kind: 'timeline'; timeMs: number };
+  | { kind: 'canvas'; point: Point; prop?: { layerId: string; label: string; fit: StageSize } }
+  | { kind: 'part'; point: Point; fit?: StageSize; layerId: string; partId: string; label: string; timeMs: number; playheadMs?: number; autoKey: boolean; selection: ReturnType<typeof captureTrialPartSelection> }
+  | { kind: 'timeline'; timeMs: number; layerId?: string; label?: string; sound?: EventSound['target'][] };
 export function captureTrialPartSelection() {
   return { scope: selectionStore.getCharacterInstanceEditScope(), layerIds: selectionStore.getSelectedLayerIds(),
     selectedLayerId: selectionStore.getSelectedLayerId(), partId: selectionStore.getSelectedCharacterPartId(),
@@ -24,7 +26,7 @@ export function isTrialPartSelectionCurrent(captured: ReturnType<typeof captureT
     captured.instanceSelection === current.instanceSelection && captured.tool === current.tool;
 }
 
-type Trial = { token: string; navigationGeneration: number; target: AnimationDropTarget; open(destination: TrialDestination): void };
+type Trial = { type: 'visual' | 'sound'; token: string; navigationGeneration: number; target: AnimationDropTarget; open(destination: TrialDestination): void };
 let active: Trial | undefined;
 const invalidated = new Set<() => void>();
 export function subscribeTrialInvalidation(listener: () => void) {
@@ -38,8 +40,8 @@ function clearTrial() {
 }
 
 // Source paths, preview bytes and import identities stay inside the open library.
-export function beginTrialDrag(data: DataTransfer, target: AnimationDropTarget, open: Trial['open']) {
-  const trial = { token: crypto.randomUUID(), navigationGeneration: shotStore.getNavigationGeneration(), target: { ...target }, open };
+export function beginTrialDrag(data: DataTransfer, target: AnimationDropTarget, open: Trial['open'], type: Trial['type'] = 'visual') {
+  const trial = { type, token: crypto.randomUUID(), navigationGeneration: shotStore.getNavigationGeneration(), target: { ...target }, open };
   data.effectAllowed = 'copy';
   data.setData(mime, trial.token);
   writeAssetBrowserDropTarget(data, target);
@@ -51,6 +53,8 @@ export function beginTrialDrag(data: DataTransfer, target: AnimationDropTarget, 
 export function hasTrialDrag(data: DataTransfer) {
   return !!active && data.types.includes(mime);
 }
+
+export function isSoundTrial() { return active?.type === 'sound'; }
 
 // Browser dragover is protected mode: use the live in-process origin for the
 // visual marker, and still require the transfer token at actual drop.
@@ -69,7 +73,7 @@ export function timelineTrialTime(input: { clientX: number; trackLeft: number; l
 
 export function dropTrial(data: DataTransfer, target: AnimationDropTarget | null, destination: TrialDestination) {
   const trial = active;
-  if (!trial || trial.navigationGeneration !== shotStore.getNavigationGeneration() || data.getData(mime) !== trial.token || !target || !sameAnimationDropTarget(trial.target, target) || !isCurrentAssetBrowserDrop(data, target)) return false;
+  if (!trial || (trial.type === 'sound') !== (destination.kind === 'timeline' && !!destination.sound) || trial.navigationGeneration !== shotStore.getNavigationGeneration() || data.getData(mime) !== trial.token || !target || !sameAnimationDropTarget(trial.target, target) || !isCurrentAssetBrowserDrop(data, target)) return false;
   clearTrial();
   trial.open(destination);
   return true;

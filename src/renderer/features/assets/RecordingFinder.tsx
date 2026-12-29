@@ -4,7 +4,7 @@ import { recordingPermission } from '../../../domain/services/EventSoundService'
 import { recordPartSourceEvidence } from '../../../domain/services/PartSourceEvidenceService';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
-import { EventSoundEditor } from './EventSoundEditor';
+import { EventSoundEditor, useSoundDrag, type SoundDrop } from './EventSoundEditor';
 import { searchRecordings, readRecording, type RecordingReport, type Match } from './recordingSearch';
 import type { MediaControls, MediaItem } from './ArsenalMedia';
 
@@ -24,7 +24,8 @@ export function RecordingFinder({library}:{library?:Access}) {
   const [reference,setReference]=useState(library?.reference?'library':'');
   const [start,setStart]=useState(0),[end,setEnd]=useState(2000);
   const [report,setReport]=useState<RecordingReport>();
-  const [selected,setSelected]=useState<Match>();
+  const [selected,setSelected]=useState<Match & { drop?:SoundDrop }>();
+  const drag=useSoundDrag();
   const [busy,setBusy]=useState(false),[count,setCount]=useState(0);
   const [issue,setIssue]=useState('');
   const serial=useRef(0);
@@ -106,6 +107,7 @@ export function RecordingFinder({library}:{library?:Access}) {
         {!!report.skipped&&<small>另有 {report.skipped} 项目录记录未能读取</small>}
       </details>
       {report.matches.map(hit=><Button key={JSON.stringify(hit.source)} variant="secondary" disabled={block}
+        {...(hit.source.kind==='project' && !block && drag(drop=>setSelected({...hit,drop})))}
         title={'响度 '+hit.rms.toFixed(3)+' · 过零率 '+hit.crossingRate.toFixed(3)}
         onClick={()=>{ if(hit.source.kind==='library'&&library) library.open({kind:'audio',relativePath:hit.source.relativePath,
           sourceVersion:hit.version.split(':sha256:')[0]!,audioMatch:{sourceVersion:hit.version,range:hit.range}});
@@ -114,7 +116,7 @@ export function RecordingFinder({library}:{library?:Access}) {
       </Button>)}
     </>}
     {selected?.source.kind==='project'&&<EventSoundEditor key={JSON.stringify(selected)} assetId={selected.source.assetId}
-      version={selected.version} range={selected.range} sourceMs={selected.sourceMs} disabled={block}/>}
+      version={selected.version} range={selected.range} sourceMs={selected.sourceMs} disabled={block} initial={selected.drop}/>}
     {!!assets.length&&!library&&<details>
       <summary>核对工程使用许可</summary>
       <select aria-label="核对录音版本" value={permissionId} disabled={busy}

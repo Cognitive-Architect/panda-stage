@@ -46,7 +46,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { discretePropertyKeyId, frameIndexForTimeMs, frameTimeMs, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch, type Project } from '../../../domain';
-import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, subscribeTrialInvalidation, timelineTrialTime } from '../assets/arsenalDrag';
+import { effectDrivers } from '../../../domain/services/EffectCueService';
+import { dropTrial, hasCurrentTrialDrag, hasTrialDrag, isSoundTrial, subscribeTrialInvalidation, timelineTrialTime, type TrialDestination } from '../assets/arsenalDrag';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -606,11 +607,29 @@ export function TimelineDock({
   const arsenalContext = snapshot && shot && projectInstance !== null && !clipGesturesSuspended &&
     !isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext)
     ? { projectId: snapshot.project.id, projectInstanceId: projectInstance, projectRevision: snapshot.revision, shotId: shot.id } : null;
-  function arsenalTime(event: DragEvent<HTMLDivElement>) {
+  function arsenalTarget(event: DragEvent<HTMLDivElement>): Extract<TrialDestination, {kind:'timeline'}> | null {
     if (!arsenalContext || !snapshot || !shot || !hasCurrentTrialDrag(event.dataTransfer, arsenalContext)) return null;
     if (event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer, .timeline-names-resizer, .timeline-loop-handle')) return null;
-    return timelineTrialTime({ clientX: event.clientX, trackLeft: event.currentTarget.getBoundingClientRect().left,
+    const timeMs = timelineTrialTime({ clientX: event.clientX, trackLeft: event.currentTarget.getBoundingClientRect().left,
       visibleTrackLeft: scrollRef.current?.getBoundingClientRect().left, labelWidth: laneLabelWidth, pixelsPerMs, durationMs, fps: snapshot.project.fps });
+    if (timeMs === null || !(event.target instanceof Element)) return null;
+    const track = event.target.closest<HTMLElement>('[data-track-kind]')?.dataset.trackKind;
+    const ruler = event.target.closest('[data-timeline-layer="ruler"]');
+    const action = event.target.closest<HTMLElement>('[data-timeline-clip-kind="character-action"]')?.dataset.actionId;
+    if (isSoundTrial()) {
+      if (!ruler && track !== 'sfx' && !action) return null;
+      const matches = effectDrivers(shot).filter(row => row.driver.kind !== 'audio' && (action ?
+        row.driver.kind === 'event' && row.driver.id === action : Math.abs(row.timeMs - timeMs) * pixelsPerMs <= 7));
+      if (action && !matches.length) return null;
+      const only = matches.length === 1 ? matches[0] : undefined;
+      return { kind: 'timeline', timeMs: only?.timeMs ?? timeMs, sound: matches.map(row => row.driver), label: only?.label };
+    }
+    if (track) return null;
+    const layerId = event.target.closest<HTMLElement>('[data-layer-group]')?.dataset.layerGroup;
+    const layer = shot.layers.find(item => item.id === layerId);
+    if (layerId && (!layer || layer.locked)) return null;
+    const actor = layer?.source.kind === 'character' || layer?.source.kind === 'animation';
+    return { kind: 'timeline', timeMs, ...(actor && { layerId, label: layer.name + (action ? ' · 动作' : '') }) };
   }
 
   const groupDrag = useTimelineGroupDrag({
@@ -1624,16 +1643,16 @@ export function TimelineDock({
               onDragOverCapture={event => {
                 if (!hasTrialDrag(event.dataTransfer)) return;
                 event.preventDefault(); event.stopPropagation();
-                const time = arsenalTime(event);
-                setArsenalDropTime(time);
-                event.dataTransfer.dropEffect = time === null ? 'none' : 'copy';
+                const target = arsenalTarget(event);
+                setArsenalDropTime(target?.timeMs ?? null);
+                event.dataTransfer.dropEffect = target ? 'copy' : 'none';
               }}
               onDropCapture={event => {
                 if (!hasTrialDrag(event.dataTransfer)) return;
                 event.preventDefault(); event.stopPropagation();
-                const time = arsenalTime(event);
+                const target = arsenalTarget(event);
                 setArsenalDropTime(null);
-                if (time !== null) dropTrial(event.dataTransfer, arsenalContext, { kind: 'timeline', timeMs: time });
+                if (target) dropTrial(event.dataTransfer, arsenalContext, target);
               }}
               onDragLeave={event => {
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setArsenalDropTime(null);
@@ -1641,7 +1660,7 @@ export function TimelineDock({
             >
               {arsenalDropTime !== null && <div className="timeline-arsenal-trial-marker" aria-live="polite"
                 style={{ left: laneLabelWidth + timeToPx(arsenalDropTime, pixelsPerMs) }}>
-                <span>插入片段 · {formatTimecode(arsenalDropTime)}（不写入）</span>
+                <span>{isSoundTrial() ? '试听' : '插入片段'} · {formatTimecode(arsenalDropTime)}（不写入）</span>
               </div>}
               <div
                 aria-label="时间标尺"

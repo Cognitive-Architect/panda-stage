@@ -670,6 +670,35 @@ async function consumerQueueFixture() {
   return { open, dir, materials, cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
 
+it('keeps exact scene-board ranges and gaps on the same authorized cast rows across reopen', async () => {
+  const fixture = await consumerQueueFixture();
+  let session = await fixture.open();
+  try {
+    const batchId = randomUUID(), cues = [
+      { role: '掌柜', beat: '接碗', tier: 'chain', direction: 'performance', sounds: ['碰桌'], gaps: ['缺收手'],
+        range: { startFrameIndex: 0, endFrameIndex: 0 } },
+      { role: '掌柜', beat: '侧身', tier: 'alternate', direction: 'explore' },
+    ];
+    const request = { type: 'submit', batchId, retain: true, candidates: session.candidates.slice(0, 2), cues };
+    expect(await session.queue(request)).toMatchObject({ batch: { batchId } });
+    await vi.waitFor(async () => expect(await session.status(batchId)).toMatchObject({ completed: 2 }), { timeout: 10_000 });
+    session.close(); session = await fixture.open();
+    await expect(session.queue({ ...request, cues: [...cues].reverse() })).rejects.toThrow(/identity changed/u);
+    const browser = createFlaSymbolBrowser(() => session.jobs, undefined, undefined, { shelf: session.shelf });
+    try {
+      const read = async () => FlaLibraryResultSchema.parse(await browser.read(fixture.materials, { kind: 'inspection-handoff', batchId }));
+      expect(await read()).toMatchObject({ rows: [
+        { status: 'retained', card: { candidate: { libraryItemName: '甲/背面' } }, cue: cues[0] },
+        { status: 'retained', card: { candidate: { libraryItemName: '乙/背面' } }, cue: cues[1] },
+      ] });
+      await session.shelf.setAgentPreview(fixture.materials, false);
+      const denied = await read();
+      expect(denied).toMatchObject({ rows: [{ status: 'unavailable' }, { status: 'unavailable' }] });
+      expect(JSON.stringify(denied)).not.toMatch(/掌柜|收手|侧身|碰桌|背面/u);
+    } finally { browser.close(); }
+  } finally { session.close(); await fixture.cleanup(); }
+}, 20_000);
+
 it('blocks queue native dispatch after a late L2 downgrade and denies lexical aliases before probing or hashing', async () => {
   const fixture = await consumerQueueFixture();
   const session = await fixture.open();

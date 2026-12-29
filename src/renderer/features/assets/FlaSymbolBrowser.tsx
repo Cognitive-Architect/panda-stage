@@ -10,12 +10,14 @@ import { ArsenalSpriteSheet } from './ArsenalSpriteSheet';
 import { PlaceEditableSvg } from './ArsenalSvg';
 import { FlaPictureGrid, PictureTools, initialView, fileCaption, leaf, pictureFile, pictureKey, focusNames, type Pictures, type PictureRequest } from './FlaPictureGrid';
 import { ResourceBrowserDivider } from './ResourceBrowserDivider';
-import { ArsenalShelf } from './ArsenalShelf';
+import { ArsenalShelf, type SceneBoardPick } from './ArsenalShelf';
 import { framePixels, referenceTypes, stageReference, type ReferenceFrame } from './arsenalReference';
 import { AdoptMedia, ArsenalMedia, MotionPreview, type MediaItem, type MediaSearch } from './ArsenalMedia';
 import { ArsenalActor } from './ArsenalActor';
 import { beginTrialDrag, canOpenTrialSource, trialCandidateIdentity, isTrialPartSelectionCurrent, type TrialDestination } from './arsenalDrag';
 import { ArsenalStage, type ShotTrial } from './ArsenalStage';
+import { projectAffinePoint } from '../../../shared/affine-matrix';
+import { evaluateShotAtTime } from '../../../domain/evaluate-shot-at-time';
 import { trialPlacement, type TrialBox } from './arsenalStaging';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { ArsenalPreview } from './ArsenalPreview';
@@ -171,6 +173,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [frame, setFrame] = useState(0);
   const [mode, setMode] = useState<Mode>('graphic');
   const [clip, setClip] = useState<FlaLibraryClip>();
+  const [boardPick, setBoardPick] = useState<SceneBoardPick>();
   const invalidClip = mode === 'sequence' && !!clipIssue(clip, preview);
   const [shotId, setShotId] = useState(() => shotStore.getCurrentShotId() ?? snapshot.project.shots[0]?.id ?? '');
   const [activity, setActivity] = useState<keyof typeof activities>();
@@ -193,7 +196,12 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     return ++generation.current;
   };
   const failed = (e: unknown, id: number) => {
-    if (generation.current === id) setError(e instanceof Error ? e.message : '未能读取元件。');
+    if (generation.current !== id) return;
+    const message = e instanceof Error ? e.message : '未能读取元件。';
+    if (message.includes('SOURCE_CHANGED_OR_RESTRICTED') || message.includes('助手候选、源段或许可已变化')) {
+      setPreview(undefined); setSelected(undefined); setBoardPick(undefined); setClip(undefined);
+      setError('原件或预览权限已变化，请重新核对候选。');
+    } else setError(message);
   };
   const finish = (id: number) => {
     if (generation.current !== id) return;
@@ -452,6 +460,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   async function showStored(item: FlaLibraryCandidate, cardId: string, savedFrame: number) {
     const id = restart('preview');
     setSelected(item);
+    setBoardPick(undefined);
     setPreview(undefined);
     setPaired(undefined);
     setSavedStill(undefined);
@@ -464,9 +473,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   }
 
   async function show(item: FlaLibraryCandidate, index?: number, savedFrame?: number,
-    reconnect?: () => Promise<FlaLibraryCandidate>, expectedDigest?: string) {
+    reconnect?: () => Promise<FlaLibraryCandidate>, expectedDigest?: string, pick?: SceneBoardPick) {
     const id = restart('preview');
-    if (index === undefined) { setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); setDetached(new Set()); }
+    if (index === undefined) { setBoardPick(pick); setSelected(item); setSavedStill(undefined); setPreview(undefined); setPaired(undefined); setDetached(new Set()); }
     try {
       if (reconnect) {
         setFrame(savedFrame ?? 0);
@@ -490,8 +499,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       const insideLibrary = sourceTimelineIndex !== undefined || (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
       const preferred: Mode[] = index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
         ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
-      if (index === undefined || (preview?.suggestedClip && clip === preview.suggestedClip)) setClip(result.suggestedClip);
-      setMode(current => (trial || (index !== undefined && clip && current === 'sequence')) && result.modes.includes(current) ? current :
+      const interval = pick?.cue?.range;
+      if (index === undefined || (preview?.suggestedClip && clip === preview.suggestedClip)) setClip(interval ?? result.suggestedClip);
+      setMode(current => interval && result.modes.includes('sequence') ? 'sequence' : (trial || (index !== undefined && clip && current === 'sequence')) && result.modes.includes(current) ? current :
         preferred.find(option => result.modes.includes(option)) ?? 'snapshot');
       setPreview(result);
       if (index === undefined) setRecent(rows => [item, ...rows.filter(row =>
@@ -534,7 +544,12 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     const shot = snapshot.project.shots.find(item => item.id === shotStore.getCurrentShotId());
     if (!shot) { setError('请先打开镜头。'); return; }
     try {
-      const camera = document.getElementById('project-canvas-stage')?.dataset.cameraView;
+      const camera = destination?.kind !== 'timeline' && document.getElementById('project-canvas-stage')?.dataset.cameraView;
+      if (destination?.kind === 'timeline' && destination.layerId) {
+        const layer = evaluateShotAtTime(shot, destination.timeMs, snapshot.project).layers.find(item => item.id === destination.layerId);
+        if (!layer || layer.parentSpaceUnavailable) throw Error('找不到这一帧的角色位置。');
+        start = layer.parentSpace ? projectAffinePoint(layer.parentSpace, layer) : { x: layer.x, y: layer.y };
+      }
       previousFocus.current = document.activeElement as HTMLElement | null;
       setTrial({ shotId: shot.id, name: shot.name, png: destination?.kind === 'timeline' ? '' : stageReference(), snapshot, start, candidate, destination,
         navigationGeneration: shotStore.getNavigationGeneration(), time: timelineUiStore.getSnapshot().currentTimeMs, camera: camera ? JSON.parse(camera) : undefined });
@@ -548,7 +563,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     if (previousFocus.current?.isConnected) previousFocus.current.focus({ preventScroll: true });
     else input.current?.focus();
   }
+  const boardInterval = boardPick?.cue?.range;
   const trialModes = order.filter(key => preview?.modes.includes(key) &&
+    (!boardInterval || key === 'sequence' || preview.target.frameCount === 1) &&
     (trial?.destination?.kind === 'part' ? key === 'graphic' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
   const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
   async function place(box?: TrialBox) {
@@ -571,10 +588,14 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       };
       if (!before || before !== snapshot) throw Error('工程已变化，请重新确认。');
       verifyShot();
-      const placement = box && trial?.destination?.kind !== 'part' && trial?.destination?.kind !== 'timeline' ? trialPlacement(snapshot.project, box, trial?.camera) : undefined;
+      const placement = box && trial?.destination?.kind !== 'part' ? trialPlacement(snapshot.project, box, trial?.camera) : undefined;
       const result = await invoke({ kind: 'prepare', mode: selectedMode, jobId: preview.jobId, previewId: preview.previewId,
         ...(selectedMode === 'sequence' && clip ? { clip } : {}) });
       if (generation.current !== id || result?.kind !== 'ready') return;
+      if (boardPick) {
+        await boardPick.verify();
+        if (generation.current !== id) return;
+      }
       if (result.prepared.mode !== selectedMode || before !== editorProjectStore.getSnapshot()) throw Error('工程或预览已变化。');
       verifyShot();
       setBusy(true);
@@ -703,7 +724,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
         projectInstanceId: instance, projectRevision: snapshot.revision, shotId: current }, destination => {
         if (!canOpenTrialSource(source, identity, sourceFrame) || snapshot !== editorProjectStore.getSnapshot() ||
           current !== shotStore.getCurrentShotId()) { setError('候选或镜头已变化，请重新拖入。'); return; }
-        if (!preview || source.getAttribute('aria-pressed') !== 'true') source.click();
+        if (source.dataset.boardRow || !preview || source.getAttribute('aria-pressed') !== 'true') source.click();
         openTrial(destination.kind === 'timeline' ? undefined : destination.point, identity, destination);
       });
     }}
@@ -897,8 +918,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           onPick={item => void show(item, undefined, item.code === actor.anchor.code ? actor.frame : undefined)} />}
         {viewingShelf && <ArsenalShelf navigationTarget={wide && view.left && !narrow ? shelfNavigation : undefined} project={snapshot.project} libraryToken={libraryToken} onOpen={onOpenShelf} draggable={draggable} invoke={invoke} revision={shelfRevision} locked={locked} query={shelfQuery} onQuery={setShelfQuery}
           onGap={(candidate, frameIndex, digest) => void show(candidate, undefined, frameIndex, undefined, digest)}
-          isSelected={card => selectedSymbol(card.candidate, selected) && frame === card.frameIndex}
-          onPick={(card, resolve, digest) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve, digest)
+          isSelected={(card, rowId) => selectedSymbol(card.candidate, selected) && (rowId ? rowId === boardPick?.id : frame === card.frameIndex)}
+          onPick={(card, resolve, digest, pick) => resolve ? void show(card.candidate, undefined, card.frameIndex, resolve, digest, pick)
             : void showStored(card.candidate, card.id, card.frameIndex)} />}
         {viewingSymbols && source && <div className="arsenal-scope">
           <IconButton aria-label="返回图片" title="返回图片" icon={<ArrowLeft size={16} />} disabled={!!activity}
@@ -1084,8 +1105,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       </section>)}
     </div>
     {error && <div role="alert">{error}</div>}
-    {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked}
-      label={selected?.displayName ?? selected?.libraryItemName ?? ''} invoke={invoke}
+    {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked} snapshot={trial.snapshot}
+      label={[boardPick?.cue?.role, boardPick?.cue?.beat, selected?.displayName ?? selected?.libraryItemName].filter(Boolean).join(' · ')} invoke={invoke}
       mode={trialMode} onMode={setMode} incompatible={!trialModes.length} destination={trial.destination} preview={!trial.candidate || (selected && trialCandidateIdentity(selected) === trial.candidate) ? preview : undefined} onSeek={seek} range={clip} onRange={setClip}
       locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
       onStep={delta => { setTrial(previous => previous && { ...previous, candidate: undefined }); move(delta); }} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
