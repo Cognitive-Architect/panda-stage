@@ -5,14 +5,15 @@ import type { SupplementGateway } from './SupplementOrderService';
 import { simulateDelivery, type Delivery } from './supplement-receipts';
 import { simulationAccount } from './supplement-quota';
 
-type Lookup = Pick<SupplementJob,'clientId'|'requestId'|'operationId'>;
+type Lookup = Pick<SupplementJob,'clientId'|'requestId'|'operationId'> & { brokerId?: string };
+type Charge = Pick<SupplementJob,'operationId'|'estimateMicros'> & Pick<SupplementJob['grant'],'expiresAt'|'offer'>;
 type SendOnce = (request: Request) => Promise<Response>;
 
 /** Installed by trusted host code only. Authentication and any physical HTTP
  * connection belong to that service. Neither is part of the IPC protocol. */
 export type ImagesBroker = {
   account: SupplementGateway['account'];
-  sendOnce: SendOnce;
+  sendOnce(request: Request, charge: Charge): Promise<Response>;
   lookup?(ids: Lookup): Promise<Delivery | undefined>;
 };
 
@@ -46,9 +47,9 @@ function imagesRequest(job: SupplementJob, review: SupplementReview) {
   return new Request('https://api.openai.com/v1/images/edits',{ ...base, headers, body:form });
 }
 
-async function readBody(response: Response) {
-  const maxBytes = 36 * 1024 * 1024;
-  if (!response.body || Number(response.headers.get('content-length')) > maxBytes) return;
+export async function readImagesBody(response: Response, maxBytes = 36 * 1024 * 1024) {
+  if (!response.body) return;
+  if (Number(response.headers.get('content-length')) > maxBytes) { await response.body.cancel(); return; }
   const reader = response.body.getReader(), chunks:Uint8Array[] = [];
   let total = 0;
   for (;;) {
@@ -72,7 +73,7 @@ async function exchange(job: SupplementJob, review: SupplementReview, sendOnce: 
   }
   const id = requestId.safeParse(response.headers.get('x-request-id'));
   const identity = {requestId:id.success ? id.data : undefined};
-  const body = await readBody(response).catch(() => undefined);
+  const body = await readImagesBody(response).catch(() => undefined);
   if (!response.ok) {
     const error = imageError.safeParse(body);
     const quota = error.success && [error.data.error.code,error.data.error.type].some(code =>
@@ -92,12 +93,15 @@ async function exchange(job: SupplementJob, review: SupplementReview, sendOnce: 
 
 export function controlledImagesGateway(broker: ImagesBroker): SupplementGateway {
   return {
-    account: () => {
-      const account = broker.account();
+    account: async () => {
+      const account = await broker.account();
       return { ...account, offers:account.offers.filter(row => row.provider === 'images') };
     },
-    send: (job,review) => exchange(job,review,request => broker.sendOnce(request)),
-    lookup: ({clientId,requestId,operationId}) => broker.lookup?.({ clientId,requestId,operationId }) ?? Promise.resolve(undefined),
+    send: (job,review) => exchange(job,review,request => broker.sendOnce(request, {
+      operationId:job.operationId, estimateMicros:job.estimateMicros, expiresAt:job.grant.expiresAt, offer:job.grant.offer,
+    })),
+    lookup: ({clientId,requestId,operationId,grant}) =>
+      broker.lookup?.({ clientId,requestId,operationId,brokerId:grant.offer.brokerId }) ?? Promise.resolve(undefined),
   };
 }
 

@@ -195,7 +195,9 @@ function useStageImages(
     };
   }
 
-  useEffect(() => {
+  // Reuse decoded replacements before paint. Waiting for a passive effect
+  // would present the previous face and caption for one more frame.
+  useLayoutEffect(() => {
     let session = sessionRef.current;
     if (!session || session.isDisposed()) {
       session = new StageImageResourceSession();
@@ -204,10 +206,13 @@ function useStageImages(
     session.reconcile(layerSourcesRef.current.layers, (nextState) => {
       setState(nextState);
     });
-    session.prewarm(layerSourcesRef.current.prewarmSources);
-  }, [prewarmSourceKey, sourceKey]);
+  }, [sourceKey]);
 
   useEffect(() => {
+    sessionRef.current?.prewarm(layerSourcesRef.current.prewarmSources);
+  }, [prewarmSourceKey, sourceKey]);
+
+  useLayoutEffect(() => {
     const session = sessionRef.current;
     return () => session?.dispose();
   }, []);

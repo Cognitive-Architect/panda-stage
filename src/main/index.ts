@@ -83,6 +83,7 @@ import { createDesktopAutomationResourceSource } from './ipc/desktop-automation-
 import { createDesktopAutomationAssetImporter } from './ipc/desktop-automation-asset-import';
 import { GenesisCompletionService } from './services/GenesisCompletionService';
 import { GenesisVisualService } from './services/GenesisVisualService';
+import { localImagesBroker } from './services/local-images-broker';
 import { GenesisScriptService } from './services/GenesisScriptService';
 import { commitGenesisActor } from './services/GenesisActorCreation';
 import { declaredMimeTypeForPath } from './services/MediaInspectionService';
@@ -1067,7 +1068,8 @@ async function initialize(): Promise<void> {
     }
   };
   const genesisScript = new GenesisScriptService(genesisOptions);
-  const genesisVisual = new GenesisVisualService({ ...genesisOptions, userData: app.getPath('userData') });
+  const genesisVisual = new GenesisVisualService({ ...genesisOptions, userData: app.getPath('userData'),
+    imagesBroker: localImagesBroker(process.env.PANDA_STAGE_IMAGES_BROKER) });
   const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     genesisScript, genesisVisual, genesisCompletion,

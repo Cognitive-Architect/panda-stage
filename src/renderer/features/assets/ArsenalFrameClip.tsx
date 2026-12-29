@@ -99,6 +99,11 @@ export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled, i
         onChange={e => change({ ...value, endFrameIndex: e.target.valueAsNumber - 1 })} />
       <span role={issue ? 'alert' : 'status'}>{issue || (value.endFrameIndex - value.startFrameIndex + 1) + ' 帧'}</span>
       {value.subject && !issue && <>
+        <select aria-label="选段画面" disabled={disabled || loading} value={value.subjectOnly ? 'subject' : 'full'}
+          onChange={event => onChange({ ...value, subjectOnly: event.target.value === 'subject' ? true : undefined })}>
+          <option value="full">完整画面</option>
+          <option value="subject">仅此出场</option>
+        </select>
         <IconButton aria-label="选段前一帧" title="选段前一帧" variant="secondary" disabled={disabled || value.startFrameIndex === 0}
           icon={<ChevronFirst size={16} />} onClick={() => onSeek(value.startFrameIndex - 1)} />
         <IconButton aria-label="选段后一帧" title="选段后一帧" variant="secondary" disabled={disabled || value.endFrameIndex + 1 >= frameCount}
@@ -124,7 +129,7 @@ export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled, i
         aria-label={'选取 ' + text} title="点击相邻段连选" aria-pressed={included} onClick={() => {
           if (start === value.endFrameIndex + 1) change({ ...value, endFrameIndex: end });
           else if (end + 1 === value.startFrameIndex) change({ ...value, startFrameIndex: start });
-          else change({ ...part, subject: selected.subject });
+          else change({ ...value, ...part, subject: selected.subject });
         }}>{text}</Button>;
     })}</div>}
   </div>;

@@ -21,11 +21,12 @@ export function simulationAccount(): SupplementAccount {
   };
 }
 
-export function accountBalance({ credit }: SupplementAccount, jobs: SupplementJob[]) {
+export function accountBalance({ credit, offers }: SupplementAccount, jobs: SupplementJob[]) {
   let pendingMicros = 0, spent = 0;
   for (const job of jobs) {
     const { offer } = job.grant;
-    if (offer.benefit !== credit.benefit || offer.organization !== credit.organization || offer.currency !== credit.currency) continue;
+    if (!offers.some(row => row.provider === offer.provider) || offer.benefit !== credit.benefit ||
+      offer.organization !== credit.organization || offer.currency !== credit.currency) continue;
     if (job.state === 'unknown' || job.state === 'reserved') pendingMicros += provisionMicros(job);
     if (job.state === 'settled') spent += provisionMicros(job);
   }

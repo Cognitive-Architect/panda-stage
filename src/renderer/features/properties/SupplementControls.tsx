@@ -83,8 +83,7 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   const [must, setMust] = useState(character ? '沿用原件身份、线条、配色和比例透视。保持关节、腕口和握点，透明底，不画道具。'
     : layer ? '沿用原景透视、地面纹理和光影，不画人物。' : '');
   const [free, setFree] = useState('');
-  const [region, setRegion] = useState<CompositionCrop>();
-  const [protect, setProtect] = useState<CompositionCrop[]>([]);
+  const [area, setArea] = useState<{ assetId: string; sha256: string; region?: CompositionCrop; protect: CompositionCrop[] }>();
   const [protecting, setProtecting] = useState(false);
   const [references, setReferences] = useState<SupplementBrief['references']>([]);
   const [refShotId, setRefShotId] = useState(shot.id);
@@ -105,7 +104,9 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   catch (problem) { reason = problem instanceof Error ? problem.message : '请选择原生分件。'; }
   const pick = options.find(row => row.target.kind === 'part' && row.target.partId === part) ??
     (!part && character ? options.find(row => row.name === '右手') ?? options[0] : !character ? options[0] : undefined);
-  const crop = region ?? (pick?.target.kind === 'part' || layer?.localProp ? pick?.target.crop : undefined);
+  const selected = area && area.assetId === pick?.target.assetId && area.sha256 === pick.target.sha256 ? area : undefined;
+  const protect = selected?.protect ?? [];
+  const crop = selected?.region ?? (pick?.target.kind === 'part' || layer?.localProp ? pick?.target.crop : undefined);
   const refShot = project.shots.find(row => row.id === refShotId);
   const referenceOptions = adding && refShot ? refShot.layers.flatMap(row => {
     if (row.localProp) return [];
@@ -123,12 +124,13 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   const restore = (brief: SupplementBrief, replacing?: number) => {
     const { first, last, must, free, target, purpose, references, protect } = brief;
     reset(); setFirst(first); setLast(last); setPurpose(purpose);
-    setPart(target.kind === 'part' ? target.partId : ''); setRegion(target.kind === 'new' ? undefined : target.crop);
-    setProtecting(false); setProtect(protect); setReferences(references); setMust(must); setFree(free);
+    setPart(target.kind === 'part' ? target.partId : '');
+    setArea(target.kind === 'new' ? undefined : { assetId: target.assetId, sha256: target.sha256, region: target.crop, protect });
+    setProtecting(false); setReferences(references); setMust(must); setFree(free);
     setAssembly({ project, entries, replacing });
   };
   const revise = (index: number) => restore(entries[index]!.piece.brief, index);
-  const clearArea = () => { reset(); setRegion(undefined); setProtect([]); setProtecting(false); };
+  const clearArea = () => { reset(); setArea(undefined); setProtecting(false); };
   const current = reviewed?.project === project && reviewed.revision === scope.baseRevision ? reviewed : undefined;
   const review = async () => {
     if (!active() || (layer && (!pick || !crop))) return;
@@ -175,7 +177,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
           onPickRegion={value => {
             if (busy || disabled) return;
             reset(); const rect = pixelBox(pick.asset, value);
-            if (protecting) setProtect(old => [...old, rect].slice(0, 12)); else setRegion(rect);
+            setArea({ assetId: pick.target.assetId, sha256: pick.target.sha256,
+              region: protecting ? selected?.region : rect, protect: protecting ? [...protect, rect].slice(0, 12) : protect });
           }}/>
         <div className="supplement-row">
           <label><input type="checkbox" checked={protecting} onChange={event => setProtecting(event.target.checked)}/>框选保护区</label>

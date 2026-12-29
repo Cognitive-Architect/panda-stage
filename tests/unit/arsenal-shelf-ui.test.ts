@@ -720,6 +720,65 @@ it('changes the purpose and bounded handoff groups with fresh source checks, pre
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
+it('restores scroll and zoom focus independently across the seven handoff views', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+  vi.stubGlobal('IntersectionObserver',undefined);
+  const batchId = crypto.randomUUID(), id = crypto.randomUUID();
+  const card: ArsenalCard = { id, source:'agent', candidate:{ libraryItemName:'走路', code:'AAAA0001',
+    relativePath:'folder/a.fla', sourceVersion:'v1' }, frameIndex:4, frameCount:13,
+    decision:'keep', approved:false, favorite:false, note:'', tags:['赤脚'] };
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const board = () => el.querySelector<HTMLElement>('[aria-label="助手候选对比"]')!;
+  const focus = () => board().querySelector<HTMLElement>('.arsenal-shelf-list')!.style.getPropertyValue('--compare-focus');
+  const invoke: Invoke = async op => {
+    if (op.kind !== 'inspection-handoff') return null;
+    // In Chromium the hidden cards shorten the scroll range during the source check.
+    if (op.presentationPins) board().scrollTop = Math.min(101,board().scrollTop);
+    return { kind:'inspection-handoff', batchId,
+      ...(op.presentationPins && { presentationBasis:'retained-receipt-metadata-only' as const }),
+      ...(op.coverId && { cover:{ cardId:id,pngBase64:'AQID' } }),
+      rows:[{ id,status:'retained',card,candidate:card.candidate,frameIndex:4,sourceDigest:'a'.repeat(64) }] };
+  };
+  const switchTo = async (value: string) => act(async () => {
+    const field = board().querySelector<HTMLSelectElement>('[aria-label="观察目的"]')!;
+    field.value = value; field.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+  try {
+    await act(async () => root.render(createElement(ArsenalShelf,{ invoke,query:'',locked:false,revision:0,
+      onPick:vi.fn(),isSelected:(_,rowId)=>rowId===id })));
+    const batch = el.querySelector<HTMLInputElement>('[aria-label="助手精查批次 ID"]')!;
+    batch.value=batchId;
+    await act(async () => batch.form!.requestSubmit());
+    const search = board().querySelector<HTMLInputElement>('[aria-label="图板原名、演员或标签"]')!;
+    search.value='赤脚';
+    await act(async () => search.form!.requestSubmit());
+    const zoom = board().querySelector<HTMLButtonElement>('[aria-label="同步放大"]')!;
+    await act(async () => zoom.click());
+    const purposes = ['all','actor','action','expression','scene','sound','imported'];
+    const saved = new Map<string,{scroll:number;focus:string}>();
+    for (const [i,purpose] of purposes.entries()) {
+      if (i) {
+        await switchTo(purpose);
+        expect(board().scrollTop).toBe(270+i-1);
+      }
+      board().scrollTop=270+i;
+      const button=board().querySelector<HTMLButtonElement>('.arsenal-shelf-item')!;
+      button.querySelector('.arsenal-shelf-art')!.getBoundingClientRect=()=>new DOMRect(0,0,100,100);
+      await act(async () => { button.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,clientX:24+5*i,clientY:79-5*i})); });
+      expect(focus()).not.toBe('');
+      saved.set(purpose,{scroll:board().scrollTop,focus:focus()});
+    }
+    expect(new Set([...saved.values()].map(row=>row.focus)).size).toBe(7);
+    for (const purpose of purposes) {
+      await switchTo(purpose);
+      expect({scroll:board().scrollTop,focus:focus()}).toEqual(saved.get(purpose));
+      expect(search.value).toBe('赤脚');
+      expect(zoom.getAttribute('aria-pressed')).toBe('true');
+      expect(board().querySelector('.arsenal-shelf-item')?.getAttribute('aria-pressed')).toBe('true');
+    }
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
 it('uses temporary explicit still ground points in the actual handoff comparison and clears changed or animated cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('IntersectionObserver', undefined);

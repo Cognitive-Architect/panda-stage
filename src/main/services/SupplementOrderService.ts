@@ -31,7 +31,7 @@ const refusal = (message: string): never => { throw new OrderRefusal(message); }
 class OrderRefusal extends Error {}
 
 export type SupplementGateway = {
-  account(): SupplementAccount;
+  account(): SupplementAccount | Promise<SupplementAccount>;
   beforeSend?(): Promise<void>;
   send(job: SupplementJob, material: SupplementReview): Promise<Delivery>;
   lookup?(job: SupplementJob): Promise<Delivery | undefined>;
@@ -123,7 +123,7 @@ export class SupplementOrderService {
           if (previous.owner === owner && same(previous.grant, grant)) return;
           return refusal('此授权号已绑定原范围。');
         }
-        verifyScope(scope, grant, this.gateway.account());
+        verifyScope(scope, grant, await this.gateway.account());
         for (const { grant: other } of journal.grants) {
           if (sameEpisodeBudget(grant, other) && !same(other.episodeLimits, episodeLimits))
             refusal('本集已有跨批次上限，请沿用原额度，或先明确调整本集授权。');
@@ -141,7 +141,8 @@ export class SupplementOrderService {
         if (action.kind === 'revoke') { grant.revoked = true; grant.version++; }
         else {
           const { expiresAt, limits, episodeLimits } = action;
-          verifyScope(scope, { ...grant, expiresAt, episodeLimits }, this.gateway.account());
+          verifyScope(scope, { ...grant, expiresAt, episodeLimits }, await this.gateway.account());
+          live();
           grant.expiresAt = expiresAt;
           for (const { grant: row } of journal.grants) {
             const batch = row.batchId === grant.batchId && !same(row.limits, limits);
@@ -174,7 +175,7 @@ export class SupplementOrderService {
         row.job.grant.offer.provider === grant.offer.provider && same(row.job.grant.brief,grant.brief));
       if (previous.some(row => row.job.state === 'unknown' || row.job.state === 'reserved')) refusal('原单还未核清，请先接回原单。');
       if (action.previousId !== previous.at(-1)?.job.operationId) refusal('请接回原单，明确另做一版时才重新制作。');
-      const account = this.gateway.account();
+      const account = await this.gateway.account();
       verifyScope(scope, grant, account);
       const estimateMicros = capacity(account, allJobs(journal), grant, action.images);
       const bundle = await reviewed(scope, grant);
@@ -195,19 +196,19 @@ export class SupplementOrderService {
         const job = journal.jobs.find(row => row.job.operationId === action.operationId)!.job;
         if (job.state !== 'reserved') return;
         const grant = checkedGrant(journal, owner, action);
-        const assertCurrent = () => {
+        const assertCurrent = async () => {
+          const account = await this.gateway.account();
           live();
-          const account = this.gateway.account();
           verifyScope(scope, grant, account);
           capacity(account, allJobs(journal).filter(row => row !== job), grant, job.images);
           if (!material.pins.every(pin => pin.stillCurrent())) refusal('来源已变，已停止这一项。');
         };
-        assertCurrent();
+        await assertCurrent();
         // From this durable transition onward a crash is ambiguous. Neither a
         // reload nor another click may send the operation a second time.
         job.state = 'unknown'; job.sent = true;
         await save();
-        assertCurrent();
+        await assertCurrent();
         sent = true;
         return { result: this.gateway.send(job, material.review) };
       });
@@ -264,7 +265,7 @@ export class SupplementOrderService {
       else if (action.kind === 'cancel' || action.kind === 'reconcile') await this.followUp(scope,owner,action);
       else if (action.kind !== 'history') await this.manage(scope, owner, action, live);
       return await this.transact(async journal => {
-        const account = this.gateway.account(), jobs = allJobs(journal);
+        const account = await this.gateway.account(), jobs = allJobs(journal);
         const grants = journal.grants.filter(row => row.owner === owner).map(row => row.grant);
         const episodeId = scope.project.seriesTemplate?.episode?.episodeId;
         const episodeLimits = episodeId && journal.grants.find(({ grant }) => grant.episodeId === episodeId &&

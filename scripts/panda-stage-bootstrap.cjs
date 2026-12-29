@@ -16,7 +16,7 @@ if (app.isPackaged && process.argv[1] === '--panda-stage-cli') {
   const { launchEditor } = require('../dist-electron/main/start-editor.js');
   launchEditor(() => require('../dist-electron/main/bundle.js'));
 } else if (app.isPackaged || process.env.PANDA_STAGE_MAIN_BUNDLE === '1') {
-  require('../dist-electron/main/bundle.js');
+  require('../dist-electron/main/bundle.js')();
 } else {
   require('../dist-electron/main/index.js');
 }

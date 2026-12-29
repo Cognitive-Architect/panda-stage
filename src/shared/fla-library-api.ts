@@ -121,7 +121,9 @@ const MotionSubject = z.strictObject({
   occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500),
   sourceAddress: z.string().min(1).max(16_384), windowStart: z.int().nonnegative(), windowEnd: z.int().nonnegative(),
 });
-const LibraryClip = FlaFrameIntervalSchema.safeExtend({ subject: MotionSubject.optional() });
+const LibraryClip = FlaFrameIntervalSchema.safeExtend({
+  subject: MotionSubject.optional(), subjectOnly: z.literal(true).optional(),
+}).refine(clip => !clip.subjectOnly || !!clip.subject);
 export type FlaLibraryClip = z.infer<typeof LibraryClip>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
@@ -569,7 +571,8 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional(), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
-  z.strictObject({ kind: z.literal('motion-ranges'), ...Selection, cursor: FlaMotionCursorSchema.optional() }),
+  z.strictObject({ kind: z.literal('motion-ranges'), ...Selection, cursor: FlaMotionCursorSchema.optional(),
+    unitId: GraphicUnitId.optional() }).refine(op => !op.unitId || !op.cursor),
   z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: LibraryClip.optional() }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
   z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),

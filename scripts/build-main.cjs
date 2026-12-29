@@ -27,7 +27,7 @@ async function bundle(entry, file) {
 
 async function main() {
   await bundle('src/main/windows/start-editor.ts', 'start-editor.js');
-  await bundle('src/main/index.ts', 'bundle.js');
+  await bundle('scripts/panda-stage-main.cjs', 'bundle.js');
   await bundle('src/main/services/autorig/AutoRigComputeWorker.ts', 'autorig-worker.js');
 }
 

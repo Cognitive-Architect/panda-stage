@@ -137,7 +137,9 @@ it.each([
 ] as const)(
   'uses ordinary startup outside packaged CLI mode (%s, %j, bundle override=%s)',
   (isPackaged, argv, override, entry) => {
-    const requireBootstrap = vi.fn((id: string) => id === 'electron' ? { app: { isPackaged } } : path);
+    const startMain = vi.fn();
+    const requireBootstrap = vi.fn((id: string) => id === 'electron' ? { app: { isPackaged } } :
+      id.endsWith('/bundle.js') ? startMain : path);
     runInNewContext(readFileSync(pkg.main, 'utf8'), {
       require: requireBootstrap,
       process: { argv, env: { PANDA_STAGE_MAIN_BUNDLE: override } },
@@ -145,6 +147,7 @@ it.each([
     expect(requireBootstrap.mock.calls.map(([id]) => id)).toEqual([
       'electron', 'node:path', `../dist-electron/main/${entry}`,
     ]);
+    expect(startMain).toHaveBeenCalledTimes(entry === 'bundle.js' ? 1 : 0);
   },
 );
 

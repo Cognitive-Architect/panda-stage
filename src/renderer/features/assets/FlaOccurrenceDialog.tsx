@@ -1,15 +1,16 @@
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import type { FlaLibraryResult } from '../../../shared/fla-library-api';
-import { IconButton } from '../../ui';
+import { Button, IconButton } from '../../ui';
 
 export type GraphicChoices = {
   list: Extract<FlaLibraryResult, { kind: 'occurrences' | 'pick-occurrence' }>;
   pngBase64: string;
   pick(selection: string | { x: number; y: number }): void;
+  motion?(unitId: string): void;
 };
 
-export function FlaOccurrenceDialog({ list, pngBase64, pick, close }: GraphicChoices & { close(): void }) {
+export function FlaOccurrenceDialog({ list, pngBase64, pick, motion, close }: GraphicChoices & { close(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const choices = list.kind === 'occurrences' ? list.items : undefined;
   const showStage = Boolean(pngBase64) && (!choices || choices.length > 1);
@@ -23,6 +24,8 @@ export function FlaOccurrenceDialog({ list, pngBase64, pick, close }: GraphicCho
     onKeyDown={event => event.stopPropagation()}>
     <header>
       <strong>{list.kind === 'pick-occurrence' ? '点选舞台上的元件' : '选择出场入镜'} · 第 {list.frameIndex + 1} 帧</strong>
+      {motion && choices?.length === 1 && <Button variant="secondary" aria-label="选取此出场的动作段"
+        onClick={() => motion(choices[0]!.unitId)}>取动作段</Button>}
       <IconButton aria-label="取消选择出场" variant="secondary" icon={<X size={16} />} onClick={close} />
     </header>
     {showStage &&

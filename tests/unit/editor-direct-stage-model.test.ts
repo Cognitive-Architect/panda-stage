@@ -3,13 +3,43 @@ import {
   buildEditorStageRenderModel,
   evaluateShotAtTime,
 } from '../../src/domain';
-import { buildEditorDirectStagePlan } from '../../src/renderer/features/canvas/editorDirectStageModel';
+import { buildEditorDirectStagePlan, editorPlaybackFrame, sameEditorPlaybackFrame } from '../../src/renderer/features/canvas/editorDirectStageModel';
 import { canvasImageResourceKey } from '../../src/renderer/features/canvas/canvasImageResources';
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { buildProject } from './domain/testProject';
 
 describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing store', () => {
+  it('retains only identical painted poses, including the camera, caption and exact decoded part', () => {
+    const project = buildProject(), shot = project.shots[0]!;
+    const images = new Map(project.assets.filter(row => row.kind === 'image').map(row => [row.id, {} as HTMLImageElement]));
+    const frame = (time: number) => {
+      const evaluatedShot = evaluateShotAtTime(shot, time, project);
+      const plan = buildEditorDirectStagePlan({
+        project, evaluatedShot, stageModel: buildEditorStageRenderModel(project, shot, evaluatedShot),
+        stageWidth: project.width, stageHeight: project.height,
+        currentReadyImages: images, imagesByResourceKey: new Map(), hasCoverageMasks: false, hasOcclusionSplits: false,
+      });
+      if (!plan.supported) throw Error(plan.reason);
+      return plan;
+    };
+    const first = frame(0);
+    const hold = { ...first, model: { ...structuredClone(first.model), timeMs: 42 } };
+    const options = { pixelRatio: 1, camera: { centerX: 960, centerY: 540, zoom: 1 }, captions: [{ id: '1', text: '听' }] };
+    const prior = editorPlaybackFrame(first, options);
+    expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame(hold, options))).toBe(true);
+    for (const change of [{ pixelRatio: 0.5 }, { camera: { ...options.camera, zoom: 1.01 } },
+      { captions: [{ id: '1', text: '看' }] }, { captions: [] }]) {
+      expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame(hold, { ...options, ...change }))).toBe(false);
+    }
+    const replaced = new Map(first.borrowedImages);
+    const layer = hold.model.layers.at(-1)!;
+    replaced.set(layer.parts[0]!.asset.id, {} as HTMLImageElement);
+    expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame({ ...hold, borrowedImages: replaced }, options))).toBe(false);
+    layer.render.opacity = 0.37;
+    expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame(hold, options))).toBe(false);
+  });
+
   it('adapts EditorStageRenderModel to StageRenderModel reusing decoded images and continuity resource keys', () => {
     const project = buildProject();
     const shot = project.shots[0]!;

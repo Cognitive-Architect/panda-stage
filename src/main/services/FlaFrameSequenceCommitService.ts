@@ -564,6 +564,7 @@ export class FlaFrameSequenceCommitService {
       const { startFrameIndex: start, endFrameIndex: end } = request.range;
       const rangeLabel = start === end ? String(start + 1) : (start + 1) + '–' + (end + 1);
       const defaultName = assetDisplayName(stripFlaExtension(request.source.basename)) +
+        (animationContext.motionOccurrence?.isolated ? ' · ' + animationContext.motionOccurrence.layerName : '') +
         (animationContext.target.kind === 'scene' ? ' · ' + targetName + ' · 第 ' + rangeLabel + ' 帧' : '');
       animation = AnimationDefinitionSchema.parse({
         id: this.createId(),

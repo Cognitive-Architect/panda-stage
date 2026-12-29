@@ -170,10 +170,11 @@ const Failure = z.object({
   code: z.string().optional(), message: z.string().optional(), completedFrameCount: z.int().nonnegative().optional(),
 });
 
-export function explainSymbolFailure(error: unknown) {
+export function explainSymbolFailure(error: unknown, startFrameIndex = 0) {
   const info = Failure.safeParse(error).data;
-  const frame = info?.completedFrameCount === undefined ? '此元件' : '第 ' + (info.completedFrameCount + 1) + ' 帧';
+  const frame = info?.completedFrameCount === undefined ? '此元件' : '第 ' + (startFrameIndex + info.completedFrameCount + 1) + ' 帧';
   const message = info?.message ?? '';
+  if (message.includes('MOTION_ISOLATION_UNAVAILABLE')) return frame + '无法单独取此出场，请缩短选段或改选完整画面。';
   if (info?.code === 'SOURCE_CHANGED') return '来源已更新，请重新搜索。';
   if (info?.code === 'SYMBOL_NOT_FOUND') return '未找到这个元件，请重新搜索。';
   if (info?.code === 'FRAME_OUT_OF_RANGE') return '该帧已超出元件范围，请重新选帧。';
@@ -184,12 +185,12 @@ export function explainSymbolFailure(error: unknown) {
   return frame + '未能按当前方式生成，请换一帧或更换采用方式。';
 }
 
-async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
+async function ready(read: () => DesktopAutomationResult, signal: AbortSignal, startFrameIndex = 0) {
   for (;;) {
     signal.throwIfAborted();
     const state = data(read());
     if (state.status === 'completed') return state;
-    if (state.status !== 'running') throw Error(explainSymbolFailure(state.error));
+    if (state.status !== 'running') throw Error(explainSymbolFailure(state.error, startFrameIndex));
     await delay(100, undefined, { signal });
   }
 }
@@ -199,7 +200,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
   let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string;
-    jobs: Jobs; sequenceId?: string; subjectKey?: string; choices?: { previewId: string; partId: string } } | undefined;
+    jobs: Jobs; sequenceId?: string; subjectKey?: string; choices?: { previewId: string; partId: string;
+      single?: { unitId: string; address: string; frameIndex: number } } } | undefined;
   let controller: AbortController | undefined;
   let rehearsal: { previewId: string; sequenceId?: string; signal: AbortSignal } | undefined;
   function close() {
@@ -503,7 +505,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       }
       if (operation.kind === 'motion-ranges') {
         if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
-        const choices = await jobs.motionChoices(id, previewId, signal, operation.cursor);
+        const single = active?.choices?.previewId === previewId ? active.choices.single : undefined;
+        if (operation.unitId && operation.unitId !== single?.unitId) throw Error('出场已变化，请重新点选。');
+        const choices = await jobs.motionChoices(id, previewId, signal, operation.cursor, operation.unitId ? single : undefined);
         if (guarded) (await pinHandoff(guarded))();
         if (!choices || active?.id !== id) throw Error('此来源的动作暂时无法连续核对。');
         return choices;
@@ -559,11 +563,12 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const session = active!;
         const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
         const subject = operation.clip?.subject;
-        const subjectKey = subject && JSON.stringify(subject);
+        const subjectKey = subject && JSON.stringify([subject, !!operation.clip?.subjectOnly]);
         const reuse = cached && session.subjectKey === subjectKey && cached.range.renderTargetId === range.renderTargetId &&
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
         const direct = subject && { range: { startFrameIndex, endFrameIndex,
-          occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName }, guarded: !!guarded };
+          occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName, sourceAddress: subject.sourceAddress }, guarded: !!guarded,
+          ...(operation.clip?.subjectOnly && { isolatedAddress: subject.sourceAddress }) };
         signal.throwIfAborted();
         if (direct && subject && !reuse) {
           // A named slot may be empty and reoccupied later. If the edit
@@ -589,7 +594,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
           if (selected && selected.sourceTimelineIndex === undefined) trialEvidence = { selected, jobId: id, previewId, sequenceId,
             range: { startFrameIndex: range.startFrameIndex, endFrameIndex: range.endFrameIndex }, failure: 'render-failed' };
         }
-        await ready(() => jobs.sequenceStatus(id, sequenceId), signal);
+        await ready(() => jobs.sequenceStatus(id, sequenceId), signal, startFrameIndex);
         if (trialEvidence) trialEvidence.failure = 'preview-failed';
         const manifest = jobs.sequenceManifest(id, sequenceId);
         if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
@@ -621,7 +626,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
             const plan = FlaGraphicInstanceCommitRequestSchema.shape.plan.omit({ unitId: true }).parse(result.plan);
             prepared = { mode, plan: { ...plan, unitId } };
           } else {
-            session.choices = { previewId, partId };
+            const only = snapshot.target.kind === 'scene' && list.items.length === 1 ? list.items[0] : undefined;
+            session.choices = { previewId, partId,
+              ...(only && { single: { unitId: only.unitId, address: only.address, frameIndex: list.frameIndex } }) };
             choices = list;
           }
         } else {

@@ -150,7 +150,8 @@ export const FlaMotionCursorSchema = z.strictObject({
 });
 export type FlaMotionCursor = z.infer<typeof FlaMotionCursorSchema>;
 // Internal Main catalog request only, bound to the already inspected target.
-export type FlaSourceMotionRangeQuery = FlaSourceMotionRange & ({ sourceLibraryItemName: string } | { sourceTimelineIndex: number });
+export type FlaSourceMotionRangeQuery = FlaSourceMotionRange & { sourceAddress?: string } &
+  ({ sourceLibraryItemName: string } | { sourceTimelineIndex: number });
 export type FlaSourceMotionRangeEvidence = { status: 'measured'; occurrence: { symbol: string; layerName: string; authoredSpanStart: number; sourceAddress: string };
   samples: { frameIndex: number; x: number; y: number; authoredSpanStart?: number; tween?: string;
     axes?: { a: number; b: number; c: number; d: number } }[] } | { status: 'unknown'; reason: string };

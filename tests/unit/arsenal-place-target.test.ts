@@ -29,6 +29,47 @@ function mainReceipt(change: (request: FlaGraphicInstanceCommitRequest, project:
   return commit;
 }
 afterEach(() => { store.clear(); vi.unstubAllGlobals(); });
+it.each(['back', 'switched', 'adopt'])('requests explicit approval before a full-frame placement (%s)', async choice => {
+  const project = new ShotService().create(graphicFaceProject(), { name: '另一镜头', durationMs: 1000 });
+  store.open('D:/full-frame.pandastage', project);
+  const before = store.getSnapshot()!, first = project.shots[0]!.id;
+  shotStore.select(first);
+  const save = mainReceipt((request, current) => {
+    const { project: changed, layer } = new LayerService().createFromAnimation(current, first, {
+      animationId: FACE_GRAPHIC_ID, position: { x: 40, y: 30 }, startTimeMs: request.startTimeMs,
+    });
+    return { project: changed, layerId: layer.id };
+  });
+  const message = '第 2 帧的文字无法分开编辑。';
+  const submit = vi.fn(async (request: FlaGraphicInstanceCommitRequest) => request.acceptFullFrame
+    ? save(request) : { ok: false, error: { code: 'FULL_FRAME_REQUIRED', message } });
+  vi.stubGlobal('pandaStage', { fla: { commitGraphicInstance: submit } });
+  const decide = vi.fn(async () => {
+    expect(store.getSnapshot()).toBe(before);
+    if (choice === 'switched') {
+      shotStore.select(project.shots.at(-1)!.id);
+      shotStore.select(first);
+    }
+    return choice !== 'back';
+  });
+  const pending = placeLibrarySymbol(prepared, first, before, async () => undefined,
+    undefined, { kind: 'timeline', timeMs: 500 }, decide);
+  if (choice === 'adopt') {
+    await pending;
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.calls[0]![0]).toMatchObject({ plan: prepared.plan, shotId: first, acceptFullFrame: true, startTimeMs: 500 });
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  } else {
+    if (choice === 'back') await expect(pending).rejects.toMatchObject({ code: 'FULL_FRAME_CANCELLED' });
+    else await expect(pending).rejects.toThrow(/镜头已变化/);
+    expect(save).not.toHaveBeenCalled();
+    expect(store.getSnapshot()).toBe(before);
+    expect(store.undo()).toBe(false);
+  }
+  expect(decide).toHaveBeenCalledExactlyOnceWith(message);
+  expect(submit.mock.calls[0]![0]).not.toHaveProperty('acceptFullFrame');
+});
 it('commits the previewed timeline time rather than the playhead and one Undo removes the inserted layer', async () => {
   store.open('D:/arsenal-trial.pandastage', graphicFaceProject());
   const before = store.getSnapshot()!, shotId = before.project.shots[0]!.id;

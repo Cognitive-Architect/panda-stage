@@ -11,6 +11,7 @@ export type SupplementLimits = z.infer<typeof SupplementLimits>;
 // are deliberately absent from both the request and the persisted approval.
 export const SupplementOffer = z.strictObject({
   provider: z.enum(['simulation', 'images']), tool: z.enum(['edit', 'generate']), model: Label,
+  brokerId: z.hash('sha256').optional(),
   organization: Label, project: Label, benefit: Label,
   currency: z.enum(['USD', 'CNY']), rateDate: z.iso.date(), perImageMicros: z.int().positive().max(10_000_000_000),
 });

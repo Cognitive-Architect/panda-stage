@@ -60,14 +60,19 @@ export function prepareEditor(modulesLoaded: () => void): StartingEditor {
   };
 }
 
-export function launchEditor(load: () => { useStartingEditor: (start: StartingEditor) => void }): void {
+type StartMain = () => { useStartingEditor: (start: StartingEditor) => void };
+
+export function launchEditor(readBundle: () => StartMain): void {
   registerAssetScheme();
   void app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
-    // Starting Main too early blocks Chromium fetching the page from ASAR.
+    // Parse the bundle while Chromium starts. Running the services now would
+    // block Chromium's remaining page requests against the same ASAR.
     let start!: StartingEditor;
-    await new Promise<void>(resolve => { start = prepareEditor(resolve); });
-    load().useStartingEditor(start);
+    const modulesReady = new Promise<void>(resolve => { start = prepareEditor(resolve); });
+    const startMain = readBundle();
+    await modulesReady;
+    startMain().useStartingEditor(start);
   }).catch(error => {
     console.error('Panda Stage failed to start.', error);
     app.exit(1);

@@ -334,8 +334,9 @@ export class GenesisVisualService {
         const trial = await prepareSupplementTrial({ ...request, project: actual }, pieces, token,
           this.options.userData, () => this.exactTrialScope(request));
         this.exactTrialScope(request);
+        const skinId = trial.project.supplementPlacements?.find(row => row.id === token)?.slots.find(slot => slot.skinId)?.skinId;
         const result = { ok: true as const, shotId: edit.shotId, token, project: trial.project,
-          ...(pieces[0]?.brief.target.kind === 'part' ? {skinId: token} : {}),
+          ...(skinId ? { skinId } : {}),
           layerId: trial.layerId, supplementCandidates: trial.candidates };
         // Store only private candidate references, never the renderer's file payload.
         const captured = { ...request, edit: { kind: 'supplement-try' as const, shotId: edit.shotId, pieces: pieces.map(

@@ -60,6 +60,20 @@ describe('issue #1487 authoritative frame target resolution', () => {
     expect(target?.frame.layers[0]?.nodes[0]?.id).toBe('frame-0-node');
   });
 
+  it('opens a picked occurrence at its displayed starting pose until a user selects an exposure (#2609)', () => {
+    const fixture = buildThreeFrameNativeProject();
+    const shot = fixture.project.shots.find(({ id }) => id === fixture.shotId)!;
+    shot.layers.find(({ id }) => id === fixture.layerId)!.animationFirstFrame = 2;
+    const displayed = evaluateShotAtTime(shot, 0, fixture.project).layers
+      .find(({ id }) => id === fixture.layerId)?.animationFrame;
+    expect(displayed?.frameOrdinal).toBe(2);
+    const target = frameTargetAt(fixture);
+    expect(target?.exposureFrameOrdinal).toBe(displayed?.frameOrdinal);
+    expect(target?.frame.layers[0]?.nodes[0]?.id).toBe('frame-2-node');
+    expect(frameTargetAt(fixture, 0)?.frameOrdinal).toBe(0);
+    expect(frameTargetAt(fixture, 1)?.frameOrdinal).toBe(1);
+  });
+
   it('clamps an out-of-range exposure ordinal to a legal cell instead of exposing frame 0', () => {
     const fixture = buildThreeFrameNativeProject();
     expect(frameTargetAt(fixture, 99)?.frameOrdinal).toBe(2);

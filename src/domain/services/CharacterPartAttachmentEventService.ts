@@ -125,7 +125,8 @@ export class CharacterPartAttachmentEventService {
       event.partId === target.partId && event.startMs === timeMs);
   }
 
-  private upsert(project: Project, target: CharacterPartAttachmentPoint, attachment: CharacterPartAttachment): Project {
+  /** Already calibrated attachment for this same Part. Use setSource for a new registration. */
+  upsert(project: Project, target: CharacterPartAttachmentPoint, attachment: CharacterPartAttachment): Project {
     const shot = requirePart(project, target);
     const timeMs = this.authoringTime(shot, target.timeMs);
     const existing = this.existing(shot, target, timeMs);

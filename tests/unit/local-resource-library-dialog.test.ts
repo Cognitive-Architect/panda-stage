@@ -433,6 +433,14 @@ it('looks up a symbol by board code, previews another frame and places only on e
       operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 50, endFrameIndex: 59,
         subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40, windowEnd: 59 } } } });
     await act(async () => button('暂停试播').click());
+    const scope = trial.querySelector<HTMLSelectElement>('[aria-label="选段画面"]')!;
+    expect(scope.value).toBe('full');
+    await act(async () => { scope.value = 'subject'; scope.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => button('试播逐帧动画').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 50, endFrameIndex: 59,
+        subjectOnly: true, subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40, windowEnd: 59 } } } });
+    await act(async () => button('暂停试播').click());
     await act(async () => { mode.value = 'snapshot'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     submitted.mockRejectedValueOnce(Error('来源已变化，请重新精查。'));

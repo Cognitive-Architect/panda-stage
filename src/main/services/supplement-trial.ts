@@ -4,7 +4,7 @@ import type { SupplementPlacement } from '../../domain/models/supplement';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { ImageAsset } from '../../domain/models/asset';
 import { assertRecolorSource, readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
-import { resolveSupplementScope } from '../../domain/services/SupplementScope';
+import { resolveSupplementScope, supplementParts } from '../../domain/services/SupplementScope';
 import { attachSupplementReceipt, placeSupplement } from '../../domain/services/SupplementPlacement';
 import type { GenesisVisualPlanRequest } from '../../shared/genesis-visual-api';
 import type { SupplementPiece } from '../../shared/part-supplement-api';
@@ -105,6 +105,7 @@ export async function prepareSupplementTrial(request: GenesisVisualPlanRequest, 
     const active = rows.filter(({ piece }) => piece.brief.first <= first && piece.brief.last >= last);
     if (!active.length) continue;
     const skinId = index === 0 ? token : randomUUID();
+    const { parts } = supplementParts(request.project, shotId, layerId, first);
     const placements = [...new Set(active.map(row => row.target.partId))].map(partId => {
       const inputs = active.filter(row => row.target.partId === partId);
       const { source, target } = inputs[0]!;
@@ -141,8 +142,9 @@ export async function prepareSupplementTrial(request: GenesisVisualPlanRequest, 
         }
         baked.set(key, image);
       }
-      slots.push({ skinId, partId, assetId: image.id, sha256: image.sha256! });
-      return { target, image };
+      const { instance } = parts.find(slot => slot.part.partId === partId)!;
+      slots.push({ skinId: instance ? null : skinId, partId, assetId: image.id, sha256: image.sha256! });
+      return { target, image, instance };
     });
     project = placeSupplement(project, shotId, first, last, placements, skinId);
   }

@@ -64,6 +64,7 @@ export interface FlaFrameSequenceIpcDependencies {
     source: FlaStaticSnapshotSource,
     range: FlaFrameSequenceRange,
     execution?: FlaStaticSnapshotDisplaySourceExecution,
+    isolatedAddress?: string,
   ) => AsyncIterable<SequenceFrameInput>;
 }
 
@@ -87,6 +88,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   source: FlaStaticSnapshotSource,
   range: FlaFrameSequenceRange,
   execution?: FlaStaticSnapshotDisplaySourceExecution,
+  isolatedAddress?: string,
 ): AsyncIterable<SequenceFrameInput> {
   // #309: this deliberately rebuilds the Main-owned catalog from the
   // session bytes. Catalog discovery and R2 rendering are separate calls;
@@ -139,6 +141,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
       frameTarget,
       resolveBitmapMedia,
       prepared.source,
+      { isolatedAddress },
     );
     if (execution && !execution.shouldContinue()) return;
     if (!svg.ok) {
@@ -162,6 +165,7 @@ export async function renderFlaFrameSequence(
   { sourceLookup, sequenceService, buildFrameSource = defaultBuildFrameSource }:
     Pick<FlaFrameSequenceIpcDependencies, 'sourceLookup' | 'sequenceService' | 'buildFrameSource'>,
   parsed: FlaFrameSequenceRequest,
+  isolatedAddress?: string,
 ): Promise<FlaFrameSequenceResponse> {
   const source = sourceLookup.getSource(parsed.sessionId);
   if (!source) {
@@ -182,7 +186,7 @@ export async function renderFlaFrameSequence(
           : true,
       yieldToEventLoop: () => new Promise((resolve) => setImmediate(resolve)),
     };
-    const sourceIterable = buildFrameSource(source, parsed.range, execution);
+    const sourceIterable = buildFrameSource(source, parsed.range, execution, isolatedAddress);
     const response = await sequenceService.renderSequence(
       parsed.sessionId,
       parsed.range,

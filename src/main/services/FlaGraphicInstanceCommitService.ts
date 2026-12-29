@@ -12,6 +12,7 @@ import {
   LayerService,
   ProjectSchema,
   pruneFlaGraphicInstanceTransformOverrides,
+  resolveInstanceDrawings,
   type FlaGraphicDefinition,
   type FlaGraphicStructure,
   type FlaGraphicStructureNode,
@@ -707,6 +708,19 @@ export class FlaGraphicInstanceCommitService {
       animation.id === previousAnimationId && isFlaGraphicDefinition(animation) &&
       animation.source.sha256 === batch.source.rawSha256);
     const existingLayer = previousDefinition ? matchingOccurrence : undefined;
+    if (batch.requiresFullFrame && !existingLayer) {
+      const name = (batch.target.sourceLibraryItemName ?? batch.target.name).slice(0, 120);
+      const frame = batch.failedIsolationFrameIndex === undefined ? '' : `第 ${batch.failedIsolationFrameIndex + 1} 帧`;
+      const reason = `「${name}」${frame}无法单独保留局部效果。`;
+      if (request.partReplacement) {
+        return this.failure('UNSUPPORTED_SOURCE', transaction.projectRoot,
+          `${reason}角色换件需要分层结构，已保留原部件。请回原件调整，或换一个可拆分的元件。`, request);
+      }
+      if (!request.acceptFullFrame) {
+        return this.failure('FULL_FRAME_REQUIRED', transaction.projectRoot,
+          `${reason}按整帧采用后，这 ${batch.target.frameCount} 帧的内部图层无法分开编辑。可返回预览，调整原件后再试。`, request);
+      }
+    }
     const reusedMatch = existingDefinition(current.project, batch, request.shotId);
     const explicitTarget = !!request.partReplacement || !!request.insertNewInstance || batch.unit.occurrenceId === null;
     const sourceEvidenceUpgrade = (definition: FlaGraphicDefinition) => !definition.sourceLayerEvidence && batch.sourceLayerEvidence &&
@@ -898,6 +912,10 @@ export class FlaGraphicInstanceCommitService {
                 const overrides = pruneFlaGraphicInstanceTransformOverrides(
                   layer.flaGraphicInstanceTransformOverrides,
                   upgradedStructure,
+                  {
+                    instanceShapeOverrides: resolveInstanceDrawings(layer.flaGraphicInstanceShapeOverrides),
+                    sharedShapeOverrides: definition.flaGraphicSharedShapeOverrides,
+                  },
                 );
                 if (overrides === layer.flaGraphicInstanceTransformOverrides) {
                   return layer;

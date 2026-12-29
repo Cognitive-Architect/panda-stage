@@ -17,6 +17,7 @@ import type {
   StageRenderPart,
 } from '../../../shared/stage/render-model';
 import { canDirectPaintModel } from '../../stage/direct-painter/canDirectPaint';
+import type { DirectPaintFrameOptions } from '../../stage/direct-painter/DirectStagePainter';
 import { canvasImageResourceKey } from './canvasImageResources';
 
 export interface BuildEditorDirectStageInput {
@@ -43,6 +44,23 @@ export type EditorDirectStagePlan =
       readonly supported: false;
       readonly reason: string;
     };
+
+type ReadyPlan = Extract<EditorDirectStagePlan, { supported: true }>;
+
+// Only the timeline clock is omitted. The direct painter uses already evaluated
+// poses, in drawing order. Do not serialize dense deformation meshes per tick.
+export function editorPlaybackFrame(plan: ReadyPlan, options: DirectPaintFrameOptions) {
+  const { shotId, width, height, layers } = plan.model;
+  if (layers.some(layer => layer.pinWarp || layer.parts.some(part => part.bitmapSkin))) return;
+  return { drawing: JSON.stringify([shotId, width, height, layers, options]), images: plan.borrowedImages };
+}
+
+type PlaybackFrame = ReturnType<typeof editorPlaybackFrame>;
+export function sameEditorPlaybackFrame(before: PlaybackFrame, after: PlaybackFrame) {
+  if (!before || !after || before.drawing !== after.drawing || before.images.size !== after.images.size) return false;
+  for (const [key, image] of after.images) if (before.images.get(key) !== image) return false;
+  return true;
+}
 
 function buildLocalPartRender(
   part: LayerVisualPart,

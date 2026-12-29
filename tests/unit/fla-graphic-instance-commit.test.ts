@@ -9,6 +9,8 @@ import {
   CharacterService,
   LayerService,
   ProjectSchema,
+  ShotService,
+  decomposeSvgToEditableShapeRegions,
   reconstructFlaGraphicStructure,
   sameAuthoredStructure,
   type FlaGraphicStructure,
@@ -20,6 +22,7 @@ import { FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGrap
 import { HashService } from '../../src/main/services/HashService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type {
   FlaGraphicBatchBitmap,
   FlaGraphicDefinitionFrameBatch,
@@ -533,6 +536,15 @@ describe('FLA Graphic instance commit', () => {
     await h.projectService.save(h.projectRoot, placed.project, 2);
     const before = h.current.project;
     const replacement = { layerId: placed.layer.id, partId: part.partId, autoKey: false };
+    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({
+      ok: true, batch: { ...frameBatch(), requiresFullFrame: true },
+    });
+    const withheld = await h.service.commit({ ...commitRequest(h, 2), partReplacement: replacement });
+    expect(withheld).toMatchObject({ ok: false, error: {
+      code: 'UNSUPPORTED_SOURCE', message: expect.stringMatching(/换件.*分层.*保留/),
+    } });
+    expect(h.current.project).toEqual(before);
+    expect(h.current.revision).toBe(2);
     const batch = { ...frameBatch(), structure: sampleStructure() };
     h.batchStructure.current = batch.structure;
     vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({
@@ -929,8 +941,13 @@ describe('FLA Graphic structured Definition (E1)', () => {
       }),
       requiresFullFrame: true,
     };
-    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({ ok: true, batch });
-    const second = await h.service.commit(commitRequest(h, 1, SECOND_UNIT_ID));
+    vi.mocked(h.partPreviewService.buildGraphicDefinitionFrameBatch)
+      .mockResolvedValueOnce({ ok: true, batch }).mockResolvedValueOnce({ ok: true, batch });
+    const prompted = await h.service.commit(commitRequest(h, 1, SECOND_UNIT_ID));
+    expect(prompted).toMatchObject({ ok: false, error: { code: 'FULL_FRAME_REQUIRED' } });
+    expect(h.current.revision).toBe(1);
+    expect(h.current.project).toEqual(first.project);
+    const second = await h.service.commit({ ...commitRequest(h, 1, SECOND_UNIT_ID), acceptFullFrame: true });
     if (!second.ok) throw new Error(second.error.message);
 
     expect(second.animationId).not.toBe(first.animationId);
@@ -1042,6 +1059,61 @@ describe('FLA Graphic structured Definition (E1)', () => {
     if (!third.ok) throw new Error(third.error.message);
     expect(third.animationId).toBe(first.animationId);
     expect(third.project.animations).toHaveLength(1);
+  });
+
+  it.each(['instance', 'definition'] as const)('keeps extracted %s edits across shots when reimport refreshes a sibling Shape', async (mode) => {
+    const h = await harness();
+    const shapes = [
+      ['circle', 'M25 0Q50 0 50 25Q50 50 25 50Q0 50 0 25Q0 0 25 0Z'],
+      ['rect', 'M0 0L50 0L50 50L0 50Z'],
+    ] as const;
+    const nodes = shapes.map(([id], drawOrder) => ({
+      id, sourceRef: id, drawOrder, type: 'opaque' as const, opaqueKind: 'shape' as const, localTransform: M(60 * drawOrder, 0),
+      fallbackScope: 'subtree' as const, fallbackViewBox: { x: 0, y: 0, width: 50, height: 50 },
+    }));
+    h.batchStructure.current = { version: 1, frames: [{ ordinal: 0, layers: [{ name: 'Shapes', nodes }] }] };
+    h.batchFallbacks.current = shapes.map(([sourceRef, d]) => {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50" viewBox="0 0 50 50"><path fill="#112233" d="${d}"/></svg>`;
+      return { sourceRef, svg, sha256: createHash('sha256').update(svg).digest('hex'), byteLength: Buffer.byteLength(svg), width: 50, height: 50 };
+    });
+    const first = await h.service.commit(commitRequest(h, 0));
+    if (!first.ok) throw new Error(first.error.message);
+    const shotId = first.project.shots[0]!.id, service = new LayerService();
+    const svgText = h.batchFallbacks.current[0]!.svg;
+    const regionRef = decomposeSvgToEditableShapeRegions(svgText).regions[0]!.regionRef;
+    const extracted = service.extractFlaGraphicShapeRegion(first.project, {
+      shotId, layerId: first.layerId!, frameOrdinal: 0, nodePath: ['circle'], mode, regionRef, svgText,
+    });
+    const move = (project: Project, index: number, tx: number) => {
+      const shot = project.shots[index]!;
+      return service.updateFlaGraphicInstanceTransform(project, shot.id, shot.layers[0]!.id, 0, extracted.extractedNodePath, M(tx, 0));
+    };
+    const key = JSON.stringify(extracted.extractedNodePath);
+    const edits = (project: Project) => project.shots.map(shot => shot.layers[0]!.flaGraphicInstanceTransformOverrides?.[0]);
+    const twoShots = new ShotService().duplicate(extracted.project, shotId);
+    const moved = move(move(twoShots, 0, 350), 1, 410);
+    edits(moved)[0]!['["removed"]'] = M(900, 0);
+    await h.projectService.save(h.projectRoot, moved, 0);
+    const editor = new EditorProjectStore();
+    editor.open(h.projectRoot, moved);
+
+    h.batchStructure.current.frames[0]!.layers[0]!.nodes[1] = { ...nodes[1]!, coveragePathData: [shapes[1][1]] };
+    const updated = await h.service.commit(commitRequest(h, 0));
+    if (!updated.ok) throw new Error(updated.error.message);
+    expect(updated.animationId).toBe(first.animationId);
+    expect(updated.projectChanged).toBe(true);
+    const reopened = (await h.projectService.open(h.projectRoot)).project;
+    expect(edits(reopened)).toEqual([{ [key]: M(350, 0) }, { [key]: M(410, 0) }]);
+    expect(edits(move(reopened, 0, 400))[0]?.[key]?.tx).toBe(400);
+
+    const lease = editor.acquireProjectOperationLease({ projectRoot: h.projectRoot, projectId: moved.id,
+      revision: 0, openInstanceId: editor.getProjectInstanceId()! });
+    editor.acceptSavedProjectCommand(lease, updated.project, updated.savedRevision, '重导');
+    editor.releaseProjectOperationLease(lease);
+    expect(editor.undo()).toBe(true);
+    const undone = editor.getSnapshot()!.project;
+    expect(edits(undone)).toEqual(edits(moved));
+    expect(edits(move(undone, 0, 400))[0]?.[key]?.tx).toBe(400);
   });
 
   it('reuses structured Definition across userLabel/renderTargetId and rendered-frame SHA changes when authored semantics match (#1082 F3)', async () => {

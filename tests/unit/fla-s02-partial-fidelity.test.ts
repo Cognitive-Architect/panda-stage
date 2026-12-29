@@ -221,7 +221,7 @@ async function setupCommitPipeline(
   const plan = partPreviewService.getPlan(preview.planId);
   if (!plan) throw new Error('Held PartPlan missing after preview');
 
-  const commitUnit = async (unitIndex: number) => {
+  const commitUnit = async (unitIndex: number, acceptFullFrame?: true) => {
     const unit = plan.units[unitIndex];
     if (!unit) throw new Error(`Missing unit at index ${unitIndex}`);
     const response = await commitService.commit(FlaGraphicInstanceCommitRequestSchema.parse({
@@ -232,6 +232,7 @@ async function setupCommitPipeline(
       projectId: currentProject.id,
       baseRevision: currentRevision,
       openInstanceId: 1,
+      ...(acceptFullFrame && { acceptFullFrame }),
       shotId: currentProject.shots[0]!.id,
       startTimeMs: 0,
       plan: {
@@ -554,6 +555,16 @@ describe('S02-A (#1298): isolated static text & static filter subtree partial fi
       if (!batchResult.ok) throw new Error(batchResult.message);
       expect(batchResult.batch.requiresFullFrame).toBe(true);
       expect(batchResult.batch.structure).toBeUndefined();
+      const before = ctx.getCurrentProject();
+      const blocked = await ctx.commitUnit(0);
+      expect(blocked).toMatchObject({ ok: false, error: {
+        code: 'FULL_FRAME_REQUIRED', message: expect.stringMatching(/第 1 帧.*无法.*分开编辑/),
+      } });
+      expect((await ctx.projectService.open(ctx.projectRoot)).project).toEqual(before);
+      const adopted = await ctx.commitUnit(0, true);
+      if (!adopted.ok) throw Error(adopted.error.message);
+      expect(adopted.project.animations.at(-1)).not.toHaveProperty('structure');
+      expect(adopted.project.shots[0]!.layers.length).toBe(before.shots[0]!.layers.length + 1);
     } finally {
       ctx.cleanup();
     }
@@ -943,22 +954,30 @@ it('records the exact first and last direct source frames skipped by a failing m
 });
 
 describe('B37 closed masked frame-effect layer', () => {
-  it.each([false, true])('retains only a closed animated clipped layer effect (backdrop blend: %s)', async (backdropBlend) => {
+  it.each([
+    ['none', 'motion'], ['all', 'motion'], ['last', 'motion'], ['none', 'hold'],
+  ])('retains only a closed clipped layer effect (backdrop blend: %s, span: %s)', async (blend, span) => {
+    const backdropBlend = blend !== 'none';
+    const held = span === 'hold';
     const core = '<DOMSymbolItem name="Effect" symbolType="graphic"><timeline><DOMTimeline name="Effect"><layers>' +
       '<DOMLayer name="Core"><frames><DOMFrame index="0"><elements>' +
       makeRectShapeXml('#00ff00', 0, 0, 60, 60) +
       '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>';
+    const offset = blend === 'last' ? 2 : 0;
+    const duration = offset + 3;
     const frame = (index: number, tx: number, radius: number, start: boolean) =>
-      '<DOMFrame index="' + index + '"' + (start ? ' duration="2" tweenType="motion" keyMode="22017"' : ' keyMode="9728"') +
+      '<DOMFrame index="' + (index + offset) + '"' + (start ? ' duration="2"' : '') +
+      (start && !held ? ' tweenType="motion" keyMode="22017"' : ' keyMode="9728"') +
       '><elements><DOMSymbolInstance libraryItemName="Effect" symbolType="graphic"' + (backdropBlend ? ' blendMode="multiply"' : '') + '>' +
       '<matrix><Matrix tx="' + tx + '" ty="10"/></matrix></DOMSymbolInstance></elements>' +
       '<frameFilters><GlowFilter blurX="' + radius + '" blurY="10" color="#ffaa00"/></frameFilters></DOMFrame>';
     const graphic = '<DOMSymbolItem name="MaskedEffect" symbolType="graphic"><timeline><DOMTimeline name="MaskedEffect"><layers>' +
-      '<DOMLayer name="Mask" layerType="mask"><frames><DOMFrame index="0" duration="3"><elements>' +
+      '<DOMLayer name="Mask" layerType="mask"><frames><DOMFrame index="0" duration="' + duration + '"><elements>' +
       makeRectShapeXml('#ffffff', 50, 0, 40, 100) + '</elements></DOMFrame></frames></DOMLayer>' +
-      '<DOMLayer name="ClippedEffect" parentLayerIndex="0"><frames>' + frame(0, 40, 10, true) + frame(2, 60, 20, false) +
+      '<DOMLayer name="ClippedEffect" parentLayerIndex="0"><frames>' +
+      (offset ? '<DOMFrame index="0" duration="2"><elements/></DOMFrame>' : '') + frame(0, 40, 10, true) + frame(2, 60, 20, false) +
       '</frames></DOMLayer>' +
-      '<DOMLayer name="Editable"><frames><DOMFrame index="0" duration="3"><elements>' +
+      '<DOMLayer name="Editable"><frames><DOMFrame index="0" duration="' + duration + '"><elements>' +
       makeRectShapeXml('#ff0000', 150, 0, 30, 30) + '</elements></DOMFrame></frames></DOMLayer>' +
       '</layers></DOMTimeline></timeline></DOMSymbolItem>';
     const doc = '<DOMDocument width="300" height="200" frameRate="24"><symbols><Include href="Effect.xml"/><Include href="MaskedEffect.xml"/></symbols><timelines>' +
@@ -970,13 +989,19 @@ describe('B37 closed masked frame-effect layer', () => {
     ]);
     const ctx = await setupCommitPipeline(bytes);
     try {
-      const response = await ctx.commitUnit(0);
+      if (backdropBlend) {
+        const refused = await ctx.commitUnit(0);
+        expect(refused).toMatchObject({ ok: false, error: {
+          code: 'FULL_FRAME_REQUIRED', message: expect.stringContaining(blend === 'last' ? '第 3 帧' : '第 1 帧'),
+        } });
+      }
+      const response = await ctx.commitUnit(0, backdropBlend ? true : undefined);
       if (!response.ok) throw Error(response.error.message);
       const reopened = await ctx.projectService.openReadOnly(ctx.projectRoot);
       const def = reopened.project.animations.find((row): row is FlaGraphicDefinition => row.id === response.animationId && 'kind' in row && row.kind === 'fla-graphic')!;
       if (backdropBlend) {
         expect(def.structure).toBeUndefined();
-        expect(def.frames).toHaveLength(3);
+        expect(def.frames).toHaveLength(duration);
         return; // A backdrop-dependent layer still uses the existing complete-frame path.
       }
       expect(def.structure?.frames).toHaveLength(3);
@@ -995,7 +1020,8 @@ describe('B37 closed masked frame-effect layer', () => {
         const svg = await fs.readFile(path.join(ctx.projectRoot, asset.relativePath), 'utf8');
         expect(svg).toContain('<clipPath ');
         expect(svg).toContain('clip-path="url(#');
-        expect(svg).toContain('stdDeviation="' + ((10 + ordinal * 5) / 2) + ' 5"');
+        const blurX = held && ordinal === 1 ? 10 : 10 + ordinal * 5;
+        expect(svg).toContain('stdDeviation="' + (blurX / 2) + ' 5"');
         expect(svg).not.toContain('#ff0000');
         expect(effect.reason).toContain('逐帧局部画面');
         const sourceFrame = def.frames[ordinal]!;
@@ -1021,12 +1047,15 @@ describe('B37 closed masked frame-effect layer', () => {
           // known interior and clipped-edge pixels, not a claim of complete parity.
           expect(localPixel.every((value, i) => Math.abs(value - fullPixel[i]!) <= 16)).toBe(true);
           if (x === 75) expect(localPixel[1]).toBeGreaterThan(220);
-          if (x === 95) expect(localPixel[0]).toBeGreaterThan(100); // glow, not the unmasked green core
+          if (x === 95) {
+            expect(localPixel[0]).toBeGreaterThan(100); // glow, not the unmasked green core
+            expect(localPixel[3]).toBeGreaterThan(0);
+          }
         }
         effectIds.push(effect.fallbackAssetId);
         neighborIds.push(neighbor.fallbackAssetId);
       }
-      expect(new Set(effectIds).size).toBe(3);
+      expect(new Set(effectIds).size).toBe(held ? 2 : 3);
       expect(new Set(neighborIds).size).toBe(1);
       const loop = evaluateFlaGraphicFrame('loop', 0, undefined, 3, 3);
       expect(loop).toMatchObject({ ok: true, frameIndex: 0 });

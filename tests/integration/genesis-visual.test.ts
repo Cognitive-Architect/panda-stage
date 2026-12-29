@@ -25,7 +25,8 @@ import { mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:f
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { LayerService, ShotService, evaluateShotAtTime } from '../../src/domain';
+import { LayerService, ShotService, evaluateShotAtTime, resolveLayerVisualParts, CharacterPartAttachmentEventService } from '../../src/domain';
+import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { GenesisVisualService } from '../../src/main/services/GenesisVisualService';
 import * as recolorRaster from '../../src/main/services/skin-recolor-raster';
@@ -1267,6 +1268,85 @@ async function trialWorkspace() {
   return { ...w, piece, input, planTrial, asset };
 }
 
+it.each([3,5,6])('reviews, fits and withdraws the onstage replacement hand at F%i without disturbing its switches', async first => {
+  const w = await trialWorkspace();
+  const { visual, controller, editor, root, sync, capture, projects, shotId, planTrial, piece, input } = w;
+  if (piece.brief.target.kind !== 'part') throw Error('hand expected');
+  const { layerId, partId } = piece.brief.target;
+  const point = { shotId, layerId, partId };
+  const parts = new CharacterPartInstanceService(), keys = new CharacterPartAttachmentEventService();
+  const sources = w.rows.map(row => {
+    const asset = w.before.assets.find(asset => asset.id === row.operation.assetId)!;
+    if (asset.kind !== 'image') throw Error('image expected');
+    const { width, height } = asset;
+    const crop = { x: 0, y: 0, width, height };
+    const source = { kind:'image' as const, assetId:asset.id, imageMapping:{crop,sourceWidth:width,sourceHeight:height,exportScale:1} };
+    const pin = { crop, assetId:asset.id, sha256:asset.sha256! };
+    return { asset, source, pin };
+  });
+  const base = sources[1]!, switched = sources[0]!;
+  const ms = (n: number) => frameTimeMs(n,w.before.fps);
+  const overridden = parts.replace(capture().project,{ ...point, source:base.source, sizeMode:'original' });
+  const keyed = keys.setSource(overridden,{ ...point, source:switched.source, timeMs:ms(5),
+    anchors:{original:{x:4,y:3},replacement:{x:1,y:1}} });
+  const before = keys.setInherit(keyed,{ ...point,timeMs:ms(10) });
+  const seen = (project:typeof before, n:number) => {
+    const shot = project.shots.find(row => row.id === shotId)!;
+    const layer = evaluateShotAtTime(shot,ms(n),project).layers.find(row => row.id === layerId)!;
+    return resolveLayerVisualParts(project,shot,layer,ms(n)).parts.find(part => part.partId.endsWith(':'+partId))!;
+  };
+  const current = first < 5 ? base : switched, last = first < 5 ? 4 : 7;
+  expect(seen(before, first).assetId).toBe(current.asset.id);
+  editor.updateProject(before,'出场换手并打换件键'); await sync();
+  const brief: SupplementBrief = { ...piece.brief, first,last,
+    target:{ ...piece.brief.target, ...current.pin }, protect:[{ x:0,y:0,width:1,height:1 }],
+    references:[{ ...point,frame:8,...switched.pin },{ ...point,frame:10,...base.pin }] };
+  const review = (target:SupplementBrief) => visual.plan({ ...capture(),edit:{kind:'supplement-review',shotId,brief:target} });
+  expect(await review({ ...brief,target:piece.brief.target,references:[] })).toMatchObject({ok:false});
+  expect(await review({ ...brief,last:10 })).toMatchObject({ok:false});
+  expect(await review({ ...brief,references:[{ ...point,frame:8,...base.pin }] })).toMatchObject({ok:false});
+  expect(await planTrial()).toMatchObject({ok:false});
+  const result = await review(brief);
+  if (!result.ok || !result.supplementReview) throw Error(result.ok ? 'no review' : result.message);
+  const { images, mask, fit, reviewId } = result.supplementReview;
+  expect(images.map(row=>row.sha256)).toEqual([current.pin.sha256,switched.pin.sha256,base.pin.sha256]);
+  const source = decodePngBufferToRgba(await readFile(path.join(root,current.asset.relativePath)));
+  expect(fit?.crop).toEqual(current.pin.crop);
+  const actual = prepareSupplementPixels(source,current.pin.crop,brief.protect);
+  expect(mask === actual.mask && images[0]!.png === actual.png).toBe(true);
+  const { width, height } = source, data = source.data.slice().fill(0,4,8);
+  const attempted = await planTrial({ ...piece,brief,reviewId,
+    input:{ ...input, png:encodeRgbaToPngBuffer({width,height,data:data.fill(255,0,4)}).toString('base64') } });
+  if (!attempted.ok) throw Error(attempted.message);
+  const staged = attempted.project.assets.at(-1)!;
+  expect(staged).toMatchObject({width,height});
+  const trial = visual.readCandidateImage({projectRoot:root,assetId:staged.id,sha256:staged.sha256!});
+  if (!trial?.ok || trial.status !== 'ready') throw Error('no staged part');
+  expect([...decodePngBufferToRgba(Buffer.from(trial.bytes)).data.slice(0,8)]).toEqual([...source.data.slice(0,4),0,0,0,0]);
+  const frames = [2,3,4,5,6,7,8,9,10];
+  const verify = (project:typeof before,id:string) => {
+    expect(frames.map(n=>seen(project,n).assetId)).toEqual(
+      frames.map(n=>n>=first && n<=last ? id : seen(before,n).assetId));
+    expect(seen(project,first).imageTransform).toEqual(seen(before,first).imageTransform);
+    expect(project.characters).toEqual(before.characters);
+  };
+  verify(attempted.project,staged.id);
+  const saved = await controller.startVisual({...capture(),token:attempted.token},sync,next=>visual.commit(next));
+  if (!saved.ok) throw Error(saved.message);
+  const opened = (await projects.open(root)).project;
+  const receipt = opened.supplementPlacements![0]!, adopted = receipt.slots[0]!.assetId;
+  expect(adopted).not.toBe(staged.id);
+  verify(opened,adopted);
+  const withdraw = () => visual.plan({...capture(),edit:{kind:'supplement-withdraw',shotId,placementId:receipt.id}});
+  const clean = await withdraw();
+  if (!clean.ok) throw Error(clean.message);
+  expect(clean.project.shots).toEqual(before.shots);
+  editor.updateProject(keys.setInherit(opened,{ ...point,timeMs:ms(first+1) }),'区间内另换手'); await sync();
+  expect(await withdraw()).toMatchObject({ok:false,message:expect.stringContaining('保留手修')});
+  editor.updateProject(keys.setInherit(opened,{ ...point,timeMs:ms(first) }),'后续手修'); await sync();
+  expect(await withdraw()).toMatchObject({ok:false,message:expect.stringContaining('保留手修')});
+},20000);
+
 it('registers only a private same-size part for the affected frames and isolates bad, opaque or unwritable returns', async () => {
   const w = await trialWorkspace();
   const { shotId, root, options, asset, body, capture, piece, input, planTrial } = w;
@@ -1380,13 +1460,20 @@ it('keeps the original slot and files on failed adoption and requires a new revi
   expect(await visual.shelf({...capture(),shotId,action:{kind:'list'}})).toMatchObject({ok:true,candidates:[candidate]});
 },20000);
 
-it('assembles hand, fingers and cuff per phase, fixes one bad alignment, then withdraws one region and the rest', async () => {
+it.each([false,true])('assembles hand, fingers and cuff per phase and withdraws one region then the rest (occurrence hand %s)', async replace => {
   const w = await localSkinTrialFixture();
   const { actor, body, shotId, editor, sync, visual, capture, root, projects, controller } = w;
   const { skinRecolorParts } = await import('../../src/domain/services/CharacterSkinRecolorService');
   const slots = skinRecolorParts(w.before,shotId,body.layer.id,null);
-  const hand = w.hand!, cuff = slots.find(row=>row.part.displayName==='右上臂')!;
-  let base = w.before;
+  const cuff = slots.find(row=>row.part.displayName==='右上臂')!;
+  let base = w.before, hand = w.hand!;
+  if (replace) {
+    const asset = base.assets.find(row=>row.id===w.rows[0]!.operation.assetId);
+    if (asset?.kind !== 'image') throw Error('missing replacement');
+    const source = { ...hand.visual,assetId:asset.id };
+    base = new CharacterPartInstanceService().replace(base,{shotId,layerId:body.layer.id,partId:hand.part.partId,source});
+    hand = { ...hand,asset,visual:source };
+  }
   for (const slot of [hand,cuff]) base = recordPartSourceEvidence(base, slot.asset.id, slot.asset.sha256!,
     {use:'project-use',decision:'allowed',basis:'授权分件'});
   editor.updateProject(base,'登记本件'); await sync();
@@ -1432,7 +1519,10 @@ it('assembles hand, fingers and cuff per phase, fixes one bad alignment, then wi
   };
   const opened=await save(correct.token), receipt=opened.supplementPlacements![0]!;
   expect(receipt.sources).toHaveLength(4);
-  expect(receipt.switches.map(row=>row.after.startMs)).toEqual([3,7,10].map(frame=>frameTimeMs(frame,24)));
+  const switches = (type: string) => receipt.switches.filter(row=>row.after.type===type).map(row=>row.after.startMs);
+  const times = [3,7,10].map(frame=>frameTimeMs(frame,24));
+  expect(switches('character-skin')).toEqual(times);
+  expect(switches('character-part-attachment')).toEqual(replace ? times : []);
   const cuffSlots = receipt.slots.filter(row=>row.partId===cuff.part.partId);
   expect(cuffSlots[0]!.assetId).toBe(cuffSlots[1]!.assetId);
   expect(opened.assets).toHaveLength(base.assets.length+3);

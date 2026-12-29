@@ -10,7 +10,8 @@ import type { TrialBox } from './arsenalStaging';
 export type PlaceLibrarySymbol = (input: FlaLibraryPrepared, shotId: string, snapshot: EditorProjectSnapshot, placement?: TrialBox, destination?: TrialDestination) => Promise<void>;
 
 export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: string, snapshot: EditorProjectSnapshot,
-  synchronize: (snapshot: EditorProjectSnapshot) => Promise<void>, placement?: TrialBox, destination?: TrialDestination) {
+  synchronize: (snapshot: EditorProjectSnapshot) => Promise<void>, placement?: TrialBox, destination?: TrialDestination,
+  confirmFullFrame?: (description: string) => Promise<boolean>) {
   const openInstanceId = store.getProjectInstanceId();
   const navigationGeneration = shotStore.getNavigationGeneration();
   const shot = snapshot.project.shots.find(item => item.id === shotId);
@@ -19,7 +20,7 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
   const api = window.pandaStage.fla;
   const targetCurrent = () => {
     if (store.getSnapshot() !== snapshot || store.getProjectInstanceId() !== openInstanceId) return false;
-    if (!destination) return true;
+    if (!destination) return shotStore.getNavigationGeneration() === navigationGeneration;
     if (shotStore.getCurrentShotId() !== shotId || shotStore.getNavigationGeneration() !== navigationGeneration) return false;
     if (destination.kind !== 'part') return true;
     const ui = timelineUiStore.getSnapshot();
@@ -48,7 +49,7 @@ export async function placeLibrarySymbol(input: FlaLibraryPrepared, shotId: stri
       ...((destination?.kind === 'timeline' || destination?.kind === 'canvas' && destination.prop) && { insertNewInstance: true as const }),
       preview: input.plan, unitId: input.plan.unitId, startTimeMs,
       commandLabel: destination?.kind === 'part' ? '采用角色换件' : destination?.kind === 'timeline' ? '插入原生动画片段' : '放入原生元件',
-      staleSnapshotMessage: stale, mismatchedSessionMessage: stale, beforeCommit,
+      staleSnapshotMessage: stale, mismatchedSessionMessage: stale, beforeCommit, confirmFullFrame,
       commitGraphicInstance: request => api.commitGraphicInstance(request) });
     if (destination?.kind !== 'part') select(response.layerId);
     return;

@@ -3,7 +3,9 @@ import type { SupplementArtwork } from '../models/supplement';
 import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
 import type { SupplementPlacement } from '../models/supplement';
-import type { CharacterSkinEvent } from '../models/characterSkin';
+import type { CharacterPartInstanceVisual } from '../models/layer';
+import { resolveCharacterPartAttachmentAtTime } from '../character-part-instance';
+import { CharacterPartAttachmentEventService } from './CharacterPartAttachmentEventService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { recordPartSourceEvidence } from './PartSourceEvidenceService';
 import { assertShotEditable } from '../models/shotFinal';
@@ -14,9 +16,36 @@ import type { SupplementBrief } from '../../shared/part-supplement-api';
 
 type Part = Extract<SupplementBrief['target'], { kind: 'part' }>;
 
+type Placement = { target: Part; image: ImageAsset; instance?: CharacterPartInstanceVisual };
+type Switch = SupplementPlacement['switches'][number]['after'];
+
 export function placeSupplement(project: Project, shotId: string, first: number, last: number,
-  placements: { target: Part; image: ImageAsset }[], skinId: string) {
+  placements: Placement[], skinId: string) {
   assertShotEditable(project, shotId);
+  const shot = project.shots.find(item => item.id === shotId)!;
+  const start = frameTimeMs(first, project.fps), end = frameTimeMs(last + 1, project.fps);
+  const keys = new CharacterPartAttachmentEventService();
+  let draft = project;
+  for (const { target, image, instance } of placements) {
+    if (!instance) continue;
+    const { layerId, partId } = target;
+    const source = instance.source;
+    if (source.kind !== 'image' || source.assetId !== target.assetId)
+      throw new Error('出场换件已变化，请重新核对。');
+    // The raster has exactly the active bitmap's pixel coordinates. Re-fitting
+    // its bounds here would move an already registered wrist.
+    const point = { shotId, layerId, partId };
+    const previous = resolveCharacterPartAttachmentAtTime(shot.timelineEvents, layerId, partId, end);
+    draft = keys.upsert(draft, { ...point, timeMs: start }, { kind: 'source',
+      visual: { ...instance, source: { ...source, assetId: image.id } } });
+    if (end < shot.durationMs && previous?.startMs !== end)
+      draft = keys.upsert(draft, { ...point, timeMs: end }, previous?.attachment ?? { kind: 'inherit' });
+  }
+  const skins = placements.filter(row => !row.instance);
+  return skins.length ? placeSkin(draft, shotId, first, last, skins, skinId) : draft;
+}
+
+function placeSkin(project: Project, shotId: string, first: number, last: number, placements: Placement[], skinId: string) {
   const target = placements[0]!.target;
   const { layer, project: saved } = saveRecoloredSkin(project, {
     kind: 'skin-recolor', shotId, layerId: target.layerId, sourceSkinId: target.skinId,
@@ -35,8 +64,8 @@ export function placeSupplement(project: Project, shotId: string, first: number,
 }
 
 function events(project: Project, shotId: string, layerId: string) {
-  return project.shots.find(shot => shot.id === shotId)?.timelineEvents.filter((event): event is CharacterSkinEvent =>
-    event.type === 'character-skin' && event.layerId === layerId) ?? [];
+  return project.shots.find(shot => shot.id === shotId)?.timelineEvents.filter((event): event is Switch =>
+    (event.type === 'character-skin' || event.type === 'character-part-attachment') && event.layerId === layerId) ?? [];
 }
 
 export function attachSupplementReceipt(original: Project, draft: Project, receipt: Omit<SupplementPlacement, 'switches'>) {
@@ -86,12 +115,24 @@ export function materializeSupplement(base: Project, draft: Project, id: string,
       })) };
     }) };
   });
-  return ProjectSchema.parse({ ...base, characters, shots: draft.shots,
+  const switches = receipt.switches.map(change => {
+    const { after } = change;
+    if (after.type !== 'character-part-attachment' || after.attachment.kind !== 'source') return change;
+    const { visual } = after.attachment, { source } = visual;
+    if (source.kind !== 'image') return change;
+    const image = mapped.get(source.assetId);
+    if (!image) return change;
+    return { ...change, after: { ...after, attachment: { ...after.attachment,
+      visual: { ...visual, source: { ...source, assetId: image.id } } } } };
+  });
+  const shots = draft.shots.map(shot => shot.id !== receipt.shotId ? shot : { ...shot,
+    timelineEvents: shot.timelineEvents.map(event => switches.find(row => row.after.id === event.id)?.after ?? event) });
+  return ProjectSchema.parse({ ...base, characters, shots,
     partSourceEvidence: draft.partSourceEvidence?.map(note => {
       const asset = mapped.get(note.assetId);
       return asset ? { ...note, assetId: asset.id } : note;
     }),
-    supplementPlacements: draft.supplementPlacements?.map(row => row.id === id ? { ...row, slots } : row),
+    supplementPlacements: draft.supplementPlacements?.map(row => row.id === id ? { ...row, slots, switches } : row),
   });
 }
 
@@ -127,15 +168,30 @@ export function withdrawSupplement(project: Project, shotId: string, placementId
       layer.source.characterId !== receipt.characterId || character?.mode !== 'adaptive-parts')
     throw new Error('原出场已锁定或移除，未撤回。');
   const current = events(project, shotId, layer.id);
+  // Removing the return key could extend a newer hand edit past this phase.
+  for (const event of current) {
+    if (event.type !== 'character-part-attachment' ||
+        !receipt.slots.some(slot => slot.skinId === null && slot.partId === event.partId) ||
+        receipt.switches.some(change => change.after.id === event.id)) continue;
+    if (receipt.sources.some(({ applied }) => applied.target.kind === 'part' && applied.target.partId === event.partId &&
+        event.startMs >= frameTimeMs(applied.first, project.fps) && event.startMs <= frameTimeMs(applied.last, project.fps)))
+      throw new Error('补件区间内已有新的换件键。已保留手修，可另试原件。');
+  }
   for (const { after, before } of receipt.switches) {
-    if (after.layerId !== layer.id || (before && (before.id !== after.id || before.layerId !== layer.id || before.startMs !== after.startMs)) ||
+    if (after.layerId !== layer.id || (before && (before.id !== after.id || before.layerId !== layer.id || before.startMs !== after.startMs ||
+        before.type !== after.type || before.type === 'character-part-attachment' &&
+        (after.type !== before.type || before.partId !== after.partId))) ||
         stableReceiptJson(current.find(item => item.id === after.id)) !== stableReceiptJson(after))
       throw new Error('F' + frameIndexForTimeMs(after.startMs, project.fps) + ' 已调整造型切换。已保留手修，可另试原件。');
   }
   for (const slot of receipt.slots) {
-    const skin = character.skins?.find(row => row.id === slot.skinId);
-    if (layer.characterAppearance?.partImages?.[slot.partId] || skin?.partImages?.[slot.partId]?.assetId !== slot.assetId ||
-        project.assets.find(row => row.id === slot.assetId)?.sha256 !== slot.sha256)
+    const intact = slot.skinId === null
+      ? receipt.switches.some(({ after }) => after.type === 'character-part-attachment' && after.partId === slot.partId &&
+        after.attachment.kind === 'source' && after.attachment.visual.source.kind === 'image' &&
+        after.attachment.visual.source.assetId === slot.assetId)
+      : !layer.characterAppearance?.partImages?.[slot.partId] &&
+        character.skins?.find(row => row.id === slot.skinId)?.partImages?.[slot.partId]?.assetId === slot.assetId;
+    if (!intact || project.assets.find(row => row.id === slot.assetId)?.sha256 !== slot.sha256)
       throw new Error('同一部位已有手修，已保留当前版本。请改选其他部位或另试原件。');
   }
   const timelineEvents = shot.timelineEvents.flatMap(event => {

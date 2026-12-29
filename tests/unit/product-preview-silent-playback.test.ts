@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOverlay';
+import { StageImageResourceSession } from '../../src/renderer/stage/stageImageResourceSession';
 import { ProductPreviewAudioTransport, useProductPreviewAudio } from '../../src/renderer/shell/productPreviewAudio';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -12,7 +13,9 @@ const fixture = () => {
   const base = buildProject();
   return ProjectSchema.parse({ ...base, assets: [...base.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })),
     { id: assetId, kind: 'audio', name: '声音', relativePath: 'voice.wav', mimeType: 'audio/wav', sha256: 'b'.repeat(64), durationMs: 3000 }],
+    characters: [{ ...base.characters[0], mouthOpenAssetId: IDS.assetChar2 }],
     shots: [{ ...base.shots[0], backgroundLayerId: null, layers: base.shots[0]!.layers.filter(row => row.id === IDS.layerChar),
+      timelineEvents: [{ id: crypto.randomUUID(), type: 'mouth-cue', layerId: IDS.layerChar, state: 'open', startMs: 900, endMs: 900 }],
       audioClips: [{ id: crypto.randomUUID(), assetId, name: '声音', role: 'sfx', startMs: 500, endMs: 2500, offsetMs: 0, volume: 1 }] }],
   });
 };
@@ -41,6 +44,7 @@ it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary'] as const)('sta
   const prepare = vi.spyOn(ProductPreviewAudioTransport.prototype, 'prepareForPlayback').mockResolvedValue(mode === 'ordinary'
     ? { ready: true, reason: 'ready', waitedMs: 0 } : { ready: false, reason: 'cancelled', waitedMs: 0 });
   const sync = vi.spyOn(ProductPreviewAudioTransport.prototype, 'sync');
+  const prewarm = vi.spyOn(StageImageResourceSession.prototype, 'prewarm');
   const project = fixture();
   const mount = document.createElement('div'); document.body.append(mount);
   const root = createRoot(mount);
@@ -70,7 +74,10 @@ it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary'] as const)('sta
     if (mode === 'ordinary') {
       expect(prepare).toHaveBeenCalledTimes(1);
       expect(sync.mock.calls.some(([input]) => input.playing)).toBe(true);
+      expect(time()).toBeLessThan(900);
+      expect(prewarm.mock.calls.some(([sources]) => sources.some(source => source.assetId === IDS.assetChar2))).toBe(true);
       await press('暂停'); expect(playing()).toBe('false');
+      expect(prewarm.mock.lastCall?.[0]).toEqual([]);
       return;
     }
     await press('暂停'); expect(playing()).toBe('false');

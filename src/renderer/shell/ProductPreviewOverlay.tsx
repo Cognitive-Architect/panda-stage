@@ -84,7 +84,7 @@ import {
   useProductPreviewAudio,
   type ProductPreviewAudioSource,
 } from './productPreviewAudio';
-import { useProductPreviewImages, type ProductPreviewImageSessionOptions } from './productPreviewImages';
+import { MAX_ACTIVE_PREVIEW_CANDIDATE_CACHE, useProductPreviewImages, type ProductPreviewImageSessionOptions } from './productPreviewImages';
 import {
   advanceProductPreviewHandoffPhase,
   canStartProductPreviewPlayback,
@@ -1366,6 +1366,9 @@ export function ProductPreviewOverlay({
                       key={audition ? auditionEpoch : undefined}
                       layerEffectPreview={layerEffectPreview}
                       assetUrls={assets.urls}
+                      prewarmAssetIds={playing && previewSurfaceActive
+                        ? imagePlan.candidateAssetIds.slice(0, MAX_ACTIVE_PREVIEW_CANDIDATE_CACHE)
+                        : []}
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}

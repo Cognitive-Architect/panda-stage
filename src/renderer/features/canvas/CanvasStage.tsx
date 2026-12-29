@@ -192,7 +192,7 @@ import {
 } from './editorTemporalCanvasModel';
 import { useInteractivePaint } from '../../stage/direct-painter/useInteractivePaint';
 import { DirectStagePainter } from '../../stage/direct-painter/DirectStagePainter';
-import { buildEditorDirectStagePlan } from './editorDirectStageModel';
+import { buildEditorDirectStagePlan, editorPlaybackFrame, sameEditorPlaybackFrame } from './editorDirectStageModel';
 import { visualAssetIds } from './temporalVisualContinuity';
 import {
   isAnimationBaseTransformEditableAtTime,
@@ -3024,6 +3024,11 @@ export function CanvasStage({
       selectedStageLayer.layer.contactMarks.length > 0,
   );
   const { paint, failed } = useInteractivePaint(`${projectInstanceId}:${currentShotId}`);
+  const lastPlayback = useRef<{
+    canvas: HTMLCanvasElement;
+    paint: typeof paint;
+    frame: ReturnType<typeof editorPlaybackFrame>;
+  } | null>(null);
   const directPlaybackEligible = Boolean(
     (playbackActive || timelineScrubbing) &&
       !failed && directCanvasSupportedRef.current &&
@@ -3102,20 +3107,39 @@ export function CanvasStage({
       : editorCanvasPixelRatio;
   const directPixelRatio = playbackActive && viewport.lightPlayback ? fullPixelRatio / 2 : fullPixelRatio;
   useLayoutEffect(() => {
+    const canvas = directCanvasRef.current;
+    if (!playbackActive || !directPlaybackActive || !canvas) return;
+    const invalidate = () => { lastPlayback.current = null; };
+    canvas.addEventListener('contextrestored', invalidate);
+    return () => {
+      canvas.removeEventListener('contextrestored', invalidate);
+      invalidate();
+    };
+  }, [playbackActive, directPlaybackActive, projectInstanceId, currentShotId]);
+  useLayoutEffect(() => {
     const konvaCanvas = konvaArtworkCanvasRef.current;
     const directCanvas = directCanvasRef.current;
     if (directPlaybackActive && directCanvas && directStagePlan) {
       if (konvaCanvas) delete konvaCanvas.dataset.stageContent;
       directCanvas.dataset.stageContent = 'true';
       const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
-      painter.syncBorrowedAssets(directStagePlan.borrowedImages);
-      paint(painter, directCanvas, directStagePlan.model, {
+      const options = {
         camera: displayCamera ?? null,
         backgroundColor: displayCamera ? 'black' : '#111914',
         pixelRatio: directPixelRatio,
         captions: activeCaptions,
-      });
+      };
+      const frame = playbackActive && !timelineScrubbing ? editorPlaybackFrame(directStagePlan, options) : undefined;
+      const previous = lastPlayback.current;
+      // A new paint callback also invalidates the old picture when fonts arrive.
+      if (previous?.canvas !== directCanvas || previous.paint !== paint ||
+          !sameEditorPlaybackFrame(previous.frame, frame)) {
+        painter.syncBorrowedAssets(directStagePlan.borrowedImages);
+        paint(painter, directCanvas, directStagePlan.model, options);
+      }
+      lastPlayback.current = frame ? { canvas: directCanvas, paint, frame } : null;
     } else {
+      lastPlayback.current = null;
       if (directCanvas) delete directCanvas.dataset.stageContent;
       if (konvaCanvas) konvaCanvas.dataset.stageContent = 'true';
       if (prevDirectPlaybackActiveRef.current) {
@@ -3123,7 +3147,7 @@ export function CanvasStage({
       }
     }
     prevDirectPlaybackActiveRef.current = directPlaybackActive;
-  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, paint]);
+  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, paint, playbackActive, timelineScrubbing]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}
