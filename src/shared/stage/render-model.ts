@@ -22,6 +22,7 @@ import {
   type StageLayerRenderInstruction,
 } from './layer-render-contract';
 import { findAssetById, findShotById } from '../../domain/selectors/projectCollectionIndex';
+import { evaluatedTakeSource } from '../../domain/evaluate-shot-at-time';
 import { parseFlaVideoFrameAssetKey } from '../fla-video-clock';
 
 /**
@@ -250,7 +251,7 @@ function isFormalCompositeProject(
   evaluatedShot: EvaluatedShot,
 ): project is FormalProject {
   const candidate = project as Partial<FormalProject>;
-  const shot = findShotById(candidate.shots, evaluatedShot.shotId);
+  const shot = evaluatedShot[evaluatedTakeSource] ?? findShotById(candidate.shots, evaluatedShot.shotId);
   return Boolean(
     Array.isArray(candidate.characters) &&
       shot &&
@@ -347,7 +348,7 @@ function buildFormalStageRenderModel(
   failedImageAssetIds?: ReadonlySet<string>,
   options?: { collectCandidates?: boolean; camera?: CameraView },
 ): StageRenderModel {
-  const shot = findShotById(project.shots, evaluatedShot.shotId);
+  const shot = evaluatedShot[evaluatedTakeSource] ?? findShotById(project.shots, evaluatedShot.shotId);
   if (!shot) {
     throw new StageAssetError(
       'UNKNOWN_SHOT',

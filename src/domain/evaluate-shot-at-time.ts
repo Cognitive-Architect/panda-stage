@@ -1,4 +1,5 @@
 import type { CompositionClockDirection } from './composition-source-time';
+import { findShotById } from './selectors/projectCollectionIndex';
 import { sampleLayerProceduralController, sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
 import { prepareLayerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
@@ -228,7 +229,11 @@ export interface EvaluatedHeadGroupTransform {
   rotationDeg: number;
 }
 
+// Editorial takes keep the same Shot and Layer IDs. Keep the selected source
+// through transient frame projections without adding a Shot to JSON payloads.
+export const evaluatedTakeSource = Symbol('evaluatedTakeSource');
 export interface EvaluatedShot {
+  readonly [evaluatedTakeSource]?: Shot;
   shotId: string;
   timeMs: number;
   backgroundLayerId: string | null;
@@ -1632,6 +1637,8 @@ function evaluatePreparedShot(
   // the retained pose solve so edits/seeks do not invalidate unrelated poses.
   const adjustmentsFor = prepareLayerAdjustmentPasses(shot, timeMs);
   return {
+    ...(project.activeEditorialSequenceId && project.shotTakes?.length &&
+      findShotById(project.shots, shot.id) !== shot && { [evaluatedTakeSource]: shot }),
     shotId: shot.id,
     timeMs,
     backgroundLayerId: shot.backgroundLayerId,
