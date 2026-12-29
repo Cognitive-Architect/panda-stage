@@ -4,7 +4,7 @@ import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { sampleGripPoint, type GripSlipCheckInput, type Point2D } from '../services/GripSlipCheckService';
 import { lastValidFrameTime, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { PlannedPerformanceRow } from './scriptPerformancePlanner';
-import { isHandoffAssist } from './handoffContactRole';
+import { handoffCheckpoints, isHandoffAssist } from './handoffContactRole';
 
 export const lastTrialFrame = (durationMs: number, fps: number) =>
   frameIndexForTimeMs(lastValidFrameTime(durationMs - 1, fps), fps);
@@ -47,6 +47,10 @@ export function performanceCheckpoints(shot: Shot, fps: number, performances: re
     for (const key of layer.parentKeys ?? []) add(key.timeMs, key.parentLayerId ? '挂接' : '释放', layer.id);
     for (const key of layer.depthKeys ?? []) add(key.timeMs, '前后景', layer.id);
     for (const pass of layer.contactPasses ?? []) {
+      if (pass.kind === 'handoff' && pass.handoffTiming) {
+        for (const step of handoffCheckpoints(pass.handoffTiming))
+          add(frameTimeMs(step.frame, fps), step.label, layer.id);
+      }
       add(pass.startMs, pass.kind === 'seat' ? '落座' : pass.kind === 'catch' ? '接物' : '交接', layer.id);
       add(pass.endMs, '接触结束', layer.id);
     }

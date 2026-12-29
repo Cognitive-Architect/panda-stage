@@ -20,7 +20,7 @@ import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/fra
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
 import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { handoffFixture } from '../../helpers/propHandoffFixture';
-import { contactRun } from '../../../src/domain/scene/performanceReview';
+import { contactRun, performanceCheckpoints } from '../../../src/domain/scene/performanceReview';
 
 describe('local prop handoff', () => {
   it('keeps the original pose and identifies the first missed grip or a locked giver', () => {
@@ -46,6 +46,8 @@ describe('local prop handoff', () => {
     const { project: trial, checkpoints } = planPropHandoff(project, shotId, input);
     expect(checkpoints.map(row => row.frame)).toEqual([1, 2, 4, 7, 10, 14]);
     const shot = trial.shots.find(row => row.id === shotId)!;
+    const cues = performanceCheckpoints(shot, trial.fps);
+    for (const step of checkpoints) expect(cues.find(c => c.frame === step.frame)?.labels).toContain(step.label);
     for (const grip of [input.first, input.second]) {
       const actor = shot.layers.find(l => l.id === grip.actorId)!;
       const palm = { kind: 'grip' as const, id: randomUUID(), name: '掌心', anchorBoneId: grip.handId, start: { x: 0, y: 0 } };
