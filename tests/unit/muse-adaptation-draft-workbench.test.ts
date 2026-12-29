@@ -13,6 +13,20 @@ import { GenesisScriptUpdatePanel } from '../../src/renderer/features/shots/Gene
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject } from './domain/testProject';
 
+import { performanceCheckpoints } from '../../src/domain/scene/performanceReview';
+
+it('jumps to a missing target at its intended frame and keeps the rest playable (#2569)', () => {
+  const base = buildProject();
+  const plan = planScriptPerformance({ ...base, shots: [] },
+    '镜头：上菜\n背景：背景\n出场：熊猫\n时长：4s\n表演：镜头时间=700ms｜移动｜目标=道具2｜x=700｜y=360');
+  const shot = plan.candidateProject!.shots[0]!;
+  const rows = plan.blocks[0]!.performances;
+  expect(rows[0]).toMatchObject({ status: 'issue', startMs: null });
+  const cues = performanceCheckpoints(shot, base.fps, rows);
+  expect(cues.find(row => row.issues.length)).toMatchObject({ frame: 17 });
+  expect(cues.at(-1)?.labels).toContain('收势');
+});
+
 function fixture() {
   const base = buildProject(), script = '镜头：原版\n背景：背景\n出场：熊猫\n时长：3s\n对白：\n熊猫：你好。';
   const plan = planScriptPerformance({ ...base, shots: [] }, script);

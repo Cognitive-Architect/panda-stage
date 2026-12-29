@@ -1,15 +1,18 @@
 import type { Project, Shot } from '../models';
 import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { sampleGripPoint, type GripSlipCheckInput, type Point2D } from '../services/GripSlipCheckService';
-import { exportFrameIndexAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { lastValidFrameTime, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { PlannedPerformanceRow } from './scriptPerformancePlanner';
+
+export const lastTrialFrame = (durationMs: number, fps: number) =>
+  frameIndexForTimeMs(lastValidFrameTime(durationMs - 1, fps), fps);
 
 export type Checkpoint = { frame: number; labels: string[]; layers: string[]; issues: string[] };
 
 /** All clocks here refer to the candidate shot, including a held pose at
  * its cut. Source frame numbers are obtained from the evaluated instance. */
 export function performanceCheckpoints(shot: Shot, fps: number, performances: readonly PlannedPerformanceRow[] = []) {
-  const last = exportFrameIndexAtOrAfter(shot.durationMs, fps) - 1;
+  const last = lastTrialFrame(shot.durationMs, fps);
   const checkpoints = new Map<number, Checkpoint>();
   function add(timeMs: number, label: string, layerId?: string, issue?: string) {
     if (timeMs < 0 || timeMs > shot.durationMs) return;
@@ -23,8 +26,10 @@ export function performanceCheckpoints(shot: Shot, fps: number, performances: re
   add(0, '开场');
   for (const row of performances) {
     const label = row.actionLabel || '动作';
-    if (row.startMs !== null) add(row.startMs, label, row.layerId ?? undefined,
-      row.status === 'issue' ? row.issueMessage ?? '缺少动作' : undefined);
+    if (row.status === 'skipped') continue;
+    const start = row.startMs ?? row.requestedAtMs;
+    if (start !== undefined) add(start, label, row.layerId ?? undefined,
+      row.status === 'issue' ? '第 ' + row.sourceLineNumber + ' 行 · ' + (row.issueMessage ?? '缺少动作') : undefined);
     if (row.endMs !== null) add(row.endMs, label + '结束', row.layerId ?? undefined);
   }
   for (const event of shot.timelineEvents) {
@@ -70,7 +75,7 @@ const distance = (a: Point, b: Point) => a && b ? Math.hypot(a.x - b.x, a.y - b.
 export function contactRun(project: Project, shot: Shot, check: ContactCheck) {
   const prop = shot.layers.find(layer => layer.id === check.prop.layerId);
   const first = Math.max(0, check.first);
-  const last = Math.min(check.last, exportFrameIndexAtOrAfter(shot.durationMs, project.fps) - 1);
+  const last = Math.min(check.last, lastTrialFrame(shot.durationMs, project.fps));
   const marked = 'markId' in check.hand && 'markId' in check.prop;
   const hidden = new Set(check.hidden), visible = new Set(check.visible);
   const samples = Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => {

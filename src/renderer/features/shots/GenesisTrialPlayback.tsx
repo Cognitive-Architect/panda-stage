@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2, Pause, Play, Video } from 'lucide-react';
-import { contactRun, performanceCheckpoints } from '../../../domain/scene/performanceReview';
-import { exportFrameIndexAtOrAfter, frameTimeMs } from '../../../domain/timeline/frame-grid';
+import { contactRun, lastTrialFrame, performanceCheckpoints } from '../../../domain/scene/performanceReview';
+import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { prepareShotCamera } from '../../../domain/shot-camera';
 import { Button, IconButton } from '../../ui';
 import type { Project, Shot } from '../../../domain';
@@ -86,7 +86,7 @@ function HoldInspector({ lane, frame, label, seek }: {
 
 export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLane; root: string }) {
   const fps = a.project.fps;
-  const last = exportFrameIndexAtOrAfter(Math.max(a.shot.durationMs, b.shot.durationMs), fps) - 1;
+  const last = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
   const [frame, setFrame] = useState(0);
   const [playingFrom, setPlayingFrom] = useState<number>();
   const [actualCamera, setActualCamera] = useState(false);
