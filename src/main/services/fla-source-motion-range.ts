@@ -143,7 +143,7 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
     for (let index = cursor?.layer ?? 0; index < target.spans.layers.length; index++) {
       const layer = target.spans.layers[index]!;
       if (!layer.visible) continue;
-      const covered = new Map<string, number>();
+      const covered = new Map<string, { end: number; lastMoveFrom?: number }>();
       for (let s = cursor?.span ?? 0; s < layer.spans.length; s++) {
         const span = layer.spans[s]!;
         const first = span.index;
@@ -156,7 +156,7 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
         // the tail before the intervening frames. Keep a full first window
         // available if looking back would cut off the end of a long span.
         const starts = [first];
-        if (anchor < first && last > anchor + 23) starts.push(first);
+        if (first > 0 && last > first) starts.push(first);
         const tail = Math.max(first, last - 23);
         for (let at = first + 22; at < tail; at += 22) starts.push(at);
         if (tail > first) starts.push(tail);
@@ -182,7 +182,8 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
             const element = symbols[e]!;
             const spanEnd = Math.min(last, startFrameIndex + 23);
             const address = JSON.stringify([element.libraryItemName, authoredAddress(element)]);
-            if ((covered.get(address) ?? -1) >= spanEnd) continue;
+            const prior = covered.get(address);
+            if (prior && prior.end >= spanEnd) continue;
             const endFrameIndex = element.instanceName ? Math.min(target.spans.frameCount - 1, startFrameIndex + 23) : spanEnd;
             const query: FlaSourceMotionRangeQuery = { ...target.identity, startFrameIndex, endFrameIndex,
               occurrenceSymbol: element.libraryItemName, sourceLayerName: visible.name };
@@ -190,7 +191,10 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
             // Include the preceding key's final sample when the slot can
             // prove continuity. A new instance starts a separate window.
             if (element.instanceName && w === 0 && first > 0) {
-              query.startFrameIndex = anchor;
+              // A hold can be written as a dozen identical keys. Preserve
+              // the last real step, independent of how the keys were split.
+              query.startFrameIndex = prior?.lastMoveFrom !== undefined && prior.end >= first - 1 &&
+                prior.lastMoveFrom >= first - 22 ? Math.min(prior.lastMoveFrom, anchor) : anchor;
               query.endFrameIndex = Math.min(query.endFrameIndex, query.startFrameIndex + 23);
             }
             let evidence = await observeFlaSourceMotionRange(source, query, execution, true);
@@ -207,7 +211,10 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
             if (measuredEnd < query.endFrameIndex) unknownRanges++;
             query.endFrameIndex = measuredEnd;
             rows.push({ query, motion });
-            covered.set(address, measuredEnd);
+            const final = motion.samples.at(-1)!;
+            const lastMoveFrom = motion.samples.findLast(sample =>
+              Math.hypot(sample.x - final.x, sample.y - final.y) > 1e-6)?.frameIndex;
+            covered.set(address, { end: measuredEnd, lastMoveFrom });
           }
         }
       }

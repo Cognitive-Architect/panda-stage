@@ -555,16 +555,24 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const session = active!;
         const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
         const subject = operation.clip?.subject;
-        const subjectKey = subject && JSON.stringify([subject.occurrenceSymbol, subject.sourceLayerName, subject.sourceAddress]);
+        const subjectKey = subject && JSON.stringify(subject);
         const reuse = cached && session.subjectKey === subjectKey && cached.range.renderTargetId === range.renderTargetId &&
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
         const direct = subject && { range: { startFrameIndex, endFrameIndex,
           occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName }, guarded: !!guarded };
         signal.throwIfAborted();
         if (direct && subject && !reuse) {
-          const result = data(await jobs.symbolFrames(id, previewId, '', 0, 5, direct.range, guarded ? grant : () => true));
-          if (!z.object({ status: z.literal('measured'), occurrence: z.object({ sourceAddress: z.literal(subject.sourceAddress) }) }).safeParse(result.motion).success)
-            throw Error('选段中部件发生变化，请调整起止帧或重新选取动作。');
+          // A named slot may be empty and reoccupied later. If the edit
+          // no longer overlaps the selected window, inspect the gap too.
+          const bridge = startFrameIndex > subject.windowEnd ? { startFrameIndex: subject.windowEnd, endFrameIndex: startFrameIndex }
+            : endFrameIndex < subject.windowStart ? { startFrameIndex: endFrameIndex, endFrameIndex: subject.windowStart } : undefined;
+          const verified = z.object({ status: z.literal('measured'), occurrence: z.object({ sourceAddress: z.literal(subject.sourceAddress) }) });
+          for (const check of bridge ? [bridge, direct.range] : [direct.range]) {
+            if (check.endFrameIndex - check.startFrameIndex >= 24) throw Error('请在新位置重新选取部件动作。');
+            const result = data(await jobs.symbolFrames(id, previewId, '', 0, 5, { ...direct.range, ...check }, guarded ? grant : () => true));
+            signal.throwIfAborted();
+            if (!verified.safeParse(result.motion).success) throw Error('选段中部件发生变化，请调整起止帧或重新选取动作。');
+          }
           if (guarded) (await pinHandoff(guarded))();
           signal.throwIfAborted();
         }

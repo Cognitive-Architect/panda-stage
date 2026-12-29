@@ -117,7 +117,7 @@ const ActorTrials = z.strictObject({ kind: z.literal('actor-trials'), items: z.a
 
 const MotionSubject = z.strictObject({
   occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500),
-  sourceAddress: z.string().min(1).max(16_384), windowStart: z.int().nonnegative(),
+  sourceAddress: z.string().min(1).max(16_384), windowStart: z.int().nonnegative(), windowEnd: z.int().nonnegative(),
 });
 const LibraryClip = FlaFrameIntervalSchema.safeExtend({ subject: MotionSubject.optional() });
 export type FlaLibraryClip = z.infer<typeof LibraryClip>;

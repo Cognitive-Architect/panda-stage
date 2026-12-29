@@ -422,13 +422,15 @@ it('finds the named hand moving after F23 and returning to its start without sti
     } } })));
     archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u, '<layers><DOMLayer name="长动作"><frames>' +
       key(0, 80, 'long', 0) + '</frames></DOMLayer><DOMLayer name="折返保持"><frames>' +
-      key(0, 22, 'held', 0) + key(22, 2, 'held', 10) + key(24, 12, 'held', 0) + '</frames></DOMLayer></layers>'));
+      key(0, 22, 'held', 0) + key(22, 2, 'held', 10) + key(24, 12, 'held', 0) +
+      '</frames></DOMLayer><DOMLayer name="逐帧保持"><frames>' + key(0, 22, 'held', 0) +
+      key(22, 1, 'held', 10) + key(23, 1, 'held', 10) + key(24, 12, 'held', 0) + '</frames></DOMLayer></layers>'));
     await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
     const all = (await run('library.motion', { roots: [dir] })).data.candidates;
     const tested = new Set(all.filter((c: { range: { sourceLayerName: string } }) => c.range.sourceLayerName === '长动作')
       .flatMap((c: { motion: { samples: { frameIndex: number }[] } }) => c.motion.samples.map(s => s.frameIndex)));
     expect.soft([...tested]).toEqual(Array.from({ length: 80 }, (_, index) => index));
-    expect(all.some((c: { motion: { pathLength: number } }) => c.motion.pathLength === 20)).toBe(true);
+    expect(all.filter((c: { motion: { pathLength: number } }) => c.motion.pathLength === 20)).toHaveLength(2);
   } finally { await close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -444,7 +446,11 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
     '</elements></DOMFrame><DOMFrame index="8" duration="1" keyMode="15872"><elements>' + occurrence(to, 40) +
     '</elements></DOMFrame></frames></DOMLayer>';
   archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u,
-    '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) + '</layers>'));
+    '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) +
+    '<DOMLayer name="再出场"><frames>' + [0, 3, 6].map(frame =>
+      '<DOMFrame index="' + frame + '" duration="3"><elements>' +
+      (frame === 3 ? '' : occurrence(10, 60).replace('甲/背面', '乙/背面').replace(' libraryItemName', ' name="same" libraryItemName')) +
+      '</elements></DOMFrame>').join('') + '</frames></DOMLayer></layers>'));
   const raw = await archive.generateAsync({ type: 'nodebuffer' });
   await writeFile(source, raw);
   const service = inspector(frameRate);
@@ -534,7 +540,7 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         const ref = { jobId: preview.jobId, previewId: preview.previewId };
         const choices = await read({ ...ref, kind: 'motion-ranges' });
         if (choices.kind !== 'motion-ranges') throw Error('Missing motion choices');
-        expect(choices.items.map(row => row.subject.sourceLayerName)).toEqual(['向右', '向左']);
+        expect(choices.items.map(row => row.subject.sourceLayerName)).toEqual(['向右', '向左', '再出场', '再出场']);
         const clip = { startFrameIndex: 1, endFrameIndex: 6, subject: choices.items[0]!.subject };
         const inspectMotion = jobs.symbolFrames.bind(jobs);
         const began = Promise.withResolvers<void>();
@@ -565,6 +571,12 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         expect(await adopt(clip.subject)).not.toBe(await adopt(choices.items[1]!.subject));
         await expect(adopt({ ...clip.subject, sourceLayerName: '不存在' })).rejects.toThrow();
         await expect(adopt({ ...clip.subject, sourceAddress: 'scene:0/layer-0-instance-other/0' })).rejects.toThrow();
+        await expect(read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
+          startFrameIndex: 6, endFrameIndex: 8, subject: choices.items[2]!.subject,
+        } })).rejects.toThrow();
+        expect((await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
+          startFrameIndex: 6, endFrameIndex: 8, subject: choices.items[3]!.subject,
+        } })).kind).toBe('ready');
       } finally { browser.close(); }
       await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
         digest: '0'.repeat(64) } })).rejects.toThrow();

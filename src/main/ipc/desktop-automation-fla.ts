@@ -841,7 +841,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return { kind: 'motion-ranges' as const, next: page.next, items: page.rows.flatMap(({ query, motion }) => {
         const { occurrenceSymbol, sourceLayerName, startFrameIndex, endFrameIndex } = query;
         return sourceLayerName && occurrenceSymbol.length <= 500 && sourceLayerName.length <= 500
-          ? [{ subject: { occurrenceSymbol, sourceLayerName, sourceAddress: motion.occurrence.sourceAddress, windowStart: startFrameIndex }, startFrameIndex, endFrameIndex,
+          ? [{ subject: { occurrenceSymbol, sourceLayerName, sourceAddress: motion.occurrence.sourceAddress,
+            windowStart: startFrameIndex, windowEnd: endFrameIndex }, startFrameIndex, endFrameIndex,
             pathLength: motion.pathLength, turns: motion.turns, keyframes: motion.replay.keyframes }] : [];
       }).sort((a, b) => b.pathLength - a.pathLength) };
     },

@@ -58,7 +58,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB', companionDigest: 'a'.repeat(64) } };
     if (op.kind === 'motion-ranges') return { status: 'fla-symbols', result: { kind: 'motion-ranges', items: [
       { startFrameIndex: 40, endFrameIndex: 59, turns: [46], keyframes: [40, 50, 55], pathLength: 20,
-        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40 } },
+        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40, windowEnd: 59 } },
     ] } };
     if (op.kind === 'rehearse') return { status: 'fla-symbols', result: { kind: 'rehearsal', sequenceId: version,
       fps: 30, canvas: { width: 120, height: 60 }, frames: Array.from({ length: 60 }, (_, frameIndex) => ({
@@ -419,7 +419,7 @@ it('looks up a symbol by board code, previews another frame and places only on e
     await act(async () => button('试播逐帧动画').click());
     expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
       operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 50, endFrameIndex: 59,
-        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40 } } } });
+        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手', sourceAddress: 'right', windowStart: 40, windowEnd: 59 } } } });
     await act(async () => button('暂停试播').click());
     await act(async () => { mode.value = 'snapshot'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
