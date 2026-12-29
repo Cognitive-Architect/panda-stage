@@ -586,6 +586,20 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   // current mode cannot replace a part, prefer the exact library symbol.
   const trialMode = trialModes.includes(mode) ? mode
     : trial?.destination?.kind === 'part' && trialModes.includes('definition') ? 'definition' : trialModes[0] ?? mode;
+  async function selectOccurrenceMotion(unitId: string) {
+    if (!preview || activity) return;
+    const id = restart('prepare');
+    try {
+      const result = await invoke({ kind: 'motion-ranges', jobId: preview.jobId, previewId: preview.previewId, unitId });
+      if (generation.current !== id) return;
+      const row = result?.kind === 'motion-ranges' && result.items.length === 1 ? result.items[0] : undefined;
+      if (!row) throw Error('此出场没有可连续取用的动作段，可保留原生出场。');
+      const { subject, startFrameIndex, endFrameIndex } = row;
+      setClip({ subject, startFrameIndex, endFrameIndex, subjectOnly: true });
+      setMode('sequence');
+    } catch (cause) { failed(cause, id); }
+    finally { finish(id); }
+  }
   async function place(box?: TrialBox, selection?: string | { x: number; y: number }) {
     const unitId = typeof selection === 'string' ? selection : undefined;
     const target = trial?.shotId ?? shotId;
@@ -616,7 +630,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           selectedMode === 'graphic' && !unitId) {
         verifyShot();
         if (before !== editorProjectStore.getSnapshot()) throw Error('工程已变化，请重新确认。');
-        setOccurrences({ list: result, pngBase64: preview.target.kind === 'scene' ? preview.pngBase64 : '', pick: chosen => {
+        const motion = preview.target.kind === 'scene' && preview.target.frameCount > 1 && preview.modes.includes('sequence') &&
+          trial?.destination?.kind !== 'part' && !selected?.archiveEntry ? selectOccurrenceMotion : undefined;
+        setOccurrences({ list: result, pngBase64: preview.target.kind === 'scene' ? preview.pngBase64 : '', motion, pick: chosen => {
           setOccurrences(undefined);
           if (id === generation.current) void place(box, chosen);
         } });

@@ -63,7 +63,8 @@ export async function observeFlaSourceMotionRange(source: FlaStaticSnapshotDispl
     if (!context.ok || context.value.unsupportedDisplayReason || context.value.projectionDiagnostics?.length) return stopped('FRAME_UNSUPPORTED');
     const matches = context.value.layers.flatMap(layer => {
       if (!layer.visible || query.sourceLayerName !== undefined && layer.name !== query.sourceLayerName) return [];
-      return layer.elements.flatMap(element => element.kind === 'symbol' && element.libraryItemName === query.occurrenceSymbol && element.visible !== false
+      return layer.elements.flatMap(element => element.kind === 'symbol' && element.libraryItemName === query.occurrenceSymbol && element.visible !== false &&
+        (!query.sourceAddress || authoredAddress(element) === query.sourceAddress)
         ? [{ layer, element }] : []);
     });
     if (matches.length !== 1) return stopped('OCCURRENCE_NOT_UNIQUE');
@@ -138,7 +139,8 @@ export function summarizeFlaSourceMotion(evidence: Extract<FlaSourceMotionRangeE
  * Each claimed displacement is then measured by the existing precise observer.
  * The unvisited spans and unsupported pose/loop/sound stay explicitly unknown. */
 export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDisplaySource, execution: FlaStaticSnapshotDisplaySourceExecution,
-  cursor?: FlaMotionCursor, only?: { sourceLibraryItemName: string } | { sourceTimelineIndex: number }) {
+  cursor?: FlaMotionCursor, only?: { sourceLibraryItemName: string } | { sourceTimelineIndex: number },
+  picked?: { address: string; frameIndex: number }) {
   const targets = [
     ...source.sceneTimelines.filter(t => !only || 'sourceTimelineIndex' in only && t.index === only.sourceTimelineIndex)
       .map(t => ({ identity: { sourceTimelineIndex: t.index }, spans: t.frameSpanIndex,
@@ -149,6 +151,28 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
   ];
   let attempts = 0, representativeFrames = 0, unknownRanges = 0;
   const rows: { query: FlaSourceMotionRangeQuery; motion: NonNullable<ReturnType<typeof summarizeFlaSourceMotion>> }[] = [];
+  if (picked) {
+    // Resolve this viewed element to its authored span, even if its siblings
+    // have the same name. Never substitute the first search result.
+    const target = targets.length === 1 ? targets[0] : undefined;
+    const context = target?.build(picked.frameIndex);
+    if (target?.spans && context?.ok) {
+      const selected = context.value.layers.flatMap(layer => !layer.visible ? [] : layer.elements.flatMap(element =>
+        element.kind === 'symbol' && element.visible !== false && element.sourceAddress === picked.address ? [{ layer, element }] : []));
+      const item = selected.length === 1 ? selected[0] : undefined;
+      const sourceAddress = item && authoredAddress(item.element);
+      if (item && sourceAddress && target.spans.frameCount >= 2) {
+        const startFrameIndex = Math.min(picked.frameIndex, target.spans.frameCount - 2);
+        const query = { ...target.identity, sourceAddress, startFrameIndex,
+          endFrameIndex: Math.min(target.spans.frameCount - 1, startFrameIndex + 23),
+          occurrenceSymbol: item.element.libraryItemName, sourceLayerName: item.layer.name };
+        const observed = await observeFlaSourceMotionRange(source, query, execution, true);
+        const motion = observed.status === 'measured' && summarizeFlaSourceMotion(observed, source.sourceFrameRate ?? NaN);
+        if (motion) rows.push({ query: { ...query, endFrameIndex: motion.samples.at(-1)!.frameIndex }, motion });
+      }
+    }
+    return { rows, attempts: 1, representativeFrames: 1, unknownRanges: rows.length ? 0 : 1, truncated: false, next: undefined };
+  }
   for (let t = cursor?.target ?? 0; t < targets.length; t++) {
     const target = targets[t]!;
     if (!target.spans) continue;

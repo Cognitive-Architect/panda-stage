@@ -10,6 +10,7 @@ it('lets the same scene frame be picked by its scaled picture or by an exact occ
   document.body.append(host);
   const root = createRoot(host);
   const pick = vi.fn();
+  const motion = vi.fn();
   const list: GraphicChoices['list'] = {
     kind: 'occurrences', frameIndex: 6,
     items: ['左', '右'].map((layer, i) => ({
@@ -18,7 +19,7 @@ it('lets the same scene frame be picked by its scaled picture or by an exact occ
     })).reverse(),
   };
   const show = (pngBase64: string) => act(async () => {
-    root.render(createElement(FlaOccurrenceDialog, { list, pngBase64, pick, close: vi.fn() }));
+    root.render(createElement(FlaOccurrenceDialog, { list, pngBase64, pick, motion, close: vi.fn() }));
   });
   try {
     await show('AAAA');
@@ -32,6 +33,13 @@ it('lets the same scene frame be picked by its scaled picture or by an exact occ
     stage!.getBoundingClientRect = () => new DOMRect(40, 50, 960, 540);
     stage!.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 775, clientY: 321 }));
     expect(pick).toHaveBeenCalledExactlyOnceWith({ x: 1470, y: 542 });
+    const right = list.items.find(row => row.layer === '右')!;
+    await act(async () => root.render(createElement(FlaOccurrenceDialog, {
+      list: { ...list, items: [right] }, pngBase64: 'AAAA', pick, motion, close: vi.fn(),
+    })));
+    host.querySelector<HTMLButtonElement>('[aria-label="选取此出场的动作段"]')!.click();
+    expect(motion).toHaveBeenCalledExactlyOnceWith(right.unitId);
+    expect(pick).toHaveBeenCalledTimes(1);
     await show('');
     expect(host.querySelector('.fla-pick-stage')).toBeNull();
     host.querySelector<HTMLButtonElement>('[aria-label^="出场 1"]')!.click();

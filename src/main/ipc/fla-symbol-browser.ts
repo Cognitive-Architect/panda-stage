@@ -200,7 +200,8 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
   let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string;
-    jobs: Jobs; sequenceId?: string; subjectKey?: string; choices?: { previewId: string; partId: string } } | undefined;
+    jobs: Jobs; sequenceId?: string; subjectKey?: string; choices?: { previewId: string; partId: string;
+      single?: { unitId: string; address: string; frameIndex: number } } } | undefined;
   let controller: AbortController | undefined;
   let rehearsal: { previewId: string; sequenceId?: string; signal: AbortSignal } | undefined;
   function close() {
@@ -504,7 +505,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       }
       if (operation.kind === 'motion-ranges') {
         if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
-        const choices = await jobs.motionChoices(id, previewId, signal, operation.cursor);
+        const single = active?.choices?.previewId === previewId ? active.choices.single : undefined;
+        if (operation.unitId && operation.unitId !== single?.unitId) throw Error('出场已变化，请重新点选。');
+        const choices = await jobs.motionChoices(id, previewId, signal, operation.cursor, operation.unitId ? single : undefined);
         if (guarded) (await pinHandoff(guarded))();
         if (!choices || active?.id !== id) throw Error('此来源的动作暂时无法连续核对。');
         return choices;
@@ -564,7 +567,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const reuse = cached && session.subjectKey === subjectKey && cached.range.renderTargetId === range.renderTargetId &&
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
         const direct = subject && { range: { startFrameIndex, endFrameIndex,
-          occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName }, guarded: !!guarded,
+          occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName, sourceAddress: subject.sourceAddress }, guarded: !!guarded,
           ...(operation.clip?.subjectOnly && { isolatedAddress: subject.sourceAddress }) };
         signal.throwIfAborted();
         if (direct && subject && !reuse) {
@@ -623,7 +626,9 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
             const plan = FlaGraphicInstanceCommitRequestSchema.shape.plan.omit({ unitId: true }).parse(result.plan);
             prepared = { mode, plan: { ...plan, unitId } };
           } else {
-            session.choices = { previewId, partId };
+            const only = snapshot.target.kind === 'scene' && list.items.length === 1 ? list.items[0] : undefined;
+            session.choices = { previewId, partId,
+              ...(only && { single: { unitId: only.unitId, address: only.address, frameIndex: list.frameIndex } }) };
             choices = list;
           }
         } else {

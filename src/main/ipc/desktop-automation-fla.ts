@@ -834,7 +834,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, previewId, status: preview.status, accepted: preview.status === 'cancelled' });
     },
     hasFrameSequence: Boolean(sequences && snapshots),
-    async motionChoices(id: string, previewId: string, signal: AbortSignal, cursor?: FlaMotionCursor) {
+    async motionChoices(id: string, previewId: string, signal: AbortSignal, cursor?: FlaMotionCursor,
+      picked?: { address: string; frameIndex: number }) {
       const current = live(id);
       const symbol = current?.job.symbol;
       if (!current || !symbol || symbol.previewId !== previewId) return;
@@ -845,7 +846,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'catalog', execution);
       if (!prepared.ok || !execution.shouldContinue()) return;
       const target = motionTarget(symbol);
-      const page = await discoverFlaSourceMotionRanges(prepared.source, execution, cursor, target);
+      const page = await discoverFlaSourceMotionRanges(prepared.source, execution, cursor, target, picked);
       if (!execution.shouldContinue() || !await this.verifyLibrarySource(id) || !execution.shouldContinue()) return;
       return { kind: 'motion-ranges' as const, next: page.next, items: page.rows.flatMap(({ query, motion }) => {
         const { occurrenceSymbol, sourceLayerName, startFrameIndex, endFrameIndex } = query;

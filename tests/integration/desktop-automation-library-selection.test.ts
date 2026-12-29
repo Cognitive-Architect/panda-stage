@@ -3937,6 +3937,7 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       // occurrence under a pixel is still addressable on its original frame.
       const sheet = await JSZip.loadAsync(original);
       sheet.file('DOMDocument.xml',(await sheet.file('DOMDocument.xml')!.async('string'))
+        .replace('<DOMFrame index="2"><elements>' + instance(1,20), '<DOMFrame index="2" duration="3"><elements>' + instance(1,20))
         .replace(instance(1,20) + instance(1,150),instance(1,20).repeat(32) + instance(1,150)));
       await writeFile(path.join(dir,'sheet.fla'),await sheet.generateAsync({type:'nodebuffer'}));
       const scenes = await browser.read(dir,{kind:'search',file:'sheet.fla',search:'',scenes:true});
@@ -3951,6 +3952,12 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       const hit = FlaLibraryResultSchema.parse(await at(171));
       expect(hit).toMatchObject({kind:'occurrences',frameIndex:2,items:[{address:'scene:1/layer-0-frame-2/32',firstFrame:1}]});
       if (hit.kind !== 'occurrences') throw Error('Expected exact occurrence');
+      const motion = { kind: 'motion-ranges', jobId: stage.jobId, previewId: stage.previewId, unitId: hit.items[0]!.unitId };
+      const picked = FlaLibraryResultSchema.parse(await browser.read(dir, FlaLibraryOperationSchema.parse(motion)));
+      expect(picked).toMatchObject({ kind: 'motion-ranges', items: [{
+        subject: { occurrenceSymbol: '乙/背面', sourceAddress: 'scene:1/layer-0-span-2/32' }, startFrameIndex: 2, endFrameIndex: 4,
+      }] });
+      await expect(browser.read(dir, FlaLibraryOperationSchema.parse({ ...motion, unitId: 'part-000-000000000000' }))).rejects.toThrow();
       expect(await browser.read(dir,{...drop,unitId:hit.items[0]!.unitId})).toMatchObject({kind:'ready',prepared:{mode:'graphic'}});
     } finally { browser.close(); }
   } finally {
