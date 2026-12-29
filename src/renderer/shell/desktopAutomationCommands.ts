@@ -111,6 +111,8 @@ import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { findBorrowableMotions } from '../../domain/services/CharacterMotionSources';
+import { planMotionJoin } from '../../domain/services/MotionJoinService';
+import { confirmMotionJoin, rejectedMotionJoin, reviewMotionJoin } from './motionJoinReview';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
 import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
@@ -1048,6 +1050,22 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'subtitle.style.edit') {
       editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
       return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'motion.join.plan') {
+      const { project, ...plan } = planMotionJoin(current.project, command.shotId, command.input);
+      const rejected = rejectedMotionJoin(plan.signature);
+      const previewed = !rejected && plan.status !== 'short' && !!command.previewInEditor &&
+        previewDraft(project, command.shotId, 'shot');
+      return { ok: true, data: { revision: current.revision, ...plan, rejected, previewed } };
+    }
+    if (command.name === 'motion.join.review') {
+      reviewMotionJoin(current.project, command.shotId, command.input, command.signature, command.reject);
+      return { ok: true, data: { revision: current.revision, rejected: command.reject } };
+    }
+    if (command.name === 'motion.join.apply') {
+      const project = confirmMotionJoin(current.project, command.shotId, command.input, command.signature, command.saveAs);
+      editorProjectStore.updateProject(project, '过渡试演');
+      return outcome(current.revision, { command: command.name, signature: command.signature, saveAs: command.saveAs });
     }
     if (command.name === 'motion.mapping.sources') {
       const layer = current.project.shots.find(s => s.id === command.shotId)?.layers.find(l => l.id === command.layerId);

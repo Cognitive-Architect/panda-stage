@@ -36,6 +36,7 @@ import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { AuthoredPropCatchSchema, PropHandoffSchema } from '../domain/models/propHandoff';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
 import { CharacterReachInputSchema } from '../domain/models/characterReach';
+import { MotionJoinSchema } from '../domain/models/motionJoin';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
@@ -1587,6 +1588,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('dialogue.schedule.plan'), ...DialogueScheduleShape }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), ...Scene, expectedRevision: TimeMsSchema,
     styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
+  z.strictObject({ name: z.literal('motion.join.plan'), ...GuardedScene, input: MotionJoinSchema, previewInEditor: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('motion.join.review'), ...GuardedScene, input: MotionJoinSchema,
+    signature: z.string().length(64), reject: z.boolean() }),
+  z.strictObject({ name: z.literal('motion.join.apply'), ...GuardedScene, input: MotionJoinSchema,
+    signature: z.string().length(64), saveAs: NameSchema.optional() }),
   z.strictObject({ name: z.literal('motion.mapping.sources'), ...GuardedScene, layerId: z.uuid(),
     query: z.string().trim().max(160).optional(), offset: z.int().min(0).optional() }),
   z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),

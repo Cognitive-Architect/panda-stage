@@ -8,6 +8,7 @@ import { listShotTakes } from '../../../domain/services/ShotTakeService';
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import { ShotAudition } from './ShotAudition';
+import { MotionJoinControl } from './MotionJoinControl';
 
 interface Props {
   project: Project;
@@ -23,6 +24,9 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
   const [removing, setRemoving] = useState<string>();
   const [error, setError] = useState<string | null>(null);
   const [choice, setChoice] = useState<AuditionChoice>();
+  const [joining, setJoining] = useState<{ frame?: number }>();
+  const adjustable = shot.layers.some(layer => layer.shotMotion?.tracks.some(track =>
+    track.property.startsWith('transform.') && track.keys.length > 1));
   const input = useRef<HTMLInputElement>(null);
   const takes = listShotTakes(project, shot.id);
   const choices = [
@@ -54,7 +58,7 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
   }
   return createPortal(
     <div className="shot-template-dialog-backdrop">
-      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={!!choice}
+      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={!!choice || !!joining}
         aria-labelledby="shot-takes-title" data-testid="shot-takes"
         onKeyDown={event => {
           trapDialogTabKey(event.currentTarget, event);
@@ -63,6 +67,7 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
           event.stopPropagation();
           if (removing) setRemoving(undefined);
           else if (rename) edit();
+          else if (joining) setJoining(undefined);
           else if (choice) setChoice(undefined);
           else onClose();
         }}>
@@ -70,13 +75,18 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
           <h3 id="shot-takes-title" className="shot-template-list-name">镜头方案 · {shot.name}</h3>
           <IconButton aria-label="关闭镜头方案" icon={<X size={16} />} onClick={onClose} variant="secondary" />
         </header>
-        {projectRoot && choices.length > 0 && <select aria-label="同机位对照" value={choice ? key(choice) : ''}
+        {projectRoot && adjustable && <Button variant="secondary" onClick={() => setJoining(joining ? undefined : {})}>
+          {joining ? '返回方案' : '修接缝'}
+        </Button>}
+        {projectRoot && joining && <MotionJoinControl project={project} shot={shot} root={projectRoot}
+          initialFrame={joining.frame} close={onClose} />}
+        {projectRoot && !joining && choices.length > 0 && <select aria-label="同机位对照" value={choice ? key(choice) : ''}
           onChange={event => setChoice(choices.find(row => key(row) === event.currentTarget.value))}>
           <option value="">同机位对照…</option>
           {choices.map(c => <option value={key(c)} key={key(c)}>{c.label}</option>)}
         </select>}
-        {projectRoot && choice && <ShotAudition key={key(choice)} project={project} root={projectRoot}
-          shotId={shot.id} choice={choice} onClose={onClose} />}
+        {projectRoot && !joining && choice && <ShotAudition key={key(choice)} project={project} root={projectRoot}
+          shotId={shot.id} choice={choice} onClose={onClose} onJoin={adjustable ? frame => setJoining({ frame }) : undefined} />}
         {takes && (
           <ul className="shot-template-list">
             {takes.map(take => (

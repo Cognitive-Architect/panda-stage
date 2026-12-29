@@ -47,10 +47,12 @@ export type TrialLane = {
   project: Project; shot: Shot; next?: Shot; trial: { camera: CameraView };
   performances: readonly PlannedPerformanceRow[];
 };
-export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLane; root: string }) {
+export function GenesisTrialPlayback({ a, b, root, onJoin, initialFrame = 0 }: {
+  a: TrialLane; b: TrialLane; root: string; initialFrame?: number; onJoin?(frame: number): void;
+}) {
   const fps = a.project.fps;
   const end = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
-  const [frame, setFrame] = useState(0);
+  const [frame, setFrame] = useState(Math.min(end, initialFrame));
   const [playingFrom, setPlayingFrom] = useState<number>();
   const [actualCamera, setActualCamera] = useState(false);
   const [acrossCut, setAcrossCut] = useState(false);
@@ -118,6 +120,8 @@ export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLan
         {cues.map(row => <option key={row.side + row.frame} value={row.frame}>{row.side} · {row.frame + 1} · {row.labels.join(' / ')} {row.names.join('、')}</option>)}
       </select>
       {issue && <Button variant="secondary" title={issue.issues.join('、')} onClick={() => seek(issue.frame)}>首个问题 · {issue.frame + 1}</Button>}
+      {onJoin && !acrossCut && frame > 0 && timeMs < a.shot.durationMs &&
+        <Button variant="secondary" onClick={() => onJoin(frame)}>修 A 接缝</Button>}
       {hasNext && <Button variant="secondary" onClick={changeSide}>{acrossCut ? '切前' : '下镜首帧'}</Button>}
     </div>
     <div className="genesis-plan-trial-grid" aria-label="固定机位开场试摆">

@@ -10,10 +10,11 @@ interface Props {
   root: string;
   shotId: string;
   choice: AuditionChoice;
+  onJoin?(frame: number): void;
   onClose(): void;
 }
 
-export function ShotAudition({ project, root, shotId, choice, onClose }: Props) {
+export function ShotAudition({ project, root, shotId, choice, onClose, onJoin }: Props) {
   const preview = useContext(GenesisScriptContext);
   const [error, setError] = useState('');
   const comparison = useMemo(() => {
@@ -25,7 +26,7 @@ export function ShotAudition({ project, root, shotId, choice, onClose }: Props) 
   if (!comparison) return <p role="alert">方案已变化，请重选对照。</p>;
   const { pair, notes } = comparison;
   return <section className="shot-audition">
-    <GenesisTrialPlayback a={pair.a} b={pair.b} root={root} />
+    <GenesisTrialPlayback a={pair.a} b={pair.b} root={root} onJoin={onJoin} />
     <div className="genesis-trial-controls">
       <strong>{notes.changed.join(' · ') || '所查项目未见改动'}</strong>
       {preview && [pair.a, pair.b].map((lane, i) => <Button key={i} variant="secondary" onClick={() => {
