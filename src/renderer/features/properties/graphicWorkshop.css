@@ -1,0 +1,20 @@
+.graphic-workshop { width: min(1130px, 96vw); }
+.graphic-workshop .graphic-palette-body { grid-template-columns: minmax(0, 1fr) minmax(310px, 34%); }
+.graphic-workshop .graphic-palette-tools { display: flex; flex-direction: column; gap: 12px; min-height: 0; max-height: 67vh; overflow-y: auto; }
+.graphic-workshop .graphic-palette-tools > * { flex-shrink: 0; }
+.graphic-workshop .graphic-palette-tools label, .graphic-workshop .workshop-row { display: flex; gap: 8px; align-items: center; }
+.graphic-workshop select, .graphic-workshop input { min-width: 0; max-width: 100%; }
+.graphic-workshop select { flex: 1; }
+.graphic-workshop header select { max-width: 42%; }
+.workshop-comparison { background: var(--ui-color-surface-app); display: grid; align-content: center; min-width: 0; gap: 14px; padding: 16px; }
+.workshop-comparison .workshop-row { justify-content: center; flex-wrap: wrap; }
+.workshop-comparison input[type="range"] { flex: 1; }
+.workshop-frame { position: relative; overflow: hidden; width: 100%; }
+.workshop-frame .stage-viewport { width: 100%; height: 100%; position: absolute; inset: 0; }
+.workshop-steps { display: grid; gap: 4px; max-height: 21vh; overflow-y: auto; }
+.workshop-steps button { display: flex; text-align: left; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; overflow-wrap: anywhere; padding: 8px; border: 1px solid var(--ui-color-border); border-radius: 6px; color: inherit; background: transparent; }
+.workshop-steps button[aria-pressed="true"] { border-color: var(--ui-color-accent, currentColor); background: var(--ui-color-surface-app); }
+.workshop-offsets { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; }
+.workshop-offsets label { white-space: nowrap; }
+.workshop-offsets input { width: 100%; }
+.graphic-workshop summary { cursor: pointer; }

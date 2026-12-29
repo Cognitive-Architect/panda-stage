@@ -86,6 +86,7 @@ import {
 import { VisibleBoundsThumbnail } from '../features/characters/VisibleBoundsThumbnail';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { GraphicPaletteButton } from '../features/properties/GraphicPaletteDialog';
+import { GraphicWorkshopButton } from '../features/properties/GraphicWorkshopDialog';
 import { FlaGraphicInspectorPreview } from '../features/properties/FlaGraphicInspectorPreview';
 import { GraphicFrameAtTimeControl, useGraphicFrameTarget } from '../features/properties/GraphicFrameAtTimeControl';
 import { FlaGraphicStructureTree } from '../features/properties/FlaGraphicStructureTree';
@@ -843,6 +844,8 @@ export function RightInspector({
       {objectMenuError?.scope === objectMenuScope ? (
         <p className="right-inspector-selection-error" role="alert">{objectMenuError.message}</p>
       ) : null}
+      {snapshot && currentShot && selection.layer && <GraphicWorkshopButton key={selection.layer.id}
+        snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} />}
       {snapshot && currentShot && selection.layer?.source.kind === 'asset' &&
         <GenesisVisualControls key={`${snapshot.projectRoot}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} />}
       {legacyCharacterLayerSelected ? (
