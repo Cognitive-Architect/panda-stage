@@ -2602,7 +2602,10 @@ function computeRigLayerObjectMatrix(
   if (span.tweenType === 'shape' && frameIndex > span.index) {
     return { ok: false, message: `Rig parent layer ${layerIndex} uses unsupported Shape Tween interpolation` };
   }
-  if (span.tweenType === 'motion') {
+  // Animate can leave the Motion flag on the final one-frame key. It supplies
+  // the authored endpoint for a child tween, with no outgoing interval to sample.
+  const terminalKey = span.duration === 1 && span === indexedLayer.spans.at(-1);
+  if (span.tweenType === 'motion' && !terminalKey) {
     const endSpan = indexedLayer.spans.find((candidate) => candidate.index === span.endExclusive);
     if (!endSpan) return { ok: false, message: `Rig parent layer ${layerIndex} is missing its Motion endpoint` };
     const pairRejection = classicMotionFramePairRejectionReason(

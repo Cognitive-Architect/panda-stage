@@ -495,6 +495,7 @@ function buildRiggingAdapterFixtureResult(options: {
   readonly parentRigId?: string;
   readonly childRigId?: string;
   readonly parentTween?: boolean;
+  readonly parentEndMotionDuration?: number;
   readonly parentFrameParent?: string;
   readonly withGrandparent?: boolean;
   readonly parentObjectCount?: number;
@@ -534,7 +535,9 @@ function buildRiggingAdapterFixtureResult(options: {
     : '';
   const parentEndAttributes = [
     'index="4"',
-    'keyMode="9728"',
+    options.parentEndMotionDuration === undefined
+      ? 'keyMode="9728"'
+      : `keyMode="22017" tweenType="motion" motionTweenSnap="true" duration="${options.parentEndMotionDuration}"`,
     ...(parentFrameParent !== undefined ? [`parentLayerIndex="${parentFrameParent}"`] : []),
     `rigPropagationMatrix="${rigPropagationMatrix}"`,
   ].join(' ');
@@ -1856,6 +1859,34 @@ describe('per-keyframe Rig parent matrix evaluation (#1061)', () => {
         expect(result.element.localTransform).toMatchObject({ tx: 0, ty: 10, a: 0, b: 1 });
       }
     }
+  });
+
+  it('uses a terminal one-frame Motion key as the Rig parent pose without losing sibling layers', () => {
+    const rig = { childRigParent: '0', parentRigId: '0', withGrandparent: true, parentFrameParent: '8' };
+    const reference = buildRiggingAdapterFixture(rig);
+    const flagged = buildRiggingAdapterFixture({ ...rig, parentEndMotionDuration: 1 });
+    for (const index of [0, 1, 2, 3, 4]) {
+      const expected = childAt(reference, index);
+      const actual = childAt(flagged, index);
+      expect(expected.ok && actual.ok, `frame ${index + 1}`).toBe(true);
+      if (!expected.ok || !actual.ok) continue;
+      expect(actual.value.layers.map(layer => layer.name)).toEqual(['grandparent', 'parent', 'child']);
+      for (const [i, layer] of actual.value.layers.entries()) {
+        const instance = layer.elements[0];
+        const target = expected.value.layers[i]?.elements[0];
+        expect(instance?.kind).toBe('symbol');
+        expect(target?.kind).toBe('symbol');
+        if (instance?.kind === 'symbol' && target?.kind === 'symbol') {
+          expect(instance.localTransform).toEqual(target.localTransform);
+        }
+      }
+    }
+  });
+
+  it('keeps rejecting a Rig parent Motion span with interior frames and no endpoint', () => {
+    const result = childAt(buildRiggingAdapterFixture({ parentEndMotionDuration: 2 }), 2);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.message).toContain('is missing its Motion endpoint');
   });
 
   it('moves the projection pivot with the animated Rig parent', () => {
