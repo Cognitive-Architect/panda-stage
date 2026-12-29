@@ -10,7 +10,7 @@ import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitiv
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { supplementDirectory } from './supplement-candidates';
 import { reviewSupplement } from './supplement-materials';
-import { accountBalance, simulationAccount, supplementBalance, type SupplementAccount } from './supplement-quota';
+import { accountBalance, simulationAccount, sameEpisodeBudget, supplementBalance, type SupplementAccount } from './supplement-quota';
 
 const Owner = z.hash('sha256');
 const Journal = z.strictObject({
@@ -110,9 +110,11 @@ export class SupplementOrderService {
         }
         verifyScope(scope, grant, this.gateway.account());
         for (const { grant: other } of journal.grants) {
+          if (sameEpisodeBudget(grant, other) && !same(other.episodeLimits, episodeLimits))
+            refusal('本集已有跨批次上限，请沿用原额度，或先明确调整本集授权。');
           if (other.batchId !== batchId) continue;
           if (other.offer.currency !== offer.currency || other.offer.project !== offer.project ||
-              !same(other.limits, limits) || (other.episodeId === episodeId && !same(other.episodeLimits, episodeLimits)))
+              other.offer.provider !== offer.provider || !same(other.limits, limits))
             refusal('请沿用同一批次的项目、币种和已核对上限。');
         }
         const { pins } = await reviewed(scope, grant);
@@ -126,10 +128,12 @@ export class SupplementOrderService {
           const { expiresAt, limits, episodeLimits } = action;
           verifyScope(scope, { ...grant, expiresAt, episodeLimits }, this.gateway.account());
           grant.expiresAt = expiresAt;
-          for (const { grant: row } of journal.grants) if (row.batchId === grant.batchId && !row.revoked) {
-            row.limits = limits;
-            if (row.episodeId === grant.episodeId) row.episodeLimits = episodeLimits;
-            row.version++;
+          for (const { grant: row } of journal.grants) {
+            const batch = row.batchId === grant.batchId && !same(row.limits, limits);
+            const episode = sameEpisodeBudget(grant, row) && !same(row.episodeLimits, episodeLimits);
+            if (batch) row.limits = limits;
+            if (episode) row.episodeLimits = episodeLimits;
+            if (row === grant || batch || episode) row.version++;
           }
         }
       }
@@ -211,7 +215,10 @@ export class SupplementOrderService {
       return await this.transact(async journal => {
         const account = this.gateway.account(), jobs = allJobs(journal);
         const grants = journal.grants.filter(row => row.owner === owner).map(row => row.grant);
-        const orders = SupplementOrders.parse({ offers: account.offers, account: accountBalance(account, jobs), grants,
+        const episodeId = scope.project.seriesTemplate?.episode?.episodeId;
+        const episodeLimits = episodeId && journal.grants.find(({ grant }) => grant.episodeId === episodeId &&
+          account.offers.some(offer => offer.provider === grant.offer.provider && offer.currency === grant.offer.currency))?.grant.episodeLimits;
+        const orders = SupplementOrders.parse({ offers: account.offers, account: accountBalance(account, jobs), grants, episodeLimits,
           jobs: journal.jobs.filter(row => row.owner === owner).map(row => row.job),
           balances: grants.map(grant => ({ grantId: grant.grantId, available: supplementBalance(grant, jobs) })) });
         return { ok: true as const, candidates: [], orders };

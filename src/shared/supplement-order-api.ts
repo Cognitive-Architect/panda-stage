@@ -43,6 +43,7 @@ export type SupplementJob = z.infer<typeof SupplementJob>;
 
 export const SupplementOrders = z.strictObject({
   offers: z.array(SupplementOffer), grants: z.array(SupplementGrant), jobs: z.array(SupplementJob),
+  episodeLimits: SupplementLimits.optional(),
   balances: z.array(z.strictObject({ grantId: Id, available: SupplementLimits })),
   account: z.strictObject({ expiresAt: z.iso.datetime(), availableMicros: z.int().nonnegative(),
     concurrentMicros: z.int().nonnegative(), pendingMicros: z.int().nonnegative(), giftOnly: z.boolean() }),

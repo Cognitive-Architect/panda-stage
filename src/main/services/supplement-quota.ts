@@ -34,6 +34,10 @@ export function accountBalance({ credit }: SupplementAccount, jobs: SupplementJo
     availableMicros: Math.max(0, credit.allocatedMicros - concurrentMicros - spent - pendingMicros) };
 }
 
+export const sameEpisodeBudget = (grant: SupplementGrant, other: SupplementGrant) =>
+  Boolean(grant.episodeId && grant.episodeId === other.episodeId &&
+    grant.offer.currency === other.offer.currency && grant.offer.provider === other.offer.provider);
+
 /** Identical SeriesQuotaLedger accounting for the three supported metrics.
  * A stand-alone shot has no fictional episode or corresponding second budget. */
 export function supplementBalance(grant: SupplementGrant, jobs: SupplementJob[]): SupplementLimits {
@@ -42,13 +46,14 @@ export function supplementBalance(grant: SupplementGrant, jobs: SupplementJob[])
     { metric: { kind: 'image-generation' }, units: limit.images },
     { metric: { kind: 'money', currency: grant.offer.currency }, units: limit.minor },
   ];
-  const batch = jobs.filter(job => job.grant.batchId === grant.batchId);
+  const batch = jobs.filter(job => job.grant.batchId === grant.batchId &&
+    job.grant.offer.currency === grant.offer.currency && job.grant.offer.provider === grant.offer.provider);
   const remaining = (limits: SupplementLimits, rows: SupplementJob[]) => totals(amounts(limits), rows.map(job => {
     const reserved = amounts({ requests: 1, images: job.images, minor: minorUnits(job.estimateMicros) });
     return job.state === 'settled' ? { state: job.state, amounts: reserved, charged: reserved } : { state: job.state, amounts: reserved };
   }));
   const all = remaining(grant.limits, batch);
-  const episode = grant.episodeLimits && remaining(grant.episodeLimits, batch.filter(row => row.grant.episodeId === grant.episodeId));
+  const episode = grant.episodeLimits && remaining(grant.episodeLimits, jobs.filter(row => sameEpisodeBudget(grant, row.grant)));
   const free = (index: number) => Math.max(0, Math.min(all[index]!.available, episode?.[index]?.available ?? Infinity));
   return { requests: free(0), images: free(1), minor: free(2) };
 }

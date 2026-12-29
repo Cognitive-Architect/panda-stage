@@ -1420,13 +1420,18 @@ it('assembles hand, fingers and cuff per phase, fixes one bad alignment, then wi
   expect(restored.shots[0]!.timelineEvents).toEqual(base.shots[0]!.timelineEvents);
 },30000);
 
-async function orderWorkspace(newProp = false) {
+async function orderWorkspace(newProp = false, episodeId?: string) {
   const w = await localSkinTrialFixture();
   const { shotId, capture, editor, sync } = w, { asset } = w.hand!;
   let allowed = w.before;
   for (const use of ['project-use', 'external-distribution'] as const) {
     allowed = recordPartSourceEvidence(allowed, asset.id, asset.sha256!, {use,decision:'allowed',basis:'离线回放'});
   }
+  if (episodeId) allowed = ProjectSchema.parse({...allowed,seriesTemplate:{kind:'episode',
+    spec:{seriesId:randomUUID(),templateId:randomUUID(),versionId:randomUUID(),version:1,slots:[],
+      retain:{actors:true,sets:true,recipes:true,director:true,subtitles:true,delivery:true}},
+    source:{projectId:allowed.id,projectName:allowed.name,updatedAt:allowed.updatedAt},
+    episode:{episodeId,operationId:randomUUID(),productionOrder:1,storyStart:0,storyEnd:1,resourceMode:'frozen'}}});
   editor.updateProject(allowed, '本机模拟'); await sync();
   const brief: SupplementBrief = newProp ? { first:3,last:7,shotId,target:{kind:'new'},purpose:'prop',
     must:'绘一只干净的白瓷碗',free:'',references:[],protect:[] } : handBrief(w);
@@ -1516,6 +1521,31 @@ it('requires independent current project-use, adaptation and external permission
     expect(response).toMatchObject({ok:false,message:expect.stringContaining('使用权')});
   }
   expect(sent).not.toHaveBeenCalled();
+},30000);
+
+it('keeps one episode ceiling across batches until explicit revision, even after service restart', async () => {
+  const episodeId = randomUUID();
+  const { authority, order, send, run, createService, sent, visual, capture, shotId } = await orderWorkspace(false,episodeId);
+  const first = { ...authority, episodeId, episodeLimits:authority.limits };
+  expect((await order(first)).episodeLimits).toEqual(first.episodeLimits);
+  const brief = {...first.brief,free:'另一姿势'};
+  const checked = await visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief}});
+  if (!checked.ok) throw Error(checked.message);
+  const next = { ...first, brief, reviewId:checked.supplementReview!.reviewId, grantId:randomUUID(), batchId:randomUUID() };
+  const higher = {requests:2,images:2,minor:10};
+  expect((await send({...next,episodeLimits:higher})).ok).toBe(false);
+  await order(next);
+  await order(run);
+  const fresh = createService();
+  const runNext = {...run,operationId:randomUUID(),grantId:next.grantId,reviewId:next.reviewId};
+  expect((await send(runNext,fresh)).ok).toBe(false);
+  const updated = await order({kind:'revise',grantId:first.grantId,version:1,confirmed:true,
+    limits:first.limits,episodeLimits:higher,expiresAt:first.expiresAt},fresh);
+  expect(updated.grants[1]).toMatchObject({episodeLimits:higher,limits:first.limits,version:2});
+  expect(updated.balances[1]!.available).toEqual(next.limits);
+  expect((await send(runNext)).ok).toBe(false);
+  expect((await order({...runNext,version:2})).balances[1]!.available).toEqual({requests:0,images:0,minor:0});
+  expect(sent).toHaveBeenCalledTimes(2);
 },30000);
 
 async function settledLocalSkinTrialFixture() {

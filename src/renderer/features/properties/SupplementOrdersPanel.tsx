@@ -52,7 +52,7 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
   const mostRecent = status?.jobs.slice().reverse().find(row => row.grant.grantId === grant?.grantId);
   const approve = () => {
     if (!current || !offer || minutes < 1 || minutes > 525600) return;
-    const allowance = { limits: budget, episodeLimits: episodeId ? episode ?? grant?.episodeLimits ?? budget : undefined,
+    const allowance = { limits: budget, episodeLimits: episodeId ? episode ?? grant?.episodeLimits ?? status?.episodeLimits ?? budget : undefined,
       expiresAt: new Date(Date.now() + minutes * 60000).toISOString(), confirmed: true as const };
     void issue(grant ? { kind: 'revise', grantId: grant.grantId, version: grant.version, ...allowance }
       : { kind: 'authorize', grantId: crypto.randomUUID(), brief: current.brief, reviewId: current.data.reviewId, offer,
@@ -84,8 +84,8 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
             {grant ? <p>批次 {grant.batchId}</p> : <label>批次<input value={batch} placeholder="留空新建"
               onChange={event => setBatch(event.target.value)}/></label>}
             <Limits value={budget} onChange={setLimits} currency={offer.currency}/>
-            {episodeId && <><p>本集 · {episodeId}</p>
-              <Limits value={episode ?? grant?.episodeLimits ?? budget} onChange={setEpisode} currency={offer.currency}/></>}
+            {episodeId && <><p>本集跨批次上限 · {episodeId}</p>
+              <Limits value={episode ?? grant?.episodeLimits ?? status.episodeLimits ?? budget} onChange={setEpisode} currency={offer.currency}/></>}
             <label>自现在起有效（分钟）<input type="number" min={1} max={525600} value={minutes}
               onChange={event => setMinutes(Number(event.target.value))}/></label>
             <Button disabled={minutes < 1 || minutes > 525600} onClick={approve}>{grant ? '确认调整上限与期限' :
