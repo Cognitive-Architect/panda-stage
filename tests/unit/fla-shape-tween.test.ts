@@ -122,6 +122,46 @@ async function buildCompoundFixture(variant: 'separate' | 'hole' | 'open' | 'mis
 }
 
 describe('FLA Shape Tween display-list sampling', () => {
+  it.each([false, true])('checks a floating gradient against authored tween points (damaged: %s)', async damaged => {
+    const zip = new JSZip();
+    zip.file('DOMDocument.xml', '<DOMDocument width="100" height="80"/>');
+    const drawing = (first: boolean) => {
+      const pose = first ? '<matrix><Matrix a="2" d="2" tx="6.4"/></matrix>' : '';
+      const gradient = first ? 'a="0.5" d="0.5" tx="1.8"' : 'a="3" d="3" tx="20"';
+      const edge = first ? '!64.25 0S2[192 0 192 128!192 128|64 128!64 128|64.25 0'
+        : '!512 0[1024 0 1024 512!1024 512|512 512!512 512|512 0';
+      return `<DOMShape${first ? ' isFloating="true"' : ''}>${pose}
+        <fills><FillStyle index="1"><RadialGradient><matrix><Matrix ${gradient}/></matrix>
+        <GradientEntry color="#ffffff" ratio="0"/><GradientEntry color="#ffffff" ratio="1" alpha="0"/>
+        </RadialGradient></FillStyle></fills><edges><Edge fillStyle1="1" edges="${edge}"/></edges></DOMShape>`;
+    };
+    zip.file('LIBRARY/shape-tween.xml', `<DOMSymbolItem name="shape-tween" symbolType="graphic"><timeline><DOMTimeline><layers>
+      <DOMLayer name="Glow"><frames><DOMFrame index="0" duration="4" tweenType="shape">
+        <MorphShape><morphSegments><MorphSegment startPointA="1,0" startPointB="2,0"
+          fillIndex1="0" fillIndex2="1" strokeIndex1="0" strokeIndex2="0">
+          <MorphCurves controlPointA="${damaged ? '3' : '2'},0" anchorPointA="2,1" controlPointB="4,0" anchorPointB="4,2"/>
+          <MorphCurves anchorPointA="1,1" anchorPointB="2,2" isLine="true"/>
+          <MorphCurves anchorPointA="1,0" anchorPointB="2,0" isLine="true"/>
+        </MorphSegment></morphSegments></MorphShape><elements>${drawing(true)}</elements></DOMFrame>
+        <DOMFrame index="4"><elements>${drawing(false)}</elements></DOMFrame></frames></DOMLayer>
+      <DOMLayer name="Witness"><frames><DOMFrame index="0" duration="2"><elements>${solidShape(0, '#00ff00')}</elements></DOMFrame>
+        <DOMFrame index="2" duration="3"><elements>${solidShape(0, '#ffff00')}</elements></DOMFrame></frames></DOMLayer>
+      </layers></DOMTimeline></timeline></DOMSymbolItem>`);
+    const render = await renderShapeTweenResult(zip);
+    const frame = await render(2);
+    expect(frame.svg).toContain('fill="#ffff00"');
+    if (damaged) {
+      expect(frame.projectionWarning).toContain('Glow');
+      expect(frame.svg).toContain('gradientTransform="matrix(0.5 0 0 0.5 1.8 0)"');
+    } else {
+      expect(frame.projectionWarning).toBeUndefined();
+      expect(frame.svg).toContain('gradientTransform="matrix(2 0 0 2 15 0)"');
+      expect(frame.svg).toContain('38.4000 19.2000');
+    }
+    expect((await render(0)).projectionWarning).toBeUndefined();
+    expect((await render(4)).projectionWarning).toBeUndefined();
+  });
+
   it.each(['solid', 'LinearGradient', 'RadialGradient'] as const)('pairs %s endpoints on both sides of an adjacent edge and interpolates its stroke', async (paintKind) => {
     const zip = new JSZip();
     zip.file('DOMDocument.xml', '<DOMDocument width="200" height="150"/>');

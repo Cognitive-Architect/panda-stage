@@ -1,5 +1,6 @@
 import { FLA_SOURCE_LAYER_EVIDENCE_FRAME_LIMIT, type FlaGraphicSourceLayerRow, type FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { decodeFlaEdgeData, FLA_EDGE_COORDINATE_SCALE } from '../../shared/fla-edge-decoder';
 /**
  * P0-C03 narrow Main-side adapter from the existing bounded XFL archive
  * reader's DOMTimeline/DOMLayer/DOMFrame display elements to the Panda-owned
@@ -1525,9 +1526,42 @@ function morphEdgeKey(start: MorphPoint, control: MorphPoint | null, end: MorphP
   return JSON.stringify([start, control, end]);
 }
 
+type MorphPoses = readonly [FlaDisplayListMatrix, FlaDisplayListMatrix];
+
+// A floating drawing's Edge coordinates are local. Its paired MorphCurves are
+// already in layer twips. Account for rounding at both ends without changing
+// the authored tween geometry or choosing between ambiguous nearby points.
+function floatingMorphPoint(contours: readonly MorphContour[], side: 'A' | 'B', pose: FlaDisplayListMatrix) {
+  const points = new Map<string, MorphPoint>();
+  const add = (raw?: string) => {
+    const point = readMorphPoint(raw);
+    if (point) points.set(point.join(','), point);
+  };
+  for (const { contour, curves } of contours) {
+    add(contour.attributes['startPoint' + side]);
+    for (const curve of curves) {
+      add(curve.attributes['anchorPoint' + side]);
+      if (curve.attributes.isLine !== 'true') add(curve.attributes['controlPoint' + side]);
+    }
+  }
+  return (x: number, y: number): MorphPoint | null => {
+    const tx = Math.round((pose.a * x + pose.tx) * FLA_EDGE_COORDINATE_SCALE);
+    const ty = Math.round((pose.d * y + pose.ty) * FLA_EDGE_COORDINATE_SCALE);
+    let match: MorphPoint | null = null;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const point = points.get((tx + dx) + ',' + (ty + dy));
+      if (!point) continue;
+      if (match) return null;
+      match = point;
+    }
+    return match;
+  };
+}
+
 /** Read exact authored quadratic/line geometry so style sides come from the
  * endpoint Edge, not from interpreting a MorphSegment index as a fill side. */
-function readMorphEndpointEdges(shape: FlaXflElementBlock) {
+function readMorphEndpointEdges(shape: FlaXflElementBlock, project?: ReturnType<typeof floatingMorphPoint>) {
+  const readPoint = project ?? ((x: number, y: number): MorphPoint => [x * FLA_EDGE_COORDINATE_SCALE, y * FLA_EDGE_COORDINATE_SCALE]);
   const edges = directChild(shape.xml, shape.name, 'edges');
   if (!edges) return null;
   const blocks = getFlaXflDirectChildren(edges.xml, edges.name, MAX_SHAPE_TWEEN_CURVES + 1);
@@ -1541,25 +1575,17 @@ function readMorphEndpointEdges(shape: FlaXflElementBlock) {
     const styles = ['fillStyle0', 'fillStyle1', 'strokeStyle'].map((key) => Number(block.attributes[key] ?? '0'));
     if (styles.some((index) => !Number.isSafeInteger(index) || index < 0)) return null;
     const [left, right, stroke] = styles as [number, number, number];
-    const tokens = raw.match(/[!|[]|[^!|[\s,]+/gu) ?? [];
+    if (project && stroke) return null;
+    const { commands, error } = decodeFlaEdgeData(raw, { maxCommands: MAX_SHAPE_TWEEN_CURVES * 2 + 1 });
+    if (error) return null;
     let current: MorphPoint | null = null;
-    const readPoint = (i: number): MorphPoint | null => {
-      const point = [tokens[i], tokens[i + 1]].map((coordinate) => {
-        if (!coordinate) return NaN;
-        if (coordinate.startsWith('#')) return morphCoordinateInTwips(coordinate) / 256;
-        return /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/u.test(coordinate) ? Number(coordinate) : NaN;
-      });
-      return point.every(Number.isFinite) ? [point[0]!, point[1]!] : null;
-    };
-    for (let index = 0; index < tokens.length;) {
-      const command = tokens[index++];
-      if (command !== '!' && command !== '|' && command !== '[') return null;
-      const first = readPoint(index);
-      const control = command === '[' ? first : null;
-      const next = command === '[' ? readPoint(index + 2) : first;
-      index += command === '[' ? 4 : 2;
-      if (!first || !next) return null;
-      if (command !== '!') {
+    for (const command of commands) {
+      if (command.type === 'Z') continue; // The explicit return edge has already been paired.
+      if (command.type === 'C') return null;
+      const next = readPoint(command.x, command.y);
+      const control = command.type === 'Q' ? readPoint(command.cx, command.cy) : null;
+      if (!next || (command.type === 'Q' && !control)) return null;
+      if (command.type !== 'M') {
         if (!current || count >= MAX_SHAPE_TWEEN_CURVES) return null;
         const forward = morphEdgeKey(current, control, next);
         const reverse = morphEdgeKey(next, control, current);
@@ -1604,7 +1630,7 @@ function sampleMorphColorChannels(a: FlaXflElementBlock, b: FlaXflElementBlock, 
   return `color="#${color}" alpha="${lerp(left[3]!, right[3]!)}"`;
 }
 
-function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp: (a: number, b: number) => number) {
+function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp: (a: number, b: number) => number, poses?: MorphPoses) {
   if (a.name === 'SolidColor') return sampleMorphSolidPaint(a, b, lerp);
   if (a.name !== b.name || (a.name !== 'LinearGradient' && a.name !== 'RadialGradient')) return null;
   const radial = a.name === 'RadialGradient';
@@ -1621,8 +1647,11 @@ function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp
   const matrixB = readDirectMatrix(b);
   if (!matrixA.ok || !matrixB.ok || !matrixA.present || !matrixB.present) return null;
   const keys = ['a', 'b', 'c', 'd', 'tx', 'ty'] as const;
-  if (keys.some((key) => Math.abs(matrixA.matrix[key]) > 1_000_000 || Math.abs(matrixB.matrix[key]) > 1_000_000)) return null;
-  const matrix = keys.map((key) => `${key}="${lerp(matrixA.matrix[key], matrixB.matrix[key])}"`).join(' ');
+  const leftMatrix = poses ? multiplyAffineMatrices(poses[0], matrixA.matrix) : matrixA.matrix;
+  const rightMatrix = poses ? multiplyAffineMatrices(poses[1], matrixB.matrix) : matrixB.matrix;
+  if (keys.some((key) => !Number.isFinite(leftMatrix[key]) || !Number.isFinite(rightMatrix[key]) ||
+      Math.abs(leftMatrix[key]) > 1_000_000 || Math.abs(rightMatrix[key]) > 1_000_000)) return null;
+  const matrix = keys.map((key) => `${key}="${lerp(leftMatrix[key], rightMatrix[key])}"`).join(' ');
   const readStops = (gradient: FlaXflElementBlock) => {
     const children = getFlaXflDirectChildren(gradient.xml, gradient.name, 34);
     const stops = children.filter((entry) => entry.name === 'GradientEntry');
@@ -1721,9 +1750,10 @@ function samplePairedMorphStyles(
   contours: readonly MorphContour[],
   lerp: (a: number, b: number) => number,
   interpolatePoint: (a: MorphPoint, b: MorphPoint) => string,
+  poses?: MorphPoses,
 ): ShapeTweenSampleResult {
-  const startEdges = readMorphEndpointEdges(start);
-  const endEdges = readMorphEndpointEdges(end);
+  const startEdges = readMorphEndpointEdges(start, poses && floatingMorphPoint(contours, 'A', poses[0]));
+  const endEdges = readMorphEndpointEdges(end, poses && floatingMorphPoint(contours, 'B', poses[1]));
   if (!startEdges || !endEdges || startEdges.count !== endEdges.count) {
     return { ok: false, reason: 'contour/edge pairing mismatch' };
   }
@@ -1758,7 +1788,7 @@ function samplePairedMorphStyles(
     const firstChild = firstChildren[0]!;
     const lastChild = lastChildren[0]!;
     const paint = stroke ? sampleMorphSolidStroke(firstChild, lastChild, lerp)
-      : sampleMorphFillPaint(firstChild, lastChild, lerp);
+      : sampleMorphFillPaint(firstChild, lastChild, lerp, poses);
     if (!paint || ids.size >= 256) {
       const detail = stroke
         ? 'stroke style mismatch'
@@ -1822,7 +1852,7 @@ function samplePairedMorphStyles(
   if (usedStart.size !== startEdges.count || usedEnd.size !== endEdges.count) {
     return { ok: false, reason: 'contour/edge pairing incomplete' };
   }
-  const matrix = directChild(start.xml, start.name, 'matrix')?.xml ?? '';
+  const matrix = poses ? '' : directChild(start.xml, start.name, 'matrix')?.xml ?? '';
   return {
     ok: true,
     xml: `<DOMShape>${matrix}${fills.length ? `<fills>${fills.join('')}</fills>` : ''}` +
@@ -1841,9 +1871,11 @@ function sampleSolidShapeTween(
   const endFill = readMorphFill(end, mask);
   const startMatrix = readDirectMatrix(start);
   const endMatrix = readDirectMatrix(end);
-  if (!startMatrix.ok || !endMatrix.ok ||
-      !Object.entries(startMatrix.matrix).every(([key, value]) =>
-        endMatrix.matrix[key as keyof FlaDisplayListMatrix] === value)) {
+  if (!startMatrix.ok || !endMatrix.ok) return { ok: false, reason: 'endpoint shape transform mismatch' };
+  const poses: MorphPoses | undefined = Object.entries(startMatrix.matrix).every(([key, value]) =>
+    endMatrix.matrix[key as keyof FlaDisplayListMatrix] === value) ? undefined : [startMatrix.matrix, endMatrix.matrix];
+  if (poses && (mask || (start.attributes.isFloating !== 'true' && end.attributes.isFloating !== 'true') ||
+      poses.some(m => m.b !== 0 || m.c !== 0 || m.a <= 0 || m.d <= 0))) {
     return { ok: false, reason: 'endpoint shape transform mismatch' };
   }
 
@@ -1878,10 +1910,10 @@ function sampleSolidShapeTween(
     lerp(a[0], b[0]) + ' ' + lerp(a[1], b[1]);
   const hasLegacyIndices = contours.every(({ attributes }) => attributes.fillIndex1 === '0' &&
     attributes.fillIndex2 === '0' && (mask || (attributes.strokeIndex1 === '0' && attributes.strokeIndex2 === '0')));
-  if (!startFill || !endFill || !hasLegacyIndices) {
+  if (poses || !startFill || !endFill || !hasLegacyIndices) {
     return mask
       ? { ok: false, reason: 'unsupported mask shape tween style' }
-      : samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint);
+      : samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint, poses);
   }
   const commands: string[] = [];
   for (const { contour, curves } of boundedContours) {
