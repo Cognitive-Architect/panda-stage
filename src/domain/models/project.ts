@@ -1,5 +1,5 @@
 import { shareValidatedShot } from '../validated-shot-sharing';
-import { GraphicWorkshopReceiptSchema } from './graphicWorkshop';
+import { GraphicWorkshopReceiptSchema, WorkshopBatchSchema } from './graphicWorkshop';
 import { FollowMethodLibrarySchema } from './rehearsalFollowMethod';
 import { SupplementArtworkSchema, SupplementPlacementSchema } from './supplement';
 import { PartSourceEvidenceSchema } from './partSourceEvidence';
@@ -72,6 +72,7 @@ const ProjectDataSchema = z
     }).optional(),
     arsenalNotes: z.array(ArsenalNoteSchema).refine(uniqueIds, 'Production note IDs must be unique.').optional(),
     graphicWorkshops: z.array(GraphicWorkshopReceiptSchema).optional(),
+    graphicWorkshopBatches: z.array(WorkshopBatchSchema).refine(uniqueIds).optional(),
     shotFinals: z.array(ShotFinalSchema).refine(items => new Set(items.map(s => s.shotId)).size === items.length,
       'Each Shot has at most one approval.').optional(),
     shotTakes: z.array(ShotTakeSetSchema).refine(sets => new Set(sets.map(s => s.shotId)).size === sets.length,

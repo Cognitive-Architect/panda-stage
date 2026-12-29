@@ -47,3 +47,24 @@ export const GraphicWorkshopReceiptSchema = z.strictObject({
 export type GraphicWorkshopReceipt = z.infer<typeof GraphicWorkshopReceiptSchema>;
 export type GraphicWorkshopRequest = z.infer<typeof GraphicWorkshopRequestSchema>;
 export type GraphicWorkshopStep = GraphicWorkshopRequest['steps'][number];
+
+const selection = z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), takeId: z.uuid().nullable(), version });
+const focus = z.strictObject({ partId: z.string().min(1), assetId: z.uuid(), version: version.optional() });
+export type WorkshopFocus = z.infer<typeof focus>;
+export const WorkshopBatchInputSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('update'), targets: z.array(selection).min(1), recipe: GraphicWorkshopRequestSchema, focus: focus.optional() }),
+  z.strictObject({ kind: z.literal('withdraw'), id: z.uuid() }),
+]);
+export type WorkshopBatchInput = z.infer<typeof WorkshopBatchInputSchema>;
+
+// Store only the selected drawings and changed accessories, never a copy of a Shot or delivery.
+export const WorkshopBatchSchema = z.strictObject({
+  id: z.uuid(), definitionId: z.uuid(), name: id, reason: GraphicWorkshopRequestSchema.shape.reason,
+  entries: z.array(selection.extend({
+    prior: GraphicWorkshopReceiptSchema.optional(), applied: version,
+    before: drawing, after: drawing,
+    pieces: z.array(z.strictObject({ id: z.uuid(), index: z.int(), before: LayerSchema.optional(), after: LayerSchema.optional(),
+      beforeVisibility: z.array(VisibilityEventSchema), afterVisibility: z.array(VisibilityEventSchema) })),
+  })).min(1),
+});
+export type WorkshopBatch = z.infer<typeof WorkshopBatchSchema>;

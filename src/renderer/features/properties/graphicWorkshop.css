@@ -18,3 +18,6 @@
 .workshop-offsets label { white-space: nowrap; }
 .workshop-offsets input { width: 100%; }
 .graphic-workshop summary { cursor: pointer; }
+.workshop-linked { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; border: 0; min-width: 0; }
+.workshop-linked button[aria-pressed="true"] { border-color: var(--ui-color-accent, currentColor); }
+.workshop-linked .workshop-row button { white-space: normal; overflow-wrap: anywhere; }

@@ -845,7 +845,8 @@ export function RightInspector({
         <p className="right-inspector-selection-error" role="alert">{objectMenuError.message}</p>
       ) : null}
       {snapshot && currentShot && selection.layer && <GraphicWorkshopButton key={selection.layer.id}
-        snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} />}
+        snapshot={snapshot} shotId={currentShot.id} layer={selection.layer}
+        partId={editingCharacterInstance ? selectedPartId ?? undefined : undefined} />}
       {snapshot && currentShot && selection.layer?.source.kind === 'asset' &&
         <GenesisVisualControls key={`${snapshot.projectRoot}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} />}
       {legacyCharacterLayerSelected ? (

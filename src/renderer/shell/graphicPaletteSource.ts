@@ -1,5 +1,6 @@
 import { LayerService } from '../../domain/services/LayerService';
-import type { GraphicWorkshopRequest } from '../../domain/models/graphicWorkshop';
+import type { GraphicWorkshopRequest, WorkshopBatchInput } from '../../domain/models/graphicWorkshop';
+import { listWorkshopTargets, planWorkshopBatch } from '../../domain/services/GraphicWorkshopBatch';
 import { createWorkshopCache, currentWorkshopRequest, planGraphicWorkshop, type WorkshopTarget } from '../../domain/services/GraphicWorkshopService';
 import { workshopAttachments, workshopDefinition, workshopLayer } from '../../domain/services/GraphicWorkshopPiece';
 import type { GraphicPaletteInput, PaletteDrawingCache } from '../../domain/services/GraphicPaletteService';
@@ -43,10 +44,13 @@ export function createGraphicPaletteSession(snapshot: EditorProjectSnapshot, api
   const workshopCache = createWorkshopCache(checkImage);
   const workshop = (target: WorkshopTarget, request: GraphicWorkshopRequest, author: 'workbench'|'assistant') =>
     planGraphicWorkshop(snapshot.project, target, request, read, author, workshopCache);
-  async function verifyWorkshop(preview: Awaited<ReturnType<typeof workshop>>) {
+  const batch = (target: WorkshopTarget, input: WorkshopBatchInput, author: 'workbench'|'assistant') =>
+    planWorkshopBatch(snapshot.project, target, input, read, author, workshopCache);
+  async function verifyWorkshop(preview: Awaited<ReturnType<typeof workshop | typeof batch>>) {
     if (!preview.report.canApply) throw Error('请先处理配方缺口或选择采用成功部分。');
     const ids = new Set(sources.keys());
-    for (const row of preview.report.results) {
+    if ('images' in preview) preview.images.forEach(id => ids.add(id));
+    else for (const row of preview.report.results) {
       const source = row.pieceId && workshopLayer(preview.project, { shotId: preview.target.shotId, layerId: row.pieceId })?.source;
       if (source && source.kind === 'asset') ids.add(source.assetId);
     }
@@ -58,7 +62,7 @@ export function createGraphicPaletteSession(snapshot: EditorProjectSnapshot, api
       }).changed;
     };
   }
-  return { plan, apply, workshop, verifyWorkshop };
+  return { plan, apply, workshop, batch, verifyWorkshop };
 }
 
 export async function runDesktopGraphicPalette(request: DesktopAutomationRendererRequest, command: PaletteCommand,
@@ -82,10 +86,14 @@ export async function runDesktopGraphicPalette(request: DesktopAutomationRendere
       if (!layer || workshopDefinition(before.project, layer)?.id !== target.animationId) throw Error('请重新选择原件。');
       return { ok: true, data: { command: command.name, layerId: command.layerId, changed: false, revision: before.revision,
         workshop: currentWorkshopRequest(before.project, target, command.captureWorkshopAtMs),
+        batchTargets: listWorkshopTargets(before.project, target),
+        batches: before.project.graphicWorkshopBatches?.filter(row => row.definitionId === target.animationId)
+          .map(({ id, name, reason, entries }) => ({ id, name, reason, count: entries.length })),
         attachments: workshopAttachments(before.project, target, command.captureWorkshopAtMs) } };
     }
-    if (command.workshop) {
-      const preview = await session.workshop(target, command.workshop, 'assistant');
+    if (command.workshop || command.batch) {
+      const preview = command.batch ? await session.batch(target, command.batch, 'assistant')
+        : await session.workshop(target, command.workshop!, 'assistant');
       const commit = command.name === 'graphic.palette.apply' && preview.report.canApply ? await session.verifyWorkshop(preview) : undefined;
       if (Date.now() >= request.deadlineMs) return expired;
       if (!matches()) return stale;
@@ -93,7 +101,8 @@ export async function runDesktopGraphicPalette(request: DesktopAutomationRendere
       if (commit && !canCommit()) return { ok: false, code: 'UNAVAILABLE', message: '编辑器正在操作，未应用加工。' };
       const changed = commit?.() ?? false;
       return { ok: true, data: { command: command.name, layerId: command.layerId, changed,
-        workshop: preview.report, recipe: preview.request, revision: editor.getSnapshot()!.revision } };
+        ...('request' in preview ? { workshop: preview.report, recipe: preview.request } : { batch: preview.report }),
+        revision: editor.getSnapshot()!.revision } };
     }
     const preview = await session.plan(command);
     if (Date.now() >= request.deadlineMs) return expired;

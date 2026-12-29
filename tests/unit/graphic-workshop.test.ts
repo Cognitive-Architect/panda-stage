@@ -1,10 +1,12 @@
 import { expect, it } from 'vitest';
 import { LayerService } from '../../src/domain/services/LayerService';
+import { listWorkshopTargets, planWorkshopBatch } from '../../src/domain/services/GraphicWorkshopBatch';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { captureGraphicWorkshop } from '../../src/domain/services/GraphicWorkshopPiece';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { buildProject, IDS } from './domain/testProject';
 import { ProjectSchema, resolveInstanceDrawings, type Project } from '../../src/domain';
-import { currentWorkshopRequest, planGraphicWorkshop } from '../../src/domain/services/GraphicWorkshopService';
+import { currentWorkshopRequest, planGraphicWorkshop, workshopReceipt } from '../../src/domain/services/GraphicWorkshopService';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_RECT_PATH } from '../helpers/nativeGraphicProject';
 
 function fixture() {
@@ -21,6 +23,56 @@ function fixture() {
   ];
   return { original: b.project, target, targetLayer, fill, steps, otherId: a.layerId };
 }
+
+it('keeps the second copy’s earlier recipe on a fork and restores both copies by source', async () => {
+  const { original, target, fill, steps } = fixture();
+  const read = async () => undefined;
+  const first = await planGraphicWorkshop(original, target, { name: '衣色', steps: [steps[2]!] }, read, 'workbench');
+  const selected = listWorkshopTargets(first.project, target).map(row => row.selection);
+  steps[2]!.look.colors[0]!.to = '#445566';
+  const next = await planWorkshopBatch(first.project, target, { kind: 'update', targets: selected,
+    recipe: { name: '衣色改稿', saveAsTake: '夜景', steps: [steps[2]!] } }, read, 'workbench');
+  expect(next.report.canApply).toBe(true);
+  expect(fill(next.project)).toBe('#445566');
+  const back = await planWorkshopBatch(next.project, target, { kind: 'withdraw', id: next.report.id }, read, 'workbench');
+  expect(back.report.canApply).toBe(true);
+  expect(back.project.shots).toEqual(first.project.shots);
+  expect(workshopReceipt(back.project, target)?.request.name).toBe('衣色');
+  const old = editShotTake(back.project, target.shotId, { kind: 'switch', takeId: back.project.shotTakes![0]!.takes[0]!.id });
+  expect(old.shots).toEqual(first.project.shots);
+  expect(workshopReceipt(old, target)?.request.name).toBe('衣色');
+});
+
+it('rechecks final, source and hand edits before applying or withdrawing a selected batch', async () => {
+  const { original, target, targetLayer, fill, steps } = fixture();
+  const first = listWorkshopTargets(original, target).find(row => row.selection.layerId === target.layerId)!;
+  const recipe = { name: '改袖口', steps: [steps[2]!] };
+  const input = { kind: 'update' as const, targets: [first.selection], recipe };
+  const read = async () => undefined;
+  const final = editShotApproval(original, target.shotId, 'finalize');
+  const locked = structuredClone(original);
+  targetLayer(locked).locked = true;
+  for (const current of [final, locked]) {
+    const held = await planWorkshopBatch(current, target, input, read, 'workbench');
+    expect(held.report.canApply).toBe(false);
+    expect(held.project).toBe(current);
+  }
+  const changed = structuredClone(original);
+  changed.animations.find(row => row.id === target.animationId)!.name = '替换版';
+  expect((await planWorkshopBatch(changed, target, input, read, 'assistant')).report.items[0]?.reason).toContain('版本');
+  const adopted = await planWorkshopBatch(original, target, input, read, 'workbench');
+  const hand = (await new LayerService().planGraphicPalette(adopted.project, { ...target,
+    colors: [{ from: '#225588', to: '#FFDDEE' }] }, read)).project;
+  const back = await planWorkshopBatch(hand, target, { kind: 'withdraw', id: adopted.report.id }, read, 'workbench');
+  expect(back.report.canApply).toBe(false);
+  expect(back.report.items[0]?.conflicts).toHaveLength(1);
+  expect(fill(back.project)).toBe('#FFDDEE');
+  recipe.steps[0]!.look.colors[0]!.to = '#FF0000';
+  const collision = await planWorkshopBatch(hand, target, input, read, 'assistant');
+  expect(collision.report.canApply).toBe(false);
+  expect(collision.report.items[0]?.conflicts).toHaveLength(1);
+  expect(fill(collision.project)).toBe('#FFDDEE');
+});
 
 it('keeps independent steps playable when a piece is missing, and resumes from the original with the fixed dependency', async () => {
   const { original, target, fill, steps, otherId } = fixture();

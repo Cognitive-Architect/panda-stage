@@ -16,8 +16,9 @@ type Result = GraphicWorkshopReceipt['results'][number];
 const service = new LayerService();
 const activeTake = (project: Project, shotId: string) => project.shotTakes?.find(row => row.shotId === shotId)?.activeId ?? null;
 export function workshopReceipt(project: Project, target: WorkshopTarget) {
-  const takeId = activeTake(project, target.shotId);
-  return project.graphicWorkshops?.find(row => row.shotId === target.shotId && row.layerId === target.layerId && row.takeId === takeId);
+  const set = project.shotTakes?.find(row => row.shotId === target.shotId);
+  return project.graphicWorkshops?.find(row => row.shotId === target.shotId && row.layerId === target.layerId &&
+    (row.takeId ?? set?.takes[0]?.id) === set?.activeId);
 }
 
 export function createWorkshopCache(checkImage?: (id: string) => Promise<void>) {
@@ -167,9 +168,14 @@ export async function planGraphicWorkshop(project: Project, target: WorkshopTarg
   const record = GraphicWorkshopReceiptSchema.parse({ shotId, layerId, takeId, definitionId: definition.id, version,
     author, request: { ...request, saveAsTake: undefined }, original, last: desired, results });
   const existing = (project.graphicWorkshops ?? []).filter(row => row !== receipt || !!request.saveAsTake);
+  // A fork copies every live drawing. Keep the other instances' recipes with
+  // them, including when a batch goes on to edit a second copy in this Shot.
+  const inherited = request.saveAsTake ? existing.filter(row => row.shotId === shotId && row.layerId !== layerId &&
+    row === workshopReceipt(project, { shotId, layerId: row.layerId, animationId: row.definitionId }))
+    .map(row => ({ ...row, takeId })) : [];
   const firstTake = forked.shotTakes?.find(row => row.shotId === shotId)?.takes[0]?.id;
   const graphicWorkshops = [...existing.map(row => firstTake && row.shotId === shotId && !row.takeId
-    ? { ...row, takeId: firstTake } : row), record];
+    ? { ...row, takeId: firstTake } : row), ...inherited, record];
   const next = preserveShotTakes(forked, { ...forked, shots: draft.shots, graphicWorkshops });
   const unchanged = !request.saveAsTake && workshopDigest(previous ?? null) === workshopDigest(record)
     && workshopDigest(project.shots.find(row => row.id === shotId)) === workshopDigest(next.shots.find(row => row.id === shotId));

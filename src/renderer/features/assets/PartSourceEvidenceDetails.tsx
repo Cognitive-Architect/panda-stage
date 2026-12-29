@@ -1,5 +1,6 @@
 import { gapPatchLabel } from '../../../domain/services/LocalGapPatchService';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { SourceImpactDetails } from './SourceImpactDetails';
 import type { CharacterPartVisualSource } from '../../../domain/models/character';
 import type { PartSourceEvidenceInput, PartSourceUse } from '../../../domain/models/partSourceEvidence';
 import type { Project } from '../../../domain/models/project';
@@ -27,7 +28,8 @@ export function PartSourceEvidenceDetails({ project, projectRoot, source, addres
   })();
   const readAssetId = result && 'assetId' in result ? result.assetId : undefined;
   const expected = result && 'source' in result ? result.source?.version : undefined;
-  const lineage = showLineage && readAssetId ? traceImageDerivation(project, readAssetId, use) : undefined;
+  const lineage = useMemo(() => showLineage && readAssetId ? traceImageDerivation(project, readAssetId, use) : undefined,
+    [showLineage, project, readAssetId, use]);
   const [generation, setGeneration] = useState(0);
   const [receipt, setReceipt] = useState<{ key: string; ok: boolean }>();
   const verificationKey = JSON.stringify([projectRoot, readAssetId, expected, generation]);
@@ -82,6 +84,7 @@ export function PartSourceEvidenceDetails({ project, projectRoot, source, addres
     {readAssetId && <details onToggle={event => { if (event.target === event.currentTarget) setShowLineage(event.currentTarget.open); }}>
       <summary>追查派生版本与引用</summary>
       {lineage && <>
+        <SourceImpactDetails lineage={lineage} />
         <p>以下是本工程目录记录；{fileVerified ? '当前选中图片文件已核对' : '当前选中图片文件尚未核对通过'}，不能据此确认旧原件字节或画面可见性。</p>
         {lineage.chain.map((row, index) => <section key={row.assetId}>
           <strong>{index === 0 ? '当前版本：' : '记录的上游：'}{row.name}</strong>

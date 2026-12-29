@@ -6,6 +6,7 @@ import type { CharacterPartVisualSource } from '../models/character';
 import { imageSourceIdentity, PartSourceEvidenceInputSchema, type PartSourceEvidenceInput, type PartSourceUse } from '../models/partSourceEvidence';
 import type { Project } from '../models/project';
 import { indexProjectAssetReferences } from '../validators/referenceScanner';
+import { traceImageImpact } from './ImageImpact';
 
 function imageSourceEvidence(project: Project, asset: ImageAsset, use: PartSourceUse) {
   const notes = (project.partSourceEvidence ?? []).filter(row =>
@@ -81,7 +82,8 @@ export function traceImageDerivation(project: Project, assetId: string, use: Par
   // merge them or infer common original bytes from a name or a visual match.
   const parentId = selected.derivedSource?.sourceAssetId;
   const siblings = parentId ? [...images.values()].filter(asset => asset.id !== selected.id && asset.derivedSource?.sourceAssetId === parentId) : [];
-  return { chain, terminal, siblingVersions: siblings.slice(0, 32).map(row), omittedSiblings: Math.max(0, siblings.length - 32) };
+  return { chain, terminal, siblingVersions: siblings.slice(0, 32).map(row), omittedSiblings: Math.max(0, siblings.length - 32),
+    ...traceImageImpact(project, selected, references.get(assetId) ?? []) };
 }
 
 export function assertRecolorSource(project: Project, image: ImageAsset): void {

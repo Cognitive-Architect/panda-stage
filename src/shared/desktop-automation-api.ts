@@ -2,7 +2,7 @@ import { BundleAction } from './arsenal-bundle';
 import { castingPreferences } from '../domain/scene/castingPreference';
 import { ProductionMaterialNeedsSchema } from './production-material-needs';
 import { GraphicPaletteChainSchema, GraphicPaletteRecipeSchema } from '../domain/graphic-palette';
-import { GraphicWorkshopRequestSchema } from '../domain/models/graphicWorkshop';
+import { GraphicWorkshopRequestSchema, WorkshopBatchInputSchema } from '../domain/models/graphicWorkshop';
 import { EditorialCutContinuitySubjectKeySchema } from '../domain/models/editorialCutContinuity';
 import { StoryLocationSchema } from '../domain/models/editorialStoryLocation';
 import { ComicInstanceEditSchema } from '../domain/models/comicInstance';
@@ -410,11 +410,14 @@ const ResourceSelection = {
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
 const GraphicPaletteSelection = { ...GuardedScene, layerId: z.uuid(), animationId: z.uuid(),
   workshop: GraphicWorkshopRequestSchema.optional(),
+  batch: WorkshopBatchInputSchema.optional(),
   recipeName: GraphicPaletteRecipeSchema.shape.recipeName, layerNames: GraphicPaletteRecipeSchema.shape.layerNames,
   visibility: GraphicPaletteRecipeSchema.shape.visibility,
   colors: GraphicPaletteRecipeSchema.shape.colors.optional(), recipeSteps: GraphicPaletteChainSchema.optional() };
-const paletteSelectionExclusive = (step: { workshop?: unknown; recipeSteps?: unknown; colors?: unknown[]; layerNames?: unknown; visibility?: unknown[]; recipeName?: unknown }) =>
-  (!step.recipeSteps && !step.workshop) || (!(step.recipeSteps && step.workshop) && !step.colors?.length && !step.layerNames && !step.visibility?.length && !step.recipeName);
+const paletteSelectionExclusive = (step: { workshop?: unknown; batch?: unknown; recipeSteps?: unknown; colors?: unknown[]; layerNames?: unknown; visibility?: unknown[]; recipeName?: unknown }) => {
+  const selections = [step.recipeSteps, step.workshop, step.batch].filter(Boolean).length;
+  return !selections || (selections === 1 && !step.colors?.length && !step.layerNames && !step.visibility?.length && !step.recipeName);
+};
 const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(), repairNoteId: z.uuid().optional(),
   textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
   cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),
@@ -1266,10 +1269,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('character.vector-skin.weight'), ...Scene, expectedRevision: TimeMsSchema,
     characterId: z.uuid(), skinId: z.uuid(), edit: VectorSkinAnchorEditSchema }),
   z.strictObject({ name: z.literal('graphic.palette.plan'), ...GraphicPaletteSelection, captureWorkshopAtMs: TimeMsSchema.optional() })
-    .refine(step => paletteSelectionExclusive(step) && (step.captureWorkshopAtMs === undefined || (!step.workshop && !step.recipeSteps &&
+    .refine(step => paletteSelectionExclusive(step) && (step.captureWorkshopAtMs === undefined || (!step.batch && !step.workshop && !step.recipeSteps &&
       !step.colors && !step.layerNames && !step.visibility && !step.recipeName))),
   z.strictObject({ name: z.literal('graphic.palette.apply'), ...GraphicPaletteSelection })
-    .refine(step => paletteSelectionExclusive(step) && (Boolean(step.workshop) || Boolean(step.recipeSteps) || !!step.colors?.length || Boolean(step.visibility?.length))),
+    .refine(step => paletteSelectionExclusive(step) && (Boolean(step.batch) || Boolean(step.workshop) || Boolean(step.recipeSteps) || !!step.colors?.length || Boolean(step.visibility?.length))),
   z.strictObject({ name: z.literal('graphic.native.trace.plan'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),
     settings: NativeBitmapTraceOptionsSchema }),
   z.strictObject({ name: z.literal('graphic.native.trace.apply'), ...Scene, expectedRevision: TimeMsSchema, assetId: z.uuid(),

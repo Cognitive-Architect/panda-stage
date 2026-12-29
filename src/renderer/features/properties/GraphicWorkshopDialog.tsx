@@ -14,22 +14,26 @@ import { useProductPreviewImages } from '../../shell/productPreviewImages';
 import { CanvasStage } from '../../stage/CanvasStage';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
+import { PartSourceEvidenceDetails } from '../assets/PartSourceEvidenceDetails';
+import { useWorkshopBatch } from './useWorkshopBatch';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import './graphicPaletteDialog.css';
 import './graphicWorkshop.css';
 
 type Preview = Awaited<ReturnType<ReturnType<typeof createGraphicPaletteSession>['workshop']>>;
-type Props = { snapshot: EditorProjectSnapshot; shotId: string; layer: Layer };
+type Props = { snapshot: EditorProjectSnapshot; shotId: string; layer: Layer; partId?: string };
 
-export function GraphicWorkshopButton({ snapshot, shotId, layer }: Props) {
-  const [opened, setOpened] = useState<{ snapshot: EditorProjectSnapshot; target: WorkshopTarget }>();
+export function GraphicWorkshopButton({ snapshot, shotId, layer, partId }: Props) {
+  const [opened, setOpened] = useState<{ snapshot: EditorProjectSnapshot; target: WorkshopTarget; partId?: string }>();
   const opener = useRef<HTMLButtonElement>(null);
   const definition = workshopDefinition(snapshot.project, layer);
   if (!definition) return null;
   return <>
     <Button variant="secondary" ref={opener} disabled={layer.locked}
-      onClick={() => setOpened({ snapshot, target: { layerId: layer.id, shotId, animationId: definition.id } })}>加工配方</Button>
+      onClick={() => setOpened({ snapshot, target: { layerId: layer.id, shotId, animationId: definition.id }, partId })}>加工配方</Button>
+    {layer.source.kind === 'asset' && <PartSourceEvidenceDetails project={snapshot.project}
+      projectRoot={snapshot.projectRoot} source={{ kind: 'image', assetId: layer.source.assetId }} />}
     {opened && <WorkshopDialog {...opened} stale={opened.snapshot !== snapshot} close={() => {
       setOpened(undefined);
       requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));
@@ -55,8 +59,8 @@ function WorkshopFrame({ project, target, time, local, root }: {
     onError={() => setFailed(evaluated)} onImageResourceFailure={() => setFailed(evaluated)} />;
 }
 
-function WorkshopDialog({ snapshot, target, stale, close }: {
-  snapshot: EditorProjectSnapshot; target: WorkshopTarget; stale: boolean; close(): void;
+function WorkshopDialog({ snapshot, target, partId, stale, close }: {
+  snapshot: EditorProjectSnapshot; target: WorkshopTarget; partId?: string; stale: boolean; close(): void;
 }) {
   const { project, projectRoot } = snapshot;
   const dialog = useRef<HTMLDialogElement>(null);
@@ -70,7 +74,9 @@ function WorkshopDialog({ snapshot, target, stale, close }: {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const preview = draft?.input === request ? draft.preview : undefined;
-  const shot = project.shots.find(row => row.id === target.shotId)!;
+  const batch = useWorkshopBatch(project, target, session, request, setRequest, () => setView('预演'), busy || stale, partId);
+  const activePreview = batch.open ? batch.preview : preview;
+  const shot = project.shots.find(row => row.id === batch.target.shotId)!;
   const step = request.steps[active];
   const choices = useMemo(() => project.shots.flatMap(shot => shot.layers.flatMap(layer => {
     if (layer.id === target.layerId && shot.id === target.shotId) return [];
@@ -101,10 +107,10 @@ function WorkshopDialog({ snapshot, target, stale, close }: {
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [request, session, target, stale]);
   async function apply() {
-    if (!preview || busy || stale) return;
+    if (!activePreview || busy || stale || batch.busy) return;
     setBusy(true);
     try {
-      const commit = await session.verifyWorkshop(preview);
+      const commit = await session.verifyWorkshop(activePreview);
       commit();
       close();
     } catch (reason) { setError(reason instanceof Error ? reason.message : '请重新预览。'); }
@@ -139,7 +145,8 @@ function WorkshopDialog({ snapshot, target, stale, close }: {
       else append({ piece }, donor.patch ? '补片' : '装配');
     }}><option value="" disabled>{replace ? '换源' : '添加装配或补片'}</option>
     {choices.map((row, i) => row.layer.source.kind !== 'character' && <option key={i} value={i}>{row.label}</option>)}</select>;
-  const picture = preview && ({ 原件: preview.baseline, 上次结果: preview.prior, 当前手修: project, 预演: preview.project })[view];
+  const picture = batch.open ? (view === '预演' ? batch.preview?.project : project) :
+    preview && ({ 原件: preview.baseline, 上次结果: preview.prior, 当前手修: project, 预演: preview.project })[view];
   return createPortal(<dialog ref={dialog} className="graphic-palette graphic-workshop" aria-label="加工配方"
     onCancel={e => { e.preventDefault(); if (!busy) close(); }}
     onKeyDown={event => { event.stopPropagation(); trapDialogTabKey(dialog.current, event); }}>
@@ -165,11 +172,12 @@ function WorkshopDialog({ snapshot, target, stale, close }: {
     <div className="graphic-palette-body">
       <div className="workshop-comparison">
         <div className="workshop-row">{(['原件', '上次结果', '当前手修', '预演'] as const).map(mode =>
-          <Button key={mode} aria-pressed={view === mode} variant={view === mode ? 'primary' : 'secondary'} onClick={() => setView(mode)}>{mode}</Button>)}
+          <Button key={mode} aria-pressed={view === mode} disabled={batch.open && (mode === '原件' || mode === '上次结果')}
+            variant={view === mode ? 'primary' : 'secondary'} onClick={() => setView(mode)}>{mode}</Button>)}
           <Button variant="secondary" aria-pressed={local} onClick={() => setLocal(!local)}>{local ? '全景' : '放大局部'}</Button>
         </div>
         <div className="workshop-frame" style={{ aspectRatio: project.width / project.height }}>
-          <WorkshopFrame target={target} root={projectRoot} time={time} local={local} project={picture ?? project} />
+          <WorkshopFrame target={batch.target} root={projectRoot} time={Math.min(time, shot.durationMs - 1)} local={local} project={picture ?? project} />
         </div>
         <div className="workshop-row">
           <input aria-label="查看时刻" type="range" min={0} max={shot.durationMs - 1} value={time} onChange={e => setTime(Number(e.target.value))} />
@@ -177,6 +185,7 @@ function WorkshopDialog({ snapshot, target, stale, close }: {
         </div>
       </div>
       <section className="graphic-palette-tools" aria-label="加工步骤">
+        {batch.panel}
         <div className="workshop-row">{sourceList(false)}
           <Button variant="secondary" onClick={() => append({ look: { colors: [{ from: '#ffffff', to: '#000000' }] } }, '配色')}>加配色</Button>
         </div>
@@ -232,7 +241,8 @@ function WorkshopDialog({ snapshot, target, stale, close }: {
       <input aria-label="另存方案" placeholder="另存方案名" value={request.saveAsTake ?? ''}
         onChange={event => setRequest({ ...request, saveAsTake: event.target.value || undefined })} />
       <Button variant="secondary" disabled={busy} onClick={close}>取消</Button>
-      <Button variant="primary" disabled={busy || stale || !preview?.report.canApply} onClick={() => void apply()}>{request.saveAsTake ? '另存并采用' : '采用'}</Button>
+      <Button variant="primary" disabled={busy || batch.busy || stale || !activePreview?.report.canApply}
+        onClick={() => void apply()}>{batch.open ? batch.label : request.saveAsTake ? '另存并采用' : '采用'}</Button>
     </footer>
   </dialog>, document.body);
 }
