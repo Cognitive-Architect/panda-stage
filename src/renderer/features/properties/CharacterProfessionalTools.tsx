@@ -110,13 +110,12 @@ export function CharacterProfessionalTools({
       });
       const hasMappingSource = snapshot.project.characters.some((candidate) =>
         candidate.mode === 'adaptive-parts' &&
-        candidate.id !== character.id &&
         (candidate.actions ?? []).some((action) => 'kind' in action),
       );
       if (hasMappingSource) {
         entries.push({
           id: 'motion-mapping',
-          label: '跨角色动作',
+          label: '借用动作',
           spaceLabel: '任务子面板',
           icon: ArrowLeftRight,
         });

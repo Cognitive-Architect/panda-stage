@@ -47,6 +47,38 @@ function releaseBoundary(event: CharacterActionEvent, action: LayeredCharacterAc
   return [high];
 }
 
+/** Use the same expanded masks and projected axes as playback. Half-open
+ * intervals let a following gesture start on the exact cut without a clash. */
+export function motionChannelOverlaps(actor: AdaptivePartsCharacter, shot: Shot, layer: Layer,
+  action: LayeredCharacterAction, startMs: number, endMs: number) {
+  const rig = resolveEffectiveRig(actor, layer);
+  const incoming = mixCharacterActionSegments({
+    layerId: layer.id, character: rig, observe: true, segments: [{
+      eventId: action.id, eventStartMs: startMs, priority: 0, weight: 1, blendMode: 'override',
+      action, localTimeMs: 0,
+    }],
+  }).channelMix;
+  const selected = new Set(incoming.map(channelOf).filter(Boolean));
+  return shot.timelineEvents.flatMap(event => {
+    if (event.type !== 'character-action' || event.layerId !== layer.id || event.startMs >= endMs ||
+      event.endMs <= startMs || (event.weight ?? 1) === 0) return [];
+    const source = resolveCharacterActionForLayer(rig, event.actionId, layer.id);
+    if (!source || !('kind' in source)) return [];
+    const from = Math.max(startMs, event.startMs);
+    if (event.sourceEndBehavior === 'release' && resolveCharacterActionSourceSample(event, source, from)?.released) return [];
+    const until = Math.min(endMs, event.endMs);
+    const to = releaseBoundary(event, source, from, until)[0] ?? until;
+    return authoredMix(rig, event, source).flatMap(row => {
+      const { target, property } = row;
+      if (!selected.has(channelOf(row)) ||
+        (target.kind !== 'character-part' && target.kind !== 'character-bone')) return [];
+      return [{ eventId: event.id, name: event.name ?? source.name, priority: event.priority ?? 0,
+        kind: target.kind, targetId: target.kind === 'character-part' ? target.partId : target.boneId,
+        property, startMs: from, endMs: to }];
+    });
+  });
+}
+
 /** Scope persisted approval evidence to channels the selected Action actually
  * writes, and only to overlaps contributing to those channels in the range. */
 export function collectPerformanceActionMix(project: Project, actor: Character, shot: Shot, layer: Layer,

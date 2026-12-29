@@ -416,6 +416,7 @@ const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(), repairNoteId: z.u
 const EditorialCueRetimeShape = { ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
   cueId: z.uuid(), deltaFrames: z.int().min(-240).max(240), audioPolicy: EffectRetimeAudioPolicySchema.optional() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
+  overlapPolicy: z.enum(['prefer-existing', 'prefer-new', 'mix']).optional(),
   sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
   sourceOccurrence: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid() }).optional(),
   sourceRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),

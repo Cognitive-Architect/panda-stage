@@ -91,7 +91,7 @@ export function prepareMotionMapping(project: Project, command: Extract<Command,
   const applyBones = command.rules === undefined || command.boneRules !== undefined;
   const { project: next, previewProject, actionId, eventId, ...plan } = planMappedCharacterMotion(project, shotId, layerId, startMs,
     { sourceCharacterId, sourceActionId, sourceOccurrence: command.sourceOccurrence, sourceRange: command.sourceRange, placementScope: command.placementScope,
-      rules, boneRules: command.boneRules, applyBones });
+      rules, boneRules: command.boneRules, applyBones, overlapPolicy: command.overlapPolicy });
   if (command.name === 'motion.mapping.apply' && plan.sourcePivotRecalibrations.length && command.confirmRecalibratedPivot !== true) {
     throw new Error('源动作的手调支点不能直接套给不同身材，请确认目标支点校准再采纳。');
   }

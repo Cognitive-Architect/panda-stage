@@ -68,7 +68,7 @@ function TargetMappingControl(props: CharacterMotionMappingControlProps & {
     setScopeChoice(choice);
   }
   const sources: Source[] = props.snapshot.project.characters.flatMap((character) => {
-    if (character.mode !== 'adaptive-parts' || character.id === targetId) return [];
+    if (character.mode !== 'adaptive-parts') return [];
     return (character.actions ?? []).flatMap((action): Source[] => {
       if (!('kind' in action)) return [];
       if (!action.instanceScope) return [{ character, action }];
@@ -83,6 +83,7 @@ function TargetMappingControl(props: CharacterMotionMappingControlProps & {
       }));
     });
   });
+  sources.sort((a, b) => Number(b.character.id === targetId) - Number(a.character.id === targetId));
   const source = sources.find(entry => sourceKey(entry) === sourceId);
   if (!sources.length) return null;
   const formActive = taskActive && (embedded || open);
@@ -99,7 +100,7 @@ function TargetMappingControl(props: CharacterMotionMappingControlProps & {
   }
   return <details className="animation-key-selection" data-testid="character-motion-mapping"
     onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>跨角色动作</summary>
+    <summary>借用动作</summary>
     {body}
   </details>;
 }
@@ -135,6 +136,7 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
   const firstSourceFrame = characterActionSourceFrameIndexForTimeMs(sourceWindow.range.startMs);
   const lastSourceFrame = characterActionSourceFrameIndexForTimeMs(sourceWindow.range.endMs);
   const [pivotReviewed, setPivotReviewed] = useState(false);
+  const [overlapPolicy, setOverlapPolicy] = useState<'prefer-existing' | 'prefer-new' | 'mix'>('prefer-existing');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<{
@@ -203,7 +205,7 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
     try {
       const mapped = planMappedCharacterMotion(snapshot.project, shot.id, layer.id, timeMs, {
         sourceCharacterId: source.character.id, sourceActionId: source.action.id, rules, boneRules,
-        sourceOccurrence: source.occurrence, placementScope,
+        sourceOccurrence: source.occurrence, placementScope, overlapPolicy,
         ...(sourceFrames ? { sourceRange: { startMs: frameTimeMs(sourceFrames.first), endMs: frameTimeMs(sourceFrames.last) } } : {}),
       });
       activeDraft.current = true;
@@ -231,7 +233,7 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
       selectionStore.getSelectedLayerId() !== layer.id ||
       resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== timeMs
     ) return;
-    editorProjectStore.updateProject(preview.plan.project, '应用跨角色动作');
+    editorProjectStore.updateProject(preview.plan.project, '借用角色动作');
     cancel();
   }
 
@@ -304,11 +306,35 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
             {characterBoneDisplayName(bone, index)}
           </option>)}
         </select></label>
-        {rule.targetBoneId ? <label><input type="checkbox" disabled={layer.locked} checked={rule.mirror}
-          onChange={event => editBoneRule({ ...rule, mirror: event.target.checked })} />镜像方向</label> : null}
+        {rule.targetBoneId && <details>
+          <summary>属性</summary>
+          <label><input type="checkbox" disabled={layer.locked} checked={rule.mirror}
+            onChange={event => editBoneRule({ ...rule, mirror: event.target.checked })} />镜像方向</label>
+          {source.action.boneTracks?.filter(track => track.boneId === rule.sourceBoneId).map(({ property }) =>
+            <label key={property}><input type="checkbox" disabled={layer.locked} checked={rule.properties.includes(property)}
+              onChange={event => editBoneRule({ ...rule, properties: event.target.checked ? [...rule.properties, property]
+                : rule.properties.filter(item => item !== property) })} />{MOTION_PROPERTY_LABELS[property]}</label>)}
+        </details>}
       </div>)}
     </details> : null}
+    {shot.timelineEvents.some(event => event.type === 'character-action' && event.layerId === layer.id && event.endMs > timeMs) &&
+      <label>同属性重叠<select disabled={layer.locked} value={overlapPolicy}
+        onChange={event => { cancel(); setError(''); setOverlapPolicy(event.target.value as typeof overlapPolicy); }}>
+        <option value="prefer-existing">原动作优先</option><option value="prefer-new">借入优先</option>
+        <option value="mix">按原权重混合</option>
+      </select></label>}
     {preview ? <>
+      {preview.plan.overlaps.length > 0 && <details open>
+        <summary>重叠 {preview.plan.overlaps.length} 处</summary>
+        {preview.plan.overlaps.map(row => {
+          const index = target.bones?.findIndex(bone => bone.id === row.targetId) ?? -1;
+          const label = row.kind === 'character-bone' && index >= 0 ? characterBoneDisplayName(target.bones![index]!, index)
+            : target.parts.find(part => part.partId === row.targetId)?.displayName;
+          return <div key={[row.eventId, row.kind, row.targetId, row.property].join(':')}>
+            {label} · {MOTION_PROPERTY_LABELS[row.property]} · {row.startMs}–{row.endMs} ms · {row.name}
+          </div>;
+        })}
+      </details>}
       {preview.plan.sourcePivotRecalibrations.length > 0 && <div className="animation-curve-fields">
         <p>源动作的手调支点未自动迁移，请按目标角色校准后再采纳。</p>
         {preview.plan.sourcePivotRecalibrations.map(row => <div key={row.sourcePartId}>
