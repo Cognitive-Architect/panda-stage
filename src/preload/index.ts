@@ -4,6 +4,16 @@ import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { windowCalls, windowEvents, type WindowPort } from '../shared/ipc/window-port';
 import { serveAnimatedImage } from './animated-image';
 
+// A packaged desktop can parse its local page while Main is still loading.
+// The page cannot release this latch; the owning Main window signals when
+// trusted IPC handlers and the native close guard have both been installed.
+let waiting = process.argv.includes('--panda-wait-for-editor-services')
+  ? new Promise<void>(resolve => ipcRenderer.once(IPC_CHANNELS.EDITOR_SERVICES_READY, () => {
+    waiting = undefined;
+    resolve();
+  }))
+  : undefined;
+
 // Each closure owns one channel. No renderer argument selects an IPC primitive
 // or a destination. Main checks the sender and full contract before acting.
 function envelope(raw: unknown) {
@@ -23,16 +33,35 @@ function listen(channel: typeof windowEvents[number]) {
 }
 
 const port: WindowPort = {
+  modulesLoaded: () => {
+    if (waiting) ipcRenderer.send(IPC_CHANNELS.EDITOR_MODULES_LOADED);
+  },
   calls: Object.fromEntries(windowCalls.map(channel => [
-    channel, async (payload: unknown) => ipcRenderer.invoke(channel, envelope(payload)),
+    channel, async (payload: unknown) => {
+      const request = envelope(payload);
+      if (waiting) await waiting;
+      return ipcRenderer.invoke(channel, request);
+    },
   ])) as WindowPort['calls'],
   listen: Object.fromEntries(windowEvents.map(channel => [channel, listen(channel)])) as WindowPort['listen'],
-  status: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS),
-  projectChanged: () => { ipcRenderer.send(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED); },
-  respond: payload => { ipcRenderer.send(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, envelope(payload)); },
-  respondSync: payload => { ipcRenderer.send(IPC_CHANNELS.NATIVE_CLOSE_SYNC_RESPONSE, envelope(payload)); },
+  status: async () => {
+    if (waiting) await waiting;
+    return ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_AUTOMATION_STATUS);
+  },
+  projectChanged: () => {
+    const signal = () => ipcRenderer.send(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED);
+    if (waiting) void waiting.then(signal);
+    else signal();
+  },
+  respond: payload => {
+    if (!waiting) ipcRenderer.send(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, envelope(payload));
+  },
+  respondSync: payload => {
+    if (!waiting) ipcRenderer.send(IPC_CHANNELS.NATIVE_CLOSE_SYNC_RESPONSE, envelope(payload));
+  },
   importDropped: async (raw, files) => {
     const request = envelope(raw);
+    if (waiting) await waiting;
     if ('candidates' in request || !Array.isArray(files) || !files.length || files.length > 100) {
       throw new TypeError('Invalid dropped files.');
     }

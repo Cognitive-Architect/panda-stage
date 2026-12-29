@@ -11,6 +11,10 @@ if (app.isPackaged && process.argv[1] === '--panda-stage-cli') {
     console.error('Could not write the Panda Stage CLI result:', error.message);
     app.exit(1);
   });
+} else if (app.isPackaged && process.platform === 'win32' && !process.env.VITE_DEV_SERVER_URL &&
+           process.env.PANDA_STAGE_GATE_A !== '1' && process.env.PANDA_STAGE_ISSUE762_PROFILE !== '1') {
+  const { launchEditor } = require('../dist-electron/main/start-editor.js');
+  launchEditor(() => require('../dist-electron/main/bundle.js'));
 } else if (app.isPackaged || process.env.PANDA_STAGE_MAIN_BUNDLE === '1') {
   require('../dist-electron/main/bundle.js');
 } else {

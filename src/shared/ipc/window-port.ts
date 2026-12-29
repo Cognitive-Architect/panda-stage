@@ -133,6 +133,7 @@ export const windowEvents = [
 ] as const;
 
 export interface WindowPort {
+  readonly modulesLoaded: () => void;
   readonly calls: { readonly [K in typeof windowCalls[number]]: (payload: unknown) => Promise<unknown> };
   readonly listen: { readonly [K in typeof windowEvents[number]]: (receive: (raw: unknown) => void) => () => void };
   readonly status: () => Promise<unknown>;

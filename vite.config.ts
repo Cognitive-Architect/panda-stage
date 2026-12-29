@@ -10,6 +10,9 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       input: {
+        // Keep the first dependency separate. Inlining it into main would
+        // notify Electron only after the large shared contracts had run.
+        startEditor: path.resolve(__dirname, 'src/renderer/start-main.ts'),
         bridge: path.resolve(__dirname, 'bridge.html'),
         main: path.resolve(__dirname, 'index.html'),
         hidden: path.resolve(__dirname, 'hidden.html'),

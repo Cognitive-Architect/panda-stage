@@ -15,7 +15,6 @@ import {
   nativeImage,
   Menu,
   powerMonitor,
-  protocol,
   session,
   safeStorage,
   shell,
@@ -49,6 +48,7 @@ import { FFmpegAdapter } from './services/FFmpegAdapter';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
+import { registerAssetScheme, type StartingEditor } from './windows/start-editor';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { resolveMediaToolPaths } from './services/production-resources';
@@ -274,7 +274,17 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 }
 
+let startingEditor: StartingEditor | undefined;
+export function useStartingEditor(start: StartingEditor): void {
+  startingEditor = start;
+}
+
 async function createApplicationWindows(): Promise<void> {
+  if (startingEditor) {
+    const start = startingEditor;
+    startingEditor = undefined;
+    return start(bindEditorWindow);
+  }
   await createMainWindow({
     onCreated: bindEditorWindow,
     show: process.env.PANDA_STAGE_ISSUE762_PROFILE !== '1',
@@ -283,9 +293,9 @@ async function createApplicationWindows(): Promise<void> {
   });
 }
 
-function bindEditorWindow(window: BrowserWindow): void {
+function bindEditorWindow(window: BrowserWindow, painted = false): void {
   mainWindow = window;
-  window.once('ready-to-show', () => {
+  const warm = () => {
     if (mainWindow !== window || quitting) return;
     arsenalForeground.activity();
     arsenalForeground.warmOnIdle(() => {
@@ -294,10 +304,13 @@ function bindEditorWindow(window: BrowserWindow): void {
         // A probe or failed warmup leaves on-demand rendering available.
       });
     });
-  });
+  };
   flaSnapshotWindowManager.setEditorOpen(true);
   bindArsenalForegroundWindowActivity(window.webContents, () => mainWindow === window,
     arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
+  // Binding clears the previous editor's warmup. Queue the current one afterwards.
+  if (painted) warm();
+  else window.once('ready-to-show', warm);
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
@@ -1557,9 +1570,8 @@ async function initialize(): Promise<void> {
   });
 }
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'panda-asset',
-  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
-}]);
+// The installed Windows launcher registers this before app.ready.
+if (!app.isReady()) registerAssetScheme();
 
 void app
   .whenReady()
