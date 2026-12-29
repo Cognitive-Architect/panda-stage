@@ -6,6 +6,7 @@ import { recordPartSourceEvidence } from '../../../domain/services/PartSourceEvi
 import type { ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { LocalResourceLibraryDialog } from './LocalResourceLibraryDialog';
 import { GenesisCompletionPanel } from './GenesisCompletionPanel';
+import { ShotSoundMixer } from './ShotSoundMixer';
 import { RecordingFinder } from './RecordingFinder';
 import { GenesisVisualControls } from '../properties/GenesisVisualControls';
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../../../domain';
@@ -1930,7 +1931,7 @@ export function AssetLibrary({
         snapshot={snapshot}
       />
       ) : null}
-      {snapshot && view === 'browser' && !flaReviewOpen && <><GenesisVisualControls key={snapshot.projectRoot} /><RecordingFinder key={snapshot.projectRoot+':recordings'}/><GenesisCompletionPanel key={snapshot.projectRoot + ':completion'} /></>}
+      {snapshot && view === 'browser' && !flaReviewOpen && <><GenesisVisualControls key={snapshot.projectRoot} /><RecordingFinder key={snapshot.projectRoot+':recordings'}/><ShotSoundMixer snapshot={snapshot}/><GenesisCompletionPanel key={snapshot.projectRoot + ':completion'} /></>}
       {flaReviewOpen && flaInspection ? (
         <FlaCompatibilityReviewSession
           inspection={flaInspection}

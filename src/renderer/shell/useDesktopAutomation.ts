@@ -145,7 +145,8 @@ export function useDesktopAutomation(state: EditorState): void {
             })()
           : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'artwork-return-impact'
           ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, latest.current.previewDraft), window.pandaStage.assets)
-          : !expired && (request.command.name === 'audio.search' || request.command.name === 'audio.event.preview' || request.command.name === 'audio.event.apply')
+          : !expired && (request.command.name === 'audio.mix.preview' || request.command.name === 'audio.mix.apply' ||
+            request.command.name === 'audio.marker.remove' || request.command.name === 'audio.search' || request.command.name === 'audio.event.preview' || request.command.name === 'audio.event.apply')
           ? executeRecordingCommand(request,request.command,latest.current.previewDraft,canCommit)
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)

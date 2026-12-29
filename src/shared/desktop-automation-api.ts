@@ -66,6 +66,7 @@ import { LayerEffectStackSchema } from '../domain/models/layerEffectStack';
 import { LayerEffectStackEditSchema } from '../domain/services/LayerEffectStackService';
 import { ParticleEmitterSchema } from '../domain/models/particleEmitter';
 import { EditorialCueRetimeBatchSchema } from '../domain/models/editorialCueRetimeBatch';
+import { ShotSoundMixSchema } from '../domain/models/shotSoundMix';
 import { EventSoundSchema, SoundSourceSchema } from '../domain/models/eventSound';
 import { EffectDriverSchema, EffectRetimeAudioPolicySchema, FootContactEditSchema } from '../domain/models/effectCue';
 import { CompositionCropSchema } from '../domain/models/composition';
@@ -1490,6 +1491,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('fla.sound.import'), ...Scene, expectedRevision: TimeMsSchema,
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
   audioPlaceStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
+  z.strictObject({ name: z.literal('audio.mix.preview'), ...GuardedScene, input:ShotSoundMixSchema }),
+  z.strictObject({ name: z.literal('audio.mix.apply'), ...GuardedScene, input:ShotSoundMixSchema }),
+  z.strictObject({ name: z.literal('audio.marker.remove'), ...GuardedScene, markerId:z.uuid() }),
   z.strictObject({ name: z.literal('audio.search'), ...GuardedScene, purpose:z.string().trim().max(260).optional(),
     trait:z.enum(['any','impact','sustained','bright','low']).default('any'),
     assetIds:z.array(z.uuid()).optional(), reference:SoundSourceSchema.optional() }),

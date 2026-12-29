@@ -80,12 +80,17 @@ export function effectDriverTime(shot: Shot, driver: EffectDriver): number | und
 
 export function normalizeEffectCues(shot: Shot): Shot {
   if (!shot.effectCues?.length) return shot;
+  const original=shot.effectCues;
   const layers = new Set(shot.layers.map(row => row.id));
   const events = new Set(shot.timelineEvents.map(row => row.id));
   const clips = new Set(shot.audioClips.map(row => row.id));
   const dialogues = new Set(shot.dialogues.map(row => row.id));
+  const missing = new Map<string, EffectCue>();
   const cues = shot.effectCues.flatMap(cue => {
-    if (effectDriverTime(shot, cue.driver) === undefined) return [];
+    if (effectDriverTime(shot, cue.driver) === undefined) {
+      for (const id of cue.audioClipIds) missing.set(id,cue);
+      return [];
+    }
     const layerIds = cue.layerIds.filter(id => layers.has(id));
     const eventIds = cue.eventIds.filter(id => events.has(id));
     const audioClipIds = cue.audioClipIds.filter(id => clips.has(id));
@@ -98,8 +103,18 @@ export function normalizeEffectCues(shot: Shot): Shot {
     if (layerIds.length === cue.layerIds.length && eventIds.length === cue.eventIds.length && audioClipIds.length === cue.audioClipIds.length && lockedAudioClipIds?.length === cue.lockedAudioClipIds?.length && audioSyncOffsets?.length === cue.audioSyncOffsets?.length && dialogueIds?.length === cue.dialogueIds?.length && parentKeys?.length === cue.parentKeys?.length && cameraKeyTimes?.length === cue.cameraKeyTimes?.length) return [cue];
     return [{ ...cue, layerIds, eventIds, audioClipIds, ...(lockedAudioClipIds?.length ? { lockedAudioClipIds } : { lockedAudioClipIds: undefined }), ...(audioSyncOffsets?.length ? { audioSyncOffsets } : { audioSyncOffsets: undefined }), ...(dialogueIds?.length ? { dialogueIds } : { dialogueIds: undefined }), ...(parentKeys?.length ? { parentKeys } : { parentKeys: undefined }), cameraKeyTimes: cameraKeyTimes?.length ? cameraKeyTimes : undefined }];
   });
+  // A deleted trigger leaves the authored sound at its last position. Keep
+  // the old identity only as a reminder, never look up a trigger by name.
+  if (missing.size) shot = { ...shot, audioClips: shot.audioClips.map(clip => {
+    const prior=missing.get(clip.id);
+    if (!prior || clip.role==='dialogue' || cues.some(cue=>cue.audioClipIds.includes(clip.id))) return clip;
+    const impact=clip.startMs+(clip.syncPointSourceMs??clip.offsetMs)-clip.offsetMs;
+    return { ...clip,missingSoundEvent:{driverId:prior.driver.id,lastDriverMs:prior.lastDriverMs,
+      fixed:prior.lockedAudioClipIds?.includes(clip.id)??false,
+      offsetMs:prior.audioSyncOffsets?.find(row=>row.clipId===clip.id)?.offsetMs??impact-prior.lastDriverMs} };
+  }) };
   if (!cues.length) { const rest = { ...shot }; delete rest.effectCues; return rest; }
-  return cues.length === shot.effectCues.length && cues.every((cue, i) => cue === shot.effectCues?.[i])
+  return cues.length === original.length && cues.every((cue, i) => cue === original[i])
     ? shot : { ...shot, effectCues: cues };
 }
 

@@ -216,7 +216,13 @@ export function bindEffectCue(project: Project, shotId: string, input: Omit<Effe
     throw new Error('目标不在当前镜头、已有归属，或会形成循环关联。');
   }
   const cue: EffectCue = { ...input, id: crypto.randomUUID(), lastDriverMs: start };
-  return { cue, project: update(project, { ...shot, effectCues: [...cues, cue] }) };
+  const audioClips=shot.audioClips.map(clip=>{
+    if (!clip.missingSoundEvent || !cue.audioClipIds.includes(clip.id)) return clip;
+    const connected={...clip};
+    delete connected.missingSoundEvent;
+    return connected;
+  });
+  return { cue, project: update(project, { ...shot, audioClips, effectCues: [...cues, cue] }) };
 }
 
 /** Entry for explicit author-selected native keys; generated effects still own their existing planners. */
