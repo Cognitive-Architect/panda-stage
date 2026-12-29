@@ -1,4 +1,5 @@
 import { EditorialOccurrenceSchema } from './editorialSequence';
+import { DisclosureSchema, StoryFunctionSchema, StoryKnowledgeStateSchema } from './editorialReveal';
 import { z } from 'zod';
 
 const key = z.string().trim().min(1).max(120);
@@ -28,11 +29,16 @@ const claim = z.strictObject({
   .refine(row => !row.story || row.kind !== 'testimony' || !!row.story.speakerId,
     'A time-linked testimony needs an explicit speaker identity.');
 const beat = z.number().int().nonnegative().max(86_400_000);
+const knowledge = z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key,
+  state: StoryKnowledgeStateSchema.optional(), inference: z.literal(true).optional(),
+})).max(16);
 const clue = z.strictObject({
   key, text: note, claimKeys: z.array(key).min(1).max(12),
   occurred: ordinal, sourceReveal: ordinal, adaptationRevealMs: beat,
-  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  dependsOn: z.array(key).max(15).refine(unique).optional(),
+  knowledge,
   cues: z.array(z.strictObject({ channel: MuseChannelSchema, atMs: beat, reference: note,
+    storyFunction: StoryFunctionSchema.optional(), disclosure: DisclosureSchema.optional(),
     disposition: z.enum(['check', 'intentional-early']) })).max(24),
 }).refine(row => row.occurred <= row.sourceReveal, 'Source reveal precedes the event.');
 export const MuseAdaptationModeSchema = z.enum(['faithful', 'compressed', 'free']);
@@ -62,6 +68,8 @@ export const MuseRecordedAdaptationSchema = z.strictObject({
   if (row.claims.some(item => !item.sourceKeys.every(id => sourceIds.has(id)))) invalid('Claim references a missing excerpt.');
   if (row.clues.some(item => !item.claimKeys.every(id => claimIds.has(id)) || item.sourceReveal > row.readThrough.end))
     invalid('Clue references missing or unread source evidence.');
+  if (row.clues.some(item => item.dependsOn?.some(id => id === item.key || !clueIds.has(id))))
+    invalid('Clue dependencies must reference another recorded clue.');
   if (!unique(row.links.filter(item => !item.actionOutcome).map(item => item.block + '/' + (item.dialogueOrdinal ?? '') + '/' + item.action)))
     invalid('Duplicate adaptation links.');
   if (row.links.some(item => item.actionOutcome && item.dialogueOrdinal !== undefined) ||
@@ -111,7 +119,7 @@ export const MuseCausalBindingReceiptSchema = z.strictObject({
   request: MuseCausalBindingRequestSchema, proof: z.hash('sha256'),
   channel: MuseChannelSchema, atMs: beat,
   sourceKeys: z.array(key).max(24), sourceOccurred: ordinal, sourceReveal: ordinal,
-  knowledge: z.array(z.strictObject({ actor: key, atMs: beat, opportunity: key })).max(16),
+  knowledge,
   disposition: z.enum(['check','intentional-early']),
   pictureAsset: z.strictObject({ assetId: z.uuid(), sha256: z.hash('sha256') }).optional(),
 });

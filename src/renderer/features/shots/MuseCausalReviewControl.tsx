@@ -13,6 +13,7 @@ import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
+import { MuseCausalTrace } from './MuseCausalTrace';
 import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite, sameMuseSnapshot, getPendingMuseWrite, subscribePendingMuseWrites, reconcileMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
@@ -390,6 +391,8 @@ function Review({ snapshot, source, disabled }: {
         })}
       </fieldset>}
       {preview && <>
+        <MuseCausalTrace project={project} sequenceId={sequenceId} adaptation={adaptation}
+          trace={preview.report.trace} current={isCurrent} fail={setError} />
         <p>未定位 {preview.report.unresolved.length} 条线索提示；迁移、缩短需另行指定目标与确认，保留原版。</p>
         {preview.report.protectedOccurrences.map(row => <div key={row.occurrenceId}>
           {occurrenceName(row.occurrenceId)} · {row.finalized ? '保留定稿' : '未记录定稿'} · {row.baselineState === 'keep-manual' ? '保留手修' :

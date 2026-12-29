@@ -16,9 +16,16 @@ export const RevealPointSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('sequence-subtitle'), cueId: IdSchema }),
 ]);
 export const EditorialCharacterKnowledgeStateSchema = z.enum(['saw', 'heard', 'misread', 'pretends', 'unaware']);
+// Character rehearsal recipes have a narrower vocabulary. A witness seeing
+// a prop does not imply recognition, let alone knowing its origin.
+export const StoryKnowledgeStateSchema = EditorialCharacterKnowledgeStateSchema.or(z.enum([
+  'no-contact', 'opportunity', 'noticed', 'recognized', 'suspects', 'confirmed', 'concealed',
+]));
+export const StoryFunctionSchema = z.enum(['information', 'first-sight', 'handover', 'action', 'setup', 'misdirection', 'reversal']);
+export const DisclosureSchema = z.enum(['hint', 'strong-inference', 'explicit']);
 const Knowledge = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character'), characterId: IdSchema,
-    state: EditorialCharacterKnowledgeStateSchema,
+    state: StoryKnowledgeStateSchema, inference: z.literal(true).optional(),
     at: RevealPointSchema, note: Note.optional() }),
   z.strictObject({ kind: z.literal('narrator'), at: RevealPointSchema, note: Note.optional() }),
 ]);
@@ -26,12 +33,16 @@ export const EditorialRevealSchema = z.strictObject({
   id: IdSchema, name: NameSchema, happens: RevealPointSchema,
   sourceClue: z.strictObject({ sourceId: IdSchema, clueKey: z.string().trim().min(1).max(120) }).optional(),
   audienceTargetMs: Time,
+  directorNote: Note.optional(), audienceFeedback: Note.optional(),
   knowledge: z.array(Knowledge).max(48),
   evidence: z.array(z.strictObject({ id: IdSchema, at: RevealPointSchema, note: Note, channel: z.enum(['picture', 'sound']).optional(),
+    storyFunction: StoryFunctionSchema.optional(), disclosure: DisclosureSchema.optional(),
     disposition: z.enum(['review', 'intentional-early']) })).max(48)
     .refine(rows => new Set(rows.map(row => row.id)).size === rows.length && rows.every(row => !row.channel ||
       (row.channel === 'picture' ? row.at.kind === 'frame' || row.at.kind === 'driver' : row.at.kind === 'audio' || row.at.kind === 'mix-audio'))),
-  reactions: z.array(z.strictObject({ id: IdSchema, at: RevealPointSchema, note: Note, characterId: IdSchema.optional() })).max(48)
+  reactions: z.array(z.strictObject({ id: IdSchema, at: RevealPointSchema, note: Note, characterId: IdSchema.optional(),
+    storyFunction: StoryFunctionSchema.optional(), disclosure: DisclosureSchema.optional(),
+    disposition: z.enum(['review', 'intentional-early']).optional() })).max(48)
     .refine(rows => new Set(rows.map(row => row.id)).size === rows.length),
 });
 export type EditorialReveal = z.infer<typeof EditorialRevealSchema>;

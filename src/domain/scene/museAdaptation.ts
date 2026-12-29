@@ -6,6 +6,7 @@ import { isNarratorDialogue } from '../models/dialogue';
 import { planGenesisVisual } from "../services/GenesisVisualService";
 import type { MusePropRevisionReview, MuseCausalReview } from '../models/museAdaptation';
 import { reconstructPropRevisionBasis, propRevisionDigest } from './musePropRevisionChain';
+import { traceMuseCausalChange } from './museCausalTrace';
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
 import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
@@ -460,6 +461,7 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
       ? [] : [{ clueKey: clue.key, cueIndex: index, channel: cue.channel }]));
   return { sourceId: source.id, sourceVersion: adaptation.version, operation: request.operation,
     applied: false, basis: 'author-selected-native-locators', rows, unresolved, protectedOccurrences,
+    trace: traceMuseCausalChange(project, source, request, rows),
     options: [
       { kind: 'migrate', status: 'requires-target-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
       { kind: 'shorten', status: 'requires-range-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
