@@ -1507,6 +1507,9 @@ it('orders only verified approved experience by explicit repetition intent and n
     expect((stable.recommendations as { adjustmentCost: { observed: object } }[])[0]!.adjustmentCost.observed).not.toHaveProperty('modifiedBorrow');
     const target = { ...fresh.selection, endMs: 350 };
     const estimated = await query('stable', { recommendationTarget: target });
+    const economical = await query('least-adjustment', { recommendationTarget: target, limit: 1 });
+    expect(economical).toMatchObject({ recommendations: [{ resourceRecordId: 'fresh',
+      adjustmentCost: { estimate: { status: 'estimated', stepCount: 3 } } }] });
     const rows = estimated.recommendations as { resourceRecordId: string; adjustmentCost: unknown }[];
     expect(rows.find(row => row.resourceRecordId === 'fresh')).toMatchObject({ adjustmentCost: { elapsed: 'unknown',
       estimate: { status: 'estimated', stepCount: 3, steps: [{ kind: 'review-conditions' },

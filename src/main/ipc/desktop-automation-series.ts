@@ -3158,8 +3158,12 @@ export function createDesktopAutomationSeries(options: {
       return estimateA.status === 'estimated' && estimateB.status === 'estimated'
         ? estimateA.stepCount - estimateB.stepCount : Number(estimateB.status === 'estimated') - Number(estimateA.status === 'estimated');
     };
-    rankedRecommendations.sort((a,b) => (intent === 'stable' ? stableOrder(a,b) || scopeOrder(a,b) :
-      intent === 'explore' ? exploreOrder(a,b) || scopeOrder(a,b) : scopeOrder(a,b) || stableOrder(a,b)) || adjustmentOrder(a,b) || sourceOrder(a,b));
+    rankedRecommendations.sort((a, b) => {
+      if (intent === 'least-adjustment') return adjustmentOrder(a, b) || scopeOrder(a, b) || stableOrder(a, b) || sourceOrder(a, b);
+      const preference = intent === 'stable' ? stableOrder(a, b) || scopeOrder(a, b) :
+        intent === 'explore' ? exploreOrder(a, b) || scopeOrder(a, b) : scopeOrder(a, b) || stableOrder(a, b);
+      return preference || adjustmentOrder(a, b) || sourceOrder(a, b);
+    });
     // The same reviewed range can be approved in several scopes. Keep only
     // one recommendation for that range (the closest approved scope wins).
     const ranked = new Map<string, typeof rankedRecommendations[number]>();

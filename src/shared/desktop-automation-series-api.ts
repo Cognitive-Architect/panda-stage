@@ -347,7 +347,7 @@ const inspectMethodEvidence = z.strictObject({ ...methodEvidenceContext, action:
 const previewMethodEvidence = z.strictObject({ ...methodEvidencePick, action: z.literal('preview-method-evidence') });
 const confirmMethodEvidence = z.strictObject({ ...methodEvidencePick, action: z.literal('confirm-method-evidence'),
   expectedToken: reviewHash, director: label });
-export const SeriesRecommendationIntentSchema = z.enum(['balanced', 'stable', 'explore', 'intentional-echo']);
+export const SeriesRecommendationIntentSchema = z.enum(['balanced', 'stable', 'explore', 'least-adjustment', 'intentional-echo']);
 export type SeriesRecommendationIntent = z.infer<typeof SeriesRecommendationIntentSchema>;
 export const SeriesRecommendationEchoSchema = z.strictObject({ resourceRecordId: id, version: reviewHash });
 export type SeriesRecommendationEcho = z.infer<typeof SeriesRecommendationEchoSchema>;

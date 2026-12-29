@@ -975,6 +975,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           onChange={event => { const mode = event.target.value; if (mode === 'intentional-echo') return;
             setEchoSelection(undefined); setRecommendationMode(mode as typeof recommendationMode); }}>
           <option value="balanced">平衡</option><option value="stable">稳定复用</option><option value="explore">探索</option>
+          <option value="least-adjustment">少改动</option>
           {echo && <option value="intentional-echo">刻意呼应已选片段</option>}
         </select></label>
         {echo && <Button variant="secondary" onClick={() => setEchoSelection(undefined)}>解除指定呼应</Button>}

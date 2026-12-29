@@ -579,6 +579,8 @@ it('changes recommendation intent through the existing query and keeps an unavai
     expect(mode.value).toBe('balanced');
     await act(async () => { mode.value = 'stable'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'stable' }));
+    await act(async () => { mode.value = 'least-adjustment'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(calls.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({ action: 'query', recommendationIntent: 'least-adjustment' }));
     expect(host.textContent).toContain('第一集 · 门口 · 演员 · 招牌动作 · 100–300 ms');
     expect(host.textContent).toContain('已核对动作使用 2 次');
     expect(host.textContent).not.toContain('制作成本未测');
