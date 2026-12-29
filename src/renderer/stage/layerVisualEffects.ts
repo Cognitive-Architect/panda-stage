@@ -2,6 +2,7 @@ import type Konva from 'konva';
 import type { EvaluatedLayerEffect, LayerEffectSettings } from '../../domain/models/layerEffectStack';
 import { createSeededRng } from '../../domain/geometry/radialBurst';
 import { defaultLayerVisualEffects, type LayerVisualEffects } from '../../domain/models/layerVisualEffects';
+import { applyOutlineAlpha } from './outlineAlpha';
 
 type Rect = { x: number; y: number; width: number; height: number };
 export type TemporalEffectUnderlay = { canvas: HTMLCanvasElement; rect: Rect;
@@ -30,33 +31,6 @@ function localCanvas(width: number, height: number): CanvasRenderingContext2D {
   const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('无法预览图层效果。');
   return context;
-}
-
-function alphaDilation(data: ImageData, radius: number): Uint8ClampedArray {
-  const { width, height } = data;
-  const horizontal = new Uint8ClampedArray(width * height);
-  const vertical = new Uint8ClampedArray(width * height);
-  const deque = new Int32Array(Math.max(width, height));
-  function spread(length: number, read: (index: number) => number, write: (index: number, value: number) => void): void {
-    let front = 0;
-    let back = 0;
-    let next = 0;
-    for (let index = 0; index < length; index += 1) {
-      while (front < back && deque[front]! < index - radius) front += 1;
-      while (next <= Math.min(length - 1, index + radius)) {
-        while (front < back && read(deque[back - 1]!) <= read(next)) back -= 1;
-        deque[back++] = next++;
-      }
-      write(index, read(deque[front]!));
-    }
-  }
-  for (let y = 0; y < height; y += 1) {
-    spread(width, (x) => data.data[(y * width + x) * 4 + 3]!, (x, alpha) => { horizontal[y * width + x] = alpha; });
-  }
-  for (let x = 0; x < width; x += 1) {
-    spread(height, (y) => horizontal[y * width + x]!, (y, alpha) => { vertical[y * width + x] = alpha; });
-  }
-  return vertical;
 }
 
 function tint(context: CanvasRenderingContext2D, color: string): void {
@@ -92,13 +66,7 @@ function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, boun
   if (effects.outline.radius > 0) {
     const outline = localCanvas(width, height);
     const alpha = subject.getImageData(0, 0, width, height);
-    const dilated = alphaDilation(alpha, effects.outline.radius);
-    for (let index = 0; index < dilated.length; index += 1) {
-      const offset = index * 4 + 3;
-      const original = alpha.data[offset]!;
-      // Covered by the subject again below. Normalize by the uncovered fraction.
-      alpha.data[offset] = original < 255 ? 255 * Math.max(0, dilated[index]! - original) / (255 - original) : 0;
-    }
+    applyOutlineAlpha(alpha, effects.outline.radius);
     outline.putImageData(alpha, 0, 0);
     tint(outline, effects.outline.color);
     composition.drawImage(outline.canvas, 0, 0);

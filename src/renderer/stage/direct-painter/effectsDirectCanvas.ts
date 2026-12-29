@@ -1,6 +1,7 @@
 import type { LayerVisualEffects } from '../../../domain/models/layerVisualEffects';
 import type { VisualLocalRect } from '../../../domain';
 import type { PinWarpScratchCanvasFactory } from '../pinWarpCanvas';
+import { applyOutlineAlpha } from '../outlineAlpha';
 
 export type DirectCanvasSurface = HTMLCanvasElement | OffscreenCanvas;
 export type DirectCanvas2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -55,49 +56,6 @@ export function hasSpatialVisualEffects(effects?: LayerVisualEffects): boolean {
     Boolean(effects.silhouette) ||
     effects.feather > 0
   );
-}
-
-/** O(W*H) separable monotonic-deque max filter matching layerVisualEffects.ts exactly. */
-function alphaDilation(data: ImageData, radius: number): Uint8ClampedArray {
-  const { width, height } = data;
-  const horizontal = new Uint8ClampedArray(width * height);
-  const vertical = new Uint8ClampedArray(width * height);
-  const deque = new Int32Array(Math.max(width, height));
-  const pixels = data.data;
-
-  for (let y = 0; y < height; y++) {
-    let front = 0;
-    let back = 0;
-    let next = 0;
-    const rowBase = y * width;
-    for (let x = 0; x < width; x++) {
-      while (front < back && deque[front]! < x - radius) front++;
-      const limit = Math.min(width - 1, x + radius);
-      while (next <= limit) {
-        const nextVal = pixels[(rowBase + next) * 4 + 3]!;
-        while (front < back && pixels[(rowBase + deque[back - 1]!) * 4 + 3]! <= nextVal) back--;
-        deque[back++] = next++;
-      }
-      horizontal[rowBase + x] = pixels[(rowBase + deque[front]!) * 4 + 3]!;
-    }
-  }
-
-  for (let x = 0; x < width; x++) {
-    let front = 0;
-    let back = 0;
-    let next = 0;
-    for (let y = 0; y < height; y++) {
-      while (front < back && deque[front]! < y - radius) front++;
-      const limit = Math.min(height - 1, y + radius);
-      while (next <= limit) {
-        const nextVal = horizontal[next * width + x]!;
-        while (front < back && horizontal[deque[back - 1]! * width + x]! <= nextVal) back--;
-        deque[back++] = next++;
-      }
-      vertical[y * width + x] = horizontal[deque[front]! * width + x]!;
-    }
-  }
-  return vertical;
 }
 
 function tintSurface(ctx: DirectCanvas2D, color: string, width: number, height: number): void {
@@ -246,12 +204,7 @@ export class DirectEffectsResourcePool {
     if (effects.outline.radius > 0) {
       const outline = this.borrowScratch(2, width, height);
       const alpha = subject.ctx.getImageData(0, 0, width, height);
-      const dilated = alphaDilation(alpha, effects.outline.radius);
-      for (let i = 0; i < dilated.length; i++) {
-        const off = i * 4 + 3;
-        const orig = alpha.data[off]!;
-        alpha.data[off] = orig < 255 ? (255 * Math.max(0, dilated[i]! - orig)) / (255 - orig) : 0;
-      }
+      applyOutlineAlpha(alpha, effects.outline.radius);
       outline.ctx.putImageData(alpha, 0, 0);
       tintSurface(outline.ctx, effects.outline.color, width, height);
       out.ctx.drawImage(outline.canvas, 0, 0);
