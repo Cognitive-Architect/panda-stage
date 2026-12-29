@@ -10,12 +10,11 @@ import type { PlannedPerformanceRow } from '../../../domain/scene/scriptPerforma
 import { CanvasStage } from '../../stage/CanvasStage';
 import { buildProductPreviewImagePlan } from '../../shell/productPreviewModel';
 import { useProductPreviewImages } from '../../shell/productPreviewImages';
-import type { GenesisScriptCompareResponse } from '../../../shared/genesis-script-api';
+import type { CameraView } from '../../../domain/camera-projection';
+import { TrialRegionInspector } from './TrialRegionInspector';
 
-type Receipt = Extract<GenesisScriptCompareResponse, { ok: true }>;
-
-function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera }: {
-  project: Project; shot: Shot; root: string; trial: NonNullable<Receipt['a']['trial']>; timeMs: number; actualCamera: boolean;
+function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera, frame, seek }: {
+  project: Project; shot: Shot; root: string; trial: { camera: CameraView }; timeMs: number; actualCamera: boolean; frame: number; seek(frame: number): void;
 }) {
   const evaluated = useMemo(() => evaluateExportShotAtTime(project, shot, timeMs), [project, shot, timeMs]);
   const camera = useMemo(() => prepareShotCamera(project, shot, 'static'), [project, shot]);
@@ -23,10 +22,13 @@ function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera }:
   const assets = useProductPreviewImages(root, project, imagePlan);
   const [failed, setFailed] = useState<number>();
   return <>
+    <TrialRegionInspector key={String(actualCamera)} project={project} shot={shot} root={root}
+      frame={frame} seek={seek} camera={actualCamera ? undefined : trial.camera}>
     {failed === timeMs || assets.status === 'error' || assets.status === 'degraded' ? <p role="alert">当前帧素材未完整显示</p>
       : assets.status !== 'ready' ? <p role="status">读取本次候选画面素材中</p>
         : <CanvasStage project={project} evaluatedShot={evaluated} camera={actualCamera ? camera(timeMs) : trial.camera} assetUrls={assets.urls}
           caption={null} onError={() => setFailed(timeMs)} onImageResourceFailure={() => setFailed(timeMs)} />}
+    </TrialRegionInspector>
     {evaluated.layers.map(layer => {
       const f = layer.animationFrame;
       if (!f) return null;
@@ -41,7 +43,7 @@ function GenesisTrialFrame({ project, shot, root, trial, timeMs, actualCamera }:
 }
 
 export type TrialLane = {
-  project: Project; shot: Shot; next?: Shot; trial: NonNullable<Receipt['a']['trial']>;
+  project: Project; shot: Shot; next?: Shot; trial: { camera: CameraView };
   performances: readonly PlannedPerformanceRow[];
 };
 type Hold = { hand: number; prop: number; first: number; last: number };
@@ -155,7 +157,7 @@ export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLan
         const current = cues.find(c => c.side === (index ? 'B' : 'A') && c.frame === frame);
         return <section key={label} aria-label={label}>
           <strong>{label}</strong>
-          {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={acrossCut ? 0 : timeMs} actualCamera={actualCamera} /> :
+          {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={acrossCut ? 0 : timeMs} actualCamera={actualCamera} frame={acrossCut ? 0 : frame} seek={acrossCut ? () => {} : seek} /> :
             <p>{acrossCut ? '无下镜' : '本段已结束'}</p>}
           {!acrossCut && current && <div>{current.labels.join(' · ')} {current.names.join('、')} {current.issues.join('、')}</div>}
           {!acrossCut && <HoldInspector lane={lane} frame={frame} label={label} seek={seek} />}
