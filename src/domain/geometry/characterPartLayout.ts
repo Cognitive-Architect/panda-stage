@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { Project } from '../models/project';
 import {
   DEFAULT_CHARACTER_PART_STATIC_ADJUSTMENT,
   CharacterPartImageMappingSchema,
@@ -124,6 +125,19 @@ function resolveSourceBoundsRect(
     };
   }
   return CharacterPartSourceBoundsSchema.parse(sourceBoundsOrImageMapping);
+}
+
+/** Isolated FLA parts can each occupy an entire transparent stage. Only use
+ * the recorded ink bounds for the same pixels inside the active crop. */
+export function measuredPartSourceBounds(project: Pick<Project, 'animations' | 'assets'>, part: CharacterPart) {
+  const raster = characterPartSourceBounds(part, project.animations, project.assets);
+  const evidence = part.source.kind === 'source-instance' ? part.source.semanticBounds : undefined;
+  if (!raster || !evidence) return raster;
+  const visual = resolveCharacterPartVisualSource(part);
+  const image = visual.kind === 'image' ? project.assets.find(row => row.id === visual.assetId) : undefined;
+  return image?.sha256 === evidence.imageSha256 && evidence.x >= raster.x && evidence.y >= raster.y &&
+    evidence.x + evidence.width <= raster.x + raster.width && evidence.y + evidence.height <= raster.y + raster.height
+    ? evidence : raster;
 }
 
 /**
