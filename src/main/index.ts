@@ -959,7 +959,8 @@ async function initialize(): Promise<void> {
     new FFmpegThumbnailGenerator(mediaTools.ffmpegPath),
     nativeImage,
   );
-  const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
+  // Use the same manager bindEditorWindow shuts down. A second warm renderer
+  // here would keep the app alive after the editor's last visible window closed.
   const libraryShelf = createArsenalShelf(arsenalStorage.knowledgeDirectory, undefined,
     createVerifiedRelatedUse(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null),
     createVerifiedSavedProject(projectService, root => autosaveService?.getProjectSnapshot(root) ?? null), arsenalStorage.assertKnowledgeDirectory);
