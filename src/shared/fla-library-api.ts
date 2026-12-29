@@ -465,10 +465,22 @@ export const LibraryVideoEvidenceSchema = z.strictObject({
   sample: z.strictObject({ pixels: z.int().positive(), transparent: z.int().nonnegative(), translucent: z.int().nonnegative(),
     greenDominantOpaque: z.int().nonnegative() }).optional(),
 });
-export const LibraryVideoCueSchema = z.enum(['movement', 'shot-change']);
+export const LibraryVideoCueSchema = z.enum(['movement', 'shot-change', 'analysis']);
+const videoFraction = z.number().min(0).max(1);
+export const VideoMotionFrameSchema = z.strictObject({
+  startMs: z.number().nonnegative(), endMs: z.number().positive(),
+  changed: videoFraction.optional(), green: videoFraction.optional(), alpha: videoFraction.optional(),
+  cut: z.boolean().optional(),
+  // Screen-space shifts of the background, independent of camera interpretation.
+  background: z.strictObject({ x: z.number(), y: z.number(), scale: z.number().positive() }).optional(),
+  // Centroid of moving pixels and displacement left after background alignment.
+  subject: z.strictObject({ x: videoFraction, y: videoFraction, dx: z.number(), dy: z.number() }).optional(),
+});
+export type VideoMotionFrame = z.infer<typeof VideoMotionFrameSchema>;
 export const LibraryVideoCueResultSchema = z.strictObject({
   cue: LibraryVideoCueSchema,
   status: z.enum(['observed', 'no-observed-cue', 'unknown']),
+  frames: z.array(VideoMotionFrameSchema).max(1200).optional(),
   candidates: z.array(z.strictObject({ range: ReferenceMediaRangeSchema, changedFraction: z.number().min(0).max(1) })).max(12),
 });
 export const LibraryAudioComparisonSchema = z.strictObject({

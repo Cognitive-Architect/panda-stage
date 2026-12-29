@@ -966,7 +966,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
   flaInspection?: FlaInspectionLookup,
   video?: LibraryVideoReader, localPreview?: (source: string) => boolean, atlasAccess?: (source: string) => boolean,
   externalAnalysis?: (source: string) => boolean): Promise<DesktopAutomationResult> {
-  if (command.candidates.some(item => item.videoCue && (!item.verifyVideo || item.referenceRange || item.motion || item.sequence || item.flaJobId || command.purpose))) {
+  if (command.candidates.some(item => item.videoCue && (!item.verifyVideo || (item.referenceRange && item.videoCue !== 'analysis') || item.motion || item.sequence || item.flaJobId || command.purpose))) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Search cues only in a pinned local video.' };
   }
   const external = command.purpose === 'external-analysis';
@@ -1204,7 +1204,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
             ? await gifCover(source, sourceVersion, video.readAnimatedImage, signal).catch(() => { signal.throwIfAborted(); return undefined; })
             : undefined;
           const videoCueResult = candidate.videoCue && (video
-            ? await discoverLibraryVideoCues(source, candidate.videoCue, video, signal)
+            ? await discoverLibraryVideoCues(source, candidate.videoCue, video, signal, candidate.referenceRange)
             : { cue: candidate.videoCue, status: 'unknown', candidates: [] });
           const frame = cover ?? (generator && video
             ? await previewVideo(source, candidate.referenceRange, video, generator, signal, candidate.motion, candidate.verifyVideo).catch(() => undefined)

@@ -131,6 +131,15 @@ it('keeps the exact video and interval when adopting a preview, with a separate 
       projectId: snapshot.project.id, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision,
       openInstanceId: editorProjectStore.getProjectInstanceId() }, referenceRange: { startMs: 150, endMs: 710 },
       videoAudio: { placement: { shotId: IDS.shot, startTimeMs: 375 } } });
+    await change('开始秒数', '0.3');
+    await change('结束秒数', '0.8');
+    expect(button('声画一起入镜')).toBeUndefined();
+    expect(host.querySelector('video')).toBeNull();
+    await act(async () => button('预览选段').click());
+    await act(async () => button('声画一起入镜').click());
+    expect(library).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'media-import', ...movie,
+      sourceVersion: pinned(movie.sourceVersion), referenceRange: { startMs: 300, endMs: 800 },
+      videoFrames: { placement: { shotId: IDS.shot, startTimeMs: 375 }, withAudio: true } }));
     timelineUiStore.seek(0, 3000);
     await act(async () => button('叫卖.wav').click());
     expect(button('逐帧入镜')).toBeUndefined();

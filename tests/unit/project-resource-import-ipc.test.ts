@@ -215,6 +215,8 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       await handle(event, { kind: 'choose' });
       await expect(dispose.resolvePsd(sender.id, choice)).rejects.toThrow('目录');
       await expect(handle(event, request)).resolves.toMatchObject({ status: 'error' });
+      await expect(handle(event, { ...request, sourceVersion: verified, videoFrames: { withAudio: true } }))
+        .resolves.toMatchObject({ status: 'error' });
       await expect(handle(event, sequence)).resolves.toMatchObject({ status: 'error' });
       expect(importAssets).toHaveBeenCalledTimes(2);
     } finally { dispose(); await rm(folder, { recursive: true, force: true }); }

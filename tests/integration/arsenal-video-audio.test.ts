@@ -110,8 +110,33 @@ it('keeps late sound aligned, rejects empty cuts, and places the selected origin
     expect(store.undo()).toBe(true);
     expect(store.getSnapshot()!.project).toEqual(project);
     expect(store.redo()).toBe(true);
+    const revised = { startMs: 300, endMs: 1000 };
+    const both = { videoAudio: undefined, videoFrames: { withAudio: true, placement: { shotId, startTimeMs: 600 },
+      picture: { crop: { left: 0.25, top: 0, right: 0.75, bottom: 1 } } } };
+    expect(await submit({ ...both, referenceRange: { startMs: 10, endMs: 110 } })).toMatchObject({ ok: false });
+    expect(store.getSnapshot()!.project).toEqual(saved.project);
+    const placed = await submit({ ...both, referenceRange: revised });
+    if (!placed.ok) throw Error(placed.message);
+    expect(placed).toMatchObject({ data: { allSucceeded: true, frameCount: 7, durationMs: 700,
+      layerId: expect.any(String), audioClipId: expect.any(String) } });
+    const withPair = store.getSnapshot()!.project;
+    const current = withPair.shots[0]!;
+    expect(current.audioClips[0]).toEqual(shot.audioClips[0]);
+    expect(current.audioClips[1]).toMatchObject({ startMs: 600, endMs: 1300, offsetMs: 0 });
+    const sound = withPair.assets.find(row => row.id === current.audioClips[1]!.assetId)!;
+    expect(sound).toMatchObject({ kind: 'audio', durationMs: 700, videoExtract: {
+      sourceBasename: relativePath, sourceSha256: digest, ...revised } });
+    expect(current.layers[0]).toMatchObject({ startTimeMs: 600, source: { animationId: withPair.animations[0]!.id } });
+    expect(withPair.animations[0]).toMatchObject({ durationMs: 700, source: { mediaRange: revised, sha256: digest,
+      canvas: { width: 48, height: 54 } } });
+    expect(withPair.animations[0]!.frames.at(-1)).toMatchObject({ startMs: 600, durationMs: 100 });
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(saved.project);
+    expect(store.redo()).toBe(true);
     await rm(file);
-    expect((await projectService.openReadOnly(doc.projectRoot)).project).toEqual(saved.project);
+    expect((await projectService.openReadOnly(doc.projectRoot)).project).toEqual(withPair);
+    expect(await submit({ ...both, referenceRange: revised })).toMatchObject({ ok: false });
+    expect(store.getSnapshot()!.project).toEqual(withPair);
   } finally {
     store.clear();
     await rm(root, { recursive: true, force: true });
