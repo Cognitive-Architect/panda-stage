@@ -1511,11 +1511,16 @@ function readMorphFill(shape: FlaXflElementBlock, mask: boolean): readonly numbe
   return readMorphSolidColor(paint);
 }
 
+function readRgbChannels(value: string) {
+  const color = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/iu.exec(value);
+  return color?.slice(1).map((hex) => Number.parseInt(hex, 16));
+}
+
 function readMorphSolidColor(paint: FlaXflElementBlock): readonly number[] | null {
-  const color = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/iu.exec(paint.attributes.color ?? '#000000');
+  const color = readRgbChannels(paint.attributes.color ?? '#000000');
   const alpha = Number(paint.attributes.alpha ?? '1');
   if (!color || !Number.isFinite(alpha) || alpha < 0 || alpha > 1) return null;
-  return [...color.slice(1).map((hex) => Number.parseInt(hex, 16)), alpha];
+  return [...color, alpha];
 }
 
 type MorphPoint = readonly [number, number];
@@ -1625,9 +1630,12 @@ function sampleMorphColorChannels(a: FlaXflElementBlock, b: FlaXflElementBlock, 
   const left = readMorphSolidColor(a);
   const right = readMorphSolidColor(b);
   if (!left || !right) return null;
-  const color = left.slice(0, 3).map((value, i) =>
+  return `color="${sampleRgb(left, right, lerp)}" alpha="${lerp(left[3]!, right[3]!)}"`;
+}
+
+function sampleRgb(left: readonly number[], right: readonly number[], lerp: (a: number, b: number) => number) {
+  return '#' + left.slice(0, 3).map((value, i) =>
     Math.round(lerp(value, right[i]!)).toString(16).padStart(2, '0')).join('');
-  return `color="#${color}" alpha="${lerp(left[3]!, right[3]!)}"`;
 }
 
 function sampleMorphFillPaint(a: FlaXflElementBlock, b: FlaXflElementBlock, lerp: (a: number, b: number) => number, poses?: MorphPoses) {
@@ -2046,14 +2054,26 @@ function interpolateClassicMotionFrameFilter(
   if (!Number.isFinite(progress) || progress < 0 || progress > 1) {
     return { ok: false, message: 'motion filter progress must be finite and within 0..1' };
   }
-  if (startFilter.filter?.kind === 'glow' || endFilter.filter?.kind === 'glow') {
-    // The two radii follow the same eased tween as Blur. Preserve the
-    // authored colour, opacity and composition only if both ends agree.
-    const a = startFilter.filter, b = endFilter.filter;
-    if (a?.kind !== 'glow' || b?.kind !== 'glow' ||
-        !classicMotionStaticFiltersMatch([{ ...a, blurX: b.blurX, blurY: b.blurY }], [b])) {
+  const lerp = (a: number, b: number) => a + (b - a) * progress;
+  const glow = startFilter.filter?.kind === 'glow' ? startFilter.filter : endFilter.filter;
+  if (glow?.kind === 'glow') {
+    // A missing outer glow key is Animate's matching no-effect endpoint.
+    // A knockout key cannot safely stand in for the unchanged picture.
+    const neutral = { ...glow, blurX: 0, blurY: 0, strength: 0 };
+    const a = startFilter.filter ?? neutral, b = endFilter.filter ?? neutral;
+    if (a.kind !== 'glow' || b.kind !== 'glow' ||
+        !!a.inner !== !!b.inner || !!a.knockout !== !!b.knockout ||
+        ((a === neutral || b === neutral) && (glow.knockout || glow.inner))) {
       return { ok: false, message: 'unsupported frame filter interpolation: changing GlowFilter' };
     }
+    const left = readRgbChannels(a.color), right = readRgbChannels(b.color);
+    if (!left || !right) return { ok: false, message: 'invalid glow color' };
+    return { ok: true, filter: {
+      ...b,
+      blurX: lerp(a.blurX, b.blurX), blurY: lerp(a.blurY, b.blurY),
+      strength: lerp(a.strength, b.strength), alpha: lerp(a.alpha, b.alpha),
+      color: a.color === b.color ? b.color : sampleRgb(left, right, lerp),
+    } };
   }
   const from = startFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
   const to = endFilter.filter ?? { blurX: 0, blurY: 0, quality: 'low' as const, enabled: true as const, kind: 'blur' as const };
@@ -2061,8 +2081,8 @@ function interpolateClassicMotionFrameFilter(
     ok: true,
     filter: {
       ...to,
-      blurX: from.blurX + (to.blurX - from.blurX) * progress,
-      blurY: from.blurY + (to.blurY - from.blurY) * progress,
+      blurX: lerp(from.blurX, to.blurX),
+      blurY: lerp(from.blurY, to.blurY),
     },
   };
 }
