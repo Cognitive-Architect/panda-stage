@@ -223,6 +223,30 @@ function propFixture(linkedChild = false) {
   return { project, sourceId, request, v2, v3, assetId };
 }
 
+it('keeps an earlier empty script receipt while changing only the later staged prop pair', async () => {
+  const { project, sourceId, request, v2 } = propFixture();
+  const owner = project.genesisScriptSources![0]!;
+  const receipt = { id: crypto.randomUUID(), name: '分镜初稿', shots: owner.shots.map((row, i) => ({
+    ...row, layerIds: [] as string[], snapshot: stableReceiptJson({ ...project.shots[i], layers: [], backgroundLayerId: null }),
+  })) };
+  project.genesisScriptSources!.unshift(receipt);
+  const original = structuredClone(project);
+  const trial = planMusePropRevision(project, request);
+  const adopted = await reopen(applyMusePropRevision(project, request, trial.receipt.beforeDigest).project);
+  expect(adopted.genesisScriptSources![0]).toEqual(receipt);
+  for (const shot of adopted.shots.slice(0, 2)) expect(shot.layers[1]!.source).toMatchObject({ assetId: v2 });
+  expect(withdrawMusePropRevision(adopted, sourceId, request.operationId).shots).toEqual(original.shots);
+  receipt.shots[1]!.layerIds.push(project.shots[1]!.layers[1]!.id);
+  expect(() => planMusePropRevision(project, request)).toThrow(/整组.*中场/u);
+  receipt.shots[1]!.layerIds.length = 0;
+  project.genesisScriptSources![0]!.originalPictureAssets = [owner.originalPictureAssets![1]!];
+  expect(() => planMusePropRevision(project, request)).toThrow(/整组.*中场/u);
+  delete project.genesisScriptSources![0]!.originalPictureAssets;
+  project.genesisScriptSources![0]!.adaptation = structuredClone(owner.adaptation);
+  project.genesisScriptSources![0]!.adaptationBindings = [owner.adaptationBindings![1]!];
+  expect(() => planMusePropRevision(project, request)).toThrow(/整组.*中场/u);
+});
+
 it('retains both reverse shots when one replacement would disturb a timed child attachment', () => {
   const { project, request } = propFixture(true);
   const original = structuredClone(project);

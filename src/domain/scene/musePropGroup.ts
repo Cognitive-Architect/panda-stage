@@ -152,10 +152,16 @@ export function planMusePropGroup(project: Project, source: GenesisScriptSource,
       let row = evidence.rows.find(candidate => candidate.confirmationId === item.bindingOperationId);
       if (!entry || !binding || binding.role !== 'prop' || entry.request.sequenceId !== sequenceId ||
           !review.causalReview.affectedOccurrenceIds.includes(binding.occurrenceId) ||
-          entry.pictureAsset?.assetId !== before.id || entry.pictureAsset.sha256 !== before.sha256 ||
-          project.genesisScriptSources?.some(other => other.id !== source.id && other.shots.some(shot => shot.shotId === binding.shotId)))
+          entry.pictureAsset?.assetId !== before.id || entry.pictureAsset.sha256 !== before.sha256)
         throw Error('请核实选中出场的正式道具绑定和当前版本。');
       const protection = evidence.protectedOccurrences.find(item => item.occurrenceId === binding.occurrenceId);
+      // An older script can precede staging, with the same Shot but no prop.
+      const sameLayer = (row: { shotId: string; layerId: string }) => row.shotId === binding.shotId && row.layerId === binding.targetId;
+      if (protection?.otherSourceBinding || project.genesisScriptSources?.some(other => other.id !== source.id && (
+        other.shots.some(shot => shot.shotId === binding.shotId && shot.layerIds.includes(binding.targetId)) ||
+        other.originalPictureAssets?.some(sameLayer) || other.roughCutPropFills?.some(sameLayer) ||
+        other.causalBindings?.some(({ request: { binding: old } }) => old.shotId === binding.shotId && old.targetId === binding.targetId))))
+        throw Error('该镜头另有改编绑定或道具图层还被其他来源使用，请先核实。');
       if (protection?.actions.some(action => action.protectedOutcome || action.protection === 'keep-intentional'))
         throw Error('已保留的改编或动作结果需先复核。');
       const edition = musePropEdition(source, { ...review, targetId: binding.targetId, occurrenceId: binding.occurrenceId });
