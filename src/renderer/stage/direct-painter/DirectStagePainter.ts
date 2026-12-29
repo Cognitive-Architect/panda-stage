@@ -1,4 +1,5 @@
 import type { CameraView, EvaluatedPinWarpMesh } from '../../../domain';
+import { rasterizeSvg } from './rasterizeSvg';
 import { resolveLayerCameraTransform } from '../../../domain/shot-camera';
 import { visualHeadGroupRenderTransform } from '../../../domain/selectors/visualParts';
 import type { ActiveSubtitleCaption } from '../../../shared/preview/dialogue-subtitle';
@@ -324,7 +325,9 @@ export class DirectStagePainter {
   private async decodeAsset(assetId: string, data: Blob | Promise<Blob>, url?: string): Promise<void> {
     const generation = this.mediaGeneration;
     try {
-      const image = await createImageBitmap(await data);
+      const blob = await data;
+      const source = blob.type === 'image/svg+xml' ? await rasterizeSvg(blob) : blob;
+      const image = await createImageBitmap(source);
       if (generation !== this.mediaGeneration || this.hasAsset(assetId)) {
         image.close();
         return;

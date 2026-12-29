@@ -215,6 +215,43 @@ describe('DirectStagePainter media ownership', () => {
     painter.dispose();
   });
 
+  it('rasterizes a native FLA frame before creating the direct-export bitmap and releases its temporary URL', async () => {
+    const { model, assetId } = singleImageModel();
+    const { canvas, drawImage } = frameTarget();
+    const output = bitmap();
+    const surface = frameTarget();
+    const raster = { getContext: () => surface.ctx, width: 0, height: 0 };
+    const url = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:raster');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const decode = vi.fn(async (source: unknown) => {
+      if (source !== raster) throw Error('The source image could not be decoded.');
+      return output;
+    });
+    vi.stubGlobal('fetch', async () => new Response('<svg/>', { headers: { 'Content-Type': 'image/svg+xml' } }));
+    vi.stubGlobal('Image', class {
+      naturalWidth = 96;
+      naturalHeight = 171;
+      onload?: () => void;
+      set src(value: string) { if (value === 'blob:raster') this.onload?.(); }
+    });
+    vi.stubGlobal('document', { createElement: () => raster });
+    vi.stubGlobal('createImageBitmap', decode);
+    const painter = new DirectStagePainter();
+    try {
+      await painter.loadMediaUrls({ [assetId]: 'blob:frame' });
+      await painter.loadMediaUrls({ [assetId]: 'blob:frame' });
+      expect(decode).toHaveBeenCalledOnce();
+      expect(surface.drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 96, 171);
+      expect(revoke).toHaveBeenCalledWith('blob:raster');
+      painter.paintFrame(canvas, model);
+      expect(drawImage.mock.lastCall?.[0]).toBe(output);
+    } finally {
+      painter.dispose();
+      url.mockRestore();
+      revoke.mockRestore();
+    }
+  });
+
   it('reuses an unchanged URL, then draws the replacement at the same ID and releases the old bitmap', async () => {
     const { model, assetId } = singleImageModel();
     const { canvas, drawImage } = frameTarget();

@@ -13,6 +13,7 @@ import type {
   DirectBatchWorkerInitMessage,
   DirectBatchWorkerOutMessage,
 } from './direct-batch.worker';
+import { rasterizeSvg } from '../renderer/stage/direct-painter/rasterizeSvg';
 
 type AvcVideoEncoderConfig = VideoEncoderConfig & {
   avc?: { format: 'avc' | 'annexb' };
@@ -75,30 +76,9 @@ async function selectWebCodecsH264Config(
 
 async function rasterizeSvgToPngBytes(bytes: Uint8Array): Promise<Uint8Array | null> {
   try {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const url = URL.createObjectURL(new Blob([copy], { type: 'image/svg+xml' }));
-    try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('SVG decode failed.'));
-        el.src = url;
-      });
-      const w = Math.max(1, img.naturalWidth || img.width || 1);
-      const h = Math.max(1, img.naturalHeight || img.height || 1);
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.drawImage(img, 0, 0, w, h);
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-      if (!blob) return null;
-      return new Uint8Array(await blob.arrayBuffer());
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    const canvas = await rasterizeSvg(new Blob([new Uint8Array(bytes)], { type: 'image/svg+xml' }));
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
   } catch {
     return null;
   }
