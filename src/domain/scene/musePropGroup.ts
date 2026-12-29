@@ -1,6 +1,7 @@
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { layerPoseMatrix } from '../layer-parent-space';
 import type { AnimationTrack } from '../models/animationCore';
+import type { ImageAsset } from '../models/asset';
 import type { GenesisScriptSource } from '../models/genesisScriptSource';
 import type { Layer } from '../models/layer';
 import { MuseCausalBindingReceiptSchema, MusePropRevisionReceiptSchema, type MusePropMember,
@@ -20,22 +21,26 @@ type Pose = MusePropMember['before'];
 const equal = (a: unknown, b: unknown) => stableReceiptJson(a) === stableReceiptJson(b);
 const foldTrack = (track: AnimationTrack) => track.target.kind === 'layer' &&
   ['transform.offsetX', 'transform.offsetY', 'transform.scaleX'].includes(track.property);
+const rollTrack = (track: AnimationTrack) => track.target.kind === 'layer' && track.property === 'transform.rotationDeg';
 
 function pose(layer: Layer, item: Selection): Pose {
   const point = item.grip && layer.contactMarks?.find(row => row.kind === 'grip' && row.id === item.grip?.markId)?.start;
   return { x: layer.x, y: layer.y, point,
-    tracks: item.grip?.motion ? (layer.shotMotion?.tracks ?? []).filter(foldTrack) : undefined };
+    tracks: item.grip?.motion ? (layer.shotMotion?.tracks ?? []).filter(item.grip.motion.action === 'roll' ? rollTrack : foldTrack) : undefined };
 }
 
 function place(layer: Layer, item: Selection, value: Pose): Layer {
   const marks = value.point && layer.contactMarks?.map(row =>
     row.id === item.grip?.markId ? { ...row, start: value.point! } : row);
-  const tracks = value.tracks && [...(layer.shotMotion?.tracks ?? []).filter(row => !foldTrack(row)), ...value.tracks];
+  const tracks = value.tracks && (item.grip?.motion?.action === 'roll'
+    ? layer.shotMotion?.tracks.map(track => rollTrack(track) ? value.tracks![0]! : track)
+    : [...(layer.shotMotion?.tracks ?? []).filter(row => !foldTrack(row)), ...value.tracks]);
   return { ...layer, x: value.x, y: value.y, ...(marks && { contactMarks: marks }),
     ...(tracks && { shotMotion: tracks.length ? { ...layer.shotMotion, tracks } : undefined }) };
 }
 
-function perform(layer: Layer, item: Selection, before: Pose, span: EditorialSpan, previous?: MusePropMember): Layer {
+function perform(layer: Layer, item: Selection, before: Pose, span: EditorialSpan,
+  source: ImageAsset, replacement: ImageAsset, previous?: MusePropMember): Layer {
   const grip = item.grip;
   if (item.keepGripEdits) {
     if (!grip || grip.motion || !before.point || !equal(before.point, grip.point))
@@ -48,18 +53,37 @@ function perform(layer: Layer, item: Selection, before: Pose, span: EditorialSpa
   }
   if (!before.point || layer.contactMarks?.find(row => row.id === grip.markId)?.end)
     throw Error('请选择一处实际单点握点。');
+  const rolling = grip.motion?.action === 'roll';
   if ((grip.motion || !equal(before.point, grip.point)) && (layer.shotMotion?.tracks.some(track =>
-    track.target.kind === 'layer' && ['transform.rotationDeg', 'transform.scaleY'].includes(track.property)) ||
+    track.target.kind === 'layer' && (
+      !rolling && rollTrack(track) && track.keys.some(key => key.value !== 0) ||
+      (track.property === 'transform.scaleY' || track.property === 'transform.scaleX' && (!grip.motion || rolling)) &&
+        track.keys.some(key => key.value !== 1))) ||
     span.shot.timelineEvents.some(event => event.layerId === layer.id))) throw Error('握点受独立动作驱动，请先对照原手势。');
   const matrix = layerPoseMatrix(layer);
   const a = pointThroughContactMatrix(matrix, before.point), b = pointThroughContactMatrix(matrix, grip.point);
   const result: Pose = { x: layer.x + a.x - b.x, y: layer.y + a.y - b.y, point: grip.point };
   if (grip.motion) {
-    if (before.tracks?.length && !equal(previous?.after.tracks, before.tracks)) throw Error('已有手修的握持动作，请保留或另试。');
     const { action, startFrame, endFrame } = grip.motion;
     const times = [frameTimeMs(startFrame), frameTimeMs(endFrame)];
     if (times[0]! < span.sourceInMs || times[1]! >= span.sourceOutMs)
-      throw Error('展开或折叠范围超出选中出场。');
+      throw Error('动作帧段超出选中出场。');
+    if (action === 'roll') {
+      const spin = before.tracks?.[0];
+      if (source.width !== source.height || replacement.width !== replacement.height ||
+          layer.scaleX !== layer.scaleY || layer.anchor !== 'center' || layer.parentLayerId || layer.parentKeys?.length ||
+          before.point.x || before.point.y || grip.point.x || grip.point.y || !spin ||
+          spin.keys[0]?.timeMs !== times[0] || spin.keys.at(-1)?.timeMs !== times[1])
+        throw Error('圆形道具请选中心握点和原滚动的完整起止帧。');
+      // Keep the authored travel, direction and slip. The same arc on a
+      // larger circle needs a smaller turn and a higher centre.
+      const start = spin.keys[0]!.value;
+      result.y += (source.height - replacement.height) * Math.abs(layer.scaleY) / 2;
+      result.tracks = [{ ...spin, keys: spin.keys.map(key => ({ ...key,
+        value: start + (key.value - start) * source.width / replacement.width })) }];
+      return place(layer, item, result);
+    }
+    if (before.tracks?.length && !equal(previous?.after.tracks, before.tracks)) throw Error('已有手修的握持动作，请保留或另试。');
     // Scale about the actual mark. Compensate in parent-local axes so the
     // same point stays fixed even when the parent hand is moving.
     const scale = action === 'unfold' ? [0.25, 1] : [1, 0.25];
@@ -120,7 +144,11 @@ function checkGrip(project: Project, span: EditorialSpan, layer: Layer, item: Se
     const live = evaluateShotAtTime(shot, time, model).layers.find(row => row.id === prop.id);
     const mark = prop.contactMarks?.find(row => row.id === grip.markId);
     if (!live?.visible || live.parentSpaceUnavailable || live.opacity <= 0 || !mark) throw Error('握点在动作内失联。');
-    return resolveLayerContactMarkStagePoint(prop, live, mark);
+    const point = resolveLayerContactMarkStagePoint(prop, live, mark);
+    if (motion?.action !== 'roll') return point;
+    const image = model.assets.find(asset => asset.id === live.assetId);
+    if (image?.kind !== 'image') throw Error('无法核实滚动物件的尺寸。');
+    return { x: point.x, y: point.y + image.height * Math.abs(live.scaleY) / 2 };
   };
   for (const time of samples) {
     const a = at(project, span.shot, layer, time), b = at(candidate.project, candidate.staged, candidate.layer, time);
@@ -198,7 +226,7 @@ export function planMusePropGroup(project: Project, source: GenesisScriptSource,
           after: old, layerDigest: digest(layer) });
         continue;
       }
-      const candidate = replace(next, span, layer, after.id, input => perform(input, item, old, span, prior));
+      const candidate = replace(next, span, layer, after.id, input => perform(input, item, old, span, before, after, prior));
       checkGrip(next, span, layer, item, candidate, row.locator.shotTimeMs);
       members.push({ targetId, shotId, occurrenceId, takeId, priorBinding, before: old,
         after: pose(candidate.layer, item), layerDigest: digest(candidate.layer) });

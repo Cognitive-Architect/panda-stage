@@ -7,6 +7,7 @@ import { readShotTake } from '../../src/domain/services/RehearsalChanges';
 import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { previewMuseCausalReview } from '../../src/domain/scene/museAdaptation';
+import { confirmMuseCausalBinding, planMuseCausalBinding } from '../../src/domain/scene/museCausalBinding';
 import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten, museCausalCutPicturePins } from '../../src/domain/scene/museCausalCut';
 import { museLandingOptions } from '../../src/domain/scene/museMiddleCut';
 import { museRoleDuties } from '../../src/domain/scene/museRoleMerge';
@@ -245,6 +246,58 @@ it('keeps an earlier empty script receipt while changing only the later staged p
   project.genesisScriptSources![0]!.adaptation = structuredClone(owner.adaptation);
   project.genesisScriptSources![0]!.adaptationBindings = [owner.adaptationBindings![1]!];
   expect(() => planMusePropRevision(project, request)).toThrow(/整组.*中场/u);
+});
+
+it('keeps floor contact through a larger rolling prop and shifts the reverse grip along a moving hand', async () => {
+  const fixture = propFixture();
+  let project = fixture.project;
+  const { sourceId, request, assetId, v2 } = fixture;
+  Object.assign(project.assets.find(asset => asset.id === assetId)!, { width: 200, height: 200 });
+  Object.assign(project.assets.find(asset => asset.id === v2)!, { width: 260, height: 260 });
+  const source = project.genesisScriptSources![0]!;
+  const bindings = source.causalBindings!.map(row => row.request);
+  delete source.causalBindings;
+  for (const i of [0,1]) {
+    const shot = project.shots[i]!, layer = shot.layers[1]!, grip = request.group![i]!.grip!;
+    const target = { kind: 'layer' as const, layerId: layer.id };
+    const keys = (from: number, to: number) => [from,to].map((value,j) => ({
+      value, timeMs: frameTimeMs(j*16), interpolationToNext: 'linear' as const }));
+    layer.scaleX = layer.scaleY = 0.5;
+    layer.contactMarks![0]!.start = { x: 0, y: i ? 60 : 0 };
+    layer.shotMotion = { tracks: [
+      { target, property: 'transform.offsetX', keys: keys(-45,0) },
+      { target, property: 'transform.rotationDeg', keys: keys(0,i ? 0 : 169) },
+      { target, property: 'transform.scaleY', keys: keys(1,1) },
+      { target, property: 'transform.scaleX', keys: keys(1,1) },
+    ] };
+    source.shots[i]!.snapshot = stableReceiptJson(shot);
+    grip.point = i ? { x: 18, y: 100 } : { x: 0, y: 0 };
+    if (i) delete grip.motion;
+    else grip.motion = { action: 'roll', startFrame: 0, endFrame: 16 };
+  }
+  for (const binding of bindings) {
+    const plan = planMuseCausalBinding(project, binding);
+    project = confirmMuseCausalBinding(project, binding, plan.proof).project;
+  }
+  const trial = planMusePropRevision(project, request);
+  const opened = await reopen(applyMusePropRevision(project, request, trial.receipt.beforeDigest).project);
+  const old = project.shots[0]!.layers[1]!, rolled = opened.shots[0]!.layers[1]!;
+  expect(rolled.y + 65).toBeCloseTo(old.y + 50, 8);
+  expect(rolled.shotMotion!.tracks[1]!.keys[1]!.value).toBeCloseTo(130, 8);
+  for (const frame of [0,1,8,15,16,17]) {
+    const palm = (p: Project) => {
+      const shot = p.shots[1]!, prop = shot.layers[1]!;
+      const live = evaluateShotAtTime(shot, frameTimeMs(frame), p).layers.find(l => l.id === prop.id)!;
+      return resolveLayerContactMarkStagePoint(prop, live, prop.contactMarks![0]!);
+    };
+    expect(palm(opened)).toEqual(palm(project));
+  }
+  expect(withdrawMusePropRevision(opened, sourceId, request.operationId).shots).toEqual(project.shots);
+  request.group![0]!.grip!.motion!.endFrame = 12;
+  expect(() => planMusePropRevision(project, request)).toThrow(/滚动/u);
+  delete request.group![0]!.grip!.motion;
+  request.group![0]!.grip!.point.x = 8;
+  expect(() => planMusePropRevision(project, request)).toThrow(/独立动作/u);
 });
 
 it('retains both reverse shots when one replacement would disturb a timed child attachment', () => {

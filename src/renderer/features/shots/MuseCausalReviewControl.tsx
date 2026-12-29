@@ -434,7 +434,7 @@ function Review({ snapshot, source, disabled }: {
                 const item = receipt.request.group![i]!;
                 return <p key={item.bindingOperationId}>{project.shots.find(row => row.id === member.shotId)?.name} ·
                   {item.reason} · {member.priorBinding.atMs}ms{item.grip && ' · ' + item.grip.material}
-                  {item.grip?.motion && (item.grip.motion.action === 'unfold' ? ' · 展开' : ' · 折叠')}</p>;
+                  {item.grip?.motion && ' · ' + ({ unfold: '展开', fold: '折叠', roll: '按新半径滚动' })[item.grip.motion.action]}</p>;
               })}
             </details>}
             {withdrawal === receipt.request.operationId ? <>

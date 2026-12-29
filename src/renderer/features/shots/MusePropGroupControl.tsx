@@ -9,7 +9,7 @@ import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
 import { Button } from '../../ui';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
-type Grip = { markId: string; x: number; y: number; action: 'unfold' | 'fold' | 'keep'; startFrame: number; endFrame: number; preserve?: boolean };
+type Grip = { markId: string; x: number; y: number; action: 'unfold' | 'fold' | 'roll' | 'keep'; startFrame: number; endFrame: number; preserve?: boolean };
 type Plan = ReturnType<typeof planMusePropRevision>;
 
 export function MusePropGroupControl({ project, source, review, baseVersion, anchorId, compare, replacementAssetId, adopt, current, unknown }: {
@@ -39,7 +39,9 @@ export function MusePropGroupControl({ project, source, review, baseVersion, anc
       action: 'keep' as const, startFrame: Math.ceil(span.sourceInMs * project.fps / 1000),
       endFrame: Math.max(0, frameIndexForTimeMs(span.sourceOutMs) - 1) };
     const version = versions.find(item => item.operationId === selected?.request.operationId);
-    return { id, span, selected, marks, grip, version };
+    const spin = layer?.shotMotion?.tracks.find(track => track.target.kind === 'layer' &&
+      track.property === 'transform.rotationDeg')?.keys;
+    return { id, span, selected, marks, grip, version, spin };
   }).sort((a,b) => Number(b.selected === anchor) - Number(a.selected === anchor));
   const play = (candidate: Project) => {
     const span = [...items].sort((a,b) => a.span.index - b.span.index)[0]!.span;
@@ -69,7 +71,7 @@ export function MusePropGroupControl({ project, source, review, baseVersion, anc
   };
   return <section aria-label="绑定道具组">
     <div onChange={() => { setPlan(undefined); setError(''); }}>
-      {items.map(({ id, selected, span, marks, grip, version }) => {
+      {items.map(({ id, selected, span, marks, grip, version, spin }) => {
         const update = (patch: Partial<Grip>) => setGrips({ ...grips, [id]: { ...grip, ...patch } });
         return <details key={id}><summary>{span.shot.name} · {version ? version.version + ' · ' + version.status : '绑定待核'}</summary>
           {selected && <p>信息落点 · {selected.atMs}ms</p>}
@@ -86,8 +88,13 @@ export function MusePropGroupControl({ project, source, review, baseVersion, anc
             }}><option value="" disabled>选择握点</option>{marks.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}</select></label>
             <label>新件 X<input type="number" value={grip.x} onChange={event => update({ x: Number(event.target.value) })} /></label>
             <label>新件 Y<input type="number" value={grip.y} onChange={event => update({ y: Number(event.target.value) })} /></label>
-            <label>动作<select value={grip.action} onChange={event => update({ action: event.target.value as Grip['action'] })}>
+            <label>动作<select value={grip.action} onChange={event => {
+              const action = event.target.value as Grip['action'];
+              update(action === 'roll' && spin?.length ? { action, startFrame: frameIndexForTimeMs(spin[0]!.timeMs),
+                endFrame: frameIndexForTimeMs(spin.at(-1)!.timeMs) } : { action });
+            }}>
               <option value="keep">保留</option><option value="unfold">展开</option><option value="fold">折叠</option>
+              {spin && spin.length > 1 && <option value="roll">按新半径滚动</option>}
             </select></label>
             {grip.action !== 'keep' && <>
               <label>起帧<input type="number" min={0} value={grip.startFrame} onChange={event => update({ startFrame: Number(event.target.value) })} /></label>

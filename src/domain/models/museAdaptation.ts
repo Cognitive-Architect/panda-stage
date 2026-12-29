@@ -213,7 +213,7 @@ const propPerformance = z.strictObject({
   bindingOperationId: z.uuid(), reason: note,
   keepGripEdits: z.literal(true).optional(),
   grip: z.strictObject({ markId: z.uuid(), point: LayerContactPointSchema, material: key,
-    motion: z.strictObject({ action: z.enum(['fold', 'unfold']), startFrame: z.int().nonnegative(),
+    motion: z.strictObject({ action: z.enum(['fold', 'unfold', 'roll']), startFrame: z.int().nonnegative(),
       endFrame: z.int().positive() }).refine(row => row.startFrame < row.endFrame).optional() }).optional(),
 });
 const group = z.array(propPerformance).min(1).max(64).refine(rows => unique(rows.map(row => row.bindingOperationId)));
