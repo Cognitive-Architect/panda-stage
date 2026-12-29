@@ -1007,6 +1007,47 @@ it('B05 selects complete dossier chains across inventory pages and never restore
   } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
 });
 
+it('offers a correction only on the live one-field preview and leaves the local choice untouched by default', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID(), id = 'a'.repeat(64), priorId = crypto.randomUUID();
+  const api = vi.fn(async (request: ResourceLibraryNativeRequest) => {
+    if (request.kind !== 'shelf-transfer') throw Error('unexpected operation');
+    return { status: 'shelf-transfer', plan, label: '传入.arsenal', report: {
+      total: 0, matched: 0, added: 0, existing: 0, conflicts: 0, missing: 0, changed: 0, unverified: 0, filters: 0,
+      detached: 0, damaged: 0, bytes: 10, next: null, issues: [], samples: [],
+      knowledge: { actorHistory: 0, taxonomy: 0, links: 0, trials: 0, suggestions: 0, dossiers: 2,
+        added: 0, existing: 0, pending: 0, conflicts: 2, damaged: 0 },
+      knowledgeDossiers: { total: 1, samples: [{ id, sourceDigest: 'b'.repeat(64), relativePath: '方块.png', category: 'prop', field: 'usage', records: 2,
+        ...(request.knowledgeDossierIds && { comparison: { priorId, local: '终点', incoming: ['定位块', '起点'] } }) }] },
+    } };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: api } });
+  const el = document.body.appendChild(document.createElement('div')), root = createRoot(el);
+  const button = (name: string) => [...el.querySelectorAll('button')].find(e => e.textContent?.trim() === name);
+  const press = async (name: string) => act(async () => button(name)!.click());
+  const check = () => act(async () => el.querySelector<HTMLInputElement>('.arsenal-transfer-samples input')!.click());
+  const choose = '采用来件并保留历史';
+  try {
+    await act(async () => root.render(createElement(ArsenalShelfTransfer, { libraryToken, offline: false, onClose: vi.fn(), onRestore: vi.fn() })));
+    for (const label of ['附带辅助知识', '仅辅助知识'])
+      await act(async () => el.querySelector<HTMLInputElement>('[aria-label=' + label + ']')!.click());
+    await press('恢复选集');
+    await press('只恢复选中的用途档案');
+    await check();
+    await press('预览所选 1 组档案');
+    expect(el.textContent).toContain('本机 · 终点');
+    expect(el.textContent).toContain('来件 · 定位块 → 起点');
+    expect(button('保留本机')).toBeDefined();
+    expect(api.mock.calls.some(([req]) => 'apply' in req && req.apply)).toBe(false);
+    await check();
+    expect(button(choose)).toBeUndefined();
+    await check();
+    await press(choose);
+    expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ plan, mode: 'restore', apply: true,
+      knowledgeDossierIds: [id], adoptDossier: priorId }));
+  } finally { await act(async () => root.unmount()); el.remove(); vi.unstubAllGlobals(); }
+});
+
 it('P7 pages every knowledge source without changing selected transfer scope and describes local-only package boundaries', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const libraryToken = crypto.randomUUID(), plan = crypto.randomUUID();

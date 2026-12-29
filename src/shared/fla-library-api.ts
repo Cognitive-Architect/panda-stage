@@ -209,6 +209,7 @@ const TransferLinkIssue = z.strictObject({
   companionPath: FileIdentity.relativePath, records: z.int().positive(),
 });
 export type ArsenalTransferLinkIssue = z.infer<typeof TransferLinkIssue>;
+const DossierValue = z.union([z.string().trim().min(1).max(400), z.number().finite()]);
 export const ArsenalTransferReportSchema = z.strictObject({
   total: z.int().nonnegative(), matched: z.int().nonnegative(), added: z.int().nonnegative(), existing: z.int().nonnegative(),
   missing: z.int().nonnegative(), changed: z.int().nonnegative(), conflicts: z.int().nonnegative(), unverified: z.int().nonnegative(),
@@ -226,10 +227,12 @@ export const ArsenalTransferReportSchema = z.strictObject({
   knowledgeDossiers: z.strictObject({ total: z.int().nonnegative(), samples: z.array(z.strictObject({
     id: z.hash('sha256'), relativePath: FileIdentity.relativePath, archiveEntry: CandidateIdentity.archiveEntry,
     sourceDigest: z.hash('sha256'), category: z.string(), field: z.string(), records: z.int().positive(),
+    // Only the explicitly selected, verified field. Never expose private notes.
+    comparison: z.strictObject({ priorId: z.uuid(), local: DossierValue, incoming: z.array(DossierValue).min(1).max(64) }).optional(),
     // Present only after explicit handoff selection, with [] for omitted
     // chains. Preview includes the entire outgoing semantic history, not notes.
     handoffValues: z.array(z.strictObject({
-      value: z.union([z.string().trim().min(1).max(400), z.number().finite()]),
+      value: DossierValue,
       basis: z.enum(['observed', 'trial-reported']), enteredBy: z.enum(['director', 'agent']),
       recordedAt: z.int().nonnegative(),
     })).max(64).optional(),

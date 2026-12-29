@@ -163,3 +163,66 @@ it('writes only explicitly selected verified dossier chains to a redacted knowle
     expect(await receiver.run(dest, { type: 'access' }, 'director')).toMatchObject({ agentAccess: { level: 1 } });
   } finally { shelf.close(); receiver.close(); await rm(profile, { recursive: true, force: true }); }
 }, 15_000);
+
+it('offers only the selected local disagreement and appends its correction without losing edits or reviving access', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-conflict-')));
+  const source = path.join(root, 'source'), dest = path.join(root, 'dest'), file = path.join(root, 'two.arsenal');
+  const shelf = createArsenalShelf(root);
+  const anchor = async (directory: string) => ({ relativePath: 'box.png',
+    sourceVersion: selectedSourceVersion(await lstat(path.join(directory, 'box.png'), { bigint: true })) });
+  const fields = async (directory: string) => {
+    const result = await shelf.run(directory, { type: 'material-dossier', anchor: await anchor(directory), category: 'prop' }, 'director');
+    if (result.kind !== 'material-dossier') throw Error('Missing dossier');
+    return result.fields;
+  };
+  const usage = async (directory: string) => (await fields(directory)).find(row => row.field === 'usage')!;
+  const edit = async (directory: string, value: string) => shelf.run(directory, { type: 'material-dossier-record',
+    anchor: await anchor(directory), category: 'prop', entry: { field: 'usage', value }, priorId: (await usage(directory)).current?.id,
+    note: '私人备注', basis: 'observed' }, 'director');
+  try {
+    for (const dir of [source, dest]) { await mkdir(dir); await writeFile(path.join(dir, 'box.png'), 'box'); }
+    await edit(source, '定位块');
+    await edit(source, '起点');
+    await shelf.transfer(source, { type: 'backup', file, includeKnowledge: true, knowledgeOnly: true, apply: true });
+    const { createShelfPicker } = await import('../../src/main/ipc/arsenal-shelf-picker');
+    const picker = createShelfPicker({ transfer: shelf.transfer, chooseFile: async () => file });
+    const window = {} as Parameters<typeof picker.start>[0];
+    const request = { kind: 'shelf-transfer', mode: 'restore', includeKnowledge: true, knowledgeOnly: true, libraryToken: randomUUID() } as const;
+    const run = (extra = {}) => picker.start(window, dest, async () => null, { ...request, ...extra });
+    const selected = async () => {
+      const inventory = await run();
+      if (inventory.status !== 'shelf-transfer') throw Error('Missing inventory');
+      const row = inventory.report.knowledgeDossiers!.samples[0]!;
+      expect(row.comparison).toBeUndefined();
+      const params = { plan: inventory.plan, knowledgeDossierIds: [row.id] };
+      const result = await run(params);
+      if (result.status !== 'shelf-transfer') throw Error('Missing preview');
+      return { params, report: result.report };
+    };
+    await shelf.run(dest, { type: 'material-dossier-record', anchor: await anchor(dest), category: 'prop',
+      entry: { field: 'support', value: '下沿' }, note: '本机私有', basis: 'observed' }, 'director');
+    await run({ ...(await selected()).params, apply: true });
+    await edit(dest, '终点');
+    await shelf.setAgentAccess(dest, { level: 1 });
+    const before = await selected();
+    expect(before.report.knowledgeDossiers?.samples[0]?.comparison).toMatchObject({ local: '终点', incoming: ['定位块', '起点'] });
+    expect(JSON.stringify(before.report)).not.toContain('私人');
+    await run({ ...before.params, apply: true });
+    expect((await usage(dest)).current?.entry.value).toBe('终点');
+    const stale = await selected();
+    await edit(dest, '后来手改');
+    const staleId = stale.report.knowledgeDossiers!.samples[0]!.comparison!.priorId;
+    expect(await run({ ...stale.params, apply: true, adoptDossier: staleId })).toMatchObject({ status: 'error' });
+    const last = (await usage(dest)).current!;
+    const accept = { ...(await selected()).params, apply: true, adoptDossier: last.id };
+    expect(await run({ ...accept, adoptDossier: staleId })).toMatchObject({ status: 'error' });
+    expect(await run(accept)).toMatchObject({ status: 'shelf-transfer', report: { knowledge: { added: 1 } } });
+    expect(await run(accept)).toMatchObject({ status: 'error' });
+    const merged = await usage(dest);
+    expect(merged.current).toMatchObject({ priorId: last.id, entry: { value: '起点' } });
+    expect(merged.history.map(row => row.entry.value)).toEqual(['后来手改', '终点', '起点', '定位块']);
+    expect((await fields(dest)).find(row => row.field === 'support')?.current?.entry.value).toBe('下沿');
+    expect((await selected()).report.knowledge).toMatchObject({ conflicts: 0, existing: 2, added: 0 });
+    expect(await shelf.run(dest, { type: 'access' }, 'director')).toMatchObject({ agentAccess: { level: 1 } });
+  } finally { shelf.close(); await rm(root, { recursive: true, force: true }); }
+});

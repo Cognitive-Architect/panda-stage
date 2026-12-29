@@ -3,6 +3,7 @@ import { ArrowLeft, ArchiveRestore, FolderSync, Save } from 'lucide-react';
 import type { ArsenalVisualDevicePreference, ArsenalVisualWorkload, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse } from '../../../shared/resource-library-api';
 import { Button, IconButton } from '../../ui';
 import { categoryNames, names as fieldNames } from './ArsenalDossier';
+import { orientations } from '../../../shared/arsenal-dossier-labels';
 
 type Request = Extract<ResourceLibraryNativeRequest, { kind: 'shelf-transfer' }>;
 type Mode = Request['mode'];
@@ -44,7 +45,8 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
     (dossiers === undefined ? current.knowledgeDossierIds === undefined : !!dossiers.length &&
       !!current.knowledgeDossierIds && sameSelection(current.knowledgeDossierIds, dossiers));
 
-  async function request(mode: Mode, apply = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? [], knowledgeDossierIds = current?.knowledgeDossierIds, knowledgeSourceOffset = 0, knowledgeHandoff = handoff) {
+  async function request(mode: Mode, submit: boolean | 'adopt' = false, sampleOffset = 0, issueOffset = 0, ids = current?.ids ?? [], knowledgeDossierIds = current?.knowledgeDossierIds, knowledgeSourceOffset = 0, knowledgeHandoff = handoff) {
+    const apply = !!submit;
     const withKnowledge = knowledgeHandoff || includeKnowledge;
     const onlyKnowledge = knowledgeHandoff || knowledgeOnly;
     if (onlyKnowledge) ids = [];
@@ -55,6 +57,7 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
       const reply = await window.pandaStage.projectResourceImport.library!({
         kind: 'shelf-transfer', mode, libraryToken, plan: current?.plan, apply, sampleOffset, issueOffset, knowledgeSourceOffset, ...(withKnowledge ? { includeKnowledge: true } : {}), ...(onlyKnowledge ? { knowledgeOnly: true } : {}),
         ...(knowledgeHandoff ? { knowledgeHandoff: true } : {}),
+        ...(submit === 'adopt' && { adoptDossier: comparison!.priorId }),
         ...(ids.length ? { ids } : {}), ...(knowledgeDossierIds?.length ? { knowledgeDossierIds } : {}),
       });
       if (reply.status === 'error') throw Error(reply.message);
@@ -88,6 +91,11 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
   const knowledge = report?.knowledge;
   const knowledgeCount = knowledge ? knowledge.actorHistory + knowledge.taxonomy + knowledge.links + knowledge.trials + knowledge.suggestions + (knowledge.dossiers ?? 0) + (knowledge.authorNotes ?? 0) : 0;
   const actionableKnowledge = knowledgeCount - (knowledge?.pending ?? 0) - (knowledge?.conflicts ?? 0);
+  const selected = !done && previewReady && current?.mode === 'restore' && dossiers?.length === 1
+    ? report?.knowledgeDossiers?.samples.find(row => row.id === dossiers[0]) : undefined;
+  const comparison = selected?.comparison;
+  const displayValue = (value: string | number) => selected?.field === 'orientation'
+    ? orientations[value as keyof typeof orientations] ?? value : value;
   const canOpen = current?.mode === 'relocate' && done && onOpen && report && (report.added + report.filters + report.existing + (knowledge?.added ?? 0) + (knowledge?.existing ?? 0) > 0);
   return <div className="arsenal-transfer" onKeyDown={event => {
     if (event.key === 'Escape') { event.stopPropagation(); if (!busy) onClose(); }
@@ -163,7 +171,11 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
           }}>改为预览全部辅助知识</Button>}
         </>}
       </details>}
-      {!!report.issues.length && <details open={done || report.conflicts > 0 || !!knowledge?.conflictingPairs}>
+      {comparison && <div className="arsenal-transfer-issue" role="group" aria-label="核对用途档案">
+        <strong>本机 · {displayValue(comparison.local)}</strong>
+        <span>来件 · {comparison.incoming.map(displayValue).join(' → ')}</span>
+      </div>}
+      {!comparison && !!report.issues.length && <details open={done || report.conflicts > 0 || !!knowledge?.conflictingPairs}>
         <summary>待处理 · {report.changed + report.missing + report.conflicts + report.unverified + (knowledge?.conflictingPairs ?? 0)}</summary>
         {report.issues.map((row, i) => 'companionPath' in row
           ? <div className="arsenal-transfer-issue" key={'pair-' + (issue + i)}>
@@ -199,7 +211,10 @@ export function ArsenalShelfTransfer({ libraryToken, offline, onOpen, onClose, o
             onClick={() => void request(current.mode, false, offset - 48, issue)}>上一页</Button>}
           {(current.knowledgeOnly ? offset + (report.knowledgeDossiers?.samples.length ?? 0) < (report.knowledgeDossiers?.total ?? 0) : offset + report.samples.length < total) && <Button variant="secondary" disabled={busy}
             onClick={() => void request(current.mode, false, offset + 48, issue)}>下一页</Button>}
-          {!previewReady ? <Button disabled={busy || dossiers?.length === 0} onClick={() => void request(current.mode, false, 0, 0, chosen, dossiers ?? [])}>
+          {comparison ? <>
+            <Button disabled={busy} onClick={onClose}>保留本机</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => void request('restore', 'adopt')}>采用来件并保留历史</Button>
+          </> : !previewReady ? <Button disabled={busy || dossiers?.length === 0} onClick={() => void request(current.mode, false, 0, 0, chosen, dossiers ?? [])}>
             {dossiers !== undefined ? '预览所选 ' + dossiers.length + ' 组档案' : needsPreview && sameSelection(current.ids, chosen) ? '重新预览' : knowledgeOnly ? '预览仅辅助知识' : chosen.length ? '预览所选 ' + chosen.length + ' 项' : '预览全部'}
           </Button> : <Button disabled={busy || !(report.matched + report.filters + report.detached +
             (current.mode === 'relocate' ? report.existing : 0) + actionableKnowledge)} onClick={() => void request(current.mode, true, 0, 0, chosen, dossiers ?? [])}>

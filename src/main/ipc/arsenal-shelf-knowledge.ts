@@ -353,7 +353,8 @@ export async function selectDossierHandoff(records: readonly PortableKnowledge[]
 
 export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records: readonly PortableKnowledge[], apply: boolean | undefined,
   report: NonNullable<ArsenalTransferReport['knowledge']>, addProblem: (row: ArsenalTransferLinkIssue) => void,
-  signal: AbortSignal, check: () => void, allowed?: (file: string) => void, availability = new Map<string, KnowledgeSourceStatus>()) {
+  signal: AbortSignal, check: () => void, allowed?: (file: string) => void, availability = new Map<string, KnowledgeSourceStatus>(),
+  correction?: { selected: NonNullable<ArsenalTransferReport['knowledgeDossiers']>['samples'][number]; priorId?: string }) {
   const hashes = new HashService();
   async function pin(item: ArsenalMaterialFile, expected: string) {
     const evidence = await readKnowledgePin(dest, item, expected, hashes, signal, check, allowed);
@@ -531,33 +532,60 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
         new Set(group.map(item => item.record.id)).size !== group.length) { conflict(); continue; }
     const pinned = await pin(first.source, first.sourceDigest);
     check();
-    if (!pinned || !matchesSelectedSourceSync(pinned.file, pinned.pin)) { report.pending += group.length; continue; }
+    if (!pinned || !matchesSelectedSourceSync(pinned.file, pinned.pin)) {
+      if (correction?.priorId) throw new ShelfNotice('原件已变化，请重新预览。');
+      report.pending += group.length; continue;
+    }
     allowed?.(pinned.file);
     const source = materialIdentityKey(pinned.item);
     const field = first.record.entry.field;
-    // A local history is authoritative even when only its physical metadata
-    // changed. Never append an older backup to the current correction chain.
+    // Compare only the selected field of this exact physical source. Historical
+    // versions and private project evidence never become an adoption target.
     const local = db.prepare('SELECT source,record,related_use_id FROM material_dossiers WHERE root=? AND source_key=? AND source_digest=? AND category=? AND field=? ORDER BY rowid')
       .all(dest, sourceKey, first.sourceDigest, first.category, field);
     const semantic = (row: Dossier['record']) => JSON.stringify([row.entry, row.basis, row.note, row.enteredBy, row.recordedAt]);
+    let pending = group;
+    let priorId: string | undefined;
+    const current = local.every(row => row.source === source && !row.related_use_id)
+      ? local.map(row => ArsenalDossierRecordSchema.parse(JSON.parse(String(row.record)))) : [];
+    const last = current.at(-1);
+    if (correction?.priorId && (last?.id !== correction.priorId || correction.selected.id !== dossierChainId(group)))
+      throw new ShelfNotice('本机档案已变化，请重新预览。');
     if (local.length) {
-      const exact = local.length === group.length && local.every((row, i) =>
-        row.source === source && !row.related_use_id && semantic(JSON.parse(String(row.record))) === semantic(group[i]!.record));
-      if (exact) report.existing += group.length; else conflict();
-      continue;
+      if (!last) { conflict(); continue; }
+      // A hand edit may sit between two imported corrections. Keep it in
+      // place and skip the incoming history already present in order.
+      let seen = 0;
+      for (const row of current) if (group[seen] && semantic(row) === semantic(group[seen]!.record)) seen++;
+      if (seen === group.length && semantic(last) === semantic(group.at(-1)!.record)) {
+        report.existing += group.length;
+        continue;
+      }
+      if (!correction?.priorId) {
+        if (!apply && correction && last.entry.value !== group.at(-1)!.record.entry.value)
+          correction.selected.comparison = { priorId: last.id, local: last.entry.value, incoming: group.map(row => row.record.entry.value) };
+        conflict();
+        continue;
+      }
+      // Adopting an older endpoint creates a new correction linked to the
+      // latest local edit, even when the entire older chain was seen before.
+      priorId = last.id;
+      pending = group.slice(Math.min(seen, group.length - 1));
     }
     const count = Number(db.prepare('SELECT count(*) AS n FROM material_dossiers WHERE root=? AND source=? AND source_digest=? AND category=?')
       .get(dest, source, first.sourceDigest, first.category)?.n);
     const countKey = JSON.stringify([source, first.sourceDigest, first.category]);
     const planned = plannedDossierCounts.get(countKey) ?? 0;
-    if (count + planned + group.length > 64) { conflict(); continue; }
+    if (count + planned + pending.length > 64) {
+      if (correction?.priorId) throw new ShelfNotice('当前档案已达记录上限，旧依据仍保留。');
+      conflict(); continue;
+    }
     if (!apply) { plannedDossierCounts.set(countKey, planned + group.length); continue; }
     // The field's linked correction chain is a single atomic unit. A retry
     // sees all of it or none; no orphaned priorId can become current.
     db.exec('SAVEPOINT portable_dossier');
     try {
-      let priorId: string | undefined;
-      for (const row of group) {
+      for (const row of pending) {
         const id = randomUUID();
         const record = { ...row.record, id, ...(priorId ? { priorId } : {}) };
         db.prepare('INSERT INTO material_dossiers(id,root,source_key,source,source_digest,category,field,record,related_use_id) VALUES(?,?,?,?,?,?,?,?,NULL)')
@@ -565,7 +593,8 @@ export async function copyShelfKnowledge(db: DatabaseSync, dest: string, records
         priorId = id;
       }
       db.exec('RELEASE portable_dossier');
-      report.added += group.length;
+      report.existing += group.length - pending.length;
+      report.added += pending.length;
     } catch (error) {
       db.exec('ROLLBACK TO portable_dossier; RELEASE portable_dossier');
       throw error;

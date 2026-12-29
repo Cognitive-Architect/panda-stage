@@ -14,6 +14,9 @@ import { collectShelfKnowledge, copyShelfKnowledge, knowledgeReport, knowledgeSo
 import { identifyLibrarySource } from './desktop-automation-library-index';
 
 export type ShelfTransferAuthorization = (file: string, covers?: boolean, subtree?: boolean) => void;
+// Set by the native picker from its own reviewed selection. The automation
+// transfer contract deliberately has no option for overriding a local edit.
+type TransferAction = ArsenalTransfer & { correctionPriorId?: string };
 
 type Reason = 'missing' | 'changed' | 'conflicts' | 'unverified';
 
@@ -74,8 +77,10 @@ async function locate(root: string, candidate: ArsenalCard['candidate'], hashes:
 
 // Each inserted row is independent and idempotent. A stopped copy can be
 // retried without deleting either shelf or overriding destination decisions.
-export async function transferShelf(db: DatabaseSync, directory: string, action: ArsenalTransfer,
+export async function transferShelf(db: DatabaseSync, directory: string, action: TransferAction,
   signal = new AbortController().signal, authorize?: ShelfTransferAuthorization, assertStore?: () => void) {
+  if (action.correctionPriorId && (authorize || action.type !== 'restore' || !action.apply || action.knowledgeDossierIds?.length !== 1))
+    throw new ShelfNotice('仅可在工作台核对一组档案后采用来件。');
   if (action.knowledgeOnly && (!action.includeKnowledge || action.ids))
     throw new ShelfNotice('仅辅助知识不能与所选卡片混合。');
   if (action.type === 'backup' && ((action.knowledgeHandoff && (!action.includeKnowledge || !action.knowledgeOnly || action.ids)) ||
@@ -158,7 +163,7 @@ export async function transferShelf(db: DatabaseSync, directory: string, action:
 }
 
 async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<ShelfRecord> | ShelfRecord[],
-  filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], actors: TransferActorPlan, action: ArsenalTransfer, signal: AbortSignal, report: ArsenalTransferReport,
+  filters: ShelfRecords['filters'], knowledge: readonly PortableKnowledge[], actors: TransferActorPlan, action: TransferAction, signal: AbortSignal, report: ArsenalTransferReport,
   check: () => void, authorize?: ShelfTransferAuthorization) {
   check();
   const offset = action.issueOffset ?? 0;
@@ -299,7 +304,11 @@ async function copyShelf(db: DatabaseSync, dest: string, items: AsyncIterable<Sh
   check();
   if (report.knowledge) {
     const availability = new Map<string, 'verified' | 'pending'>();
-    await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget, availability);
+    const selected = !authorize && action.type === 'restore' && action.knowledgeDossierIds?.length === 1
+      ? report.knowledgeDossiers?.samples.find(row => row.id === action.knowledgeDossierIds![0]) : undefined;
+    if (action.correctionPriorId && !selected) throw new ShelfNotice('所选档案已变化，请重新预览。');
+    await copyShelfKnowledge(db, dest, knowledge, action.apply, report.knowledge, addProblem, signal, check, authorizeTarget, availability,
+      selected && { selected, priorId: action.correctionPriorId });
     report.knowledgeSources = knowledgeSourceInventory(knowledge, action.knowledgeSourceOffset, availability);
   }
   check();
