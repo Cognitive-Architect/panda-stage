@@ -160,6 +160,51 @@ it('reviews and transfers selected originals, trial, corrected actor and project
   } finally {sourceShelf.close();targetShelf.close();await rm(folder,{recursive:true,force:true});}
 });
 
+it('streams a standalone FLA over 64 MiB and discards a substitution during confirmed copy', async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), 'arsenal-large-')));
+  const library = path.join(folder, 'library');
+  await mkdir(library);
+  const sender = createArsenalShelf(folder, async value => Buffer.from(value, 'base64'));
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  try {
+    const sourcePath = path.join(library, 'large.fla');
+    const block = Buffer.alloc(1024 * 1024);
+    const size = block.length * 64 + 1;
+    const source = await fs.open(sourcePath, 'wx');
+    try { await source.truncate(size); } finally { await source.close(); }
+    const hash = createHash('sha256');
+    for (let i = 0; i < 64; i++) hash.update(block);
+    const sourceDigest = hash.update(block.subarray(0, 1)).digest('hex');
+    const sourceVersion = selectedSourceVersion(await lstat(sourcePath, { bigint: true }));
+    await sender.run(library, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
+      sourcePath, archiveEntry: undefined, libraryItemName: '蓝方块', frameIndex: 0, frameCount: 1, sourceDigest,
+      sourceVersion, code: '11112222', pngBase64: png, originalSize: { width: 1, height: 1 },
+    }));
+    const { choices } = await sender.bundle({ op: 'list', library });
+    const pack = { op: 'pack' as const, library, destination: folder, projects: [], selections: [choices[0]!.id] };
+    const plan = await sender.bundle(pack);
+    expect(plan.missing).toEqual([]);
+    const confirm = { preview: plan.preview!, authorize: 'local-copy' as const };
+    const sent = await sender.bundle({ ...pack, confirm });
+    expect((await lstat(path.join(sent.directory!, 'originals', 'large.fla'))).size).toBe(size);
+    let partial = '';
+    vi.mocked(openFile).mockImplementation(async (file, flags, mode) => {
+      if (flags === 'wx' && String(file).endsWith('large.fla')) {
+        partial = String(file);
+        const changed = await fs.open(sourcePath, 'r+');
+        try { await changed.write(Buffer.from([1])); } finally { await changed.close(); }
+      }
+      return fs.open(file, flags, mode);
+    });
+    await expect(sender.bundle({ ...pack, confirm })).rejects.toThrow('打包中断');
+    expect((await lstat(partial)).size).toBe(0);
+    await expect(lstat(path.join(path.dirname(partial), '..', 'collection.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    vi.mocked(openFile).mockImplementation(fs.open);
+    sender.close(); await rm(folder, { recursive: true, force: true });
+  }
+});
+
 it('hands off only selected ZIP members and their records, rejecting a changed member or unlisted addition', async () => {
   const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), 'arsenal-members-')));
   const library = path.join(folder, 'library'), target = path.join(folder, 'target');

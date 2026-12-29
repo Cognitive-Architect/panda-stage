@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, opendir, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, opendir, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import JSZip from 'jszip';
@@ -9,7 +9,8 @@ import { selectedXflCopy } from '../services/fla-xfl-handoff';
 import { listZipFlas, readZipFla, verifyBundleZip } from '../services/fla-library-zip';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { BundleLinks, type BundleAction, type BundleSummary } from '../../shared/arsenal-bundle';
-import { canonicalPortableProjectRoot, readPortableFile, readVerifiedSeal } from '../services/portable-project-seal';
+import { canonicalPortableProjectRoot, readPortableFile, readVerifiedSeal, scanPortableFile } from '../services/portable-project-seal';
+import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-limits';
 import { queryWindowsFileAvailability } from '../services/windows-volume';
 import { resolveLibraryContainedMetadata } from './desktop-automation-library';
 import { pinDestination } from './arsenal-shelf-transfer';
@@ -33,6 +34,7 @@ const maxIndex = 8 * 1024 * 1024;
 const projectFile = (index: number) => 'project-' + (index + 1) + '.json';
 const stale = () => new ShelfNotice('交接内容或位置已变化，请重新预览。');
 type Choice = BundleSummary['choices'][number];
+type Original = Buffer | { name: string; length: number; hash: string };
 type Selection = { choice: Choice; archiveEntry?: string; hash?: string; card?: ShelfRecord; knowledge?: PortableKnowledge[] };
 
 function selections(items: ShelfRecord[], records: PortableKnowledge[]) {
@@ -153,7 +155,7 @@ async function localOriginal(root: string, name: string) {
   if (metadata.reason || metadata.root !== root || metadata.source !== path.join(root, name) ||
       metadata.before.nlink !== 1n ||
       await queryWindowsFileAvailability(metadata.source, new AbortController().signal) !== 'local') return;
-  if (await realpath(metadata.source) === metadata.source) return metadata.source;
+  if (await realpath(metadata.source) === metadata.source) return metadata;
 }
 
 async function original(root: string, name: string, rows: Selection[], remaining: number, sealedHash?: string) {
@@ -168,7 +170,14 @@ async function original(root: string, name: string, rows: Selection[], remaining
   try {
     const file = await localOriginal(root, name);
     if (!file) return;
-    if (members && !sealedHash) return await packMembers(file, members, limit);
+    if (members && !sealedHash) return await packMembers(file.source, members, limit);
+    // A complete FLA can exceed the in-memory limit for a single member.
+    // Keep only its receipt in the plan and stream the original separately.
+    if (/\.fla$/iu.test(name) && file.before.size > BigInt(limit)) {
+      const scan = await scanPortableFile(root, name.split('/'), Math.min(remaining, FLA_IMPORT_LIMITS.maxSourceBytes));
+      if (scan.sha256 === expected) return { name, length: scan.byteCount, hash: expected };
+      return;
+    }
     data = await readPortableFile(root, name.split('/'), limit);
   } catch { return; } // Missing, redirected or offline media are reported per selection.
   if (sha(data) !== expected) return;
@@ -184,7 +193,7 @@ async function expandedCopy(root: string, name: string, rows: Selection[], remai
   try {
     const file = await localOriginal(root, name);
     if (!file) return;
-    const { bytes, sha256 } = await readFlaSourceBytes(file, undefined, version);
+    const { bytes, sha256 } = await readFlaSourceBytes(file.source, undefined, version);
     if (rows.some(row => row.hash !== sha256)) return;
     const targets = rows.map(row => row.card!.card.candidate);
     const data = await selectedXflCopy(bytes, targets, Math.min(remaining, 64 * 1024 * 1024));
@@ -245,7 +254,7 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
   const result: BundleSummary = { choices: [], projects: [], missing: [], bytes: 0 };
   const works: Awaited<ReturnType<typeof inspectProject>>[] = [];
   const files = new Map<string, Buffer>();
-  const originals = new Map<string, Buffer>();
+  const originals = new Map<string, Original>();
   let remaining = 512 * 1024 * 1024;
   if (action.op !== 'open') {
     const source = await canonicalPortableProjectRoot(action.library);
@@ -275,7 +284,7 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
       if (copy) {
         // A folder version belongs to the sending machine. Rebase only the
         // selected cards and their role links onto the actual portable bytes.
-        const hash = sha(data);
+        const hash = sha(copy.data);
         for (const row of group) {
           const item = row.card!;
           const candidate = { ...item.card.candidate, relativePath: output, sourceVersion: 'shelf:' + item.card.candidate.code };
@@ -299,7 +308,7 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
       packed.flatMap(row => row.knowledge ?? []));
     const index = Buffer.from(JSON.stringify(manifest.parse({ format: 'arsenal-collection-v1',
       projects: action.projects.map(row => row.sha256), links,
-      originals: [...originals].map(([name, data]) => ({ name, hash: sha(data) })), shelf: sha(shelf) })));
+      originals: [...originals].map(([name, data]) => ({ name, hash: Buffer.isBuffer(data) ? sha(data) : data.hash })), shelf: sha(shelf) })));
     if (index.length > maxIndex) throw new ShelfNotice('清单过大，请分批交接。');
     files.set(shelfName, shelf);
     result.bytes = [...files.values(), ...originals.values(), index].reduce((n, data) => n + data.length, 0);
@@ -317,7 +326,8 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
     const output = pinDestination(directory, directory);
     // Only new, exclusive files. Publish the manifest last so a partial copy
     // cannot be treated as a completed handoff.
-    const put = async (parts: string[], bytes: Buffer) => {
+    const put = async (parts: string[], bytes: Original) => {
+      if (!Buffer.isBuffer(bytes) && !await localOriginal(source, bytes.name)) throw stale();
       let parent = directory;
       for (const part of parts.slice(0,-1)) {
         parent = path.join(parent, part);
@@ -327,7 +337,17 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
       }
       if (await realpath(parent) !== parent) throw stale();
       check(); origin.check(); target.check(); output.check();
-      await writeFile(path.join(parent, parts.at(-1)!), bytes, { flag: 'wx', mode: 0o600 });
+      const file = path.join(parent, parts.at(-1)!);
+      if (Buffer.isBuffer(bytes)) return writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
+      const sink = await open(file, 'wx', 0o600);
+      try {
+        const copied = await scanPortableFile(source, bytes.name.split('/'), bytes.length, undefined, sink);
+        if (copied.sha256 !== bytes.hash || copied.byteCount !== bytes.length) throw stale();
+      } catch (error) {
+        // Do not leave a substituted or incomplete original in the recipient's directory.
+        await sink.truncate(0);
+        throw error;
+      } finally { await sink.close(); }
     };
     try {
       for (const [name, data] of files) await put([name], data);

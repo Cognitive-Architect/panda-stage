@@ -95,7 +95,7 @@ export async function readPortableFile(canonical: string, parts: string[], limit
 
 /** Bounded resident memory irrespective of the detached file length. An
  * optional selected range comes from the same handle as the full byte hash. */
-async function scanPortableFile(canonical: string, parts: string[], limit: number,
+export async function scanPortableFile(canonical: string, parts: string[], limit: number,
   range?: { offset: number; limit: number }, sink?: Awaited<ReturnType<typeof open>>) {
   return withPortableFile(canonical, parts, limit, async (handle, size, fileIdentity) => {
     if (range && (range.offset < 0 || (size ? range.offset >= size : range.offset !== 0))) throw denied();
