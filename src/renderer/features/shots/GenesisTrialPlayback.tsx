@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2, Pause, Play, Video } from 'lucide-react';
-import { contactRun, lastTrialFrame, performanceCheckpoints } from '../../../domain/scene/performanceReview';
+import { TrialContactInspector } from './TrialContactInspector';
+import { lastTrialFrame, performanceCheckpoints } from '../../../domain/scene/performanceReview';
 import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { prepareShotCamera } from '../../../domain/shot-camera';
 import { Button, IconButton } from '../../ui';
@@ -46,44 +47,6 @@ export type TrialLane = {
   project: Project; shot: Shot; next?: Shot; trial: { camera: CameraView };
   performances: readonly PlannedPerformanceRow[];
 };
-type Hold = { hand: number; prop: number; first: number; last: number };
-function HoldInspector({ lane, frame, label, seek }: {
-  lane: TrialLane; frame: number; label: string; seek(frame: number): void;
-}) {
-  const { project, shot } = lane;
-  const marks = useMemo(() => shot.layers.flatMap(layer => (layer.contactMarks ?? []).filter(m => m.kind === 'grip')
-    .map(mark => ({ label: layer.name + ' · ' + mark.name, layerId: layer.id, markId: mark.id }))), [shot]);
-  const [hold, setHold] = useState<Hold>({ hand: 0, prop: 1, first: 0, last: 0 });
-  const [checked, setChecked] = useState<Hold>();
-  const run = useMemo(() => {
-    if (!checked || checked !== hold || !marks[hold.hand] || !marks[hold.prop]) return [];
-    return contactRun(project, shot, { ...hold, hand: marks[hold.hand]!, prop: marks[hold.prop]! });
-  }, [hold, checked, project, shot, marks]);
-  if (marks.length < 2) return null;
-  const firstProblem = run.find(r => r.status === 'conflict');
-  const current = run.find(r => r.frame === frame);
-  const hand = marks[hold.hand], prop = marks[hold.prop];
-  const set = (values: Partial<Hold>) => { setHold({ ...hold, ...values }); setChecked(undefined); };
-  return <details>
-    <summary>核对握持</summary>
-    <div className="genesis-trial-controls">
-      {(['hand', 'prop'] as const).map(key => <select key={key} value={hold[key]} aria-label={label + (key === 'hand' ? '手部' : '道具')}
-        onChange={e => set({ [key]: Number(e.currentTarget.value) })}>
-        {marks.map((m, i) => <option key={i} value={i}>{m.label}</option>)}
-      </select>)}
-      <Button variant="secondary" onClick={() => set({ first: frame, last: Math.max(frame, hold.last) })}>起 {hold.first + 1}</Button>
-      <Button variant="secondary" onClick={() => set({ last: frame, first: Math.min(hold.first, frame) })}>止 {hold.last + 1}</Button>
-      <Button variant="secondary" disabled={!hand || !prop || hand.layerId === prop.layerId} onClick={() => setChecked(hold)}>检查握点</Button>
-      {firstProblem && <Button onClick={() => seek(firstProblem.frame)}>{firstProblem.reason === 'wrong-owner' ? '错握' : '脱手'} · {firstProblem.frame + 1}</Button>}
-    </div>
-    {current && <output>{current.status === 'confirmed' ? '握点吻合' : current.status === 'unobserved' ? '未查' :
-      current.reason === 'wrong-owner' ? '检查挂接对象' : '调整手或握点'}
-      {current.gap !== undefined && ' · ' + current.gap.toFixed(1) + ' px'}
-      {current.handSpeed !== undefined && current.propSpeed !== undefined &&
-        ' · 手 ' + Math.round(current.handSpeed) + ' / 物 ' + Math.round(current.propSpeed) + ' px/s'}</output>}
-  </details>;
-}
-
 export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLane; root: string }) {
   const fps = a.project.fps;
   const last = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
@@ -160,7 +123,7 @@ export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLan
           {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={acrossCut ? 0 : timeMs} actualCamera={actualCamera} frame={acrossCut ? 0 : frame} seek={acrossCut ? () => {} : seek} /> :
             <p>{acrossCut ? '无下镜' : '本段已结束'}</p>}
           {!acrossCut && current && <div>{current.labels.join(' · ')} {current.names.join('、')} {current.issues.join('、')}</div>}
-          {!acrossCut && <HoldInspector lane={lane} frame={frame} label={label} seek={seek} />}
+          <div hidden={acrossCut || !shot}><TrialContactInspector key={lane.shot.id} project={lane.project} shot={lane.shot} frame={frame} label={label} seek={seek} /></div>
         </section>;
       })}
     </div>

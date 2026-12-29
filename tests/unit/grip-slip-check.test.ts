@@ -108,6 +108,25 @@ it('finds a mid-hold break before the end pose, respects release and keeps separ
   expect(run.some(row => row.frame >= 10)).toBe(false);
 });
 
+it('requires joint movement and seen frames for an inferred grip, and keeps corrections local to a frame', () => {
+  const { project, handPoint, propPoint, bagLayerId, handLayerId } = buildHeldBagFixture();
+  const shot = project.shots[0]!;
+  const bag = shot.layers.find(layer => layer.id === bagLayerId)!;
+  bag.x = 200; bag.y = 300;
+  const input = { first: 2, last: 6, hand: handPoint, prop: propPoint, visible: [2,3,4,5,6] };
+  expect(contactRun(project, shot, { ...input, last: 2 })[0]).toMatchObject({ status: 'unverified', reason: 'coincidence' });
+  expect(contactRun(project, shot, input)[2]).toMatchObject({ status: 'likely', reason: 'co-motion' });
+  expect(contactRun(project, shot, { ...input, hidden: [3] })[2]?.status).toBe('unverified');
+  const checked = contactRun(project, shot, { ...input, confirmed: [3], penetration: [5] });
+  expect(checked[1]).toMatchObject({ status: 'confirmed', reason: 'observed' });
+  expect(checked[3]).toMatchObject({ status: 'conflict', reason: 'penetration' });
+  expect(checked[0]?.status).toBe('likely');
+  bag.parentLayerId = handLayerId;
+  expect(contactRun(project, shot, input)[0]?.reason).toBe('attachment');
+  bag.parentLayerId = IDS.layerChar;
+  expect(contactRun(project, shot, input)[0]?.reason).toBe('wrong-owner');
+});
+
 describe('grip slip inspection (#2140)', () => {
   it('pinpoints mid-hold bag slip frame while ignoring intentional baseline offset and post-release free-fall', () => {
     const f = buildHeldBagFixture();

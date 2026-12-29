@@ -64,6 +64,8 @@ export type ContactCheck = {
   first: number; last: number;
   hand: GripSlipCheckInput['handPoint']; prop: GripSlipCheckInput['propPoint'];
   hidden?: readonly number[];
+  confirmed?: readonly number[];
+  penetration?: readonly number[];
   /** Only positively observed frames can support a visual inference. */
   visible?: readonly number[];
 };
@@ -78,6 +80,7 @@ export function contactRun(project: Project, shot: Shot, check: ContactCheck) {
   const last = Math.min(check.last, lastTrialFrame(shot.durationMs, project.fps));
   const marked = 'markId' in check.hand && 'markId' in check.prop;
   const hidden = new Set(check.hidden), visible = new Set(check.visible);
+  const checked = new Set(check.confirmed), clashes = new Set(check.penetration);
   const samples = Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => {
     const frame = first + i, timeMs = frameTimeMs(frame, project.fps);
     const owner = prop && resolveLayerParentBindingAtTime(prop, timeMs).parentLayerId;
@@ -98,13 +101,15 @@ export function contactRun(project: Project, shot: Shot, check: ContactCheck) {
       return d === undefined ? undefined : d * project.fps;
     };
     const row = { ...sample, neighbours, handSpeed: speed('hand'), propSpeed: speed('prop') };
+    if (clashes.has(frame) && !hidden.has(frame)) return { ...row, status: 'conflict', reason: 'penetration' } as const;
     if (gap === undefined) return { ...row, status: 'unobserved', reason: 'unavailable' } as const;
     if (owner && owner !== check.hand.layerId) return { ...row, status: 'conflict', reason: 'wrong-owner' } as const;
     if (marked && gap > 2) return { ...row, status: 'conflict', reason: 'separation' } as const;
+    if (checked.has(frame)) return { ...row, status: 'confirmed', reason: 'observed' } as const;
     if (marked || owner === check.hand.layerId)
       return { ...row, status: 'confirmed', reason: marked ? 'grip-marks' : 'attachment' } as const;
     const nearby = samples.slice(Math.max(0, i - 2), i + 3);
-    const stable = nearby.length >= 3 && nearby.every(s => visible.has(s.frame) && s.gap !== undefined &&
+    const stable = nearby.length >= 3 && nearby.every(s => !clashes.has(s.frame) && visible.has(s.frame) && s.gap !== undefined &&
       s.gap <= 2 && (!s.owner || s.owner === check.hand.layerId)) &&
       nearby.some(s => (distance(s.hand, sample.hand) ?? 0) > 2 && (distance(s.prop, sample.prop) ?? 0) > 2);
     return stable ? { ...row, status: 'likely', reason: 'co-motion' } as const
