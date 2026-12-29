@@ -2,29 +2,39 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildEditorStageRenderModel,
   evaluateShotAtTime,
+  ProjectSchema,
+  type Project,
+  type Shot,
 } from '../../src/domain';
+import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { buildEditorDirectStagePlan, editorPlaybackFrame, sameEditorPlaybackFrame } from '../../src/renderer/features/canvas/editorDirectStageModel';
 import { canvasImageResourceKey } from '../../src/renderer/features/canvas/canvasImageResources';
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { buildProject } from './domain/testProject';
 
+function playbackPlans(project: Project, shot: Shot) {
+  const images = new Map(project.assets.filter(row => row.kind === 'image').map(row => [row.id, {} as HTMLImageElement]));
+  return (time: number) => {
+    const evaluatedShot = evaluateShotAtTime(shot, time, project);
+    const plan = buildEditorDirectStagePlan({
+      project, evaluatedShot, stageModel: buildEditorStageRenderModel(project, shot, evaluatedShot),
+      stageWidth: project.width, stageHeight: project.height,
+      currentReadyImages: images, imagesByResourceKey: new Map(), hasCoverageMasks: false, hasOcclusionSplits: false,
+    });
+    if (!plan.supported) throw Error(plan.reason);
+    return plan;
+  };
+}
+
 describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing store', () => {
   it('retains only identical painted poses, including the camera, caption and exact decoded part', () => {
     const project = buildProject(), shot = project.shots[0]!;
-    const images = new Map(project.assets.filter(row => row.kind === 'image').map(row => [row.id, {} as HTMLImageElement]));
-    const frame = (time: number) => {
-      const evaluatedShot = evaluateShotAtTime(shot, time, project);
-      const plan = buildEditorDirectStagePlan({
-        project, evaluatedShot, stageModel: buildEditorStageRenderModel(project, shot, evaluatedShot),
-        stageWidth: project.width, stageHeight: project.height,
-        currentReadyImages: images, imagesByResourceKey: new Map(), hasCoverageMasks: false, hasOcclusionSplits: false,
-      });
-      if (!plan.supported) throw Error(plan.reason);
-      return plan;
-    };
+    const frame = playbackPlans(project, shot);
     const first = frame(0);
     const hold = { ...first, model: { ...structuredClone(first.model), timeMs: 42 } };
+    hold.model.layers.at(-1)!.talkingAnimationElapsedMs = 42;
     const options = { pixelRatio: 1, camera: { centerX: 960, centerY: 540, zoom: 1 }, captions: [{ id: '1', text: '听' }] };
     const prior = editorPlaybackFrame(first, options);
     expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame(hold, options))).toBe(true);
@@ -38,6 +48,29 @@ describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing
     expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame({ ...hold, borrowedImages: replaced }, options))).toBe(false);
     layer.render.opacity = 0.37;
     expect(sameEditorPlaybackFrame(prior, editorPlaybackFrame(hold, options))).toBe(false);
+  });
+
+  it('reuses an evaluated hold without serializing its action but redraws the next pose', () => {
+    const base = buildBoneFixture();
+    const action = {
+      id: crypto.randomUUID(), name: 'hold then move', kind: 'layered',
+      tracks: [{ partId: base.partIds[0], property: 'transform.offsetX',
+        keys: [0, 125, 250].map(timeMs => ({ timeMs, value: timeMs === 250 ? 12 : 0, interpolationToNext: 'linear' })) }],
+    };
+    const cast = ProjectSchema.parse({ ...base.project, characters: base.project.characters.map(
+      c => c.id === base.characterId ? { ...c, actions: [action] } : c) });
+    const project = upsertCharacterActionEvent(cast, base.shotId, base.layerId, { actionId: action.id, startMs: 0, endMs: 1200 });
+    const shot = project.shots.find(s => s.id === base.shotId)!;
+    const planAt = playbackPlans(project, shot);
+    const frame = (time: number) => {
+      const plan = planAt(time);
+      expect(plan.model.layers.some(l => l.layeredCharacterAction?.action.id === action.id)).toBe(true);
+      return editorPlaybackFrame(plan, { pixelRatio: 1 });
+    };
+    const first = frame(42);
+    expect(first?.drawing).not.toContain(action.name);
+    expect(sameEditorPlaybackFrame(first, frame(83))).toBe(true);
+    expect(sameEditorPlaybackFrame(first, frame(250))).toBe(false);
   });
 
   it('adapts EditorStageRenderModel to StageRenderModel reusing decoded images and continuity resource keys', () => {

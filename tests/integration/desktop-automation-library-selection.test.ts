@@ -3675,6 +3675,36 @@ it('observes exact native ending and starting previews of ordered casting steps 
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 }, 25_000);
 
+it('picks the final held frame of the exact occurrence without crossing a replacement or a gap', async () => {
+  const { prepareFlaStaticSnapshotDisplaySource } = await import('../../src/main/services/fla-static-snapshot-svg-builder');
+  const archive = await JSZip.loadAsync(await twoActors());
+  const doc = await archive.file('DOMDocument.xml')!.async('string');
+  const actors = '<DOMSymbolInstance libraryItemName="乙/背面" symbolType="graphic"/>'.repeat(2);
+  const frame = (index: number, duration: number, elements = actors) =>
+    `<DOMFrame index="${index}" duration="${duration}"><elements>${elements}</elements></DOMFrame>`;
+  archive.file('DOMDocument.xml', doc.replace(/<frames>.*?<\/frames>/u,
+    '<frames>' + frame(0, 2) + frame(2, 3) + frame(5, 1) + frame(6, 1, '') + frame(7, 1) + frame(8, 2) + '</frames>'));
+  const execution = { shouldContinue: () => true, yieldToEventLoop: async () => {} };
+  const prepared = await prepareFlaStaticSnapshotDisplaySource(await archive.generateAsync({ type: 'nodebuffer' }), 'catalog', execution);
+  if (!prepared.ok) throw Error('Expected a readable scene');
+  const ranges = async (frameIndex: number) => {
+    const scene = prepared.source.sceneTimelines[0]!;
+    const context = prepared.source.buildSceneFrameContext(scene.xml, frameIndex, 'scene:0');
+    const right = context.ok && context.value.layers[0]?.elements[1];
+    if (!right || right.kind !== 'symbol' || !right.sourceAddress) throw Error('Expected the second actor');
+    const result = await motionRanges.discoverFlaSourceMotionRanges(prepared.source, execution, undefined,
+      { sourceTimelineIndex: 0 }, { frameIndex, address: right.sourceAddress });
+    return result.rows.map(row => row.query);
+  };
+  const right = { sourceAddress: 'scene:0/layer-0-span-2/1', endFrameIndex: 4 };
+  await expect(ranges(2)).resolves.toMatchObject([{ ...right, startFrameIndex: 2 }]);
+  await expect(ranges(3)).resolves.toMatchObject([{ ...right, startFrameIndex: 3 }]);
+  await expect(ranges(4)).resolves.toMatchObject([{ ...right, startFrameIndex: 3 }]);
+  await expect(ranges(5)).resolves.toEqual([]);
+  await expect(ranges(7)).resolves.toEqual([]);
+  await expect(ranges(9)).resolves.toMatchObject([{ startFrameIndex: 8, endFrameIndex: 9 }]);
+});
+
 it('adopts an explicit duplicate occurrence at a later Scene frame, preserving its editable Graphic and refusing a shifted loop phase', async () => {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-later-graphic-')));
   const archive = await JSZip.loadAsync(await twoActors());
