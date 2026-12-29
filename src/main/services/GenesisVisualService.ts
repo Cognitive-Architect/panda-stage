@@ -436,20 +436,22 @@ export class GenesisVisualService {
       } else if (edit.kind === 'gap-patch') {
         const scope = resolveGapPatchSource(project, edit);
         const pins: LocalPropPngPin[] = [];
-        await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+        const basePixels = await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+        if (scope.prior) await readLocalPropPng(request.projectRoot, scope.prior, check => pins.push(check));
         let bytes: Uint8Array;
         if (edit.fill.kind !== 'inferred-color') {
-          const pixels = await readLocalPropPng(request.projectRoot, scope.donor!.asset, check => pins.push(check));
-          const crop = edit.crop;
+          const pixels = scope.donor ? await readLocalPropPng(request.projectRoot, scope.donor.asset, check => pins.push(check)) : basePixels;
+          const crop = scope.sourceCrop;
           let nonempty = false;
           for (let y = crop.y; !nonempty && y < crop.y + crop.height; y++)
             for (let x = crop.x; x < crop.x + crop.width; x++) if (pixels.data[(y * pixels.width + x) * 4 + 3]) { nonempty = true; break; }
           if (!nonempty) throw new Error('登记隐藏裁片为空，不能当作恢复原画。');
-          bytes = cropLocalPropPng(pixels, crop);
-        } else bytes = paintLocalPropPlaceholder(edit.crop, edit.fill.color);
+          bytes = cropLocalPropPng(pixels, crop, edit.finish);
+        } else bytes = paintLocalPropPlaceholder(edit.crop, edit.fill.color, edit.finish);
         if (!(await Promise.all(pins.map(check => check.localNow()))).every(Boolean) || !pins.every(check => check.stillCurrent()))
           throw new Error('所选原图尚未确认在本机或登记已变化，请重新预演。');
-        image = await prepare(bytes, scope.frameDonor ? '登记序列画格 · 裁片' : scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
+        image = await prepare(bytes, edit.fill.kind === 'nearby' ? '缺口 · 邻近纹理' : edit.fill.kind === 'borrowed' ? '缺口 · 借图'
+          : scope.frameDonor ? '登记序列画格 · 裁片' : scope.donor ? '登记隐藏原画 · 裁片' : '缺口 · 推测补色', 'prop', gapPatchDerivedSource(project, edit, scope));
       } else if (edit.kind === 'prop-cutout') {
         original = localPropCropSource(project, edit).asset;
         const pixels = edit.foreground.kind === 'crop' || edit.repair.kind === 'color-fill'
@@ -644,7 +646,7 @@ export class GenesisVisualService {
             const actualAsset = project.assets.find(row => row.id === actualId);
             const expectedAsset = result.project.assets.find(row => row.id === image?.id);
             if (!sameLayer(result.layerId) || !sameLayer(captured.edit.layerId) ||
-              (fill.kind !== 'inferred-color' && !sameLayer(fill.layerId)) ||
+              ((fill.kind === 'registered-hidden' || fill.kind === 'registered-frame') && !sameLayer(fill.layerId)) ||
               (fill.kind === 'registered-frame' && stableReceiptJson(project.animations.find(row=>row.id===fill.animationId)) !==
                 stableReceiptJson(captured.project.animations.find(row=>row.id===fill.animationId))) ||
               actualAsset?.kind !== 'image' || expectedAsset?.kind !== 'image' ||
@@ -739,6 +741,7 @@ export class GenesisVisualService {
                   const scope = resolveGapPatchSource(base, captured.edit);
                   const pins: LocalPropPngPin[] = [];
                   await readLocalPropPng(request.projectRoot, scope.original, check => pins.push(check));
+                  if (scope.prior) await readLocalPropPng(request.projectRoot, scope.prior, check => pins.push(check));
                   if (scope.donor) await readLocalPropPng(request.projectRoot, scope.donor.asset, check => pins.push(check));
                   // After all bounded byte reads, ensure neither pathname or
                   // identity changed while the other source was checked.

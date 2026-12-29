@@ -955,6 +955,13 @@ it('adopts registered hidden pixels and explicit inferred color as two independe
   editorProjectStore.open(root, before);
   try {
     const sessionId = randomUUID();
+    const discovery = await executeGenesisVisualCommand(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
+      command: { name: 'visual.plan', session: { sessionId, projectId: before.id, instanceId: editorProjectStore.getProjectInstanceId() },
+        edit: { kind: 'gap-sources', shotId, layerId: first.layer.id } },
+    }), { planVisual: () => { throw Error('read only'); }, commitVisual: () => { throw Error('read only'); } } as never, () => true);
+    expect(discovery).toMatchObject({ ok: true, data: { changed: false, sourceSha256: target.asset.sha256,
+      sources: [{ route: 'registered-hidden', sourceSha256: hidden.asset.sha256 }] } });
     const reply = await executeGenesisVisualCommand(DesktopAutomationRendererRequestSchema.parse({
       appVersion: 'test', requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
       command: { name: 'visual.plan', session: { sessionId, projectId: before.id, instanceId: editorProjectStore.getProjectInstanceId() }, edit: restored },
@@ -1008,6 +1015,27 @@ it('adopts registered hidden pixels and explicit inferred color as two independe
   expect(await readFile(path.join(root, target.asset.relativePath))).toEqual(target.bytes);
   expect(await readFile(path.join(root, hidden.asset.relativePath))).toEqual(hidden.bytes);
   expect(await visual.plan({ ...capture(), edit: restored })).toMatchObject({ ok: false });
+  const local = { ...source, crop: restored.crop, replace: { layerId: a.layer.id, assetSha256: a.asset.sha256! },
+    fill: { kind: 'nearby' as const, sourceX: 2, sourceY: 2 },
+    finish: { feather: 0, direction: 'mirror-x' as const, red: 5, green: 0, blue: -2 } };
+  const trial = await plan(local);
+  expect(trial.layerId).toBe(a.layer.id);
+  expect(capture().project.shots).toEqual(saved.shots);
+  const changed = await commit(local);
+  expect(changed.visualLayerId).toBe(a.layer.id);
+  const reopened = (await projects.open(root)).project;
+  const replaced = reopened.shots[0]!.layers.find(row => row.id === a.layer.id)!;
+  if (replaced.source.kind !== 'asset') throw Error('expected a replacement patch');
+  const alteredId = replaced.source.assetId;
+  const altered = reopened.assets.find(row => row.id === alteredId)!;
+  expect(altered).toMatchObject({ derivedSource: { gapPatch: { basis: 'nearby', sourceX: 2, sourceY: 2,
+    sourceSha256: target.asset.sha256, targetSha256: target.asset.sha256, finish: local.finish } } });
+  expect([...decodePngBufferToRgba(await readFile(path.join(root, altered.relativePath))).data.slice(0, 4)]).toEqual([17, 24, 34, 255]);
+  expect(reopened.shots[0]!.layers.find(row => row.id === b.layer.id)).toEqual(b.layer);
+  expect(reopened.shots[0]!.timelineEvents).toEqual(shot.timelineEvents);
+  expect(await visual.plan({ ...capture(), edit: local })).toMatchObject({ ok: false });
+  expect(editor.undo()).toBe(true);
+  expect(capture().project.shots).toEqual(saved.shots);
   expect(editor.undo()).toBe(true);
   expect(capture().project.shots[0]!.layers.some(row => row.id === firstPatchId)).toBe(true);
   expect(capture().project.shots[0]!.layers.some(row => row.id === secondPatchId)).toBe(false);

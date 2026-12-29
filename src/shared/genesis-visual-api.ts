@@ -1,5 +1,6 @@
 import { SupplementCandidateSchema, SupplementTryEditSchema, SupplementReviewEditSchema, SupplementReviewSchema } from './part-supplement-api';
 import { CompositionCropSchema } from '../domain/models/compositionCrop';
+import { GapBorrowRoute, GapFinishSchema, GapFollowSchema, GapIntervalSchema } from '../domain/models/asset';
 import { SourceVersionSchema } from '../domain/models/localProp';
 import { z } from 'zod';
 import { SupplementOrderCommand, SupplementOrders } from './supplement-order-api';
@@ -52,7 +53,12 @@ export const GenesisVisualEditSchema = z.discriminatedUnion('kind', [
     ]),
   }),
   z.strictObject({ kind: z.literal('gap-patch'), ...Scope, layerId: z.uuid(), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema,
+    replace: z.strictObject({ layerId: z.uuid(), assetSha256: z.hash('sha256') }).optional(),
+    finish: GapFinishSchema.optional(), interval: GapIntervalSchema.optional(), follow: GapFollowSchema.optional(),
     fill: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('nearby'), sourceX: z.int().nonnegative(), sourceY: z.int().nonnegative() }),
+      z.strictObject({ kind: z.literal('borrowed'), route: GapBorrowRoute, shotId: z.uuid(), takeId: z.uuid().optional(),
+        layerId: z.uuid(), sourceSha256: z.hash('sha256'), sourceX: z.int().nonnegative(), sourceY: z.int().nonnegative() }),
       z.strictObject({ kind: z.literal('registered-hidden'), layerId: z.uuid(), sourceSha256: z.hash('sha256') }),
       z.strictObject({ kind: z.literal('registered-frame'), layerId: z.uuid(), animationId: z.uuid(),
         animationSha256: z.hash('sha256'), sourceFrameIndex: z.int().nonnegative(), sourceSha256: z.hash('sha256') }),

@@ -2,6 +2,7 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { shotStore } from '../stores/shotStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
+import { inspectGapTarget, listGapBorrowDonors, listRegisteredGapDonors, listRegisteredGapFrameDonors } from '../../domain/services/LocalGapPatchService';
 
 export async function executeGenesisVisualCommand(
   request: DesktopAutomationRendererRequest, actions: GenesisScriptActions, canCommit: () => boolean,
@@ -22,6 +23,19 @@ export async function executeGenesisVisualCommand(
     editorProjectStore.assertProjectOperationIdle();
     const scope = { project: snapshot.project, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision, openInstanceId: instance };
     if (command.name === 'visual.plan') {
+      if (command.edit.kind === 'gap-sources') {
+        const { shotId, layerId } = command.edit;
+        const { project, revision } = snapshot;
+        const target = inspectGapTarget(project, shotId, layerId);
+        if (!target) return fail('请先选择可补片的底图。');
+        const sources = [
+          ...listRegisteredGapDonors(project, shotId, layerId).map(row => ({ ...row, route: 'registered-hidden' })),
+          ...listRegisteredGapFrameDonors(project, shotId, layerId).map(row => ({ ...row, route: 'registered-frame' })),
+          ...listGapBorrowDonors(project, shotId, layerId),
+        ].map(({ asset, ...row }) => ({ ...row, assetId: asset.id, sourceSha256: asset.sha256, width: asset.width, height: asset.height }));
+        return { ok: true, data: { changed: false, revision, shotId, layerId, sourceSha256: target.original.sha256,
+          width: target.original.width, height: target.original.height, sources } };
+      }
       const navigation = shotStore.getNavigationGeneration();
       const plan = await actions.planVisual({ ...scope, edit: command.edit });
       if (!plan.ok) return { ok: false, code: 'COMMAND_FAILED', message: plan.message, ...(plan.localTrialBudget ? { localTrialBudget: plan.localTrialBudget } : {}) };
