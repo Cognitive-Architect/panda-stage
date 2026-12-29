@@ -404,7 +404,7 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
       })();
       const oldLayer = original && original.success ? original.data.layers.find(row => row.id === binding.targetId) : undefined;
       const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
-      const revision = source.propRevisions?.filter(row => row.request.review.causalReview.sequenceId === sequence.id &&
+      const revision = source.propRevisions?.filter(row => !row.request.reviewOnly && row.request.review.causalReview.sequenceId === sequence.id &&
         row.members?.some(member => member.occurrenceId === binding.occurrenceId && member.shotId === binding.shotId &&
           member.targetId === binding.targetId && member.takeId === binding.takeId)).at(-1);
       if (!assetId || oldLayer?.source.kind !== 'asset' || (revision?.request.review.replacementAssetId ?? oldLayer.source.assetId) !== assetId)
@@ -495,7 +495,7 @@ export function musePropEdition(source: GenesisScriptSource, request: MusePropRe
   const adaptation = source.adaptation;
   if (!adaptation || request.compare.workId !== adaptation.workId)
     throw Error('请选择同一作品的明确新版本。');
-  const history = (source.propRevisions ?? []).filter(row => row.members ? row.members.some(item =>
+  const history = (source.propRevisions ?? []).filter(row => !row.request.reviewOnly).filter(row => row.members ? row.members.some(item =>
     item.occurrenceId === request.occurrenceId && item.targetId === request.targetId) :
     row.request.review.occurrenceId === request.occurrenceId && row.request.review.targetId === request.targetId);
   const prior = history.at(-1);
@@ -511,6 +511,7 @@ export function musePropEdition(source: GenesisScriptSource, request: MusePropRe
   // guessing edition ordering from labels or conflating branch-local deltas.
   const editions = new Map<string, { base: string; evidence: string }>();
   for (const receipt of source.propRevisions ?? []) {
+    if (receipt.request.reviewOnly) continue;
     const review = receipt.request.review;
     const base = review.baseVersion ?? adaptation.version, version = review.compare.version;
     if (review.compare.workId !== adaptation.workId || base === version || version === adaptation.version ||

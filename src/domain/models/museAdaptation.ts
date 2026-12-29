@@ -210,6 +210,7 @@ export const MusePropRevisionReviewSchema = z.strictObject({
 export type MusePropRevisionReview = z.infer<typeof MusePropRevisionReviewSchema>;
 const propPerformance = z.strictObject({
   bindingOperationId: z.uuid(), reason: note,
+  keepGripEdits: z.literal(true).optional(),
   grip: z.strictObject({ markId: z.uuid(), point: LayerContactPointSchema, material: key,
     motion: z.strictObject({ action: z.enum(['fold', 'unfold']), startFrame: z.int().nonnegative(),
       endFrame: z.int().positive() }).refine(row => row.startFrame < row.endFrame).optional() }).optional(),
@@ -227,7 +228,8 @@ const propMember = z.strictObject({
 export type MusePropMember = z.infer<typeof propMember>;
 export const MusePropRevisionRequestSchema = z.strictObject({
   sourceId: z.uuid(), operationId: z.uuid(), review: MusePropRevisionReviewSchema, group: group.optional(),
-});
+  reviewOnly: z.enum(['retain', 'candidate']).optional(),
+}).refine(row => !row.reviewOnly || !!row.group);
 export type MusePropRevisionRequest = z.infer<typeof MusePropRevisionRequestSchema>;
 export const MusePropRevisionReceiptSchema = z.strictObject({
   request: MusePropRevisionRequestSchema, projectId: z.uuid(), shotId: z.uuid(),

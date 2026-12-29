@@ -1,5 +1,5 @@
 import { planMuseCausalShorten } from '../../../domain/scene/museCausalCut';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { MuseCausalReviewSchema, MusePropRevisionReviewSchema, type MuseCausalReview, type MusePropRevisionReview, type MusePropRevisionRequest, type MuseCausalBindingReceipt } from '../../../domain/models/museAdaptation';
 import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
@@ -17,6 +17,9 @@ import { MuseCausalTrace } from './MuseCausalTrace';
 import { MuseMiddleChoices } from './MuseMiddleChoices';
 import { MuseRoleChoices } from './MuseRoleChoices';
 import { MusePropGroupControl } from './MusePropGroupControl';
+import { GenesisScriptContext } from './GenesisScriptContext';
+import { musePropLatest, musePropVersions, previewMusePropVersion } from '../../../domain/scene/musePropVersions';
+import { planMusePropRevision } from '../../../domain/scene/musePropRevision';
 import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite, sameMuseSnapshot, getPendingMuseWrite, subscribePendingMuseWrites, reconcileMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
@@ -110,6 +113,7 @@ function Review({ snapshot, source, disabled }: {
 }) {
   const project = snapshot.project;
   const adaptation = source.adaptation!;
+  const viewer = useContext(GenesisScriptContext);
   const [sequenceId, setSequenceId] = useState('');
   const [affected, setAffected] = useState<string[]>([]);
   const [operation, setOperation] = useState<MuseCausalReview['operation']>('delete-scene');
@@ -280,11 +284,23 @@ function Review({ snapshot, source, disabled }: {
   });
   const selectedProp = propSelection && propOptions.find(item => propIdentity(item.row) === propIdentity(propSelection.row));
   const propAsset = selectedProp && project.assets.find(row => row.id === selectedProp.assetId);
-  const priorVersion = selectedProp && (source.propRevisions ?? []).filter(receipt =>
+  const priorVersion = selectedProp && (source.propRevisions ?? []).filter(receipt => !receipt.request.reviewOnly).filter(receipt =>
     receipt.members ? receipt.members.some(member => member.occurrenceId === selectedProp.row.occurrenceId &&
       member.targetId === selectedProp.row.targetId) :
       receipt.request.review.occurrenceId === selectedProp.row.occurrenceId && receipt.request.review.targetId === selectedProp.row.targetId)
     .at(-1)?.request.review.compare.version;
+  const versions = sequenceId && source.propRevisions?.some(row => row.members)
+    ? musePropVersions(project, source, sequenceId, revision) : [];
+  const playVersion = (receipt: NonNullable<GenesisScriptSource['propRevisions']>[number], before: boolean, restore = false) => {
+    try {
+      const view = restore ? planMusePropRevision(project, receipt.request).project : previewMusePropVersion(project, source, receipt, before);
+      const timeline = editorialView(view, receipt.request.review.causalReview.sequenceId);
+      const first = editorialClock(timeline).spans.find(span => receipt.members?.some(item => item.occurrenceId === span.occurrence?.id));
+      if (!first || !isCurrent() || !viewer?.preview(timeline, first.shot.id, 'project', { width: project.width,
+        height: project.height, fit: 'contain', startTimeMs: first.startMs, readOnlySource: project })) throw Error('请关闭其他试播后再试。');
+      setError('');
+    } catch (failure) { setError(failure instanceof Error ? failure.message : '当前版本无法预演。'); }
+  };
   const migrationBinding=affected.length===1&&source.causalBindings?.filter(row=>row.request.sequenceId===sequenceId&&
     row.request.binding.occurrenceId===affected[0]&&row.pictureAsset);
   const soleMigration=Array.isArray(migrationBinding)&&migrationBinding.length===1&&migrationBinding[0]?.request.binding.role==='prop'?migrationBinding[0]:undefined;
@@ -393,6 +409,10 @@ function Review({ snapshot, source, disabled }: {
           </div>;
         })}
       </fieldset>}
+      {!!versions.length && <details><summary>逐镜核对道具</summary>{versions.map(row => <p key={row.operationId}>
+        {row.name} · {row.assetId && project.assets.find(asset => asset.id === row.assetId)?.name} · {row.version} · {row.status}
+        <br />{row.reason} · {row.sourceKeys.map(key => adaptation.excerpts.find(item => item.key === key)?.at.chapter ?? key).join('、')}
+      </p>)}</details>}
       {!!source.propRevisions?.length && <fieldset><legend>已采纳的道具修订</legend>
         {source.propRevisions.map((receipt, index) => {
           const review = receipt.request.review;
@@ -400,10 +420,16 @@ function Review({ snapshot, source, disabled }: {
           const layer = shot?.layers.find(row => row.id === review.targetId);
           const name = project.assets.find(item => item.id === review.replacementAssetId)?.name;
           const priorName = project.assets.find(item => item.id === review.sourceAssetId)?.name;
-          const latest = index === source.propRevisions!.length - 1;
+          const latest = musePropLatest(source, receipt);
+          const mode = receipt.request.reviewOnly;
           return <div key={receipt.request.operationId}>
-            <p>记录 {index + 1} · {shot?.name ?? '原镜头'} · {layer?.name ?? '原道具'} · {name ?? '替换素材'} · 版本 {review.compare.version}</p>
+            <p>记录 {index + 1} · {shot?.name ?? '原镜头'} · {layer?.name ?? '原道具'} · {mode === 'retain' ? '保留 ' + priorName :
+              (mode === 'candidate' ? '定稿候选 ' : '') + (name ?? '替换素材')} · 版本 {mode === 'retain' ? review.baseVersion ?? adaptation.version : review.compare.version}</p>
             {receipt.members && <details><summary>{receipt.members.length} 镜 · {review.baseVersion ?? adaptation.version} 到 {review.compare.version}</summary>
+              {mode !== 'retain' && <>
+                <Button variant="secondary" disabled={!viewer} onClick={() => playVersion(receipt, true)}>连看 {review.baseVersion ?? adaptation.version}</Button>
+                <Button variant="secondary" disabled={!viewer} onClick={() => playVersion(receipt, false)}>连看 {review.compare.version}</Button>
+              </>}
               {receipt.members.map((member, i) => {
                 const item = receipt.request.group![i]!;
                 return <p key={item.bindingOperationId}>{project.shots.find(row => row.id === member.shotId)?.name} ·
@@ -412,7 +438,8 @@ function Review({ snapshot, source, disabled }: {
               })}
             </details>}
             {withdrawal === receipt.request.operationId ? <>
-              <p>待核验：{receipt.members ? '整组 ' + receipt.members.length + ' 镜连同握点和动作，将道具' : '仅将此道具'}由 {name ?? '替换素材'} 还原为 {priorName ?? '原素材'}（原依据版本 {review.baseVersion ?? adaptation.version}）。正式工程尚未写入。</p>
+              {mode ? <p>只撤回{mode === 'retain' ? '保留理由' : '候选记录'}，镜头保持原样。</p> :
+                <p>待核验：{receipt.members ? '整组 ' + receipt.members.length + ' 镜连同握点和动作，将道具' : '仅将此道具'}由 {name ?? '替换素材'} 还原为 {priorName ?? '原素材'}（原依据版本 {review.baseVersion ?? adaptation.version}）。正式工程尚未写入。</p>}
               <Button disabled={unknown} onClick={() => void run(async () => {
                 setWithdrawal(undefined); setPropPlan(undefined);
                 await invokeProp(snapshot, { kind: 'withdraw', sourceId: source.id, operationId: receipt.request.operationId, confirm: true }, isCurrent);
@@ -424,6 +451,17 @@ function Review({ snapshot, source, disabled }: {
           </div>;
         })}
       </fieldset>}
+      {!!source.withdrawnPropRevisions?.length && <details><summary>已撤回的道具修订</summary>
+        {source.withdrawnPropRevisions.map(row => <div key={row.request.operationId}>
+          <p>{row.members?.map(item => project.shots.find(shot => shot.id === item.shotId)?.name).join('、')} · {row.request.group?.[0]?.reason}</p>
+          {!row.request.reviewOnly && <Button disabled={!viewer} variant="secondary" onClick={() => playVersion(row, false, true)}>预演恢复</Button>}
+          <Button disabled={unknown} onClick={() => void run(async () => {
+            actual();
+            await invokeProp(snapshot, { kind: 'apply', request: row.request, expectedDigest: row.beforeDigest, confirm: true }, isCurrent);
+            invalidate();
+          })}>恢复{row.request.reviewOnly === 'retain' ? '保留理由' : row.request.reviewOnly ? '候选' : '整组道具'} · {row.request.review.compare.version}</Button>
+        </div>)}
+      </details>}
       {preview && <>
         <MuseCausalTrace project={project} sequenceId={sequenceId} adaptation={adaptation}
           trace={preview.report.trace} current={isCurrent} fail={setError} />

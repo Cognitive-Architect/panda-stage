@@ -125,6 +125,7 @@ export const GenesisScriptSourceSchema = z.object({
     new Set(rows.map(row => row.request.operationId)).size === rows.length, 'Causal binding operation IDs must be unique.').optional(),
   causalCuts: z.array(MuseCausalCutReceiptSchema).optional(),
   propRevisions: z.array(MusePropRevisionReceiptSchema).max(24).optional(),
+  withdrawnPropRevisions: z.array(MusePropRevisionReceiptSchema).optional(),
 }).strict().refine(row => !row.adaptationBindings || row.adaptation &&
   row.adaptationBindings.every(link => row.adaptation!.links[link.index] !== undefined) &&
   new Set(row.adaptationBindings.map(link => link.index)).size === row.adaptationBindings.length,

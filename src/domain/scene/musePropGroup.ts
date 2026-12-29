@@ -37,6 +37,11 @@ function place(layer: Layer, item: Selection, value: Pose): Layer {
 
 function perform(layer: Layer, item: Selection, before: Pose, span: EditorialSpan, previous?: MusePropMember): Layer {
   const grip = item.grip;
+  if (item.keepGripEdits) {
+    if (!grip || grip.motion || !before.point || !equal(before.point, grip.point))
+      throw Error('保留手修时请沿用原握点和动作。');
+    return layer;
+  }
   if (!grip) {
     if (layer.contactMarks?.some(mark => mark.kind === 'grip')) throw Error('请选择原握点并校准新件。');
     return layer;
@@ -63,7 +68,7 @@ function perform(layer: Layer, item: Selection, before: Pose, span: EditorialSpa
       keys: (startFrame ? [0, ...times] : times).map(timeMs => {
         const amount = timeMs === times[1] ? scale[1]! : scale[0]!;
         return { timeMs, interpolationToNext: 'ease-in-out',
-          value: axis === undefined ? amount : (1 - amount) * grip.point.x * axis };
+          value: axis === undefined ? amount : (1 - amount) * grip.point.x * axis || 0 };
       }),
     });
     result.tracks = [track('transform.scaleX'), track('transform.offsetX', matrix.a), track('transform.offsetY', matrix.b)];
@@ -133,15 +138,19 @@ export function planMusePropGroup(project: Project, source: GenesisScriptSource,
   const evidence = previewMuseCausalReview(project, source, { ...review.causalReview, bindings: [] });
   const members: MusePropMember[] = [];
   const failures: string[] = [];
-  let next = project;
+  // Only the temporary projection can change a finalized shot. The returned
+  // saved project below is based on the intact original when reviewOnly is set.
+  let next = request.reviewOnly ? { ...project, shotFinals: project.shotFinals?.filter(final =>
+    !group.some(item => source.causalBindings?.some(row => row.request.operationId === item.bindingOperationId &&
+      row.request.binding.shotId === final.shotId))) } : project;
   for (const item of group) {
     const entry = source.causalBindings?.find(row => row.request.operationId === item.bindingOperationId);
     const binding = entry?.request.binding;
     const title = project.shots.find(row => row.id === binding?.shotId)?.name ?? '原出场';
     try {
-      const row = evidence.rows.find(candidate => candidate.confirmationId === item.bindingOperationId);
+      let row = evidence.rows.find(candidate => candidate.confirmationId === item.bindingOperationId);
       if (!entry || !binding || binding.role !== 'prop' || entry.request.sequenceId !== sequenceId ||
-          !review.causalReview.affectedOccurrenceIds.includes(binding.occurrenceId) || row?.status !== 'located' ||
+          !review.causalReview.affectedOccurrenceIds.includes(binding.occurrenceId) ||
           entry.pictureAsset?.assetId !== before.id || entry.pictureAsset.sha256 !== before.sha256 ||
           project.genesisScriptSources?.some(other => other.id !== source.id && other.shots.some(shot => shot.shotId === binding.shotId)))
         throw Error('请核实选中出场的正式道具绑定和当前版本。');
@@ -153,14 +162,38 @@ export function planMusePropGroup(project: Project, source: GenesisScriptSource,
       const { span, layer, assetId } = current(next, sequenceId, binding);
       if (assetId !== before.id || members.some(member => member.targetId === binding.targetId && member.occurrenceId === binding.occurrenceId))
         throw Error('重复选择或道具已被换件。');
-      if (item.grip && (Math.abs(item.grip.point.x) > after.width/2 || Math.abs(item.grip.point.y) > after.height/2))
+      if (request.reviewOnly !== 'retain' && item.grip && (Math.abs(item.grip.point.x) > after.width/2 || Math.abs(item.grip.point.y) > after.height/2))
         throw Error('所选握点落在新件外。');
       const prior = edition.prior?.members?.find(member => member.targetId === layer.id && member.occurrenceId === binding.occurrenceId);
+      let priorBinding = entry;
+      if (row?.status !== 'located' && prior && item.keepGripEdits && !binding.takeId) {
+        const previous = edition.prior?.request.group?.find(prev => prev.bindingOperationId === item.bindingOperationId);
+        const normalized = previous && place(layer, previous, prior.after);
+        if (!normalized || digest(normalized) !== prior.layerDigest || previous?.grip?.markId !== item.grip?.markId)
+          throw Error('除握点外原道具还有改动，请核对绑定。');
+        const baseline = { ...project, shots: project.shots.map(shot => shot.id !== span.shot.id ? shot : {
+          ...shot, layers: shot.layers.map(target => target.id === layer.id ? normalized : target) }) };
+        const priorRow = previewMuseCausalReview(baseline, source, { ...review.causalReview, bindings: [] }).rows
+          .find(candidate => candidate.confirmationId === item.bindingOperationId);
+        if (priorRow?.status !== 'located') throw Error('原依据已变化，请核对绑定。');
+        const reopened = previewMuseCausalReview(project, { ...source,
+          causalBindings: source.causalBindings?.filter(other => other !== entry) }, { ...review.causalReview, bindings: [binding] });
+        row = reopened.rows.find(other => other.occurrenceId === binding.occurrenceId && other.targetId === binding.targetId &&
+          other.cueIndex === binding.cueIndex && other.clueKey === binding.clueKey && other.role === binding.role);
+        if (row?.status !== 'located' || row.atMs !== entry.atMs) throw Error('手修后无法定位原线索。');
+        priorBinding = { ...entry, proof: row.proof };
+      }
+      if (row?.status !== 'located') throw Error('请核实原绑定，若只手修了握点可明确保留。');
       const old = pose(layer, item);
+      const { targetId, shotId, occurrenceId, takeId } = binding;
+      if (request.reviewOnly === 'retain') {
+        members.push({ targetId, shotId, occurrenceId, takeId, priorBinding, before: old,
+          after: old, layerDigest: digest(layer) });
+        continue;
+      }
       const candidate = replace(next, span, layer, after.id, input => perform(input, item, old, span, prior));
       checkGrip(next, span, layer, item, candidate, row.locator.shotTimeMs);
-      const { targetId, shotId, occurrenceId, takeId } = binding;
-      members.push({ targetId, shotId, occurrenceId, takeId, priorBinding: entry, before: old,
+      members.push({ targetId, shotId, occurrenceId, takeId, priorBinding, before: old,
         after: pose(candidate.layer, item), layerDigest: digest(candidate.layer) });
       next = candidate.project;
     } catch (error) { failures.push(title + ' · ' + (error instanceof Error ? error.message : '需复查')); }
@@ -177,6 +210,10 @@ export function planMusePropGroup(project: Project, source: GenesisScriptSource,
     afterDigest: digest([project.id, request, members]) });
   const pending = { ...source, propRevisions: [...(source.propRevisions ?? []), receipt],
     causalBindings: source.causalBindings?.filter(row => !group.some(item => item.bindingOperationId === row.request.operationId)) };
+  const withdrawnPropRevisions = source.withdrawnPropRevisions?.filter(row => row.request.operationId !== request.operationId);
+  if (request.reviewOnly) return { receipt, projection: next, project: ProjectSchema.parse({ ...project,
+    genesisScriptSources: project.genesisScriptSources!.map(owner => owner.id !== source.id ? owner :
+      { ...owner, propRevisions: pending.propRevisions, withdrawnPropRevisions }) }) };
   const post = previewMuseCausalReview(next, pending, { ...review.causalReview,
     bindings: members.map(row => row.priorBinding.request.binding) });
   if (post.rows.some(item => members.some(row => row.occurrenceId === item.occurrenceId && row.targetId === item.targetId) &&
@@ -188,8 +225,8 @@ export function planMusePropGroup(project: Project, source: GenesisScriptSource,
     if (!row || row.status !== 'located' || row.atMs !== old.atMs) throw Error('新件不能在原提示时刻定位。');
     return MuseCausalBindingReceiptSchema.parse({ ...old, proof: row.proof, pictureAsset: { assetId: after.id, sha256: after.sha256 } });
   });
-  return { receipt, project: ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(owner =>
-    owner.id !== source.id ? owner : { ...owner, propRevisions: pending.propRevisions,
+  return { receipt, projection: next, project: ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(owner =>
+    owner.id !== source.id ? owner : { ...owner, propRevisions: pending.propRevisions, withdrawnPropRevisions,
       causalBindings: owner.causalBindings?.map(entry => updated.find(row => row.request.operationId === entry.request.operationId) ?? entry) }) }) };
 }
 
@@ -202,7 +239,14 @@ export function withdrawMusePropGroup(project: Project, source: GenesisScriptSou
       project.assets.find(row => row.id === request.review.replacementAssetId)?.sha256 !== receipt.replacementSha256)
     throw Error('原修订依据已变化。');
   let next = project;
+  const removed = { propRevisions: source.propRevisions!.filter(item => item.request.operationId !== request.operationId),
+    withdrawnPropRevisions: [...(source.withdrawnPropRevisions ?? []), receipt] };
+  if (request.reviewOnly) return ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources!.map(owner =>
+    owner.id === source.id ? { ...owner, ...removed } : owner) });
   for (const [i, member] of members.entries()) {
+    const latest = source.propRevisions?.filter(row => !row.request.reviewOnly &&
+      row.members?.some(entry => entry.priorBinding.request.operationId === member.priorBinding.request.operationId)).at(-1);
+    if (latest !== receipt) throw Error('请先撤回同一出场的后续换件。');
     const item = group[i]!;
     const { span, layer, assetId } = current(next, sequenceId, member);
     if (assetId !== request.review.replacementAssetId || !equal(pose(layer, item), member.after))
@@ -210,7 +254,7 @@ export function withdrawMusePropGroup(project: Project, source: GenesisScriptSou
     next = replace(next, span, layer, request.review.sourceAssetId, input => place(input, item, member.before)).project;
   }
   const restored = ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(owner =>
-    owner.id !== source.id ? owner : { ...owner, propRevisions: owner.propRevisions!.filter(item => item.request.operationId !== request.operationId),
+    owner.id !== source.id ? owner : { ...owner, ...removed,
       causalBindings: owner.causalBindings?.map(entry => members.find(member => member.priorBinding.request.operationId === entry.request.operationId)?.priorBinding ?? entry) }) });
   const result = previewMuseCausalReview(restored, restored.genesisScriptSources!.find(item => item.id === source.id)!,
     { ...request.review.causalReview, bindings: [] });

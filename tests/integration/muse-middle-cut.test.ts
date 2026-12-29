@@ -11,10 +11,12 @@ import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorte
 import { museLandingOptions } from '../../src/domain/scene/museMiddleCut';
 import { applyMusePropRevision, planMusePropRevision, withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
 import { MusePropRevisionRequestSchema } from '../../src/domain/models/museAdaptation';
+import { musePropVersions, previewMusePropVersion } from '../../src/domain/scene/musePropVersions';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { resolveLayerContactMarkStagePoint } from '../../src/domain/services/LayerContactMarkService';
 import { saveEditorialReveal } from '../../src/domain/services/EditorialRevealService';
+import { editShotApproval, guardFinalShots } from '../../src/domain/services/ShotFinalService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { museWatchFixture } from '../helpers/museWatchFixture';
@@ -194,4 +196,90 @@ it('keeps a bound reverse-shot pair atomic and the marked grip fixed through an 
   }
   const undone = withdrawMusePropRevision(opened, sourceId, request.operationId);
   expect(undone.shots).toEqual(original.shots);
+});
+
+function upgraded() {
+  const { project, sourceId, request, v2, v3 } = propFixture();
+  const first = planMusePropRevision(project, request).project;
+  const third = structuredClone(request);
+  third.operationId = crypto.randomUUID();
+  Object.assign(third.review, { baseVersion: 'V2', sourceAssetId: v2, replacementAssetId: v3 });
+  third.review.compare.version = 'V3';
+  third.review.compare.replacements[0]!.text = '交接折痕收据';
+  for (const item of third.group!) item.grip!.motion!.action = 'fold';
+  return { project, sourceId, first, third, request, v3 };
+}
+
+it('undoes one paired version, preserves a later face edit after reopen, and rejects a conflicting grip', async () => {
+  const { project, sourceId, request, first, third } = upgraded();
+  const plan = planMusePropRevision(first, third);
+  const source = plan.project.genesisScriptSources![0]!;
+  const previousRecord = source.propRevisions![0]!;
+  expect(previewMusePropVersion(plan.project, source, previousRecord, false).shots).toEqual(first.shots);
+  expect(previewMusePropVersion(plan.project, source, previousRecord, true).shots).toEqual(project.shots);
+  expect(musePropVersions(plan.project, source, third.review.causalReview.sequenceId).map(row => row.status))
+    .toEqual(['已采用', '已采用', '待审']);
+  editorProjectStore.open('props.pandastage', first);
+  try {
+    editorProjectStore.editProject(() => plan.project, '双镜换件');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(first.shots);
+    expect(editorProjectStore.redo()).toBe(true);
+    const latest = structuredClone(editorProjectStore.getSnapshot()!.project);
+    expect(latest.shots).toEqual(plan.project.shots);
+    const face = latest.shots[1]!.layers[2]!.source;
+    if (face.kind !== 'character') throw Error('missing scene partner');
+    face.expressionId = IDS.expressionAngry;
+    const reopened = await reopen(latest);
+    expect(() => withdrawMusePropRevision(reopened, sourceId, request.operationId)).toThrow(/先撤回/);
+    const previous = await reopen(withdrawMusePropRevision(reopened, sourceId, third.operationId));
+    expect(previous.shots[1]!.layers[2]!.source).toEqual(face);
+    expect(previous.shots[0]).toEqual(first.shots[0]);
+    const record = previous.genesisScriptSources![0]!.withdrawnPropRevisions![0]!;
+    const recovered = applyMusePropRevision(previous, record.request, record.beforeDigest).project;
+    expect(recovered.shots).toEqual(reopened.shots);
+    expect(recovered.genesisScriptSources![0]!.withdrawnPropRevisions).toEqual([]);
+    expect(applyMusePropRevision(recovered, record.request, record.beforeDigest).project).toBe(recovered);
+    recovered.shots[1]!.layers[1]!.contactMarks![0]!.start.x = -52;
+    const handEdited = structuredClone(recovered);
+    expect(() => withdrawMusePropRevision(recovered, sourceId, third.operationId)).toThrow(/同一握点/);
+    expect(recovered).toEqual(handEdited);
+  } finally { editorProjectStore.clear(); }
+});
+
+it('carries an explicitly preserved hand edit into V3 and restores that exact V2 grip', async () => {
+  const { sourceId, first, third } = upgraded();
+  first.shots[0]!.layers[1]!.contactMarks![0]!.start.x = -54;
+  expect(() => planMusePropRevision(first, third)).toThrow(/手修/);
+  const selected = third.group![0]!;
+  selected.keepGripEdits = true;
+  selected.grip!.point.x = -54;
+  delete selected.grip!.motion;
+  const next = planMusePropRevision(first, third).project;
+  expect(next.shots[0]!.layers[1]!.contactMarks).toEqual(first.shots[0]!.layers[1]!.contactMarks);
+  const restored = withdrawMusePropRevision(await reopen(next), sourceId, third.operationId);
+  expect(restored.shots).toEqual(first.shots);
+});
+
+it('stores a finalized pair only as a separate candidate or an intentional hold', async () => {
+  const { first, third, v3 } = upgraded();
+  const final = editShotApproval(first, first.shots[0]!.id, 'finalize');
+  expect(() => planMusePropRevision(final, third)).toThrow(/定稿/);
+  const plan = planMusePropRevision(final, { ...third, reviewOnly: 'candidate' });
+  if (!('projection' in plan)) throw Error('missing rehearsal');
+  expect(plan.projection.shots[0]!.layers[1]!.source).toMatchObject({ assetId: v3 });
+  guardFinalShots(final, plan.project);
+  const opened = await reopen(plan.project);
+  expect(opened.shots).toEqual(first.shots);
+  expect(opened.shotFinals).toEqual(final.shotFinals);
+  const hold = planMusePropRevision(final, { ...third, reviewOnly: 'retain' });
+  expect(hold.project.shots).toEqual(first.shots);
+  const held = hold.project.genesisScriptSources![0]!;
+  const changed = structuredClone(third.review.compare);
+  changed.version = 'V4';
+  const status = () => musePropVersions(hold.project, held, third.review.causalReview.sequenceId, changed)[0]!;
+  expect(status()).toMatchObject({ status: '主动保留', version: 'V2' });
+  changed.replacements[0]!.text = '改为纸条';
+  expect(status().status).toBe('依据变化，需复核');
 });

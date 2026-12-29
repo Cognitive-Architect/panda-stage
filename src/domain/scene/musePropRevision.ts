@@ -12,8 +12,14 @@ function sourceOf(project: Project, sourceId: string) {
 }
 export function planMusePropRevision(project: Project, request: MusePropRevisionRequest) {
   const source = sourceOf(project, request.sourceId);
+  const restore = source.withdrawnPropRevisions?.find(row => row.request.operationId === request.operationId);
+  if (restore && digest(restore.request) !== digest(request)) throw Error('请使用原撤回记录恢复。');
   if ((source.propRevisions?.length ?? 0) >= 24) throw Error('已达到局部版本记录上限。');
-  if (request.group) return planMusePropGroup(project, source, request);
+  if (request.group) {
+    const result = planMusePropGroup(project, source, request);
+    if (restore && digest(result.receipt) !== digest(restore)) throw Error('撤回后同一道具已变动，请保留手修。');
+    return result;
+  }
   if (request.review.causalReview.affectedOccurrenceIds.length !== 1)
     throw Error('请逐镜明确绑定道具，或明确缩选后再提交。');
   const report = previewMusePropRevision(project, source, request.review);
