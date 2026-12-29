@@ -25,8 +25,9 @@ async function renderScene(elements: string, width = 24, height = 24) {
   return buildSvgForRenderTarget(bytes, scene.target);
 }
 
-async function renderGraphic(shapeXml: string) {
+async function renderGraphic(shapeXml: string, brushes?: string) {
   const zip = new JSZip();
+  if (brushes) zip.file('PaintBrushDefinitions.xml', brushes);
   zip.file('DOMDocument.xml', `<?xml version="1.0" encoding="UTF-8"?>
 <DOMDocument width="24" height="24" frameRate="24">
   <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="Layer 1">
@@ -52,6 +53,33 @@ function strokePathTags(svg: string): string[] {
 }
 
 describe('P2-C03 solid stroke reconstruction', () => {
+  it('uses the selected drawing’s embedded tapered Art Brush and leaves unsupported brushes explicit', async () => {
+    const shape = '<DOMShape>' + strokeStyle('weight="3" paintBrushDefinition="45"', '#633412').replaceAll('SolidStroke', 'PaintBrushStroke') +
+      '<edges><Edge strokeStyle="1" edges="!20 100|420 100"/></edges></DOMShape>';
+    const definition = (path: string) => {
+      const brush = { FlashPaintBrushType: 'ArtBrush', scaleOptionm: '1', artDirection: '0', flipArt: 'false',
+        leftEdgePercentage: '0.00', rightEdgePercentage: '100.00',
+        svgData: '<svg viewBox="0 0 20 4"><g><path style="fill:#030303;" d="' + path + '"/></g></svg>' };
+      return '<paintbrushdefinitions><paintbrushdefinition index="45" brushParam=\'' +
+        JSON.stringify(brush).replaceAll('<', '&lt;').replaceAll('>', '&gt;') + '\'/></paintbrushdefinitions>';
+    };
+    const brush = definition('M20 2c0 0 -15 2 -17 2C1 4 0 3 0 2C0 1 1 0 3 0C5 0 20 2 20 2z');
+    const painted = await renderGraphic(shape, brush);
+    expect(painted.ok).toBe(true);
+    if (!painted.ok) return;
+    expect(painted.svg).toContain('fill="#633412"');
+    const outline = strokePathTags(painted.svg)[0]!;
+    // Both tips meet the centre, with the widest part towards the left.
+    expect(outline).toContain('M 1.0000 5.0000');
+    expect(outline).toContain('L 21.0000 5.0000');
+    expect(outline).toMatch(/L 5\.0000 3\.5\d+ .*L 17\.0000 4\.6\d+/u);
+    expect(painted.svg).not.toContain('fill:#030303');
+    expect(painted.svg).not.toContain('PaintBrushStroke');
+    expect(await renderGraphic(shape, definition('M0 0L20 2'))).toMatchObject({ ok: false, code: 'TARGET_UNSUPPORTED' });
+    expect(await renderGraphic(shape, brush.replace('index="45"', 'index="9"'))).toMatchObject({ ok: false, code: 'TARGET_UNSUPPORTED' });
+    expect(await renderGraphic(shape)).toMatchObject({ ok: false, code: 'TARGET_UNSUPPORTED' });
+  });
+
   it('uses the XFL default black when a solid stroke omits its color attribute', async () => {
     const rendered = await renderScene(`<DOMShape>
       ${strokeStyle('weight="2"', '#abcdef', '1', '<SolidColor/>')}

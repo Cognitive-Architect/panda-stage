@@ -355,6 +355,20 @@ async function parseArchive(
   if (/<Script\b/.test(docXml) || /<DOMScript\b/.test(docXml)) {
     hasActionScript = true;
   }
+  const brushes = entries.find(entry => entry.name === 'PaintBrushDefinitions.xml');
+  if (brushes && brushes.uncompressedSize <= MAX_XML_BYTES &&
+    (docXml.includes('<PaintBrushStroke') || libraryXmlEntries.some(item => item.xml.includes('<PaintBrushStroke')))) {
+    try {
+      const xml = await readFlaArchiveEntryTextAsync(bytes, brushes, MAX_XML_BYTES);
+      const { artBrushAdapter } = await import('./fla-art-brush');
+      const adapt = artBrushAdapter(xml);
+      docXml = adapt(docXml, MAX_XML_BYTES);
+      for (const item of libraryXmlEntries) item.xml = adapt(item.xml, MAX_XML_BYTES);
+    } catch {
+      // Optional definitions must not stop unrelated poses from opening.
+      // Untouched brush strokes still report the original local diagnostic.
+    }
+  }
   const xmlByteLength = Buffer.byteLength(docXml, 'utf8') + libraryXmlEntries.reduce(
     (total, entry) => total + Buffer.byteLength(entry.xml, 'utf8'),
     0,
