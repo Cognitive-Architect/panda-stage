@@ -1271,6 +1271,12 @@ it('registers only a private same-size part for the affected frames and isolates
   const w = await trialWorkspace();
   const { shotId, root, options, asset, body, capture, piece, input, planTrial } = w;
   const before = capture(), oldFiles = await readdir(path.join(root,'assets'));
+  const noChange = (await readFile(path.join(root, asset.relativePath))).toString('base64');
+  const history = w.editor.history.getSnapshot().undoCount;
+  expect(await planTrial({ ...piece, input: { ...input, png: noChange } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('与原件相同') });
+  expect(capture()).toEqual(before);
+  expect(w.editor.history.getSnapshot().undoCount).toBe(history);
   const fit = await planTrial();
   if (!fit.ok) throw Error(fit.message);
   expect(fit.localTrialBudget).toBeUndefined();
