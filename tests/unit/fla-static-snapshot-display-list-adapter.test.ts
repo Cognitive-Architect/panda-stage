@@ -490,6 +490,7 @@ function buildSnapAdapterFixture(
 }
 
 function buildRiggingAdapterFixtureResult(options: {
+  readonly layerDepthEnabled?: boolean;
   readonly childTween?: boolean;
   readonly childRigParent?: string;
   readonly parentRigId?: string;
@@ -564,7 +565,9 @@ function buildRiggingAdapterFixtureResult(options: {
   ])}</timelines></DOMDocument>`;
   const adapted = adaptFlaXflDisplaySource(documentXml, [{
     name: 'LIBRARY/rig-root.xml',
-    xml: graphic('rig-root', rootLayers),
+    xml: options.layerDepthEnabled
+      ? graphic('rig-root', rootLayers).replace('<DOMTimeline ', '<DOMTimeline layerDepthEnabled="true" ')
+      : graphic('rig-root', rootLayers),
   }, {
     name: 'LIBRARY/child-art.xml',
     xml: graphic('child-art', [layer('art', frame(0, shape()))]),
@@ -1886,6 +1889,23 @@ describe('per-keyframe Rig parent matrix evaluation (#1061)', () => {
       } else {
         expect(result.element.localTransform).toMatchObject({ tx: 0, ty: 10, a: 0, b: 1 });
       }
+    }
+  });
+
+  it.each([false, true])('places an advanced layer in parent space with two ancestors (child tween %s)', childTween => {
+    const source = buildRiggingAdapterFixture({
+      layerDepthEnabled: true, childTween, childRigParent: '0', parentRigId: '0', parentFrameParent: '8',
+      withGrandparent: true, grandparentMatrix: matrix(40, 5),
+      parentStartMatrix: matrix(17.9, 258.7), parentMatrix: matrix(17.9, 252.7),
+      childStartMatrix: matrix(-19.3, -254.7),
+    });
+    for (const i of [0, 2, 4]) {
+      const result = childAt(source, i);
+      if (!result.ok) throw Error(result.message);
+      const pose = result.element?.localTransform;
+      const t = childTween ? i / 4 : 0;
+      expect(pose?.tx).toBeCloseTo(40 + 17.9 - 19.3 * (1 - t), 6);
+      expect(pose?.ty).toBeCloseTo(5 + 258.7 - i * 1.5 - 254.7 * (1 - t) + 10 * t, 6);
     }
   });
 

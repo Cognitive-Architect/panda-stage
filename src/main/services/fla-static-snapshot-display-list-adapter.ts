@@ -2335,6 +2335,7 @@ type RigCalculationResult<T> =
   | { readonly ok: false; readonly message: string; readonly fromObjectMotion?: true; readonly budgetExceeded?: true };
 
 interface RigEvaluationContext {
+  readonly parentLocalKeys: boolean;
   readonly timelineXml: string;
   readonly state: SourceBuildState;
   readonly frameSpanIndex: FlaTimelineFrameSpanIndex<FlaXflElementBlock>;
@@ -2342,6 +2343,13 @@ interface RigEvaluationContext {
   /** Scoped to one Graphic frame build; never shared across timelines or requests. */
   readonly matrixCache: Map<string, RigLayerMatrixEvaluation>;
   readonly onMatrixComputed?: (layerIndex: number, frameIndex: number) => void;
+}
+
+// Advanced-layer XFL stores each child in the parent's coordinate system.
+// Removing the parent pose again detaches a held child as well as a tweened
+// one. Preserve the original absolute-key handling on ordinary timelines.
+function rigKeyToParentSpace(context: RigEvaluationContext, parent: FlaDisplayListMatrix) {
+  return context.parentLocalKeys ? FLA_DISPLAY_LIST_IDENTITY_MATRIX : inverse(parent);
 }
 
 interface RigLayerMatrixEvaluation {
@@ -2666,8 +2674,8 @@ function computeRigLayerObjectMatrix(
     let from = startObject.value.matrix;
     let to = endObject.value.matrix;
     if (parentPoses.value) {
-      const parentStartInverse = inverse(parentPoses.value.start.matrix);
-      const parentEndInverse = inverse(parentPoses.value.end.matrix);
+      const parentStartInverse = rigKeyToParentSpace(context, parentPoses.value.start.matrix);
+      const parentEndInverse = rigKeyToParentSpace(context, parentPoses.value.end.matrix);
       if (!parentStartInverse || !parentEndInverse) {
         return { ok: false, message: 'Rig parent endpoint matrix is singular' };
       }
@@ -2720,7 +2728,7 @@ function computeRigLayerObjectMatrix(
   if (!parentAtStart.ok) return parentAtStart;
   const parentAtFrame = evaluateRigLayerObjectMatrix(context, parent.value, frameIndex, nextAncestry);
   if (!parentAtFrame.ok) return parentAtFrame;
-  const startInverse = inverse(parentAtStart.value.matrix);
+  const startInverse = rigKeyToParentSpace(context, parentAtStart.value.matrix);
   if (!startInverse) return { ok: false, message: 'Rig parent keyframe matrix is singular' };
   return {
     ok: true,
@@ -2781,7 +2789,7 @@ function applyRigCorrectionToElements(
   if (!parentAtStart.ok) return parentAtStart;
   const parentAtFrame = evaluateRigLayerObjectMatrix(context, parent.value, frameIndex, ancestry);
   if (!parentAtFrame.ok) return parentAtFrame;
-  const startInverse = inverse(parentAtStart.value.matrix);
+  const startInverse = rigKeyToParentSpace(context, parentAtStart.value.matrix);
   if (!startInverse) return { ok: false, message: 'Rig parent keyframe matrix is singular' };
   const correction = multiplyAffineMatrices(parentAtFrame.value.matrix, startInverse);
   return {
@@ -3278,6 +3286,8 @@ function buildGraphicFrameContext(
     return { ok: true, value: { frameIndex, layers: [], unsupportedDisplayReason: stageViews.message } };
   }
   const rigContext: RigEvaluationContext = {
+    parentLocalKeys: layers.some(layer => layer.attributes.layerRiggingIndex !== undefined) &&
+      nextTagToken(timelineXml, 0)?.attributes.layerDepthEnabled === 'true',
     timelineXml,
     state,
     frameSpanIndex,
@@ -3544,8 +3554,8 @@ function buildGraphicFrameContext(
       brightness = tweenBrightness(startColor.rgbTransform, endColor.rgbTransform, progress);
       const rawSync = startFrame.attributes.motionTweenSync;
       const sourceMotionSync = rawSync === undefined ? undefined : rawSync === 'true';
-      const rigStartInverse = rigParentPoses.value ? inverse(rigParentPoses.value.start.matrix) : null;
-      const rigEndInverse = rigParentPoses.value ? inverse(rigParentPoses.value.end.matrix) : null;
+      const rigStartInverse = rigParentPoses.value ? rigKeyToParentSpace(rigContext, rigParentPoses.value.start.matrix) : null;
+      const rigEndInverse = rigParentPoses.value ? rigKeyToParentSpace(rigContext, rigParentPoses.value.end.matrix) : null;
       if (rigParentPoses.value && (!rigStartInverse || !rigEndInverse)) {
         return rejectTween('Rig parent endpoint matrix is singular');
       }
