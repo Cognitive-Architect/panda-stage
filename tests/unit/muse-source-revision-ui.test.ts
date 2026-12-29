@@ -7,7 +7,7 @@ import { forkVerticalCut } from '../../src/domain/services/VerticalCutService';
 import { planMusePropRevision, withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten } from '../../src/domain/scene/museCausalCut';
 import { DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema, DesktopRehearsalWorkbenchCommandSchema, type DesktopRehearsalWorkbenchCommand, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -21,7 +21,7 @@ import { GenesisScriptUpdatePanel } from '../../src/renderer/features/shots/Gene
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
-it('previews exact source revision, lists original-shot prop review only, and sends the same revision to the existing plan without committing', async () => {
+function revisionFixture() {
   const base = buildProject(), sourceId = crypto.randomUUID(), workId = crypto.randomUUID(), lineId = crypto.randomUUID();
   const manualProp = crypto.randomUUID(), propAsset = crypto.randomUUID();
   const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID(), duplicateOccurrenceId = crypto.randomUUID();
@@ -59,6 +59,75 @@ it('previews exact source revision, lists original-shot prop review only, and se
         role: 'payoff' as const, mustKeep: true, reason: '作者选择第二次出镜道具' },
     ] };
   const causalQuery = {kind:'script-source' as const, sourceId, causalReview: causal};
+  const simpleShot = { ...project.shots[0]!, timelineEvents: [], layers: project.shots[0]!.layers.map(layer =>
+    ({ ...layer, locked: false, shotMotion: undefined })), audioClips: [], dialogueAnchors: [], effectCues: [] };
+  const canonical = ProjectSchema.parse({ ...project, shots: [simpleShot] });
+  const simple = ProjectSchema.parse({ ...canonical, genesisScriptSources: project.genesisScriptSources!.map(row =>
+    ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(canonical.shots[0]!) })) })) });
+  // Original cue in a unique, static repair-shop tail; explicit earlier same
+  // registered object, not duplicate Shot or inferred name. Immutable original
+  // chapter 35/80 clues and intentional-early disposition survive.
+  const tailShotId=crypto.randomUUID(),tailLayerId=crypto.randomUUID();
+  const tailShot=ProjectSchema.parse({...canonical,shots:[{...canonical.shots[0]!,id:tailShotId,name:'修表铺',
+    backgroundLayerId:null,layers:[{...canonical.shots[0]!.layers.find(row=>row.id===originalProp.id)!,id:tailLayerId}],
+    dialogues:[],audioClips:[],timelineEvents:[]}],editorialSequences:undefined,genesisScriptSources:undefined}).shots[0]!;
+  const uniqueTail=ProjectSchema.parse({...simple,shots:[...simple.shots,tailShot],
+    editorialSequences:simple.editorialSequences!.map(row=>({...row,occurrences:row.occurrences.map(occ=>occ.id===duplicateOccurrenceId?
+      {...occ,shotId:tailShotId}:occ)})),
+    genesisScriptSources:simple.genesisScriptSources!.map(row=>({...row,shots:[...row.shots,{...row.shots[0]!,shotId:tailShotId,
+      name:tailShot.name,scriptName:tailShot.name,layerIds:[tailLayerId],dialogues:[],snapshot:stableReceiptJson(tailShot)}],
+      originalPictureAssets:[...row.originalPictureAssets!,{shotId:tailShotId,layerId:tailLayerId,assetId:propAsset,sha256:'a'.repeat(64)}],
+      adaptation:{...row.adaptation!,clues:row.adaptation!.clues.map(clue=>({...clue,adaptationRevealMs:400,
+        knowledge:clue.knowledge.map(knowledge=>({...knowledge,atMs:300}))})),
+        links:[...row.adaptation!.links,{block:2,sourceKeys:['ledger'],clueKeys:['clue'],action:'keep',reason:'明确画面证据'}]},
+      adaptationBindings:[...row.adaptationBindings!,{index:1,shotId:tailShotId}]}))});
+  const oldTail={...causal.bindings[1]!,shotId:tailShotId,targetId:tailLayerId,role:'prop' as const};
+  const tailConfirmation={sourceId,sourceVersion:'V1',sequenceId,operationId:crypto.randomUUID(),binding:oldTail};
+  const originalTailProof=planMuseCausalBinding(uniqueTail,tailConfirmation);
+  const confirmedTail=confirmMuseCausalBinding(uniqueTail,tailConfirmation,originalTailProof.proof).project;
+  const migrationReview={...causal,bindings:[causal.bindings[0]!]};
+  const migrationRequest={sourceId,operationId:crypto.randomUUID(),review:migrationReview,removeOccurrence:true as const,
+    migration:{bindingOperationId:tailConfirmation.operationId,target:{...oldTail,shotId:shot.id,occurrenceId,targetId:originalProp.id},atMs:300}};
+  // Explicit original-version prop cue, one isolated occurrence and a separately
+  // registered same-size replacement: native feasibility without a Project write.
+  const replacementAsset = crypto.randomUUID(), thirdAsset = crypto.randomUUID(), boundPropId = crypto.randomUUID();
+  const prop = { ...simpleShot.layers.find(row => row.id === originalProp.id)!, source: { kind: 'asset' as const, assetId: propAsset } };
+  const intendedShot = { ...simpleShot, layers: [simpleShot.layers.find(row => row.id === simpleShot.backgroundLayerId)!, prop, { ...prop, id: manualProp, zIndex: 40 }, { ...prop, id: boundPropId, name: '第二原著道具', zIndex: 41 }] };
+  const rawPropCandidate = ProjectSchema.parse({ ...project,
+    assets: [...project.assets.map(row => row.id === propAsset ? { ...row, sha256: 'a'.repeat(64) } : row),
+      { ...project.assets.find(row => row.id === propAsset)!, id: replacementAsset, sha256: 'b'.repeat(64) },
+      { ...project.assets.find(row => row.id === propAsset)!, id: thirdAsset, sha256: 'c'.repeat(64) }],
+    shots: [intendedShot], editorialSequences: [{ id: sequenceId, name: '单次出镜', occurrences: [
+      { id: duplicateOccurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
+    ] }],
+    genesisScriptSources: project.genesisScriptSources!.map(row => ({ ...row, adaptation: {
+      ...row.adaptation!, clues: row.adaptation!.clues.map(clue => ({ ...clue, cues: clue.cues.map(cue => ({ ...cue, atMs: 200 })) })) } })),
+  });
+  const propProject = ProjectSchema.parse({ ...rawPropCandidate, genesisScriptSources: rawPropCandidate.genesisScriptSources!.map(row =>
+    ({ ...row, shots: row.shots.map(entry => ({ ...entry, layerIds: [...entry.layerIds, boundPropId], snapshot: stableReceiptJson(rawPropCandidate.shots[0]!) })) })) });
+  const propRequest = { compare: { workId, version: 'V2', replacements: [{ key: 'ledger', at, text: '她翻出收据。' }], removedKeys: [] },
+    causalReview: { ...causal, bindings: [{ ...causal.bindings[0]!, occurrenceId: duplicateOccurrenceId }, { ...causal.bindings[1]!, role: 'prop' as const }] },
+    occurrenceId: duplicateOccurrenceId, targetId: prop.id, sourceAssetId: propAsset, replacementAssetId: replacementAsset };
+  const adoptionRequest = { sourceId, operationId: crypto.randomUUID(), review: propRequest };
+  const laterRequest = { sourceId, operationId: crypto.randomUUID(), review: { ...propRequest, baseVersion: 'V2', sourceAssetId: replacementAsset,
+    replacementAssetId: thirdAsset, compare: { ...propRequest.compare, version: 'V3', replacements: [{ key: 'ledger', at, text: '她翻出新的凭证。' }] } } };
+  const request = { sourceId, review: causal, operationId: crypto.randomUUID(), sourceOutMs: 450 };
+  return {
+    sourceId, workId, lineId, manualProp, propAsset, sequenceId, occurrenceId, duplicateOccurrenceId,
+    at, line, shot, originalProp, project, causal, causalQuery, simple, uniqueTail, oldTail, tailConfirmation,
+    originalTailProof, confirmedTail, migrationReview, migrationRequest, replacementAsset, thirdAsset,
+    boundPropId, prop, propProject, propRequest, adoptionRequest, laterRequest, request,
+  };
+}
+
+it('persists verified bindings, migrated cues, prop editions and cuts and protects other edits on withdrawal', async () => {
+  const {
+    sourceId, lineId, manualProp, propAsset, sequenceId, occurrenceId, duplicateOccurrenceId, at, line, shot,
+    project, causal, causalQuery, simple, uniqueTail, oldTail, tailConfirmation, originalTailProof, confirmedTail,
+    migrationReview, migrationRequest, replacementAsset, thirdAsset, boundPropId, prop, propProject, propRequest,
+    adoptionRequest, laterRequest, request,
+  } = revisionFixture();
+  onTestFinished(() => editorProjectStore.clear());
   const original = structuredClone(project);
   editorProjectStore.open('causal-binding.pandastage', project);
   const bindSession = crypto.randomUUID();
@@ -107,35 +176,6 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
   editorProjectStore.clear();
 
-  const simpleShot = { ...project.shots[0]!, timelineEvents: [], layers: project.shots[0]!.layers.map(layer =>
-    ({ ...layer, locked: false, shotMotion: undefined })), audioClips: [], dialogueAnchors: [], effectCues: [] };
-  const canonical = ProjectSchema.parse({ ...project, shots: [simpleShot] });
-  const simple = ProjectSchema.parse({ ...canonical, genesisScriptSources: project.genesisScriptSources!.map(row =>
-    ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(canonical.shots[0]!) })) })) });
-  // Original cue in a unique, static repair-shop tail; explicit earlier same
-  // registered object, not duplicate Shot or inferred name. Immutable original
-  // chapter 35/80 clues and intentional-early disposition survive.
-  const tailShotId=crypto.randomUUID(),tailLayerId=crypto.randomUUID();
-  const tailShot=ProjectSchema.parse({...canonical,shots:[{...canonical.shots[0]!,id:tailShotId,name:'修表铺',
-    backgroundLayerId:null,layers:[{...canonical.shots[0]!.layers.find(row=>row.id===originalProp.id)!,id:tailLayerId}],
-    dialogues:[],audioClips:[],timelineEvents:[]}],editorialSequences:undefined,genesisScriptSources:undefined}).shots[0]!;
-  const uniqueTail=ProjectSchema.parse({...simple,shots:[...simple.shots,tailShot],
-    editorialSequences:simple.editorialSequences!.map(row=>({...row,occurrences:row.occurrences.map(occ=>occ.id===duplicateOccurrenceId?
-      {...occ,shotId:tailShotId}:occ)})),
-    genesisScriptSources:simple.genesisScriptSources!.map(row=>({...row,shots:[...row.shots,{...row.shots[0]!,shotId:tailShotId,
-      name:tailShot.name,scriptName:tailShot.name,layerIds:[tailLayerId],dialogues:[],snapshot:stableReceiptJson(tailShot)}],
-      originalPictureAssets:[...row.originalPictureAssets!,{shotId:tailShotId,layerId:tailLayerId,assetId:propAsset,sha256:'a'.repeat(64)}],
-      adaptation:{...row.adaptation!,clues:row.adaptation!.clues.map(clue=>({...clue,adaptationRevealMs:400,
-        knowledge:clue.knowledge.map(knowledge=>({...knowledge,atMs:300}))})),
-        links:[...row.adaptation!.links,{block:2,sourceKeys:['ledger'],clueKeys:['clue'],action:'keep',reason:'明确画面证据'}]},
-      adaptationBindings:[...row.adaptationBindings!,{index:1,shotId:tailShotId}]}))});
-  const oldTail={...causal.bindings[1]!,shotId:tailShotId,targetId:tailLayerId,role:'prop' as const};
-  const tailConfirmation={sourceId,sourceVersion:'V1',sequenceId,operationId:crypto.randomUUID(),binding:oldTail};
-  const originalTailProof=planMuseCausalBinding(uniqueTail,tailConfirmation);
-  const confirmedTail=confirmMuseCausalBinding(uniqueTail,tailConfirmation,originalTailProof.proof).project;
-  const migrationReview={...causal,bindings:[causal.bindings[0]!]};
-  const migrationRequest={sourceId,operationId:crypto.randomUUID(),review:migrationReview,removeOccurrence:true as const,
-    migration:{bindingOperationId:tailConfirmation.operationId,target:{...oldTail,shotId:shot.id,occurrenceId,targetId:originalProp.id},atMs:300}};
   expect(()=>planMuseCausalShorten(confirmedTail,{...migrationRequest,migration:undefined})).toThrow();
   expect(()=>planMuseCausalShorten(confirmedTail,{...migrationRequest,migration:{...migrationRequest.migration,
     target:{...migrationRequest.migration.target,targetId:manualProp}}})).toThrow();
@@ -190,26 +230,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings).toEqual([originalTailProof]);
   editorProjectStore.clear();
-  // Explicit original-version prop cue, one isolated occurrence and a separately
-  // registered same-size replacement: native feasibility without a Project write.
-  const replacementAsset = crypto.randomUUID(), thirdAsset = crypto.randomUUID(), boundPropId = crypto.randomUUID();
-  const prop = { ...simpleShot.layers.find(row => row.id === originalProp.id)!, source: { kind: 'asset' as const, assetId: propAsset } };
-  const intendedShot = { ...simpleShot, layers: [simpleShot.layers.find(row => row.id === simpleShot.backgroundLayerId)!, prop, { ...prop, id: manualProp, zIndex: 40 }, { ...prop, id: boundPropId, name: '第二原著道具', zIndex: 41 }] };
-  const rawPropCandidate = ProjectSchema.parse({ ...project,
-    assets: [...project.assets.map(row => row.id === propAsset ? { ...row, sha256: 'a'.repeat(64) } : row),
-      { ...project.assets.find(row => row.id === propAsset)!, id: replacementAsset, sha256: 'b'.repeat(64) },
-      { ...project.assets.find(row => row.id === propAsset)!, id: thirdAsset, sha256: 'c'.repeat(64) }],
-    shots: [intendedShot], editorialSequences: [{ id: sequenceId, name: '单次出镜', occurrences: [
-      { id: duplicateOccurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 500 },
-    ] }],
-    genesisScriptSources: project.genesisScriptSources!.map(row => ({ ...row, adaptation: {
-      ...row.adaptation!, clues: row.adaptation!.clues.map(clue => ({ ...clue, cues: clue.cues.map(cue => ({ ...cue, atMs: 200 })) })) } })),
-  });
-  const propProject = ProjectSchema.parse({ ...rawPropCandidate, genesisScriptSources: rawPropCandidate.genesisScriptSources!.map(row =>
-    ({ ...row, shots: row.shots.map(entry => ({ ...entry, layerIds: [...entry.layerIds, boundPropId], snapshot: stableReceiptJson(rawPropCandidate.shots[0]!) })) })) });
-  const propRequest = { compare: { workId, version: 'V2', replacements: [{ key: 'ledger', at, text: '她翻出收据。' }], removedKeys: [] },
-    causalReview: { ...causal, bindings: [{ ...causal.bindings[0]!, occurrenceId: duplicateOccurrenceId }, { ...causal.bindings[1]!, role: 'prop' as const }] },
-    occurrenceId: duplicateOccurrenceId, targetId: prop.id, sourceAssetId: propAsset, replacementAssetId: replacementAsset };
+
   const beforeProp = stableReceiptJson(propProject);
   // A completely independent original source B can confirm and withdraw a
   // dialogue while A has a native prop revision. That metadata must not
@@ -261,7 +282,6 @@ it('previews exact source revision, lists original-shot prop review only, and se
   }), () => false)).toMatchObject({ ok: true, data: { propRevisionReview: { status: 'native-candidate-unverified', applied: false } } });
   expect(editorProjectStore.getSnapshot()).toBe(propSnapshot);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
-  const adoptionRequest = { sourceId, operationId: crypto.randomUUID(), review: propRequest };
   const runProp = (action: unknown, name = 'script.prop-revision') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
     sessionId: propSession, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
     command: { name, expectedRevision: editorProjectStore.getSnapshot()!.revision,
@@ -287,8 +307,6 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   expect(runProp(applyProp, 'script.prop-revision.verified')).toMatchObject({ ok: true });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-  const laterRequest = { sourceId, operationId: crypto.randomUUID(), review: { ...propRequest, baseVersion: 'V2', sourceAssetId: replacementAsset,
-    replacementAssetId: thirdAsset, compare: { ...propRequest.compare, version: 'V3', replacements: [{ key: 'ledger', at, text: '她翻出新的凭证。' }] } } };
   const planLater = runProp({ kind: 'plan', request: laterRequest });
   expect(planLater).toMatchObject({ ok: true, data: { status: 'preview-only' } });
   if (!planLater.ok) throw Error(planLater.message);
@@ -373,7 +391,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
   expect(runProp({ kind: 'withdraw', sourceId, operationId: adoptionRequest.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
   expect(runProp({ kind: 'withdraw', sourceId, operationId: directV3Other.operationId, confirm: true }, 'script.prop-revision.verified')).toMatchObject({ ok: true });
   expect(stableReceiptJson(editorProjectStore.getSnapshot()!.project)).toBe(beforeProp);
-  const request = { sourceId, review: causal, operationId: crypto.randomUUID(), sourceOutMs: 450 };
+
   // Updating the authored baseline makes these features formal, rather than merely
   // testing the pre-existing manual-edit protection. The new cut must still reject.
   const withTimedShot = (patch: Partial<typeof simple.shots[number]>) => {
@@ -553,26 +571,34 @@ it('previews exact source revision, lists original-shot prop review only, and se
         {kind:'migrate',protectedOccurrences:[expectedProtection]},{kind:'shorten',protectedOccurrences:[expectedProtection]},{kind:'retain'}] });
   }
   expect(project).toEqual(original);
-  editorProjectStore.open('source-revision.pandastage', project);
-  let snapshot = editorProjectStore.getSnapshot()!;
+});
+
+function revisionPanel() {
+  const fixture = revisionFixture();
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  onTestFinished(async () => {
+    await act(() => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
   const actions = { plan: vi.fn(async () => ({ ok: false as const, message: '仅核对请求' })), commit: vi.fn(), preview: vi.fn() };
   // Simulate the trusted preload boundary, not the GUI calling the internal
   // verified command. Integration tests below the bridge exercise actual files.
-  let guiFailure: 'wrong-scope' | 'refused' | 'unknown' | undefined;
-  let holdGuiScope: Promise<void> | undefined;
+  const control: { failure?: 'wrong-scope' | 'refused' | 'unknown'; hold?: Promise<void> } = {};
   const guiSessionId = crypto.randomUUID();
   const guiBridge = vi.fn(async (raw: DesktopRehearsalWorkbenchCommand): Promise<DesktopAutomationResult> => {
     const command = DesktopRehearsalWorkbenchCommandSchema.parse(raw);
     const current = editorProjectStore.getSnapshot()!;
-    if (command.name === 'query' && command.target.kind === 'project' && holdGuiScope) await holdGuiScope;
-    if (guiFailure === 'wrong-scope' && command.name === 'query' && command.target.kind === 'project')
+    if (command.name === 'query' && command.target.kind === 'project' && control.hold) await control.hold;
+    if (control.failure === 'wrong-scope' && command.name === 'query' && command.target.kind === 'project')
       return { ok: true, data: { session: { sessionId: guiSessionId, projectId: current.project.id, instanceId: editorProjectStore.getProjectInstanceId()! },
         revision: current.revision, project: { root: 'unrelated.pandastage' } } };
     const mutation = (command.name === 'script.prop-revision' || command.name === 'script.causal-binding' || command.name === 'script.causal-cut') && command.action.kind !== 'plan';
-    if (mutation && guiFailure === 'refused') return { ok: false, code: 'REVISION_CONFLICT', message: '实际素材已变化' };
-    if (mutation && guiFailure === 'unknown') return { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '结果未确认' };
+    if (mutation && control.failure === 'refused') return { ok: false, code: 'REVISION_CONFLICT', message: '实际素材已变化' };
+    if (mutation && control.failure === 'unknown') return { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '结果未确认' };
     const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       sessionId: guiSessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
       command: command.name === 'script.prop-revision' && command.action.kind !== 'plan' ? { ...command, name: 'script.prop-revision.verified' } :
@@ -603,7 +629,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const button = (label:string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
   const check = (prefix:string, scope: ParentNode = host) => act(() => [...scope.querySelectorAll('label')].find(row => row.textContent?.includes(prefix))!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
   const field = (legend: string) => [...host.querySelectorAll('fieldset')].find(row => row.querySelector('legend')?.textContent === legend)!;
-  const causalForm = async (review: typeof causal | typeof propRequest.causalReview) => {
+  const causalForm = async (review: typeof fixture.causal | typeof fixture.propRequest.causalReview) => {
     select('作品序列', review.sequenceId);
     const current = editorProjectStore.getSnapshot()!.project.editorialSequences!.find(row => row.id === review.sequenceId)!;
     for (const id of review.affectedOccurrenceIds) {
@@ -620,7 +646,25 @@ it('previews exact source revision, lists original-shot prop review only, and se
     });
     await act(async () => button('比较迁移、缩短、保留').click());
   };
-  try {
+  const renderProject = async (next: typeof fixture.simple, rootName: string) => {
+    // Opening a new project clears the mounted panel's pending receipt.
+    act(() => { editorProjectStore.open(rootName, next); });
+    const current = editorProjectStore.getSnapshot()!;
+    await act(async () => root.render(createElement(GenesisScriptUpdatePanel, { snapshot: current, actions, disabled: false,
+      initialScript: '镜头：镜头', back: () => {}, done: () => {} })));
+    select('作品', fixture.sourceId);
+    return current;
+  };
+  return { ...fixture, root, actions, host, guiBridge, guiSessionId, control, renderProject,
+    causalForm, select, edit, check, field, button };
+}
+
+describe('source revision panel', () => {
+  it('previews exact source revision, lists original-shot prop review only, and sends the same revision to the existing plan without committing', async () => {
+    const { project, root, actions, select, sourceId, causalForm, causal, host, field, button, check, edit,
+      workId, at, shot, originalProp, propAsset, propProject, propRequest, replacementAsset, thirdAsset } = revisionPanel();
+    editorProjectStore.open('source-revision.pandastage', project);
+    let snapshot = editorProjectStore.getSnapshot()!;
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
     select('作品', sourceId);
     await causalForm(causal);
@@ -709,15 +753,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
     act(() => button('取消因果比较').click());
     expect(button('比较道具修订')).toBeUndefined();
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  });
 
-    const renderProject = async (next: typeof simple, rootName: string) => {
-      editorProjectStore.open(rootName, next);
-      const current = editorProjectStore.getSnapshot()!;
-      await act(async () => root.render(createElement(GenesisScriptUpdatePanel, { snapshot: current, actions, disabled: false,
-        initialScript: '镜头：镜头', back: () => {}, done: () => {} })));
-      select('作品', sourceId);
-      return current;
-    };
+  it('verifies the chosen binding and prop edition, cancels stale requests and withdraws after reopen', async () => {
+    const { renderProject, project, causalForm, causal, button, control, host, propProject, adoptionRequest,
+      propRequest, select, thirdAsset, edit, laterRequest, guiBridge, sourceId, prop } = revisionPanel();
+    const adoptedProp = planMusePropRevision(propProject, adoptionRequest).project;
+    const seenPropReview = vi.spyOn(museAdaptationScene, 'previewMusePropRevision');
     const bindingGui = await renderProject(project, 'gui-causal-bind.pandastage');
     await causalForm(causal);
     await act(async () => button('预览确认此条原著绑定').click());
@@ -725,10 +767,10 @@ it('previews exact source revision, lists original-shot prop review only, and se
     act(() => button('取消原著绑定预览').click());
     expect(button('核验并确认原著绑定')).toBeUndefined();
     await act(async () => button('预览确认此条原著绑定').click());
-    guiFailure = 'refused';
+    control.failure = 'refused';
     await act(async () => button('核验并确认原著绑定').click());
     expect(editorProjectStore.getSnapshot()).toBe(bindingGui);
-    guiFailure = undefined;
+    control.failure = undefined;
     await act(async () => button('预览确认此条原著绑定').click());
     await act(async () => button('核验并确认原著绑定').click());
     const confirmedGui = editorProjectStore.getSnapshot()!.project;
@@ -765,11 +807,11 @@ it('previews exact source revision, lists original-shot prop review only, and se
     // Changing the selected source while scope lookup is pending must never
     // dispatch the old form's mutation, even though Project revision is unchanged.
     let releaseScope!: () => void;
-    holdGuiScope = new Promise<void>(resolve => { releaseScope = resolve; });
+    control.hold = new Promise<void>(resolve => { releaseScope = resolve; });
     const priorWrites = guiBridge.mock.calls.filter(([request]) => request.name === 'script.prop-revision' && request.action.kind === 'apply').length;
     act(() => button('核验并采纳道具修订').click());
     select('作品','');
-    await act(async () => { releaseScope(); holdGuiScope = undefined; });
+    await act(async () => { releaseScope(); control.hold = undefined; });
     expect(guiBridge.mock.calls.filter(([request]) => request.name === 'script.prop-revision' && request.action.kind === 'apply')).toHaveLength(priorWrites);
     expect(editorProjectStore.getSnapshot()).toBe(laterGui);
     select('作品',sourceId);
@@ -783,16 +825,16 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(editorProjectStore.getSnapshot()).toBe(laterGui);
     expect(button('核验并采纳道具修订')).toBeUndefined();
     await act(async () => button('比较道具修订').click());
-    guiFailure = 'wrong-scope';
+    control.failure = 'wrong-scope';
     await act(async () => button('核验并采纳道具修订').click());
     expect(editorProjectStore.getSnapshot()).toBe(laterGui);
-    guiFailure = undefined;
+    control.failure = undefined;
     await act(async () => button('比较道具修订').click());
-    guiFailure = 'refused';
+    control.failure = 'refused';
     await act(async () => button('核验并采纳道具修订').click());
     expect(editorProjectStore.getSnapshot()).toBe(laterGui);
     expect(host.textContent).toContain('实际素材已变化');
-    guiFailure = undefined;
+    control.failure = undefined;
     await act(async () => button('比较道具修订').click());
     await act(async () => button('核验并采纳道具修订').click());
     const guiAdopted = editorProjectStore.getSnapshot()!.project;
@@ -804,13 +846,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
     act(() => button('取消撤回道具修订').click());
     expect(editorProjectStore.getSnapshot()).toBe(guiReopen);
     act(() => button('预览撤回道具修订 · 记录 2').click());
-    guiFailure = 'unknown';
+    control.failure = 'unknown';
     await act(async () => button('核验并确认撤回道具修订').click());
     expect(host.textContent).toContain('道具操作结果未确认');
     expect(button('预览撤回道具修订 · 记录 2').disabled).toBe(true);
     expect(editorProjectStore.getSnapshot()).toBe(guiReopen);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
-    guiFailure = undefined;
+    control.failure = undefined;
     // Re-open authoritative native state and explicitly withdraw the retained receipt.
     await renderProject(guiAdopted, 'gui-prop-checked.pandastage');
     act(() => button('预览撤回道具修订 · 记录 2').click());
@@ -818,6 +860,12 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(editorProjectStore.getSnapshot()!.project).toEqual(adoptedProp);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(guiBridge.mock.calls.every(([command]) => command.name !== ('script.prop-revision.verified' as string))).toBe(true);
+  });
+
+  it('invalidates stale cut plans and reconciles a late migration with the original operation', async () => {
+    const { renderProject, simple, causalForm, causal, edit, button, field, request, host, guiBridge, confirmedTail,
+      migrationReview, select, occurrenceId, originalProp, control, sourceId, guiSessionId, root, actions } = revisionPanel();
+    const adopted = planMuseCausalShorten(simple, request).project;
     const guiCut = await renderProject(simple, 'gui-cut.pandastage');
     await causalForm(causal);
     edit('普通末次出镜缩短至源时刻','450');
@@ -865,7 +913,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
       act(() => button('预览迁移并删除末场').click());
     };
     await prepareMigration();
-    guiFailure = 'unknown';
+    control.failure = 'unknown';
     await act(async () => button('采纳迁移并删除末场').click());
     const cutWrites = () => guiBridge.mock.calls.map(call => call[0]).filter(command => command.name === 'script.causal-cut' && command.action.kind === 'apply');
     const originalWrites = cutWrites();
@@ -891,7 +939,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel, {snapshot:lateSnapshot, actions, disabled:false,
       initialScript:'镜头：镜头',back:()=>{},done:()=>{}})));
     expect(button('核对原操作结果')).toBeDefined();
-    guiFailure = undefined;
+    control.failure = undefined;
     await act(async () => button('核对原操作结果').click());
     expect(button('核对原操作结果')).toBeUndefined();
     expect(host.textContent).toContain('已核对原操作在当前工程中的记录');
@@ -899,7 +947,11 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     await renderProject(confirmedTail, 'gui-migration-other.pandastage');
     expect(button('核对原操作结果')).toBeUndefined();
+  });
 
+  it('preserves independent drafts across edits and invalidates changed assets and source layers', async () => {
+    const { renderProject, project, causalForm, causal, root, actions, field, host, originalProp,
+      propProject, propRequest, select, replacementAsset, edit, button, guiBridge, prop } = revisionPanel();
     // A new native revision invalidates the old plan, but does not erase valid
     // unrelated draft choices. A changed selected target is explicitly unselected.
     await renderProject(project, 'gui-draft-recheck.pandastage');
@@ -976,5 +1028,5 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(propValue('原道具出镜')).not.toBe('1');
     expect(button('核验并采纳道具修订')).toBeUndefined();
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
-  } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+  });
 });
