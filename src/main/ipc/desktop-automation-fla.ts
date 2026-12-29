@@ -1108,7 +1108,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         () => { preview.failed = true; });
       return ok({ jobId: id, previewId: idPreview, status: 'running' });
     },
-    partStatus(id: string, previewId: string, unitId?: string, includeVisibleBounds = false): DesktopAutomationResult {
+    partStatus(id: string, previewId: string, unitId?: string, includeVisibleBounds = false,
+      chooser?: { thumbnail?: (bytes: Uint8Array, edge: number, crop?: NonNullable<PartBounds>) => string }): DesktopAutomationResult {
       const current = live(id);
       const preview = current?.job.parts?.get(previewId);
       if (!current || !preview || preview.id !== previewId) return missing();
@@ -1140,6 +1141,25 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const canPlace = selected && selected.sourceAddress && selected.selectedEffectiveChildFrameIndex === shown?.snapshot.target.selectedFrameIndex &&
         units.some(item => item.unitId === selected.unitId && item.sourceAddress === selected.sourceAddress && item.graphicInstanceImportable);
       const explicitScene = preview.purpose === 'graphic-instance' && !matching;
+      // Only the window choosing an occurrence needs pictures. Reuse this exact
+      // plan, including its compatibility filter and authored playback phase.
+      if (chooser && plan && (explicitScene || (matching && matching.length > 1))) {
+        const choices = new Map((matching ?? plan.units).map(item => [item.unitId, item]));
+        const items = units.flatMap(part => {
+          const item = choices.get(part.unitId);
+          if (!item || !part.graphicInstanceImportable || !item.sourceSymbolId || !item.sourceAddress) return [];
+          let pngBase64: string | undefined;
+          try {
+            pngBase64 = chooser.thumbnail?.(part.image.bytes, 192, visiblePartBounds(part.image) ?? undefined);
+          } catch { /* A failed thumbnail leaves the layer and coordinates selectable. */ }
+          return [{ unitId: part.unitId, name: item.sourceSymbolId, address: item.sourceAddress,
+            layer: part.layerName, x: part.pivot?.x ?? item.worldTransform.tx, y: part.pivot?.y ?? item.worldTransform.ty,
+            firstFrame: item.selectedEffectiveChildFrameIndex ?? 0, ...(pngBase64 && { pngBase64 }) }];
+        });
+        if (items.length) return ok({ status: 'completed', plan: identity, occurrences: {
+          kind: 'occurrences', frameIndex: preview.target.selectedFrameIndex, items,
+        } });
+      }
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
         plan: identity,
         ...(explicitScene ? { selectionIssue: 'EXPLICIT_OCCURRENCE_REQUIRED' } : {}),

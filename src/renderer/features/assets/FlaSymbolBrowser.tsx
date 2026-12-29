@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Film, Clapperboard, ChevronLeft, ChevronRight, ArrowLeft, BookmarkPlus, Check, Columns2, Crop, FileStack, Folder, Grid2X2, Image, Images, Layers, ListChecks, Maximize2, Minimize2, Monitor, FileImage, ScanSearch, Search, UserRoundSearch, X, ZoomIn } from 'lucide-react';
 import { ArsenalFrameClip, clipIssue } from './ArsenalFrameClip';
+import { FlaOccurrenceDialog, type GraphicChoices } from './FlaOccurrenceDialog';
 import type { FlaLibraryClip, FlaLibraryCandidate, FlaLibraryCursor, FlaLibraryPicture, FlaLibraryOperation, FlaLibraryResult, LibraryHistoryCheck, LibraryAspect, LibraryScanCoverage } from '../../../shared/fla-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -167,6 +168,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
   const [coverage, setCoverage] = useState<LibraryScanCoverage>();
   const [selected, setSelected] = useState<FlaLibraryCandidate>();
   const [preview, setPreview] = useState<Preview>();
+  const [occurrences, setOccurrences] = useState<GraphicChoices>();
   const [paired, setPaired] = useState<Companion>();
   const [detached, setDetached] = useState<Set<string>>(new Set());
   const pairedMs = useRef(0);
@@ -190,6 +192,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     return reply.status === 'fla-symbols' ? reply.result : null;
   }, [api, libraryToken]);
   const restart = (kind: keyof typeof activities) => {
+    setOccurrences(undefined);
     setError('');
     queuedScope.current = undefined;
     setActivity(kind);
@@ -568,7 +571,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     (!boardInterval || key === 'sequence' || preview.target.frameCount === 1) &&
     (trial?.destination?.kind === 'part' ? key === 'graphic' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
   const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
-  async function place(box?: TrialBox) {
+  async function place(box?: TrialBox, unitId?: string) {
     const target = trial?.shotId ?? shotId;
     if (trial?.candidate && (!selected || trialCandidateIdentity(selected) !== trial.candidate)) return;
     const selectedMode = trial ? trialMode : mode;
@@ -590,7 +593,17 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       verifyShot();
       const placement = box && trial?.destination?.kind !== 'part' ? trialPlacement(snapshot.project, box, trial?.camera) : undefined;
       const result = await invoke({ kind: 'prepare', mode: selectedMode, jobId: preview.jobId, previewId: preview.previewId,
+        ...(unitId && { unitId }),
         ...(selectedMode === 'sequence' && clip ? { clip } : {}) });
+      if (generation.current === id && result?.kind === 'occurrences' && selectedMode === 'graphic' && !unitId) {
+        verifyShot();
+        if (before !== editorProjectStore.getSnapshot()) throw Error('工程已变化，请重新确认。');
+        setOccurrences({ list: result, pick: chosen => {
+          setOccurrences(undefined);
+          if (id === generation.current) void place(box, chosen);
+        } });
+        return;
+      }
       if (generation.current !== id || result?.kind !== 'ready') return;
       if (boardPick) {
         await boardPick.verify();
@@ -1105,6 +1118,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       </section>)}
     </div>
     {error && <div role="alert">{error}</div>}
+    {occurrences && preview && <FlaOccurrenceDialog {...occurrences} close={() => setOccurrences(undefined)} />}
     {trial && <ArsenalStage shot={trial} size={snapshot.project} fullscreen={docked} snapshot={trial.snapshot}
       label={[boardPick?.cue?.role, boardPick?.cue?.beat, selected?.displayName ?? selected?.libraryItemName].filter(Boolean).join(' · ')} invoke={invoke}
       mode={trialMode} onMode={setMode} incompatible={!trialModes.length} destination={trial.destination} preview={!trial.candidate || (selected && trialCandidateIdentity(selected) === trial.candidate) ? preview : undefined} onSeek={seek} range={clip} onRange={setClip}

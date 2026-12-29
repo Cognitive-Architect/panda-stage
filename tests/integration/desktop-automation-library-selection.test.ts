@@ -3793,6 +3793,33 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       expect(response.nextCommand).toBeUndefined();
     });
     expect(await readFile(file)).toEqual(original);
+    // The asset browser used to offer only pixels for these two native occurrences.
+    const browser = createFlaSymbolBrowser(() => jobs);
+    try {
+      const selectGraphic = async (relativePath: string, frameIndex: number, timeline: { sourceTimelineIndex: number } | { libraryItemName: string }) => {
+        const page = await browser.read(dir, { kind: 'search', file: relativePath, search: '', scenes: 'sourceTimelineIndex' in timeline });
+        if (page?.kind !== 'page' || !page.items[0]) throw Error('Missing drawing');
+        const preview = await browser.read(dir, { kind: 'inspect', relativePath, sourceVersion: page.items[0].sourceVersion, frameIndex, ...timeline });
+        if (preview?.kind !== 'preview') throw Error('Missing preview');
+        const request = { kind: 'prepare', mode: 'graphic', jobId: preview.jobId, previewId: preview.previewId } as const;
+        const list = FlaLibraryResultSchema.parse(await browser.read(dir, request));
+        expect(list).toMatchObject({ kind: 'occurrences', frameIndex, items: [{}, {}] });
+        if (list.kind !== 'occurrences') throw Error('Expected a choice');
+        expect(list.items[0]!.unitId).not.toBe(list.items[1]!.unitId);
+        expect(list.items[0]!.x).toBeLessThan(list.items[1]!.x);
+        const choose = (unitId: string) => browser.read(dir, FlaLibraryOperationSchema.parse({ ...request, unitId }));
+        await expect(choose('part-999-missing0000')).rejects.toThrow();
+        expect(await choose(list.items[1]!.unitId)).toMatchObject({ kind: 'ready', prepared: {
+          mode: 'graphic', plan: { unitId: list.items[1]!.unitId },
+        } });
+      };
+      const pair = await JSZip.loadAsync(await twoActors());
+      pair.file('DOMDocument.xml', doc.replace('<DOMSymbolInstance libraryItemName="甲/背面" symbolType="graphic"/>',
+        instance(0, 10) + instance(0, 150)));
+      await writeFile(path.join(dir, 'pair.fla'), await pair.generateAsync({ type: 'nodebuffer' }));
+      await selectGraphic('pair.fla', 0, { libraryItemName: '乙/背面' });
+      await selectGraphic('later.fla', 2, { sourceTimelineIndex: 1 });
+    } finally { browser.close(); }
   } finally {
     close(); parts.close(); snapshots.close(); shelf.close(); store.clear();
     await rm(dir,{recursive:true,force:true});

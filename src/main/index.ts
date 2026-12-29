@@ -1018,11 +1018,12 @@ async function initialize(): Promise<void> {
       },
       flaSymbols: createFlaSymbolBrowser(() => libraryInspection, () => comparisonPreview, libraryDirectoryIndex,
         { visual: libraryVisualSearch, thumbnail: thumbnailGenerator, shelf: libraryShelf, media: libraryMedia,
-          shrink(bytes, edge) {
-            const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+          shrink(bytes, edge, crop) {
+            const source = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+            const image = crop ? source.crop(crop) : source;
             const { width, height } = image.getSize();
             if (!width || !height) throw Error('无法读取动画帧。');
-            if (Math.max(width, height) <= edge) return Buffer.from(bytes).toString('base64');
+            if (Math.max(width, height) <= edge) return (crop ? image.toPNG() : Buffer.from(bytes)).toString('base64');
             return image.resize(width >= height ? { width: edge } : { height: edge }).toPNG().toString('base64');
           },
           motion: createArsenalMotion(flaSnapshotWindowManager, flaImportService.readPreviewMedia.bind(flaImportService)) }),

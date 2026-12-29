@@ -442,6 +442,7 @@ export function shelfApproval(card: ArsenalCard, source: ArsenalCard['source']) 
 }
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
 const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
+const GraphicUnitId = FlaGraphicInstanceCommitRequestSchema.shape.plan.shape.unitId;
 export const ArsenalProfileSchema = z.strictObject({
   kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), recordedAssignment: z.literal(true).optional(),
   selectedAssignmentVerified: z.literal(true).optional(), total: z.int().positive(),
@@ -568,8 +569,8 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: LibraryClip.optional() }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
   z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
-  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: LibraryClip.optional() })
-    .refine(op => !op.clip || op.mode === 'sequence'),
+  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: LibraryClip.optional(), unitId: GraphicUnitId.optional() })
+    .refine(op => (!op.clip || op.mode === 'sequence') && (!op.unitId || op.mode === 'graphic')),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
 ]);
 
@@ -651,6 +652,10 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
     pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
+  z.strictObject({ kind: z.literal('occurrences'), frameIndex: z.int().nonnegative(), items: z.array(z.strictObject({
+    unitId: GraphicUnitId, name: z.string(), layer: z.string(), address: z.string(),
+    x: z.number(), y: z.number(), firstFrame: z.int().nonnegative(), pngBase64: z.base64().optional(),
+  })).min(1) }),
   z.strictObject({ kind: z.literal('ready'), prepared: Prepared }),
 ]);
 export type FlaLibraryOperation = z.infer<typeof FlaLibraryOperationSchema>;
