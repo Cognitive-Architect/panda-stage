@@ -77,7 +77,9 @@ export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled, i
     return () => window.clearTimeout(timer);
   }, [disabled, value, issue, onSeek]);
   const title = preview.suggestedClip ? '从当前帧选段' : value ? '恢复整段' : '从当前帧选段';
-  const selected = page?.items.find(row => row.subject === value?.subject);
+  const selected = page?.items.find(({ subject }) => subject.sourceAddress === value?.subject?.sourceAddress &&
+    subject.windowStart === value.subject.windowStart && subject.occurrenceSymbol === value.subject.occurrenceSymbol &&
+    subject.sourceLayerName === value.subject.sourceLayerName);
   return <div className="arsenal-frame-clip">
     {invoke && <IconButton aria-label="查找部件动作" title="查找部件动作" aria-pressed={!!page} disabled={disabled || loading}
       icon={<Activity size={16} />} variant={page ? 'primary' : 'secondary'}
@@ -108,7 +110,8 @@ export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled, i
       {page.items.map(({ subject, startFrameIndex: start, endFrameIndex: end, pathLength, turns }, i) => {
         const label = subject.sourceLayerName + ' · ' + subject.occurrenceSymbol + ' · ' + (start + 1) + '–' + (end + 1);
         return <Button key={i} aria-label={label} title={label + ' · 路程 ' + pathLength.toFixed(1) + ' · 转向 ' + turns.length + ' 次'}
-          disabled={disabled || loading} variant={value?.subject === subject ? 'primary' : 'secondary'}
+          disabled={disabled || loading} variant={selected?.subject === subject ? 'primary' : 'secondary'}
+          aria-pressed={selected?.subject === subject}
           onClick={() => change({ startFrameIndex: start, endFrameIndex: end, subject })}>{label}</Button>;
       })}
       {page.next && <Button variant="secondary" disabled={disabled || loading} onClick={() => void find(page.next)}>继续查找</Button>}

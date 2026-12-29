@@ -115,7 +115,10 @@ const ActorTrials = z.strictObject({ kind: z.literal('actor-trials'), items: z.a
   version: z.enum(['current','needs-recheck']),
 })).max(24), next: z.int().nonnegative().nullable() });
 
-const MotionSubject = z.strictObject({ occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500) });
+const MotionSubject = z.strictObject({
+  occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500),
+  sourceAddress: z.string().min(1).max(16_384), windowStart: z.int().nonnegative(),
+});
 const LibraryClip = FlaFrameIntervalSchema.safeExtend({ subject: MotionSubject.optional() });
 export type FlaLibraryClip = z.infer<typeof LibraryClip>;
 const ActorName = z.string().trim().min(1).max(100);

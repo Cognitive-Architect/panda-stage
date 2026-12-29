@@ -199,7 +199,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
   const thumbnails = new Set<AbortController>();
   let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string; jobs: Jobs; sequenceId?: string; subjectKey?: string } | undefined;
   let controller: AbortController | undefined;
-  let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
+  let rehearsal: { previewId: string; sequenceId?: string; signal: AbortSignal } | undefined;
   function close() {
     for (const entry of thumbnails) entry.abort();
     thumbnails.clear();
@@ -222,9 +222,10 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         !rehearsal || rehearsal.previewId !== operation.previewId || rehearsal.signal !== controller?.signal) return null;
       if (operation.kind === 'rehearsal-stop') {
         controller.abort();
-        active.jobs.cancelSequence(active.id, rehearsal.sequenceId);
+        if (rehearsal.sequenceId) active.jobs.cancelSequence(active.id, rehearsal.sequenceId);
         return null;
       }
+      if (!rehearsal.sequenceId) return null;
       const progress = active.jobs.sequenceStatus(active.id, rehearsal.sequenceId);
       if (!progress.ok) return null;
       const { completedFrameCount, totalFrameCount } = z.object({
@@ -328,6 +329,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
     pictures.motion?.clear();
     controller?.abort();
     const { signal } = controller = new AbortController();
+    if (operation.kind === 'rehearse') rehearsal = { previewId: operation.previewId, signal };
     let trialEvidence: { selected: NonNullable<ReturnType<Jobs['shelfSelection']>>;
       jobId: string; previewId: string; sequenceId: string; range: { startFrameIndex: number; endFrameIndex: number };
       failure: 'render-failed' | 'preview-failed' } | undefined;
@@ -553,13 +555,15 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const session = active!;
         const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
         const subject = operation.clip?.subject;
-        const subjectKey = subject && JSON.stringify([subject.occurrenceSymbol, subject.sourceLayerName]);
+        const subjectKey = subject && JSON.stringify([subject.occurrenceSymbol, subject.sourceLayerName, subject.sourceAddress]);
         const reuse = cached && session.subjectKey === subjectKey && cached.range.renderTargetId === range.renderTargetId &&
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
-        const direct = subject && { range: { startFrameIndex, endFrameIndex, ...subject }, guarded: !!guarded };
-        if (direct && !reuse) {
+        const direct = subject && { range: { startFrameIndex, endFrameIndex,
+          occurrenceSymbol: subject.occurrenceSymbol, sourceLayerName: subject.sourceLayerName }, guarded: !!guarded };
+        signal.throwIfAborted();
+        if (direct && subject && !reuse) {
           const result = data(await jobs.symbolFrames(id, previewId, '', 0, 5, direct.range, guarded ? grant : () => true));
-          if (!z.object({ status: z.literal('measured') }).safeParse(result.motion).success)
+          if (!z.object({ status: z.literal('measured'), occurrence: z.object({ sourceAddress: z.literal(subject.sourceAddress) }) }).safeParse(result.motion).success)
             throw Error('选段中部件发生变化，请调整起止帧或重新选取动作。');
           if (guarded) (await pinHandoff(guarded))();
           signal.throwIfAborted();

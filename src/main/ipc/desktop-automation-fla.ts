@@ -106,6 +106,9 @@ type SymbolSelection = { code: string; libraryItemName: string; archiveEntry?: s
   motionOrigin?: { root: string; relativePath: string };
   motionSelection?: FlaSourceMotionRange & { digest: string; sourceLayerName: string } };
 
+function motionTarget({ sourceTimelineIndex, libraryItemName }: SymbolSelection) {
+  return sourceTimelineIndex === undefined ? { sourceLibraryItemName: libraryItemName } : { sourceTimelineIndex };
+}
 function matchesSelection(target: FlaRenderTarget, selection: SymbolSelection) {
   return selection.sourceTimelineIndex === undefined
     ? target.kind === 'graphic-symbol' && target.sourceLibraryItemName === selection.libraryItemName
@@ -585,8 +588,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!snapshots || !current || !selected || selected.previewId !== previewId || !shown) return missing();
       const { frameCount, renderTargetId } = shown.snapshot.target;
       if (!matchesSelection(shown.snapshot.target, selected)) return missing();
-      const identity = selected.sourceTimelineIndex === undefined
-        ? { sourceLibraryItemName: selected.libraryItemName } : { sourceTimelineIndex: selected.sourceTimelineIndex };
+      const identity = motionTarget(selected);
       if (cuts && (!selected.motionSelection || !selected.motionOrigin))
         return { ok: false, code: 'INVALID_REQUEST', message: 'Select an exact motion candidate before cutting.' };
       if (selected.motionSelection) {
@@ -833,14 +835,13 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
       const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'catalog', execution);
       if (!prepared.ok || !execution.shouldContinue()) return;
-      const target = symbol.sourceTimelineIndex === undefined ? { sourceLibraryItemName: symbol.libraryItemName }
-        : { sourceTimelineIndex: symbol.sourceTimelineIndex };
+      const target = motionTarget(symbol);
       const page = await discoverFlaSourceMotionRanges(prepared.source, execution, cursor, target);
       if (!execution.shouldContinue() || !await this.verifyLibrarySource(id) || !execution.shouldContinue()) return;
       return { kind: 'motion-ranges' as const, next: page.next, items: page.rows.flatMap(({ query, motion }) => {
         const { occurrenceSymbol, sourceLayerName, startFrameIndex, endFrameIndex } = query;
         return sourceLayerName && occurrenceSymbol.length <= 500 && sourceLayerName.length <= 500
-          ? [{ subject: { occurrenceSymbol, sourceLayerName }, startFrameIndex, endFrameIndex,
+          ? [{ subject: { occurrenceSymbol, sourceLayerName, sourceAddress: motion.occurrence.sourceAddress, windowStart: startFrameIndex }, startFrameIndex, endFrameIndex,
             pathLength: motion.pathLength, turns: motion.turns, keyframes: motion.replay.keyframes }] : [];
       }).sort((a, b) => b.pathLength - a.pathLength) };
     },

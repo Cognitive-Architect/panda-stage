@@ -420,6 +420,15 @@ it('finds the named hand moving after F23 and returning to its start without sti
       poses: [{ frameIndex: 0, x: 0 }, { frameIndex: 2, x }, { frameIndex: 4, x }],
       neighbourhoods: [{ frameIndex: 2, startFrameIndex: 1, endFrameIndex: 3 }],
     } } })));
+    archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u, '<layers><DOMLayer name="长动作"><frames>' +
+      key(0, 80, 'long', 0) + '</frames></DOMLayer><DOMLayer name="折返保持"><frames>' +
+      key(0, 22, 'held', 0) + key(22, 2, 'held', 10) + key(24, 12, 'held', 0) + '</frames></DOMLayer></layers>'));
+    await writeFile(path.join(dir, 'return.fla'), await archive.generateAsync({ type: 'nodebuffer' }));
+    const all = (await run('library.motion', { roots: [dir] })).data.candidates;
+    const tested = new Set(all.filter((c: { range: { sourceLayerName: string } }) => c.range.sourceLayerName === '长动作')
+      .flatMap((c: { motion: { samples: { frameIndex: number }[] } }) => c.motion.samples.map(s => s.frameIndex)));
+    expect.soft([...tested]).toEqual(Array.from({ length: 80 }, (_, index) => index));
+    expect(all.some((c: { motion: { pathLength: number } }) => c.motion.pathLength === 20)).toBe(true);
   } finally { await close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -527,6 +536,23 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         if (choices.kind !== 'motion-ranges') throw Error('Missing motion choices');
         expect(choices.items.map(row => row.subject.sourceLayerName)).toEqual(['向右', '向左']);
         const clip = { startFrameIndex: 1, endFrameIndex: 6, subject: choices.items[0]!.subject };
+        const inspectMotion = jobs.symbolFrames.bind(jobs);
+        const began = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const pending = vi.spyOn(jobs, 'symbolFrames').mockImplementationOnce(async (...args) => {
+          began.resolve();
+          await release.promise;
+          return inspectMotion(...args);
+        });
+        const started = vi.spyOn(jobs, 'startSequence');
+        try {
+          const play = browser.read(dir, { kind: 'rehearse', ...ref, clip });
+          await began.promise;
+          await browser.read(dir, { kind: 'rehearsal-stop', ...ref });
+          release.resolve();
+          expect(await play.catch(() => 'error')).toBeNull();
+          expect(started).not.toHaveBeenCalled();
+        } finally { release.resolve(); pending.mockRestore(); started.mockRestore(); }
         const adopt = async (subject: typeof clip.subject) => {
           const adopted = await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: { ...clip, subject } });
           if (adopted.kind !== 'ready' || adopted.prepared.mode !== 'sequence') throw Error('Missing sequence');
@@ -538,6 +564,7 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         };
         expect(await adopt(clip.subject)).not.toBe(await adopt(choices.items[1]!.subject));
         await expect(adopt({ ...clip.subject, sourceLayerName: '不存在' })).rejects.toThrow();
+        await expect(adopt({ ...clip.subject, sourceAddress: 'scene:0/layer-0-instance-other/0' })).rejects.toThrow();
       } finally { browser.close(); }
       await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
         digest: '0'.repeat(64) } })).rejects.toThrow();

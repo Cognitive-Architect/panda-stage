@@ -149,10 +149,17 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
         const first = span.index;
         const last = span.endExclusive - 1;
         // Two shared samples preserve a reversal at a window boundary.
-        const tail = Math.max(first, last - 23);
+        const previous = layer.spans[s - 1];
+        const anchor = previous && previous.index > 0 && first - previous.index <= 22
+          ? previous.index - 1 : Math.max(0, first - 1);
+        // The coverage bound below is a high-water mark, so never visit
+        // the tail before the intervening frames. Keep a full first window
+        // available if looking back would cut off the end of a long span.
         const starts = [first];
-        if (tail > first) starts.push(tail);
+        if (anchor < first && last > anchor + 23) starts.push(first);
+        const tail = Math.max(first, last - 23);
         for (let at = first + 22; at < tail; at += 22) starts.push(at);
+        if (tail > first) starts.push(tail);
         for (let w = cursor?.window ?? 0; w < starts.length; w++) {
           const startFrameIndex = starts[w]!;
           const fromElement = cursor?.element ?? 0;
@@ -182,9 +189,8 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
             attempts++;
             // Include the preceding key's final sample when the slot can
             // prove continuity. A new instance starts a separate window.
-            if (element.instanceName && startFrameIndex === span.index && startFrameIndex > 0) {
-              const previous = layer.spans[s - 1];
-              query.startFrameIndex = Math.max(0, startFrameIndex - (previous?.index === startFrameIndex - 1 ? 2 : 1));
+            if (element.instanceName && w === 0 && first > 0) {
+              query.startFrameIndex = anchor;
               query.endFrameIndex = Math.min(query.endFrameIndex, query.startFrameIndex + 23);
             }
             let evidence = await observeFlaSourceMotionRange(source, query, execution, true);
