@@ -10,6 +10,8 @@ import { shotTakeOverrides } from './RehearsalChanges';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 
+import { locateActionJoin, actionBridge } from './LayeredActionJoin';
+
 const order = ['pause', 'free', 'adjacent', 'trim'] as const;
 
 function getTrack(project: Project, shotId: string, layerId: string, index: number) {
@@ -57,7 +59,8 @@ function timingProfile(track: AnimationTrack, start: number, end: number) {
 export function planMotionJoin(project: Project, shotId: string, raw: unknown) {
   const input = MotionJoinSchema.parse(raw);
   const { layerId, trackIndex, atFrame, frames, style, intent, donor } = input;
-  const { shot, layer, track } = getTrack(project, shotId, layerId, trackIndex);
+  const action = input.actionEventId ? locateActionJoin(project, shotId, input) : undefined;
+  const { shot, layer, track } = action ?? getTrack(project, shotId, layerId, trackIndex);
   const time = (frame: number) => frameTimeMs(frame, project.fps);
   if (time(atFrame) >= shot.durationMs || atFrame < 1) throw Error('请在镜头内选择接缝帧。');
   const beats = protectedBeats(shot, layerId, track, project.fps);
@@ -85,13 +88,16 @@ export function planMotionJoin(project: Project, shotId: string, raw: unknown) {
       (lock.activeRange.startMs < until && lock.activeRange.endMs > from)) ? ['末端锁'] : []),
   ];
   const signature = bytesToHex(sha256(stableReceiptJson([project.id, shotId, input, track, reasons, available,
+    action && [action.actor.actions, layer, shot.timelineEvents.filter(e => 'layerId' in e && e.layerId === layerId)],
     donor && getTrack(project, donor.shotId, donor.layerId, donor.trackIndex).track])));
   const meta = { style, signature, available, gapFrames, used: [...used], fromFrame: atFrame - available, atFrame,
     reasons, reviewOnly: reasons.length > 0 };
   if (style === 'original') return { ...meta, status: 'original' as const, project };
   if (gapFrames) return { ...meta, status: 'short' as const, project };
-  const keys = insertAnimationTrackSample(insertAnimationTrackSample(track.keys, from), until);
-  const first = keys.find(k => k.timeMs === from)!, last = keys.find(k => k.timeMs === until)!;
+  const gesture = action && actionBridge(project, action, from, until);
+  const keys = gesture ? [] : insertAnimationTrackSample(insertAnimationTrackSample(track.keys, from), until);
+  const first: Pick<AnimationKey, 'value' | 'dialogueAnchorId'> = gesture?.first ?? keys.find(k => k.timeMs === from)!;
+  const last = gesture?.last ?? keys.find(k => k.timeMs === until)!;
   let profile: ((u: number) => number) | undefined;
   if (donor) {
     const source = getTrack(project, donor.shotId, donor.layerId, donor.trackIndex);
@@ -114,6 +120,7 @@ export function planMotionJoin(project: Project, shotId: string, raw: unknown) {
     bridge.push({ timeMs: time(atFrame - frames + i), value, interpolationToNext: style === 'cut' ? 'step' : 'linear',
       ...(i === 0 && first.dialogueAnchorId ? { dialogueAnchorId: first.dialogueAnchorId } : {}) });
   }
+  if (gesture) return { ...meta, status: 'planned' as const, project: gesture.overlay(bridge) };
   const motion = layer.shotMotion!;
   const nextKeys = [...keys.filter(k => k.timeMs < from), ...bridge, ...keys.filter(k => k.timeMs >= until)];
   const changed = { ...layer, shotMotion: { ...motion, tracks: motion.tracks.map(t =>
@@ -140,7 +147,7 @@ export function adoptMotionJoin(project: Project, shotId: string, input: unknown
   const old = stored?.takes ?? [{ id: activeId, name: '原版', overrides: [] }];
   if (old.some(t => t.name === saveAs.trim())) throw Error('已有同名方案，请换一个名称。');
   const extra = { id: crypto.randomUUID(), name: saveAs.trim(), overrides: shotTakeOverrides(base, proposed) };
-  return ProjectSchema.parse({ ...project, shotTakes: [
+  return ProjectSchema.parse({ ...project, characters: trial.project.characters, shotTakes: [
     ...(project.shotTakes ?? []).filter(row => row.shotId !== shotId),
     { shotId, activeId, takes: [...old, extra] },
   ] });

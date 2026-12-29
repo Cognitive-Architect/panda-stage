@@ -1,3 +1,5 @@
+import { buildBoneFixture } from '../../helpers/boneTreeFixtures';
+import { evaluateShotAtTime } from '../../../src/domain';
 import { expect, it } from 'vitest';
 import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { evaluateAnimationTrackAtTime } from '../../../src/domain/evaluate-animation-core';
@@ -81,4 +83,36 @@ it('moves an unprotected cut only within the offered pause and keeps each pose o
   expect(value(trial.project, 24)).toEqual(35);
   expect(value(trial.project, 25)).toEqual(value(saved, 25));
   expect(planMotionJoin(scene(), IDS.shot, { ...input, style: 'cut', advance: 2 }).reviewOnly).toBe(true);
+});
+
+it('eases only the right hand between two real action segments and keeps the other arm, actor and original actions', () => {
+  const f = buildBoneFixture(2);
+  const gesture = (name: string, right: number, left: number) => ({
+    id: crypto.randomUUID(), name, kind: 'layered',
+    tracks: [right, left].map((value, i) => ({ partId: f.partIds[i]!, property: 'transform.rotationDeg',
+      keys: [0, 1000].map(timeMs => ({ value, timeMs, interpolationToNext: 'linear' })) })),
+  });
+  const actions = [gesture('托住碗', -15, 55), gesture('递碗', 35, 7)];
+  const events = actions.map(({ id }, i) => ({ id: crypto.randomUUID(), layerId: f.layerId,
+    actionId: id, type: 'character-action', startMs: 1000*i, endMs: 1000*(i+1) }));
+  const base = ProjectSchema.parse({ ...f.project,
+    shots: f.project.shots.map(s => ({ ...s, timelineEvents: [...s.timelineEvents, ...events] })),
+    characters: f.project.characters.map(c => c.id === f.characterId ? { ...c, actions } : c) });
+  const req = { ...input, layerId: f.layerId, actionEventId: events[1]!.id };
+  const plan = planMotionJoin(base, f.shotId, req);
+  const saved = adoptMotionJoin(base, f.shotId, req, plan.signature);
+  const p = ProjectSchema.parse(JSON.parse(JSON.stringify(saved)));
+  expect(p.shots[0]!.timelineEvents.slice(0, -1)).toEqual(base.shots[0]!.timelineEvents);
+  expect(p.characters.find(c => c.id === f.characterId)!.actions!.slice(0,2)).toEqual(actions);
+  const vals = (time: number) => evaluateShotAtTime(p.shots[0]!, time, p).layers.find(l => l.id === f.layerId)!
+    .layeredCharacterAction?.mixedPartValues;
+  for (const [ms, angle] of [[750, -15], [875, 10]] as const) {
+    for (const [i, value] of [angle, 55].entries())
+      expect(vals(ms)?.find(v => v.target.kind === 'character-part' && v.target.partId === f.partIds[i])?.value)
+        .toBeCloseTo(value);
+  }
+  expect(vals(1000)).toBeUndefined();
+  const separate = adoptMotionJoin(base, f.shotId, req, plan.signature, '右手自然');
+  expect(separate.shots).toEqual(base.shots);
+  expect(separate.shotTakes?.[0]?.takes[1]?.overrides).toHaveLength(1);
 });

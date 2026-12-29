@@ -2,6 +2,7 @@ import { useContext, useMemo, useState } from 'react';
 import { MOTION_PROPERTY_LABELS, type Project, type Shot } from '../../../domain';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { MotionJoinInput } from '../../../domain/models/motionJoin';
+import { actionJoinTracks } from '../../../domain/services/LayeredActionJoin';
 import { planMotionJoin } from '../../../domain/services/MotionJoinService';
 import { fullStageCamera } from '../../../domain/resolve-speaker-focus-camera';
 import { prepareShotCamera } from '../../../domain/shot-camera';
@@ -28,6 +29,21 @@ function tracks(project: Project, shot: Shot) {
   });
 }
 
+function joinChoices(project: Project, shot: Shot) {
+  return [
+    ...tracks(project, shot).map(row => ({ ...row, actionEventId: undefined, startFrame: undefined })),
+    ...actionJoinTracks(project, shot).map(({ event, actor, action, layer, trackIndex, track }) => {
+      const target = track.target;
+      const part = target.kind === 'character-part' ? actor.parts.find(p => p.partId === target.partId)?.displayName :
+        target.kind === 'character-bone' ? actor.bones?.find(b => b.id === target.boneId)?.name : undefined;
+      const startFrame = frameIndexForTimeMs(event.startMs, project.fps);
+      const title = [layer.name, event.name ?? action.name, part, MOTION_PROPERTY_LABELS[track.property],
+        '第 ' + (startFrame + 1) + ' 帧'].filter(Boolean).join(' · ');
+      return { layerId: layer.id, trackIndex, track, title, actionEventId: event.id, startFrame };
+    }),
+  ];
+}
+
 const spaces = { pause: '可调停顿', free: '可用空余', adjacent: '邻近非关键段', trim: '缩短准备或收尾' };
 type Space = keyof typeof spaces;
 const styles = { original: '原样', natural: '自然', exaggerated: '夸张', cut: '提前切换' };
@@ -37,7 +53,7 @@ export function MotionJoinControl({ project, shot, root, initialFrame, close }: 
   project: Project; shot: Shot; root: string; initialFrame?: number; close(): void;
 }) {
   const preview = useContext(GenesisScriptContext);
-  const rows = useMemo(() => tracks(project, shot), [project, shot]);
+  const rows = useMemo(() => joinChoices(project, shot), [project, shot]);
   const [index, setIndex] = useState(0);
   const row = rows[index];
   const [at, setAt] = useState(initialFrame);
@@ -65,10 +81,10 @@ export function MotionJoinControl({ project, shot, root, initialFrame, close }: 
   const next = row?.track.keys.find((key, i, keys) => i && keys[i - 1]!.interpolationToNext === 'step' &&
     keys[i - 1]!.value !== key.value) ?? row?.track.keys[1];
   const last = Math.ceil(shot.durationMs * project.fps / 1000) - 1;
-  const frame = at ?? Math.min(last, frameIndexForTimeMs(next?.timeMs ?? 0, project.fps));
+  const frame = row?.startFrame ?? at ?? Math.min(last, frameIndexForTimeMs(next?.timeMs ?? 0, project.fps));
   const trial = useMemo(() => {
     if (!row) return;
-    const input: MotionJoinInput = { layerId: row.layerId, trackIndex: row.trackIndex, atFrame: frame, frames, style, intent,
+    const input: MotionJoinInput = { layerId: row.layerId, trackIndex: row.trackIndex, actionEventId: row.actionEventId, atFrame: frame, frames, style, intent,
       ...(style === 'cut' ? { advance } : { donor: donors[donorIndex]?.range }),
       space: allowed > 0 ? [{ kind: space, fromFrame: Math.max(0, frame - allowed), untilFrame: frame }] : [] };
     try {
@@ -106,7 +122,7 @@ export function MotionJoinControl({ project, shot, root, initialFrame, close }: 
       }}>
         {rows.map((r, i) => <option key={i} value={i}>{r.title}</option>)}
       </select>
-      <label>接缝帧<input type="number" min={2} max={last + 1} value={frame + 1}
+      <label>接缝帧<input type="number" min={2} max={last + 1} value={frame + 1} disabled={!!row.actionEventId}
         onChange={e => { setAt(Number(e.target.value) - 1); setAllowed(0); }} /></label>
       <label>过渡帧数<input type="number" min={2} max={96} value={frames}
         onChange={e => setFrames(Number(e.target.value))} /></label>
