@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SupplementBriefSchema, SupplementCandidateSchema } from '../../shared/part-supplement-api';
+import { SupplementBriefSchema, SupplementCandidateSchema, SupplementPropPose } from '../../shared/part-supplement-api';
 import { CharacterSkinEventSchema } from './characterSkin';
 
 // Local receipt for an adopted selection. No temporary file paths or PNGs.
@@ -15,4 +15,11 @@ export const SupplementPlacementSchema = z.strictObject({
   switches: z.array(z.strictObject({ before: CharacterSkinEventSchema.optional(), after: CharacterSkinEventSchema })),
   withdrawn: z.boolean().optional(),
 });
+export const SupplementArtworkSchema = z.strictObject({
+  id:z.uuid(), shotId:z.uuid(), layerId:z.uuid(), assetId:z.uuid(), sha256:z.hash('sha256'),
+  candidate:SupplementCandidateSchema, applied:SupplementBriefSchema, pose:SupplementPropPose.optional(),
+  dx:z.int(), dy:z.int(), feather:z.int().nonnegative(), visibilityEvents:z.array(z.uuid()),
+  withdrawn:z.boolean().optional(),
+});
+export type SupplementArtwork = z.infer<typeof SupplementArtworkSchema>;
 export type SupplementPlacement = z.infer<typeof SupplementPlacementSchema>;

@@ -62,7 +62,8 @@ export function SupplementControls(props: Props) {
   const actions = useContext(GenesisScriptContext);
   const [open, setOpen] = useState(false);
   const { shot, layer } = props;
-  if (!actions?.planVisual || (layer && layer.source.kind !== 'character' && !layer.localProp && shot.backgroundLayerId !== layer.id)) return null;
+  if (!actions?.planVisual || (layer && layer.source.kind !== 'character' && !layer.localProp && shot.backgroundLayerId !== layer.id &&
+      !props.project.supplementArtwork?.some(row=>!row.withdrawn && row.layerId===layer.id && row.shotId===shot.id))) return null;
   return <details className="supplement-controls" onToggle={event => event.currentTarget.open && setOpen(true)}>
     <summary>{!layer ? '新画道具' : layer.source.kind === 'character' ? '从当前帧补件' : '局部补画'}</summary>
     {open && <SupplementDraft {...props} key={[editorProjectStore.getProjectInstanceId(), shot.id, layer?.id].join(':')} />}
@@ -75,7 +76,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   const instance = editorProjectStore.getProjectInstanceId();
   const character = layer?.source.kind === 'character';
   const frame = () => frameIndexForTimeMs(timelineUiStore.getSnapshot().currentTimeMs, project.fps);
-  const [first, setFirst] = useState(frame), [last, setLast] = useState(frame);
+  const [first, setFirst] = useState(character ? frame : 0);
+  const [last, setLast] = useState(character ? frame : Math.max(0,Math.ceil(shot.durationMs * project.fps / 1000)-1));
   const [part, setPart] = useState('');
   const [purpose, setPurpose] = useState<SupplementBrief['purpose']>(character ? 'pose' : layer && !layer.localProp ? 'floor' : 'prop');
   const [must, setMust] = useState(character ? '沿用原件身份、线条、配色和比例透视。保持关节、腕口和握点，透明底，不画道具。'
@@ -96,6 +98,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   const scope = { project, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision, openInstanceId: instance };
   const active = () => editorProjectStore.getSnapshot()?.project === project && editorProjectStore.getSnapshot()?.revision === scope.baseRevision &&
     editorProjectStore.getProjectInstanceId() === instance && shotStore.getCurrentShotId() === shot.id;
+  if (layer && !character && !layer.localProp && shot.backgroundLayerId !== layer.id)
+    return <SupplementAdoptions scope={scope} active={active} shotId={shot.id} layerId={layer.id} disabled={disabled}/>;
   let options: Pick[] = [], reason = '';
   try { options = layer ? choices(project, shot, layer, first) : []; }
   catch (problem) { reason = problem instanceof Error ? problem.message : '请选择原生分件。'; }
@@ -143,7 +147,7 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   };
   const purposes: SupplementBrief['purpose'][] = character ? ['pose','turn','cuff','profile'] : layer ? ['floor','prop'] : ['prop','actor'];
   return <div className="supplement-draft">
-    {layer && <SupplementAdoptions scope={scope} active={active} shotId={shot.id} layerId={layer.id} disabled={disabled}/>}
+    <SupplementAdoptions scope={scope} active={active} shotId={shot.id} layerId={layer?.id} disabled={disabled}/>
     {replacing !== undefined && <Button variant="secondary"
       onClick={() => setAssembly({ project, entries })}>取消替换第 {replacing + 1} 段</Button>}
     <fieldset disabled={busy || disabled}>
@@ -216,7 +220,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     {current && <MaterialList review={current.data}/>}
     <SupplementOrdersPanel key={current?.data.reviewId ?? scope.baseRevision} scope={scope}
       active={active} disabled={disabled} shotId={shot.id} layerId={layer?.id} current={current} restore={restore}/>
-    {current?.brief.target.kind === 'part' && <SupplementTrialControls key={current.data.reviewId} brief={current.brief} review={current.data}
+    {current && (current.brief.target.kind === 'part' || current.brief.target.kind==='new' && current.brief.purpose==='prop'
+      || current.brief.purpose==='floor') && <SupplementTrialControls key={current.data.reviewId} brief={current.brief} review={current.data}
       scope={scope} disabled={disabled} active={active} queue={queue} replacing={replacing !== undefined}/>}
     {entries.length > 0 && <SupplementAssembly scope={scope} shot={shot} active={active} entries={entries}
       disabled={disabled} revise={revise} update={rows => setAssembly({ project, entries: rows })}/>}

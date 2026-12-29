@@ -24,11 +24,11 @@ export function supplementDirectory(userData: string | undefined, request: Genes
   return path.join(userData, 'part-supplements', key);
 }
 
-export function decodeSupplement(bytes: Buffer, dimensions: { width: number; height: number }, requireAlpha = true) {
-  const size = validatePngEncodedImage(bytes, { maxWidth: dimensions.width, maxHeight: dimensions.height,
+export function decodeSupplement(bytes: Buffer, dimensions: { width: number; height: number } | undefined, requireAlpha = true) {
+  const size = validatePngEncodedImage(bytes, { maxWidth: dimensions?.width ?? LOCAL_PROP_PIXEL_LIMIT, maxHeight: dimensions?.height ?? LOCAL_PROP_PIXEL_LIMIT,
     maxPixels: LOCAL_PROP_PIXEL_LIMIT, maxEncodedBytes: MAX_BYTES });
-  if (!size || size.width !== dimensions.width || size.height !== dimensions.height)
-    throw new Error('请使用有效的 ' + dimensions.width + ' × ' + dimensions.height + ' PNG。');
+  if (!size || dimensions && (size.width !== dimensions.width || size.height !== dimensions.height))
+    throw new Error(dimensions ? '请使用有效的 ' + dimensions.width + ' × ' + dimensions.height + ' PNG。' : '请导入有效的透明 PNG。');
   const image = decodePngBufferToRgba(bytes);
   let transparent = false, visible = false;
   for (let i = 3; i < image.data.length; i += 4) {

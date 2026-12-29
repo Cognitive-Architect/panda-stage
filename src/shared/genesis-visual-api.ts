@@ -88,7 +88,7 @@ export const GenesisVisualPlanResponseSchema = z.discriminatedUnion('ok', [Failu
   supplementReview: SupplementReviewSchema.optional(), supplementCandidates: z.array(SupplementCandidateSchema).optional(),
 })]);
 export const GenesisVisualCommitResponseSchema = z.discriminatedUnion('ok', [Failure, z.strictObject({
-  ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(),
+  ok: z.literal(true), operationId: z.uuid(), shotId: z.uuid(), visualLayerId: z.uuid(), removed: z.literal(true).optional(),
   savedRevision: z.number().int().nonnegative(), project: ProjectSchema,
 })]);
 export type GenesisVisualArt = z.infer<typeof GenesisVisualArtSchema>;

@@ -117,6 +117,7 @@ const ImageAssetV16Shape = {
 const GapPatchContext = { projectId: IdSchema, shotId: IdSchema, targetLayerId: IdSchema, targetAssetId: IdSchema,
   targetSha256: z.hash('sha256'), sourceSha256: z.hash('sha256'), crop: CompositionCropSchema };
 const GapPatchProvenance = z.discriminatedUnion('basis', [
+  z.strictObject({ ...GapPatchContext, basis:z.literal('supplement'), candidateId:IdSchema, candidateSha256:z.hash('sha256') }),
   z.strictObject({ ...GapPatchContext, basis: z.literal('registered-hidden'), donorLayerId: IdSchema }),
   z.strictObject({ ...GapPatchContext, basis: z.literal('registered-frame'), donorLayerId: IdSchema,
     animationId: IdSchema, animationSha256: z.hash('sha256'), sourceFrameIndex: z.int().nonnegative() }),

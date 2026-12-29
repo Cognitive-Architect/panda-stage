@@ -39,6 +39,9 @@ export const SupplementCandidateSchema = z.strictObject({
   createdAt: z.iso.datetime(), operationId: z.uuid().optional(),
 });
 export type SupplementCandidate = z.infer<typeof SupplementCandidateSchema>;
+export const SupplementPropPose = z.strictObject({ x:z.number().finite(), y:z.number().finite(),
+  width:z.number().finite().positive(), anchor:z.enum(['center','bottom']) });
+export type SupplementPropPose = z.infer<typeof SupplementPropPose>;
 export const SupplementPieceSchema = z.strictObject({
   brief: SupplementBriefSchema, reviewId: z.hash('sha256'),
   input: z.discriminatedUnion('kind', [
@@ -46,7 +49,7 @@ export const SupplementPieceSchema = z.strictObject({
       layout: z.enum(['native', 'padded']), png: z.string().max(89_478_488) }),
     z.strictObject({ kind: z.literal('candidate'), id: z.uuid(), adapt: z.boolean().optional() }),
   ]),
-  useConfirmed: z.boolean(), includesProp: z.boolean(),
+  useConfirmed: z.boolean(), includesProp: z.boolean(), pose: SupplementPropPose.optional(),
   feather: z.int().min(0).max(16), dx: z.int().min(-8192).max(8192), dy: z.int().min(-8192).max(8192),
 });
 export type SupplementPiece = z.infer<typeof SupplementPieceSchema>;

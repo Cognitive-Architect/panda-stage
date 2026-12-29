@@ -168,7 +168,7 @@ export class SupplementOrderService {
       }
       const grant = checkedGrant(journal, owner, action);
       if (grant.reviewId !== action.reviewId) refusal('授权范围与实际图文不符。');
-      if (grant.offer.tool !== 'edit') refusal('新画需单独的生成入口。');
+      if (grant.offer.tool === 'generate' && grant.brief.purpose !== 'prop') refusal('此处新画仅限获准道具。');
       if (action.scenario && grant.offer.provider !== 'simulation') refusal('真实请求不可使用模拟选项。');
       const previous = journal.jobs.filter(row => row.owner === owner &&
         row.job.grant.offer.provider === grant.offer.provider && same(row.job.grant.brief,grant.brief));

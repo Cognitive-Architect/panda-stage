@@ -1,7 +1,7 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import type { GenesisVisualPlanRequest, GenesisVisualPlanResponse } from '../../../shared/genesis-visual-api';
-import type { SupplementBrief, SupplementCandidate, SupplementPiece, SupplementReview } from '../../../shared/part-supplement-api';
+import type { SupplementBrief, SupplementCandidate, SupplementPiece, SupplementPropPose, SupplementReview } from '../../../shared/part-supplement-api';
 import { shotStore } from '../../stores/shotStore';
 import { Button, useConfirmDialog } from '../../ui';
 import { supplementPurpose } from '../../../domain/services/SupplementScope';
@@ -18,14 +18,19 @@ const description = (item: SupplementCandidate) => [originLabel[item.origin], su
   'F' + item.brief.first + '–' + item.brief.last, new Date(item.createdAt).toLocaleTimeString()].join(' · ');
 
 export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }:
-  Pick<Props, 'scope'|'active'|'disabled'> & { shotId: string; layerId: string }) {
+  Pick<Props, 'scope'|'active'|'disabled'> & { shotId: string; layerId?: string }) {
   const actions = useContext(GenesisScriptContext)!;
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const current = useRef(0);
   useEffect(() => () => { current.current++; }, []);
   const receipts = scope.project.supplementPlacements?.filter(row => row.layerId === layerId && row.shotId === shotId && !row.withdrawn);
-  if (!receipts?.length) return null;
+  const drawings = scope.project.supplementArtwork?.filter(row => {
+    const target = row.applied.target;
+    return row.shotId===shotId && !row.withdrawn && (row.layerId===layerId ||
+      (target.kind==='new' ? !layerId : target.kind==='backdrop' && (target.propLayerId ?? target.layerId)===layerId));
+  }) ?? [];
+  if (!receipts?.length && !drawings.length) return null;
   async function withdraw(placementId: string, sourceIndex?: number) {
     if (!active() || !actions.planVisual || !actions.commitVisual || busy) return;
     const n = ++current.current;
@@ -39,8 +44,15 @@ export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }
     } catch (error) { if (n === current.current) setMessage(error instanceof Error ? error.message : '撤回失败。'); }
     finally { if (n === current.current) setBusy(false); }
   }
-  return <details><summary>已采用的补件 · {receipts.length}</summary>
-    {receipts.map(row => <div key={row.id}>
+  return <details><summary>已采用的补件 · {(receipts?.length ?? 0) + drawings.length}</summary>
+    {drawings.map(row => <div key={row.id}>
+      <strong>{description(row.candidate)}</strong>
+      <p>{row.applied.must}</p>
+      {row.pose && <p>宽 {row.pose.width} · {row.pose.anchor==='bottom'?'落点':'中心'} {row.pose.x}, {row.pose.y}</p>}
+      {row.candidate.operationId && <p>原单 {row.candidate.operationId}</p>}
+      <Button disabled={busy || disabled} variant="secondary" onClick={() => void withdraw(row.id)}>撤回这次补件</Button>
+    </div>)}
+    {receipts?.map(row => <div key={row.id}>
       {row.sources.map(({ candidate, applied, dx, dy }, index) => <div key={index}>
         <strong>{description(candidate)}</strong>
         <p>F{applied.first}–{applied.last} · 偏移 {dx}, {dy} · {applied.must}</p>
@@ -57,6 +69,9 @@ export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }
 
 export function SupplementTrialControls({ scope, active, disabled, brief, review, queue, replacing }: Props) {
   const actions = useContext(GenesisScriptContext)!;
+  const prop = brief.target.kind === 'new', hand = brief.target.kind === 'part';
+  const [pose, setPose] = useState<SupplementPropPose>({ x:scope.project.width/2, y:scope.project.height*2/3,
+    width:160, anchor:'bottom' });
   const [png, setPng] = useState('');
   const [origin, setOrigin] = useState<'manual'|'local-model'>('manual');
   const [layout, setLayout] = useState<SupplementCandidate['layout']>('native');
@@ -92,7 +107,9 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
         const target = brief.target;
         setSaved(response.candidates.filter(row => {
           const part = row.brief.target;
-          return part.kind === 'part' && target.kind === 'part' && part.layerId === target.layerId && part.partId === target.partId;
+          if (target.kind === 'part') return part.kind === 'part' && part.layerId === target.layerId && part.partId === target.partId;
+          return row.brief.purpose === brief.purpose && (target.kind==='new' ? part.kind==='new'
+            : part.kind==='backdrop' && part.layerId===target.layerId && part.propLayerId===target.propLayerId);
         }));
         if (response.skipped) setMessage('已跳过 ' + response.skipped + ' 件损坏的临时稿。');
       } else if (remove) {
@@ -128,7 +145,8 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
   const prepare = async () => {
     if (busy || !active() || !png || !actions.planVisual) return;
     const n = ++serial.current, navigation = shotStore.getNavigationGeneration();
-    const piece: SupplementPiece = { brief, reviewId: review.reviewId, useConfirmed: use, includesProp: !clean,
+    const piece: SupplementPiece = { brief, reviewId: review.reviewId, useConfirmed: use, includesProp: hand && !clean,
+      pose: prop ? pose : undefined,
       feather, dx: 0, dy: 0, input: selected ? { kind: 'candidate', id: selected.id, adapt } : { kind: 'import', layout, origin, png } };
     setBusy(true); setMessage('');
     try {
@@ -160,6 +178,7 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
           {group.map(item => <div className="supplement-row" key={item.id}>
         <Button disabled={busy} variant="secondary" onClick={() => void browse(item)}>{description(item)}</Button>
         {!scope.project.supplementPlacements?.some(receipt => receipt.sources.some(source => source.candidate.id === item.id)) &&
+          !scope.project.supplementArtwork?.some(receipt => receipt.candidate.id === item.id) &&
           <Button disabled={busy} variant="secondary" onClick={() => void browse(item, true)}>清理</Button>}
           </div>)}
         </section> : null;
@@ -169,7 +188,7 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     <fieldset disabled={busy || disabled}>
       <label>导入补件 PNG<input type="file" accept="image/png" onChange={event => load(event.target.files?.[0])}/></label>
       {png && <>
-        <div className="supplement-images"><img alt="待试装手稿" src={'data:image/png;base64,' + png}/></div>
+        <div className="supplement-images"><img alt={hand?'待试装手稿':prop?'待试摆道具':'待试补片'} src={'data:image/png;base64,' + png}/></div>
         {selected ? <p>{description(selected)}</p> : <div className="supplement-row">
           <select aria-label="补件来源" value={origin} onChange={event => { reset(); setOrigin(event.target.value as typeof origin); }}>
             <option value="manual">手绘或绘图软件</option><option value="local-model">本地模型</option>
@@ -180,11 +199,25 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
         </div>}
         {old && <><p>旧版 · {selected.brief.must}</p>
           <label><input type="checkbox" checked={adapt} onChange={event => { reset(); setAdapt(event.target.checked); }}/>适配当前版本</label></>}
-        <label>区内软边（像素）<input type="number" min={0} max={16} value={feather}
-          onChange={event => { reset(); setFeather(event.target.valueAsNumber); }}/></label>
+        {prop ? <>
+          <div className="supplement-row">
+            {(['x','y','width'] as const).map(key => <label key={key}>{key==='width'?'可见宽度':key.toUpperCase()}
+              <input type="number" value={pose[key]} onChange={event => {
+                reset(); setPose({ ...pose,[key]:Number(event.target.value) });
+              }}/></label>)}
+          </div>
+          <select aria-label="道具接触位置" value={pose.anchor} onChange={event => {
+            reset(); setPose({ ...pose,anchor:event.target.value as SupplementPropPose['anchor'] });
+          }}>
+            <option value="bottom">底边落点</option>
+            <option value="center">道具中心</option>
+          </select>
+        </> : <label>区内软边（像素）<input type="number" min={0} max={16} value={feather}
+          onChange={event => { reset(); setFeather(event.target.valueAsNumber); }}/></label>}
         <label><input type="checkbox" checked={use} onChange={event => { reset(); setUse(event.target.checked); }}/>获准在本工程使用</label>
-        <label><input type="checkbox" checked={clean} onChange={event => { reset(); setClean(event.target.checked); }}/>已核对没有夹带碗等道具</label>
-        {!trial && <Button disabled={!use || !clean || Boolean(old && !adapt)} onClick={() => void prepare()}>装回原槽试演</Button>}
+        {hand && <label><input type="checkbox" checked={clean} onChange={event => { reset(); setClean(event.target.checked); }}/>已核对没有夹带碗等道具</label>}
+        {!trial && <Button disabled={!use || hand && !clean || Boolean(old && !adapt)} onClick={() => void prepare()}>
+          {hand?'装回原槽试演':prop?'放回本镜试摆':'原位试补'}</Button>}
       </>}
     </fieldset>
     {trial && <>
@@ -195,12 +228,12 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
       </div>
       <div className="supplement-row">
       <Button variant="secondary" onClick={() => show(true, false)}>原件</Button>
-      <Button variant="secondary" onClick={() => show(false, false)}>试装</Button>
+      <Button variant="secondary" onClick={() => show(false, false)}>{hand?'试装':prop?'试摆':'看补片'}</Button>
       <Button onClick={() => show(false, true)}>原速连看</Button>
       </div>
-      <p>助手提示 · 核对腕口、握点、透明边与松手时的跳闪</p>
+      {hand && <p>助手提示 · 核对腕口、握点、透明边与松手时的跳闪</p>}
       <div className="supplement-row">
-        {selected && <Button disabled={busy || disabled} variant="secondary" onClick={() => queue({
+        {hand && selected && <Button disabled={busy || disabled} variant="secondary" onClick={() => queue({
           brief, reviewId: review.reviewId, useConfirmed: use, includesProp: !clean,
           feather, dx: 0, dy: 0, input: { kind: 'candidate', id: selected.id, adapt },
         })}>{replacing ? '替换这一段' : '加入拼装'}</Button>}

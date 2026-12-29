@@ -12,6 +12,12 @@ import { assertRecolorSource, inheritRecoloredImageEvidence } from './PartSource
 import { LOCAL_PROP_PIXEL_LIMIT } from './LocalPropService';
 
 export type GapPatchEdit = Extract<GenesisVisualEdit, { kind: 'gap-patch' }>;
+// Only Main can supply a checked private candidate. The public gap-patch
+// command keeps its existing local-donor union.
+export type SupplementGapPatch = Omit<GapPatchEdit,'fill'> & { fill: {
+  kind:'supplement'; candidateId:string; candidateSha256:string;
+} };
+type StagedGap = GapPatchEdit | SupplementGapPatch;
 function simpleRegistration(shot: Shot, layer: Layer | undefined): layer is Layer {
   if (!layer || layer.compositionCrop || layer.visualPlaceholder || layer.opacity !== 1 ||
       layer.parentLayerId || layer.parentAttachment || layer.parentSpaceOffset || layer.parentKeys?.length ||
@@ -39,11 +45,14 @@ function sameRegistration(a: Layer, b: Layer) {
     a.flipX === b.flipX && a.depth === b.depth && (a.cameraSpace ?? 'world') === (b.cameraSpace ?? 'world');
 }
 
-export function inspectGapTarget(project: Project, shotId: string, layerId: string) {
+export function inspectGapTarget(project: Project, shotId: string, layerId: string, backgroundOverlay = false) {
   const shot = project.shots.find(row => row.id === shotId);
   const target = shot?.layers.find(row => row.id === layerId);
   const original = shot && staticImage(project, shot, target);
-  if (!shot || !target || !original || !target.visible || target.locked || artworkReturnShotBlock(project, shot)) return;
+  // Native backgrounds are always locked. A separate overlay reads their
+  // registration without unlocking or changing the background layer.
+  if (!shot || !target || !original || !target.visible || (target.locked &&
+    !(backgroundOverlay && target.id===shot.backgroundLayerId)) || artworkReturnShotBlock(project, shot)) return;
   try { assertRecolorSource(project, original); } catch { return; }
   return { shot, target, original };
 }
@@ -103,8 +112,8 @@ export function listRegisteredGapFrameDonors(project: Project, shotId: string, l
   return rows;
 }
 
-export function resolveGapPatchSource(project: Project, edit: GapPatchEdit) {
-  const scope = inspectGapTarget(project, edit.shotId, edit.layerId);
+export function resolveGapPatchSource(project: Project, edit: StagedGap) {
+  const scope = inspectGapTarget(project, edit.shotId, edit.layerId, edit.fill.kind === 'supplement');
   if (!scope || scope.original.sha256 !== edit.sourceSha256)
     throw new Error('请选择获准且未锁定的独立静态 PNG 原件；共享、方案、遮罩或动画范围请手调。');
   const { shot, target, original } = scope;
@@ -135,18 +144,20 @@ export function resolveGapPatchSource(project: Project, edit: GapPatchEdit) {
     if (!frameDonor || frameDonor.animationId!==fill.animationId || frameDonor.animationSha256!==fill.animationSha256 ||
       frameDonor.asset.sha256!==fill.sourceSha256) throw new Error('选定序列画格的登记、画幅或版本不匹配。');
     donor = frameDonor;
-  } else if (edit.fill.confirmedNoSuitableOriginal !== true || !edit.fill.note.trim() || edit.fill.note.length > 400) {
+  } else if (edit.fill.kind === 'inferred-color' && (edit.fill.confirmedNoSuitableOriginal !== true || !edit.fill.note.trim() || edit.fill.note.length > 400)) {
     throw new Error('请先人工核对隐藏候选，并标明推测理由。');
   }
   return { shot, target, original, donor, frameDonor };
 }
 
-export function gapPatchDerivedSource(project: Project, edit: GapPatchEdit, scope = resolveGapPatchSource(project, edit)): NonNullable<ImageAsset['derivedSource']> {
+export function gapPatchDerivedSource(project: Project, edit: StagedGap, scope = resolveGapPatchSource(project, edit)): NonNullable<ImageAsset['derivedSource']> {
   const source = scope.donor?.asset ?? scope.original;
   const context = { projectId: project.id, shotId: scope.shot.id, targetLayerId: scope.target.id, targetAssetId: scope.original.id,
     targetSha256: scope.original.sha256!, sourceSha256: source.sha256!, crop: edit.crop };
   return { origin: 'gap-patch', sourceAssetId: source.id, originalFormat: 'png',
-    gapPatch: edit.fill.kind === 'registered-hidden'
+    gapPatch: edit.fill.kind === 'supplement'
+      ? { ...context, basis:'supplement', candidateId:edit.fill.candidateId, candidateSha256:edit.fill.candidateSha256 }
+      : edit.fill.kind === 'registered-hidden'
       ? { ...context, basis: 'registered-hidden', donorLayerId: scope.donor!.layerId }
       : edit.fill.kind === 'registered-frame'
         ? { ...context, basis: 'registered-frame', donorLayerId: scope.frameDonor!.layerId,
@@ -156,7 +167,7 @@ export function gapPatchDerivedSource(project: Project, edit: GapPatchEdit, scop
 
 /** Place a new ordinary independent patch directly above its registered base.
  * No modification to the original images, performer or other patch. */
-export function stageGapPatch(project: Project, edit: GapPatchEdit, patch: ImageAsset, layerId: string) {
+export function stageGapPatch(project: Project, edit: StagedGap, patch: ImageAsset, layerId: string) {
   const scope = resolveGapPatchSource(project, edit);
   const { shot, target, original, donor } = scope;
   if (patch.width !== edit.crop.width || patch.height !== edit.crop.height || patch.mimeType !== 'image/png' ||
@@ -172,13 +183,13 @@ export function stageGapPatch(project: Project, edit: GapPatchEdit, patch: Image
   const ordered = shot.backgroundLayerId === target.id ? service.reorder(created.project, shot.id, layerId, 'back')
     : nextAbove ? service.reorder(created.project, shot.id, layerId, { toLayerId: nextAbove.id }) : created.project;
   const current = ordered.shots.find(row => row.id === shot.id)!.layers.find(row => row.id === layerId)!;
-  const layer: Layer = { ...current, name: scope.frameDonor ? '补片 · 登记序列裁片' : donor ? '补片 · 登记隐藏裁片' : '补片 · 推测补色',
+  const layer: Layer = { ...current, name: edit.fill.kind === 'supplement' ? '补片 · 地面补件' : scope.frameDonor ? '补片 · 登记序列裁片' : donor ? '补片 · 登记隐藏裁片' : '补片 · 推测补色',
     scaleX: target.scaleX, scaleY: target.scaleY, rotationDeg: target.rotationDeg, flipX: target.flipX, depth: target.depth,
     ...(target.cameraSpace ? { cameraSpace: target.cameraSpace } : {}) };
   let next = ProjectSchema.parse({ ...ordered, shots: ordered.shots.map(row => row.id === shot.id
     ? { ...row, layers: row.layers.map(entry => entry.id === layer.id ? layer : entry) } : row) });
   next = inheritRecoloredImageEvidence(next, original, patch);
   if (donor) next = inheritRecoloredImageEvidence(next, donor.asset, patch);
-  return { project: next, layer, note: scope.frameDonor ? '采用登记序列的实际源画格裁片；当前缺口适配及运动连续性仍需看片。' : donor ? '采用登记隐藏原画的指定裁片；其内容是否适合当前缺口仍需看片。'
+  return { project: next, layer, note: edit.fill.kind === 'supplement' ? '采用原位补件。' : scope.frameDonor ? '采用登记序列的实际源画格裁片；当前缺口适配及运动连续性仍需看片。' : donor ? '采用登记隐藏原画的指定裁片；其内容是否适合当前缺口仍需看片。'
     : '独立推测补色，非原画还原；可单独调整、隐藏或撤回。' };
 }

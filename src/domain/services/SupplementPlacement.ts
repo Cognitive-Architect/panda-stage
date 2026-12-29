@@ -1,3 +1,5 @@
+import { LayerService } from './LayerService';
+import type { SupplementArtwork } from '../models/supplement';
 import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
 import type { SupplementPlacement } from '../models/supplement';
@@ -56,6 +58,17 @@ export function attachSupplementReceipt(original: Project, draft: Project, recei
 /** Native import allocates its own asset IDs. Remap only the staged images,
  * keeping the reviewed event IDs and every untouched formal object intact. */
 export function materializeSupplement(base: Project, draft: Project, id: string, mapped: Map<string, ImageAsset>) {
+  const artwork = draft.supplementArtwork?.find(row => row.id === id);
+  if (artwork) {
+    const image = mapped.get(artwork.assetId);
+    if (!image || image.sha256 !== artwork.sha256) throw new Error('道具或地面补片未完整保存。');
+    return ProjectSchema.parse({ ...base, shots:draft.shots.map(shot => shot.id !== artwork.shotId ? shot : { ...shot,
+      layers:shot.layers.map(layer => layer.id === artwork.layerId && layer.source.kind === 'asset'
+        ? { ...layer,source:{ ...layer.source,assetId:image.id } } : layer) }),
+      partSourceEvidence:draft.partSourceEvidence?.map(row => row.assetId === artwork.assetId ? { ...row,assetId:image.id } : row),
+      supplementArtwork:draft.supplementArtwork?.map(row => row.id === id ? { ...row,assetId:image.id } : row),
+    });
+  }
   const receipt = draft.supplementPlacements?.find(row => row.id === id);
   if (!receipt) throw new Error('缺少补件采用记录。');
   const slots = receipt.slots.map(slot => {
@@ -82,7 +95,28 @@ export function materializeSupplement(base: Project, draft: Project, id: string,
   });
 }
 
+function withdrawArtwork(project: Project, receipt: SupplementArtwork) {
+  const { shotId,layerId } = receipt;
+  assertShotEditable(project,shotId);
+  const shot=project.shots.find(row => row.id===shotId);
+  const layer=shot?.layers.find(row => row.id===layerId);
+  if (!shot || !layer || layer.source.kind!=='asset' || layer.source.assetId!==receipt.assetId ||
+      project.assets.find(row => row.id===receipt.assetId)?.sha256!==receipt.sha256 ||
+      layer.shotMotion?.tracks.length || shot.timelineEvents.some(event => event.layerId===layerId && !receipt.visibilityEvents.includes(event.id)))
+    throw new Error('这件道具或补片已有修改，请先保留手修版本。');
+  const next=new LayerService().deleteLayer(project,shotId,layerId);
+  const unchanged=(current:typeof shot) => ({ ...current,
+    layers:current.layers.filter(item => item.id!==layerId).map(item=>({...item,zIndex:0})).sort((a,b)=>a.id.localeCompare(b.id)),
+    timelineEvents:current.timelineEvents.filter(event=>event.layerId!==layerId) });
+  if (stableReceiptJson(unchanged(shot)) !== stableReceiptJson(unchanged(next.shots.find(row=>row.id===shotId)!)))
+    throw new Error('其他图层或对白仍借用这里，请先调整关联。');
+  return { layer,project:ProjectSchema.parse({ ...next,
+    supplementArtwork:project.supplementArtwork?.map(row => row.id===receipt.id ? {...row,withdrawn:true} : row) }) };
+}
+
 export function withdrawSupplement(project: Project, shotId: string, placementId: string) {
+  const artwork = project.supplementArtwork?.find(row => row.id === placementId && row.shotId === shotId && !row.withdrawn);
+  if (artwork) return withdrawArtwork(project,artwork);
   const receipt = project.supplementPlacements?.find(row => row.id === placementId && row.shotId === shotId && !row.withdrawn);
   if (!receipt) throw new Error('找不到这次已采用的补件。');
   assertShotEditable(project, shotId);

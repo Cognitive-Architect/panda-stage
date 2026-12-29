@@ -50,7 +50,7 @@ export async function executeGenesisVisualCommand(
     }
     const result = await actions.commitVisual({ ...scope, token: command.planToken });
     if (!result.ok) return fail(result.message);
-    return { ok: true, data: { changed: true, shotId: result.shotId, layerId: result.visualLayerId,
+    return { ok: true, data: { changed: true, shotId: result.shotId, layerId: result.visualLayerId, ...(result.removed ? { removed:true } : {}),
       revision: result.savedRevision, dirty: false } };
   } catch (error) {
     return fail(error instanceof Error ? error.message : '无法完成视觉编辑。');

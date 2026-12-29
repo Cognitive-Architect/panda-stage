@@ -87,7 +87,7 @@ export class GenesisVisualService {
         return await this.orders.execute({ ...request, project: active }, request.action.command, () => this.exactTrialScope(request));
       }
       const referenced = (project: Project | null, id: string) => project?.supplementPlacements?.some(
-        row => row.sources.some(source => source.candidate.id === id));
+        row => row.sources.some(source => source.candidate.id === id)) || project?.supplementArtwork?.some(row=>row.candidate.id===id);
       return await manageSupplementShelf(this.options.userData, { ...request, project: active },
         () => this.exactTrialScope(request), id => Boolean(referenced(active, id) ||
           referenced(this.options.getSavedProject(request.projectRoot), id) ||
@@ -326,14 +326,16 @@ export class GenesisVisualService {
             this.rememberPlan(token, { request, staged, result });
             return result;
           }
-          const placement = actual.supplementPlacements!.find(row => row.id === edit.placementId)!;
+          const placement = actual.supplementPlacements?.find(row => row.id === edit.placementId);
+          if (!placement) throw new Error('单件道具或补片请整件撤回。');
           actual = restored.project;
           pieces = await remainingSupplementPieces({ ...request, project: actual }, placement, edit.sourceIndex);
         } else pieces = edit.pieces;
         const trial = await prepareSupplementTrial({ ...request, project: actual }, pieces, token,
           this.options.userData, () => this.exactTrialScope(request));
         this.exactTrialScope(request);
-        const result = { ok: true as const, shotId: edit.shotId, token, project: trial.project, skinId: token,
+        const result = { ok: true as const, shotId: edit.shotId, token, project: trial.project,
+          ...(pieces[0]?.brief.target.kind === 'part' ? {skinId: token} : {}),
           layerId: trial.layerId, supplementCandidates: trial.candidates };
         // Store only private candidate references, never the renderer's file payload.
         const captured = { ...request, edit: { kind: 'supplement-try' as const, shotId: edit.shotId, pieces: pieces.map(
@@ -557,8 +559,18 @@ export class GenesisVisualService {
           };
           if (captured.edit.kind === 'supplement-withdraw')
             return stableReceiptJson(project.supplementPlacements) === stableReceiptJson(result.project.supplementPlacements) &&
+              stableReceiptJson(project.supplementArtwork) === stableReceiptJson(result.project.supplementArtwork) &&
               stableReceiptJson(project.shots) === stableReceiptJson(result.project.shots);
           if (captured.edit.kind === 'supplement-try') {
+            const draftArt = result.project.supplementArtwork?.find(row => row.id===request.token);
+            if (draftArt) {
+              const saved=project.supplementArtwork?.find(row=>row.id===request.token);
+              const image=project.assets.find(row=>row.id===saved?.assetId);
+              if (image?.kind!=='image' || image.sha256!==draftArt.sha256 || captured.project.assets.some(row=>row.id===image.id) ||
+                  stableReceiptJson(image.derivedSource)!==stableReceiptJson(staged[0]?.image.derivedSource)) return false;
+              const restored=materializeSupplement(project,result.project,request.token,new Map([[draftArt.assetId,image]]));
+              return stableReceiptJson(project)===stableReceiptJson(restored);
+            }
             const receipt = project.supplementPlacements?.find(row => row.id === request.token);
             const proposed = result.project.supplementPlacements?.find(row => row.id === request.token);
             if (!receipt || !proposed || receipt.slots.length !== proposed.slots.length) return false;
@@ -644,7 +656,10 @@ export class GenesisVisualService {
           return sameLayer(result.layerId) && (captured.edit.kind !== 'prop-cutout' || sameLayer(captured.edit.backgroundLayerId));
         },
         success: project => ({ ok: true as const, operationId: request.token, shotId: result.shotId,
-          visualLayerId: result.layerId, savedRevision: request.baseRevision + 1, project }),
+          visualLayerId: result.layerId,
+          ...(captured.edit.kind==='supplement-withdraw' && project.supplementArtwork?.some(row=>
+            row.withdrawn && row.shotId===result.shotId && row.layerId===result.layerId) ? {removed:true as const} : {}),
+          savedRevision: request.baseRevision + 1, project }),
         create: async settle => {
           const directory = staged.length ? await mkdtemp(path.join(tmpdir(), 'panda-genesis-visual-')) : undefined;
           try {

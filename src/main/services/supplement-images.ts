@@ -27,7 +27,14 @@ function imagesRequest(job: SupplementJob, review: SupplementReview) {
     background:brief.purpose === 'floor' ? 'opaque' : 'transparent', n:job.images };
   const base = { method:'POST', redirect:'error' as const, credentials:'omit' as const, signal:AbortSignal.timeout(120_000) };
   const headers = { 'X-Client-Request-Id':job.clientId };
-  if (offer.tool !== 'edit' || !review.mask || review.images[0]?.kind !== 'target' || review.reviewId !== job.grant.reviewId)
+  if (review.reviewId !== job.grant.reviewId) throw new Error('图文已变。');
+  if (offer.tool === 'generate') {
+    if (brief.target.kind !== 'new' || brief.purpose !== 'prop' || review.images.length || review.mask)
+      throw new Error('新道具只允许已核实的文字。');
+    return new Request('https://api.openai.com/v1/images/generations', { ...base, body:JSON.stringify(fields),
+      headers:{ ...headers, 'Content-Type':'application/json' } });
+  }
+  if (!review.mask || review.images[0]?.kind !== 'target')
     throw new Error('请核实原图和蒙版。');
   const form = new FormData();
   for (const [key,value] of Object.entries(fields)) form.set(key,String(value));
@@ -94,7 +101,13 @@ export function controlledImagesGateway(broker: ImagesBroker): SupplementGateway
   };
 }
 
-async function unpackEdit(request: Request, review: SupplementReview) {
+async function unpackMaterial(request: Request, review: SupplementReview) {
+  if (request.url.endsWith('/generations')) {
+    const data = z.strictObject({ prompt:z.literal(review.prompt), model:z.string(), size:z.literal('1024x1024'),
+      output_format:z.literal('png'), quality:z.literal('medium'), background:z.literal('transparent'), n:z.int() })
+      .parse(await request.json());
+    return { ...review, prompt:data.prompt };
+  }
   const body = await request.formData(), inputs = body.getAll('image[]');
   if (body.get('prompt') !== review.prompt || inputs.length !== review.images.length) throw new Error('图文不一致。');
   const read = async (item: FormDataEntryValue | null) =>
@@ -111,7 +124,7 @@ async function unpackEdit(request: Request, review: SupplementReview) {
 export async function simulateImages(job: SupplementJob, review: SupplementReview): Promise<Delivery> {
   let billing: Delivery = {};
   const result = await exchange(job,review,async request => {
-    const material = await unpackEdit(request,review);
+    const material = await unpackMaterial(request,review);
     const { images, requestId, usage, ...receipt } = await simulateDelivery(job,material);
     if (job.scenario === 'disconnect') return new Response('',{status:503,headers:{'x-request-id':requestId!}});
     if (job.scenario === 'timeout') throw new DOMException('Timeout','TimeoutError');

@@ -28,7 +28,22 @@ export function simulationReceipt(job: SupplementJob, count: number): Delivery {
 
 export function simulatedImages(review: SupplementReview, count: number) {
   const input = review.images[0];
-  if (!input) return [];
+  if (!input) return Array.from({length:count},(_,index) => {
+    // Fixed offline contact fixture. It does not pretend to interpret the prompt.
+    const data = new Uint8ClampedArray(1024*1024*4);
+    const rim = [[184,125,48,255],[64,106,184,255],[167,46,42,255]][index]!;
+    for (let y=0;y<400;y++) for (let x=0;x<800;x++) {
+      const u = Math.abs((x - 399.5) / 400);
+      const lip = u*u + ((y - 60)/60)**2;
+      const bowl = y >= 60 && y < 370 && u <= Math.sqrt(1 - ((y-60)/326)**2);
+      const foot = y>=369 && u<.32;
+      if (lip>1 && !bowl && !foot) continue;
+      const color = lip<.80 ? [160,186,210,255] : lip<=1 || foot ? rim :
+        x<160 || y>280 ? [185,204,218,255] : [232,242,247,255];
+      data.set(color,((y+312)*1024+x+112)*4);
+    }
+    return encodeRgbaToPngBuffer({width:1024,height:1024,data}).toString('base64');
+  });
   const original = decodeSupplement(Buffer.from(input.png, 'base64'), { width: 1024, height: 1024 }, false);
   return Array.from({length:count}, (_,index) => {
     const data = original.data.slice();

@@ -112,7 +112,8 @@ export class GenesisActorCreationController {
       createdMessage: '视觉图层已保存。',
       invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
       verify: result => 'visualLayerId' in result &&
-        (result.project.shots.find(shot => shot.id === result.shotId)?.layers.some(layer => layer.id === result.visualLayerId) ?? false),
+        result.project.shots.some(shot => shot.id === result.shotId &&
+          shot.layers.some(layer => layer.id === result.visualLayerId) === !result.removed),
       present: () => true,
     }, snapshot, sync, '正在保存视觉图层…');
     return !reply.ok || 'visualLayerId' in reply ? reply
