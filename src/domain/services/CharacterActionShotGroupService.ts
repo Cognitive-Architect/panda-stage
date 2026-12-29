@@ -1,18 +1,18 @@
-import { resolveCharacterActionSourceSample, resolveShotTimeForCharacterActionSource, type CharacterActionSourceTarget } from '../character-action-source-time';
+import { resolveCharacterActionSourceSample, resolveShotTimeForCharacterActionSource } from '../character-action-source-time';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 import type { Project } from '../models/project';
 import { characterBoneProtectedPartIds } from '../character-bone-pose';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { CharacterMotionService, characterCompositeKeyTimes } from './CharacterMotionService';
 import { editorialSequence } from '../selectors/editorialClock';
-import { retimeCharacterActionInstanceSourceGroup, type ResolvedCharacterActionInstanceEdit } from './CharacterActionCopyService';
+import { retimeCharacterActionInstanceSourceGroup, type CharacterActionSourceSelection, type ResolvedCharacterActionInstanceEdit } from './CharacterActionCopyService';
 
 export type CharacterActionOccurrenceScope = { sequenceId: string; occurrenceId: string; expectedTakeId: string | null };
 
 /** Explicit opt-in Shot-clock operation: source tracks share an exact source
  * delta, while mapped adaptive node (part:ID) keys remain Shot-local tracks. */
 export function retimeCharacterActionShotGroup(project: Project, shotId: string, edit: ResolvedCharacterActionInstanceEdit,
-  sources: readonly { target: CharacterActionSourceTarget; sourceTimesMs: readonly number[] }[],
+  sources: readonly CharacterActionSourceSelection[],
   nodes: readonly { nodeId: string; shotTimesMs: readonly number[] }[], shotDeltaFrames: number, occurrenceScope?: CharacterActionOccurrenceScope): Project {
   const { event, mapping } = edit;
   if (!mapping || mapping.loop || !Number.isSafeInteger(shotDeltaFrames))

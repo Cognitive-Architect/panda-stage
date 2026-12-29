@@ -15,6 +15,7 @@ import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExpo
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { CharacterActionSourceGroupControls } from '../../src/renderer/features/timeline/CharacterActionSourceGroupControls';
+import { CharacterMotionLane } from '../../src/renderer/features/timeline/CharacterMotionLane';
 import { CharacterMotionTemplateControl } from '../../src/renderer/features/properties/CharacterMotionTemplateControl';
 import { DockedAnimationCurve } from '../../src/renderer/features/timeline/DockedAnimationCurve';
 import { CharacterActionSourceAmplitudeControls } from '../../src/renderer/features/timeline/CharacterActionSourceAmplitudeControls';
@@ -84,6 +85,48 @@ it('atomically retimes multiple exact source rows through Agent, preserving othe
     expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project.characters).toEqual(project.characters);
   } finally { editor.clear(); await rm(directory, { recursive: true, force: true }); }
 });
+it('retimes one chosen hand property on the shot clock without moving co-timed keys or the shared original', () => {
+  const f = fixture(), sessionId = randomUUID();
+  const character = f.project.characters.find(row => row.id === f.characterId)!;
+  const copy = character.actions!.find(row => row.id === f.privateId)!;
+  if (!('kind' in copy)) throw Error('Expected a layered action.');
+  const keys = copy.tracks[0]!.keys;
+  const sibling = { partId: f.part, property: 'transform.offsetY' as const, keys: [
+    keys[0]!, { ...keys[1]!, timeMs: 458 }, keys[1]!, keys[2]!,
+  ] };
+  copy.tracks.push(sibling);
+  copy.boneTracks!.push({ boneId: f.boneId, property: 'transform.offsetX', keys });
+  try {
+    editor.open('hand.pandastage', f.project);
+    const session = { sessionId, projectId: f.project.id, instanceId: editor.getProjectInstanceId()! };
+    const run = (targets: object[], preview = false) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000, command: { name: 'action.source.edit', session,
+        expectedRevision: editor.getSnapshot()!.revision, shotId: f.shotId, layerId: f.layerId, eventId: f.eventId, expectedActionId: f.privateId,
+        edit: { kind: 'keys.group-move-shot', targets, nodes: [], deltaFrames: -1, preview } } }), () => false);
+    const before = editor.getSnapshot()!;
+    const x = { partId: f.part, property: 'transform.offsetX', sourceTimesMs: [500] };
+    const turn = { boneId: f.boneId, property: 'transform.rotationDeg', sourceTimesMs: [500] };
+    expect(run([x], true)).toMatchObject({ ok: true });
+    expect(run([{ ...x, property: 'transform.offsetY' }, turn])).toMatchObject({ ok: false });
+    expect(run([{ ...x, sourceTimesMs: [458] }])).toMatchObject({ ok: false });
+    expect(run([{ ...x, property: 'transform.scaleX' }])).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(before);
+    for (const group of [[x], [turn], [x, turn]]) {
+      expect(run(group)).toMatchObject({ ok: true });
+      const next = editor.getSnapshot()!.project;
+      const expected = structuredClone(f.project);
+      const moved = expected.characters.find(row => row.id === f.characterId)!.actions!.find(row => row.id === f.privateId)!;
+      if (!('kind' in moved)) throw Error('Expected an action copy.');
+      const earlier = keys.map(key => key.timeMs === 500 ? { ...key, timeMs: 458 } : key);
+      if (group.includes(x)) moved.tracks[0]!.keys = earlier;
+      if (group.includes(turn)) moved.boneTracks![0]!.keys = earlier;
+      expect(next.characters).toEqual(expected.characters);
+      expect(next.shots).toEqual(expected.shots);
+      expect(editor.undo()).toBe(true);
+      expect(editor.getSnapshot()!.project.characters).toEqual(f.project.characters);
+    }
+  } finally { editor.clear(); }
+});
 it('the native timeline group controls use the same atomic source edit and a single Undo', async () => {
   const f = fixture(), host = document.createElement('div'); document.body.append(host);
   const root = createRoot(host); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -110,6 +153,53 @@ it('the native timeline group controls use the same atomic source edit and a sin
 });
 
 
+it('previews, cancels and adopts one shot-mapped property when only one part has keys', async () => {
+  const f = fixture(), host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const action = f.project.characters.find(row => row.id === f.characterId)!.actions!.find(row => row.id === f.privateId)!;
+  if (!('kind' in action)) throw Error('Expected a layered action.');
+  action.tracks = [action.tracks[0]!, { ...action.tracks[0]!, property: 'transform.offsetY' }];
+  delete action.boneTracks;
+  try {
+    editor.open('one-source.pandastage', f.project);
+    shotStore.select(f.shotId); selectionStore.select(f.layerId);
+    const snapshot = editor.getSnapshot()!;
+    const visible = vi.fn();
+    function View() {
+      const { source, publishSource, clearIfCurrent } = useExclusiveAnimationCurveDrafts();
+      const project = editor.getSnapshot()!.project;
+      visible(source);
+      return createElement(AnimationCurveDraftDispatch.Provider, { value: publishSource },
+        createElement(AnimationCurveDraftOwnership.Provider, { value: { current: source, clearIfCurrent } },
+          createElement(CharacterMotionLane, { project, shot: project.shots.find(shot => shot.id === f.shotId)!,
+            layerId: f.layerId, pixelsPerMs: 1, currentTimeMs: 750 })));
+    }
+    await act(() => root.render(createElement(View)));
+    const select = host.querySelector<HTMLSelectElement>('[data-testid="source-retime-controls"] select')!;
+    const button = (name: string) => [...host.querySelectorAll('button')].find(row => row.textContent === name)!;
+    const check = (text: string) => [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith(text))!.querySelector('input')!;
+    await act(() => { select.value = 'transform.offsetX'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(() => { check('500ms').click(); check('按镜头帧').click(); });
+    await act(() => button('试演改时').click());
+    const draft = visible.mock.lastCall![0] as AnimationCurveDraft;
+    expect(draft.timeMs).toEqual(750);
+    const expected = structuredClone(action);
+    expected.tracks[0]!.keys = action.tracks[0]!.keys.map(key => key.timeMs === 500 ? { ...key, timeMs: 542 } : key);
+    expect(draft.project.characters.find(row => row.id === f.characterId)!.actions!.find(a => a.id === f.privateId)).toEqual(expected);
+    expect(editor.getSnapshot()).toBe(snapshot);
+    await act(() => button('取消试演').click());
+    expect(visible.mock.lastCall![0]).toBeNull();
+    expect(editor.getSnapshot()).toBe(snapshot);
+    await act(() => button('试演改时').click());
+    await act(() => button('采用改时').click());
+    expect(editor.getSnapshot()!.project.characters).toEqual(draft.project.characters);
+    expect(host.querySelectorAll('[data-testid="source-retime-controls"]')).toHaveLength(1);
+    expect(button('采用改时')).toBeUndefined();
+    await act(() => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project.characters).toEqual(snapshot.project.characters);
+    expect(host.querySelectorAll('[data-testid="source-retime-controls"]')).toHaveLength(1);
+  } finally { await act(() => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals(); }
+});
 it('rejects the whole group when an authored bone lock protects any selected row', () => {
   const f = buildLegPairFixture(), actionId = randomUUID();
   const keys = [{ timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
@@ -130,6 +220,9 @@ it('rejects the whole group when an authored bone lock protects any selected row
   expect(() => retimeCharacterActionInstanceSourceGroup(locked, edit, [
     { target: f.partIds[0]!, sourceTimesMs: [500] }, { target: { boneId: LEG_PAIR_BONE_IDS.leftShin }, sourceTimesMs: [500] }], 1))
     .toThrow(/末端锁定/u);
+  expect(() => retimeCharacterActionInstanceSourceGroup(locked, edit, [
+    { target: { boneId: LEG_PAIR_BONE_IDS.leftShin }, property: 'transform.rotationDeg', sourceTimesMs: [500] }], -1))
+    .toThrow(/末端锁定/u);
   expect(JSON.stringify(locked)).toBe(before);
 });
 
@@ -145,6 +238,8 @@ it('refuses grouping when another event on the same layer refers to the private 
     actionEdit: { actionId: f.privateId, eventId: f.eventId, sourceTimeMs: 500, localTimeMs: 500 } })!;
   const group = [{ target: f.part, sourceTimesMs: [500] }, { target: { boneId: f.boneId }, sourceTimesMs: [500] }];
   expect(() => retimeCharacterActionInstanceSourceGroup(shared, edit, group, 1)).toThrow(/其他动作段引用/u);
+  expect(() => retimeCharacterActionInstanceSourceGroup(shared, edit, [
+    { target: f.part, property: 'transform.offsetX', sourceTimesMs: [500] }], -1)).toThrow(/其他动作段引用/u);
   expect(JSON.stringify(shared)).toBe(before);
   expect(evaluateShotAtTime(shot, 125, shared)).toEqual(sample);
   const separate = duplicateCharacterActionForInstance(shared, { shotId: f.shotId, layerId: f.layerId, eventId: f.eventId });

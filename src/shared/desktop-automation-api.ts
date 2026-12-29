@@ -663,6 +663,11 @@ const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transf
   .refine(values => Object.keys(values).length > 0, 'Provide at least one Bone pose property.');
 
 const assetEditStep = z.strictObject({ name: z.literal('asset.edit'), edit: AssetAuthorEditSchema });
+const actionSourceTargets = z.array(z.strictObject({
+  partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
+  property: TransformAnimationPropertySchema.optional(),
+}).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(1).max(64)
+  .refine(targets => targets.length > 1 || !!targets[0]?.property, 'Choose an explicit property for a single track.');
 const transformKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
   .refine(values => Object.keys(values).length > 0, 'Provide at least one authored transform key value.');
 const transformKeyframeSeries = z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
@@ -2000,15 +2005,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('keys.refine-amplitude'), entries: PrivateCharacterSourceAmplitudeSchema, preview: z.boolean().optional() }),
       z.strictObject({ kind: z.literal('keys.borrow-root-translation'), sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
         translationScale: z.number().positive().max(4), preview: z.boolean().optional() }),
-      z.strictObject({ kind: z.literal('keys.group-move-shot'), targets: z.array(z.strictObject({
-        partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
-      }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64),
+      z.strictObject({ kind: z.literal('keys.group-move-shot'), targets: actionSourceTargets, preview: z.boolean().optional(),
         nodes: z.array(z.strictObject({ nodeId: z.string().regex(/^part:[0-9a-f-]+$/iu), shotTimesMs: z.array(TimeMsSchema).min(1).max(100) })).max(64),
         occurrence: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid(), expectedTakeId: z.uuid().nullable() }).optional(),
         deltaFrames: z.int() }),
-      z.strictObject({ kind: z.literal('keys.group-move'), targets: z.array(z.strictObject({
-        partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
-      }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64), deltaFrames: z.int() }),
+      z.strictObject({ kind: z.literal('keys.group-move'), targets: actionSourceTargets, deltaFrames: z.int(), preview: z.boolean().optional() }),
       z.strictObject({ kind: z.literal('keys.move'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
         deltaFrames: z.int() }),
     ]).refine(edit => !('sourceTimeMs' in edit || edit.kind === 'keys.move') ||

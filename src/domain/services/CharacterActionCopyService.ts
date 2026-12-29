@@ -1590,15 +1590,21 @@ export function refineCharacterActionInstanceSourceAmplitude(project: Project, e
   return replaceCharacterActions(project, context.character, (context.character.actions ?? []).map(row => row.id === action.id ? action : row));
 }
 
-/** Move selected source keys on several explicitly chosen Part/Bone rows
+export interface CharacterActionSourceSelection {
+  target: CharacterActionSourceTarget;
+  sourceTimesMs: readonly number[];
+  property?: typeof TransformAnimationPropertySchema.options[number];
+}
+
+/** Move selected source keys on explicitly chosen Part/Bone rows
  * as one immutable action write; audio/event clocks remain untouched. */
 export function retimeCharacterActionInstanceSourceGroup(
   project: Project, edit: ResolvedCharacterActionInstanceEdit,
-  groups: readonly { target: CharacterActionSourceTarget; sourceTimesMs: readonly number[] }[], deltaFrames: number,
+  groups: readonly CharacterActionSourceSelection[], deltaFrames: number,
 ): Project {
   const context = currentUnsharedSourceGroup(project, edit);
-  if (groups.length < 2 || groups.length > 64 || !Number.isSafeInteger(deltaFrames))
-    throw new Error('请选择至少两条明确的分件或骨骼轨道及整数帧偏移。');
+  if (!groups.length || (groups.length === 1 && !groups[0]!.property) || groups.length > 64 || !Number.isSafeInteger(deltaFrames))
+    throw new Error('请选择单条属性或多个分件、骨骼，并指定整数帧偏移。');
   if (JSON.stringify(context.event) !== JSON.stringify(edit.event)) throw new Error('动作段时钟已变化，请重新选择。');
   const rig = resolveEffectiveRig(context.character, context.layer);
   const lockedBones = new Set(resolveCharacterEndEffectorBoneCoverage({
@@ -1606,7 +1612,7 @@ export function retimeCharacterActionInstanceSourceGroup(
     protectedPartIds: characterBoneProtectedPartIds(rig),
   }).filter(row => row.startMs < context.event.endMs && row.endMs > context.event.startMs).map(row => row.boneId));
   const owners = new Set<string>();
-  const plans = groups.map(({ target, sourceTimesMs }) => {
+  const plans = groups.map(({ target, sourceTimesMs, property }) => {
     const part = typeof target === 'string' ? rig.parts.find(row => row.partId === target) : undefined;
     const bone = typeof target !== 'string' ? rig.bones?.find(row => row.id === target.boneId) :
       rig.bones?.find(row => row.partId === target);
@@ -1616,20 +1622,28 @@ export function retimeCharacterActionInstanceSourceGroup(
     const key = typeof target === 'string' ? 'part:' + target : 'bone:' + target.boneId;
     if (owners.has(key)) throw new Error('同一轨道不能重复加入分组。');
     owners.add(key);
-    const authored = characterActionSourceKeyFrameTimes(context.action, target, context.mapping);
+    const authored = characterActionSourceKeyFrameTimes(context.action, target, context.mapping, property);
     if (!sourceTimesMs.length || sourceTimesMs.length > 100 || new Set(sourceTimesMs).size !== sourceTimesMs.length ||
         sourceTimesMs.some(time => !isValidFrameTime(time) || !authored.includes(time)))
       throw new Error('每条轨道须选择存在的、不重复的动作源关键帧。');
-    const plan = planCharacterActionInstanceSourceKeysRetime(edit, target, sourceTimesMs, deltaFrames);
-    return { target, ...plan };
+    const plan = planCharacterActionInstanceSourceKeysRetime(edit, target, sourceTimesMs, deltaFrames, property);
+    return { target, property, ...plan };
   });
   if (!plans.some(plan => plan.changed)) return project;
   let action = context.action;
   for (const plan of plans) {
     if (!plan.changed) continue;
-    const tracks = actionPartTracksAsAnimationTracks(context.action, context.layer.id, plan.target);
-    action = replaceActionSourceTargetTracks(action, plan.target,
-      applyTargetKeyMoves(tracks, actionPartTargetRef(context.layer.id, plan.target), plan.moves));
+    const { target, property } = plan;
+    const tracks = actionPartTracksAsAnimationTracks(context.action, context.layer.id, target)
+      .filter(track => property === undefined || track.property === property);
+    const moved = applyTargetKeyMoves(tracks, actionPartTargetRef(context.layer.id, target), plan.moves);
+    // Keep untouched siblings, bone offset bases and authored track order intact.
+    const byProperty = new Map(moved.map(track => [track.property, track.keys]));
+    action = typeof target === 'string'
+      ? { ...action, tracks: action.tracks.map(row => row.partId === target && byProperty.has(row.property)
+        ? { ...row, keys: byProperty.get(row.property)! } : row) }
+      : { ...action, boneTracks: action.boneTracks?.map(row => row.boneId === target.boneId && byProperty.has(row.property)
+        ? { ...row, keys: byProperty.get(row.property)! } : row) };
   }
   return replaceCharacterActions(project, context.character, (context.character.actions ?? []).map(row => row.id === action.id ? action : row));
 }
@@ -1640,6 +1654,7 @@ export function planCharacterActionInstanceSourceKeysRetime(
   partId: CharacterActionSourceTarget,
   fromSourceFrameTimesMs: readonly number[],
   sourceDeltaFrames: number,
+  property?: CharacterActionSourceSelection['property'],
 ): { changed: boolean; moves: readonly { fromTimeMs: number; toTimeMs: number }[] } {
   const mapping = requireSupportedMapping(edit);
   const fromTimesMs = editableSourceFrameTimes(mapping, fromSourceFrameTimesMs);
@@ -1648,7 +1663,8 @@ export function planCharacterActionInstanceSourceKeysRetime(
     return { changed: false, moves: fromTimesMs.map((timeMs) => ({ fromTimeMs: timeMs, toTimeMs: timeMs })) };
   }
   const target = actionPartTargetRef(edit.layerId, partId);
-  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
+  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId)
+    .filter(track => property === undefined || track.property === property);
   const extentMs = characterActionSourceExtentMs(edit.action);
   const plan = planTargetKeysRetime(
     tracks,
