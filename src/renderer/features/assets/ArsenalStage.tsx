@@ -140,7 +140,7 @@ export function ArsenalStage({ shot, snapshot, size, label, fullscreen, busy, lo
         }}>
         {timeline ? trackShot && snapshot && <TrackBackdrop snapshot={snapshot} shot={trackShot} timeMs={trackTime} />
           : <img alt="试摆背景" draggable={false} src={background} />}
-        {png && !original && <img alt="试摆候选" draggable={false} src={'data:image/png;base64,' + png}
+        {png && !original && <img alt={part ? '待换入的原生元件' : '试摆候选'} draggable={false} src={'data:image/png;base64,' + png}
           onLoad={event => {
             if (!sample) setExtent({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
           }}
