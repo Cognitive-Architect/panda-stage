@@ -1,6 +1,6 @@
 import type { EditorialReveal } from '../models/editorialReveal';
 import type { GenesisScriptSource } from '../models/genesisScriptSource';
-import type { MuseCausalReview, MuseRecordedAdaptation } from '../models/museAdaptation';
+import type { MuseCausalReview, MuseMiddleReceipt, MuseRecordedAdaptation } from '../models/museAdaptation';
 import type { Project } from '../models/project';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { inspectEditorialReveal, revealPlayPosition, type RevealLocation } from '../services/EditorialRevealService';
@@ -24,7 +24,7 @@ type Change = {
 
 // Only explicit dependencies extend the traversal. A shared excerpt or story
 // thread is a lead for the director, never another edge in the graph.
-export function traceMuseCausalChange(project: Project, source: GenesisScriptSource, request: MuseCausalReview, rows: Row[]) {
+export function traceMuseCausalChange(project: Project, source: GenesisScriptSource, request: MuseCausalReview, rows: Row[], clocks?: MuseMiddleReceipt['clocks']) {
   const adaptation = source.adaptation!;
   const sequence = editorialSequence(project, request.sequenceId)!;
   const view = editorialView(project, request.sequenceId);
@@ -71,6 +71,7 @@ export function traceMuseCausalChange(project: Project, source: GenesisScriptSou
       state: change.state ?? 'opportunity', note: change.opportunity, atMs: change.atMs,
       inference: change.inference, basis: 'source-plan' });
     for (const [index, cue] of clue.cues.entries()) {
+      if (clocks?.some(row => row.clueKey === clue.key && row.cueMs[index] === null)) continue;
       const bindings = rows.filter(row => row.clueKey === clue.key && row.cueIndex === index);
       const marks = { clueKey: clue.key, channel: cue.channel, storyFunction: cue.storyFunction, disclosure: cue.disclosure };
       if (!bindings.length) events.push({ ...marks, note: cue.reference, basis: 'draft', finding: 'unknown', reason: '尚未绑定' });

@@ -1,5 +1,6 @@
-import { EditorialOccurrenceSchema } from './editorialSequence';
-import { DisclosureSchema, StoryFunctionSchema, StoryKnowledgeStateSchema } from './editorialReveal';
+import { EditorialMarkerSchema, EditorialOccurrenceSchema } from './editorialSequence';
+import { EditorialSubtitleSchema } from './editorialPresentation';
+import { DisclosureSchema, EditorialRevealSchema, StoryFunctionSchema, StoryKnowledgeStateSchema } from './editorialReveal';
 import { z } from 'zod';
 
 const key = z.string().trim().min(1).max(120);
@@ -127,18 +128,41 @@ export type MuseCausalBindingRequest = z.infer<typeof MuseCausalBindingRequestSc
 export type MuseCausalBindingReceipt = z.infer<typeof MuseCausalBindingReceiptSchema>;
 
 
+const middleDecision = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('move'), bindingOperationId: z.uuid(), target: MuseCausalBindingSchema, atMs: beat }),
+  z.strictObject({ kind: z.literal('omit'), bindingOperationId: z.uuid(), reason: note }),
+]);
+const middleChoice = z.strictObject({
+  reason: note, emotion: note,
+  decisions: z.array(middleDecision).max(64).refine(rows => unique(rows.map(item => item.bindingOperationId))),
+});
 export const MuseCausalShortenSchema = z.strictObject({
   sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
   sourceOutMs: beat.optional(), removeOccurrence: z.literal(true).optional(),
+  middle: middleChoice.optional(),
   migration: z.strictObject({bindingOperationId:z.uuid(),target:MuseCausalBindingSchema,atMs:beat}).optional(),
-}).refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration, 'Choose either exact duplicate-tail removal or shortening.');
+}).refine(row => !row.middle || !row.migration)
+  .refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration, 'Choose either removal or shortening.');
 export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
+const middleReceipt = z.strictObject({
+  index: z.int().positive(), firstDifferenceMs: beat, durationMs: beat,
+  priorBindings: z.array(MuseCausalBindingReceiptSchema).max(64),
+  bindingOrder: z.array(z.uuid()).max(64).refine(unique),
+  priorMarkers: z.array(EditorialMarkerSchema).max(512).optional(),
+  priorReveals: z.array(EditorialRevealSchema).max(48).optional(),
+  priorSubtitles: z.array(EditorialSubtitleSchema).max(4096).optional(),
+  clocks: z.array(z.strictObject({ clueKey: key, revealMs: beat,
+    knowledgeMs: z.array(beat).max(16), cueMs: z.array(beat.nullable()).max(24) })).max(16),
+});
+export type MuseMiddleReceipt = z.infer<typeof middleReceipt>;
 export const MuseCausalCutReceiptSchema = z.strictObject({
   request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
+  middle: middleReceipt.optional(),
   removedOccurrence: EditorialOccurrenceSchema.optional(),
   bindingMigration: z.strictObject({before:MuseCausalBindingReceiptSchema,after:MuseCausalBindingReceiptSchema}).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
-}).refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
+}).refine(row => !!row.request.middle === !!row.middle)
+  .refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
   row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.').refine(row=>Boolean(row.bindingMigration)===Boolean(row.request.migration),
 'Migration must retain both exact author binding versions.').refine(row=>{
   const migration=row.request.migration, pair=row.bindingMigration;

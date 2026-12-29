@@ -4,7 +4,7 @@ import { editorialClock, editorialView, editorialSequence } from '../selectors/e
 import { mapProjectTime } from '../selectors/projectTime';
 import { isNarratorDialogue } from '../models/dialogue';
 import { planGenesisVisual } from "../services/GenesisVisualService";
-import type { MusePropRevisionReview, MuseCausalReview } from '../models/museAdaptation';
+import type { MusePropRevisionReview, MuseCausalReview, MuseMiddleReceipt } from '../models/museAdaptation';
 import { reconstructPropRevisionBasis, propRevisionDigest } from './musePropRevisionChain';
 import { traceMuseCausalChange } from './museCausalTrace';
 import { stableReceiptJson } from './stable-receipt-json';
@@ -316,9 +316,25 @@ export function selectMuseSourceForNewScript(project: Project, query: MuseSource
     mode: query.mode, excerpts, claims: [], clues: [], links: query.links });
 }
 
+/** The source manuscript stays immutable. Only this sequence uses its edited clocks. */
+export function museSequenceAdaptation(source: GenesisScriptSource, sequenceId: string,
+  clocks = source.causalCuts?.find(row => row.request.review.sequenceId === sequenceId && row.middle)?.middle?.clocks) {
+  const original = source.adaptation;
+  if (!original || !clocks) return original;
+  return { ...original, clues: original.clues.map(clue => {
+    const edit = clocks.find(row => row.clueKey === clue.key);
+    if (!edit || edit.cueMs.length !== clue.cues.length || edit.knowledgeMs.length !== clue.knowledge.length)
+      throw Error('原著时点与已保存剪法不符，请重新核对。');
+    return { ...clue, adaptationRevealMs: edit.revealMs,
+      knowledge: clue.knowledge.map((row, index) => ({ ...row, atMs: edit.knowledgeMs[index]! })),
+      cues: clue.cues.map((row, index) => ({ ...row, atMs: edit.cueMs[index] ?? row.atMs })) };
+  }) };
+}
+
 /** Read-only author proposal, not a structural edit or verified visual/audio result. */
 export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview, allowExplicitLegacyProp = false, actualPictureHashes?: ReadonlyMap<string, string>, migrationClock?: {binding:MuseCausalReview['bindings'][number];atMs:number}) {
-  const adaptation = source.adaptation;
+  const clocks: MuseMiddleReceipt['clocks'] | undefined = source.causalCuts?.find(row => row.request.review.sequenceId === request.sequenceId && row.middle)?.middle?.clocks;
+  const adaptation = museSequenceAdaptation(source, request.sequenceId, clocks);
   if (!adaptation || adaptation.version !== request.sourceVersion) throw Error('原著版本已经变化，请重新选择依据。');
   const sequence = editorialSequence(project, request.sequenceId);
   if (!sequence || request.affectedOccurrenceIds.some(id => !sequence.occurrences.some(row => row.id === id)))
@@ -334,6 +350,8 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
     const confirmed = savedByKey.get(bindingKey(binding));
     const clue = adaptation.clues.find(item => item.key === binding.clueKey);
     const cue = clue?.cues[binding.cueIndex];
+    if (clocks?.some(item => item.clueKey === binding.clueKey && item.cueMs[binding.cueIndex] === null))
+      throw Error('这条提示已在当前剪法明确删除，请先撤回剪法。');
     if (!clue || !cue) {
       if (confirmed) return { ...binding, confirmationId: confirmed.request.operationId,
         channel: confirmed.channel, atMs: confirmed.atMs, sourceKeys: confirmed.sourceKeys,
@@ -456,12 +474,13 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
         row.adaptationBindings?.some(binding => binding.shotId === occurrence.shotId))) };
   });
   const unresolved = adaptation.clues.flatMap(clue => clue.cues.flatMap((cue, index) =>
+    clocks?.some(row => row.clueKey === clue.key && row.cueMs[index] === null) ||
     rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.status === 'located') &&
       !rows.some(row => row.clueKey === clue.key && row.cueIndex === index && row.confirmationId && row.status === 'unknown')
       ? [] : [{ clueKey: clue.key, cueIndex: index, channel: cue.channel }]));
   return { sourceId: source.id, sourceVersion: adaptation.version, operation: request.operation,
     applied: false, basis: 'author-selected-native-locators', rows, unresolved, protectedOccurrences,
-    trace: traceMuseCausalChange(project, source, request, rows),
+    trace: traceMuseCausalChange(project, { ...source, adaptation }, request, rows, clocks),
     options: [
       { kind: 'migrate', status: 'requires-target-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
       { kind: 'shorten', status: 'requires-range-and-confirmation', required: affectedBindings.filter(row => row.mustKeep), protectedOccurrences },
