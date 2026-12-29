@@ -5,7 +5,8 @@ import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicStructureV1Schema } from './flaGraphicStructure';
 import { FlaGraphicSourceLayerEvidenceSchema } from './flaGraphicSourceEvidence';
 import { ResourceImportProvenanceSchema } from './importProvenance';
-export const ANIMATION_MAX_FRAMES = 256;
+import { ANIMATION_MAX_FRAMES } from './animation-limits';
+export { ANIMATION_MAX_FRAMES };
 export const FLA_GRAPHIC_MAX_FRAMES = 256;
 
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/u);

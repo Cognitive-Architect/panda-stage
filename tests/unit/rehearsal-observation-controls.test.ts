@@ -20,12 +20,14 @@ const preload = vi.hoisted(() => ({
   api: undefined as Window['pandaStage'] | undefined,
 }));
 vi.mock('electron', () => ({
-  contextBridge: { exposeInMainWorld: (name: string, api: Window['pandaStage']) => {
-    if (name === 'pandaStage') preload.api = api;
+  contextBridge: { exposeInMainWorld: (name: string, api: WindowPort) => {
+    if (name === 'pandaStagePort') preload.api = createWindowAPI(api);
   } },
   ipcRenderer: { invoke: preload.invoke, on: vi.fn() },
   webUtils: {},
 }));
+import { createWindowAPI } from '../../src/renderer/window-api';
+import type { WindowPort } from '../../src/shared/ipc/window-port';
 await import('../../src/preload/index');
 
 it('watches the current beat with neighboring shots at project time, leaving the Shot comparison local', async () => {

@@ -1,5 +1,22 @@
-import { expect, it } from 'vitest';
-import { decodeAnimatedImage } from '../../src/preload/animated-image';
+import { expect, it, vi } from 'vitest';
+import { decodeAnimatedImage, serveAnimatedImage } from '../../src/preload/animated-image';
+import { AnimatedImageRequest } from '../../src/shared/animated-image-api';
+
+it('rejects malformed image requests in the sandbox before creating a decoder', async () => {
+  const valid = { bytes: Uint8Array.of(1), mode: 'cover', format: 'gif' };
+  for (const bad of [
+    { format: 'unknown' }, { mode: 'other' }, { bytes: [1] }, { path: 'other' }, { range: null },
+    { range: { startMs: 0, endMs: 60_001 } }, { range: { startMs: 20, endMs: 10 } },
+    { range: { startMs: 0, endMs: 10, extra: true } }, { range: { startMs: 0.5, endMs: 30 } },
+  ]) {
+    const port = { postMessage: vi.fn(), close: vi.fn() };
+    const raw = { ...valid, ...bad };
+    expect(AnimatedImageRequest.safeParse(raw).success).toBe(false);
+    await serveAnimatedImage(port as unknown as MessagePort, raw);
+    expect(port.postMessage).toHaveBeenCalledWith({ kind: 'error', message: expect.stringMatching(/^Invalid animated image/) });
+    expect(port.close).toHaveBeenCalledOnce();
+  }
+});
 
 const frames = [200, 200, 200, 500];
 const times = [0, 200, 400, 600];

@@ -26,7 +26,7 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { AssetImportDroppedRequestSchema } from '../../src/shared/asset-import-api';
+import { AssetImportProjectRequestSchema } from '../../src/shared/asset-import-api';
 import { ExportPreparationRequestSchema } from '../../src/shared/export-preparation-types';
 import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import exampleProject from '../../demo-project/project-v1.example.json';
@@ -34,9 +34,12 @@ import exampleProject from '../../demo-project/project-v1.example.json';
 const project = migrateProject(exampleProject as never) as Project;
 const validProject = ProjectSchema.parse(project);
 
+import { createWindowAPI } from '../../src/renderer/window-api';
+import type { WindowPort } from '../../src/shared/ipc/window-port';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 await import('../../src/preload/index');
 
-const pandaStage = preloadMocks.exposed.pandaStage as {
+const pandaStage = createWindowAPI(preloadMocks.exposed.pandaStagePort as WindowPort) as unknown as {
   assets: {
     importDropped: (
       request: unknown,
@@ -67,6 +70,30 @@ const preparationRequest = {
 };
 
 describe('preload adapters validate a request once per trust boundary', () => {
+  it('never transports event objects, MessagePorts or the return value of removeListener', () => {
+    const port = preloadMocks.exposed.pandaStagePort as WindowPort;
+    const listener = vi.fn();
+    const stop = port.listen[IPC_CHANNELS.NATIVE_CLOSE_SYNC_REQUEST](listener);
+    const [channel, handle] = preloadMocks.on.mock.calls.at(-1)!;
+    const native = { ports: [{}], sender: {} };
+    const payload = { requestId: 'request' };
+    handle(native, payload, { extra: true });
+    expect(listener).toHaveBeenCalledExactlyOnceWith(payload);
+    preloadMocks.removeListener.mockReturnValueOnce(native);
+    expect(stop()).toBeUndefined();
+    expect(preloadMocks.removeListener).toHaveBeenCalledWith(channel, handle);
+  });
+
+  it('rejects injected candidates before resolving a native file path', async () => {
+    const port = preloadMocks.exposed.pandaStagePort as WindowPort;
+    preloadMocks.invoke.mockClear();
+    preloadMocks.pathForFile.mockClear();
+    await expect(port.importDropped({ ...projectRequest, candidates: [{ sourcePath: 'injected' }] },
+      [{ name: 'pose.png', type: 'image/png' } as File])).rejects.toThrow();
+    expect(preloadMocks.pathForFile).not.toHaveBeenCalled();
+    expect(preloadMocks.invoke).not.toHaveBeenCalled();
+  });
+
   it('sends exact RGBA or packed RGB pixels from a canvas and rejects conflicting bytes or invalid dimensions before readback', async () => {
     await import('../../src/preload/hidden');
     const hidden = preloadMocks.exposed.pandaStageHidden as { frameReady: (payload: unknown) => void };
@@ -231,7 +258,7 @@ describe('preload adapters validate a request once per trust boundary', () => {
   });
 
   it('validates the dropped-asset request exactly once and still builds paths in the preload', async () => {
-    const droppedParse = vi.spyOn(AssetImportDroppedRequestSchema, 'parse');
+    const droppedParse = vi.spyOn(AssetImportProjectRequestSchema, 'parse');
     preloadMocks.invoke.mockResolvedValueOnce({ ok: true, status: 'cancelled' });
 
     await pandaStage.assets.importDropped(projectRequest, [

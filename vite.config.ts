@@ -10,6 +10,7 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       input: {
+        bridge: path.resolve(__dirname, 'bridge.html'),
         main: path.resolve(__dirname, 'index.html'),
         hidden: path.resolve(__dirname, 'hidden.html'),
         flaParser: path.resolve(__dirname, 'fla-parser.html'),

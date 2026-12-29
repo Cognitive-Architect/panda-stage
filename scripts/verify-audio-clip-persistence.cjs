@@ -31,7 +31,7 @@ async function run() {
     sandbox: true, contextIsolation: true, nodeIntegration: false,
   } });
   unregister = registerProjectIpcHandlers({ getMainWindow: () => window, projectService: new ProjectService() });
-  await window.loadURL('data:text/html,<title>A01 IPC verifier</title>');
+  await window.loadFile(path.resolve(__dirname, '../dist/renderer/bridge.html'));
   const open = () => window.webContents.executeJavaScript(`window.pandaStage.project.open({projectRoot:${JSON.stringify(root)}})`);
   const opened = await open();
   assert.equal(opened.ok, true);

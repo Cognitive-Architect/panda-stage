@@ -50,6 +50,7 @@ declare global {
       reopenSamePath: () => Promise<unknown>;
       prepare: () => Promise<unknown>;
     };
+    readonly pandaStagePort: import('../shared/ipc/window-port').WindowPort;
     pandaStage: PandaStageBridge;
     pandaStageFlaParser: {
       ready: () => void;
