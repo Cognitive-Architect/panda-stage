@@ -1051,7 +1051,7 @@ export function AutoScenePanel({
             needCheck.result.needs.every(row => !['missing', 'unusable', 'ambiguous', 'placeholder', 'unverified'].includes(row.status)) && <li>未发现待选择素材。</li>}
         </ul>}
       </details>}
-      {genesis?.compare && snapshot && projectInstanceId !== null && !quick && !updateMode &&
+      {genesis?.compare && snapshot && projectInstanceId !== null && (!quick || rawInput.trim()) && !updateMode &&
         <GenesisPlanCompareControl snapshot={snapshot} instanceId={projectInstanceId} scope={materialKey}
           token={activePlan && pinnedEntry?.key === inputKey && pinnedEntry.revision === snapshot.revision ? pinnedEntry.token : undefined}
           blocks={activePlan?.blocks.map(row => row.scene.blockIndex) ?? []} plan={activePlan} compare={genesis.compare}

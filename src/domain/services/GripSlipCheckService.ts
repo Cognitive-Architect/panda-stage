@@ -82,7 +82,7 @@ export function resolveGripSlipVersions(project: Project, shot: Shot, input: Pic
   return { baseline, candidate };
 }
 
-function sampleGripPoint(project: Project, shot: Shot, point: GripCheckPoint, timeMs: number) {
+export function sampleGripPoint(project: Project, shot: Shot, point: GripCheckPoint, timeMs: number) {
   const layer = evaluateShotAtTime(shot, timeMs, project).layers.find(row => row.id === point.layerId);
   if (!layer) return { reason: '握点所在图层缺失。' } as const;
   if (!layer.visible || layer.opacity <= 0) return { reason: '握点所在图层当前帧不可见。' } as const;

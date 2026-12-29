@@ -230,6 +230,15 @@ it('retains an actual current planning token as A and compares the newly selecte
     expect(host.querySelector('[aria-label="试摆 A"]')).toBeTruthy();
     expect(host.querySelector('[aria-label="试摆 B"]')).toBeTruthy();
     expect(readImage).toHaveBeenCalled();
+    const clock = host.querySelector<HTMLInputElement>('[aria-label="双方案播放帧"]')!;
+    expect(clock.value).toBe('0');
+    const control = (name: string) => host.querySelector<HTMLButtonElement>('[aria-label="' + name + '"]')!;
+    await act(async () => control('对照下一帧').click());
+    expect(clock.value).toBe('1');
+    await act(async () => control('对照上一帧').click());
+    expect(clock.value).toBe('0');
+    expect(control('同步试播')).toBeTruthy();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     await act(async () => button('关闭并排试摆').click());
     await act(async () => deferred.forEach(resolve => resolve()));
     expect(host.querySelector('[aria-label="固定机位开场试摆"]')).toBeNull();
