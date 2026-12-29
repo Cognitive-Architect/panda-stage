@@ -614,7 +614,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           selectedMode === 'graphic' && !unitId) {
         verifyShot();
         if (before !== editorProjectStore.getSnapshot()) throw Error('工程已变化，请重新确认。');
-        setOccurrences({ list: result, pngBase64: preview.pngBase64, pick: chosen => {
+        setOccurrences({ list: result, pngBase64: preview.target.kind === 'scene' ? preview.pngBase64 : '', pick: chosen => {
           setOccurrences(undefined);
           if (id === generation.current) void place(box, chosen);
         } });

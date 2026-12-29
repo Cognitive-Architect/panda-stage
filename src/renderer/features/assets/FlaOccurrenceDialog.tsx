@@ -11,26 +11,30 @@ export type GraphicChoices = {
 
 export function FlaOccurrenceDialog({ list, pngBase64, pick, close }: GraphicChoices & { close(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const choices = list.kind === 'occurrences' ? list.items : undefined;
+  const showStage = Boolean(pngBase64) && (!choices || choices.length > 1);
+  const items = showStage && choices ? [...choices].sort((a, b) => a.x - b.x || a.y - b.y) : choices;
   useEffect(() => {
     const node = dialog.current!;
     if (node.showModal) node.showModal(); else node.open = true;
     return () => node.close?.();
   }, []);
-  return <dialog ref={dialog} className="fla-occurrences" data-pick={list.kind === 'pick-occurrence'} aria-label="选择出场入镜" onCancel={close}
+  return <dialog ref={dialog} className="fla-occurrences" data-pick={showStage} aria-label="选择出场入镜" onCancel={close}
     onKeyDown={event => event.stopPropagation()}>
     <header>
       <strong>{list.kind === 'pick-occurrence' ? '点选舞台上的元件' : '选择出场入镜'} · 第 {list.frameIndex + 1} 帧</strong>
       <IconButton aria-label="取消选择出场" variant="secondary" icon={<X size={16} />} onClick={close} />
     </header>
-    {list.kind === 'pick-occurrence' ?
+    {showStage &&
       <img className="fla-pick-stage" src={'data:image/png;base64,' + pngBase64} alt="点选舞台出场" draggable={false}
         onClick={event => {
           const img = event.currentTarget, bounds = img.getBoundingClientRect();
           if (!img.naturalWidth || !img.naturalHeight || !bounds.width || !bounds.height) return;
           pick({ x: Math.floor((event.clientX - bounds.left) * img.naturalWidth / bounds.width),
             y: Math.floor((event.clientY - bounds.top) * img.naturalHeight / bounds.height) });
-        }} /> :
-    <div>{list.items.map((item, index) => {
+        }} />}
+    {items &&
+    <div>{items.map((item, index) => {
       const xy = Math.round(item.x) + '，' + Math.round(item.y);
       return <button key={item.unitId} type="button" title={item.address}
         aria-label={`出场 ${index + 1} · ${item.name} · ${xy}`} onClick={() => pick(item.unitId)}>

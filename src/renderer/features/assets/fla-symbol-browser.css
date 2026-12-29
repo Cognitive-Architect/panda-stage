@@ -126,6 +126,7 @@
 .fla-occurrences::backdrop { background: rgb(0 0 0 / 60%); }
 .fla-occurrences[data-pick="true"] { width: min(92vw, 1120px); }
 .fla-pick-stage { display: block; width: auto; height: auto; max-width: 100%; max-height: 72vh; margin: auto; cursor: crosshair; }
+.fla-pick-stage:has(+ div) { max-height: 46vh; margin-bottom: var(--ui-space-3); }
 .fla-occurrences > header { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--ui-space-3); }
 .fla-occurrences > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: var(--ui-space-2); }
 .fla-occurrences > div > button {
