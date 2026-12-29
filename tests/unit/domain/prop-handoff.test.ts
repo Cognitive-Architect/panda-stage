@@ -13,15 +13,51 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import { orderedEffectDefaults } from '../../../src/domain/models/layerEffectStack';
 import type { Layer } from '../../../src/domain/models/layer';
 import { ProjectSchema } from '../../../src/domain/models/project';
-import { planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
+import { HandoffReachError, planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
 import { upsertCharacterActionEvent } from '../../../src/domain/services/CharacterActionEventService';
 import { ShotService } from '../../../src/domain/services/ShotService';
 import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
 import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { handoffFixture } from '../../helpers/propHandoffFixture';
+import { contactRun } from '../../../src/domain/scene/performanceReview';
 
 describe('local prop handoff', () => {
+  it('keeps the original pose and identifies the first missed grip or a locked giver', () => {
+    const { project, shotId, input } = handoffFixture();
+    const shot = project.shots.find(row => row.id === shotId)!;
+    const giver = shot.layers.find(row => row.id === input.first.actorId)!;
+    giver.locked = true;
+    expect(() => planPropHandoff(project, shotId, input)).toThrow('已锁定');
+    giver.locked = false;
+    giver.x -= 400;
+    const original = structuredClone(project);
+    try {
+      planPropHandoff(project, shotId, input);
+      expect.fail('out of reach');
+    } catch (error) {
+      expect(error).toBeInstanceOf(HandoffReachError);
+      expect(error).toMatchObject({ shotId, propId: input.propId, frame: input.first.graspFrame });
+    }
+    expect(project).toEqual(original);
+  });
+  it('allows the supporting grip only during the shared hold, including the lead switch', () => {
+    const { project, shotId, input } = handoffFixture();
+    const { project: trial, checkpoints } = planPropHandoff(project, shotId, input);
+    expect(checkpoints.map(row => row.frame)).toEqual([1, 2, 4, 7, 10, 14]);
+    const shot = trial.shots.find(row => row.id === shotId)!;
+    for (const grip of [input.first, input.second]) {
+      const actor = shot.layers.find(l => l.id === grip.actorId)!;
+      const palm = { kind: 'grip' as const, id: randomUUID(), name: '掌心', anchorBoneId: grip.handId, start: { x: 0, y: 0 } };
+      actor.contactMarks = [palm];
+      const run = (markId: string) => contactRun(trial, shot, { first: 2, last: 7,
+        hand: { layerId: actor.id, markId: palm.id }, prop: { layerId: input.propId, markId } });
+      expect(run(grip.markId).slice(0, 5).every(f => f.status === 'confirmed')).toBe(true);
+      const other = grip === input.first ? input.second : input.first;
+      expect(run(other.markId).some(f => f.reason === 'wrong-owner')).toBe(true);
+      if (grip === input.first) expect(run(grip.markId).at(-1)?.reason).toBe('wrong-owner');
+    }
+  });
   it('preserves the handoff pose then follows the selected receiver support through a leg move, reopen and replan', () => {
     const { project, shotId, input, supportBone, handPart } = handoffFixture({ withSupportPart: true });
     const actor = project.characters.find(row => row.mode === 'adaptive-parts')!;

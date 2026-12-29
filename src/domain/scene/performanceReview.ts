@@ -4,6 +4,7 @@ import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { sampleGripPoint, type GripSlipCheckInput, type Point2D } from '../services/GripSlipCheckService';
 import { lastValidFrameTime, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { PlannedPerformanceRow } from './scriptPerformancePlanner';
+import { isHandoffAssist } from './handoffContactRole';
 
 export const lastTrialFrame = (durationMs: number, fps: number) =>
   frameIndexForTimeMs(lastValidFrameTime(durationMs - 1, fps), fps);
@@ -128,7 +129,8 @@ export function contactRun(project: Project, shot: Shot, check: ContactCheck) {
     const row = { ...sample, neighbours, handSpeed: speed('hand'), propSpeed: speed('prop') };
     if (clashes.has(frame) && !hidden.has(frame)) return { ...row, status: 'conflict', reason: 'penetration' } as const;
     if (gap === undefined) return { ...row, status: 'unobserved', reason: 'unavailable' } as const;
-    if (owner && owner !== check.hand.layerId) return { ...row, status: 'conflict', reason: 'wrong-owner' } as const;
+    if (owner && owner !== check.hand.layerId && !isHandoffAssist(shot, prop, sample.timeMs, owner, check.hand, check.prop))
+      return { ...row, status: 'conflict', reason: 'wrong-owner' } as const;
     if (marked && gap > 2) return { ...row, status: 'conflict', reason: 'separation' } as const;
     if (checked.has(frame)) return { ...row, status: 'confirmed', reason: 'observed' } as const;
     if (marked || owner === check.hand.layerId)

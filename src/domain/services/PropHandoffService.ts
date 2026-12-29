@@ -1,4 +1,5 @@
 import { contactHandBones } from '../character-semantic-slots';
+import { handoffCheckpoints } from '../scene/handoffContactRole';
 import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
@@ -122,11 +123,19 @@ export function readHandoffTiming(project: Project, shot: Shot, prop: Layer, pas
   } catch { /* Unverifiable legacy evidence must not become a replacement draft. */ }
 }
 
+export class HandoffReachError extends Error {
+  constructor(readonly shotId: string, readonly propId: string, readonly frame: number, grip: string, residual: number) {
+    super(grip + '在第 ' + frame + ' 帧够不到（差 ' + residual.toFixed(1) + ' px）。'
+      + '先调腕、臂、肩。坐姿可保持支撑稍前倾，再试换握点、让未锁定的递物人递近或换接法。仅站姿可走近，起身或蹲下另排。');
+  }
+}
+
 function handDefinition(project: Project, actor: Layer, handId: string, allowExistingLock = false) {
   const character = actor.source.kind === 'character'
     ? project.characters.find(row => actor.source.kind === 'character' && actor.source.characterId === row.id)
     : undefined;
-  if (actor.locked || character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) {
+  if (actor.locked) throw new Error(actor.name + '已锁定。保留原动作，可另试握点或换接法。');
+  if (character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) {
     throw new Error('请使用未锁定且有真实手部骨骼的分件人物。');
   }
   const bone = contactHandBones(resolveEffectiveRig(character, actor)).find(item => item.id === handId);
@@ -328,7 +337,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
         const actual = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(performer, center), { x: leaf.tx, y: leaf.ty });
         const residual = Math.hypot(actual.x - target.x, actual.y - target.y);
         if (residual > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) {
-          throw new Error(grip.actor.name + ' · ' + grip.mark.name + '在第 ' + frame + ' 帧够不到（差 ' + residual.toFixed(1) + ' px）。');
+          throw new HandoffReachError(shotId, prop.id, frame, grip.actor.name + ' · ' + grip.mark.name, residual);
         }
         maxResidual = Math.max(maxResidual, residual);
       }
@@ -370,12 +379,14 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode,
     ...(support && { supportPartId: support.partId }),
   } }),
-    changes, launch, velocity, maxResidual, ...(placeOnRelease && { releaseMode: 'place' as const }), ...(transfer && { transfer }) };
+    changes, checkpoints: handoffCheckpoints(input), launch, velocity, maxResidual,
+    ...(placeOnRelease && { releaseMode: 'place' as const }), ...(transfer && { transfer }) };
 }
 
 type PassAddress = Pick<ContactPass, 'kind' | 'shotId' | 'layerId' | 'startMs' | 'endMs'>;
 type EditorialLink = Extract<HandoffLink, { kind: 'editorial' }>;
 type HandoffResult = { project: Project; changes: { frame: number; ownerId: string | null; name: string }[];
+  checkpoints: ReturnType<typeof handoffCheckpoints>;
   launch: Point; velocity: Point; maxResidual: number; releaseMode?: 'place'; transfer?: ReturnType<typeof verifyCut>['receipt'];
   split?: Omit<EditorialLink, 'kind' | 'frame' | 'rightPropId' | 'actorPairs'> };
 

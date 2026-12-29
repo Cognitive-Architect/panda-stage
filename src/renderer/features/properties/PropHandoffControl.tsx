@@ -6,7 +6,7 @@ import type { PropHandoff } from '../../../domain/models/propHandoff';
 import { editorialView } from '../../../domain/selectors/editorialClock';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { resolveLayerParentBindingAtTime } from '../../../domain/layer-parent-space';
-import { planAuthoredPropCatch, planPropHandoff, readHandoffTiming } from '../../../domain/services/PropHandoffService';
+import { HandoffReachError, planAuthoredPropCatch, planPropHandoff, readHandoffTiming } from '../../../domain/services/PropHandoffService';
 import { planPropMouthAction } from '../../../domain/services/PropMouthActionService';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -103,7 +103,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [mouthFlightGap, setMouthFlightGap] = useState(4);
   const [mouthPlan, setMouthPlan] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number;
     value: ReturnType<typeof planPropMouthAction> }>();
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | HandoffReachError>('');
   const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
   const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
   const choices = shot.layers.flatMap(actor => {
@@ -208,7 +208,7 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
       depthMode: settings.inherit ? 'inherit' : 'preserve',
     };
     try { setPlan({ snapshot, shotId: shot.id, layerId: layer.id, instance, start: frameTimeMs(playhead), target: targetKey(active), result: planPropHandoff(snapshot.project, shot.id, input) }); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : '无法准备交接。'); }
+    catch (cause) { setError(cause instanceof HandoffReachError ? cause : cause instanceof Error ? cause.message : '无法准备交接。'); }
   };
   const prepareCatch = () => {
     const receiver = choices.find(row => row.key === catchHand);
@@ -332,6 +332,9 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         <output>{result.result.changes.map(row => row.frame + ' 帧 ' + row.name).join(' → ')}
           {result.result.transfer && ' · 下一镜衔接已核对'}
           {result.result.split && ' · 作品序列已排入独立接续镜头'}</output>
+        <details><summary>交接节点</summary>
+          {result.result.checkpoints.map(row => <div key={row.label}>F{row.frame} · {row.label}</div>)}
+        </details>
         {onPreview && <Button variant="secondary" onClick={() => {
           if (!live()) return;
           const { project, split, transfer } = result.result;
@@ -485,7 +488,11 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           }}>采纳开壳</Button>
         </>}
       </details>}
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{typeof error === 'string' ? error : error.message}</p>}
+      {error instanceof HandoffReachError && error.shotId === shot.id && error.propId === layer.id && onPreview &&
+        <Button variant="secondary" onClick={() => {
+          if (live()) onPreview(snapshot.project, frameTimeMs(error.frame), false);
+        }}>回看原动作 · F{error.frame}</Button>}
     </fieldset>
   </details>;
 }
