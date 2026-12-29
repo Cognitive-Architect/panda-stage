@@ -157,6 +157,7 @@ function inspectionReceipt(result: FlaInspectionResponse) {
   const sounds = (ir.sounds ?? []).map(({ id, name, format }) => ({ id, name, format, kind: 'sound' }));
   const videos = (ir.videos ?? []).map(({ name, width, height, fps, duration }) => ({ id: name, name, width, height, fps, duration, kind: 'video' }));
   return { ok: true as const, sessionId, candidates: [...raster, ...sounds, ...videos],
+    originalSourceSha256: trace?.originalSourceSha256 ?? ir.source.sha256,
     details: { sourceLabel: ir.source.basename, sourceSha256: ir.source.sha256,
       document: ir.document, summary: ir.summary, ...(ir.structure ? { structure: ir.structure } : {}),
       ...(trace ? { ingestMode: trace.ingestMode } : {}),
@@ -360,6 +361,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return undefined;
     },
     sourceForJob(id: string) { return jobs.get(id)?.sourcePath; },
+    originalDigestForPreview(id: string, previewDigest: string) {
+      // Compatibility recovery can change the parser's private copy. Keep
+      // its digest on the preview and compare the handoff to the input file.
+      const result = live(id)?.result;
+      return result?.details.sourceSha256 === previewDigest ? result.originalSourceSha256 : undefined;
+    },
     isMotionSelectionJob(id: string) { return !!jobs.get(id)?.symbol?.motionSelection; },
     // Never take an authoring address from renderer input. Recheck the live
     // source and the exact interval when an inspected motion is committed.

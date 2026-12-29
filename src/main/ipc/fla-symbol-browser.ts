@@ -498,7 +498,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       const { actions, snapshot, previewId } = selection;
       const guarded = active?.expectedDigest ? active : undefined;
       if (guarded) {
-        if (snapshot.source.sha256 !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
+        if (jobs.originalDigestForPreview(id, snapshot.source.sha256) !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
         (await pinHandoff(guarded))();
       }
       if (operation.kind === 'motion-ranges') {

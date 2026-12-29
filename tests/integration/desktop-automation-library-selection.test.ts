@@ -2593,6 +2593,31 @@ it('records native actor trial success and failure and preserves the old evidenc
   } finally { await close(); }
 });
 
+it('pins the original FLA for assistant handoff while preserving the repaired preview for adoption', async () => {
+  const { dir, browser, close } = await rehearsalFixture(3);
+  try {
+    // A legacy export declares an extra 54 bytes for the ZIP directory.
+    // The existing importer fixes only this length in its private copy.
+    const file = path.join(dir, 'trial.fla');
+    const bytes = await readFile(file);
+    const normalized = createHash('sha256').update(bytes).digest('hex');
+    bytes.writeUInt32LE(bytes.readUInt32LE(bytes.length - 10) + 54, bytes.length - 10);
+    await writeFile(file, bytes);
+    const expectedDigest = createHash('sha256').update(bytes).digest('hex');
+    const search = await browser.read(dir, { kind: 'search', search: '甲' });
+    if (search?.kind !== 'page' || !search.items[0]) throw Error('Missing recovered candidate');
+    const { relativePath, libraryItemName, sourceVersion } = search.items[0];
+    const inspect = { kind: 'inspect' as const, relativePath, libraryItemName, sourceVersion };
+    await expect(browser.read(dir, { ...inspect, expectedDigest: normalized })).rejects.toThrow('来源已更新');
+    const item = await browser.read(dir, { ...inspect, expectedDigest });
+    if (item?.kind !== 'preview') throw Error('Missing recovered preview');
+    const { jobId, previewId } = item;
+    expect(await browser.read(dir, { kind: 'prepare', jobId, previewId, mode: 'snapshot' }))
+      .toMatchObject({ kind: 'ready', prepared: { source: { sha256: normalized } } });
+    expect(await readFile(file)).toEqual(bytes);
+  } finally { await close(); }
+}, 15_000);
+
 it('withholds an exact handoff rehearsal when its grant is revoked during native frame rendering', async () => {
   const { dir, jobs, shelf, pause, pending, resume, close } = await rehearsalFixture(3);
   const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf, shrink: bytes => Buffer.from(bytes).toString('base64') });
