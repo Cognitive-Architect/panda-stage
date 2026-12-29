@@ -15,7 +15,7 @@ import { Button } from '../../ui';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
 import { MuseCausalTrace } from './MuseCausalTrace';
 import { MuseMiddleChoices } from './MuseMiddleChoices';
-import { MuseRoleChoices } from './MuseRoleChoices';
+import { MuseRoleChoices, RoleKnowledge } from './MuseRoleChoices';
 import { MusePropGroupControl } from './MusePropGroupControl';
 import { GenesisScriptContext } from './GenesisScriptContext';
 import { musePropLatest, musePropVersions, previewMusePropVersion } from '../../../domain/scene/musePropVersions';
@@ -367,7 +367,7 @@ function Review({ snapshot, source, disabled }: {
           {receipt.request.merge && <details><summary>并角 · {receipt.request.merge.explanation}</summary>
             {receipt.request.merge.scenes.map(scene => <p key={scene.occurrenceId}>{occurrenceName(scene.occurrenceId)} ·
               {scene.motivation} · {scene.relationship} · {scene.dialogueIds.length} 句
-              {scene.knowledge.map((item,i) => <span key={i}> · {item.atMs}ms · {item.opportunity}</span>)}</p>)}
+              <RoleKnowledge scene={scene} receipt={receipt} /></p>)}
           </details>}
           {receipt.middle && <details><summary>中场处理 · {shot?.name}</summary>
             <p>{receipt.request.middle?.reason} · {receipt.request.middle?.emotion}</p>

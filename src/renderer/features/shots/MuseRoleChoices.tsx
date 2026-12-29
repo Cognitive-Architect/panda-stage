@@ -13,6 +13,14 @@ import { STORY_STATES } from './museStoryLabels';
 type Scene = MuseRoleChoice['scenes'][number];
 type Trial = ReturnType<typeof planMuseCausalShorten>;
 
+export function RoleKnowledge({ scene, receipt }: { scene: Scene; receipt: Trial['receipt'] }) {
+  return scene.knowledge.map((item, i) => {
+    const basis = receipt.merge?.priorBindings.find(row => row.request.operationId === item.confirmationId);
+    return <span key={i}> · {item.atMs}ms · {STORY_STATES[item.state]}
+      {basis && <> · {basis.request.binding.reason}</>} · {item.opportunity}</span>;
+  });
+}
+
 export function MuseRoleChoices({ project, source, request, current, unknown, adopt }: {
   project: Project; source: GenesisScriptSource; request: MuseCausalReview; unknown: boolean;
   current: () => boolean; adopt: (receipt: Trial['receipt']) => void;
@@ -79,12 +87,12 @@ export function MuseRoleChoices({ project, source, request, current, unknown, ad
             {line.text} · {line.audioClipId || line.voiceSplice ? '复听原配音' : '配音待核'}</label>)}
           {!!scene.heldLayerIds.length && <p>{speakers.length ? '原演员持有' : '随动作接手'} · {scene.heldLayerIds.map(layerId =>
             shot.layers.find(row => row.id === layerId)?.name).join('、')}</p>}
-          {!!cues.length && <label>知情依据<select value={change?.clueKey ?? ''} onChange={event => {
-            const row = cues.find(cue => cue.request.binding.clueKey === event.target.value);
-            update(scene, { knowledge: row ? [{ clueKey: row.request.binding.clueKey, atMs: row.atMs,
+          {!!cues.length && <label>知情依据<select value={change?.confirmationId ?? ''} onChange={event => {
+            const row = cues.find(cue => cue.request.operationId === event.target.value);
+            update(scene, { knowledge: row ? [{ clueKey: row.request.binding.clueKey, confirmationId: row.request.operationId, atMs: row.atMs,
               opportunity: '', state: 'opportunity' }] : [] });
           }}><option value="">保留原有知情</option>
-            {cues.map(row => <option key={row.request.operationId} value={row.request.binding.clueKey}>{row.request.binding.reason}</option>)}
+            {cues.map(row => <option key={row.request.operationId} value={row.request.operationId}>{row.request.binding.reason}</option>)}
           </select></label>}
           {change && <>
             <label>状态<select value={change.state} onChange={event => update(scene, {
@@ -109,7 +117,7 @@ export function MuseRoleChoices({ project, source, request, current, unknown, ad
       return <details key={receipt.request.operationId}><summary>{project.characters.find(row => row.id === plan.characterId)?.name} · {plan.explanation}</summary>
         {plan.scenes.map(row => <p key={row.occurrenceId}>{spans.find(span => span.occurrence?.id === row.occurrenceId)?.shot.name} ·
           {row.motivation} · {row.relationship} · {row.dialogueIds.length} 句 · {row.speakerLayerId ? '仅接话' : '接演动作'}
-          {row.knowledge.map((item, i) => <span key={i}> · {STORY_STATES[item.state]} · {item.opportunity}</span>)}</p>)}
+          <RoleKnowledge scene={row} receipt={receipt} /></p>)}
         <Button variant="secondary" disabled={!viewer} onClick={() => play(draft)}>原速试演</Button>
         <Button disabled={unknown} onClick={() => adopt(receipt)}>采用并角</Button>
         <Button variant="secondary" onClick={() => setPlans(plans.filter(item => item.receipt !== receipt))}>移出对照</Button>

@@ -146,7 +146,8 @@ const roleChoice = z.strictObject({
     takeId: z.uuid(), originalTakeId: z.uuid(), speakerLayerId: z.uuid().optional(),
     motivation: note, relationship: note, dialogueIds: z.array(z.uuid()).max(256).refine(unique),
     heldLayerIds: z.array(z.uuid()).max(128).refine(unique),
-    knowledge: z.array(z.strictObject({ clueKey: key, state: StoryKnowledgeStateSchema, atMs: beat, opportunity: note })).max(16),
+    knowledge: z.array(z.strictObject({ clueKey: key, confirmationId: z.uuid().optional(),
+      state: StoryKnowledgeStateSchema, atMs: beat, opportunity: note })).max(16),
   })).min(1).max(64).refine(rows => unique(rows.map(row => row.occurrenceId))),
 });
 export type MuseRoleChoice = z.infer<typeof roleChoice>;

@@ -143,7 +143,7 @@ it('plays, saves, undoes and restores the middle occurrence with its clues and w
 });
 
 it.each([false, true])('assigns speech, performance, possession and knowledge only to the chosen appearance (handoff %s)', async timed => {
-  const { project: base, review, sequenceId, occurrences, sourceId } = museWatchFixture({ acting: true, handoff: timed });
+  const { project: base, review, sequenceId, occurrences, sourceId, requests } = museWatchFixture({ acting: true, handoff: timed });
   const characterId = crypto.randomUUID(), voice = crypto.randomUUID();
   const project = ProjectSchema.parse({ ...base,
     characters: [...base.characters, { ...base.characters[0]!, id: characterId, name: '店员', defaultVoiceProfileId: voice }],
@@ -159,13 +159,15 @@ it.each([false, true])('assigns speech, performance, possession and knowledge on
   const scene = { occurrenceId: occurrences[1]!.id, actorId: IDS.character, layerId: actor.id,
     takeId: crypto.randomUUID(), originalTakeId: crypto.randomUUID(), motivation: '还表', relationship: '代人保管',
     dialogueIds: [shot.dialogues[0]!.id], heldLayerIds: [prop.id],
-    knowledge: [{ clueKey: 'watch', state: 'suspects' as const, atMs: 1300, opportunity: '见到划痕' }] };
+    knowledge: [{ clueKey: 'watch', state: 'suspects' as const, atMs: 1300, opportunity: '见到划痕',
+      ...(timed && { confirmationId: requests[1]!.operationId }) }] };
   const request = { sourceId, operationId: crypto.randomUUID(), review: { ...review, operation: 'merge-role' as const },
     merge: { characterId, explanation: '店员替掌柜还表', scenes: [scene] } };
   const fail = (change: Partial<typeof scene>) => () => planMuseCausalShorten(project, {
     ...request, merge: { ...request.merge, scenes: [{ ...scene, ...change }] } });
   expect(fail({ heldLayerIds: [] })).toThrow(/持有/);
   expect(fail({ knowledge: [{ ...scene.knowledge[0]!, atMs: 1100 }] })).toThrow(/接触/);
+  expect(fail({ knowledge: [{ ...scene.knowledge[0]!, confirmationId: requests[0]!.operationId }] })).toThrow(/接触/);
   expect(fail({ dialogueIds: [] })).toThrow(/说话人/);
   const plan = planMuseCausalShorten(project, request);
   expect(project).toEqual(original);
@@ -181,6 +183,7 @@ it.each([false, true])('assigns speech, performance, possession and knowledge on
   expect(spans[1]!.shot.layers[2]!.source).toMatchObject({ characterId });
   expect(readShotTake(saved.shots[1]!, saved.shotTakes![0]!.takes[0]!.overrides)).toEqual(shot);
   const owner = saved.genesisScriptSources![0]!;
+  expect(owner.causalCuts![0]!.request.merge!.scenes[0]!.knowledge).toEqual(scene.knowledge);
   const trace = previewMuseCausalReview(saved, owner, request.review).trace;
   expect(trace.knowledge).toContainEqual(expect.objectContaining({ actor: '店员', state: 'suspects', atMs: 1300, basis: 'role' }));
   expect(owner.adaptation).toEqual(original.genesisScriptSources![0]!.adaptation);

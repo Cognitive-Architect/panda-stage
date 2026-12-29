@@ -103,6 +103,7 @@ export function editMuseRoles(project: Project, request: MuseCausalShorten) {
         if (item.atMs < span.startMs || item.atMs >= span.endMs ||
             !protection.actions.some(action => action.clueKeys.includes(item.clueKey)) ||
             !evidence.rows.some(row => row.occurrenceId === occurrence.id && row.clueKey === item.clueKey &&
+              (!item.confirmationId || row.confirmationId === item.confirmationId) &&
               row.status === 'located' && row.atMs <= item.atMs))
           throw Error('秘密或误解缺少此前接触该线索的依据。');
       }
