@@ -212,7 +212,7 @@ export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDis
             query.endFrameIndex = measuredEnd;
             rows.push({ query, motion });
             const final = motion.samples.at(-1)!;
-            const lastMoveFrom = motion.samples.findLast(sample =>
+            const lastMoveFrom = motion.samples.slice().reverse().find(sample =>
               Math.hypot(sample.x - final.x, sample.y - final.y) > 1e-6)?.frameIndex;
             covered.set(address, { end: measuredEnd, lastMoveFrom });
           }

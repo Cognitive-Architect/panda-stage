@@ -543,22 +543,23 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         expect(choices.items.map(row => row.subject.sourceLayerName)).toEqual(['向右', '向左', '再出场', '再出场']);
         const clip = { startFrameIndex: 1, endFrameIndex: 6, subject: choices.items[0]!.subject };
         const inspectMotion = jobs.symbolFrames.bind(jobs);
-        const began = Promise.withResolvers<void>();
-        const release = Promise.withResolvers<void>();
+        let enter!: () => void, release!: () => void;
+        const began = new Promise<void>(resolve => { enter = resolve; });
+        const gate = new Promise<void>(resolve => { release = resolve; });
         const pending = vi.spyOn(jobs, 'symbolFrames').mockImplementationOnce(async (...args) => {
-          began.resolve();
-          await release.promise;
+          enter();
+          await gate;
           return inspectMotion(...args);
         });
         const started = vi.spyOn(jobs, 'startSequence');
         try {
           const play = browser.read(dir, { kind: 'rehearse', ...ref, clip });
-          await began.promise;
+          await began;
           await browser.read(dir, { kind: 'rehearsal-stop', ...ref });
-          release.resolve();
+          release();
           expect(await play.catch(() => 'error')).toBeNull();
           expect(started).not.toHaveBeenCalled();
-        } finally { release.resolve(); pending.mockRestore(); started.mockRestore(); }
+        } finally { release(); pending.mockRestore(); started.mockRestore(); }
         const adopt = async (subject: typeof clip.subject) => {
           const adopted = await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: { ...clip, subject } });
           if (adopted.kind !== 'ready' || adopted.prepared.mode !== 'sequence') throw Error('Missing sequence');
