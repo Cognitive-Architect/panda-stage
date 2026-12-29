@@ -183,7 +183,8 @@ export class EncodedExportCheckpoint {
     await unlink(pending).catch(() => {});
   }
 
-  async retain(source: string, signal: AbortSignal, independent = false, writeLimit = this.byteLimit): Promise<boolean> {
+  async retain(source: string, signal: AbortSignal, independent = false, writeLimit = this.byteLimit,
+    approved?: Promise<boolean>): Promise<boolean> {
     this.checkedDigest = undefined;
     const video = path.join(this.directory, 'silent.track');
     const marker = path.join(this.directory, 'silent.json');
@@ -211,6 +212,10 @@ export class EncodedExportCheckpoint {
       // For an independent delivery bind the receipt to the probed source.
       // A damaged cache copy will fail the digest on restore, never certify itself.
       const digest = await digestFile(independent ? source : temporary, signal);
+      // Copy and hash can overlap the final probe. Never replace the previous
+      // verified entry with an unchecked or rejected movie.
+      if (approved && !await approved) return false;
+      signal.throwIfAborted();
       const fd = await open(pendingMarker, 'wx', 0o600);
       ownsMarker = true;
       try {

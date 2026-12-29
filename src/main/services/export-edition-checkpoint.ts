@@ -80,8 +80,8 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
     async retainSoundtrack(file: string, signal: AbortSignal) {
       return writable && await soundtrackEntry.retain(file, signal, true, writeLimit);
     },
-    async retain(file: string, signal: AbortSignal) {
-      if (writable) await entry.retain(file, signal, true, writeLimit);
+    async retain(file: string, signal: AbortSignal, approved?: Promise<boolean>) {
+      if (writable) await entry.retain(file, signal, true, writeLimit, approved);
     },
   };
 }

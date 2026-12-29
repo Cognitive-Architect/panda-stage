@@ -23,7 +23,7 @@ const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
-it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded picture after a mix-only change in a formal %s', async kind => {
+it.each(['shot', 'sequence', 'voice', 'reopened'] as const)('reuses exactly the encoded picture after a mix-only change in a formal %s', async kind => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-verified-foley-picture-'));
   // This suite pins the legacy whole-track/pipe contract, including actual
   // streaming and encoder-tail timing, transition and first/last sound.
@@ -54,7 +54,7 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     const base = buildProject();
     const original = base.shots[0]!;
     const shots = [shotA, shotB].map((id, i) => ({
-      ...original, id, name: 'Cut ' + i, durationMs: 1250, timelineEvents: [],
+      ...original, id, name: 'Cut ' + i, durationMs: kind === 'reopened' ? 30_000 : 1250, timelineEvents: [],
       dialogues: i === 0 && isVoice ? [{ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
         text: '你好', startMs: 250, endMs: 500, subtitleStyleId: IDS.subtitle, audioClipId: clipId }] : [],
       layers: original.layers.filter(layer => layer.source.kind === 'asset'),
@@ -89,13 +89,13 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       cancelJob: () => false,
     };
     const createService = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
-    const sameSession = createService();
+    let sameSession = createService();
     const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence, mutedRoles?: FrozenExportInput['candidate']['mutedRoles']) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
-      const service = kind === 'shot' && !vertical ? sameSession : createService();
+      const service = (kind === 'shot' || kind === 'reopened') && !vertical ? sameSession : createService();
       const result = await service.startFormalExport({ media, candidate: {
         project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false,
         preparationTiming: { submittedAt: new Date().toISOString(), preflightMs: 5, freezeMs: 7 }, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
@@ -181,6 +181,22 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     expect(coldStats.intervals.encoderTailMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.publishedMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.elapsedMs).toBeGreaterThanOrEqual(coldStats.publishedMs!);
+    if (kind === 'reopened') {
+      sameSession = createService();
+      const probes = vi.spyOn(adapter, 'probeVideo');
+      const restored = await deliver('reopened-original', project, impact1);
+      expect(restored.result.exportStats?.route).toBe('edition');
+      expect(probes.mock.calls.map(args => args[2])).toEqual([undefined]);
+      probes.mockClear();
+      const changed = await deliver('reopened-new-sound', project, impact2);
+      expect(changed.result.exportStats).toMatchObject({
+        route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 720,
+      });
+      expect(probes.mock.calls.map(args => args[2])).toEqual([720, 720]);
+      expect(await checkTrack(changed.outputPath, 'v:0')).toEqual(await checkTrack(first.outputPath, 'v:0'));
+      expect(await checkTrack(changed.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
+      return;
+    }
     if (isVoice) {
       const dubbed = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
         audioClips: shot.audioClips.map(clip => ({ ...clip, assetId: alternateSoundId })),
@@ -214,6 +230,7 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     expect(mix).toHaveBeenCalledTimes(1);
     expect(mix.mock.invocationCallOrder[0]).toBeLessThan(checks.mock.invocationCallOrder[0]!);
     mix.mockRestore();
+    expect(replacement.result.exportStats!.intervals.probeAndRetainEditionMs).toBeGreaterThanOrEqual(0);
     const total = kind === 'shot' ? 30 : 60;
     // New sessions still decode the source. A fresh mux can reuse this
     // count only after the actual timed video packets match the source.

@@ -207,10 +207,12 @@ describe('FFmpegAdapter', () => {
   it('compares copied H.264 packets including timing and decoding parameters before reusing a count', async () => {
     const source = 'packet|0|-2000|1000|251992|K__|CRC32:6be04667\n' +
       'packet|1000|-1000|1000|51292|___|CRC32:a08fb1ee\nstream|h264|avc1|1/24000|CRC32:c59384f7\n';
-    const match = async (output: string, frames = 2, input = source) => {
-      const runner = new FakeRunner([input, output].map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
+    const match = async (output: string, frames = 2, input: string | string[] = source) => {
+      const results = typeof input === 'string' ? [input, output] : [output];
+      const runner = new FakeRunner(results.map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
       const adapter = new FFmpegAdapter({ runner });
-      return adapter.matchesMp4Picture('silent.mp4', 'with-audio.mp4', frames, new AbortController().signal);
+      const silent = typeof input === 'string' ? 'silent.mp4' : input;
+      return adapter.matchesMp4Picture(silent, 'with-audio.mp4', frames, new AbortController().signal);
     };
     expect(await match(source)).toBe(true);
     expect(await match(source.replace('6be04667', '8be04667'))).toBe(false);
@@ -219,6 +221,11 @@ describe('FFmpegAdapter', () => {
     expect(await match(source, 3)).toBe(false);
     const incomplete = source.replace('CRC32:a08fb1ee', 'N/A');
     expect(await match(incomplete, 2, incomplete)).toBe(false);
+    const saved = source.trim().split('\n');
+    expect(await match(source, 2, saved)).toBe(true);
+    expect(await match(source, 2, saved.slice(1))).toBe(false);
+    expect(await match(source.replace('6be04667', '8be04667'), 2, saved)).toBe(false);
+    expect(await match(source.replace('1/24000', '1/12288'), 2, saved)).toBe(false);
   });
 
   it.each(['success', 'retry', 'partial-final', 'abort', 'occupied'] as const)('joins contiguous MP4 groups in order and drains work on %s', async scenario => {

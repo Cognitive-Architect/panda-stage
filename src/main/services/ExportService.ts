@@ -194,7 +194,8 @@ export interface FullProbeMediaAdapter {
     purpose?: 'mix',
   ): Promise<AudioProbeResult>;
   attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
-  matchesMp4Picture?(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean>;
+  matchesMp4Picture?: FFmpegAdapter['matchesMp4Picture'];
+  mp4PictureTable?: FFmpegAdapter['mp4PictureTable'];
   renderFormalMp4Soundtrack?: FFmpegAdapter['renderFormalMp4Soundtrack'];
   muxAudioMix?(
     request: MuxAudioMixRequest,
@@ -376,7 +377,7 @@ async function deliveryIdentity(file: string) {
 }
 
 type PublishedMp4 = { frames: number; edition?: string; picture?: string; shortKey?: string;
-  verified?: { tool: string; probe: VideoProbeResult } };
+  verified?: { tool: string; probe: VideoProbeResult; packets?: string[] } };
 
 // Existing formal export and idle owners lend the same renderer only at
 // drained frame boundaries. Distinguish actual observation work so background
@@ -2243,13 +2244,21 @@ export class ExportService {
           if (raw.format) raw.format.filename = path.resolve(file);
           return saved;
         }
+        // After a cold edition restore the silent file has a different
+        // digest. Require every compressed packet, clock and decoder field
+        // to agree with the movie actually decoded and published here.
+        if (digest && file === silentVideoPath && known?.verified?.packets && known.frames === record.totalFrames &&
+            await probeIdentity() === known.verified.tool && await adapter.matchesMp4Picture?.(
+              known.verified.packets, file, known.frames, signal)) {
+          return adapter.probeVideo(file, signal, known.frames);
+        }
         return digest && known && (known.picture === digest || known.edition === digest)
           ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal, undefined, false, onCleanDecode);
       };
       let checkedSilentPicture: string | undefined;
       let closedStarts: number[] | undefined;
       let inspectedSegments: DecodedMp4Segments | undefined;
-      let inspectedEdition: { tool: string; file: string } | undefined;
+      let inspectedEdition: { tool: string; file: string; packets?: string[] } | undefined;
       const probeIdentity = () => adapter.getProbeIdentity?.().catch(() => undefined);
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
         const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
@@ -2262,14 +2271,24 @@ export class ExportService {
           !idle && record.drawing?.mode !== 'quiet' && !this.foregroundRequest && !this.foregroundOwnsRenderer &&
           !this.foregroundWork?.() && availableParallelism() >= 6);
         let decodedFrames: number | undefined;
-        const result = revision?.probe ?? (copied || revision?.decoded
-          ? await adapter.probeVideo(file, signal, record.totalFrames)
-          : await probeMp4(file, digest, frames => { decodedFrames = frames; }));
+        const full = () => probeMp4(file, digest, frames => { decodedFrames = frames; });
+        let packets: string[] | undefined;
+        let result: VideoProbeResult;
+        if (uncached && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
+          const [checked, table] = await Promise.allSettled([
+            full(), adapter.mp4PictureTable(file, record.totalFrames, signal),
+          ]);
+          signal.throwIfAborted();
+          if (checked.status === 'rejected') throw checked.reason;
+          result = checked.value;
+          if (table.status === 'fulfilled') packets = table.value;
+        } else result = revision?.probe ?? (copied || revision?.decoded
+          ? await adapter.probeVideo(file, signal, record.totalFrames) : await full());
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         inspectedSegments = revision?.candidate;
         inspectedEdition = (revision?.probe || decodedFrames === record.totalFrames) && before?.[0] && before[1]
-          ? { tool: before[0], file: before[1] } : undefined;
+          ? { tool: before[0], file: before[1], packets } : undefined;
         return result;
       });
       const fallbacks: string[] = [];
@@ -3078,6 +3097,21 @@ export class ExportService {
         }
       }
       const deliveryPath = finalOutputStagingPath;
+      let retainedDuringProbe = false;
+      const verifyRemix = async () => {
+        const slot = checkedSilentPicture && currentEdition();
+        const check = probeDelivery(deliveryPath);
+        if (!slot) return check;
+        const start = performance.now();
+        const [verified] = await Promise.allSettled([
+          check, slot.retain(deliveryPath, signal, check.then(() => true, () => false)),
+        ]);
+        if (verified.status === 'rejected') throw verified.reason;
+        mark('retainEditionWaitMs');
+        retainedDuringProbe = true;
+        intervals.probeAndRetainEditionMs = Math.round(performance.now() - start);
+        return verified.value;
+      };
       if (audioMixPlan && !restoredEdition) {
         record.phase = 'muxing';
         this.emit(record);
@@ -3108,7 +3142,7 @@ export class ExportService {
             this.throwIfCancelled(active);
             await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrack, deliveryPath, signal));
             try {
-              restoredProbe = await probeDelivery(deliveryPath);
+              restoredProbe = await verifyRemix();
             } catch {
               this.throwIfCancelled(active);
               await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
@@ -3135,12 +3169,12 @@ export class ExportService {
         if (!sameWebmFrames(verifiedWebmPicture.frames, afterMux.frames)) throw Error('透明 WebM 混音封装后画面或透明序列不一致，未发布。');
       }
       this.throwIfCancelled(active);
-      if (!restoredEdition && currentEdition()) {
+      if (!restoredEdition && !retainedDuringProbe && currentEdition()) {
         await edition?.retain(finalOutputStagingPath, signal);
         mark('retainEditionMs');
       }
       const decoded = inspectedEdition && edition?.verifiedDigest && await probeIdentity() === inspectedEdition.tool
-        ? { tool: inspectedEdition.tool, probe: structuredClone(probe) } : undefined;
+        ? { tool: inspectedEdition.tool, probe: structuredClone(probe), packets: inspectedEdition.packets } : undefined;
       if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
         await encodedToRetain?.retain(silentVideoPath, signal, true, cachePlan?.trackWriteBytes);
       }

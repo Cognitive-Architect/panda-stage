@@ -960,14 +960,17 @@ export class FFmpegAdapter {
     }> = [];
     const audioProbes = new Map<string, AudioProbeResult>();
     // A frozen mix can repeat a WAV many times. Probe each private file once
-    // in bounded groups. Non-WAV inputs keep their normal serial preflight.
+    // in bounded groups of 44-byte headers. Unknown formats keep the normal
+    // serial probe rather than fanning out a batch of ffprobe processes.
     if (timing?.parallel && !this.customRunner) {
       const waves = [...new Set(request.audioMixPlan.clips.map(clip => path.resolve(clip.sourcePath)))]
         .filter(file => path.extname(file).toLowerCase() === '.wav');
       while (waves.length) {
         signal?.throwIfAborted();
-        const checked = await Promise.allSettled(waves.splice(0, 4).map(async file => {
-          audioProbes.set(file, await this.probeAudioFile(file, signal, 'mix'));
+        const checked = await Promise.allSettled(waves.splice(0, 16).map(async file => {
+          await this.assertReadableInput(file, 'audio');
+          const wave = await this.readPcmMixSource(file).catch(() => undefined);
+          if (wave) audioProbes.set(file, wave);
         }));
         for (const item of checked) if (item.status === 'rejected') throw item.reason;
       }
@@ -1418,7 +1421,7 @@ export class FFmpegAdapter {
 
   /** Compressed samples, their clocks and decoder configuration. A truncated
    * response or unfamiliar stream cannot qualify for a shortened check. */
-  private async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
+  async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
     signal.throwIfAborted();
     const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
       '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
@@ -1435,10 +1438,10 @@ export class FFmpegAdapter {
     return rows;
   }
 
-  async matchesMp4Picture(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
+  async matchesMp4Picture(source: string | string[], delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
     try {
       const [original, copy] = await Promise.allSettled([
-        this.mp4PictureTable(source, frames, signal),
+        typeof source === 'string' ? this.mp4PictureTable(source, frames, signal) : this.validPictureRows(source, frames),
         this.mp4PictureTable(delivery, frames, signal),
       ]);
       signal.throwIfAborted();
