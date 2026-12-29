@@ -6,6 +6,7 @@ import type { FlaImportService } from '../services/FlaImportService';
 import { createFlaFrameCache } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import { HashService } from '../services/HashService';
+import { findCoveringSpan } from '../services/fla-timeline-frame-span-resolver';
 import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
 import type { FlaStaticSnapshotRasterizer } from '../services/fla-static-snapshot-render-session';
 import {
@@ -133,7 +134,16 @@ export function createArsenalMotion(painter: Painter, loadMedia?: FlaImportServi
               splitSelectedSourceVersion(final.selectedVersion).digest !== expectedDigest || !authorized()) return null;
         }
         const fps = source.sourceFrameRate;
+        const timeline = target.kind === 'graphic-symbol'
+          ? source.graphicSymbols.find(row => row.sourceLibraryItemName === target.sourceLibraryItemName)
+          : source.sceneTimelines.find(row => row.index === target.sourceTimelineIndex);
+        const spans = timeline?.frameSpanIndex?.layers.filter(layer => layer.visible)
+          .map(layer => findCoveringSpan(layer.spans, frameIndex)).filter(span => span !== null);
+        // A direct held span can still contain a nested animation. The player
+        // labels a hold only if successive source poses also actually match.
+        const held = spans?.length && spans.every(span => span.index < frameIndex && span.tweenType === 'none');
         return remember(key, { kind: 'motion', frameIndex, frameCount: target.frameCount,
+          sourceRect: result.composition.framing.viewBox, ...(held && { heldSpan: true as const }),
           ...(fps && Number.isFinite(fps) && fps > 0 && { fps }),
           originalSize: { width: result.width, height: result.height }, pngBase64: Buffer.from(image.pngBytes).toString('base64') });
       } finally { signal.removeEventListener('abort', cancel); }

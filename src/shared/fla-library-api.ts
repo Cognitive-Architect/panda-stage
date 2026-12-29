@@ -579,6 +579,8 @@ export const LibraryVisualExecutionSchema = z.strictObject({
 export const LibraryVisualLimitationSchema = z.enum(['IMAGE_MODEL_FAILED', 'TEXT_MODEL_FAILED', 'TEXT_MODEL_UNAVAILABLE',
   'LOW_DISK_VISUAL_PAUSED', 'VISUAL_WORKLOAD_PAUSED']);
 const MotionSample = z.strictObject({ kind: z.literal('motion'), frameIndex: z.int().nonnegative(), frameCount: z.int().positive(),
+  sourceRect: z.strictObject({ x: z.number(), y: z.number(), ...extent }).optional(),
+  heldSpan: z.literal(true).optional(),
   fps: z.number().positive().optional(), originalSize: OriginalSize.optional(), pngBase64: z.base64() });
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,

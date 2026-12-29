@@ -10,6 +10,7 @@ import { comparisonIdentity, handoffCandidates, handoffObservation, handoffPurpo
 import { trialCandidateIdentity } from './arsenalDrag';
 import { useArsenalMotion, type GuardedMotionItem } from './useArsenalMotion';
 import { ArsenalFrameCompare } from './ArsenalFrameCompare';
+import { ArsenalAudition } from './ArsenalAudition';
 import { ArsenalSource } from './ArsenalSource';
 import { ArsenalAccess, type Scope } from './ArsenalAccess';
 import { ArsenalVariants } from './ArsenalVariants';
@@ -469,7 +470,7 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
       </div>)}
       </>}
       {!!motionPairs.length && !handoffBusy && <ArsenalFrameCompare key={JSON.stringify(motionPairs)}
-        pairs={motionPairs} motion={motion} disabled={locked || busy} pauseGroundPicking={comparison.pauseGroundPicking} onLocate={onGap} />}
+        pairs={motionPairs} invoke={invoke} motion={motion} disabled={locked || busy} pauseGroundPicking={comparison.pauseGroundPicking} onLocate={onGap} />}
       {(!handoffBusy || handoffPresenting) && <div className="arsenal-shelf-list" data-compare={true} hidden={handoffBusy}>
         {cards.map((card, index) => <ShelfItem key={card.id} card={card} invoke={handoffInvoke} readOnly
           observation={handoffObservation(card, handoffPurpose)} comparison={comparison} peer={cards[index % 2 ? index - 1 : index + 1]}
@@ -583,6 +584,9 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     {batch && !!selection.length && <ArsenalBatch project={project} invoke={invoke} cards={selection} actors={actors} disabled={busy || locked}
       onApply={edits => void applyBatch(edits)} onClose={() => setBatch(false)} />}
     {error && <span role="alert">{error}</span>}
+    {pair && !offline && matches.length >= 2 && <ShelfAudition cards={matches} invoke={invoke} disabled={busy || locked}
+      start={() => { motion.stop(); comparison.pauseGroundPicking(); }}
+      locate={(card, frame) => onPick({ ...card, frameIndex: frame }, () => reconnect(card))} />}
     <div className="arsenal-shelf-list" data-compare={pair}>
       {matches.map((card, index) => <ShelfItem key={card.id} draggable={draggable && !offline && !detached(card)} card={card} invoke={invoke}
         comparison={pair ? comparison : undefined} peer={pair ? matches[index % 2 ? index - 1 : index + 1] : undefined}
@@ -603,6 +607,26 @@ export function ArsenalShelf({ project, invoke, onPick, isSelected, locked, quer
     </div>
     {!busy && !matches.length && !error && <span>没有匹配的候选</span>}
     {!pair && next !== null && <Button disabled={busy} variant="secondary" onClick={() => void read(next)}>更多候选</Button>}
+  </div>;
+}
+
+function ShelfAudition({ cards, invoke, disabled, start, locate }: {
+  cards: ArsenalCard[]; invoke: Invoke; disabled: boolean; start(): void; locate(card: ArsenalCard, frame: number): void;
+}) {
+  const [choice, setChoice] = useState(0);
+  const pairs = cards.flatMap((a, i) => {
+    const b = cards[i + 1];
+    if (i % 2 || !b || [a, b].some(detached) || a.frameCount + b.frameCount <= 2) return [];
+    return [[a, b] as [ArsenalCard, ArsenalCard]];
+  });
+  const selected = pairs[choice] ?? pairs[0];
+  if (!selected) return null;
+  return <div className="arsenal-audition-tools">
+    {pairs.length > 1 && <select aria-label="试镜候选对" value={pairs[choice] ? choice : 0} onChange={e => setChoice(Number(e.target.value))}>
+      {pairs.map(([a, b], i) => <option key={a.id} value={i}>{a.candidate.libraryItemName} ↔ {b.candidate.libraryItemName}</option>)}
+    </select>}
+    <ArsenalAudition key={selected.map(comparisonIdentity).join('/')} cards={selected} invoke={invoke} disabled={disabled}
+      onStart={start} onLocate={(card, frame) => locate(selected.find(s => s.id === card.id)!, frame)} />
   </div>;
 }
 
