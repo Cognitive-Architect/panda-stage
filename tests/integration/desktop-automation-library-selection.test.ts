@@ -325,7 +325,9 @@ it('previews the second of two identically named scenes, follows the first visib
 });
 
 it('finds the named hand moving after F23 and returning to its start without stitching in a different hand', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'arsenal-returning-hand-'));
+  // Library search resolves its root before calling the permission probe.
+  // Windows TEMP may spell the same directory with different casing or a short name.
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'arsenal-returning-hand-')));
   const archive = await JSZip.loadAsync(await twoActors());
   const document = await archive.file('DOMDocument.xml')!.async('string');
   const key = (frame: number, duration: number, name: string, x: number) =>
