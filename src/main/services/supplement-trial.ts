@@ -28,7 +28,15 @@ async function preparePiece(request: GenesisVisualPlanRequest, piece: Supplement
   const directory = supplementDirectory(userData, request);
   const restored = input.kind === 'candidate' ? await readSupplement(directory, input.id) : undefined;
   if (restored) {
-    const old = restored.candidate.brief.target;
+    const prior = restored.candidate.brief;
+    const old = prior.target;
+    for (const ref of [...prior.references, ...(old.kind === 'part' ? [old] : [])]) {
+      const image = request.project.assets.find((row): row is ImageAsset =>
+        row.kind === 'image' && row.id === ref.assetId && row.sha256 === ref.sha256);
+      if (!image || readImageSourceEvidence(request.project,image.id,'project-use').status !== 'allowed')
+        throw new Error('原稿或参考图的版本、工程使用许可已变化，请先核对来历。');
+      assertRecolorSource(request.project,image);
+    }
     if (old.kind !== 'part' || old.characterId !== target.characterId || old.partId !== target.partId ||
         old.layerId !== target.layerId || restored.candidate.brief.shotId !== brief.shotId)
       throw new Error('请选择本镜头、同一出场和部件的候选。');
@@ -93,6 +101,13 @@ export async function prepareSupplementTrial(request: GenesisVisualPlanRequest, 
         let combined = source;
         for (const row of inputs) combined = pasteSupplement(combined, row.patch, row.layout, row.target.crop, protectedBoxes, row.piece);
         if (Buffer.from(combined.data.buffer).equals(Buffer.from(source.data.buffer))) throw new Error('拼装结果与原件相同。');
+        // Transparent padding alone is insufficient. Check the restored slot.
+        let edge = false, visible = false;
+        for (let i=3; i<combined.data.length && !(edge && visible); i+=4) {
+          edge ||= combined.data[i]! < 255;
+          visible ||= combined.data[i]! > 0;
+        }
+        if (!edge || !visible) throw new Error('回贴后的部件需要保留实际透明边缘和可见图像。');
         const bytes = encodeRgbaToPngBuffer(combined);
         const id = randomUUID();
         const sha256 = createHash('sha256').update(bytes).digest('hex');

@@ -114,6 +114,7 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
           <p>{offer.organization} / {offer.project} · {offer.benefit}</p>
           <p>到期 {clock(status.account.expiresAt)} · {status.account.giftOnly ? '只扣赠额' : '未确认仅扣赠额'}</p>
           <p>并发 {micros(status.account.concurrentMicros)} · 未决 {micros(status.account.pendingMicros)} {offer.currency}</p>
+          <p>1024 × 1024 · 中等质量 · PNG</p>
           <p>单张上界 {micros(offer.perImageMicros)} {offer.currency} · {offer.rateDate}</p>
         </details>
         {current && <fieldset disabled={disabled || busy}>

@@ -1,4 +1,4 @@
-import { simulateDelivery } from '../../src/main/services/supplement-receipts';
+import { simulateImages } from '../../src/main/services/supplement-images';
 import { simulationAccount, supplementBalance } from '../../src/main/services/supplement-quota';
 import type { SupplementGateway } from '../../src/main/services/SupplementOrderService';
 import { SupplementOrderCommand, type SupplementGrant, type SupplementJob } from '../../src/shared/supplement-order-api';
@@ -1440,7 +1440,7 @@ async function orderWorkspace(newProp = false, episodeId?: string) {
   if (!check.ok || !check.supplementReview) throw Error('missing review');
   const { reviewId } = check.supplementReview;
   const account = simulationAccount();
-  const sent = vi.fn<SupplementGateway['send']>(simulateDelivery);
+  const sent = vi.fn<SupplementGateway['send']>(simulateImages);
   const gateway: SupplementGateway = {account:()=>account,send:sent};
   const createService = () => new GenesisVisualService({...w.options, supplementGateway:gateway});
   const visual = createService();
@@ -1647,6 +1647,104 @@ it('never resends after restart, releases an interrupted pre-send and cannot use
   const later=await order({...run,operationId:randomUUID(),previousId:interruptedId});
   expect(later.jobs[2]).toMatchObject({state:'unknown',reason:expect.stringContaining('其他原单')});
   expect(later.jobs.filter(job=>job.state==='settled')).toHaveLength(1);
+},30000);
+
+it('posts exactly one credential-free Images edit to a memory transport, with only reviewed PNGs, and waits for a specific bill', async () => {
+  const w = await orderWorkspace();
+  const { authority,account,brief,shotId,capture,order,send,run,options }=w;
+  const target = brief.target;
+  if(target.kind!=='part') throw Error('hand expected');
+  const reviewBrief={...brief,protect:[{x:1,y:1,width:3,height:4}],
+    references:[{shotId,assetId:target.assetId,sha256:target.sha256,layerId:target.layerId,partId:target.partId,
+      frame:3,crop:{...target.crop,width:8,height:8}}]};
+  const checked=await w.visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief:reviewBrief}});
+  if(!checked.ok || !checked.supplementReview) throw Error('missing review');
+  const material=checked.supplementReview;
+  const { simulatedImages }=await import('../../src/main/services/supplement-receipts');
+  const output=simulatedImages(material,1);
+  const usage={input_tokens:11,output_tokens:120,input_tokens_details:{text_tokens:5,image_tokens:6},total_tokens:131};
+  const memory=vi.fn<(request:Request)=>Promise<Response>>(async ()=>Response.json({data:[{b64_json:output[0]}],usage},
+    {headers:{'x-request-id':'req-local-only'}}));
+  const bill=vi.fn(async()=>({requestId:'req-local-only',receiptId:'invoice-one',billedImages:1,
+    bill:{currency:'USD' as const,date:'2026-01-01',scope:'request' as const,micros:41452}}));
+  // Exercise the production contract against an in-memory fake only.
+  const offer={...authority.offer,provider:'images' as const};
+  const service=new GenesisVisualService({...options,imagesBroker:{account:()=>({...account,offers:[offer]}),
+    sendOnce:memory,lookup:bill}});
+  const reviewId=material.reviewId;
+  const approved={...authority,offer,brief:reviewBrief,reviewId};
+  expect((await send({...approved,offer:{...offer,model:'other-model'}},service)).ok).toBe(false);
+  await order(approved,service);
+  expect((await send({...run,reviewId,scenario:'ok'},service)).ok).toBe(false);
+  expect((await send({...run,reviewId,images:2},service)).ok).toBe(false);
+  expect(memory).not.toHaveBeenCalled();
+  const orderResult=await order({...run,reviewId},service);
+  const job=orderResult.jobs[0]!;
+  expect(job).toMatchObject({state:'unknown',requestId:'req-local-only',received:1,usage});
+  expect(job.bill).toBeUndefined();
+  expect(job.candidateIds).toHaveLength(1);
+  expect(memory).toHaveBeenCalledTimes(1);
+  const request=memory.mock.calls[0]![0];
+  expect(request.url).toBe('https://api.openai.com/v1/images/edits');
+  expect(request.redirect).toBe('error');
+  expect(request.credentials).toBe('omit');
+  expect([...request.headers.keys()]).toEqual(['content-type','x-client-request-id']);
+  expect(request.headers.get('X-Client-Request-Id')).toBe(job.clientId);
+  const body=await request.formData();
+  expect([...body.keys()]).toEqual(['model','prompt','size','quality','output_format','background','n','image[]','image[]','mask']);
+  expect(body.get('model')).toBe(offer.model);
+  expect(body.get('n')).toBe('1');
+  expect(body.get('prompt')).toBe(material.prompt);
+  expect(body.get('output_format')).toBe('png');
+  expect(body.get('size')).toBe('1024x1024');
+  expect(body.get('quality')).toBe('medium');
+  expect(body.get('background')).toBe('transparent');
+  for(const [i,file] of [...body.getAll('image[]'),body.get('mask')].entries()){
+    if(!file || typeof file==='string')throw Error('expected PNG');
+    expect(file.name).toBe(['target.png','reference-1.png','mask.png'][i]);
+    expect(Buffer.from(await file.arrayBuffer()).toString('base64')).toBe(i===2 ? material.mask : material.images[i]!.png);
+  }
+  const receipt={kind:'reconcile' as const,operationId:job.operationId};
+  expect((await send({...receipt,simulation:'executed'},service)).ok).toBe(false);
+  const paid=await order(receipt,service);
+  expect(paid.jobs[0]?.bill?.micros).toBe(41452);
+  expect((await order(receipt,service))).toEqual(paid);
+  expect(bill).toHaveBeenCalledTimes(1);
+  expect(memory).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(paid)).not.toContain(material.images[0]!.png);
+},30000);
+
+it('keeps a delayed Images hand as an old candidate and adapts it only by explicit choice', async () => {
+  const w=await orderWorkspace();
+  const {shotId,brief,order,authority,run,editor,sync,capture,visual,sent,controller}=w;
+  await order(authority);
+  await order({...run,scenario:'late'});
+  const previous=capture().project;
+  const moved={...previous,shots:previous.shots.map(shot=>({...shot,layers:shot.layers.map(layer=>
+    layer.id===w.body.layer.id ? {...layer,x:907} : layer)}))};
+  editor.updateProject(moved,'调整原镜');await sync();
+  const bill=await order({kind:'reconcile',operationId:run.operationId,simulation:'executed'});
+  const id=bill.jobs[0]!.candidateIds[0]!;
+  expect(capture().project).toEqual(moved);
+  const reviewed=await visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief}});
+  if(!reviewed.ok)throw Error(reviewed.message);
+  const reviewId=reviewed.supplementReview!.reviewId;
+  const fit=(adapt:boolean)=>visual.plan({...capture(),edit:{kind:'supplement-try',shotId,pieces:[{
+    reviewId,brief,feather:0,dx:0,dy:0,input:{kind:'candidate',id,adapt},useConfirmed:true,includesProp:false,
+  }]}});
+  expect(await fit(false)).toMatchObject({ok:false,message:expect.stringContaining('旧版')});
+  const trial=await fit(true);
+  if(!trial.ok)throw Error(trial.message);
+  const adopt=await controller.startVisual({...capture(),token:trial.token},sync,r=>visual.commit(r));
+  if(!adopt.ok)throw Error(adopt.message);
+  const reopened=(await w.projects.open(w.root)).project;
+  expect(reopened.supplementPlacements![0]!.sources[0]!.candidate).toMatchObject({origin:'simulation',id,operationId:run.operationId});
+  const remove=await visual.plan({...capture(),edit:{kind:'supplement-withdraw',shotId,placementId:trial.token}});
+  if(!remove.ok)throw Error(remove.message);
+  expect((await controller.startVisual({...capture(),token:remove.token},sync,r=>visual.commit(r))).ok).toBe(true);
+  expect(capture().project.shots[0]!.layers.find(row=>row.id===w.body.layer.id)?.x).toBe(907);
+  expect(await order({kind:'history'})).toEqual(bill);
+  expect(sent).toHaveBeenCalledTimes(1);
 },30000);
 
 async function settledLocalSkinTrialFixture() {

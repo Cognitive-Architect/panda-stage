@@ -3,7 +3,7 @@ import { SupplementBriefSchema } from './part-supplement-api';
 
 const Id = z.uuid().toLowerCase();
 const Units = z.int().nonnegative().max(1_000_000_000);
-const Label = z.string().regex(/^[\w.:-]{1,100}$/u);
+const Label = z.string().regex(/^(?!sk-)[\w.:-]{1,100}$/iu);
 export const SupplementLimits = z.strictObject({ requests: Units, images: Units, minor: Units });
 export type SupplementLimits = z.infer<typeof SupplementLimits>;
 

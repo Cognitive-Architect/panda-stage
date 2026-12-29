@@ -95,5 +95,6 @@ export function supplementPrompt(brief: SupplementBrief) {
   const instructions = [supplementPurpose[brief.purpose], '必守：' + brief.must, brief.free && '可发挥：' + brief.free].filter(Boolean).join('\n');
   if (/(?:[a-z]:[\\/]|\\{2}|(?:^|\s)\/\S+\/|file:|https?:|project\.json|\.pandastage|私人场记|sk-[a-z0-9_-]{12,})/iu.test(instructions))
     throw new Error('请从画稿要求中移除本机路径、外链和私人资料。');
-  return instructions;
+  // HTML multipart normalizes newlines. Show and approve that exact text.
+  return brief.target.kind === 'new' ? instructions : instructions.replace(/\r\n?|\n/gu, '\r\n');
 }

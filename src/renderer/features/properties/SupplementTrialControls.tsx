@@ -46,6 +46,7 @@ export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }
         <p>F{applied.first}–{applied.last} · 偏移 {dx}, {dy} · {applied.must}</p>
         {row.sources.length > 1 && <Button disabled={busy || disabled} variant="secondary"
           onClick={() => void withdraw(row.id, index)}>撤回这一处</Button>}
+        {candidate.operationId && <details><summary>制作原单</summary><p>{candidate.operationId}</p></details>}
         {candidate.reviewId && candidate.brief.must !== applied.must && <p>初稿要求 · {candidate.brief.must}</p>}
       </div>)}
       <Button disabled={busy || disabled} variant="secondary" onClick={() => void withdraw(row.id)}>撤回这次补件</Button>
@@ -152,11 +153,17 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     <details onToggle={event => { if (event.currentTarget.open) void browse(); }}>
       <summary>临时稿</summary>
       {!busy && !saved.length && <p>这个部位暂无候选</p>}
-      {saved.map(item => <div className="supplement-row" key={item.id}>
+      {Object.entries(originLabel).map(([key,title]) => {
+        const group = saved.filter(item => item.origin === key);
+        return group.length ? <section key={key} aria-label={title + '候选'}>
+          <strong>{title} · {group.length}</strong>
+          {group.map(item => <div className="supplement-row" key={item.id}>
         <Button disabled={busy} variant="secondary" onClick={() => void browse(item)}>{description(item)}</Button>
         {!scope.project.supplementPlacements?.some(receipt => receipt.sources.some(source => source.candidate.id === item.id)) &&
           <Button disabled={busy} variant="secondary" onClick={() => void browse(item, true)}>清理</Button>}
-      </div>)}
+          </div>)}
+        </section> : null;
+      })}
     </details>
     {confirmDialog}
     <fieldset disabled={busy || disabled}>

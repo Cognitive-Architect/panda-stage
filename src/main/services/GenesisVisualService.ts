@@ -1,3 +1,4 @@
+import { controlledImagesGateway, type ImagesBroker } from './supplement-images';
 import { SupplementOrderService, type SupplementGateway } from './SupplementOrderService';
 import { manageSupplementShelf, readSupplement, supplementDirectory } from './supplement-candidates';
 import { materializeSupplement, withdrawSupplement } from '../../domain/services/SupplementPlacement';
@@ -32,6 +33,7 @@ type Options = {
   projects: ProjectService;
   userData?: string;
   supplementGateway?: SupplementGateway;
+  imagesBroker?: ImagesBroker;
   importer: AssetImportService;
   getSnapshot(root: string): AssetImportRevisionSnapshot | null;
   getSavedProject(root: string): Project | null;
@@ -63,7 +65,8 @@ export class GenesisVisualService {
   private readonly trialBudget;
   private readonly orders: SupplementOrderService;
   constructor(private readonly options: Options) {
-    this.orders = new SupplementOrderService(options.userData, options.supplementGateway);
+    this.orders = new SupplementOrderService(options.userData,
+      options.imagesBroker ? controlledImagesGateway(options.imagesBroker) : options.supplementGateway);
     this.trialBudget = options.userData ? createRepairBudgetStore(options.userData) : undefined;
   }
 

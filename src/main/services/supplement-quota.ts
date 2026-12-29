@@ -14,8 +14,8 @@ export function simulationAccount(): SupplementAccount {
   const identity = { organization: 'offline-org', project: 'offline-images', benefit: 'sample-gift', currency: 'USD' as const };
   const common = { ...identity, provider: 'simulation' as const, rateDate: '2026-01-01' };
   return {
-    offers: [{ ...common, tool: 'edit', model: 'sample-edit', perImageMicros: 42_500 },
-      { ...common, tool: 'generate', model: 'sample-generate', perImageMicros: 37_500 }],
+    offers: [{ ...common, tool: 'edit', model: 'gpt-image-2.6-sunburst', perImageMicros: 42_500 },
+      { ...common, tool: 'generate', model: 'gpt-image-2.6-flare', perImageMicros: 37_500 }],
     credit: { ...identity, dedicatedProject: true, allocatedMicros: 10_000_000, concurrentMicros: 0,
       expiresAt: '2099-01-01T00:00:00.000Z', giftOnly: true },
   };

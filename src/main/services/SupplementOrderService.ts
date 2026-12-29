@@ -8,11 +8,12 @@ import type { SupplementReview } from '../../shared/part-supplement-api';
 import { SupplementGrant, SupplementJob, SupplementOrders, minorUnits, type SupplementOrderCommand } from '../../shared/supplement-order-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
-import { deferDelivery, forgetDelayed, receiveSupplement, simulateDelivery,
+import { offlineImagesGateway } from './supplement-images';
+import { deferDelivery, forgetDelayed, receiveSupplement,
   simulatedReconciliation, type Delivery } from './supplement-receipts';
 import { supplementDirectory } from './supplement-candidates';
 import { reviewSupplement } from './supplement-materials';
-import { accountBalance, simulationAccount, sameEpisodeBudget, supplementBalance, type SupplementAccount } from './supplement-quota';
+import { accountBalance, sameEpisodeBudget, supplementBalance, type SupplementAccount } from './supplement-quota';
 
 const Owner = z.hash('sha256');
 const Journal = z.strictObject({
@@ -34,10 +35,6 @@ export type SupplementGateway = {
   beforeSend?(): Promise<void>;
   send(job: SupplementJob, material: SupplementReview): Promise<Delivery>;
   lookup?(job: SupplementJob): Promise<Delivery | undefined>;
-};
-const offline: SupplementGateway = {
-  account: simulationAccount,
-  send: simulateDelivery,
 };
 
 function uniqueReceipt(journal: Journal, job: SupplementJob, delivery: Delivery) {
@@ -93,7 +90,7 @@ function capacity(account: SupplementAccount, jobs: SupplementJob[], grant: Supp
 }
 
 export class SupplementOrderService {
-  constructor(private readonly userData?: string, private readonly gateway: SupplementGateway = offline) {}
+  constructor(private readonly userData?: string, private readonly gateway: SupplementGateway = offlineImagesGateway) {}
 
   private async transact<T>(run: (journal: Journal, save: () => Promise<void>) => Promise<T>) {
     if (!this.userData) return refusal('本机账本不可用，请继续本地试装。');
@@ -171,6 +168,7 @@ export class SupplementOrderService {
       }
       const grant = checkedGrant(journal, owner, action);
       if (grant.reviewId !== action.reviewId) refusal('授权范围与实际图文不符。');
+      if (grant.offer.tool !== 'edit') refusal('新画需单独的生成入口。');
       if (action.scenario && grant.offer.provider !== 'simulation') refusal('真实请求不可使用模拟选项。');
       const previous = journal.jobs.filter(row => row.owner === owner &&
         row.job.grant.offer.provider === grant.offer.provider && same(row.job.grant.brief,grant.brief));
