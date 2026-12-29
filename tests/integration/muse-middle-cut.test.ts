@@ -300,6 +300,17 @@ it('keeps floor contact through a larger rolling prop and shifts the reverse gri
   expect(() => planMusePropRevision(project, request)).toThrow(/独立动作/u);
 });
 
+it('does not reuse an old binding after deleting and recreating a same-name reverse-shot prop', async () => {
+  const { project, request } = propFixture();
+  const proposal = planMusePropRevision(project, request);
+  const reverse = project.shots[1]!;
+  reverse.layers.splice(1, 1, { ...reverse.layers[1]!, id: crypto.randomUUID() });
+  const reopened = await reopen(project);
+  const preserved = structuredClone(reopened);
+  expect(() => applyMusePropRevision(reopened, request, proposal.receipt.beforeDigest)).toThrow(/整组.*中场/u);
+  expect(reopened).toEqual(preserved);
+});
+
 it('retains both reverse shots when one replacement would disturb a timed child attachment', () => {
   const { project, request } = propFixture(true);
   const original = structuredClone(project);
