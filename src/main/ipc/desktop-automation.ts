@@ -6041,7 +6041,10 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        dispatch(target, { name: 'query', target: { kind: 'project' } }, AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+        // A real operation must wait for the editor's live project check. The
+        // short availability hint can expire while a newly opened project mounts.
+        dispatch(target, { name: 'query', target: { kind: 'project' } }, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+          if (socket.destroyed) return;
           const scope = checkedProjectRoot(result, requested, revision);
           return scope.ok ? run(scope.root) : scope;
         });
