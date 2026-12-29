@@ -147,6 +147,7 @@ export interface FlaXflGraphicSymbolDescriptor extends FlaGraphicSymbolDefinitio
   readonly frameSpanIndex: FlaTimelineFrameSpanIndex<FlaXflElementBlock>;
   readonly hasNestedSymbol: boolean;
   readonly hasPotentialDisplayElements: boolean;
+  readonly isolatedHiddenLayer?: true;
   readonly timelineXml: string;
   readonly movieClipHasScript?: boolean;
   readonly movieClipStopFrames?: readonly number[];
@@ -3689,6 +3690,17 @@ function timelineHasPotentialDisplayElements(
   );
 }
 
+/** An explicitly named definition can still be inspected if its only
+ * artwork was switched off. Never reveal guides, masks, folders or siblings. */
+function singleHiddenDrawing(xml: string, index: FlaTimelineFrameSpanIndex<FlaXflElementBlock>) {
+  const layer = index.layers[0];
+  if (index.layers.length !== 1 || !layer || layer.visible ||
+    !layer.spans.some(span => frameHasPotentialDisplayElements(span.sourceFrame))) return false;
+  const attrs = layersForTimeline(xml)[0]?.attributes;
+  return Boolean(attrs && sourceLayerIsHidden(attrs) && !attrs.parentLayerIndex &&
+    (!attrs.layerType || attrs.layerType.toLowerCase() === 'normal'));
+}
+
 function timelineDescriptors(
   xml: string,
   parentName: string,
@@ -4176,6 +4188,8 @@ function* adaptFlaXflDisplaySourceSteps(
       frameSpanIndex: shell.frameSpanIndex,
       hasNestedSymbol: countNestedSymbols(frameContext.layers.flatMap((layer) => layer.elements)),
       hasPotentialDisplayElements: timelineHasPotentialDisplayElements(shell.frameSpanIndex),
+      ...(shell.symbolType === 'graphic' && singleHiddenDrawing(shell.timelineXml, shell.frameSpanIndex)
+        ? { isolatedHiddenLayer: true as const } : {}),
       timelineXml: shell.timelineXml,
       ...(shell.movieClipHasScript ? { movieClipHasScript: true } : {}),
       ...(shell.movieClipStopFrames ? { movieClipStopFrames: shell.movieClipStopFrames } : {}),

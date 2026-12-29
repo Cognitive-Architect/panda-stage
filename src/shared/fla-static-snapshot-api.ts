@@ -67,6 +67,8 @@ export const FlaRenderTargetSchema = z
     sourceLibraryItemName: z.string().trim().min(1).max(500).optional(),
     sourceTimelineIndex: z.number().int().nonnegative().max(10_000).optional(),
     sourceSymbolName: z.string().trim().min(1).max(500).optional(),
+    // A named Graphic inspected outside its scene. Its authored layer stays hidden.
+    isolatedHiddenLayer: z.literal(true).optional(),
     // Bounded integer.
     frameCount: z.number().int().positive().max(100_000),
     // Optional; defaults to 0. Commit requires it to be set explicitly.

@@ -998,7 +998,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
             {preview && selected ? <img src={'data:image/png;base64,' + preview.pngBase64} alt={selected.libraryItemName} />
               : viewingShelf && savedStill && selected ? <img src={'data:image/png;base64,' + savedStill} alt={selected.libraryItemName} />
               : <Image size={36} aria-hidden="true" />}
-            {preview && paired && <small>{preview.target.kind === 'scene' ? '整场' : '元件'}</small>}
+            {preview?.target.isolatedHiddenLayer
+              ? <small title="仅单独查看原画，原场景保持隐藏">隐藏层原画</small>
+              : preview && paired && <small>{preview.target.kind === 'scene' ? '整场' : '元件'}</small>}
           </div>
           {preview && paired && <div className="fla-symbol-image" title={paired.relativePath}>
             {paired.frameCount ? <div className="arsenal-film fla-symbol-companion">

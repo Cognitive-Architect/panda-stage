@@ -2526,7 +2526,15 @@ function resolveTargetDisplayList(
     // a normal first-frame preview does not spend the bounded source-node
     // budget parsing the same source elements a second time.
     let frameContext: ReturnType<FlaStaticSnapshotDisplaySource['buildGraphicFrameContext']>;
-    if (selectedFrameIndex === 0) {
+    if (target.isolatedHiddenLayer && descriptor.isolatedHiddenLayer) {
+      // Rebuild just the requested root. Its definition in the symbol table
+      // and any occurrences in other roots retain their original visibility.
+      const index = descriptor.frameSpanIndex;
+      source.resetFrameBuildState();
+      frameContext = source.buildGraphicFrameContext(descriptor.timelineXml,
+        { ...index, layers: index.layers.map(layer => ({ ...layer, visible: true })) },
+        selectedFrameIndex, 'graphic:' + descriptor.sourceLibraryItemName);
+    } else if (selectedFrameIndex === 0) {
       source.resetFrameBuildState();
       frameContext = { ok: true, value: descriptor.frameContext };
     } else {
@@ -2806,6 +2814,8 @@ export function queryRenderableTargetDirectory(
   const items: FlaRenderableTargetDescriptor[] = [];
   let total = 0;
   for (const entry of directory) {
+    if (entry.descriptor.target.isolatedHiddenLayer &&
+        query.search.trim() !== entry.descriptor.target.sourceLibraryItemName) continue;
     if (search && !entry.searchText.includes(search)) continue;
     if (total >= query.offset && items.length < FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE) {
       items.push(entry.descriptor);
@@ -2860,7 +2870,7 @@ export async function buildRenderableTargetDirectory(
   }
   // Scene roots first, then nested Graphics, keeping the parser's order inside each group.
   const symbols = [...byName.values()].filter((symbol): symbol is Symbol =>
-    Boolean(symbol?.hasPotentialDisplayElements));
+    Boolean(symbol?.hasPotentialDisplayElements || (!listed && symbol?.isolatedHiddenLayer)));
   symbols.sort((a, b) =>
     Number(referencedFrames.has(b.sourceLibraryItemName)) - Number(referencedFrames.has(a.sourceLibraryItemName)) ||
     Number(b.hasNestedSymbol) - Number(a.hasNestedSymbol));
@@ -2896,7 +2906,8 @@ export async function buildRenderableTargetDirectory(
       const target: FlaRenderTarget = {
         renderTargetId: targetId('graphic-symbol\u0000' + symbol.sourceLibraryItemName + '\u0000' + symbol.userLabel +
           (frameIndex === 0 ? '' : '\u0000frame\u0000' + frameIndex)),
-        kind: 'graphic-symbol', userLabel: symbol.userLabel,
+        kind: 'graphic-symbol', userLabel: symbol.isolatedHiddenLayer ? ('隐藏层 · ' + symbol.userLabel).slice(0, 500) : symbol.userLabel,
+        ...(symbol.isolatedHiddenLayer && { isolatedHiddenLayer: true as const }),
         sourceLibraryItemName: symbol.sourceLibraryItemName, selectedFrameIndex: frameIndex,
         ...(names.size ? { suggestedFrameName: [...names][0] } : {}),
         frameCount, compatibility: ['unknown'],
