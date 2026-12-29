@@ -1159,6 +1159,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       }} />
     <CastingAuditionControls key={shot.id} shot={shot} characters={characters} revision={revision} disabled={!session || pending || !visible}
       receipt={candidates[0]?.castingOnly ? audition : undefined}
+        preview={candidateId => handle(async run => {
+          if (setId && candidates.some(row => row.id === candidateId && row.castingOnly))
+            await run({ kind: 'preview', setId, candidateId, shotId: shot.id });
+        })}
       submit={(input, requestId) => handle(async run => {
         const proposal = await run({ kind: 'casting-audition', input, expectedRevision: revision });
         setAudition({ input, requestId, revision, audition: proposal.audition as CastingAuditionReceipt['audition'], context: proposal.context as CastingAuditionReceipt['context'] });

@@ -4,6 +4,23 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { CastingAuditionControls, type CastingAuditionReceipt } from '../../src/renderer/shell/CastingAuditionControls';
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
+import { compareCastFit, rankAuditions } from '../../src/domain/scene/castingPreference';
+
+it('keeps story continuity first and uses the measured action gaps when the director changes priorities', () => {
+  const rows = [
+    { name: '破衫 赤脚', evidence: [{ status: 'missing' as const }] },
+    { name: '长衫', evidence: [{ status: 'supported' as const }] },
+    { name: '破衫 赤脚', unavailable: '源已失效' },
+  ];
+  const rank = (mode: Parameters<typeof rankAuditions>[1]) => rankAuditions(rows, mode, '破衫 赤脚', 1);
+  expect(rank('effect').map(r => r.row)).toEqual([rows[1], rows[0], rows[2]]);
+  expect(rank('appearance')[0]?.row).toBe(rows[0]);
+  expect(rank('performance')[0]?.row).toBe(rows[1]);
+  expect(rank('effort')[0]?.row).toBe(rows[0]);
+  const [a, b] = rank('appearance');
+  expect(compareCastFit({ ...a!.fit, continuityConflicts: 1 }, b!.fit, 'appearance')).toBeGreaterThan(0);
+  expect(rows[0]!.name).toBe('破衫 赤脚');
+});
 
 it('shows only the receipt bound to the submitted audition, including after a changed action, target, revision or failed retry', async () => {
   const { project, shotId, characterId, partIds } = buildBoneFixture(3);

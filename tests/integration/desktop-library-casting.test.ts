@@ -18,6 +18,47 @@ async function stage(labels: string[]) {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
+it('reorders the same cast by preference, distinguishes missing work and avoids colour-only scene directions', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-cast-preference-')));
+  const index = createDesktopLibraryDirectoryIndex(root);
+  const command = { name: 'library.cast', roots: [root], roles: [
+    { id: '演员', must: ['过客'], prefer: ['红衣', '长发'], performanceBeats: [{ phrase: '入座' }, { phrase: '抬头' }] },
+    { id: '门口', must: ['门口'] }, { id: '未找到', must: ['手杖'] },
+  ] };
+  const run = async (preference?: string, limit?: number) => {
+    const request = DesktopLibraryCommandSchema.parse({ ...command, preference, limit });
+    if (request.name !== 'library.cast') throw Error('Expected casting');
+    const response = await castDesktopLibrary(request, new AbortController().signal, index);
+    if (!response.ok) throw Error(response.message);
+    return response.data as { roles: { groups: { label: string }[] }[]; directions: { direction: string }[] };
+  };
+  try {
+    await writeFile(path.join(root, 'actor.fla'), await stage([
+      '过客 红衣 长发 入座', '过客 蓝衣 长发 入座', '过客 蓝衣 长发 抬头',
+      '过客 短衫 入座', '门口',
+    ]));
+    const balanced = await run();
+    expect(balanced.roles[0]!.groups[0]).toMatchObject({ label: '过客 蓝衣 长发', missingBeats: [],
+      review: { basis: 'name-hints', missingLook: ['红衣'], elapsedMs: null, cost: null } });
+    expect(balanced.directions).toMatchObject(['faithful', 'performance', 'explore'].map(direction => ({
+      direction, trial: 'unverified', roles: [{ id: '演员' }, { id: '门口', groupIndex: 0 }, { id: '未找到', groupIndex: null }],
+    })));
+    const look = await run('appearance');
+    expect(look.roles[0]!.groups[0]).toMatchObject({ label: '过客 红衣 长发', missingBeats: ['抬头'] });
+    expect((await run('performance')).roles[0]!.groups[0]!.label).toBe('过客 蓝衣 长发');
+    expect((await run('effort')).roles[0]!.groups[0]!.label).toBe('过客 蓝衣 长发');
+    await writeFile(path.join(root, 'second.fla'), await stage(['过客 短发 入座', '过客 短发 抬头']));
+    expect((await run('effect', 2)).roles[0]!.groups.map(g => g.label)).toEqual(['过客 蓝衣 长发', '过客 红衣 长发']);
+    expect((await run('effect', 1)).roles[0]!.groups.map(g => g.label)).toEqual(['过客 蓝衣 长发']);
+    await rm(path.join(root, 'second.fla'));
+    expect(DesktopLibraryCommandSchema.safeParse({ ...command, preference: 'forced' }).success).toBe(false);
+    await writeFile(path.join(root, 'actor.fla'), await stage([
+      '过客 红衣 长发 入座', '过客 绿衣 长发 入座', '门口',
+    ]));
+    expect((await run()).directions).toHaveLength(1);
+  } finally { index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 it('reads one stage per source for a scene and separates missing combinations, preferred poses and ordered beats', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-cast-'));
   const index = createDesktopLibraryDirectoryIndex(root);

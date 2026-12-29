@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
+import { compareCastFit } from '../../domain/scene/castingPreference';
 import type { DesktopSeriesCommand } from '../../shared/desktop-automation-series-api';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { FlaLibrarySymbolSchema, type ArsenalProfile, type LibraryScanCoverage } from '../../shared/fla-library-api';
@@ -270,8 +271,22 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
       } } }),
     };
   });
+  const lead = ranked[0] ?? (locked || hits[0]!);
+  const missingLook = role.prefer?.filter(term => !lead.preferred.includes(term)) ?? [];
+  const orientationIssues = segments?.filter(({ receipt }) => receipt.status === 'declared-orientation-mismatch' ||
+    receipt.status === 'declared-orientation-unknown').map(({ receipt }) => receipt.phrase) ?? [];
+  const fit = {
+    storyGaps: Number(split || missingItem),
+    continuityConflicts: lead.contextHint?.conflicting.length ?? 0,
+    continuityMatches: lead.contextHint?.matched.length ?? 0,
+    performanceGaps: missingBeats.length + orientationIssues.length,
+    appearanceGaps: missingLook.length + Number(!!lead.styleHint && !styleScore(lead)),
+    workItems: missingBeats.length + missingLook.length + orientationIssues.length + Number(split),
+    risks: orientationIssues.length + Number(split),
+  };
   return {
     label: hits[0]!.label, status, basis: hits[0]!.recordedAssignment ? 'recorded-assignment-unverified' : 'source-and-name', continuity: 'unverified', ...(role.purpose ? { rankingPurpose: role.purpose, rankingBasis: byPurpose[role.purpose] } : {}),
+    fit, review: { basis: 'name-hints', missingLook, orientationIssues, elapsedMs: null, cost: null },
     ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset, role.purpose) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
     ...(segments && { performance: { nameConditions: incomplete ? 'partial' as const : 'complete' as const,
@@ -281,6 +296,44 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     score: (status === 'name-match' ? 100 : status === 'split' ? 10 : 40) +
       2 * (beats.length - missingBeats.length) + (named ?? 0) + (ranked[0]?.preferred.length ?? 0) + (role.purpose === 'continue' ? contextScore(ranked[0]) + 0.25 * styleScore(ranked[0]) : 0),
   };
+}
+
+type CastGroup = NonNullable<ReturnType<typeof rankGroup>>;
+function orderBy(preference: Casting['preference']) {
+  return (a: CastGroup, b: CastGroup) => compareCastFit(a.fit, b.fit, preference) || b.score - a.score;
+}
+
+// Compare *one cast*, never a Cartesian product. References into the returned
+// groups keep the exact source, version and ordered inspection actions together.
+// Without evidence beyond a change in colour, do not count a new direction.
+function sceneDirections(roles: { role: Role; groups: CastGroup[] }[]) {
+  const form = (group: CastGroup) => JSON.stringify([
+    fold(group.label.normalize('NFKC')).replace(/[红蓝绿黑白黄紫青灰金粉褐橙棕]色?(?=衣|衫|袍|装|裙|服)|[红蓝绿黑白黄紫青灰金粉褐橙棕]色|[\s_·-]/gu, ''),
+    group.beats.map(beat => !!beat.code), group.performance?.segments.map(s => s.status),
+  ]);
+  const seen = new Set<string>();
+  const used = roles.map(() => new Set<string>());
+  return (['faithful', 'performance', 'explore'] as const).flatMap(direction => {
+    const selected = roles.map(({ role, groups }, i) => {
+      const [first] = groups;
+      if (!first) return;
+      const ordered = groups.slice().sort(orderBy(direction === 'faithful' ? 'appearance' : 'performance'));
+      // Exploration may change a visual or an action. Never wish away an
+      // explicit lock, a missing plot requirement or a story conflict.
+      if (direction !== 'explore' || role.lock) return ordered[0];
+      return ordered.find(g => g.fit.storyGaps <= first.fit.storyGaps &&
+        g.fit.continuityConflicts <= first.fit.continuityConflicts &&
+        g.fit.continuityMatches >= first.fit.continuityMatches && !used[i]!.has(form(g))) ?? first;
+    });
+    if (selected.every(group => !group)) return [];
+    const key = JSON.stringify(selected.map(group => group && form(group)));
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ direction, basis: 'name-hints', trial: 'unverified', roles: selected.map((group, i) => {
+      if (group) used[i]!.add(form(group));
+      return { id: roles[i]!.role.id, groupIndex: group ? roles[i]!.groups.indexOf(group) : null };
+    }) }];
+  });
 }
 
 export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
@@ -313,8 +366,15 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
         if (!group) continue;
         request.groupCount++;
         request.groups.push(group);
-        request.groups.sort((a, b) => b.score - a.score);
-        if (request.groups.length > limit) request.groups.pop();
+        request.groups.sort(orderBy(command.preference));
+        if (request.groups.length > limit) {
+          // A shortlist should still contain the strongest alternative when
+          // a run of near-identical variants would otherwise push it out.
+          const alternative = orderBy(command.preference === 'appearance' ? 'performance' : 'appearance');
+          const best = limit > 1 ? request.groups.reduce((a, b) => alternative(a, b) <= 0 ? a : b) : undefined;
+          if (best && best === request.groups.at(-1)) request.groups.splice(limit - 1, 1);
+          else request.groups.pop();
+        }
       }
     }
   }
@@ -365,6 +425,7 @@ export async function castDesktopLibrary(command: Casting, signal: AbortSignal,
   return { ok: true, data: {
     scan, symbolsScanned, diagnosticCount, diagnostics, stageCoverage: deferred.read?.() ?? stageCoverage, scope: command.scope ?? 'fla-stage',
     coverage: { names: partial ? 'partial' : 'scanned', visual: 'unverified', performance: 'unverified' },
+    preference: command.preference ?? 'effect', directions: sceneDirections(roles),
     ...(finalContext ? { storyContext: finalContext, continuityEvidence: 'declared-facts-and-author-name-hints-only' } : {}),
     roles: roles.map(({ role, groupCount, groups }) => ({
       id: role.id, groupCount, status: groups[0]?.status ?? (partial ? 'unsearched' : 'no-name-match'),
