@@ -11,6 +11,7 @@ import { LayerMotionLane } from './LayerMotionLane';
 import { ShotCameraLane } from './ShotCameraLane';
 import {
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -423,15 +424,17 @@ export function TimelineDock({
     : desktopLabelWidth(viewportWidth || 650);
   const contentWidth = Math.max(0, viewportWidth - laneLabelWidth);
   const outerTrackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
-  const timelineCharacterScope = !clipGesturesSuspended && instanceScope?.shotId === currentShotId
-    && instanceScope.projectInstanceId === projectInstance
-    ? ({ layerId: instanceScope.layerId, selection: instanceSelection } satisfies TimelineCharacterScope)
-    : undefined;
+  const timelineCharacterScope = useMemo<TimelineCharacterScope | undefined>(() =>
+    !clipGesturesSuspended && instanceScope?.shotId === currentShotId && instanceScope.projectInstanceId === projectInstance
+      ? { layerId: instanceScope.layerId, selection: instanceSelection }
+      : undefined, [clipGesturesSuspended, currentShotId, instanceScope, instanceSelection, projectInstance]);
   // Retain scoped/outer view identity while temporarily suspended by playback or the host.
   const trackScopeKey = instanceScope?.layerId
     ? `${outerTrackScopeKey}:character:${instanceScope.layerId}` : outerTrackScopeKey;
   const expandedTrackIds = ui.expandedTracksByScope[trackScopeKey] ?? [];
-  const trackProjection =
+  // The ruler and current-key markers move during scrubbing, but the tracks
+  // and their authored key/clip snap points stay put until the shot changes.
+  const trackProjection = useMemo(() =>
     shot && snapshot
       ? buildTimelineTrackProjection({
           project: snapshot.project,
@@ -442,7 +445,13 @@ export function TimelineDock({
           searchQuery: timelineCharacterScope ? '' : ui.trackSearchQuery,
           characterScope: timelineCharacterScope,
         })
-      : null;
+      : null, [shot, snapshot, selectedLayerId, batchLayerIds, timelineCharacterScope, ui.trackFilter, ui.trackSearchQuery]);
+  const rulerSnapCandidates = useMemo(() => shot ? collectShotSnapCandidates({
+    shot,
+    playheadMs: 0,
+    includePlayhead: false,
+    includeTicks: false,
+  }) : [], [shot]);
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (instanceScope && !scopedScroll.current) {
@@ -490,8 +499,10 @@ export function TimelineDock({
     item.kind === 'part-attachment' && visibleAttachmentIds.has(timelineTimeSelectionKey(item)));
   const attachmentClipboard = useSyncExternalStore(subscribeDopeSheetClipboard, getPartAttachmentClipboard);
   const [spacerRulerHost, setSpacerRulerHost] = useState<HTMLDivElement | null>(null);
-  const visiblePropertyRefs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
-  const timeKeyRefs = new Map(visiblePropertyRefs.map((ref) => [timelineTimeSelectionKey(ref), ref]));
+  const { visiblePropertyRefs, timeKeyRefs } = useMemo(() => {
+    const refs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
+    return { visiblePropertyRefs: refs, timeKeyRefs: new Map(refs.map(ref => [timelineTimeSelectionKey(ref), ref])) };
+  }, [trackProjection]);
   const findButton = useRef<HTMLButtonElement>(null);
   const batchTimeButton = useRef<HTMLButtonElement>(null);
   const {
@@ -647,10 +658,8 @@ export function TimelineDock({
     Math.ceil(trackWidth / 86),
     ui.timeDisplayMode,
   );
-  const navigableKeyTimes = collectNavigableKeyTimes(
-    shot,
-    ui.focusedTrackLayerId ?? selectedLayerId,
-  );
+  const focusLayerId = ui.focusedTrackLayerId ?? selectedLayerId;
+  const navigableKeyTimes = useMemo(() => collectNavigableKeyTimes(shot, focusLayerId), [shot, focusLayerId]);
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (viewport?.clientWidth) syncTimelineRulerScroll(viewport, ui.scrollPx);
@@ -763,15 +772,7 @@ export function TimelineDock({
         snapEnabled: timelineUiStore.getSnapshot().snapEnabled,
         bypassAuxiliarySnap: bypassAuxSnap,
         alignToFrameGrid: true,
-        candidates: collectShotSnapCandidates({
-          shot,
-          playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
-          ticks,
-          includePlayhead: false,
-          includeKeys: true,
-          includeClipEdges: true,
-          includeTicks: false,
-        }),
+        candidates: rulerSnapCandidates,
       });
       targetTime = snapResult.timeMs;
       timelineUiStore.setSnapGuideTimeMs(snapResult.guideTimeMs);
@@ -802,9 +803,14 @@ export function TimelineDock({
   };
 
   const handleRulerPointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (rulerDragRef.current?.pointerId === event.pointerId) {
-      endRulerDrag(event.type !== 'pointerup');
+    const drag = rulerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    // The last pointermove can be coalesced before release. Cancel/lost
+    // capture coordinates do not describe a requested seek.
+    if (event.type === 'pointerup' && event.clientX !== drag.lastClientX) {
+      seekFromClientX(event.clientX, event.altKey);
     }
+    endRulerDrag(event.type !== 'pointerup');
   };
 
   const handleNamesResizerPointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {

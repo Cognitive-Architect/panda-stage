@@ -5,6 +5,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
+import * as trackModel from '../../../../src/renderer/features/timeline/timelineTrackModel';
 import { editorProjectStore } from '../../../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../../../src/renderer/stores/shotStore';
 import { buildProject, IDS } from '../../domain/testProject';
@@ -61,4 +62,51 @@ it('keeps a vertical pointer wobble in click mode, then scrubs horizontally unti
   expect(timelineUiStore.getSnapshot().scrubbing).toBe(true);
   await point('pointerup', 345, 15);
   expect(timelineUiStore.getSnapshot().scrubbing).toBe(false);
+});
+
+it('uses the released position after coalesced movement, but ignores cancellation coordinates', async () => {
+  const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1050);
+  onTestFinished(() => width.mockRestore());
+  const host = await mountTimeline('idle');
+  const ruler = host.querySelector<HTMLDivElement>('[data-testid="timeline-ruler"]')!;
+  Object.assign(ruler, { setPointerCapture: vi.fn(), releasePointerCapture: vi.fn(), hasPointerCapture: () => true });
+  const point = (type: string, clientX: number) => act(async () => {
+    ruler.dispatchEvent(new PointerEvent(type, { pointerId: 2, bubbles: true, isPrimary: true, button: 0, clientX }));
+  });
+  await point('pointerdown', 740);
+  await point('pointerup', 740);
+  const expected = timelineUiStore.getCurrentTime();
+  await point('pointerdown', 300);
+  await point('pointermove', 465);
+  const intermediate = timelineUiStore.getCurrentTime();
+  expect(expected).toBeGreaterThan(intermediate);
+  await point('pointerup', 740);
+  expect(timelineUiStore.getCurrentTime()).toBe(expected);
+  expect(timelineUiStore.getSnapshot().scrubbing).toBe(false);
+  await point('pointerdown', 300);
+  await point('pointermove', 465);
+  await point('pointercancel', 0);
+  expect(timelineUiStore.getCurrentTime()).toBe(intermediate);
+});
+
+it('moves the playhead without rebuilding the tracks, then refreshes when the filter changes', async () => {
+  const host = await mountTimeline('idle');
+  const project = vi.spyOn(trackModel, 'buildTimelineTrackProjection');
+  onTestFinished(() => project.mockRestore());
+  await act(async () => timelineUiStore.setScrubbing(true));
+  project.mockClear();
+  for (const time of [125, 250, 375]) {
+    await act(async () => timelineUiStore.seek(time, 3000));
+    expect(host.querySelector<HTMLElement>('[data-testid="timeline-playhead"]')?.dataset.currentTime).toBe(String(time));
+  }
+  await act(async () => timelineUiStore.setScrubbing(false));
+  expect(project).not.toHaveBeenCalled();
+  await act(async () => timelineUiStore.setTrackSearchQuery('camera'));
+  expect(project).toHaveBeenCalled();
+  await act(async () => timelineUiStore.setTrackSearchQuery(''));
+  const edited = structuredClone(editorProjectStore.getSnapshot()!.project);
+  edited.shots[0]!.layers[1]!.depthKeys![1]!.timeMs = 750;
+  await act(async () => editorProjectStore.updateProject(edited));
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="timeline-next-key"]')!.click());
+  expect(timelineUiStore.getCurrentTime()).toBe(750);
 });
