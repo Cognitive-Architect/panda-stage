@@ -397,6 +397,13 @@ function existingDefinition(
     animation.source.sha256 === batch.source.rawSha256 &&
     animation.source.targetKind === 'graphic-symbol' &&
     animation.source.targetName === batch.target.name &&
+    // Taking the library original must not bring back a recolour shared by
+    // existing layers. Authored occurrences still follow their existing edit.
+    (batch.unit.occurrenceId !== null || (
+      animation.source.renderTargetId === batch.target.renderTargetId &&
+      animation.source.sourceLibraryItemName === batch.target.sourceLibraryItemName &&
+      !Object.keys(animation.flaGraphicSharedShapeOverrides ?? {}).length
+    )) &&
     animation.source.sourceFps === batch.target.sourceFps &&
     animation.frames.length === batch.frames.length &&
     animation.frames.every((frame, index) =>

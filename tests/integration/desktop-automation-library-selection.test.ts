@@ -3822,6 +3822,25 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
     expect(repeated.assets).toEqual(adopted.assets);
     expect(repeated.animations).toEqual(adopted.animations);
     expect(repeated.shots[0]!.layers.slice(0,-1)).toEqual(adopted.shots[0]!.layers);
+    // A shared recolour is an edit to both placed layers. Taking the
+    // original library drawing again must leave those edits alone.
+    const placed = repeated.animations.find(row => row.id === second.data.animationId)!;
+    if (!('kind' in placed) || placed.kind !== 'fla-graphic') throw Error('Missing placed Graphic');
+    const paint = placed.structure?.frames[0]?.layers[0]?.nodes[0];
+    if (paint?.type !== 'opaque' || paint.fallbackScope !== 'subtree') throw Error('Missing editable shape');
+    const art = repeated.assets.find(row => row.id === paint.fallbackAssetId)!;
+    layerStore.updateFlaGraphicShapeRegionFillColor({ layerId:newLayer!.id,frameOrdinal:0,nodePath:[paint.id],
+      svgText:await readFile(path.join(target.projectRoot,art.relativePath),'utf8'),mode:'definition',color:'#E53844' });
+    const recoloured = store.getSnapshot()!.project;
+    expect(recoloured.animations.find(row => row.id === placed.id)).toHaveProperty('flaGraphicSharedShapeOverrides.0');
+    const pristine = await run(take.name,{...take.params,shotId,startTimeMs:400,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},
+      expectedRevision:store.getSnapshot()!.revision});
+    expect(pristine.data).toMatchObject({animationId:expect.any(String),layerId:expect.any(String)});
+    expect(pristine.data.animationId).not.toBe(placed.id);
+    const fresh = (await projects.open(target.projectRoot)).project;
+    expect(fresh.animations.find(row => row.id === pristine.data.animationId)).not.toHaveProperty('flaGraphicSharedShapeOverrides');
+    expect(fresh.animations.slice(0,-1)).toEqual(recoloured.animations);
     const rejected = await run(unplacedPreview.actions.graphic.name,unplacedPreview.actions.graphic.params);
     await vi.waitFor(async () => {
       const response = (await run('fla.inspect.parts.status',{jobId:unplacedJob,previewId:rejected.data.previewId})).data;
