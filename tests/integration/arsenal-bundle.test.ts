@@ -202,6 +202,21 @@ it('hands off only selected ZIP members and their records, rejecting a changed m
     expect(bytes.toString()).not.toMatch(/private|red\.fla/u);
     expect(await readFile(path.join(directory, 'knowledge.arsenal'), 'utf8')).not.toMatch(/private|red\.fla/u);
     const open = { op: 'open' as const, directory, digest: written.digest! };
+    const missingCopy = async (file: string, data: Buffer, inspect: () => Promise<{ missing: string[] }>) => {
+      const firstCut = Math.floor(data.length / 3), lastCut = 2 * firstCut;
+      await rename(file, file + '.held');
+      await writeFile(file + '.001', data.subarray(0, firstCut));
+      await writeFile(file + '.003', data.subarray(lastCut));
+      await writeFile(file + '.private.007', 'do not list');
+      await writeFile(file + '.003.txt', 'do not list');
+      expect((await inspect()).missing).toEqual(['squares.zip', 'squares.zip.002']);
+      await writeFile(file + '.002', data.subarray(firstCut, lastCut));
+      expect((await inspect()).missing).toEqual(['squares.zip']); // No automatic join or guessed last part.
+      await rename(file + '.held', file);
+      expect((await inspect()).missing).toEqual([]);
+    };
+    await missingCopy(sourcePath, first, () => sender.bundle(pack));
+    await missingCopy(output, bytes, () => receiver.bundle(open));
     const receive = async () => {
       const before = await receiver.bundle(open);
       return receiver.bundle({ ...open, confirm: { preview: before.preview!, authorize: 'local-copy' } });

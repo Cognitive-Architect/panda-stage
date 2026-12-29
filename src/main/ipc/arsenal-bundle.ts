@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, opendir, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import JSZip from 'jszip';
@@ -71,6 +71,39 @@ function safeOriginal(name: string, zipped = false) {
   return portableRelative(name) && (zipped ? /\.zip$/iu : /\.(fla|png|jpe?g|webp|gif|psd|wav|mp3|mp4|mov)$/iu).test(name) &&
     name.split('/').every(part => !/[. ]$/u.test(part) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/iu.test(part));
 }
+// Only diagnose a gap between two observed numeric volumes. A missing
+// archive remains missing until its owner assembles and verifies the file.
+async function reportVolumeGaps(root: string, missing: string[]) {
+  const fold = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
+  const folders = new Map<string, Map<string, { name: string; parts: Set<number> }>>();
+  for (const name of missing) {
+    if (!safeOriginal(name, true) || name.length + 4 > 32767) continue;
+    const parent = path.dirname(path.join(root, name));
+    const files = folders.get(parent) ?? new Map();
+    files.set(fold(path.basename(name)), { name, parts: new Set() });
+    folders.set(parent, files);
+  }
+  for (const [parent, files] of folders) {
+    try {
+      if (await canonicalPortableProjectRoot(parent) !== parent ||
+          await queryWindowsFileAvailability(parent, new AbortController().signal) !== 'local') continue;
+      for await (const entry of await opendir(parent)) {
+        const key = fold(entry.name);
+        if (files.delete(key)) continue; // A whole but mismatched file is not a missing volume.
+        if (!entry.isFile() || !/\.\d{3}$/u.test(key)) continue;
+        const part = Number(key.slice(-3));
+        if (part) files.get(key.slice(0, -4))?.parts.add(part);
+      }
+      for (const { name, parts } of files.values()) {
+        if (parts.size < 2) continue;
+        const last = Math.max(...parts);
+        for (let i = Math.min(...parts) + 1; i < last; i++)
+          if (!parts.has(i)) missing.push(name + '.' + String(i).padStart(3, '0'));
+      }
+    } catch { /* Keep the original notice if the directory cannot be inspected. */ }
+  }
+}
+
 function originalGroups(rows: Selection[]) {
   const groups = new Map<string, Selection[]>();
   for (const row of rows) {
@@ -259,7 +292,10 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
     if (index.length > maxIndex) throw new ShelfNotice('清单过大，请分批交接。');
     files.set(shelfName, shelf);
     result.bytes = [...files.values(), ...originals.values(), index].reduce((n, data) => n + data.length, 0);
-    if (result.missing.length) return result;
+    if (result.missing.length) {
+      await reportVolumeGaps(source, result.missing);
+      return result;
+    }
     result.digest = sha(index);
     origin.check(); target.check();
     result.preview = pin([origin.version, target.version, result.digest]);
@@ -331,6 +367,7 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
     remaining -= bytes.length;
     result.bytes += bytes.length;
   }
+  await reportVolumeGaps(library, result.missing);
   result.links = linkedPerformances(list.links, works, checked);
   result.choices = checked.map(row => row.choice);
   result.bytes += shelf.length;
