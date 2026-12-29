@@ -15,6 +15,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
+import { buildNativeBitmapOnlyProject, buildSourceGraphicFixture, placeGraphicLayer } from '../helpers/nativeGraphicProject';
 import { contactRun, performanceCheckpoints, trialFootTimeline } from '../../src/domain/scene/performanceReview';
 
 function buildHeldBagFixture() {
@@ -88,6 +89,57 @@ function buildHeldBagFixture() {
     propPoint: { layerId: bagLayerId, partId: `${bagLayerId}:whole-image`, x: 0.5, y: 0.5 },
   };
 }
+
+it('checks independent palm and hilt marks on FLA instances with no baked frame, preserving hidden frames and source identity', () => {
+  const native = buildNativeBitmapOnlyProject();
+  const imported = buildSourceGraphicFixture();
+  const both = { ...imported.project, animations: [...imported.project.animations, ...native.project.animations] };
+  const { shotId } = imported;
+  const hand = placeGraphicLayer(both, shotId, imported.definitionId);
+  const hilt = placeGraphicLayer(hand.project, shotId, native.animationId);
+  const shot = hilt.project.shots[0]!;
+  const mark = (layerId: string, name: string) => {
+    const markId = randomUUID();
+    shot.layers.find(row => row.id === layerId)!.contactMarks = [{ id: markId, name, kind: 'grip', start: { x: 2, y: 0 } }];
+    return { layerId, markId };
+  };
+  const input = { shotId, handPoint: mark(hand.layerId, '右手'), propPoint: mark(hilt.layerId, '断剑'),
+    gripStartFrame: 0, releaseFrame: 4, occludedFrames: [1] };
+  const baseline = { project: hilt.project, shot, id: randomUUID() };
+  const candidate = { ...baseline, id: randomUUID(), shot: structuredClone(shot) };
+  const check = () => inspectGripSlipVersions(baseline, candidate, input);
+  expect(check()).toMatchObject({ status: 'partial-unverifiable', verifiableRanges: [
+    { firstFrame: 0, lastFrame: 0 }, { firstFrame: 2, lastFrame: 3 },
+  ] });
+  const sword = candidate.shot.layers.find(row => row.id === hilt.layerId)!;
+  sword.x += 8;
+  expect(check().slipFrames.map(row => [row.frame, row.addedSlipPx])).toEqual([[0,8], [2,8], [3,8]]);
+  sword.source = { kind: 'animation', animationId: imported.definitionId };
+  expect(check()).toMatchObject({ status: 'unverifiable', samples: [] });
+});
+
+it('checks the hand above a native sword and its hilt, then detects when the sword changes owners', () => {
+  const native = buildNativeBitmapOnlyProject();
+  const place = (project: Project) => placeGraphicLayer(project, IDS.shot, native.animationId);
+  const hero = place(native.project);
+  const blade = place(hero.project);
+  const hilt = place(blade.project);
+  const shot = hilt.project.shots[0]!;
+  const actor = shot.layers.find(l => l.id === hero.layerId)!;
+  const sword = shot.layers.find(l => l.id === blade.layerId)!;
+  const handle = shot.layers.find(l => l.id === hilt.layerId)!;
+  const mark = { id: randomUUID(), kind: 'grip' as const, name: '右手', start: { x: 0, y: 0 } };
+  actor.contactMarks = [mark];
+  handle.contactMarks = [{ ...mark, id: randomUUID(), name: '剑柄' }];
+  handle.parentLayerId = sword.id;
+  sword.parentLayerId = actor.id;
+  handle.x = handle.y = sword.x = sword.y = 0;
+  const input = { first: 0, last: 2, hand: { layerId: actor.id, markId: mark.id },
+    prop: { layerId: handle.id, markId: handle.contactMarks[0]!.id } };
+  expect(contactRun(hilt.project, shot, input)[0]).toMatchObject({ status: 'confirmed', gap: 0 });
+  sword.parentLayerId = IDS.layerChar;
+  expect(contactRun(hilt.project, shot, input)[0]).toMatchObject({ status: 'conflict', reason: 'wrong-owner' });
+});
 
 it('finds a mid-hold break before the end pose, respects release and keeps separate unobserved frames', () => {
   const { project, handLayerId, bagLayerId } = buildHeldBagFixture();

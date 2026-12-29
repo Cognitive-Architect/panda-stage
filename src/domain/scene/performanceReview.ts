@@ -2,6 +2,8 @@ import type { Project, Shot } from '../models';
 import { summarizeFootSupportTimeline } from '../services/FootContactAlignment';
 import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { sampleGripPoint, type GripSlipCheckInput, type Point2D } from '../services/GripSlipCheckService';
+import { prepareShot } from '../prepared-shot';
+import { isFlaGraphicDefinition } from '../models/animation';
 import { lastValidFrameTime, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import type { PlannedPerformanceRow } from './scriptPerformancePlanner';
 import { handoffCheckpoints, isHandoffAssist } from './handoffContactRole';
@@ -111,12 +113,23 @@ export function contactRun(project: Project, shot: Shot, check: ContactCheck) {
   const marked = 'markId' in check.hand && 'markId' in check.prop;
   const hidden = new Set(check.hidden), visible = new Set(check.visible);
   const checked = new Set(check.confirmed), clashes = new Set(check.penetration);
+  const prepared = prepareShot(project, shot);
   const samples = Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => {
     const frame = first + i, timeMs = frameTimeMs(frame, project.fps);
-    const owner = prop && resolveLayerParentBindingAtTime(prop, timeMs).parentLayerId;
+    let owner = prop && resolveLayerParentBindingAtTime(prop, timeMs).parentLayerId;
+    // A separately marked hilt can be a child of the native sword graphic.
+    // Only pass through an unmarked component attached to the selected hand.
+    if (marked && prop?.source.kind === 'animation' && owner && owner !== check.hand.layerId) {
+      const component = prepared.layersById.get(owner);
+      const source = component?.source;
+      const graphic = source?.kind === 'animation' && prepared.lookups.animations.get(source.animationId);
+      if (component && graphic && isFlaGraphicDefinition(graphic) && graphic.source.origin === 'native' &&
+          !component.contactMarks?.some(row => row.kind === 'grip') && !component.contactPasses?.length &&
+          resolveLayerParentBindingAtTime(component, timeMs).parentLayerId === check.hand.layerId) owner = check.hand.layerId;
+    }
     const point = (target: ContactCheck['hand']) => {
       if (hidden.has(frame) || check.hand.layerId === check.prop.layerId) return;
-      const value = sampleGripPoint(project, shot, target, timeMs);
+      const value = sampleGripPoint(project, shot, target, timeMs, prepared);
       return 'position' in value ? value.position : undefined;
     };
     const hand = point(check.hand), item = point(check.prop);
