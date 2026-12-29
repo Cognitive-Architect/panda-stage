@@ -903,7 +903,8 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
 
   it('rejects unsupported BlurFilter combinations and interpolates an authored start filter', () => {
     const unsupportedEndFilters = [
-      '<frameFilters><GlowFilter/></frameFilters>',
+      '<frameFilters><GlowFilter knockout="true"/></frameFilters>',
+      '<frameFilters><GlowFilter inner="true"/></frameFilters>',
       '<frameFilters><BlurFilter blurX="0" blurY="33" quality="low"/></frameFilters>',
       '<frameFilters><BlurFilter blurX="0" blurY="256"/></frameFilters>',
       '<frameFilters><BlurFilter blurX="0" blurY="33"><Unsupported/></BlurFilter></frameFilters>',
@@ -921,6 +922,18 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
       expect(selected.ok).toBe(false);
       if (!selected.ok) expect(selected.message).toContain('unsupported frame filter interpolation');
     }
+
+    const glowSource = buildMotionAdapterFixture('', '<frameFilters><GlowFilter/></frameFilters>',
+      'moving-target', 13, true, { keyMode: '9728' });
+    const glowTarget = descriptor(glowSource, 'motion-root');
+    const glowResult = glowSource.buildGraphicFrameContext(
+      glowTarget.timelineXml, glowTarget.frameSpanIndex, 1, 'motion-frame-with-outer-glow',
+    );
+    if (!glowResult.ok) throw Error(glowResult.message);
+    const glow = glowResult.value.layers[0]?.frameFilter;
+    expect(glow?.kind).toBe('glow');
+    expect(glow?.blurX).toBeCloseTo(5 / 13, 12);
+    expect(glow?.kind === 'glow' && glow.strength).toBeCloseTo(1 / 13, 12);
 
     const startSource = buildMotionAdapterFixture(
       '<frameFilters><BlurFilter blurX="0" blurY="1"/></frameFilters>',
@@ -1163,6 +1176,21 @@ describe('XFL display-list adapter painter-order normalization (#700)', () => {
       const result = source.buildGraphicFrameContext(target.timelineXml, target.frameSpanIndex, frame, 'frame-opacity');
       if (!result.ok) throw Error(result.message);
       expect(result.value.layers[0]?.elements[0]).toMatchObject({ kind: 'symbol', alphaMultiplier: alpha });
+    }
+  });
+
+  it('keeps a frame brightness correction on one Graphic through the whole motion', () => {
+    const source = buildMotionAdapterFixture('<frameColor><Color brightness="-0.01"/></frameColor>',
+      '<frameColor><Color brightness="-0.01"/></frameColor>', 'moving-target', 4, false, {}, '22017',
+      {}, false, 'loop', '0.5');
+    const target = descriptor(source, 'motion-root');
+    for (const [frame, alpha] of [[0, 1], [2, 0.75], [4, 0.5]] as const) {
+      const result = source.buildGraphicFrameContext(target.timelineXml, target.frameSpanIndex, frame, 'frame-light');
+      if (!result.ok) throw Error(result.message);
+      expect(result.value.unsupportedDisplayReason).toBeUndefined();
+      const item = result.value.layers[0]?.elements[0];
+      expect(item).toMatchObject({ kind: 'symbol', rgbTransform: { multiplier: 0.99, offset: 0 } });
+      expect(item?.kind === 'symbol' && (item.alphaMultiplier ?? 1)).toBe(alpha);
     }
   });
 

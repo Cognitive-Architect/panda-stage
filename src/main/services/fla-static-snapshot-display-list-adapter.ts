@@ -614,11 +614,12 @@ type ClassicMotionColorParseResult =
 
 function readSymbolColorTransform(
   target: FlaXflElementBlock,
-  mode: 'classic-motion' | 'object-motion' | 'static',
+  mode: 'classic-motion' | 'object-motion' | 'static' | 'frame',
 ): ClassicMotionColorParseResult {
-  const supportsTint = mode !== 'classic-motion';
+  const supportsTint = mode === 'object-motion' || mode === 'static';
+  const wrapperName = mode === 'frame' ? 'frameColor' : 'color';
   const colorWrappers = getFlaXflDirectChildren(target.xml, target.name)
-    .filter((child) => child.name === 'color');
+    .filter((child) => child.name === wrapperName);
   if (colorWrappers.length === 0) return { ok: true, transform: null };
   const unsupported = (reason: string): ClassicMotionColorParseResult => ({
     ok: false,
@@ -2004,20 +2005,20 @@ function classicMotionFrameFilter(
   };
 }
 
-// A single Graphic can carry both an instance transform and the opacity
-// of its enclosing frame. These are independent tracks, each sampled first.
-function frameOpacity(frame: FlaXflElementBlock): number | null {
-  if (!frame.xml.includes('<frameColor')) return 1;
-  const wrappers = getFlaXflDirectChildren(frame.xml, 'DOMFrame').filter(child => child.name === 'frameColor');
-  if (!wrappers.length) return 1;
-  if (wrappers.length !== 1) return null;
-  const values = getFlaXflDirectChildren(wrappers[0]!.xml, 'frameColor');
-  const color = values[0];
-  if (values.length !== 1 || color?.name !== 'Color' ||
-      Object.keys(color.attributes).some(key => key !== 'alphaMultiplier')) return null;
-  const raw = color.attributes.alphaMultiplier;
-  const opacity = raw === undefined ? 1 : raw.trim() ? Number(raw) : Number.NaN;
-  return Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : null;
+// Sample the frame and its Graphic independently before composing them.
+function frameColor(frame: FlaXflElementBlock): ClassicMotionColorTransform | null {
+  if (!frame.xml.includes('<frameColor')) return {};
+  const parsed = readSymbolColorTransform(frame, 'frame');
+  return parsed.ok ? parsed.transform ?? {} : null;
+}
+
+function tweenBrightness(
+  start: FlaDisplayListRgbTransform | undefined, end: FlaDisplayListRgbTransform | undefined, progress: number,
+): FlaDisplayListRgbTransform | undefined {
+  if (!start && !end) return undefined;
+  const multiplier = (start?.multiplier ?? 1) + ((end?.multiplier ?? 1) - (start?.multiplier ?? 1)) * progress;
+  const offset = (start?.offset ?? 0) + ((end?.offset ?? 0) - (start?.offset ?? 0)) * progress;
+  return multiplier === 1 && offset === 0 ? undefined : { multiplier, offset };
 }
 
 function classicMotionFrameStructureRejectionReason(
@@ -2031,7 +2032,7 @@ function classicMotionFrameStructureRejectionReason(
   }
   const unsupportedFrameChildren = frameChildren.filter((child) =>
     child.name !== 'elements' && child.name !== 'frameFilters' && child.name !== 'tweens' &&
-      !(child.name === 'frameColor' && frameOpacity(frame) !== null));
+      !(child.name === 'frameColor' && frameColor(frame) !== null));
   if (unsupportedFrameChildren.length > 0) {
     return `${endpoint} frame contains unsupported direct child: ${unsupportedFrameChildren
       .map((child) => child.name).join(', ')}`;
@@ -3310,6 +3311,7 @@ function buildGraphicFrameContext(
     let elements: readonly FlaDisplayListElement[] = [];
     let frameFilter: FlaDisplayListFrameFilter | undefined;
     let opacity = 1;
+    let brightness: FlaDisplayListRgbTransform | undefined;
     if (selection.kind === 'ik-pose' && sampleVisible) {
       const sampled = buildIkPoseFrameElements(selection.sourceFrame, selection.span, frameIndex,
         scope, selection.layerIndex, state, layerReasons);
@@ -3375,9 +3377,11 @@ function buildGraphicFrameContext(
       elements = rigged.value;
     } else if (selection.kind === 'authored-frame') {
       const frame = selection.sourceFrame;
-      const authoredOpacity = frameOpacity(frame);
-      if (authoredOpacity !== null) opacity = authoredOpacity;
-      else layerReasons.push('Unsupported frame color transform');
+      const authoredColor = frameColor(frame);
+      if (authoredColor) {
+        opacity = authoredColor.alphaMultiplier ?? 1;
+        brightness = authoredColor.rgbTransform;
+      } else layerReasons.push('Unsupported frame color transform');
       const elementContainer = directChild(frame.xml, 'DOMFrame', 'elements') ?? frame;
       const indexedLayer = frameSpanIndex.layers[selection.layerIndex];
       const selectedLayerSpan = indexedLayer?.spans.find((span) => span.index === selection.span.index);
@@ -3533,9 +3537,11 @@ function buildGraphicFrameContext(
       );
       if (!evaluatedProgress.ok) return rejectTween(evaluatedProgress.message);
       const progress = evaluatedProgress.progress;
-      const startOpacity = frameOpacity(startFrame), endOpacity = frameOpacity(endFrame);
-      if (startOpacity === null || endOpacity === null) return rejectTween('Unsupported frame color transform');
-      opacity = startOpacity + (endOpacity - startOpacity) * progress;
+      const startColor = frameColor(startFrame), endColor = frameColor(endFrame);
+      if (!startColor || !endColor) return rejectTween('Unsupported frame color transform');
+      const startOpacity = startColor.alphaMultiplier ?? 1;
+      opacity = startOpacity + ((endColor.alphaMultiplier ?? 1) - startOpacity) * progress;
+      brightness = tweenBrightness(startColor.rgbTransform, endColor.rgbTransform, progress);
       const rawSync = startFrame.attributes.motionTweenSync;
       const sourceMotionSync = rawSync === undefined ? undefined : rawSync === 'true';
       const rigStartInverse = rigParentPoses.value ? inverse(rigParentPoses.value.start.matrix) : null;
@@ -3615,15 +3621,7 @@ function buildGraphicFrameContext(
         const startAlpha = startTarget.alphaMultiplier ?? 1;
         const endAlpha = endTarget.alphaMultiplier ?? 1;
         const interpolatedAlpha = startAlpha + (endAlpha - startAlpha) * progress;
-        const rgbTransform = {
-          multiplier: (startTarget.rgbTransform?.multiplier ?? 1) +
-            ((endTarget.rgbTransform?.multiplier ?? 1) - (startTarget.rgbTransform?.multiplier ?? 1)) * progress,
-          offset: (startTarget.rgbTransform?.offset ?? 0) +
-            ((endTarget.rgbTransform?.offset ?? 0) - (startTarget.rgbTransform?.offset ?? 0)) * progress,
-        };
-        const effectiveRgbTransform = rgbTransform.multiplier === 1 && rgbTransform.offset === 0
-          ? undefined
-          : rgbTransform;
+        const effectiveRgbTransform = tweenBrightness(startTarget.rgbTransform, endTarget.rgbTransform, progress);
         interpolatedElements.push({
           ...startTarget,
           ...(interpolatedAlpha !== 1 ? { alphaMultiplier: interpolatedAlpha } : {}),
@@ -3632,6 +3630,14 @@ function buildGraphicFrameContext(
         });
       }
       elements = interpolatedElements;
+    }
+    if (brightness && elements.length) {
+      const item = elements[0];
+      // Don't distribute a layer correction across siblings or overwrite an instance effect.
+      if (elements.length === 1 && item?.kind === 'symbol' && item.symbolType === 'graphic' &&
+          !item.rgbTransform && !item.rgbaTransform && !item.instanceFilters?.some(filter => filter.enabled)) {
+        elements = [{ ...item, rgbTransform: brightness }];
+      } else layerReasons.push('Unsupported frame color transform');
     }
     if (opacity !== 1 && elements.length) {
       const item = elements[0];
