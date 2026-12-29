@@ -663,6 +663,12 @@ export class TimelineUiStore {
     this.patch({ playbackLoopRange: null });
   }
 
+  /** Reset only the local project view, preserving a recovered playhead. */
+  resetProjectView(): void {
+    const { zoom, scrollPx, expanded, viewMode, focusedTrackLayerId } = INITIAL_STATE;
+    this.patch({ zoom, scrollPx, expanded, viewMode, focusedTrackLayerId });
+  }
+
   /** Reset playhead + scroll + transient shot states on shot change. Zoom is intentionally kept. */
   resetForShot(): void {
     if (

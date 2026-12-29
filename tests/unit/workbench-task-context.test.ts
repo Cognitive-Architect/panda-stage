@@ -323,6 +323,63 @@ it('restores the local camera and timeline without importing another take’s tr
   home.dispose();
 });
 
+it.each([true, false])('keeps the previous project’s close-up out of a new project (closed first: %s)', closed => {
+  const stores = fixture();
+  const data = new Map<string, string>();
+  const storage = { getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => { data.set(key, value); } };
+  const first = stores.editor.getSnapshot()!.project;
+  // Even a copied project can have the same project, shot and layer IDs.
+  const owner = bindWorkbenchReturnAddresses(storage, stores);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ zoom: 2, currentTimeMs: 250 });
+  stores.timeline.setFocusedTrackLayerId(IDS.layerChar);
+  stores.timeline.setZoom(4, 360);
+  stores.timeline.setExpanded(false);
+  stores.timeline.setViewMode('graph');
+  stores.viewport.setMode('actual');
+  stores.viewport.navigate(8, { x: 3000, y: -1700 });
+  stores.editor.clear();
+  stores.viewport.reset();
+  stores.timeline.resetProjectView();
+  stores.editor.open('project', first);
+  expect(stores.viewport.getSnapshot().navigation.zoom).toBe(8);
+  if (closed) stores.editor.clear();
+  stores.editor.open('copy', first);
+  const expectFresh = () => {
+    expect(stores.viewport.getSnapshot()).toMatchObject({ mode: 'fit', navigation: { zoom: 1, pan: { x: 0, y: 0 } } });
+    expect(stores.timeline.getSnapshot()).toMatchObject({
+      zoom: 1, scrollPx: 0, expanded: true, viewMode: 'dopesheet', focusedTrackLayerId: null,
+    });
+    expect(stores.editor.getSnapshot()?.dirty).toBe(false);
+  };
+  expectFresh();
+  stores.editor.clear();
+  stores.editor.open('project', first);
+  expect(stores.viewport.getSnapshot().navigation.zoom).toBe(8);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ viewMode: 'graph', zoom: 4 });
+  stores.editor.open('copy', first);
+  expectFresh();
+  owner.dispose();
+});
+
+it('keeps a legacy project’s playhead and selection when changing from another project’s graph view', () => {
+  const stores = fixture();
+  const project = stores.editor.getSnapshot()!.project;
+  const context = captureRecoveryEditingContext(project, stores)!;
+  let serialized = JSON.stringify([{ projectRoot: 'legacy', projectId: project.id, savedAtMs: 1, context }]);
+  const owner = bindWorkbenchReturnAddresses({
+    getItem: () => serialized, setItem: (_key, value) => { serialized = value; },
+  }, stores);
+  stores.timeline.setViewMode('graph');
+  stores.timeline.seek(1_000, 3_000);
+  stores.viewport.navigate(8, { x: 3000, y: -1700 });
+  stores.editor.open('legacy', project);
+  expect(stores.viewport.getSnapshot().navigation.zoom).toBe(1);
+  expect(stores.timeline.getSnapshot()).toMatchObject({ currentTimeMs: 250, zoom: 1, viewMode: 'dopesheet' });
+  expect(stores.selection.getSelectedLayerId()).toBe(IDS.layerAsset);
+  owner.dispose();
+});
+
 it('flushes the browser-owned return address on pagehide and removes its listener on disposal', () => {
   vi.useFakeTimers();
   const stores = fixture();

@@ -210,7 +210,7 @@ export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, cont
     // One scheduled write at most per interval, even during continuous playback.
     if (timer === undefined) timer = setTimeout(flush, 750);
   };
-  const reconcile = () => {
+  const reconcile = (alreadyOpen = false) => {
     const next = editor.getProjectInstanceId();
     if (instance === next) { changed(); return; }
     flush();
@@ -219,23 +219,25 @@ export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, cont
     const snapshot = editor.getSnapshot();
     if (!snapshot || next === null) return;
     const record = readReturnAddresses(storage).find(row => row.projectRoot === snapshot.projectRoot && row.projectId === snapshot.project.id);
-    if (record) {
-      restoring = true;
-      try {
-        restoreRecoveryEditingContext(snapshot.project, record.context, contextOwners);
-        const { view, context } = record;
-        const shot = snapshot.project.shots.find(row => row.id === context.shotId);
-        if (view && shot && stagePickEditingScope(snapshot.project, shot.id).key === context.scopeKey) {
-          timeline.setZoom(view.zoom, view.scrollPx);
-          timeline.setExpanded(view.expanded);
-          timeline.setViewMode(view.viewMode);
-          timeline.setFocusedTrackLayerId(shot.layers.some(l => l.id === view.focusedTrackLayerId) ? view.focusedTrackLayerId : null);
-          if (viewport.getSnapshot().mode !== view.mode) viewport.setMode(view.mode);
-          viewport.navigate(view.canvasZoom, view.pan);
-        }
+    restoring = true;
+    try {
+      if (record) restoreRecoveryEditingContext(snapshot.project, record.context, contextOwners);
+      const shot = record && snapshot.project.shots.find(row => row.id === record.context.shotId);
+      if (record?.view && shot && stagePickEditingScope(snapshot.project, shot.id).key === record.context.scopeKey) {
+        const { view } = record;
+        timeline.setZoom(view.zoom, view.scrollPx);
+        timeline.setExpanded(view.expanded);
+        timeline.setViewMode(view.viewMode);
+        timeline.setFocusedTrackLayerId(shot.layers.some(l => l.id === view.focusedTrackLayerId) ? view.focusedTrackLayerId : null);
+        if (viewport.getSnapshot().mode !== view.mode) viewport.setMode(view.mode);
+        viewport.navigate(view.canvasZoom, view.pan);
+      } else if (!alreadyOpen) {
+        // These stores outlive a Project. Do not checkpoint the last editor's
+        // zoom and pan under a new root, even across an intervening close.
+        viewport.reset();
+        timeline.resetProjectView();
       }
-      finally { restoring = false; }
-    }
+    } finally { restoring = false; }
     changed();
   };
   let previousViewport = viewport.getSnapshot();
@@ -246,7 +248,7 @@ export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, cont
       previousViewport = next;
       changed();
     })];
-  reconcile();
+  reconcile(true);
   return { flush, dispose() { unsubscribe.forEach(off => off()); flush(); } };
 }
 
