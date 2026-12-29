@@ -1,4 +1,6 @@
-import { summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
+import { discoverFlaSourceMotionRanges, summarizeFlaSourceMotion } from '../services/fla-source-motion-range';
+import { prepareFlaStaticSnapshotDisplaySource } from '../services/fla-static-snapshot-svg-builder';
+import type { FlaMotionCursor } from '../../shared/fla-static-snapshot-api';
 import { AnimationMotionOccurrenceSchema, type AnimationMotionOccurrence } from '../../domain/models/animation';
 import { randomUUID } from 'node:crypto';
 import type { ArsenalHandoffPresentationPins, ArsenalInspectionHandoff } from '../../shared/fla-library-api';
@@ -24,6 +26,7 @@ import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
 
 type SequenceJob = {
+  directorMotion?: { range: FlaSourceMotionRange; guarded: boolean };
   id: string;
   range: FlaFrameSequenceRange;
   completedFrameCount: number;
@@ -360,12 +363,15 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     async motionForSequence(sessionId: string, sequenceId: string, mayPreview: (source: string) => boolean):
       Promise<AnimationMotionOccurrence | null | undefined> {
       for (const job of jobs.values()) {
-        if (!job.result?.ok || job.result.sessionId !== sessionId || !job.symbol?.motionSelection) continue;
+        if (!job.result?.ok || job.result.sessionId !== sessionId || !job.symbol) continue;
+        const direct = job.sequence?.directorMotion;
+        if (!job.symbol.motionSelection && !direct) continue;
         const { previewId, sourceTimelineIndex } = job.symbol;
         const sequence = job.sequence;
         if (!previewId || sequence?.id !== sequenceId || sequence.status !== 'completed') return null;
-        const result = await this.symbolFrames(job.id, previewId, '', 0, 5, undefined, mayPreview);
-        if (!result.ok || job.sequence !== sequence || !mayPreview(job.sourcePath)) return null;
+        const allowed = direct && !direct.guarded ? () => true : mayPreview;
+        const result = await this.symbolFrames(job.id, previewId, '', 0, 5, direct?.range, allowed);
+        if (!result.ok || job.sequence !== sequence || !allowed(job.sourcePath)) return null;
         const motion = result.data.motion as ReturnType<typeof summarizeFlaSourceMotion>;
         if (motion?.status !== 'measured') return null;
         return AnimationMotionOccurrenceSchema.parse({ ...motion.occurrence,
@@ -636,7 +642,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
               nextCommand: { name: 'library.inspect', params: { ...selected.motionOrigin, ...target, expectedSource: pin.metadata,
                 frameIndex: startFrameIndex, motionSelection: { ...selected.motionSelection, startFrameIndex, endFrameIndex } } } };
           });
-          return ok({ jobId: id, previewId, ...identity, frameCount, frameRate, context, segments, sourceDigest: pin.digest });
+          const adjacent = cuts.length > 1 && cuts.every((cut, i) => !i || cut.startFrameIndex === cuts[i - 1]!.endFrameIndex + 1);
+          const begin = segments[0]!.nextCommand;
+          const combinedNextCommand = adjacent ? { name: begin.name, params: { ...begin.params,
+            motionSelection: { ...begin.params.motionSelection, endFrameIndex: cuts.at(-1)!.endFrameIndex } } } : undefined;
+          return ok({ jobId: id, previewId, ...identity, frameCount, frameRate, context, segments, sourceDigest: pin.digest,
+            ...(combinedNextCommand && { combinedNextCommand }) });
         }
         const range = FlaFrameSequenceRangeSchema.safeParse({ renderTargetId, startFrameIndex: first.frameIndex, endFrameIndex: last.frameIndex });
         return ok({ jobId: id, previewId, ...identity, renderTargetId, frameCount, frameRate,
@@ -812,7 +823,28 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return ok({ jobId: id, previewId, status: preview.status, accepted: preview.status === 'cancelled' });
     },
     hasFrameSequence: Boolean(sequences && snapshots),
-    startSequence(id: string, range: FlaFrameSequenceRange): DesktopAutomationResult {
+    async motionChoices(id: string, previewId: string, signal: AbortSignal, cursor?: FlaMotionCursor) {
+      const current = live(id);
+      const symbol = current?.job.symbol;
+      if (!current || !symbol || symbol.previewId !== previewId) return;
+      const bytes = service.getSession(current.result.sessionId)?.sourceBytes;
+      if (!bytes || !/\.fla$/iu.test(current.job.sourcePath) || symbol.archiveEntry) return;
+      const execution = { shouldContinue: () => !signal.aborted && live(id)?.job === current.job && symbol.previewId === previewId,
+        yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) };
+      const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'catalog', execution);
+      if (!prepared.ok || !execution.shouldContinue()) return;
+      const target = symbol.sourceTimelineIndex === undefined ? { sourceLibraryItemName: symbol.libraryItemName }
+        : { sourceTimelineIndex: symbol.sourceTimelineIndex };
+      const page = await discoverFlaSourceMotionRanges(prepared.source, execution, cursor, target);
+      if (!execution.shouldContinue() || !await this.verifyLibrarySource(id) || !execution.shouldContinue()) return;
+      return { kind: 'motion-ranges' as const, next: page.next, items: page.rows.flatMap(({ query, motion }) => {
+        const { occurrenceSymbol, sourceLayerName, startFrameIndex, endFrameIndex } = query;
+        return sourceLayerName && occurrenceSymbol.length <= 500 && sourceLayerName.length <= 500
+          ? [{ subject: { occurrenceSymbol, sourceLayerName }, startFrameIndex, endFrameIndex,
+            pathLength: motion.pathLength, turns: motion.turns, keyframes: motion.replay.keyframes }] : [];
+      }).sort((a, b) => b.pathLength - a.pathLength) };
+    },
+    startSequence(id: string, range: FlaFrameSequenceRange, directorMotion?: SequenceJob['directorMotion']): DesktopAutomationResult {
       const current = live(id);
       if (!current) return missing();
       if (!sequences || !snapshots) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA frame sequence renderer is unavailable.' };
@@ -825,7 +857,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (range.endFrameIndex >= target.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The range exceeds the source frame count.' };
       if (job.sequence?.status === 'running') return { ok: false, code: 'UNAVAILABLE', message: 'Cancel or finish the current frame sequence first.' };
       if (job.sequence) sequences.store.releaseSequence(job.sequence.id);
-      const sequence: SequenceJob = { id: randomUUID(), range, completedFrameCount: 0, status: 'running' };
+      const sequence: SequenceJob = { id: randomUUID(), range, completedFrameCount: 0, status: 'running', directorMotion };
       job.sequence = sequence;
       const stopListening = sequences.store.subscribe(progress => {
         if (progress.sessionId === result.sessionId && progress.requestId === sequence.id) {

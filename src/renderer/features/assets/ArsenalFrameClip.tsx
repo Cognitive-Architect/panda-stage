@@ -1,8 +1,9 @@
-import { useEffect, useRef } from 'react';
-import { Scissors } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Activity, ChevronFirst, ChevronLast, Scissors } from 'lucide-react';
 import { ANIMATION_MAX_FRAMES } from '../../../domain/models/animation';
-import type { FlaLibraryClip } from '../../../shared/fla-library-api';
-import { IconButton } from '../../ui';
+import type { FlaLibraryClip, FlaLibraryResult } from '../../../shared/fla-library-api';
+import { Button, IconButton } from '../../ui';
+import type { Invoke } from './FlaPictureGrid';
 import type { StagePreview } from './useArsenalRehearsal';
 
 export function clipIssue(clip: FlaLibraryClip | undefined, preview?: StagePreview) {
@@ -12,16 +13,53 @@ export function clipIssue(clip: FlaLibraryClip | undefined, preview?: StagePrevi
   const count = preview?.target.frameCount ?? 0;
   if (start < 0 || end < 0 || start >= count || end >= count) return '范围 1–' + count;
   if (start > end) return '起点晚于终点';
+  if (clip.subject && (start === end || end - start >= 24)) return '部件动作 2–24 帧';
   if (end - start + 1 > ANIMATION_MAX_FRAMES) return '最多 ' + ANIMATION_MAX_FRAMES + ' 帧';
   return '';
 }
 
-export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled }: {
+type Page = Extract<FlaLibraryResult, { kind: 'motion-ranges' }>;
+type Motion = Page['items'][number];
+
+function intervals(row: Motion) {
+  const starts = [row.startFrameIndex];
+  for (const frame of [...row.keyframes, ...row.turns].sort((a, b) => a - b)) {
+    if (frame >= starts.at(-1)! + 2 && frame < row.endFrameIndex) starts.push(frame);
+  }
+  return starts.map((startFrameIndex, i) => ({ startFrameIndex, endFrameIndex: (starts[i + 1] ?? row.endFrameIndex + 1) - 1 }));
+}
+
+export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled, invoke }: {
+  invoke?: Invoke;
   preview: StagePreview; value?: FlaLibraryClip; onChange(clip?: FlaLibraryClip): void; onSeek(index: number): void; disabled: boolean;
 }) {
   const { frameCount, selectedFrameIndex = 0 } = preview.target;
   const issue = clipIssue(value, preview);
   const edited = useRef<FlaLibraryClip | undefined>(undefined);
+  const [page, setPage] = useState<Page>();
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState('');
+  const request = useRef(0);
+  useEffect(() => {
+    setPage(undefined);
+    setMessage('');
+    setLoading(false);
+    return () => { request.current++; };
+  }, [preview.jobId]);
+  async function find(cursor?: Page['next']) {
+    if (!invoke || loading) return;
+    const id = ++request.current;
+    setMessage('');
+    setLoading(true);
+    try {
+      const result = await invoke({ kind: 'motion-ranges', jobId: preview.jobId, previewId: preview.previewId, cursor });
+      if (id !== request.current || result?.kind !== 'motion-ranges') return;
+      setPage(result);
+      if (!result.items.length) setMessage('这段未核到连续部件');
+    } catch (error) {
+      if (id === request.current) setMessage(error instanceof Error ? error.message : '暂时无法查找动作');
+    } finally { if (id === request.current) setLoading(false); }
+  }
   const change = (next: FlaLibraryClip) => {
     edited.current = next.startFrameIndex === selectedFrameIndex ? undefined : next;
     onChange(next);
@@ -39,7 +77,11 @@ export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled }:
     return () => window.clearTimeout(timer);
   }, [disabled, value, issue, onSeek]);
   const title = preview.suggestedClip ? '从当前帧选段' : value ? '恢复整段' : '从当前帧选段';
+  const selected = page?.items.find(row => row.subject === value?.subject);
   return <div className="arsenal-frame-clip">
+    {invoke && <IconButton aria-label="查找部件动作" title="查找部件动作" aria-pressed={!!page} disabled={disabled || loading}
+      icon={<Activity size={16} />} variant={page ? 'primary' : 'secondary'}
+      onClick={() => { if (page) { setPage(undefined); setMessage(''); } else void find(); }} />}
     <IconButton aria-label="动画选段" title={title} aria-pressed={!!value} disabled={disabled}
       icon={<Scissors size={16} />} variant={value ? 'primary' : 'secondary'}
       onClick={() => onChange(preview.suggestedClip ?? (value ? undefined : {
@@ -54,6 +96,33 @@ export function ArsenalFrameClip({ preview, value, onChange, onSeek, disabled }:
         value={Number.isFinite(value.endFrameIndex) ? value.endFrameIndex + 1 : ''}
         onChange={e => change({ ...value, endFrameIndex: e.target.valueAsNumber - 1 })} />
       <span role={issue ? 'alert' : 'status'}>{issue || (value.endFrameIndex - value.startFrameIndex + 1) + ' 帧'}</span>
+      {value.subject && !issue && <>
+        <IconButton aria-label="选段前一帧" title="选段前一帧" variant="secondary" disabled={disabled || value.startFrameIndex === 0}
+          icon={<ChevronFirst size={16} />} onClick={() => onSeek(value.startFrameIndex - 1)} />
+        <IconButton aria-label="选段后一帧" title="选段后一帧" variant="secondary" disabled={disabled || value.endFrameIndex + 1 >= frameCount}
+          icon={<ChevronLast size={16} />} onClick={() => onSeek(value.endFrameIndex + 1)} />
+      </>}
     </>}
+    {(loading || message) && <span role="status">{loading ? '查找中' : message}</span>}
+    {page && <div className="arsenal-motion-choices">
+      {page.items.map(({ subject, startFrameIndex: start, endFrameIndex: end, pathLength, turns }, i) => {
+        const label = subject.sourceLayerName + ' · ' + subject.occurrenceSymbol + ' · ' + (start + 1) + '–' + (end + 1);
+        return <Button key={i} aria-label={label} title={label + ' · 路程 ' + pathLength.toFixed(1) + ' · 转向 ' + turns.length + ' 次'}
+          disabled={disabled || loading} variant={value?.subject === subject ? 'primary' : 'secondary'}
+          onClick={() => change({ startFrameIndex: start, endFrameIndex: end, subject })}>{label}</Button>;
+      })}
+      {page.next && <Button variant="secondary" disabled={disabled || loading} onClick={() => void find(page.next)}>继续查找</Button>}
+    </div>}
+    {selected && value && <div className="arsenal-motion-choices">{intervals(selected).map(part => {
+      const { startFrameIndex: start, endFrameIndex: end } = part;
+      const included = start >= value.startFrameIndex && end <= value.endFrameIndex;
+      const text = (start + 1) + '–' + (end + 1);
+      return <Button key={start} variant={included ? 'primary' : 'secondary'} disabled={disabled || loading}
+        aria-label={'选取 ' + text} title="点击相邻段连选" aria-pressed={included} onClick={() => {
+          if (start === value.endFrameIndex + 1) change({ ...value, endFrameIndex: end });
+          else if (end + 1 === value.startFrameIndex) change({ ...value, startFrameIndex: start });
+          else change({ ...part, subject: selected.subject });
+        }}>{text}</Button>;
+    })}</div>}
   </div>;
 }

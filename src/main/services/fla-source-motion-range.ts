@@ -1,11 +1,10 @@
 import type { FlaSourceMotionRangeEvidence, FlaSourceMotionRangeQuery } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotDisplaySource, FlaStaticSnapshotDisplaySourceExecution } from './fla-static-snapshot-display-list-adapter';
 import type { FlaDisplayListElement } from './fla-display-list-resolver';
-import type { DesktopLibraryCommand } from '../../shared/desktop-automation-api';
+import type { FlaMotionCursor } from '../../shared/fla-static-snapshot-api';
 
 type SymbolElement = Extract<FlaDisplayListElement, { kind: 'symbol' }>;
 type Measured = Extract<FlaSourceMotionRangeEvidence, { status: 'measured' }>;
-type Cursor = Omit<NonNullable<Extract<DesktopLibraryCommand, { name: 'library.motion' }>['resume']>, 'relativePath' | 'digest'>;
 const unknown = (reason: string): FlaSourceMotionRangeEvidence => ({ status: 'unknown', reason });
 
 /** A held/tweened instance has a real authored address even when its selected
@@ -68,7 +67,9 @@ export async function observeFlaSourceMotionRange(source: FlaStaticSnapshotDispl
     const current = { symbol: element.libraryItemName, layerName: layer.name, authoredSpanStart: element.sourceParentFrameSpanStart, sourceAddress: address };
     if (occurrence && (occurrence.sourceAddress !== current.sourceAddress || occurrence.layerName !== current.layerName)) return stopped('AUTHORED_OCCURRENCE_CHANGED');
     occurrence ??= current;
-    samples.push({ frameIndex, x: matrix.tx, y: matrix.ty, authoredSpanStart: current.authoredSpanStart });
+    const { a, b, c, d } = matrix;
+    samples.push({ frameIndex, x: matrix.tx, y: matrix.ty, authoredSpanStart: current.authoredSpanStart,
+      axes: { a, b, c, d }, tween: element.sourceParentSpanTweenType });
     if (execution) await execution.yieldToEventLoop();
   }
   if (!occurrence || execution && !execution.shouldContinue()) return unknown('CONTEXT_CHANGED');
@@ -101,7 +102,18 @@ export function summarizeFlaSourceMotion(evidence: Extract<FlaSourceMotionRangeE
   const elapsedMs = steps.length * 1000 / frameRate;
   if (![delta.x, delta.y, elapsedMs, pathLength * frameRate, ...distances.map(distance => distance * frameRate)].every(Number.isFinite))
     return undefined;
-  return { status: 'measured', basis: 'source-origin-translation',
+  const keyframes = samples.filter(s => s.authoredSpanStart === s.frameIndex).map(s => s.frameIndex);
+  const pauses = samples.flatMap((s, i) => i && distances[i - 1]! > epsilon && distances[i]! <= epsilon ? [s.frameIndex] : []);
+  const checkpoints = new Set([first.frameIndex, last.frameIndex, ...turns, ...pauses, samples[excursions.indexOf(maxExcursion)]!.frameIndex]);
+  const replay = {
+    keyframes, pauses, poses: samples.filter(s => checkpoints.has(s.frameIndex)),
+    skeleton: samples.some(s => s.tween?.toLowerCase() === 'ik pose') ? 'authored-ik-pose' : 'unknown',
+    continuity: 'same-authored-occurrence', contact: 'unknown', emotion: 'unknown',
+    neighbourhoods: [...new Set([...turns, ...pauses])].map(frameIndex => ({
+      frameIndex, startFrameIndex: Math.max(first.frameIndex, frameIndex - 1), endFrameIndex: Math.min(last.frameIndex, frameIndex + 1),
+    })),
+  };
+  return { status: 'measured', basis: 'source-origin-translation', replay,
     occurrence: { ...occurrence, authoredSpanStart: first.authoredSpanStart ?? occurrence.authoredSpanStart },
     samples, delta, direction, pathLength, elapsedMs, frameRate, turns, maxExcursion,
     peakFrame: samples[excursions.indexOf(maxExcursion)]!.frameIndex,
@@ -114,11 +126,13 @@ export function summarizeFlaSourceMotion(evidence: Extract<FlaSourceMotionRangeE
  * Each claimed displacement is then measured by the existing precise observer.
  * The unvisited spans and unsupported pose/loop/sound stay explicitly unknown. */
 export async function discoverFlaSourceMotionRanges(source: FlaStaticSnapshotDisplaySource, execution: FlaStaticSnapshotDisplaySourceExecution,
-  cursor?: Cursor) {
+  cursor?: FlaMotionCursor, only?: { sourceLibraryItemName: string } | { sourceTimelineIndex: number }) {
   const targets = [
-    ...source.sceneTimelines.map(t => ({ identity: { sourceTimelineIndex: t.index }, spans: t.frameSpanIndex,
+    ...source.sceneTimelines.filter(t => !only || 'sourceTimelineIndex' in only && t.index === only.sourceTimelineIndex)
+      .map(t => ({ identity: { sourceTimelineIndex: t.index }, spans: t.frameSpanIndex,
       build: (frame: number) => source.buildSceneFrameContext(t.xml, frame, 'scene:' + t.index) })),
-    ...source.graphicSymbols.map(t => ({ identity: { sourceLibraryItemName: t.sourceLibraryItemName }, spans: t.frameSpanIndex,
+    ...source.graphicSymbols.filter(t => !only || 'sourceLibraryItemName' in only && t.sourceLibraryItemName === only.sourceLibraryItemName)
+      .map(t => ({ identity: { sourceLibraryItemName: t.sourceLibraryItemName }, spans: t.frameSpanIndex,
       build: (frame: number) => source.buildGraphicFrameContext(t.timelineXml, t.frameSpanIndex, frame, 'graphic:' + t.sourceLibraryItemName) })),
   ];
   let attempts = 0, representativeFrames = 0, unknownRanges = 0;

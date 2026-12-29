@@ -56,6 +56,10 @@ it('looks up a symbol by board code, previews another frame and places only on e
       skipped: 0, next: null, items: [{ ...item.companions[0], related: [item.relativePath] }] } };
     if (op.kind === 'thumbnail') return { status: 'fla-symbols', result: { kind: 'thumbnail', pngBase64: 'CCCC' } };
     if (op.kind === 'companion') return { status: 'fla-symbols', result: { kind: 'companion', pngBase64: 'BBBB', companionDigest: 'a'.repeat(64) } };
+    if (op.kind === 'motion-ranges') return { status: 'fla-symbols', result: { kind: 'motion-ranges', items: [
+      { startFrameIndex: 40, endFrameIndex: 59, turns: [46], keyframes: [40, 50, 55], pathLength: 20,
+        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手' } },
+    ] } };
     if (op.kind === 'rehearse') return { status: 'fla-symbols', result: { kind: 'rehearsal', sequenceId: version,
       fps: 30, canvas: { width: 120, height: 60 }, frames: Array.from({ length: 60 }, (_, frameIndex) => ({
         frameIndex, x: frameIndex, y: 0, width: 60, height: 60, pngBase64: frameIndex === 0 ? 'EEEE' : 'FFFF',
@@ -404,6 +408,16 @@ it('looks up a symbol by board code, previews another frame and places only on e
     expect(button('试播逐帧动画')).toBeTruthy();
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     expect(onPlaceFlaSymbol).not.toHaveBeenCalled();
+    const control = (name: string) => trial.querySelector<HTMLButtonElement>('[aria-label="' + name + '"]')!;
+    await act(async () => control('查找部件动作').click());
+    await act(async () => control('手 · 伸手 · 41–60').click());
+    await act(async () => control('选取 51–55').click());
+    await act(async () => control('选取 56–60').click());
+    await act(async () => button('试播逐帧动画').click());
+    expect(submitted).toHaveBeenCalledWith({ kind: 'fla-symbols', libraryToken: token,
+      operation: { kind: 'rehearse', jobId: entryId, previewId: version, clip: { startFrameIndex: 50, endFrameIndex: 59,
+        subject: { sourceLayerName: '手', occurrenceSymbol: '伸手' } } } });
+    await act(async () => button('暂停试播').click());
     await act(async () => { mode.value = 'snapshot'; mode.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(figure.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     submitted.mockRejectedValueOnce(Error('来源已变化，请重新精查。'));

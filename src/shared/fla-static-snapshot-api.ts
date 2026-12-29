@@ -142,10 +142,16 @@ export const FlaSourceMotionRangeSchema = z.strictObject({
 }).refine(range => range.endFrameIndex > range.startFrameIndex && range.endFrameIndex - range.startFrameIndex < 24,
   'Choose 2–24 contiguous source frames.');
 export type FlaSourceMotionRange = z.infer<typeof FlaSourceMotionRangeSchema>;
+const cursorIndex = z.int().nonnegative();
+export const FlaMotionCursorSchema = z.strictObject({
+  target: cursorIndex, layer: cursorIndex, span: cursorIndex, window: cursorIndex, element: cursorIndex,
+});
+export type FlaMotionCursor = z.infer<typeof FlaMotionCursorSchema>;
 // Internal Main catalog request only, bound to the already inspected target.
 export type FlaSourceMotionRangeQuery = FlaSourceMotionRange & ({ sourceLibraryItemName: string } | { sourceTimelineIndex: number });
 export type FlaSourceMotionRangeEvidence = { status: 'measured'; occurrence: { symbol: string; layerName: string; authoredSpanStart: number; sourceAddress: string };
-  samples: { frameIndex: number; x: number; y: number; authoredSpanStart?: number }[] } | { status: 'unknown'; reason: string };
+  samples: { frameIndex: number; x: number; y: number; authoredSpanStart?: number; tween?: string;
+    axes?: { a: number; b: number; c: number; d: number } }[] } | { status: 'unknown'; reason: string };
 
 export const FLA_RENDERABLE_TARGET_DIRECTORY_PAGE_SIZE = 64;
 

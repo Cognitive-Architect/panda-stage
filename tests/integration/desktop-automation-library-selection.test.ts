@@ -20,6 +20,7 @@ import type { Project } from '../../src/domain/models/project';
 import { createDesktopLibraryInspectionQueue } from '../../src/main/ipc/desktop-library-inspection-queue';
 import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import * as windowsVolume from '../../src/main/services/windows-volume';
+import * as motionRanges from '../../src/main/services/fla-source-motion-range';
 import * as selectedVersions from '../../src/main/services/selected-source-version';
 import * as durableWrites from '../../src/main/services/fla-commit-primitives';
 import { createLibraryVisualSearch } from '../../src/main/ipc/desktop-library-visual';
@@ -363,6 +364,19 @@ it('finds the named hand moving after F23 and returning to its start without sti
     let page = (await run('library.motion', { roots: [dir], minPathLength: 20, minTurns: 1 })).data;
     expect(page.candidates).toEqual([]);
     const first = page.continuations[0];
+    const originalDiscover = motionRanges.discoverFlaSourceMotionRanges;
+    const discover = vi.spyOn(motionRanges, 'discoverFlaSourceMotionRanges');
+    const time = vi.spyOn(Date, 'now');
+    try {
+      discover.mockImplementationOnce(async (source, execution, cursor) =>
+        originalDiscover(source, { ...execution, yieldToEventLoop: async () => {
+          await execution.yieldToEventLoop();
+          time.mockReturnValue(Date.now() + 9000);
+        } }, cursor));
+      const expired = (await run('library.motion', { roots: [dir] })).data;
+      expect(expired).toMatchObject({ coverage: { budgetLimited: true },
+        continuations: [{ name: 'library.motion', params: { resume: { relativePath: 'return.fla', element: 0 } } }] });
+    } finally { time.mockRestore(); discover.mockRestore(); }
     for (let i = 0; i < 4 && page.continuations.length; i++) {
       const next = page.continuations[0];
       page = (await run(next.name, next.params)).data;
@@ -389,6 +403,8 @@ it('finds the named hand moving after F23 and returning to its start without sti
       ['临界折返', key(0, 23, 'right', 0) + key(23, 1, 'right', 10) + key(24, 12, 'right', 0)],
       ['末帧', key(0, 35, 'right', 0) + key(35, 1, 'right', 10)],
       ['同层追加', key(0, 2, 'still', 0) + extra(2, 0) + extra(3, 10) + extra(4, 0)],
+      ['落点近', key(0, 1, 'arm', 0) + key(1, 1, 'arm', 10) + key(2, 3, 'arm', 15)],
+      ['落点远', key(0, 1, 'arm', 0) + key(1, 1, 'arm', 10) + key(2, 3, 'arm', 25)],
     ];
     archive.file('DOMDocument.xml', document.replace(/<layers>[\s\S]*?<\/layers>/u, '<layers>' +
       cases.map(([name, frames]) => `<DOMLayer name="${name}"><frames>${frames}</frames></DOMLayer>`).join('') + '</layers>'));
@@ -399,6 +415,11 @@ it('finds the named hand moving after F23 and returning to its start without sti
       expect.objectContaining({ range: expect.objectContaining({ sourceLayerName: '末帧', endFrameIndex: 35 }) }),
       expect.objectContaining({ range: expect.objectContaining({ sourceLayerName: '同层追加', occurrenceSymbol: '乙/背面' }) }),
     ]));
+    const landings = moving.candidates.filter((row: { range: { sourceLayerName: string } }) => row.range.sourceLayerName.startsWith('落点'));
+    expect(landings).toMatchObject([15, 25].map(x => ({ motion: { replay: {
+      poses: [{ frameIndex: 0, x: 0 }, { frameIndex: 2, x }, { frameIndex: 4, x }],
+      neighbourhoods: [{ frameIndex: 2, startFrameIndex: 1, endFrameIndex: 3 }],
+    } } })));
   } finally { await close(); shelf.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -468,6 +489,16 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
       ]);
       expect(cut.context).toMatchObject({ before: null, after: 8 });
       expect(cut.nextCommand).toBeUndefined();
+      expect(cut.combinedNextCommand?.params.motionSelection).toMatchObject({
+        digest: match.sourceDigest, startFrameIndex: 0, endFrameIndex: 6, sourceLayerName: '向右',
+      });
+      const gap = (await run('library.inspect.frames', { ...preciseParams, motionCuts: [
+        { startFrameIndex: 0, endFrameIndex: 2 }, { startFrameIndex: 4, endFrameIndex: 7 },
+      ] })).data;
+      expect(gap.combinedNextCommand).toBeUndefined();
+      expect(precise.motion.replay).toMatchObject({ keyframes: [0], poses: [
+        { frameIndex: 0, x: 20 }, { frameIndex: 7, x: 90 },
+      ], emotion: 'unknown', contact: 'unknown' });
       await expect(run('library.inspect.frames', { ...preciseParams, motionCuts: [
         { startFrameIndex: 0, endFrameIndex: 8 },
       ] })).rejects.toThrow();
@@ -484,6 +515,30 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         layerName: '向右', symbol: '甲/背面', sourceTimelineIndex: 0,
       });
       expect(await jobs.motionForSequence(sessionId, selectedSequenceId, () => false)).toBeNull();
+      const browser = createFlaSymbolBrowser(() => jobs, undefined, undefined, { shelf });
+      try {
+        const read = async (operation: unknown) => FlaLibraryResultSchema.parse(
+          await browser.read(dir, FlaLibraryOperationSchema.parse(operation)));
+        const preview = await read({ kind: 'inspect', relativePath: 'movement.fla',
+          sourceVersion: match.sourceVersion, sourceTimelineIndex: 0 });
+        if (preview.kind !== 'preview') throw Error('Missing scene');
+        const ref = { jobId: preview.jobId, previewId: preview.previewId };
+        const choices = await read({ ...ref, kind: 'motion-ranges' });
+        if (choices.kind !== 'motion-ranges') throw Error('Missing motion choices');
+        expect(choices.items.map(row => row.subject.sourceLayerName)).toEqual(['向右', '向左']);
+        const clip = { startFrameIndex: 1, endFrameIndex: 6, subject: choices.items[0]!.subject };
+        const adopt = async (subject: typeof clip.subject) => {
+          const adopted = await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: { ...clip, subject } });
+          if (adopted.kind !== 'ready' || adopted.prepared.mode !== 'sequence') throw Error('Missing sequence');
+          const { manifest } = adopted.prepared;
+          expect(manifest.range).toMatchObject({ startFrameIndex: 1, endFrameIndex: 6 });
+          expect(await jobs.motionForSequence(manifest.sessionId, manifest.sequence.requestId, () => false))
+            .toMatchObject({ layerName: subject.sourceLayerName, sourceTimelineIndex: 0, symbol: '甲/背面' });
+          return manifest.sequence.requestId;
+        };
+        expect(await adopt(clip.subject)).not.toBe(await adopt(choices.items[1]!.subject));
+        await expect(adopt({ ...clip.subject, sourceLayerName: '不存在' })).rejects.toThrow();
+      } finally { browser.close(); }
       await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
         digest: '0'.repeat(64) } })).rejects.toThrow();
       await shelf.setAgentAccess(dir, { level: 1 });

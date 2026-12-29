@@ -197,7 +197,7 @@ async function ready(read: () => DesktopAutomationResult, signal: AbortSignal) {
 export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGenerator?: () => ThumbnailGenerator,
   index?: Parameters<typeof searchDesktopLibrary>[2], pictures: PictureServices = {}): FlaSymbolBrowser {
   const thumbnails = new Set<AbortController>();
-  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string; jobs: Jobs; sequenceId?: string } | undefined;
+  let active: { id: string; directory: string; relativePath: string; sourceVersion: string; archiveEntry?: string; expectedDigest?: string; jobs: Jobs; sequenceId?: string; subjectKey?: string } | undefined;
   let controller: AbortController | undefined;
   let rehearsal: { previewId: string; sequenceId: string; signal: AbortSignal } | undefined;
   function close() {
@@ -497,6 +497,13 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         if (snapshot.source.sha256 !== guarded.expectedDigest) throw Error('SOURCE_CHANGED_OR_RESTRICTED');
         (await pinHandoff(guarded))();
       }
+      if (operation.kind === 'motion-ranges') {
+        if (operation.previewId !== previewId) throw Error('预览已变化，请重新选择。');
+        const choices = await jobs.motionChoices(id, previewId, signal, operation.cursor);
+        if (guarded) (await pinHandoff(guarded))();
+        if (!choices || active?.id !== id) throw Error('此来源的动作暂时无法连续核对。');
+        return choices;
+      }
       if (operation.kind === 'companion') {
         // Companion media was not an exact submitted handoff candidate.
         // The director can explicitly open it through the ordinary source route.
@@ -539,15 +546,27 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
       } else if (mode === 'sequence' && (actions.sequence || actions.sequenceSample)) {
         const chosen = operation.clip ?? actions.sequence?.params.range;
         if (!chosen) throw Error('请先设置选段的起止帧。');
-        const parsed = FlaFrameSequenceRangeSchema.safeParse({ ...chosen, renderTargetId: snapshot.target.renderTargetId });
+        const { startFrameIndex, endFrameIndex } = chosen;
+        const parsed = FlaFrameSequenceRangeSchema.safeParse({ startFrameIndex, endFrameIndex, renderTargetId: snapshot.target.renderTargetId });
         if (!parsed.success || parsed.data.endFrameIndex >= snapshot.target.frameCount) throw Error('请检查选段的起止帧。');
         const range = parsed.data;
         const session = active!;
         const cached = session.sequenceId && jobs.sequenceManifest(id, session.sequenceId);
-        const reuse = cached && cached.range.renderTargetId === range.renderTargetId &&
+        const subject = operation.clip?.subject;
+        const subjectKey = subject && JSON.stringify([subject.occurrenceSymbol, subject.sourceLayerName]);
+        const reuse = cached && session.subjectKey === subjectKey && cached.range.renderTargetId === range.renderTargetId &&
           cached.range.startFrameIndex === range.startFrameIndex && cached.range.endFrameIndex === range.endFrameIndex;
-        const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range)).sequenceId);
+        const direct = subject && { range: { startFrameIndex, endFrameIndex, ...subject }, guarded: !!guarded };
+        if (direct && !reuse) {
+          const result = data(await jobs.symbolFrames(id, previewId, '', 0, 5, direct.range, guarded ? grant : () => true));
+          if (!z.object({ status: z.literal('measured') }).safeParse(result.motion).success)
+            throw Error('选段中部件发生变化，请调整起止帧或重新选取动作。');
+          if (guarded) (await pinHandoff(guarded))();
+          signal.throwIfAborted();
+        }
+        const sequenceId = reuse ? cached.sequence.requestId : z.uuid().parse(data(jobs.startSequence(id, range, direct)).sequenceId);
         session.sequenceId = sequenceId;
+        session.subjectKey = subjectKey;
         if (operation.kind === 'rehearse') {
           rehearsal = { previewId, sequenceId, signal };
           const selected = guarded ? undefined : jobs.shelfSelection(id, previewId);

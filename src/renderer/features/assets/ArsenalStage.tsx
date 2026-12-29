@@ -135,7 +135,7 @@ export function ArsenalStage({ shot, size, label, fullscreen, busy, locked, mess
         icon={<RotateCcw size={16} />} onClick={() => { setPosition(center); setPercent(65); }} /></>}
       {status && <span role={busy || pending ? 'status' : 'alert'}>{status}</span>}
       {sequence && preview && preview.target.frameCount > 1 &&
-        <ArsenalFrameClip preview={preview} value={range} onChange={onRange} onSeek={onSeek} disabled={busy || pending} />}
+        <ArsenalFrameClip invoke={invoke} preview={preview} value={range} onChange={onRange} onSeek={onSeek} disabled={busy || pending} />}
       {sequence && <IconButton aria-label={playLabel} title={playLabel} variant="secondary" disabled={busy || invalid}
         icon={pending ? <Square size={16} /> : playing ? <Pause size={16} /> : <Play size={16} />}
         onClick={() => void playback.toggle()} />}

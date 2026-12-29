@@ -4,7 +4,7 @@ import { ImageSequencePage, ImageSequenceSummary, ImageSequenceWindow } from './
 import { PsdLayerPathSchema, ReferenceMediaRangeSchema } from './asset-import-api';
 import { FlaFrameIntervalSchema, FlaFrameSequenceCommitRequestSchema } from './fla-frame-sequence-api';
 import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-api';
-import { FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
+import { FlaMotionCursorSchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
 
 export const MAX_LIBRARY_COVER_BYTES = 2 * 1024 * 1024;
 const FileIdentity = {
@@ -115,7 +115,9 @@ const ActorTrials = z.strictObject({ kind: z.literal('actor-trials'), items: z.a
   version: z.enum(['current','needs-recheck']),
 })).max(24), next: z.int().nonnegative().nullable() });
 
-export type FlaLibraryClip = z.infer<typeof FlaFrameIntervalSchema>;
+const MotionSubject = z.strictObject({ occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500) });
+const LibraryClip = FlaFrameIntervalSchema.safeExtend({ subject: MotionSubject.optional() });
+export type FlaLibraryClip = z.infer<typeof LibraryClip>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({
   actor: ActorName.nullable().optional(),
@@ -536,10 +538,11 @@ export const FlaLibraryOperationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect'), ...TimelineIdentity, frameIndex: z.int().nonnegative().optional(), expectedDigest: z.hash('sha256').optional() }).refine(oneTimeline),
   z.strictObject({ kind: z.literal('companion'), ...Selection, ...FileIdentity }),
   z.strictObject({ kind: z.literal('frame'), ...Selection, frameIndex: z.int().nonnegative() }),
-  z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: FlaFrameIntervalSchema.optional() }),
+  z.strictObject({ kind: z.literal('motion-ranges'), ...Selection, cursor: FlaMotionCursorSchema.optional() }),
+  z.strictObject({ kind: z.literal('rehearse'), ...Selection, clip: LibraryClip.optional() }),
   z.strictObject({ kind: z.literal('rehearsal-progress'), ...Selection }),
   z.strictObject({ kind: z.literal('rehearsal-stop'), ...Selection }),
-  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: FlaFrameIntervalSchema.optional() })
+  z.strictObject({ kind: z.literal('prepare'), ...Selection, mode: Mode, clip: LibraryClip.optional() })
     .refine(op => !op.clip || op.mode === 'sequence'),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid().optional() }),
 ]);
@@ -576,6 +579,10 @@ const MotionSample = z.strictObject({ kind: z.literal('motion'), frameIndex: z.i
   fps: z.number().positive().optional(), originalSize: OriginalSize.optional(), pngBase64: z.base64() });
 export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   ArsenalProfileSchema, Rehearsal, ActorTrials, ArsenalCollectionResultSchema, ActorWorkReport, ...ArsenalMaterialResultSchema.options,
+  z.strictObject({ kind: z.literal('motion-ranges'), next: FlaMotionCursorSchema.optional(), items: z.array(z.strictObject({
+    subject: MotionSubject, startFrameIndex: z.int().nonnegative(), endFrameIndex: z.int().nonnegative(),
+    turns: z.array(z.int().nonnegative()), keyframes: z.array(z.int().nonnegative()), pathLength: z.number().nonnegative(),
+  })).max(12) }),
   z.strictObject({ kind: z.literal('source-retrieved'), ...FileIdentity }),
   z.strictObject({ kind: z.literal('media'), items: z.array(LibraryMediaItem).max(48), skipped: z.int().nonnegative(), next: z.int().nonnegative().nullable() }),
   z.strictObject({ kind: z.literal('audio-similar'), results: z.array(LibraryAudioComparisonSchema).max(12),

@@ -106,7 +106,7 @@ import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-ap
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
 import { FlaLibrarySequenceManifestSchema } from './fla-library-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
-import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaSourceMotionRangeSchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
+import { FlaMotionCursorSchema, FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaSourceMotionRangeSchema, FlaStaticSnapshotCommitRequestSchema, FlaSymbolVisibilitySchema } from './fla-static-snapshot-api';
 import { FlaPartPickSchema, FlaPartRefetchRequestSchema } from './fla-part-preview-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { ImageSequenceImport, ImageSequenceWindow, VideoAudioImport, VideoFramesImport } from './library-image-sequence-api';
@@ -2234,8 +2234,7 @@ export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
     minDisplacement: z.number().nonnegative().optional(), maxDisplacement: z.number().nonnegative().optional(),
     minPathLength: z.number().nonnegative().optional(), minExcursion: z.number().nonnegative().optional(),
     minTurns: z.int().min(0).max(22).optional(),
-    resume: z.strictObject({ digest: z.hash('sha256'), relativePath: z.string().min(1).max(32_767),
-      target: TimeMsSchema, layer: TimeMsSchema, span: TimeMsSchema, window: TimeMsSchema, element: TimeMsSchema }).optional(),
+    resume: FlaMotionCursorSchema.extend({ digest: z.hash('sha256'), relativePath: z.string().min(1).max(32_767) }).optional(),
     minSpeed: z.number().nonnegative().optional(), maxSpeed: z.number().nonnegative().optional(),
   }).refine(c => (c.minDisplacement ?? 0) <= (c.maxDisplacement ?? Infinity) && (c.minSpeed ?? 0) <= (c.maxSpeed ?? Infinity)),
   z.strictObject({ name: z.literal('library.search'), roots: z.array(ProjectPathSchema).min(1).max(16),

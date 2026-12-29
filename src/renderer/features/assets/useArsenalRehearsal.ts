@@ -21,7 +21,7 @@ export function useArsenalRehearsal(invoke: Invoke, selection?: StagePreview, ra
     setClip(undefined);
     setMessage('');
     return () => cancel.current?.();
-  }, [jobId, previewId, invoke, range?.startFrameIndex, range?.endFrameIndex]);
+  }, [jobId, previewId, invoke, range?.startFrameIndex, range?.endFrameIndex, range?.subject?.sourceLayerName, range?.subject?.occurrenceSymbol]);
 
   useEffect(() => {
     if (!clip || !playing) return;

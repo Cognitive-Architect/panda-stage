@@ -1058,7 +1058,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 title="保留当前帧并记录关联差异">记入选集</Button>
             </form>}
             {!trial && mode === 'sequence' && preview.target.frameCount > 1 &&
-              <ArsenalFrameClip preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}
+              <ArsenalFrameClip invoke={invoke} preview={preview} value={clip} onChange={setClip} onSeek={seek} disabled={!!activity} />}
             {onPlace && <IconButton aria-label="镜头试摆" title="在当前镜头试摆" variant="secondary"
               disabled={!!activity || frame !== preview.target.selectedFrameIndex || !snapshot.project.shots.length}
               icon={<Clapperboard size={16} />} onClick={() => openTrial()} />}
