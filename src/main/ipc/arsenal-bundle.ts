@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import JSZip from 'jszip';
 import { z } from 'zod';
+import { readFlaSourceBytes } from '../services/fla-import-preflight-service';
+import { selectedXflCopy } from '../services/fla-xfl-handoff';
 import { listZipFlas, readZipFla, verifyBundleZip } from '../services/fla-library-zip';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { BundleLinks, type BundleAction, type BundleSummary } from '../../shared/arsenal-bundle';
@@ -130,6 +132,22 @@ async function original(root: string, name: string, rows: Selection[], remaining
   return data;
 }
 
+async function expandedCopy(root: string, name: string, rows: Selection[], remaining: number) {
+  const version = rows[0]?.card?.card.candidate.sourceVersion;
+  const output = name.slice(0, -4) + '.fla';
+  if (!safeOriginal(output) || !version?.startsWith('xfl:') ||
+      rows.some(row => row.archiveEntry || !row.hash || row.card?.card.candidate.sourceVersion !== version)) return;
+  const file = path.join(root, name);
+  try {
+    if (await realpath(file) !== file) return;
+    const { bytes, sha256 } = await readFlaSourceBytes(file, undefined, version);
+    if (rows.some(row => row.hash !== sha256)) return;
+    const targets = rows.map(row => row.card!.card.candidate);
+    const data = await selectedXflCopy(bytes, targets, Math.min(remaining, 64 * 1024 * 1024));
+    return { output, data };
+  } catch { return; } // Unavailable or changed dependencies stay local.
+}
+
 async function inspectProject(packagePath: string, sha256: string) {
   const { project, bytes, originProjectId, splitManifest } = await readVerifiedSeal(packagePath, sha256);
   if (splitManifest) throw new ShelfNotice('请使用带齐素材的封存副本，分离清单请先补件。');
@@ -202,21 +220,41 @@ export async function runArsenalBundle(db: DatabaseSync, action: BundleAction, t
       files.set(projectFile(result.projects.length), project.bytes);
       result.projects.push(project.summary);
     }
-    result.links = linkedPerformances(action.links ?? [], works, selected);
-    result.choices = selected.map(row => row.choice);
+    const copies = new Map<string, Selection>();
     const names = new Set<string>();
     for (const [name, group] of originalGroups(selected)) {
-      const data = !names.has(name.toLowerCase()) && await original(source, name, group, remaining);
+      const expanded = /(?:^|\/)DOMDocument\.xml$/iu.test(name);
+      const copy = expanded ? await expandedCopy(source, name, group, remaining) : undefined;
+      const output = copy?.output ?? name;
+      const data = !names.has(output.toLowerCase()) && (expanded ? copy?.data : await original(source, name, group, remaining));
       if (!data) { result.missing.push(name); continue; }
+      if (copy) {
+        // A folder version belongs to the sending machine. Rebase only the
+        // selected cards and their role links onto the actual portable bytes.
+        const hash = sha(data);
+        for (const row of group) {
+          const item = row.card!;
+          const candidate = { ...item.card.candidate, relativePath: output, sourceVersion: 'shelf:' + item.card.candidate.code };
+          const projected = { ...item, card: { ...item.card, candidate }, digest: hash };
+          copies.set(row.choice.id, selections([projected], [])[0]!);
+        }
+      }
       remaining -= data.length;
-      names.add(name.toLowerCase());
-      originals.set(name, data);
+      names.add(output.toLowerCase());
+      originals.set(output, data);
     }
     check();
-    const shelf = bundleShelfBytes({ root: source, filters: [], items: selected.flatMap(row => row.card ?? []) },
-      selected.flatMap(row => row.knowledge ?? []));
+    const packed = selected.map(row => copies.get(row.choice.id) ?? row);
+    const links = (action.links ?? []).map(link => ({ ...link, choice: copies.get(link.choice)?.choice.id ?? link.choice }));
+    result.links = linkedPerformances(links, works, packed);
+    result.choices = selected.map(row => {
+      const copy = copies.get(row.choice.id);
+      return copy ? { ...row.choice, label: row.choice.label + ' → ' + copy.choice.source } : row.choice;
+    });
+    const shelf = bundleShelfBytes({ root: source, filters: [], items: packed.flatMap(row => row.card ?? []) },
+      packed.flatMap(row => row.knowledge ?? []));
     const index = Buffer.from(JSON.stringify(manifest.parse({ format: 'arsenal-collection-v1',
-      projects: action.projects.map(row => row.sha256), links: action.links ?? [],
+      projects: action.projects.map(row => row.sha256), links,
       originals: [...originals].map(([name, data]) => ({ name, hash: sha(data) })), shelf: sha(shelf) })));
     if (index.length > maxIndex) throw new ShelfNotice('清单过大，请分批交接。');
     files.set(shelfName, shelf);

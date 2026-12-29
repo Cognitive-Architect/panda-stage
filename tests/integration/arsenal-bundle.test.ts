@@ -3,10 +3,13 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile, cp, lstat, rename } 
 import path from 'node:path';
 import os from 'node:os';
 import JSZip from 'jszip';
-import { readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
+import { expandedXflVersion, readFlaSourceBytes } from '../../src/main/services/fla-import-preflight-service';
+import { buildRenderableTargetCatalog, buildSvgForRenderTarget } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { listZipFlas } from '../../src/main/services/fla-library-zip';
 import { buildMultiFrameGraphicFla } from '../helpers/fla-render-fixture';
-import { expect, it } from 'vitest';
+import { selectedXflCopy } from '../../src/main/services/fla-xfl-handoff';
+import * as volume from '../../src/main/services/windows-volume';
+import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { editArsenalNote } from '../../src/domain/services/ArsenalNotes';
 import { ShotService } from '../../src/domain/services/ShotService';
@@ -222,4 +225,95 @@ it('hands off only selected ZIP members and their records, rejecting a changed m
   } finally {
     receiver.close(); sender.close(); await rm(folder, { recursive: true, force: true });
   }
+});
+
+it('rebases a selected expanded XFL symbol with its local dependencies, excluding adjacent sources and private metadata', async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), 'arsenal-xfl-')));
+  const library = path.join(folder, 'lib'), target = path.join(folder, 'target');
+  const expanded = path.join(library, 'expanded'), sourcePath = path.join(expanded, 'DOMDocument.xml');
+  await mkdir(path.join(expanded, 'LIBRARY', 'group'), { recursive: true }); await mkdir(target);
+  const sender = createArsenalShelf(folder, async value => Buffer.from(value, 'base64'));
+  const receiver = createArsenalShelf(target, async value => Buffer.from(value, 'base64'));
+  try {
+    const source = await JSZip.loadAsync(await buildMultiFrameGraphicFla());
+    const symbol = 'r2-multi-frame-fixture';
+    const original = await source.file('LIBRARY/' + symbol + '.xml')!.async('string');
+    const child = path.join(expanded, 'LIBRARY', 'group', 'child.xml');
+    await writeFile(child, original);
+    await writeFile(path.join(expanded, 'LIBRARY', 'red.xml'), original.replaceAll(symbol, 'red'));
+    await writeFile(path.join(expanded, 'LIBRARY', '托碗.xml'), `<DOMSymbolItem name="托碗">
+      <timeline><DOMTimeline name="托碗"><layers><DOMLayer name="手"><frames>
+        <DOMFrame index="0"><elements><DOMSymbolInstance libraryItemName="${symbol}"/></elements></DOMFrame>
+        <DOMFrame index="1"><elements><DOMBitmapInstance libraryItemName="blue.png"/></elements></DOMFrame>
+      </frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>`);
+    await writeFile(sourcePath, `<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="550" height="400" frameRate="24">
+      <media><DOMBitmapItem name="blue.png" href="blue.png" sourceExternalFilepath="C:/private/source.png"/>
+        <DOMBitmapItem name="red.png" href="red.png"/></media>
+      <symbols><Include href="托碗.xml"/><Include href="group/child.xml"/><Include href="red.xml"/></symbols>
+      <timelines><DOMTimeline name="private"><layers/></DOMTimeline></timelines>
+      <!-- private comment --></DOMDocument>`);
+    await writeFile(path.join(expanded, 'LIBRARY', 'blue.png'), Buffer.from(png, 'base64'));
+    await writeFile(path.join(expanded, 'LIBRARY', 'red.png'), Buffer.from(png, 'base64'));
+    await writeFile(path.join(expanded, 'private.txt'), 'private');
+    const sourceVersion = await expandedXflVersion(sourcePath, undefined, true);
+    const { sha256 } = await readFlaSourceBytes(sourcePath, undefined, sourceVersion);
+    const kept = await sender.run(library, { type: 'keep', previewId: randomUUID(), jobId: randomUUID() }, 'director', () => ({
+      sourcePath, sourceVersion, archiveEntry: undefined, sourceDigest: sha256, libraryItemName: '托碗', frameIndex: 0,
+      frameCount: 2, code: '11112222', pngBase64: png, originalSize: { width: 1, height: 1 },
+    }));
+    if (kept.kind !== 'shelf') throw Error('Missing XFL card');
+    await sender.run(library, { type: 'edit', id: kept.items[0]!.id, change: { actor: '乞丐' }, actorReason: 'private' }, 'director');
+    const { choices } = await sender.bundle({ op: 'list', library });
+    const pack = { op: 'pack' as const, library, destination: folder, projects: [], selections: [choices[0]!.id] };
+    const availability = vi.spyOn(volume, 'queryWindowsFileAvailability').mockImplementation(async file =>
+      file === child ? 'cloud-only' : 'local');
+    try { expect((await sender.bundle(pack)).missing).toEqual(['expanded/DOMDocument.xml']); }
+    finally { availability.mockRestore(); }
+    const before = await sender.bundle(pack);
+    expect(before.missing).toEqual([]);
+    const confirm = { preview: before.preview!, authorize: 'local-copy' as const };
+    const written = await sender.bundle({ ...pack, confirm });
+    const directory = written.directory!;
+    const output = path.join(directory, 'originals', 'expanded', 'DOMDocument.fla');
+    const payload = await readFile(output);
+    const archive = await JSZip.loadAsync(payload);
+    expect(Object.keys(archive.files).sort()).toEqual(['DOMDocument.xml', 'LIBRARY/blue.png', 'LIBRARY/group/child.xml', 'LIBRARY/托碗.xml']);
+    expect(payload.toString()).not.toMatch(/private|red\.(?:png|xml)/iu);
+    expect(await readFile(path.join(directory, 'knowledge.arsenal'), 'utf8')).not.toContain('private');
+    const open = { op: 'open' as const, directory, digest: written.digest! };
+    const preview = await receiver.bundle(open);
+    const received = await receiver.bundle({ ...open, confirm: { preview: preview.preview!, authorize: 'local-copy' } });
+    expect(received.restoration).toMatchObject({ added: 2, pending: 0 });
+    const catalog = await buildRenderableTargetCatalog(payload);
+    if (!catalog.ok) throw Error(catalog.message);
+    const actorTarget = catalog.entries.find(item => item.target.userLabel === '托碗')!.target;
+    const frame = await buildSvgForRenderTarget(payload, { ...actorTarget, selectedFrameIndex: 0 });
+    if (!frame.ok) throw Error(frame.message);
+    expect(frame.svg.toLowerCase()).toContain('#336699');
+    const sourceAfter = selectedSourceVersion(await lstat(output, { bigint: true }));
+    expect(await receiver.run(received.library!, { type: 'list' }, 'director')).toMatchObject({ items: [
+      { actor: '乞丐', candidate: { relativePath: 'expanded/DOMDocument.fla', sourceVersion: sourceAfter, libraryItemName: '托碗' } },
+    ] });
+    expect((await receiver.bundle(open)).restoration).toMatchObject({ added: 0, existing: 2, pending: 0 });
+    await rename(child, path.join(folder, 'old.xml'));
+    expect((await sender.bundle({ ...pack, confirm })).missing).toEqual(['expanded/DOMDocument.xml']);
+  } finally {
+    receiver.close(); sender.close(); await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it('preserves the selected XFL scene index while excluding other scenes and rejecting an outside lookalike', async () => {
+  const input = await JSZip.loadAsync(await buildMultiFrameGraphicFla());
+  const original = await input.file('DOMDocument.xml')!.async('string');
+  const scene = original.replace('<timelines>', '<timelines><DOMTimeline name="private"><layers/></DOMTimeline>');
+  const target = [{ libraryItemName: 'scene1', sourceTimelineIndex: 1 }];
+  const copy = async (xml: string) => selectedXflCopy(await input.file('DOMDocument.xml', xml)
+    .generateAsync({ type: 'uint8array' }), target, 65536);
+  const selected = await JSZip.loadAsync(await copy(scene));
+  const xml = await selected.file('DOMDocument.xml')!.async('string');
+  expect(xml.match(/<DOMTimeline\b/gu)).toHaveLength(2);
+  expect(xml).toContain('scene1');
+  expect(xml).not.toContain('private');
+  expect(selected.file('LIBRARY/r2-multi-frame-fixture.xml')).toBeTruthy();
+  await expect(copy(scene.replace('libraryItemName="r2-', 'libraryItemName="../elsewhere/r2-'))).rejects.toThrow();
 });
