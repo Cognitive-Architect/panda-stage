@@ -23,7 +23,7 @@ const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
-it.each(['shot', 'sequence', 'voice', 'reopened'] as const)('reuses exactly the encoded picture after a mix-only change in a formal %s', async kind => {
+it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses exactly the encoded picture after a mix-only change in a formal %s', async kind => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-verified-foley-picture-'));
   // This suite pins the legacy whole-track/pipe contract, including actual
   // streaming and encoder-tail timing, transition and first/last sound.
@@ -47,6 +47,7 @@ it.each(['shot', 'sequence', 'voice', 'reopened'] as const)('reuses exactly the 
     const [impact1, impact2, portraitImpact, adoptedImpact] = await Promise.all([generateTone(430), generateTone(980), generateTone(710), generateTone(580)]);
     const [audioId, shotA, shotB, sequenceId, alternateSoundId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const isVoice = kind === 'voice';
+    const long = kind === 'reopened' || kind === 'protected';
     const inputAsset = { id: audioId, kind: 'audio' as const, name: '碰撞', relativePath: 'assets/impact.wav',
       mimeType: 'audio/wav', durationMs: 250, ...(isVoice && { sha256: sha(impact1) }) };
     const alternateAsset = { ...inputAsset, id: alternateSoundId, relativePath: 'assets/alternate.wav', sha256: sha(adoptedImpact) };
@@ -54,7 +55,7 @@ it.each(['shot', 'sequence', 'voice', 'reopened'] as const)('reuses exactly the 
     const base = buildProject();
     const original = base.shots[0]!;
     const shots = [shotA, shotB].map((id, i) => ({
-      ...original, id, name: 'Cut ' + i, durationMs: kind === 'reopened' ? 30_000 : 1250, timelineEvents: [],
+      ...original, id, name: 'Cut ' + i, durationMs: long ? 30_000 : 1250, timelineEvents: [],
       dialogues: i === 0 && isVoice ? [{ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
         text: '你好', startMs: 250, endMs: 500, subtitleStyleId: IDS.subtitle, audioClipId: clipId }] : [],
       layers: original.layers.filter(layer => layer.source.kind === 'asset'),
@@ -88,14 +89,30 @@ it.each(['shot', 'sequence', 'voice', 'reopened'] as const)('reuses exactly the 
       },
       cancelJob: () => false,
     };
-    const createService = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
+    const proofs = new Map<string, string>();
+    const protection = {
+      isEncryptionAvailable: () => true,
+      encryptStringAsync: vi.fn(async (value: string) => {
+        const token = randomUUID();
+        proofs.set(token, value);
+        return Buffer.from(token);
+      }),
+      decryptStringAsync: vi.fn(async (bytes: Buffer) => {
+        const result = proofs.get(bytes.toString());
+        if (!result) throw new Error('Unknown verification record');
+        return { result, shouldReEncrypt: false };
+      }),
+    };
+    const createService = () => new ExportService(renderer, fs, adapter,
+      new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'),
+      undefined, undefined, undefined, undefined, undefined, kind === 'protected' ? protection : undefined);
     let sameSession = createService();
     const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence, mutedRoles?: FrozenExportInput['candidate']['mutedRoles']) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
-      const service = (kind === 'shot' || kind === 'reopened') && !vertical ? sameSession : createService();
+      const service = (kind === 'shot' || long) && !vertical ? sameSession : createService();
       const result = await service.startFormalExport({ media, candidate: {
         project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false,
         preparationTiming: { submittedAt: new Date().toISOString(), preflightMs: 5, freezeMs: 7 }, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
@@ -181,6 +198,55 @@ it.each(['shot', 'sequence', 'voice', 'reopened'] as const)('reuses exactly the 
     expect(coldStats.intervals.encoderTailMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.publishedMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.elapsedMs).toBeGreaterThanOrEqual(coldStats.publishedMs!);
+    if (kind === 'protected') {
+      const probes = vi.spyOn(adapter, 'probeVideo');
+      const cold = async (name: string, sound: Uint8Array<ArrayBuffer>, count?: number) => {
+        probes.mockClear();
+        sameSession = createService();
+        const changed = await deliver(name, project, sound);
+        expect(changed.result.exportStats).toMatchObject({
+          route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 720,
+        });
+        expect(probes.mock.calls.map(args => args[2])).toEqual([count, 720]);
+        return changed;
+      };
+      const changed = await cold('reopened-directly', impact2, 720);
+      expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
+      expect(await checkTrack(changed.outputPath, 'v:0')).toEqual(await checkTrack(first.outputPath, 'v:0'));
+      expect(await checkTrack(changed.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
+      const swap = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValue('new binary');
+      await cold('tool-changed', impact1);
+      swap.mockRestore();
+      protection.decryptStringAsync.mockRejectedValueOnce(new Error('Storage unavailable'));
+      await cold('storage-error', impact2);
+      const table = vi.spyOn(adapter, 'mp4PictureTable').mockResolvedValueOnce(undefined);
+      await cold('packet-mismatch', impact1);
+      table.mockRestore();
+      await cold('intact-again', impact2, 720);
+      // Neither a failed commit nor a cancelled probe can grant the next
+      // process a shortened check, even if it left a valid private track.
+      const dropCache = async () => {
+        await rm(path.join(root, 'cache'), { recursive: true, force: true });
+        sameSession = createService();
+      };
+      await dropCache();
+      const commit = vi.spyOn(fs, 'commitFormalOutputNoReplace').mockRejectedValueOnce(new Error('Cannot publish'));
+      await expect(deliver('rejected', project, impact1)).rejects.toThrow();
+      commit.mockRestore();
+      expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
+      await cold('after-failure', impact2);
+      await dropCache();
+      const originalProbe = FFmpegAdapter.prototype.probeVideo.bind(adapter);
+      probes.mockImplementationOnce(async (...args) => {
+        const checked = await originalProbe(...args);
+        expect(sameSession.cancelActiveJob()).toBe(true);
+        return checked;
+      });
+      await expect(deliver('cancelled', project, impact1)).rejects.toThrow();
+      expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
+      await cold('after-cancel', impact2);
+      return;
+    }
     if (kind === 'reopened') {
       sameSession = createService();
       const probes = vi.spyOn(adapter, 'probeVideo');

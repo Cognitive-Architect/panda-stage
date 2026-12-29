@@ -32,7 +32,7 @@ import { planEditorialSegmentQualification } from './export-editorial-segment-pl
 import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
-import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { EncodedExportCheckpoint, type PictureProtection } from './export-encoded-checkpoint';
 import { encodedTrack, encodedTrackKey, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
 import { RgbParts, writeEncoderFrame, type EncoderFrame } from './export-encoder-write';
@@ -420,6 +420,7 @@ export class ExportService {
     private readonly drawingHelper?: (project: FrozenExportInput['candidate']['project'], slot: 1 | 2) => FrameRenderer | undefined,
     private readonly onIdlePrediction?: (event: IdlePredictionEvent) => void,
     private readonly foregroundWork?: () => 'editing' | 'playback' | undefined,
+    private readonly pictureProtection?: PictureProtection,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
     if (renderer.encodeAacAudio && mediaAdapter?.setAacEncoder) {
@@ -2230,6 +2231,8 @@ export class ExportService {
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
+      const protection = audioMixPlan && record.totalFrames >= settings.fps * 30 ? this.pictureProtection : undefined;
+      let publishedTool: string | undefined;
       const probeMp4 = async (file: string, digest?: string, onCleanDecode?: (frames: number) => void) => {
         const old = this.previousMp4;
         const known = digest && digest === old?.edition && Date.now() < old.expiresAt ? old : this.lastMp4;
@@ -2252,8 +2255,25 @@ export class ExportService {
               known.verified.packets, file, known.frames, signal)) {
           return adapter.probeVideo(file, signal, known.frames);
         }
-        return digest && known && (known.picture === digest || known.edition === digest)
-          ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal, undefined, false, onCleanDecode);
+        if (digest && known && (known.picture === digest || known.edition === digest)) {
+          return adapter.probeVideo(file, signal, known.frames);
+        }
+        // A restart discards all in-memory receipts. Recheck the restored
+        // silent bytes and packet clocks against the last protected decode.
+        if (digest && file === silentVideoPath && protection && retainedTrack?.verifiedDigest === digest && adapter.mp4PictureTable) {
+          const tool = await probeIdentity();
+          if (tool && await retainedTrack.matchesPublishedPicture(protection, tool,
+            () => adapter.mp4PictureTable!(file, record.totalFrames, signal)) && tool === await probeIdentity()) {
+            signal.throwIfAborted();
+            const probe = await adapter.probeVideo(file, signal, record.totalFrames);
+            if (tool === await probeIdentity()) {
+              publishedTool = tool;
+              return probe;
+            }
+          }
+        }
+        signal.throwIfAborted();
+        return adapter.probeVideo(file, signal, undefined, false, onCleanDecode);
       };
       let checkedSilentPicture: string | undefined;
       let closedStarts: number[] | undefined;
@@ -2264,7 +2284,8 @@ export class ExportService {
         const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
           checkedSilentPicture, file, record.totalFrames, signal);
         const uncached = digest && digest !== this.lastMp4?.edition && digest !== this.previousMp4?.edition;
-        const before = (closedStarts || uncached) && currentEdition() && adapter.getProbeIdentity
+        const preparingProof = protection && retainingPicture && !closedStarts;
+        const before = (closedStarts || uncached || preparingProof) && currentEdition() && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
           closedStarts, this.lastDecodedSegments, signal,
@@ -2274,7 +2295,7 @@ export class ExportService {
         const full = () => probeMp4(file, digest, frames => { decodedFrames = frames; });
         let packets: string[] | undefined;
         let result: VideoProbeResult;
-        if (uncached && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
+        if ((uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
           const [checked, table] = await Promise.allSettled([
             full(), adapter.mp4PictureTable(file, record.totalFrames, signal),
           ]);
@@ -2284,6 +2305,7 @@ export class ExportService {
           if (table.status === 'fulfilled') packets = table.value;
         } else result = revision?.probe ?? (copied || revision?.decoded
           ? await adapter.probeVideo(file, signal, record.totalFrames) : await full());
+        if (copied && publishedTool && publishedTool !== await probeIdentity()) result = await full();
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         inspectedSegments = revision?.candidate;
@@ -3100,9 +3122,9 @@ export class ExportService {
       let retainedDuringProbe = false;
       const verifyRemix = async () => {
         const slot = checkedSilentPicture && currentEdition();
+        const start = performance.now();
         const check = probeDelivery(deliveryPath);
         if (!slot) return check;
-        const start = performance.now();
         const [verified] = await Promise.allSettled([
           check, slot.retain(deliveryPath, signal, check.then(() => true, () => false)),
         ]);
@@ -3211,6 +3233,10 @@ export class ExportService {
         if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
+        const rows = inspectedSegments?.rows ?? verified?.packets;
+        if (verified && protection && rows && !restoredVideo && encodedToRetain?.verifiedDigest && currentEdition()) {
+          await encodedToRetain.rememberPublishedPicture(protection, verified.tool, rows);
+        }
       }
       mark('cleanupAndPublishMs');
       const publishedMs = Math.round(performance.now() - startedAt);

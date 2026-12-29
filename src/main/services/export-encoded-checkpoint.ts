@@ -8,6 +8,8 @@ import path from 'node:path';
 export const ENCODED_TRACK_BYTES = 128 * 1024 * 1024;
 const ttlMs = 24 * 60 * 60_000;
 const validDigest = /^[0-9a-f]{64}$/u;
+const maximumMarkerBytes = 512;
+export type PictureProtection = Pick<Electron.SafeStorage, 'encryptStringAsync' | 'decryptStringAsync' | 'isEncryptionAvailable'>;
 
 async function digestFile(file: string, signal: AbortSignal) {
   const digest = createHash('sha256');
@@ -52,10 +54,10 @@ export class EncodedExportCheckpoint {
       const dir = await lstat(directory);
       if (!dir.isDirectory() || dir.isSymbolicLink()) return;
       const record = await lstat(marker);
-      if (!record.isFile() || record.isSymbolicLink() || record.size > 512 ||
+      if (!record.isFile() || record.isSymbolicLink() || record.size > maximumMarkerBytes ||
           (!includeExpired && Date.now() - record.mtimeMs > ttlMs)) return;
       const fd = await open(marker, 'r');
-      let parsed: { priority?: unknown; owner?: unknown; key?: unknown; digest?: unknown; size?: unknown };
+      let parsed: { priority?: unknown; owner?: unknown; key?: unknown; digest?: unknown; size?: unknown; proof?: unknown };
       try {
         const opened = await fd.stat();
         if (!opened.isFile() || opened.dev !== record.dev || opened.ino !== record.ino || opened.size !== record.size) return;
@@ -68,7 +70,8 @@ export class EncodedExportCheckpoint {
       const original = await lstat(video);
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
       const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
-      return { owner, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: record.mtimeMs + ttlMs };
+      const proof = typeof parsed.proof === 'string' && /^[a-zA-Z0-9+/]+={0,2}$/u.test(parsed.proof) ? parsed.proof : undefined;
+      return { owner, proof, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: record.mtimeMs + ttlMs };
     } catch { return; }
   }
 
@@ -116,7 +119,7 @@ export class EncodedExportCheckpoint {
       // Change the hint only on a verified hit for this owner. Keep the track,
       // digest and original ownership untouched, including across episodes.
       if (parsed.owner === this.owner && this.priority !== parsed.priority) {
-        await this.updatePriority(parsed.digest, parsed.size, parsed.markerInfo.ino);
+        await this.updateMarker(parsed.digest, parsed.size, parsed.markerInfo.ino, parsed.proof);
       } else if (Date.now() - parsed.modified > 60_000) {
         const handle = await open(path.join(this.directory, 'silent.json'), 'r+').catch(() => undefined);
         if (handle) {
@@ -162,24 +165,61 @@ export class EncodedExportCheckpoint {
     }
   }
 
-  private marker(digest: string, size: number) {
-    return JSON.stringify({ key: this.identity, digest, size, owner: this.owner, priority: this.priority || undefined });
+  // A cache marker alone never certifies a decode. Bind the staged bytes
+  // to the published movie's complete packet table and the tool that decoded
+  // it. Only the protected digest is stored, in the existing expiring marker.
+  private publication(tool: string, rows: string[]) {
+    return createHash('sha256').update(JSON.stringify([
+      'published-mp4-v1', this.owner, this.identity, this.checkedDigest, tool, rows,
+    ])).digest('hex');
   }
 
-  private async updatePriority(digest: string, size: number, inode: number) {
+  private async currentTrack() {
+    if (!this.checkedDigest || !this.owner) return;
+    const entry = await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit);
+    if (entry?.owner === this.owner && entry.key === this.identity && entry.digest === this.checkedDigest) return entry;
+  }
+
+  async rememberPublishedPicture(protection: PictureProtection, tool: string, rows: string[]) {
+    try {
+      const entry = await this.currentTrack();
+      if (!entry || !protection.isEncryptionAvailable()) return;
+      const proof = (await protection.encryptStringAsync(this.publication(tool, rows))).toString('base64');
+      await this.updateMarker(entry.digest, entry.size, entry.markerInfo.ino, proof);
+    } catch { /* A published movie never depends on retaining a cache proof. */ }
+  }
+
+  async matchesPublishedPicture(protection: PictureProtection, tool: string, packets: () => Promise<string[] | undefined>) {
+    try {
+      const entry = await this.currentTrack();
+      if (!entry?.proof || !protection.isEncryptionAvailable()) return false;
+      const { result, shouldReEncrypt } = await protection.decryptStringAsync(Buffer.from(entry.proof, 'base64'));
+      if (shouldReEncrypt || !validDigest.test(result)) return false;
+      const rows = await packets();
+      return !!rows && this.publication(tool, rows) === result;
+    } catch { return false; }
+  }
+
+  private marker(digest: string, size: number, proof?: string) {
+    return JSON.stringify({ key: this.identity, digest, size, owner: this.owner, priority: this.priority || undefined, proof });
+  }
+
+  private async updateMarker(digest: string, size: number, inode: number, proof?: string) {
+    const value = this.marker(digest, size, proof);
+    if (Buffer.byteLength(value) > maximumMarkerBytes) return;
     const marker = path.join(this.directory, 'silent.json');
     const pending = marker + '.pending';
     const fd = await open(pending, 'wx', 0o600).catch(() => undefined);
     if (!fd) return;
     try {
-      try { await fd.writeFile(this.marker(digest, size)); }
+      try { await fd.writeFile(value); }
       finally { await fd.close(); }
       const current = await lstat(marker);
       if (current.isFile() && !current.isSymbolicLink() && current.ino === inode) {
         await rename(pending, marker);
         return;
       }
-    } catch { /* Priority is advisory. */ }
+    } catch { /* Hints and verification records are optional. */ }
     await unlink(pending).catch(() => {});
   }
 
