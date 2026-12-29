@@ -15,6 +15,7 @@ import { Button } from '../../ui';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
 import { MuseCausalTrace } from './MuseCausalTrace';
 import { MuseMiddleChoices } from './MuseMiddleChoices';
+import { MuseRoleChoices } from './MuseRoleChoices';
 import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite, sameMuseSnapshot, getPendingMuseWrite, subscribePendingMuseWrites, reconcileMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
@@ -238,6 +239,12 @@ function Review({ snapshot, source, disabled }: {
   const actual = () => {
     if (!isCurrent()) throw Error('工程已变化，请重新选择。');
   };
+  const adoptCut = (receipt: ReturnType<typeof planMuseCausalShorten>['receipt']) => void run(async () => {
+    actual();
+    if (getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
+    await invokeCausalCut(snapshot, { kind: 'apply', request: receipt.request, expectedDigest: receipt.beforeDigest }, isCurrent);
+    invalidate();
+  });
   const assemble = () => {
     actual();
     const bindings: Binding[] = drafts.flatMap(row => {
@@ -338,6 +345,11 @@ function Review({ snapshot, source, disabled }: {
         const occurrence = receipt.removedOccurrence ?? sequence?.occurrences.find(row => row.id === receipt.request.review.affectedOccurrenceIds[0]);
         const shot = project.shots.find(row => row.id === occurrence?.shotId);
         return <div key={receipt.request.operationId}>
+          {receipt.request.merge && <details><summary>并角 · {receipt.request.merge.explanation}</summary>
+            {receipt.request.merge.scenes.map(scene => <p key={scene.occurrenceId}>{occurrenceName(scene.occurrenceId)} ·
+              {scene.motivation} · {scene.relationship} · {scene.dialogueIds.length} 句
+              {scene.knowledge.map((item,i) => <span key={i}> · {item.atMs}ms · {item.opportunity}</span>)}</p>)}
+          </details>}
           {receipt.middle && <details><summary>中场处理 · {shot?.name}</summary>
             <p>{receipt.request.middle?.reason} · {receipt.request.middle?.emotion}</p>
             {receipt.request.middle?.decisions.map(decision => <p key={decision.bindingOperationId}>
@@ -350,7 +362,7 @@ function Review({ snapshot, source, disabled }: {
           actual();
           await invokeCausalCut(snapshot,{kind:'withdraw',sourceId:source.id,operationId:receipt.request.operationId,confirm:true},isCurrent);
           invalidate();
-        })}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}（原源尾 {receipt.priorOutMs}ms）</Button></div>;
+        })}>撤回{receipt.request.merge ? '并角' : receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}{!receipt.merge && '（原源尾 ' + receipt.priorOutMs + 'ms）'}</Button></div>;
       })}
       {!!source.causalBindings?.length && <fieldset><legend>已确认的原著因果绑定</legend>
         {source.causalBindings.map((receipt, index) => {
@@ -442,13 +454,10 @@ function Review({ snapshot, source, disabled }: {
           })}>核验并确认原著绑定</Button>
           <Button variant="secondary" onClick={() => setBindingPlan(undefined)}>取消原著绑定预览</Button>
         </>}
+        {operation === 'merge-role' && <MuseRoleChoices project={project} source={source} current={isCurrent}
+          request={preview.request} unknown={unknown} adopt={adoptCut} />}
         {operation === 'delete-scene' && middle && <MuseMiddleChoices project={project} source={source} current={isCurrent}
-          request={preview.request} span={middle} unknown={unknown} adopt={receipt => void run(async () => {
-            actual();
-            if (getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
-            await invokeCausalCut(snapshot, { kind: 'apply', request: receipt.request, expectedDigest: receipt.beforeDigest }, isCurrent);
-            invalidate();
-          })} />}
+          request={preview.request} span={middle} unknown={unknown} adopt={adoptCut} />}
         {operation === 'delete-scene' && !middle && <>
           <label>普通末次出镜缩短至源时刻（毫秒）<input type="number" min={0} value={out} onChange={event => {
             setOut(event.target.value); setCut(undefined); setError('');

@@ -8,6 +8,7 @@ import type { Shot } from '../models/shot';
 import { saveEditorialSequence } from '../services/EditorialSequenceService';
 import { previewMuseCausalReview } from './museAdaptation';
 import { editMuseMiddle, restoreMuseMiddle } from './museMiddleCut';
+import { editMuseRoles, restoreMuseRoles } from './museRoleMerge';
 import { stableReceiptJson } from './stable-receipt-json';
 
 const digest = (value: unknown) => bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson(value))));
@@ -65,9 +66,16 @@ function identity(project: Project, request: MuseCausalShorten) {
     project.assets, project.characters, project.animations, project.shots, project.shotTakes,
     project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id).map(row => ({ ...row, causalBindings: undefined })),
     ...(request.migration?[source.causalBindings?.find(row=>row.request.operationId===request.migration!.bindingOperationId)]:[]),
-    ...(request.middle ? [request, source.causalBindings, source.originalPictureAssets] : [])]);
+    ...(request.middle || request.merge ? [request, source.causalBindings, source.originalPictureAssets] : [])]);
 }
 export function planMuseCausalShorten(project: Project, request: MuseCausalShorten) {
+  if (request.merge) {
+    const { next, merge } = editMuseRoles(project, request);
+    const receipt = MuseCausalCutReceiptSchema.parse({ request, projectId: project.id, merge,
+      priorOutMs: merge.priorOccurrences[0]!.sourceOutMs, beforeDigest: identity(project, request), afterDigest: identity(next, request) });
+    return { receipt, project: ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(row =>
+      row.id === request.sourceId ? { ...row, causalCuts: [...(row.causalCuts ?? []), receipt] } : row) }) };
+  }
   if (request.middle) {
     assertNoSavedDependants(project, request.review.sequenceId);
     const { next, middle, occurrence } = editMuseMiddle(project, request);
@@ -221,8 +229,9 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
   if (!source || !receipt || receipt.projectId !== project.id || receipt.afterDigest !== identity(project, receipt.request))
     throw Error('原采纳记录已变化，保留手修。');
   const sequence = editorialSequence(project, receipt.request.review.sequenceId)!;
-  assertNoSavedDependants(project, sequence.id);
-  let next = receipt.middle ? restoreMuseMiddle(project, source, receipt) :
+  if (!receipt.merge) assertNoSavedDependants(project, sequence.id);
+  let next = receipt.merge ? restoreMuseRoles(project, source, receipt) :
+    receipt.middle ? restoreMuseMiddle(project, source, receipt) :
     receipt.removedOccurrence ? saveEditorialSequence(project, { ...sequence,
     occurrences: [...sequence.occurrences, receipt.removedOccurrence] }) :
     saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row =>
@@ -255,6 +264,7 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
     for (const binding of before.rows) {
       if (!binding.confirmationId || binding.status !== 'located'||
           receipt.middle?.priorBindings.some(row => row.request.operationId === binding.confirmationId) ||
+          receipt.merge?.priorBindings.some(row => row.request.operationId === binding.confirmationId) ||
           binding.confirmationId===receipt.bindingMigration?.after.request.operationId) continue;
       const restored = after.rows.find(row => row.confirmationId === binding.confirmationId);
       if (!restored || restored.status !== 'located' || restored.proof !== binding.proof)
@@ -285,7 +295,7 @@ export function museCausalCutPicturePins(before: Project, after: Project, reques
       const report = previewMuseCausalReview(project, source, {
         ...request.review, sourceVersion: owner ? request.review.sourceVersion : source.adaptation.version,
         affectedOccurrenceIds,
-        bindings: owner && !request.middle ? request.review.bindings.filter(row => occurrences.has(row.occurrenceId)) : [],
+        bindings: owner && !request.middle && !request.merge ? request.review.bindings.filter(row => occurrences.has(row.occurrenceId)) : [],
       });
       if (owner && report.unresolved.some(row => row.channel === 'picture'))
         throw Error('原著图片线索尚未核实。');

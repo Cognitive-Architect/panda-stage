@@ -4,7 +4,7 @@ import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 /** Synthetic repair-shop example. These are fictional author choices only. */
-export function museWatchFixture() {
+export function museWatchFixture(options: { acting?: boolean } = {}) {
   const base = buildProject();
   const sourceId = crypto.randomUUID(), sequenceId = crypto.randomUUID(), assetId = crypto.randomUUID();
   const workId = crypto.randomUUID();
@@ -16,7 +16,11 @@ export function museWatchFixture() {
   const occurrences = shots.map(shot => ({ id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs }));
   const canonical = ProjectSchema.parse({ ...base, assets: [...base.assets,
     { ...base.assets[0], id: assetId, sha256, name: '怀表', usage: 'prop', relativePath: 'assets/watch.png' }],
-    shots: shots.map(shot => ({ ...shot, backgroundLayerId: shot.layers[0]!.id })),
+    shots: shots.map((shot, i) => ({ ...shot, backgroundLayerId: shot.layers[0]!.id, ...(options.acting && i === 1 && {
+      layers: shot.layers.map((layer, j) => j === 1 ? { ...layer, parentLayerId: shot.layers[2]!.id } : layer),
+      dialogues: [{ id: crypto.randomUUID(), text: '接住。', startMs: 100, endMs: 500, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, speakerLayerId: shot.layers[2]!.id, subtitleStyleId: IDS.subtitle }],
+    }) })),
     editorialSequences: [{ id: sequenceId, name: '修表铺', occurrences }] });
   const at = { chapter: '第80章', start: 80, end: 80 };
   const sight = { chapter: '第35章', start: 35, end: 35 };

@@ -136,13 +136,33 @@ const middleChoice = z.strictObject({
   reason: note, emotion: note,
   decisions: z.array(middleDecision).max(64).refine(rows => unique(rows.map(item => item.bindingOperationId))),
 });
+const roleChoice = z.strictObject({
+  characterId: z.uuid(), explanation: note,
+  scenes: z.array(z.strictObject({
+    occurrenceId: z.uuid(), layerId: z.uuid(), actorId: z.uuid(),
+    takeId: z.uuid(), originalTakeId: z.uuid(), speakerLayerId: z.uuid().optional(),
+    motivation: note, relationship: note, dialogueIds: z.array(z.uuid()).max(256).refine(unique),
+    heldLayerIds: z.array(z.uuid()).max(128).refine(unique),
+    knowledge: z.array(z.strictObject({ clueKey: key, state: StoryKnowledgeStateSchema, atMs: beat, opportunity: note })).max(16),
+  })).min(1).max(64).refine(rows => unique(rows.map(row => row.occurrenceId))),
+});
+export type MuseRoleChoice = z.infer<typeof roleChoice>;
+const roleReceipt = z.strictObject({
+  priorBindings: z.array(MuseCausalBindingReceiptSchema).max(64),
+  priorOccurrences: z.array(EditorialOccurrenceSchema).min(1).max(64),
+  createdSets: z.array(z.uuid()).max(64), firstDifferenceMs: beat,
+});
+export type MuseRoleReceipt = z.infer<typeof roleReceipt>;
 export const MuseCausalShortenSchema = z.strictObject({
   sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
   sourceOutMs: beat.optional(), removeOccurrence: z.literal(true).optional(),
   middle: middleChoice.optional(),
+  merge: roleChoice.optional(),
   migration: z.strictObject({bindingOperationId:z.uuid(),target:MuseCausalBindingSchema,atMs:beat}).optional(),
 }).refine(row => !row.middle || !row.migration)
-  .refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration, 'Choose either removal or shortening.');
+  .refine(row => row.merge ? !row.middle && !row.migration && !row.removeOccurrence && row.sourceOutMs === undefined &&
+    row.review.operation === 'merge-role' : row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration,
+  'Choose one edit to compare.');
 export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
 const middleReceipt = z.strictObject({
   index: z.int().positive(), firstDifferenceMs: beat, durationMs: beat,
@@ -158,10 +178,11 @@ export type MuseMiddleReceipt = z.infer<typeof middleReceipt>;
 export const MuseCausalCutReceiptSchema = z.strictObject({
   request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
   middle: middleReceipt.optional(),
+  merge: roleReceipt.optional(),
   removedOccurrence: EditorialOccurrenceSchema.optional(),
   bindingMigration: z.strictObject({before:MuseCausalBindingReceiptSchema,after:MuseCausalBindingReceiptSchema}).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
-}).refine(row => !!row.request.middle === !!row.middle)
+}).refine(row => !!row.request.middle === !!row.middle && !!row.request.merge === !!row.merge)
   .refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
   row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.').refine(row=>Boolean(row.bindingMigration)===Boolean(row.request.migration),
 'Migration must retain both exact author binding versions.').refine(row=>{

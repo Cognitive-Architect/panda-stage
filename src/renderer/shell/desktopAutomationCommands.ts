@@ -1553,7 +1553,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         return outcome(current.revision,{status:'withdrawn'});
       }
       const result=applyMuseCausalShorten(current.project,action.request,action.expectedDigest);
-      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,action.request.middle ? '采纳中场剪法及线索' : action.request.migration?'采纳原著删场因果迁移':
+      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,action.request.merge ? '采纳逐场并角' :
+        action.request.middle ? '采纳中场剪法及线索' : action.request.migration?'采纳原著删场因果迁移':
         action.request.removeOccurrence?'删除原著重复末场':'采纳原著因果缩短');
       return outcome(current.revision,{status:'applied',receipt:result.receipt});
     }

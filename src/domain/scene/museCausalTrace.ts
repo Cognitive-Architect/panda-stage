@@ -19,7 +19,7 @@ type Event = {
 };
 type Change = {
   clueKey: string; actor: string; characterId?: string; state?: Clue['knowledge'][number]['state'] | 'narrator';
-  note?: string; atMs?: number; inference?: boolean; basis: 'source-plan' | 'editorial';
+  note?: string; atMs?: number; inference?: boolean; basis: 'source-plan' | 'editorial' | 'role';
 };
 
 // Only explicit dependencies extend the traversal. A shared excerpt or story
@@ -66,6 +66,19 @@ export function traceMuseCausalChange(project: Project, source: GenesisScriptSou
   const events: Event[] = [];
   const knowledge: Change[] = [];
   const feedback: Pick<EditorialReveal, 'name' | 'directorNote' | 'audienceFeedback'>[] = [];
+  for (const cut of source.causalCuts ?? []) {
+    const merge = cut.request.merge;
+    if (!merge || cut.request.review.sequenceId !== sequence.id) continue;
+    const actor = project.characters.find(row => row.id === merge.characterId);
+    for (const scene of merge.scenes) {
+      const span = spans.find(item => item.occurrence?.id === scene.occurrenceId && item.occurrence.takeId === scene.takeId);
+      if (!span || !actor) continue;
+      for (const row of scene.knowledge) if (connected.has(row.clueKey)) {
+        knowledge.push({ actor: actor.name, characterId: actor.id, state: row.state, basis: 'role',
+          clueKey: row.clueKey, note: row.opportunity, atMs: row.atMs >= span.startMs && row.atMs < span.endMs ? row.atMs : undefined });
+      }
+    }
+  }
   for (const clue of clues) {
     for (const change of clue.knowledge) knowledge.push({ clueKey: clue.key, actor: change.actor,
       state: change.state ?? 'opportunity', note: change.opportunity, atMs: change.atMs,

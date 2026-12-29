@@ -53,7 +53,8 @@ export function MuseCausalTrace({ project, sequenceId, adaptation, trace, curren
         <ul>{trace.knowledge.filter(row => row.clueKey === key).map((row, i) => <li key={i}>
           {row.actor} · {row.state && row.state !== 'narrator' && STORY_STATES[row.state]}
           {row.inference && ' · 推测，待导演判断'}{row.basis === 'source-plan' && ' · 原改编计划'}
-          {' · '}{row.atMs === undefined ? '时点待查' : row.basis === 'editorial' ? seek(row.atMs) : row.atMs + 'ms'}
+          {row.basis === 'role' && ' · 并角方案'}
+          {' · '}{row.atMs === undefined ? '时点待查' : row.basis !== 'source-plan' ? seek(row.atMs) : row.atMs + 'ms'}
           {row.note && ' · ' + row.note}</li>)}</ul>
       </details>;
     })}
