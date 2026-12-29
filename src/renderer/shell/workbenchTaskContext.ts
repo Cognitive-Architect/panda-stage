@@ -134,9 +134,19 @@ export function restoreRecoveryEditingContext(project: Project, context: Recover
 // Same renderer preference owner and storage pattern as workbench layout.
 // A local return address is not a saved Project, a recovery draft, or a task.
 const RETURN_ADDRESS_KEY = 'panda-stage:workbench-return-address-v1';
+// Local navigation belongs to this workstation, never to the shared Project
+// or its recovery envelope. An invalid view must not discard a valid playhead.
+const LocalViewSchema = z.strictObject({
+  focusedTrackLayerId: z.uuid().nullable(),
+  zoom: z.number().positive(), scrollPx: z.number().nonnegative(), expanded: z.boolean(),
+  viewMode: z.enum(['dopesheet', 'graph']),
+  mode: z.enum(['fit', 'actual']), canvasZoom: z.number().min(0.125).max(16),
+  pan: z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
+});
 const ReturnAddressSchema = z.strictObject({
   projectRoot: z.string().min(1).max(32767), projectId: z.uuid(),
   savedAtMs: z.number().int().nonnegative(), context: RecoveryEditingContextSchema,
+  view: LocalViewSchema.optional().catch(undefined),
 });
 type ReturnAddress = z.infer<typeof ReturnAddressSchema>;
 type ReturnAddressStorage = Pick<Storage, 'getItem' | 'setItem'>;
@@ -167,7 +177,7 @@ export function latestRecoveryReturnAddress(projectRoot: string, project: Projec
 /** Observe existing UI owners, coalesce scrubbing, and flush the last captured
  * value on close/switch. Never reevaluate an old address against a new project. */
 export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, contextOwners: ContextOwners = owners) {
-  const { editor, shots, selection, timeline } = contextOwners;
+  const { editor, shots, selection, timeline, viewport } = contextOwners;
   let instance: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: ReturnAddress | undefined;
@@ -189,10 +199,14 @@ export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, cont
     if (restoring || !snapshot || instance === null || editor.getProjectInstanceId() !== instance) return;
     const context = captureRecoveryEditingContext(snapshot.project, contextOwners);
     if (!context) return;
-    const signature = JSON.stringify(context);
+    const { focusedTrackLayerId, zoom, scrollPx, expanded, viewMode } = timeline.getSnapshot();
+    const { mode, navigation } = viewport.getSnapshot();
+    const view = { focusedTrackLayerId, zoom, scrollPx, expanded, viewMode, mode,
+      canvasZoom: navigation.zoom, pan: navigation.pan };
+    const signature = JSON.stringify([context, view]);
     if (signature === lastSignature) return;
     lastSignature = signature;
-    pending = { projectRoot: snapshot.projectRoot, projectId: snapshot.project.id, savedAtMs: Date.now(), context };
+    pending = { projectRoot: snapshot.projectRoot, projectId: snapshot.project.id, savedAtMs: Date.now(), context, view };
     // One scheduled write at most per interval, even during continuous playback.
     if (timer === undefined) timer = setTimeout(flush, 750);
   };
@@ -207,12 +221,31 @@ export function bindWorkbenchReturnAddresses(storage: ReturnAddressStorage, cont
     const record = readReturnAddresses(storage).find(row => row.projectRoot === snapshot.projectRoot && row.projectId === snapshot.project.id);
     if (record) {
       restoring = true;
-      try { restoreRecoveryEditingContext(snapshot.project, record.context, contextOwners); }
+      try {
+        restoreRecoveryEditingContext(snapshot.project, record.context, contextOwners);
+        const { view, context } = record;
+        const shot = snapshot.project.shots.find(row => row.id === context.shotId);
+        if (view && shot && stagePickEditingScope(snapshot.project, shot.id).key === context.scopeKey) {
+          timeline.setZoom(view.zoom, view.scrollPx);
+          timeline.setExpanded(view.expanded);
+          timeline.setViewMode(view.viewMode);
+          timeline.setFocusedTrackLayerId(shot.layers.some(l => l.id === view.focusedTrackLayerId) ? view.focusedTrackLayerId : null);
+          if (viewport.getSnapshot().mode !== view.mode) viewport.setMode(view.mode);
+          viewport.navigate(view.canvasZoom, view.pan);
+        }
+      }
       finally { restoring = false; }
     }
     changed();
   };
-  const unsubscribe = [editor.subscribe(reconcile), shots.subscribe(changed), selection.subscribe(changed), timeline.subscribe(changed)];
+  let previousViewport = viewport.getSnapshot();
+  const unsubscribe = [editor.subscribe(reconcile), shots.subscribe(changed), selection.subscribe(changed), timeline.subscribe(changed),
+    viewport.subscribe(() => {
+      const next = viewport.getSnapshot();
+      if (next.mode === previousViewport.mode && next.navigation === previousViewport.navigation) return;
+      previousViewport = next;
+      changed();
+    })];
   reconcile();
   return { flush, dispose() { unsubscribe.forEach(off => off()); flush(); } };
 }
