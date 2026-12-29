@@ -86,3 +86,17 @@ it('propagates a missing page through the normal application startup failure pat
   await expect(start(vi.fn())).rejects.toThrow('missing page');
   expect(received).toHaveBeenCalledOnce();
 });
+
+it('opens browser storage before signaling Main and still starts if storage is blocked', async () => {
+  const calls: string[] = [];
+  vi.stubGlobal('window', {
+    localStorage: { get length() { calls.push('storage'); throw new Error('blocked'); } },
+    pandaStagePort: { modulesLoaded: () => calls.push('ready') },
+  });
+  try {
+    await import('../../src/renderer/start-main');
+    expect(calls).toEqual(['storage', 'ready']);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
