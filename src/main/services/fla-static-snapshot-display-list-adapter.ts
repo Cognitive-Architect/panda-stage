@@ -1881,10 +1881,12 @@ function sampleSolidShapeTween(
   const startMatrix = readDirectMatrix(start);
   const endMatrix = readDirectMatrix(end);
   if (!startMatrix.ok || !endMatrix.ok) return { ok: false, reason: 'endpoint shape transform mismatch' };
-  const poses: MorphPoses | undefined = Object.entries(startMatrix.matrix).every(([key, value]) =>
-    endMatrix.matrix[key as keyof FlaDisplayListMatrix] === value) ? undefined : [startMatrix.matrix, endMatrix.matrix];
-  if (poses && (mask || (start.attributes.isFloating !== 'true' && end.attributes.isFloating !== 'true') ||
-      poses.some(m => m.b !== 0 || m.c !== 0 || m.a <= 0 || m.d <= 0))) {
+  const matrices: MorphPoses = [startMatrix.matrix, endMatrix.matrix];
+  const poses = Object.entries(startMatrix.matrix).every(([key, value]) =>
+    endMatrix.matrix[key as keyof FlaDisplayListMatrix] === value) ? undefined : matrices;
+  const canProject = !mask && (start.attributes.isFloating === 'true' || end.attributes.isFloating === 'true') &&
+    matrices.every(m => m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0);
+  if (poses && !canProject) {
     return { ok: false, reason: 'endpoint shape transform mismatch' };
   }
 
@@ -1920,9 +1922,16 @@ function sampleSolidShapeTween(
   const hasLegacyIndices = contours.every(({ attributes }) => attributes.fillIndex1 === '0' &&
     attributes.fillIndex2 === '0' && (mask || (attributes.strokeIndex1 === '0' && attributes.strokeIndex2 === '0')));
   if (poses || !startFill || !endFill || !hasLegacyIndices) {
-    return mask
-      ? { ok: false, reason: 'unsupported mask shape tween style' }
-      : samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint, poses);
+    if (mask) return { ok: false, reason: 'unsupported mask shape tween style' };
+    const paired = samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint, poses);
+    // Equal poses may still have layer-space curves. Prefer exact local pairs
+    // and only try the shared transform if edge matching failed.
+    const m = startMatrix.matrix;
+    if (!paired.ok && paired.reason === 'contour/edge pairing mismatch' && !poses && canProject &&
+        (m.a !== 1 || m.d !== 1 || m.tx !== 0 || m.ty !== 0)) {
+      return samplePairedMorphStyles(start, end, boundedContours, lerp, interpolatePoint, matrices);
+    }
+    return paired;
   }
   const commands: string[] = [];
   for (const { contour, curves } of boundedContours) {

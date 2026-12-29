@@ -122,15 +122,17 @@ async function buildCompoundFixture(variant: 'separate' | 'hole' | 'open' | 'mis
 }
 
 describe('FLA Shape Tween display-list sampling', () => {
-  it.each([false, true])('checks a floating gradient against authored tween points (damaged: %s)', async damaged => {
+  it.each([[false, false], [false, true], [true, false], [true, true]])(
+    'checks a floating gradient (damage %s, same pose %s)', async (damaged, samePose) => {
     const zip = new JSZip();
     zip.file('DOMDocument.xml', '<DOMDocument width="100" height="80"/>');
     const drawing = (first: boolean) => {
-      const pose = first ? '<matrix><Matrix a="2" d="2" tx="6.4"/></matrix>' : '';
-      const gradient = first ? 'a="0.5" d="0.5" tx="1.8"' : 'a="3" d="3" tx="20"';
+      const pose = first || samePose ? '<matrix><Matrix a="2" d="2" tx="6.4"/></matrix>' : '';
+      const gradient = first ? 'a="0.5" d="0.5" tx="1.8"' : samePose ? 'a="1.5" d="1.5" tx="6.8"' : 'a="3" d="3" tx="20"';
       const edge = first ? '!64.25 0S2[192 0 192 128!192 128|64 128!64 128|64.25 0'
+        : samePose ? '!192 0[448 0 448 256!448 256|192 256!192 256|192 0'
         : '!512 0[1024 0 1024 512!1024 512|512 512!512 512|512 0';
-      return `<DOMShape${first ? ' isFloating="true"' : ''}>${pose}
+      return `<DOMShape${pose ? ' isFloating="true"' : ''}>${pose}
         <fills><FillStyle index="1"><RadialGradient><matrix><Matrix ${gradient}/></matrix>
         <GradientEntry color="#ffffff" ratio="0"/><GradientEntry color="#ffffff" ratio="1" alpha="0"/>
         </RadialGradient></FillStyle></fills><edges><Edge fillStyle1="1" edges="${edge}"/></edges></DOMShape>`;
