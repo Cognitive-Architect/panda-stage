@@ -9,6 +9,7 @@ import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { previewMuseCausalReview } from '../../src/domain/scene/museAdaptation';
 import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten, museCausalCutPicturePins } from '../../src/domain/scene/museCausalCut';
 import { museLandingOptions } from '../../src/domain/scene/museMiddleCut';
+import { museRoleDuties } from '../../src/domain/scene/museRoleMerge';
 import { applyMusePropRevision, planMusePropRevision, withdrawMusePropRevision } from '../../src/domain/scene/musePropRevision';
 import { MusePropRevisionRequestSchema } from '../../src/domain/models/museAdaptation';
 import { musePropVersions, previewMusePropVersion } from '../../src/domain/scene/musePropVersions';
@@ -97,13 +98,19 @@ it('plays, saves, undoes and restores the middle occurrence with its clues and w
   } finally { editorProjectStore.clear(); }
 });
 
-it('assigns speech, performance, possession and knowledge only to the chosen appearance and keeps the original cast', async () => {
-  const { project: base, review, sequenceId, occurrences, sourceId } = museWatchFixture({ acting: true });
+it.each([false, true])('assigns speech, performance, possession and knowledge only to the chosen appearance (handoff %s)', async timed => {
+  const { project: base, review, sequenceId, occurrences, sourceId } = museWatchFixture({ acting: true, handoff: timed });
   const characterId = crypto.randomUUID(), voice = crypto.randomUUID();
   const project = ProjectSchema.parse({ ...base,
     characters: [...base.characters, { ...base.characters[0]!, id: characterId, name: '店员', defaultVoiceProfileId: voice }],
     voiceProfiles: [...base.voiceProfiles, { ...base.voiceProfiles[0]!, id: voice, characterId }] });
   const shot = project.shots[1]!, actor = shot.layers[2]!, prop = shot.layers[1]!;
+  expect(museRoleDuties(shot, actor.id).heldLayerIds).toEqual([prop.id]);
+  if (timed) {
+    expect(museRoleDuties(shot, actor.id, 0, 250).heldLayerIds).toEqual([]);
+    expect(museRoleDuties(shot, actor.id, 450, 600).heldLayerIds).toEqual([prop.id]);
+    expect(museRoleDuties(shot, actor.id, 750, 1000).heldLayerIds).toEqual([]);
+  }
   const original = structuredClone(project);
   const scene = { occurrenceId: occurrences[1]!.id, actorId: IDS.character, layerId: actor.id,
     takeId: crypto.randomUUID(), originalTakeId: crypto.randomUUID(), motivation: '还表', relationship: '代人保管',
@@ -125,7 +132,8 @@ it('assigns speech, performance, possession and knowledge only to the chosen app
   expect(spans[0]!.shot).toEqual(original.shots[0]);
   expect(spans[2]!.shot).toEqual(original.shots[2]);
   expect(spans[1]!.shot.dialogues[0]).toMatchObject({ speakerLayerId: actor.id, characterId, voiceProfileId: voice, startMs: 100 });
-  expect(spans[1]!.shot.layers[1]).toMatchObject({ id: prop.id, parentLayerId: actor.id });
+  expect(spans[1]!.shot.layers[1]).toMatchObject(timed
+    ? { id: prop.id, parentKeys: prop.parentKeys } : { id: prop.id, parentLayerId: actor.id });
   expect(spans[1]!.shot.layers[2]!.source).toMatchObject({ characterId });
   expect(readShotTake(saved.shots[1]!, saved.shotTakes![0]!.takes[0]!.overrides)).toEqual(shot);
   const owner = saved.genesisScriptSources![0]!;

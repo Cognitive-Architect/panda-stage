@@ -47,7 +47,7 @@ export function MuseRoleChoices({ project, source, request, current, unknown, ad
     <label>并入人物<select value={characterId} onChange={event => { setCharacter(event.target.value); setScenes({}); }}>
       <option value="">选择人物</option>{project.characters.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
-    {characterId && spans.map(({ shot, occurrence, startMs, endMs }) => {
+    {characterId && spans.map(({ shot, occurrence, startMs, endMs, sourceInMs, sourceOutMs }) => {
       const id = occurrence!.id, scene = scenes[id];
       const speakers = shot.layers.filter(row => row.source.kind === 'character' && row.source.characterId === characterId);
       const actors = shot.layers.filter(row => row.source.kind === 'character' && row.source.characterId !== characterId);
@@ -60,7 +60,7 @@ export function MuseRoleChoices({ project, source, request, current, unknown, ad
           if (!actor || actor.source.kind !== 'character') return;
           const original = project.shotTakes?.find(row => row.shotId === shot.id)?.activeId ??
             Object.values(scenes).find(row => spans.find(item => item.occurrence?.id === row.occurrenceId)?.shot.id === shot.id)?.originalTakeId;
-          const duties = museRoleDuties(shot, actor.id);
+          const duties = museRoleDuties(shot, actor.id, sourceInMs, sourceOutMs);
           setScenes({ ...scenes, [id]: { actorId: actor.source.characterId, layerId: actor.id, occurrenceId: id,
             originalTakeId: original ?? crypto.randomUUID(), takeId: crypto.randomUUID(), motivation: '', relationship: '',
             knowledge: [], ...duties, ...(speakers.length && { speakerLayerId: speakers[0]!.id, dialogueIds: [] }) } });

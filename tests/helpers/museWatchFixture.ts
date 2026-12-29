@@ -4,7 +4,7 @@ import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 /** Synthetic repair-shop example. These are fictional author choices only. */
-export function museWatchFixture(options: { acting?: boolean; grips?: boolean; lockedBackdrop?: boolean } = {}) {
+export function museWatchFixture(options: { acting?: boolean; grips?: boolean; lockedBackdrop?: boolean; handoff?: boolean } = {}) {
   const base = buildProject();
   const sourceId = crypto.randomUUID(), sequenceId = crypto.randomUUID(), assetId = crypto.randomUUID();
   const workId = crypto.randomUUID();
@@ -20,7 +20,9 @@ export function museWatchFixture(options: { acting?: boolean; grips?: boolean; l
   const canonical = ProjectSchema.parse({ ...base, assets: [...base.assets,
     { ...base.assets[0], id: assetId, sha256, name: '怀表', usage: 'prop', relativePath: 'assets/watch.png' }],
     shots: shots.map((shot, i) => ({ ...shot, backgroundLayerId: shot.layers[0]!.id, ...(options.acting && i === 1 && {
-      layers: shot.layers.map((layer, j) => j === 1 ? { ...layer, parentLayerId: shot.layers[2]!.id } : layer),
+      layers: shot.layers.map((layer, j) => j !== 1 ? layer : options.handoff ? { ...layer,
+        parentKeys: [{ timeMs: 250, parentLayerId: shot.layers[2]!.id }, { timeMs: 750, parentLayerId: null }] }
+        : { ...layer, parentLayerId: shot.layers[2]!.id }),
       dialogues: [{ id: crypto.randomUUID(), text: '接住。', startMs: 100, endMs: 500, characterId: IDS.character,
         voiceProfileId: IDS.voiceProfile, speakerLayerId: shot.layers[2]!.id, subtitleStyleId: IDS.subtitle }],
     }) })),

@@ -2,6 +2,7 @@ import type { GenesisScriptSource } from '../models/genesisScriptSource';
 import { MuseCausalBindingReceiptSchema, type MuseCausalShorten, type MuseRoleChoice, type MuseRoleReceipt } from '../models/museAdaptation';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
+import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { replaceCharacterDefinitionInPlace } from '../services/CharacterSkinAndMigrationService';
 import { DialogueService } from '../services/DialogueService';
@@ -13,21 +14,24 @@ import { stableReceiptJson } from './stable-receipt-json';
 type Receipt = NonNullable<GenesisScriptSource['causalCuts']>[number];
 type Assignment = MuseRoleChoice['scenes'][number];
 
-export function museRoleDuties(shot: Shot, layerId: string) {
+export function museRoleDuties(shot: Shot, layerId: string, sourceInMs = 0, sourceOutMs = shot.durationMs) {
   return {
     dialogueIds: shot.dialogues.filter(line => line.speakerLayerId === layerId).map(line => line.id),
-    heldLayerIds: shot.layers.filter(layer => layer.parentLayerId === layerId).map(layer => layer.id),
+    heldLayerIds: shot.layers.filter(layer =>
+      resolveLayerParentBindingAtTime(layer, sourceInMs).parentLayerId === layerId ||
+      layer.parentKeys?.some(key => key.timeMs > sourceInMs && key.timeMs < sourceOutMs && key.parentLayerId === layerId)
+    ).map(layer => layer.id),
   };
 }
 
 const same = (a: unknown, b: unknown) => stableReceiptJson(a) === stableReceiptJson(b);
 const sameIds = (a: string[], b: string[]) => same([...a].sort(), [...b].sort());
 
-function perform(project: Project, shot: Shot, targetId: string, scene: Assignment): Shot {
+function perform(project: Project, shot: Shot, targetId: string, scene: Assignment, sourceInMs: number, sourceOutMs: number): Shot {
   const actor = shot.layers.find(row => row.id === scene.layerId);
   if (!actor || actor.source.kind !== 'character' || actor.source.characterId !== scene.actorId || actor.locked ||
       !actor.visible || actor.source.characterId === targetId) throw Error('原演员已换、隐藏或锁定。');
-  const duties = museRoleDuties(shot, actor.id);
+  const duties = museRoleDuties(shot, actor.id, sourceInMs, sourceOutMs);
   if (!sameIds(duties.heldLayerIds, scene.heldLayerIds)) throw Error('请核实当前实际持有的物件。');
   if (scene.dialogueIds.some(id => !duties.dialogueIds.includes(id))) throw Error('台词不再属于选中的演员。');
   const target = shot.layers.filter(layer => layer.source.kind === 'character' && layer.source.characterId === targetId);
@@ -60,7 +64,7 @@ function perform(project: Project, shot: Shot, targetId: string, scene: Assignme
         before.startMs !== after.startMs || before.endMs !== after.endMs)
       throw Error('台词的配音或节奏发生冲突。');
   }
-  if (scene.heldLayerIds.some(id => !result.layers.some(row => row.id === id && row.parentLayerId === actor.id)))
+  if (!sameIds(scene.heldLayerIds, museRoleDuties(result, actor.id, sourceInMs, sourceOutMs).heldLayerIds))
     throw Error('换演会丢失持物关系，请先校准挂点。');
   return result;
 }
@@ -102,7 +106,7 @@ export function editMuseRoles(project: Project, request: MuseCausalShorten) {
               row.status === 'located' && row.atMs <= item.atMs))
           throw Error('秘密或误解缺少此前接触该线索的依据。');
       }
-      const alternate = perform(project, span.shot, choice.characterId, scene);
+      const alternate = perform(project, span.shot, choice.characterId, scene, span.sourceInMs, span.sourceOutMs);
       const overrides = shotTakeOverrides(shot, alternate);
       if (!overrides.length || !same(readShotTake(shot, overrides), alternate)) throw Error('无法保存完整的新演法。');
       let set = takes.find(item => item.shotId === shot.id);
