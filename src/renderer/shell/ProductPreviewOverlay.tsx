@@ -307,7 +307,8 @@ export function ProductPreviewOverlay({
       ...(outgoingShot ? listProductPreviewAssetIds(project, outgoingShot) : [])])],
     [project, shot, outgoingShot],
   );
-  const nextShot = range === 'project' && activeShotIndex !== null ? editorialClock(project).spans[activeShotIndex + 1]?.shot ?? null : null;
+  const spans = range === 'project' ? editorialClock(project).spans : undefined;
+  const nextShot = spans && activeShotIndex !== null ? spans[activeShotIndex + 1]?.shot ?? null : null;
   const nextAssetIds = useMemo(
     () => (nextShot ? listProductPreviewAssetIds(project, nextShot) : []),
     [nextShot, project],
@@ -1640,7 +1641,7 @@ export function ProductPreviewOverlay({
                   data-testid="product-preview-timecode"
                 >
                   {activeShotIndex !== null && activeShotIndex >= 0
-                    ? `镜头 ${activeShotIndex + 1} / ${project.shots.length} · `
+                    ? `镜头 ${activeShotIndex + 1} / ${spans?.length ?? project.shots.length} · `
                     : ''}
                   <input aria-label="跳转时间码" aria-invalid={timecodeInvalid} title="分:秒.毫秒，按 Enter 跳转"
                     value={timecodeDraft ?? formatProductPreviewTimecode(displayedTimeMs)}
