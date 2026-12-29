@@ -2,9 +2,13 @@ import type { SupplementBrief } from '../../shared/part-supplement-api';
 import type { ImageAsset } from '../models/asset';
 import type { CompositionCrop } from '../models/compositionCrop';
 import type { Project } from '../models/project';
-import { resolveActiveSkinIdAtTime } from '../selectors/layerCharacterAppearance';
+import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
+import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { frameTimeMs } from '../timeline/frame-grid';
-import { skinRecolorParts } from './CharacterSkinRecolorService';
+import { skinRecolorScope } from './CharacterSkinRecolorService';
 import { localPropCropSource, LOCAL_PROP_PIXEL_LIMIT } from './LocalPropService';
 
 export const supplementPurpose = {
@@ -18,14 +22,26 @@ export function assertCrop(asset: Pick<ImageAsset, 'width' | 'height'>, crop: Co
 }
 
 export function supplementParts(project: Project, shotId: string, layerId: string, frame: number) {
-  const shot = project.shots.find(row => row.id === shotId);
-  const layer = shot?.layers.find(row => row.id === layerId);
-  const source = layer?.source;
-  const actor = project.characters.find(row => source?.kind === 'character' && source.characterId === row.id);
-  if (!shot || !layer || !actor) throw new Error('请重新定位原镜的角色出场。');
-  const skinId = resolveActiveSkinIdAtTime(actor, layer, shot.timelineEvents, frameTimeMs(frame, project.fps));
-  return { characterId: actor.id, skinId, layer, shot, parts: skinRecolorParts(project, shotId, layerId, skinId)
-    .filter(row => !layer.characterAppearance?.partImages?.[row.part.partId]) };
+  const { shot, layer, character } = skinRecolorScope(project, shotId, layerId, null);
+  const time = frameTimeMs(frame, project.fps);
+  const skinId = resolveActiveSkinIdAtTime(character, layer, shot.timelineEvents, time);
+  if (skinId && !character.skins?.some(row => row.id === skinId)) throw new Error('原造型已不存在。');
+  const actor = resolveLayerCharacter(project, layer, skinId);
+  if (actor?.mode !== 'adaptive-parts') throw new Error('请重新定位原镜的角色出场。');
+  const attachments = resolveCharacterPartAttachmentsAtTime(shot.timelineEvents, layerId, time);
+  const protectedIds = characterBoneProtectedPartIds(actor);
+  // Use the same calibrated attachment, occurrence and skin precedence as the stage.
+  const parts = actor.parts.flatMap(part => {
+    const { partId } = part;
+    if (protectedIds.has(partId)) return [];
+    const { visual: instance } = resolveCharacterPartInstanceVisualSelection(project, layer, actor, partId, attachments.get(partId));
+    if (!instance && layer.characterAppearance?.partImages?.[partId]) return [];
+    const visual = instance?.source ?? resolveCharacterPartVisualSource(part);
+    if (visual.kind !== 'image') return [];
+    const asset = project.assets.find((row): row is ImageAsset => row.kind === 'image' && row.id === visual.assetId);
+    return asset?.sha256 && asset.mimeType === 'image/png' ? [{ part, visual, asset, instance }] : [];
+  });
+  return { characterId: actor.id, skinId, layer, shot, parts };
 }
 
 function resolveTarget(project: Project, brief: SupplementBrief) {
@@ -45,9 +61,10 @@ function resolveTarget(project: Project, brief: SupplementBrief) {
   if (['floor','prop','actor'].includes(brief.purpose)) throw new Error('单个部件不扩大为整角或道具，请另提需求。');
   const current = supplementParts(project, shotId, target.layerId, brief.first);
   if (current.skinId !== target.skinId || current.characterId !== target.characterId ||
-      current.shot.timelineEvents.some(event => event.type === 'character-skin' && event.layerId === target.layerId &&
+      current.shot.timelineEvents.some(event => event.layerId === target.layerId &&
+        (event.type === 'character-skin' || event.type === 'character-part-attachment' && event.partId === target.partId) &&
         event.startMs > frameTimeMs(brief.first, project.fps) && event.startMs <= frameTimeMs(brief.last, project.fps)))
-    throw new Error('此段造型已变化，请按换装位置分段。');
+    throw new Error('此段造型已变化，请按换装或换件位置分段。');
   const slot = current.parts.find(row => row.part.partId === target.partId);
   if (!slot) throw new Error('该分件受骨骼或本镜手修保护，请另选原生槽或在原外观上手修。');
   if (slot.asset.id !== target.assetId || slot.asset.sha256 !== target.sha256)

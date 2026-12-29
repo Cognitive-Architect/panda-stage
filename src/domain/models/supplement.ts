@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { SupplementBriefSchema, SupplementCandidateSchema, SupplementPropPose } from '../../shared/part-supplement-api';
 import { CharacterSkinEventSchema } from './characterSkin';
+import { CharacterPartAttachmentEventSchema } from './character-performance-event';
+
+const Switch = z.union([CharacterSkinEventSchema, CharacterPartAttachmentEventSchema]);
 
 // Local receipt for an adopted selection. No temporary file paths or PNGs.
 export const SupplementPlacementSchema = z.strictObject({
@@ -10,9 +13,10 @@ export const SupplementPlacementSchema = z.strictObject({
     dx: z.int(), dy: z.int(), feather: z.int().nonnegative(),
   })).min(1).max(12),
   slots: z.array(z.strictObject({
-    skinId: z.uuid(), partId: z.uuid(), assetId: z.uuid(), sha256: z.hash('sha256'),
+    // A calibrated occurrence is patched with a Part switch, without creating a skin.
+    skinId: z.uuid().nullable(), partId: z.uuid(), assetId: z.uuid(), sha256: z.hash('sha256'),
   })),
-  switches: z.array(z.strictObject({ before: CharacterSkinEventSchema.optional(), after: CharacterSkinEventSchema })),
+  switches: z.array(z.strictObject({ before: Switch.optional(), after: Switch })),
   withdrawn: z.boolean().optional(),
 });
 export const SupplementArtworkSchema = z.strictObject({
