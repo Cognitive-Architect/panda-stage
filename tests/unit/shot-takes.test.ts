@@ -22,6 +22,18 @@ function setup() {
 }
 
 describe('named Shot takes', () => {
+  it('distinguishes a moved backdrop from changes to actor placement under a shared camera', () => {
+    const project = setup().read();
+    const a = project.shots[0]!;
+    const b = structuredClone(a);
+    const background = b.layers.find(l => l.id === b.backgroundLayerId)!;
+    background.x += 20;
+    background.scaleX *= 0.85;
+    expect(shotAuditionNotes(a, b, project.fps).changed).toEqual(['布景']);
+    b.layers.find(l => l.id === IDS.layerChar)!.flipX = true;
+    expect(shotAuditionNotes(a, b, project.fps).changed).toEqual(['布景', '站位与朝向']);
+  });
+
   it('rehearses a locked alternate with a shared real opening camera without switching takes or writing history', () => {
     const { store, read, edit, move, layer } = setup();
     const original = layer().x;

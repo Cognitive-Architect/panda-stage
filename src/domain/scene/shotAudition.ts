@@ -31,13 +31,15 @@ export function shotAuditionNotes(a: Shot, b: Shot, fps: number) {
   function describe(s: Shot) {
     const cues = performanceCheckpoints(s, fps);
     const ordered = [...s.layers].sort((l, r) => l.zIndex - r.zIndex);
+    const placement = (l: Shot['layers'][number]) => [l.x, l.y, l.scaleX, l.scaleY, l.rotationDeg, l.flipX, l.visible, l.opacity];
+    const backdrop = ordered.find(l => l.id === s.backgroundLayerId);
     const values = {
-      '布景': s.layers.find(l => l.id === s.backgroundLayerId)?.source,
+      '布景': backdrop && [backdrop.source, placement(backdrop), backdrop.flaGraphicPaletteSteps, backdrop.flaGraphicHiddenLayers],
       '角色与造型': ordered.filter(l => l.source.kind === 'character').map(l =>
         [l.source, l.characterAppearance, l.characterPartOverrides]),
       '画面素材': ordered.filter(l => l.source.kind !== 'character' && l.id !== s.backgroundLayerId).map(l =>
         [l.source, l.flaGraphicPaletteSteps, l.flaGraphicHiddenLayers]),
-      '站位与朝向': ordered.map(l => [l.x, l.y, l.scaleX, l.scaleY, l.rotationDeg, l.flipX, l.visible, l.opacity]),
+      '站位与朝向': ordered.filter(l => l !== backdrop).map(placement),
       '动作与交接': [s.timelineEvents, ordered.map(l => [l.shotMotion, l.contactPasses, l.parentKeys,
         l.parentAttachment, l.animationSourceRange, l.animationPlayback, l.startTimeMs]).filter(row => row.some(v => v !== undefined))],
       '对白与声音': [s.dialogues, s.audioClips], '镜头': s.camera, '时长': s.durationMs,
