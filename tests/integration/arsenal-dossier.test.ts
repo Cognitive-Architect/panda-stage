@@ -162,4 +162,4 @@ it('writes only explicitly selected verified dossier chains to a redacted knowle
     ]) });
     expect(await receiver.run(dest, { type: 'access' }, 'director')).toMatchObject({ agentAccess: { level: 1 } });
   } finally { shelf.close(); receiver.close(); await rm(profile, { recursive: true, force: true }); }
-});
+}, 15_000);

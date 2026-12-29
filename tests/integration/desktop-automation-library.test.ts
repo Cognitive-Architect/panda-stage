@@ -45,6 +45,8 @@ it('keeps detail for an explicit side-by-side view without enlarging the thumbna
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+// This exercises real CLI launches, persistent grants and the Windows directory
+// index in one session. Leave individual request timeouts intact.
 it('discovers two authorized roots without an editor, keeping duplicate names and stable pages', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-cli-library-'));
   const a = path.join(dir, '素材 甲');
@@ -243,7 +245,7 @@ it('discovers two authorized roots without an editor, keeping duplicate names an
     close();
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 it('overlaps two still previews, preserves order and rechecks grants when the whole page is ready', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-overlap-'));

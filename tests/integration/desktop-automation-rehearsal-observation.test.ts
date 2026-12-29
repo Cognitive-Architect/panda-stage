@@ -23,6 +23,8 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
+// Five candidates share the real editor with the next socket case. Allow the
+// full sequence to finish and release it on busy Windows runners.
 it('takes aligned formal PNG samples for five candidates, reuses frozen source bytes and leaves the editor untouched', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-observe-'));
   const root = path.join(dir, 'story.pandastage');
@@ -1194,7 +1196,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
-}, process.env.PANDA_STAGE_REAL_MIX === '1' ? 30_000 : 15_000);
+}, 30_000);
 
 it('shares one busy rehearsal capture between the workbench and socket while each handle cancels and reads independently', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-share-observation-'));

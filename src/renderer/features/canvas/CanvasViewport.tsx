@@ -370,10 +370,15 @@ export function CanvasViewport({
             top: transform.offsetY,
             // Keep Konva's logical stage for editing. Scaling a second, full-size
             // compositing surface here is costly on the Windows software backend.
-            width: displaySized ? transform.displayWidth : transform.logical.width,
-            height: displaySized ? transform.displayHeight : transform.logical.height,
-            transform: displaySized ? undefined : `scale(${transform.scale})`,
-            '--canvas-unit': displaySized ? transform.scale + 'px' : undefined,
+            ...(displaySized ? {
+              width: transform.displayWidth,
+              height: transform.displayHeight,
+              '--canvas-unit': transform.scale + 'px',
+            } : {
+              width: transform.logical.width,
+              height: transform.logical.height,
+              transform: `scale(${transform.scale})`,
+            }),
           } as CSSProperties}
         >
           {children(transform)}
