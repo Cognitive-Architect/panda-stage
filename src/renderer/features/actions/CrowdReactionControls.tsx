@@ -8,6 +8,8 @@ import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
 import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
 import { shotStore } from '../../stores/shotStore';
+import { CrowdCastingControls } from './CrowdCastingControls';
+import { CrowdSeatReview } from './CrowdSeatReview';
 
 export function CrowdReactionControls({ project, shot, onPreview }: {
   project: Project; shot: Shot; onPreview?: (draft: Project, startMs: number, fullProject?: boolean) => void;
@@ -57,6 +59,8 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
     try {
       if (!current || !live()) { setReport(undefined); throw Error('镜头、工程或播放帧已变化，请重新预览。'); }
       editorProjectStore.updateProject(current.project, '群演编排');
+      if (current.receipt.kind === 'cast') setControllerId(current.receipt.controllerId);
+      if (current.receipt.kind === 'guest') selectionStore.select(current.receipt.layerId);
       if (current.receipt.kind === 'arrange') {
         setControllerId(current.receipt.controllerId);
         setMembers({});
@@ -69,8 +73,11 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
     ? { layerId, actionId: null, excluded: true }
     : { layerId, actionId, ...(actionId ? offsets[layerId] : {}) }),
     firstFrame: frame, gapFrames: gap, durationFrames: duration, direction, ...(layout ? { lane } : {}) });
-  if (actors.length < 2 && !controls.length) return null;
+  if (actors.length < 2 && !controls.length && !project.characters.length) return null;
   return <details className="animation-key-selection"><summary>群演错峰与独立反应</summary>
+    <CrowdCastingControls key={JSON.stringify([instance, shot.id, controllerId, editorProjectStore.getEditingSnapshot()?.revision])}
+      project={project} shot={shot} controllerId={controllerId} run={run} frame={frame} reset={reset} />
+    {!current && group.length > 1 && <CrowdSeatReview project={project} shot={shot} frame={frame} ids={group.map(row => row.id)} />}
     <p>从当前帧起，按选定方向依次反应。</p>
     {actors.map(actor => {
       const characterId = actor.source.kind === 'character' ? actor.source.characterId : undefined;
@@ -117,7 +124,13 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
     </>}
     {shot.audioClips.some(row => row.role === 'sfx') && <><label>单独群声<select value={soundId} onChange={event => setSoundId(event.currentTarget.value)}><option value="">请选择音效片段</option>{shot.audioClips.filter(row => row.role === 'sfx').map(row => <option key={row.id} value={row.id}>{row.name ?? '音效'} · {row.startMs}ms</option>)}</select></label>
       {clip && <Button variant="secondary" onClick={() => run({ kind: 'sound', clipId: clip.id, muted: !clip.muted }, false)}>{clip.muted ? '开启群声' : '关闭群声'}</Button>}</>}
-    {current && <><p role="status">{current.receipt.kind === 'arrange' ? current.receipt.reactions.map(row => `${actors.find(actor => actor.id === row.layerId)?.name}：${row.actionId ? row.startMs + 'ms' : '不参与'}`).join(' · ') : '站位已试演，原动作时间保持。'}</p>
+    {current && <>{current.receipt.kind === 'cast' ? <>
+      <p role="status">{current.receipt.members.length} 席 · 同源 {current.receipt.repeated} · 近景同源 {current.receipt.repeatedNear}
+        {current.receipt.unmatched.length > 0 && ' · 未匹配 ' + current.receipt.unmatched.join('、')}</p>
+      <CrowdSeatReview project={current.project} shot={current.project.shots.find(row => row.id === shot.id)!}
+        frame={frame} ids={current.receipt.members.map(row => row.id)} />
+    </> : <p role="status">{current.receipt.kind === 'arrange' ? current.receipt.reactions.map(row => `${actors.find(actor => actor.id === row.layerId)?.name}：${row.actionId ? row.startMs + 'ms' : '不参与'}`).join(' · ') :
+      current.receipt.kind === 'guest' ? current.receipt.voiced ? '已配音' : '单人试演' : '站位已试演，原动作时间保持。'}</p>}
       <Button onClick={adopt}>采纳群演试演</Button></>}
     {problem && <p role="alert">{problem}</p>}
   </details>;

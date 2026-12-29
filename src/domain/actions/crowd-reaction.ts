@@ -7,6 +7,9 @@ import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
 import { LayerService } from '../services/LayerService';
 import { AudioClipService } from '../services/AudioClipService';
+import { planCrowdGuest } from './crowd-guest';
+import { planCrowdCast } from './crowd-cast';
+import { preserveShotTakes } from '../services/ShotTakeService';
 import { frameTimeMs } from '../timeline/frame-grid';
 
 let layers: LayerService | undefined;
@@ -78,11 +81,29 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
   const edit = CrowdReactionEditSchema.parse(raw);
   const shot = shotIn(project, shotId);
   assertShotEditable(project, shot.id);
-  if (shot.sharedSceneLink || project.shotTakes?.some(set => set.shotId === shotId)) throw Error('请在独立镜头内调度群演。');
+  if (edit.kind === 'cast') {
+    const timeMs = atFrame(project, shot, edit.frame);
+    return planCrowdCast(project, shot, edit, timeMs, layerService());
+  }
+  if (edit.kind === 'guest') {
+    if (shot.sharedSceneLink) throw Error('请先选独立镜头。');
+    const timeMs = atFrame(project, shot, edit.frame);
+    let next = project;
+    if (edit.controllerId) {
+      const member = crowdMembers(shot, edit.controllerId, timeMs).find(row => row.id === edit.layerId);
+      if (!member || member.locked || member.parentKeys?.some(key => key.timeMs >= timeMs) ||
+        !shot.layers.some(row => row.id === edit.controllerId && row.source.kind === 'control' && !row.locked))
+        throw Error('找不到可单独调整的群演，请核对挂接与锁定。');
+      next = layerService().setParentKey(project, shotId, member.id, timeMs, null, { depthMode: 'preserve' });
+    }
+    const result = planCrowdGuest(next, shotId, timeMs, edit);
+    return { ...result, project: preserveShotTakes(project, result.project) };
+  }
+  if (shot.sharedSceneLink) throw Error('请在独立镜头内调度群演。');
   if (edit.kind === 'sound') {
     const clip = shot.audioClips.find(row => row.id === edit.clipId && row.role === 'sfx');
     if (!clip) throw Error('请选择已独立编排的群声或环境音片段，不能关闭对白。');
-    return { project: new AudioClipService().setMuted(project, { shotId, clipId: clip.id, muted: edit.muted }),
+    return { project: preserveShotTakes(project, new AudioClipService().setMuted(project, { shotId, clipId: clip.id, muted: edit.muted })),
       receipt: { kind: edit.kind, clipId: clip.id, muted: edit.muted } };
   }
   if (edit.kind === 'extract' || edit.kind === 'reform') {
@@ -94,11 +115,13 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
       const chosen = members.find(row => row.id === edit.layerId);
       if (!chosen || chosen.locked || chosen.parentKeys?.some(key => key.timeMs >= timeMs)) throw Error('角色已脱组、锁定或存在该帧及后续交接，请保留原动作。');
       const next = layerService().setParentKey(project, shotId, chosen.id, timeMs, null, { depthMode: 'preserve' });
-      return { project: next, receipt: { kind: edit.kind, layerId: chosen.id, controllerId: controller.id, timeMs } };
+      return { project: preserveShotTakes(project, next), receipt: { kind: edit.kind, layerId: chosen.id, controllerId: controller.id, timeMs } };
     }
-    if (members.length < 2) throw Error('当前帧需要至少两名组内群演。');
-    const order = orderedMembers(project, shot, members.map(row => row.id), timeMs, edit.reverse);
-    return { project: form(project, shot, order, timeMs, edit.lane, true), receipt: { kind: edit.kind, controllerId: controller.id, orderedLayerIds: order, timeMs } };
+    const moving = members.filter(row => !row.locked && !controller.crowdPilot?.pinned.includes(row.id));
+    if (moving.length < 2) throw Error('当前帧需要至少两名未锁定的组内群演。');
+    const order = orderedMembers(project, shot, moving.map(row => row.id), timeMs, edit.reverse);
+    const next = form(project, shot, order, timeMs, edit.lane, true);
+    return { project: preserveShotTakes(project, next), receipt: { kind: edit.kind, controllerId: controller.id, orderedLayerIds: order, timeMs } };
   }
   const ids = edit.members.filter(row => !row.excluded).map(row => row.layerId);
   const affected = groupImpact(shot, ids);
@@ -133,5 +156,5 @@ export function planCrowdReaction(project: Project, shotId: string, raw: CrowdRe
   next = service.renameContentLayers(bound.project, shot.id, new Map([[bound.layer.id, '群演控制层']]));
   for (const row of reactions) if (row.actionId) next = upsertCharacterActionEvent(next, shot.id, row.layerId,
     { actionId: row.actionId, startMs: row.startMs, endMs: row.endMs, amplitudeScale: row.amplitudeScale, directionSign: row.directionSign, name: '群演错峰反应' });
-  return { project: next, receipt: { kind: edit.kind, controllerId: bound.layer.id, reactions } };
+  return { project: preserveShotTakes(project, next), receipt: { kind: edit.kind, controllerId: bound.layer.id, reactions } };
 }

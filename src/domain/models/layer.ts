@@ -1,4 +1,5 @@
 import { ComicGazeOwnershipSchema } from './comicPerfCue';
+import { CrowdPilotSchema } from './crowdReaction';
 import { SeatSupportInputSchema } from './seatSupport';
 import { ArtworkRegistrationSchema } from './artworkRegistration';
 import { DoorGripReceiptSchema } from './doorGrip';
@@ -498,6 +499,7 @@ export const LayerSchema = z
     ordinaryPopShakes: z.array(OrdinaryPopShakeRecordSchema).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
     characterAppearance: LayerCharacterAppearanceSchema.optional(),
+    crowdPilot: CrowdPilotSchema.optional(),
     parkedRigPerformance: ParkedRigPerformanceSchema.optional(),
     parkedRigBacklog: z.array(ParkedRigPerformanceSchema).optional(),
     parkedRigParents: z.array(z.strictObject({
