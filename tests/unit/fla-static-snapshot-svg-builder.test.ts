@@ -763,6 +763,16 @@ describe('R1-B SVG builder: catalog discovery', () => {
       expect(stage.svg).toContain('#336699');
       expect(stage.svg).not.toContain('#cc3355');
       expect((await read('表')).some(item => item.isolatedHiddenLayer)).toBe(false);
+      const execution = { shouldContinue: () => true, yieldToEventLoop: async () => {} };
+      const isolated = await session.prepareDisplaySourceForPartPreview(id, execution, '表情');
+      const normalAgain = await session.prepareDisplaySourceForPartPreview(id, execution);
+      if (!isolated.ok || !normalAgain.ok) throw new Error('Missing definition source');
+      const active = isolated.source.graphicSymbols.find(item => item.sourceLibraryItemName === '表情')!;
+      expect(active.frameSpanIndex.layers[0]?.visible).toBe(true);
+      expect(active.frameContext.layers[0]?.elements.length).toBeGreaterThan(0);
+      const authored = normalAgain.source.graphicSymbols.find(item => item.sourceLibraryItemName === '表情')!;
+      expect(authored.frameSpanIndex.layers[0]?.visible).toBe(false);
+      expect(authored.frameContext.layers[0]?.elements).toHaveLength(0);
     } finally { session.close(); }
   });
 

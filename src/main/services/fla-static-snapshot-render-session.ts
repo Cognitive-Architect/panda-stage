@@ -339,6 +339,7 @@ export class FlaStaticSnapshotRenderSession {
   async prepareDisplaySourceForPartPreview(
     sessionId: string,
     execution: FlaStaticSnapshotDisplaySourceExecution,
+    selectedSymbol?: string,
   ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult & { readonly cacheHit?: boolean }> {
     const source = this.sourceLookup?.getSource(sessionId) ?? null;
     if (!source) {
@@ -367,6 +368,14 @@ export class FlaStaticSnapshotRenderSession {
       };
     }
     if (!prepared.ok) return prepared;
+    // A hidden drawing requires its own shape table, including frame zero.
+    // Do not put this inspection view into the shared scene cache.
+    if (selectedSymbol) {
+      const exact = prepared.source.graphicSymbols.filter(item => item.sourceLibraryItemName === selectedSymbol);
+      if (exact.length === 1 && exact[0]?.isolatedHiddenLayer) {
+        return prepareFlaStaticSnapshotDisplaySource(source.bytes, 'preview', execution, source.archiveEntries, selectedSymbol);
+      }
+    }
     return { ...prepared, cacheHit };
   }
 

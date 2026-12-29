@@ -2474,11 +2474,12 @@ function collectVisibleSceneGraphicReferences(
 async function displaySourceFromArchive(
   archive: ParsedArchive,
   execution?: FlaStaticSnapshotDisplaySourceExecution,
+  inspectDrawing?: string,
 ): Promise<{ readonly ok: true; readonly source: FlaStaticSnapshotDisplaySource } | BuildSvgFailure> {
   // ActionScript is never interpreted; static display-list extraction does
   // not need to reject otherwise renderable frames that happen to contain it.
   const adapted = execution
-    ? await adaptFlaXflDisplaySourceCooperatively(archive.docXml, archive.libraryXmlEntries, execution)
+    ? await adaptFlaXflDisplaySourceCooperatively(archive.docXml, archive.libraryXmlEntries, execution, inspectDrawing)
     : adaptFlaXflDisplaySource(archive.docXml, archive.libraryXmlEntries);
   if (!adapted.ok) return adapted;
   return { ok: true, source: adapted.source };
@@ -2744,11 +2745,12 @@ export async function prepareFlaStaticSnapshotDisplaySource(
   operation: 'catalog' | 'preview',
   execution?: FlaStaticSnapshotDisplaySourceExecution,
   prevalidatedEntries?: readonly FlaArchiveEntry[],
+  inspectDrawing?: string,
 ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
   const archive = await parseArchive(bytes, operation, execution, prevalidatedEntries);
   if (!archive.ok) return archive;
   const adaptStartedAt = startFlaProfile();
-  const adapted = await displaySourceFromArchive(archive.archive, execution);
+  const adapted = await displaySourceFromArchive(archive.archive, execution, inspectDrawing);
   if (!adapted.ok) return adapted;
   finishFlaProfile(`fla.${operation}.display-source-adapt`, adaptStartedAt, {
     libraryXmlEntryCount: archive.archive.libraryXmlEntries.length,

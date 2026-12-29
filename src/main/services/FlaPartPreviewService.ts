@@ -1659,6 +1659,7 @@ interface HeldPartRefetchContext {
 }
 
 interface HeldPartPreviewResult {
+  readonly selectedSymbol?: string;
   readonly plan: FlaPartPlan;
   readonly parts: readonly FlaPartPreviewPart[] | null;
   readonly wholeImage?: FlaPreparedPartBatchImage;
@@ -2019,7 +2020,8 @@ export class FlaPartPreviewService {
       },
       yieldToEventLoop: () => new Promise<void>((resolve) => setImmediate(resolve)),
     };
-    const prepared = await this.renderSession.prepareDisplaySourceForPartPreview(identity.sessionId, execution);
+    const prepared = await this.renderSession.prepareDisplaySourceForPartPreview(identity.sessionId, execution,
+      held.selectedSymbol === unit.sourceSymbolId ? held.selectedSymbol : undefined);
     if (!prepared.ok) {
       return {
         ok: false,
@@ -2963,6 +2965,7 @@ export class FlaPartPreviewService {
     const prepared = await this.renderSession.prepareDisplaySourceForPartPreview(
       active.request.sessionId,
       execution,
+      active.selectedSymbol,
     );
     if (!prepared.ok) {
       return this.failure(
@@ -3626,6 +3629,7 @@ export class FlaPartPreviewService {
       response.capability === 'EDITABLE_PARTS_READY' ? response.partPreviews : null,
       undefined,
       response.capability === 'EDITABLE_PARTS_READY' ? refetchContext : undefined,
+      active.selectedSymbol,
     );
     return response;
   }
@@ -3837,6 +3841,7 @@ export class FlaPartPreviewService {
     partPreviews: readonly FlaPartPreviewPart[] | null,
     wholeImage?: FlaPreparedPartBatchImage,
     refetchContext?: HeldPartRefetchContext,
+    selectedSymbol?: string,
   ): void {
     let parts: readonly FlaPartPreviewPart[] | null = null;
     let partPngBytes = 0;
@@ -3897,6 +3902,7 @@ export class FlaPartPreviewService {
 
     const heldResult: HeldPartPreviewResult = Object.freeze({
       plan: structuredClone(plan),
+      ...(selectedSymbol && { selectedSymbol }),
       parts,
       partPngBytes,
       ...(wholeImage ? { wholeImage: { ...wholeImage, bytes: Uint8Array.from(wholeImage.bytes) } } : {}),

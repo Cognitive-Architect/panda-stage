@@ -4082,6 +4082,7 @@ export interface FlaStaticSnapshotDisplaySourceExecution {
 function* adaptFlaXflDisplaySourceSteps(
   docXml: string,
   libraryXmlEntries: readonly { readonly name: string; readonly xml: string }[],
+  inspectDrawing?: string,
 ): Generator<void, FlaStaticSnapshotDisplaySourceBuildResult, void> {
   const shapeBlocks = new Map<string, string>();
   const staticTextBlocks = new Map<string, FlaStaticTextDescriptor>();
@@ -4135,12 +4136,15 @@ function* adaptFlaXflDisplaySourceSteps(
         ? analyzeMovieClipSymbolScripts(library.xml, timeline.xml, timeline.frameSpanIndex, timeline.frameCount)
         : { kind: 'none' };
     const scale9Grid = readFlaScale9Grid(root.attributes);
+    const isolated = inspectDrawing === sourceLibraryItemName && symbolType === 'graphic' &&
+      singleHiddenDrawing(timeline.xml, timeline.frameSpanIndex);
     shells.push({
       sourceLibraryItemName,
       userLabel,
       timelineXml: timeline.xml,
       frameCount: timeline.frameCount,
-      frameSpanIndex: timeline.frameSpanIndex,
+      frameSpanIndex: isolated ? { ...timeline.frameSpanIndex,
+        layers: timeline.frameSpanIndex.layers.map(layer => ({ ...layer, visible: true })) } : timeline.frameSpanIndex,
       ...(scale9Grid ? { scale9Grid } : {}),
       ...(symbolType ? { symbolType } : {}),
       ...(scriptAnalysis.kind === 'unsupported' ? { movieClipHasScript: true } : {}),
@@ -4315,8 +4319,9 @@ export async function adaptFlaXflDisplaySourceCooperatively(
   docXml: string,
   libraryXmlEntries: readonly { readonly name: string; readonly xml: string }[],
   execution: FlaStaticSnapshotDisplaySourceExecution,
+  inspectDrawing?: string,
 ): Promise<FlaStaticSnapshotDisplaySourceBuildResult> {
-  const steps = adaptFlaXflDisplaySourceSteps(docXml, libraryXmlEntries);
+  const steps = adaptFlaXflDisplaySourceSteps(docXml, libraryXmlEntries, inspectDrawing);
   while (true) {
     if (!execution.shouldContinue()) {
       return fail('RENDER_FAILED', 'Catalog operation was cancelled');
