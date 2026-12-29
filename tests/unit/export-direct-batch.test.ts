@@ -424,11 +424,12 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       await Promise.all([mkdir(idleDir, { recursive: true }), mkdir(fgDir, { recursive: true })]);
 
       const batchSizes: number[] = [];
+      const idleWorkers: (number | undefined)[] = [];
       const retainedIdle: Array<{ fromFrame: number; endFrameExclusive: number; source: string }> = [];
       let yieldChecks = 0;
       const mockEncode = async (req: Parameters<Parameters<typeof runDirectWebCodecsBatch>[0]['encodeDirectVideoBatch']>[0]) => {
         batchSizes.push(req.segments.length);
-        expect(req.maxWorkers).toBe(2);
+        idleWorkers.push(req.maxWorkers);
         return {
           requestId: '00000000-0000-4000-8000-000000000031',
           jobId: req.jobId,
@@ -460,6 +461,7 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         maxWorkers: 2,
         beforeBatch: () => { yieldChecks++; return undefined; },
         onRetainedIdleSegment: (range) => retainedIdle.push(range),
+        idleOrder: [layout[2]!, layout[0]!, layout[1]!],
         input: fakeInput,
         layout,
         directory: idleDir,
@@ -478,7 +480,8 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(idleRes.status).toBe('completed');
       expect(batchSizes).toEqual([2, 1]); // Bounded 2-segment batches!
       expect(yieldChecks).toBe(2);
-      expect(retainedIdle).toHaveLength(3);
+      expect(retainedIdle.map(slot => slot.fromFrame)).toEqual([48, 0, 24]);
+      expect(idleWorkers).toEqual([2, 2]);
 
       // Foreground export immediately reuses all 3 speculative GOPs with 0 encode calls!
       let fgEncodes = 0;
@@ -504,6 +507,31 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(fgEncodes).toBe(0);
       expect(fgRes.encodedSegmentsReused).toBe(3);
       expect(fgRes.encodedFramesReused).toBe(72);
+      // A live delivery can change speed without changing its snapshot or frame order.
+      const batches: Array<{ count: number; cap?: number }> = [];
+      const offeredAfter: number[] = [];
+      let done = 0;
+      const delivered = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000033', input: fakeInput, layout, directory: fgDir,
+        outputPath: path.join(root, 'live.mp4'), bitrateKbps: 1500, solidClear: true, media: [],
+        renderSettings: fakeInput.candidate.renderSettings,
+        drawingMode: () => done ? 'full' : 'quiet',
+        beforeBatch: () => { offeredAfter.push(done); return undefined; },
+        onProgress: count => { done = count; },
+        encodeDirectVideoBatch: req => {
+          expect(req.project).toBe(project);
+          batches.push({ count: req.segments.length, cap: req.maxWorkers });
+          return mockEncode(req);
+        },
+        fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal, verifyRoute: () => true,
+      });
+      expect(delivered.status).toBe('completed');
+      expect(batches).toEqual([{ count: 1, cap: 1 }, { count: 2, cap: undefined }]);
+      expect(offeredAfter).toEqual([0, 24]);
+      expect(done).toBe(72);
+      expect(await readFile(path.join(root, 'live.mp4'))).toEqual(await readFile(path.join(root, 'fg.mp4')));
+
     } finally {
       await rm(root, { recursive: true, force: true });
     }

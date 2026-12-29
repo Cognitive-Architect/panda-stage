@@ -122,6 +122,7 @@ export class DirectBatchCoordinator {
     projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
     entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>;
   };
+  private videoPool?: { jobId: string; requestId: string; pool: Set<Worker> };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
@@ -180,6 +181,8 @@ export class DirectBatchCoordinator {
 
   private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
     this.pngMedia = undefined;
+    const previous = this.videoPool;
+    this.videoPool = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -347,6 +350,12 @@ export class DirectBatchCoordinator {
             }
           };
 
+          // A serial continuation from the same frozen Main invocation may
+          // skip loading media again. New workers and interrupted turns reload.
+          if (previous?.jobId === jobId && request.previousRequestId === previous.requestId && previous.pool.has(worker)) {
+            dispatchNext(worker);
+            continue;
+          }
           worker.postMessage({
             type: 'init',
             jobId,
@@ -381,6 +390,7 @@ export class DirectBatchCoordinator {
       }
 
       results.sort((a, b) => a.segmentIndex - b.segmentIndex);
+      this.videoPool = { jobId, requestId, pool: new Set(pool) };
       return {
         requestId,
         jobId,
@@ -400,6 +410,7 @@ export class DirectBatchCoordinator {
 
   async encodePngBatch(message: PngBatchMessage): Promise<ExportEncodePngBatchResult> {
     return this.runSerialized(async () => {
+      this.videoPool = undefined;
       const isContinuation = 'previousRequestId' in message;
       const request = isContinuation ? applyPngOffsets(this.pngMedia?.request, message) : message;
       if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
@@ -693,6 +704,7 @@ export class DirectBatchCoordinator {
   }
 
   dispose(): void {
+    this.videoPool = undefined;
     this.pngMedia = undefined;
     for (const worker of this.workers) {
       try {

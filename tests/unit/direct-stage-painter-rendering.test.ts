@@ -62,6 +62,55 @@ it('encodes a lone PNG and shares a repeated frame only within a multi-frame chu
     .toMatchObject({ type: 'png-chunk-done', paintedFrames: 1, frameIndices: [4, 5], frameUniqueMap: [0, 0] });
 });
 
+it('continues a frozen delivery only on the workers that acknowledged its preceding batch', async () => {
+  const { DirectBatchCoordinator } = await import('../../src/export-renderer/direct-batch-coordinator');
+  vi.stubGlobal('VideoEncoder', { isConfigSupported: async () => ({ supported: true }) });
+  vi.stubGlobal('VideoFrame', class {});
+  vi.stubGlobal('OffscreenCanvas', class {});
+  let inits = 0;
+  vi.stubGlobal('Worker', class {
+    onmessage?: (event: { data: unknown }) => void;
+    terminate() {}
+    postMessage(message: DirectBatchWorkerInMessage) {
+      const { jobId } = message;
+      if (message.type === 'init') {
+        inits++;
+        this.onmessage?.({ data: { type: 'ready', jobId } });
+      } else if (message.type === 'encode-segment') {
+        this.onmessage?.({ data: { type: 'segment-done', jobId, segmentIndex: message.segment.segmentIndex,
+          paintMs: 1, encodeMs: 1 } });
+      } else if ('chunkId' in message) {
+        this.onmessage?.({ data: { type: 'png-chunk-done', jobId, chunkId: message.chunkId,
+          frameIndices: [0], frameUniqueMap: [0], uniquePngs: new Uint8Array(16),
+          uniquePngSizes: [16], paintedFrames: 1, paintMs: 1, encodeMs: 1 } });
+      }
+    }
+  });
+  const pool = new DirectBatchCoordinator();
+  const batch = { jobId: crypto.randomUUID(), project: buildProject(), cameraMode: 'static' as const,
+    media: [], renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION };
+  const frames = [{ frameIndex: 0, timeMs: 0, shotId: IDS.shot, shotLocalTimeMs: 0 }];
+  const run = async (previousRequestId?: string) => {
+    const result = await pool.encodeBatch({ ...batch, requestId: crypto.randomUUID(), previousRequestId,
+      bitrateKbps: 4800, segments: [{ segmentIndex: 0, frames }] });
+    expect(result.ok).toBe(true);
+    return result.requestId;
+  };
+  try {
+    const first = await run();
+    const next = await run(first);
+    expect(inits).toBe(1);
+    await pool.encodePngBatch({ ...batch, jobId: crypto.randomUUID(), requestId: crypto.randomUUID(), frames });
+    await run(next);
+    expect(inits).toBe(3);
+    const resumed = await run(first); // obsolete acknowledgement
+    expect(inits).toBe(4);
+    batch.jobId = crypto.randomUUID();
+    await run(resumed);
+    expect(inits).toBe(5);
+  } finally { pool.dispose(); }
+});
+
 it('retains only acknowledged, byte-identical PNG media on the same worker', async () => {
   const { DirectBatchCoordinator } = await import('../../src/export-renderer/direct-batch-coordinator');
   const inits: { sent: number[]; kept: string[] }[] = [];

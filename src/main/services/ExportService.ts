@@ -416,6 +416,7 @@ export class ExportService {
     private readonly publishedVisuals = new ExportVisualCache(),
     private readonly drawingHelper?: (project: FrozenExportInput['candidate']['project'], slot: 1 | 2) => FrameRenderer | undefined,
     private readonly onIdlePrediction?: (event: IdlePredictionEvent) => void,
+    private readonly foregroundWork?: () => 'editing' | 'playback' | undefined,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
     if (renderer.encodeAacAudio && mediaAdapter?.setAacEncoder) {
@@ -2403,11 +2404,12 @@ export class ExportService {
       const foregroundYield: ExportExecutionWork['foregroundYield'] = {
         resumedTurns: 0, requestWaitMs: 0, foregroundHoldMs: 0, resumePreparationMs: 0,
       };
-      const yieldToObservation = () => {
-        const firstIdleTurn = idle && !idleHasYielded;
-        if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0)) return;
+      const yieldToObservation = (mayYieldEarly = false) => {
+        if (!this.foregroundRequest || !rendererPrepared) return;
+        const firstTurn = idle ? !idleHasYielded : mayYieldEarly && this.foregroundRequest.priority !== 'batch-analysis';
+        if (!firstTurn && !idle && framesInTurn === 0) return;
         const share = foregroundExportShares[this.foregroundRequest.priority];
-        if (!firstIdleTurn && framesInTurn < share.frames && performance.now() - lastTurnStarted < share.ms) return;
+        if (!firstTurn && framesInTurn < share.frames && performance.now() - lastTurnStarted < share.ms) return;
         this.throwIfCancelled(active);
         return (async () => {
           // Reuse the existing one-window lease across the actual transfer,
@@ -2528,6 +2530,21 @@ export class ExportService {
       );
       let segmented: FrameExportMetrics | undefined;
       let usedDirectBatch = false;
+      const foregroundPredictionReads: IdlePredictionEvent[] = [];
+      const recordSlots = (predictions: { shotId?: string; from: number }[], webm = false) =>
+        this.onIdlePrediction && ((slot: VerifiedSegmentSlot, kind: 'read' | 'written' | 'stale-write') => {
+          if ((idle || webm) && kind === 'read') return;
+          const predicted = idle && kind === 'written' && predictions.some(chunk =>
+            chunk.shotId === slot.shotId && chunk.from === slot.fromFrame);
+          const event: IdlePredictionEvent = { ...slot, projectRoot: input.candidate.projectRoot, projectId: project.id,
+            openInstanceId: input.candidate.openInstanceId, revision: input.candidate.revision,
+            kind: predicted ? 'predicted-write' : kind === 'read' ? 'foreground-read' : 'slot-write',
+            ...(predicted && { anchorShotId: active.idleHints?.focus?.shotId }) };
+          // A verified read can still be followed by a failed concat,
+          // fallback or rejected publication. Credit only delivered work.
+          if (kind === 'read') foregroundPredictionReads.push(event);
+          else this.onIdlePrediction?.(event);
+        });
       let firstSegment: IdleRenderResult['firstSegment'];
       if (mayUseDirectBatch && !restoredVideo && !videoSupply && !h264Encoder && this.renderer.encodeDirectVideoBatch) {
         const directRoute = JSON.stringify([
@@ -2547,14 +2564,31 @@ export class ExportService {
           if (!rendererPrepared) await prepareDrawing();
           const batchStartedAt = performance.now();
           const memStart = process.memoryUsage();
+          const order = segmentSchedule(directPlan, frameSchedule, idle, active.idleHints, active.idlePredictionLimit);
           const sealedIdleSegments: RetainedIdleSegment[] = [];
           let lastDirectCompleted = 0;
+          if (!idle) {
+            record.phase = 'rendering';
+            record.drawing = { mode: 'balanced', workers: 1, drawn: 0 };
+            this.emit(record);
+          }
           if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
           try {
             const directResult = await runDirectWebCodecsBatch({
               jobId: active.jobId,
               idle,
-              ...(idle ? { maxWorkers: 2, beforeBatch: () => yieldToObservation() } : {}),
+              beforeBatch: () => yieldToObservation(lastDirectCompleted === 0),
+              idleOrder: order.layout,
+              verifiedSlot: recordSlots(order.predictions),
+              ...(idle ? { maxWorkers: 2 } : {
+                drawingMode: () => {
+                  const mode = record.drawing!.mode;
+                  const foreground = this.foregroundWork?.();
+                  if (mode === 'quiet' || foreground === 'editing') return 'quiet';
+                  if (foreground === 'playback') return 'playback';
+                  return mode;
+                },
+              }),
               ...(idle
                 ? {
                     onRetainedIdleSegment: (range) => {
@@ -2587,7 +2621,9 @@ export class ExportService {
               signal,
               verifyRoute: () =>
                 !this.visualIntermediate?.active || checkpointPath === this.renderer.visualCacheIdentity,
-              onProgress: (completed) => {
+              onProgress: (completed, drawn, workers) => {
+                if (record.drawing && drawn !== undefined && workers !== undefined)
+                  record.drawing = { mode: record.drawing.mode, drawn, workers };
                 const delta = Math.max(0, completed - lastDirectCompleted);
                 lastDirectCompleted = completed;
                 framesInTurn += delta;
@@ -2601,10 +2637,10 @@ export class ExportService {
               renderedFrames = directResult.paintedFrames;
               encoderInputFrames = directResult.uniqueFrames;
               record.completedFrames = record.totalFrames;
-              if (idle && directPlan[0]?.shotId) {
+              if (idle && order.layout[0]?.shotId) {
                 firstSegment = {
-                  shotId: directPlan[0].shotId,
-                  timeMs: directPlan[0].spec.frames[0]?.shotLocalTimeMs ?? 0,
+                  shotId: order.layout[0].shotId,
+                  timeMs: order.layout[0].localStartMs ?? 0,
                 };
               }
               const memEnd = process.memoryUsage();
@@ -2644,6 +2680,10 @@ export class ExportService {
             encoderIdentity = checkpoint && !h264Encoder
               ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
               : undefined;
+          }
+          if (!usedDirectBatch) {
+            delete record.drawing;
+            foregroundPredictionReads.length = 0;
           }
         }
       }
@@ -2730,7 +2770,6 @@ export class ExportService {
       }
       const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
         adapter.encodePngStream && adapter.inspectIndependentWebm && adapter.joinIndependentWebmSegments && cachePlan?.slotLimit !== 0);
-      const foregroundPredictionReads: IdlePredictionEvent[] = [];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const editorialSegments = !idle && segmentPreference !== '0' && editorialScope &&
@@ -2793,19 +2832,7 @@ export class ExportService {
                 sealedSegments.push(range);
                 active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, [...sealedSegments]);
               } }),
-              ...(this.onIdlePrediction && { verifiedSlot: (slot: VerifiedSegmentSlot, kind: 'read' | 'written' | 'stale-write') => {
-                if ((idle || webm) && kind === 'read') return;
-                const predicted = idle && kind === 'written' && schedule.predictions.some(chunk =>
-                  chunk.shotId === slot.shotId && chunk.from === slot.fromFrame);
-                const event: IdlePredictionEvent = { ...slot, projectRoot: input.candidate.projectRoot, projectId: project.id,
-                  openInstanceId: input.candidate.openInstanceId, revision: input.candidate.revision,
-                  kind: predicted ? 'predicted-write' : kind === 'read' ? 'foreground-read' : 'slot-write',
-                  ...(predicted && { anchorShotId: active.idleHints?.focus?.shotId }) };
-                // A verified read can still be followed by a failed concat,
-                // fallback or rejected publication. Credit only delivered work.
-                if (kind === 'read') foregroundPredictionReads.push(event);
-                else this.onIdlePrediction?.(event);
-              } }),
+              verifiedSlot: recordSlots(schedule.predictions, Boolean(webm)),
               drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
               ...(webm ? { container: 'webm' as const } : { verifiedSegments: this.verifiedSegments }),
               ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
@@ -3157,8 +3184,10 @@ export class ExportService {
         encodedReuseFrames,
         repeatedSegmentFrames: render.repeatedSegmentFrames ?? 0,
       };
-      if (record.exportStats.segmentEvidence && route === 'segments') {
+      if (route === 'segments') {
         for (const event of foregroundPredictionReads) this.onIdlePrediction?.(event);
+      }
+      if (record.exportStats.segmentEvidence && route === 'segments') {
         this.previousSegmentReceipt = { owner, evidence: structuredClone(record.exportStats.segmentEvidence) };
       }
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({

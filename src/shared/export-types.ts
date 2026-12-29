@@ -386,6 +386,7 @@ export const ExportVideoBatchSegmentSpecSchema = z
 export const ExportEncodeVideoBatchRequestSchema = z
   .object({
     requestId: JobIdSchema,
+    previousRequestId: JobIdSchema.optional(),
     jobId: JobIdSchema,
     project: z.unknown(),
     cameraMode: ExportPreparationCameraModeSchema,
@@ -928,7 +929,7 @@ export const ExportCancelResponseSchema = z
 export const ExportJobUpdateSchema = z
   .object({
     jobId: JobIdSchema,
-    drawing: z.strictObject({ mode: IdleModeSchema, workers: z.int().min(1).max(3), drawn: z.int().nonnegative(),
+    drawing: z.strictObject({ mode: IdleModeSchema, workers: z.int().min(1).max(8), drawn: z.int().nonnegative(),
       fps: z.number().positive().optional(), remainingSeconds: z.int().positive().optional() }).optional(),
     attemptId: z.uuid().optional(),
     snapshotId: z.uuid().optional(),

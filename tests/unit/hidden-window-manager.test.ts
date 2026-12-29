@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../src/domain';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { buildProject } from './domain/testProject';
 
 const { FakeBrowserWindow } = vi.hoisted(() => {
   class FakeBrowserWindow {
@@ -859,6 +861,42 @@ it('retains the warm formal window for a configured formalReuseIdleMs duration',
   } finally {
     manager.close();
   }
+});
+
+it('reloads a PNG snapshot after the worker has been used for a delivery batch', async () => {
+  const manager = new HiddenWindowManager({ formalReuseIdleMs: 60_000 });
+  try {
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    const project = buildProject();
+    const layer = project.shots[0]!.layers[1]!;
+    layer.shotMotion = { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
+      keys: [{ timeMs: 0, value: 580, interpolationToNext: 'linear' }] }] };
+    const frames = [{ frameIndex: 0, shotId: project.shots[0]!.id, timeMs: 0, shotLocalTimeMs: 0 }];
+    const base = { project, cameraMode: 'static' as const, renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, media: [] };
+    const sent = () => FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1] as { requestId: string };
+    const capture = async () => {
+      const jobId = randomUUID();
+      const batch = manager.encodeDirectPngBatch({ ...base, jobId, frames }, undefined, true);
+      await Promise.resolve();
+      const request = sent();
+      manager.markPngBatchEncoded(42, {
+        requestId: request.requestId, jobId, ok: true, workerCount: 1, paintedFrames: 1, paintMs: 1, encodeMs: 1,
+        frameIndices: [0], frameUniqueMap: [0], uniquePngs: new Uint8Array([137, 80, 78, 71]), uniquePngSizes: [4],
+      });
+      await batch;
+      return request;
+    };
+    const first = await capture();
+    expect(await capture()).toMatchObject({ previousRequestId: first.requestId });
+    const jobId = randomUUID();
+    const delivery = manager.encodeDirectVideoBatch({ ...base, jobId, bitrateKbps: 4800, segments: [{ segmentIndex: 0, frames }] });
+    await Promise.resolve();
+    manager.markVideoBatchEncoded(42, { requestId: sent().requestId, jobId, ok: false, error: 'unsupported' });
+    await delivery;
+    expect(await capture()).toMatchObject({ project });
+  } finally { manager.close(); }
 });
 
 it('retains the warm formal window after a successful direct PNG batch without loadFormal', async () => {

@@ -510,14 +510,19 @@ async function ownedFolder(directory: string): Promise<boolean> {
 
 /** Background rendering can visit approved scenes first, with the original
  * frame numbers and source times. The muxer always receives timeline order. */
-export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean,
+export function segmentSchedule<T extends Pick<Layout, 'from' | 'count' | 'shotId' | 'priority' | 'localStartMs'> & { cacheable?: boolean }>(
+  plan: T[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean,
   hints?: IdleShotHints, predictionLimit = 0) {
-  if (!idle || (!hints && !plan.some(chunk => chunk.priority))) return { layout: plan, frames, predictions: [] as Layout[] };
+  if (!idle || (!hints && !plan.some(chunk => chunk.priority))) return { layout: plan, frames, predictions: [] as T[] };
   const first = new Map([...new Set(hints?.first)].map((id, index) => [id, index]));
   const later = new Set(hints?.later);
   const focus = hints?.focus;
-  const near = focus && [...plan].reverse().find(chunk => chunk.shotId === focus.shotId &&
-    (chunk.localStartMs ?? 0) <= focus.timeMs);
+  const reversed = [...plan].reverse();
+  const focused = [focus, ...(hints?.nearby ?? [])].flatMap(point => {
+    const chunk = point && reversed.find(row => row.shotId === point.shotId &&
+      (row.localStartMs ?? 0) <= point.timeMs);
+    return chunk ? [chunk] : [];
+  });
   // Only the first approved, cacheable segment of the immediate next/previous
   // shot gets a speculative priority. Respect explicit first/later decisions.
   const shotIds = [...new Set(plan.flatMap(chunk => chunk.shotId ? [chunk.shotId] : []))];
@@ -526,13 +531,14 @@ export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFr
   const predictions = adjacent.slice(0, Math.max(0, Math.min(2, predictionLimit))).flatMap(id => {
     if (!id || first.has(id) || later.has(id)) return [];
     const chunk = plan.find(row => row.shotId === id && row.priority && row.cacheable !== false);
-    return chunk ? [chunk] : [];
+    return chunk && !focused.includes(chunk) ? [chunk] : [];
   });
-  const rank = (chunk: Layout) => {
+  const rank = (chunk: T) => {
     const id = chunk.shotId;
     if (id && first.has(id)) return first.get(id)!;
     if (id && later.has(id)) return first.size + 6;
-    if (chunk === near) return first.size;
+    const target = focused.indexOf(chunk);
+    if (target >= 0) return first.size + target / focused.length;
     const prediction = predictions.indexOf(chunk);
     if (prediction >= 0) return first.size + 1 + prediction;
     if (chunk.priority) return first.size + 3;

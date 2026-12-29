@@ -21,6 +21,7 @@ import type {
 import { expandAvccGopWithPSkip, type AvccUniqueFrameRun } from '../../shared/h264-pskip';
 import type { FrozenExportInput } from './ExportPreparationService';
 import type { FrameFileSystem } from './FileSystemService';
+import type { VerifiedSegmentSlot } from './export-independent-mp4';
 import {
   existingCacheFolder,
   MAX_EXPORT_SEGMENTS,
@@ -46,6 +47,7 @@ async function ownedFolder(folder: string): Promise<boolean> {
 
 export interface DirectBatchSegmentPlan {
   readonly segmentIndex: number;
+  readonly localStartMs?: number;
   readonly from: number;
   readonly count: number;
   readonly shotId: string;
@@ -181,6 +183,7 @@ export function planDirectBatchSegments(
       layout.push({
         segmentIndex,
         from: group[0]!.frameIndex,
+        localStartMs: times[0],
         count: group.length,
         shotId: currentShotId,
         name: `segment-${String(segmentIndex).padStart(3, '0')}.mp4`,
@@ -275,7 +278,7 @@ function unpackEncodedSegmentRuns(seg: ExportEncodedVideoBatchSegment): AvccUniq
 /**
  * Track A end-to-end execution in Main:
  * 1. Restores & verifies any matching cached segments from disk (`0.02 ms` each).
- * 2. Dispatches ONLY missing closed GOP segments in ONE zero-copy batch to the single
+ * 2. Dispatches only missing closed GOPs in bounded zero-copy batches to the single
  *    hidden Chromium window's multi-worker WebCodecs pool.
  * 3. Expands held frames via spec-compliant 8-byte H.264 P-Skip slices, muxes each
  *    segment into `+faststart` MP4 in-process, verifies IDR/clock/avcC parity, retains
@@ -286,6 +289,7 @@ export async function runDirectWebCodecsBatch(options: {
   readonly idle?: boolean;
   readonly maxWorkers?: number;
   readonly beforeBatch?: () => Promise<void> | undefined;
+  readonly drawingMode?: () => 'quiet' | 'balanced' | 'full' | 'playback';
   readonly onRetainedIdleSegment?: (range: {
     readonly shotId: string;
     readonly fromFrame: number;
@@ -294,6 +298,8 @@ export async function runDirectWebCodecsBatch(options: {
   }) => void;
   readonly input: FrozenExportInput;
   readonly layout: readonly DirectBatchSegmentPlan[];
+  readonly idleOrder?: readonly DirectBatchSegmentPlan[];
+  readonly verifiedSlot?: (slot: VerifiedSegmentSlot, kind: 'read' | 'written' | 'stale-write') => void;
   readonly directory: string;
   readonly outputPath: string;
   readonly cacheRoot?: string;
@@ -310,7 +316,7 @@ export async function runDirectWebCodecsBatch(options: {
   readonly fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>;
   readonly signal: AbortSignal;
   readonly verifyRoute: () => boolean;
-  readonly onProgress?: (completedFrames: number) => void;
+  readonly onProgress?: (completedFrames: number, painted?: number, workers?: number) => void;
 }): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
   const {
     jobId,
@@ -437,6 +443,10 @@ export async function runDirectWebCodecsBatch(options: {
           await unlink(segPath).catch(() => undefined);
           return;
         }
+        if (!idle && checkpoint.verifiedDigest) options.verifiedSlot?.({
+          shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
+          frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
+        }, 'read');
         restoredSet.add(item.plan.segmentIndex);
         writtenSegmentPaths.add(segPath);
         encodedSegmentsReused++;
@@ -485,6 +495,11 @@ export async function runDirectWebCodecsBatch(options: {
     }
     missingSpecs.push(item.plan.spec);
   }
+  if (idle && options.idleOrder && options.idleOrder !== layout) {
+    const rank = new Map(options.idleOrder.map((row, index) => [row.segmentIndex, index]));
+    // Keep timeline indices, file names and mux order intact.
+    missingSpecs.sort((a, b) => rank.get(a.segmentIndex)! - rank.get(b.segmentIndex)!);
+  }
   if (completedFrames > 0) onProgress?.(completedFrames);
 
   let paintedFrames = 0;
@@ -496,27 +511,32 @@ export async function runDirectWebCodecsBatch(options: {
   let paintMs = 0;
   let encodeMs = 0;
 
-  // 2. Encode all missing segments via zero-copy multi-worker WebCodecs!
-  // During background idle pre-compilation, dispatch in small 2-segment batches
-  // so foreground observations or edits preempt cleanly while preserving sealed slots.
+  // 2. Encode only missing segments. The idle plan still seals two at a time.
   if (missingSpecs.length > 0) {
-    const batchStride = idle ? 2 : missingSpecs.length;
-    for (let batchStart = 0; batchStart < missingSpecs.length; batchStart += batchStride) {
+    let previousRequestId: string | undefined;
+    for (let batchStart = 0; batchStart < missingSpecs.length;) {
       signal.throwIfAborted();
       const yieldPromise = beforeBatch?.();
       if (yieldPromise) await yieldPromise;
       signal.throwIfAborted();
-      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + batchStride);
+      // Serve foreground requests only between complete, independently decodable
+      // segments. Changing the share never changes the frozen inputs or output order.
+      const mode = options.drawingMode?.();
+      const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? 4 : maxWorkers;
+      const stride = idle ? 2 : mode ? cap ?? 8 : missingSpecs.length;
+      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + stride);
+      batchStart += sliceSpecs.length;
       const batchResult = await encodeDirectVideoBatch(
         {
           jobId,
+          ...(previousRequestId && { previousRequestId }),
           project: input.candidate.project,
           cameraMode: input.candidate.cameraMode,
           renderSettings,
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           ...(solidClear ? { solidClear: true } : {}),
           bitrateKbps,
-          ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+          ...(cap !== undefined ? { maxWorkers: cap } : {}),
           media,
           segments: sliceSpecs,
         },
@@ -535,6 +555,8 @@ export async function runDirectWebCodecsBatch(options: {
         };
       }
 
+      // Only this invocation shares one frozen input, including its exact media.
+      previousRequestId = batchResult.requestId;
       workerCount = Math.max(workerCount, batchResult.workerCount);
       hardwareAccelerated = batchResult.hardwareAccelerated;
       codec = batchResult.codec;
@@ -590,7 +612,7 @@ export async function runDirectWebCodecsBatch(options: {
         uniqueFrames += seg.uniqueFrames;
         pskipFrames += seg.totalFrames - seg.chunkSizes.length;
         completedFrames += item.plan.count;
-        onProgress?.(completedFrames);
+        onProgress?.(completedFrames, paintedFrames, batchResult.workerCount);
 
         // Retain into durable segment cache slot if eligible.
         if (privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES) {
@@ -605,6 +627,10 @@ export async function runDirectWebCodecsBatch(options: {
               item.plan.priority,
             );
             const retained = await checkpoint.retain(segPath, signal).catch(() => false);
+            if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
+              shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
+              frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
+            }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
             if (retained && idle && !signal.aborted && verifyRoute()) {
               onRetainedIdleSegment?.({
                 shotId: item.plan.shotId,

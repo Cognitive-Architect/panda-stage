@@ -14,7 +14,7 @@ describe('ExportTaskSurface', () => {
     expect(markup).toContain('aria-label="导出速度"');
     expect(markup).toContain('安静');
     expect(markup).toContain('均衡');
-    expect(markup).toContain('全速');
+    expect(markup).toContain('交片优先');
     expect(markup).toContain('画面约剩 6 秒');
     expect(markup).toContain('12.5 帧/秒');
   });

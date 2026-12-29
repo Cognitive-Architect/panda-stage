@@ -13,6 +13,7 @@ it('warms once at a short pause after first paint without releasing the inspecti
   gate.setWindowOpen(true);
   vi.advanceTimersByTime(500);
   expect(warm).not.toHaveBeenCalled();
+  expect(gate.foregroundWork()).toBe('editing');
   gate.warmOnIdle(warm);
   vi.advanceTimersByTime(150);
   gate.activity();
@@ -27,6 +28,7 @@ it('warms once at a short pause after first paint without releasing the inspecti
   expect(blocked.mock.calls).toEqual([[true]]);
   vi.advanceTimersByTime(4_000);
   expect(blocked.mock.calls.at(-1)).toEqual([false]);
+  expect(gate.foregroundWork()).toBeUndefined();
   expect(warm).toHaveBeenCalledOnce();
 
   gate.warmOnIdle(warm);
@@ -69,6 +71,7 @@ it('only releases the existing batch queue when all actual foreground owners hav
   expect(setBlocked.mock.calls.at(-1)).toEqual([false]);
 
   gate.setPlayback(another, true);
+  expect(gate.foregroundWork()).toBe('playback');
   gate.setPlayback(first, false); // a late stop from the old renderer
   gate.projectChanged(another.root, another.projectId, another.instanceId);
   expect(setBlocked.mock.calls.at(-1)).toEqual([true]);

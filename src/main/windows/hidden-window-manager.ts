@@ -1044,6 +1044,9 @@ export class HiddenWindowManager {
       });
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        // Direct video takes over the PNG workers even when the encoder
+        // subsequently declines. The next observation needs a full input.
+        this.lastStill = undefined;
         window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH, request);
       } catch (error) {
         const entry = this.pendingVideoBatches.get(requestId);

@@ -12,7 +12,8 @@ const Hints = z.strictObject({
   focus: Focus.optional(),
   followEditor: z.boolean().optional(),
 });
-export type IdleShotHints = z.infer<typeof Hints>;
+// Nearby frames are computed from the active editor, never persisted or accepted from clients.
+export type IdleShotHints = z.infer<typeof Hints> & { nearby?: ReadonlyArray<z.infer<typeof Focus>> };
 
 export const IdleRenderActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('schedule'), mode: IdleModeSchema.optional(),

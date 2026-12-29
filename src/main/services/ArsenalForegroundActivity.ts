@@ -16,6 +16,7 @@ export class ArsenalForegroundActivity {
   private deliveryQueueActive = false;
   private windowOpen = false;
   private interaction?: ReturnType<typeof setTimeout>;
+  private lastInput = -Infinity;
   private warmup?: () => void;
   private warmupTimer?: ReturnType<typeof setTimeout>;
   private listener?: (blocked: boolean) => void;
@@ -76,6 +77,7 @@ export class ArsenalForegroundActivity {
   }
 
   projectChanged(root: string, projectId: string, instanceId: number | null) {
+    if (this.windowOpen && instanceId !== null) this.lastInput = performance.now();
     if (this.playback?.root === root &&
         (this.playback.projectId !== projectId || this.playback.instanceId !== instanceId)) this.invalidatePlayback();
   }
@@ -104,6 +106,7 @@ export class ArsenalForegroundActivity {
   }
 
   setCaptureActive(active: boolean) {
+    if (this.captureActive && !active) this.lastInput = performance.now();
     this.captureActive = active;
     this.update();
   }
@@ -113,8 +116,17 @@ export class ArsenalForegroundActivity {
     this.update();
   }
 
+  /** A short burst of editing yields fewer cores than sustained playback.
+   * The longer idle grace period still applies to optional library analysis. */
+  foregroundWork() {
+    if (!this.windowOpen) return;
+    if (performance.now() - this.lastInput < 750) return 'editing' as const;
+    if (this.playback) return 'playback' as const;
+  }
+
   activity() {
     if (!this.windowOpen) return;
+    this.lastInput = performance.now();
     clearTimeout(this.interaction);
     this.interaction = setTimeout(() => {
       this.interaction = undefined;

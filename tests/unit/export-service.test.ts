@@ -943,6 +943,39 @@ describe('ExportService', () => {
     }
   });
 
+  it('serves an awaited frame before direct encoding, then makes delivery progress before serving another', async () => {
+    const requests: string[] = [];
+    const renderer = Object.assign(new MemoryRenderer(), {
+      encodeDirectVideoBatch: (async ({ jobId }) => {
+        requests.push(jobId);
+        return { requestId: crypto.randomUUID(), jobId, ok: false, error: 'exercise fallback' };
+      }) satisfies NonNullable<FrameRenderer['encodeDirectVideoBatch']>,
+    });
+    const fs = new MemoryFileSystem();
+    const service = new ExportService(renderer, fs, new MemoryMediaAdapter(fs));
+    const input = { candidate: {
+      project: buildProject(), projectRoot: '/project', cameraMode: 'static',
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false }, 'mp4'),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const job = service.startFormalExport(input, async () => undefined);
+    const outcome = job.completion.catch(() => undefined);
+    let release: (() => void) | undefined;
+    try {
+      release = await service.acquireForegroundRenderer(new AbortController().signal);
+      expect(service.getJob(job.jobId)?.drawing?.mode).toBe('balanced');
+      expect(requests).toEqual([]);
+      release();
+      release = await service.acquireForegroundRenderer(new AbortController().signal);
+      expect(requests).toEqual([job.jobId]);
+      expect(renderer.requests.length).toBeGreaterThan(0);
+    } finally {
+      service.cancelJob(job.jobId);
+      release?.();
+      await outcome;
+    }
+  });
+
   it.each([false, true])('hands a foreground batch the only renderer mid-export; cancel background=%s', async cancel => {
     let warmTurns = 0;
     const renderer = Object.assign(new MemoryRenderer(), {

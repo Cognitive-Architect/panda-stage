@@ -5,7 +5,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../../domain/models';
 import { deliveryPicture } from '../../shared/export-delivery';
-import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
+import type { IdleRenderAction, IdleRenderPlan, IdleShotHints } from '../../shared/export-idle';
 import type { ExportIdleStatus } from '../../shared/export-resources';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
@@ -14,7 +14,8 @@ import type { ExportService, IdleProgress, IdleRenderResult, IdlePredictionEvent
 
 type Identity = { root: string; projectId: string; instanceId: number };
 type Target = Identity & { revision: number };
-type Work = Target & { plan: IdleRenderPlan; predictionLimit?: number };
+type Focus = NonNullable<IdleShotHints['focus']>;
+type Work = Target & { plan: IdleRenderPlan; predictionLimit?: number; nearby?: Focus[] };
 type Render = (work: Work, signal: AbortSignal, progress: IdleProgress) => Promise<IdleRenderResult>;
 type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
 type ScopeEvidence = {
@@ -30,6 +31,9 @@ type PressureSample = { memoryBytes: number | null; diskBytes: number | null };
 export const LOW_IDLE_DISK_BYTES = 512 * 1024 ** 2;
 type PressureState = 'normal' | 'low-memory' | 'low-disk' | 'unknown' | 'recovering';
 type Task = Work & {
+  recent?: Focus[];
+  dialogue?: Pick<Project['shots'][number], 'id' | 'dialogues' | 'audioClips'>;
+  changedLine?: string;
   pressure?: PressureSample & { state: PressureState };
   pressureHeld?: boolean;
   lastPressureAt?: number;
@@ -83,6 +87,50 @@ export class IdleRenderService {
     return { shot, clock: shots.map(({ id, durationMs }) => ({ id, durationMs })), catalog };
   }
 
+  private focusedShot(task: Task) {
+    const hints = task.plan.hints;
+    if (!hints?.followEditor || !hints.focus) return;
+    const snapshot = this.getSnapshot?.(task.root);
+    if (snapshot?.openInstanceId !== task.instanceId || snapshot.project.id !== task.projectId ||
+        snapshot.revision !== task.revision) return;
+    return snapshot.project.shots.find(shot => shot.id === hints.focus?.shotId);
+  }
+
+  private noteDialogue(task: Task) {
+    const prior = task.dialogue;
+    const shot = this.focusedShot(task);
+    if (!shot || prior?.id !== shot.id) task.changedLine = undefined;
+    if (shot && prior?.id === shot.id) {
+      const oldLines = new Map(prior.dialogues.map(line => [line.id, line]));
+      const oldClips = new Map(prior.audioClips.map(clip => [clip.id, clip]));
+      const newClips = new Map(shot.audioClips.map(clip => [clip.id, clip]));
+      const changed = shot.dialogues.find(line => !isDeepStrictEqual(oldLines.get(line.id), line) ||
+        (line.audioClipId && !isDeepStrictEqual(oldClips.get(line.audioClipId), newClips.get(line.audioClipId))));
+      if (changed) task.changedLine = changed.id;
+    }
+    task.dialogue = shot && { id: shot.id, dialogues: shot.dialogues, audioClips: shot.audioClips };
+  }
+
+  private nearbyFrames(task: Task): Focus[] {
+    const focus = task.plan.hints?.focus;
+    const shot = this.focusedShot(task);
+    if (!focus || !shot) return [];
+    const nearby: Focus[] = [];
+    const add = (timeMs: number) => nearby.push({ shotId: shot.id, timeMs: Math.max(0, timeMs) });
+    const line = shot.dialogues.find(line => line.id === task.changedLine);
+    if (line) { add(line.startMs); add(line.endMs - 1); }
+    const boundaries = shot.layers.flatMap(layer => [
+      ...(layer.contactPasses ?? []), ...(layer.endEffectorLocks ?? []).flatMap(lock => lock.activeRange ?? []),
+    ].flatMap(range => [range.startMs, range.endMs]));
+    const edge = boundaries.sort((a, b) => Math.abs(a - focus.timeMs) - Math.abs(b - focus.timeMs))[0];
+    if (edge !== undefined) {
+      const step = Math.ceil(1000 / (task.plan.output?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps));
+      add(edge - step); add(edge + step);
+    }
+    if (task.recent?.some(point => point.shotId === shot.id) && task.recent[0]) nearby.push(task.recent[0]);
+    return nearby;
+  }
+
   command(target: Target, action: IdleRenderAction) {
     if (action.kind === 'schedule') {
       this.cancelTask();
@@ -91,6 +139,7 @@ export class IdleRenderService {
         ...(action.scope.kind === 'project' && action.hints?.followEditor && { prediction: {
           pending: new Map(), hitSlots: 0, hitFrames: 0, unusedSlots: 0, unusedFrames: 0,
         } }) };
+      this.noteDialogue(this.task);
       this.arm();
     }
     const task = this.task;
@@ -100,9 +149,13 @@ export class IdleRenderService {
       return { phase: 'cancelled' as const };
     }
     if (action.kind === 'focus' && task.plan.hints?.followEditor) {
-      if (task.plan.hints.focus?.shotId !== action.focus.shotId)
+      const previous = task.plan.hints.focus;
+      if (previous?.shotId !== action.focus.shotId) {
         this.expirePredictions(task, event => event.shotId !== action.focus.shotId);
+        if (previous) task.recent = [previous, ...(task.recent ?? []).slice(0, 3)];
+      }
       task.plan = { ...task.plan, hints: { ...task.plan.hints, focus: action.focus } };
+      if (previous?.shotId !== action.focus.shotId) this.noteDialogue(task);
       if (task.phase === 'preparing' || task.phase === 'rendering') this.activity();
     }
     if (action.kind === 'pause') {
@@ -150,6 +203,7 @@ export class IdleRenderService {
       task.sealedSegments = undefined;
     }
     task.revision = revision;
+    this.noteDialogue(task);
     // Preparation still requires the exact revision. Active attempts and stopped
     // prefixes remain eligible only when the scoped Shot, clock and shared inputs agree.
     const sameScope = task.evidence && isDeepStrictEqual(task.evidence, this.scopeEvidence(task, revision));
@@ -363,7 +417,7 @@ export class IdleRenderService {
     try {
       const { root, projectId, instanceId, revision, plan } = task;
       const predictionLimit = Math.max(0, this.predictionLimit(task) - (task.prediction?.pending.size ?? 0));
-      const work = { root, projectId, instanceId, revision, plan, predictionLimit };
+      const work = { root, projectId, instanceId, revision, plan, predictionLimit, nearby: this.nearbyFrames(task) };
       task.sealedSegments = undefined; // Every new attempt must recheck the slots.
       const evidence = this.scopeEvidence(work, revision);
       if (!evidence || !isDeepStrictEqual(task.evidence, evidence)) task.retainedFrames = undefined;
@@ -436,7 +490,7 @@ export class IdleRenderService {
 /** The private selection must never replace the editor's open export dialog.
  * Reuse the exact same preparation checks and the one foreground renderer. */
 export function idleRenderer(options: ExportPreparationServiceOptions, service: Pick<ExportService, 'renderIdle'>): Render {
-  return async ({ root, projectId, instanceId, revision, plan, predictionLimit }, signal, progress) => {
+  return async ({ root, projectId, instanceId, revision, plan, predictionLimit, nearby }, signal, progress) => {
     const snapshot = options.getCurrentProjectSnapshot(root);
     if (!snapshot || snapshot.project.id !== projectId || snapshot.openInstanceId !== instanceId ||
         snapshot.revision !== revision) return skip('stale-project');
@@ -465,7 +519,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
         signal.throwIfAborted();
         const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
           project: deliveryPicture(input.candidate.project, plan.edition) } } : input;
-        return await service.renderIdle(cut, signal, progress, plan.hints, predictionLimit);
+        return await service.renderIdle(cut, signal, progress, nearby?.length ? { ...plan.hints, nearby } : plan.hints, predictionLimit);
       } finally { await preparation.finalizeCandidateExport(id); }
     } finally {
       signal.removeEventListener('abort', cancel);
