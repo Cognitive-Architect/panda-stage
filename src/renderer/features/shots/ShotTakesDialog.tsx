@@ -3,24 +3,33 @@ import { createPortal } from 'react-dom';
 import { Check, Pencil, Trash2, X } from 'lucide-react';
 import type { Project, Shot } from '../../../domain';
 import type { ShotTakeAction } from '../../../domain/models/shotTake';
+import type { AuditionChoice } from '../../../domain/scene/shotAudition';
 import { listShotTakes } from '../../../domain/services/ShotTakeService';
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
+import { ShotAudition } from './ShotAudition';
 
 interface Props {
   project: Project;
+  projectRoot?: string;
   shot: Shot;
   onCommit: (action: ShotTakeAction) => string | null;
   onClose: () => void;
 }
 
-export function ShotTakesDialog({ project, shot, onClose, onCommit }: Props) {
+export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit }: Props) {
   const [name, setName] = useState('');
   const [rename, setRename] = useState<string>();
   const [removing, setRemoving] = useState<string>();
   const [error, setError] = useState<string | null>(null);
+  const [choice, setChoice] = useState<AuditionChoice>();
   const input = useRef<HTMLInputElement>(null);
   const takes = listShotTakes(project, shot.id);
+  const choices = [
+    ...(takes ?? []).filter(t => !t.active).map(t => ({ kind: 'take' as const, id: t.id, label: '方案 · ' + t.name })),
+    ...project.shots.filter(s => s.id !== shot.id).map(s => ({ kind: 'shot' as const, id: s.id, label: '镜头 · ' + s.name })),
+  ];
+  const key = (c: AuditionChoice) => c.kind + ':' + c.id;
 
   useEffect(() => {
     const previous = document.activeElement;
@@ -45,20 +54,29 @@ export function ShotTakesDialog({ project, shot, onClose, onCommit }: Props) {
   }
   return createPortal(
     <div className="shot-template-dialog-backdrop">
-      <div className="shot-template-dialog" role="dialog" aria-modal="true"
+      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={!!choice}
         aria-labelledby="shot-takes-title" data-testid="shot-takes"
         onKeyDown={event => {
           trapDialogTabKey(event.currentTarget, event);
           if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+          if (event.target instanceof Element && event.target.closest('dialog:modal')) return;
           event.stopPropagation();
           if (removing) setRemoving(undefined);
           else if (rename) edit();
+          else if (choice) setChoice(undefined);
           else onClose();
         }}>
         <header className="shot-template-dialog-heading">
           <h3 id="shot-takes-title" className="shot-template-list-name">镜头方案 · {shot.name}</h3>
           <IconButton aria-label="关闭镜头方案" icon={<X size={16} />} onClick={onClose} variant="secondary" />
         </header>
+        {projectRoot && choices.length > 0 && <select aria-label="同机位对照" value={choice ? key(choice) : ''}
+          onChange={event => setChoice(choices.find(row => key(row) === event.currentTarget.value))}>
+          <option value="">同机位对照…</option>
+          {choices.map(c => <option value={key(c)} key={key(c)}>{c.label}</option>)}
+        </select>}
+        {projectRoot && choice && <ShotAudition key={key(choice)} project={project} root={projectRoot}
+          shotId={shot.id} choice={choice} onClose={onClose} />}
         {takes && (
           <ul className="shot-template-list">
             {takes.map(take => (
