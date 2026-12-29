@@ -5,6 +5,20 @@ import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import exampleProject from '../../demo-project/project-v1.example.json';
 
 describe('CanvasViewportStore', () => {
+  it('keeps lighter workbench playback opt-in, independent of navigation and resettable', () => {
+    const view = new CanvasViewportStore();
+    const changed = vi.fn();
+    view.subscribe(changed);
+    expect(view.getLightPlayback()).toBe(false);
+    view.setLightPlayback(true);
+    view.setLightPlayback(true);
+    expect(changed).toHaveBeenCalledTimes(1);
+    view.setMode('actual');
+    expect(view.getLightPlayback()).toBe(true);
+    view.reset();
+    expect(view.getLightPlayback()).toBe(false);
+  });
+
   it('keeps viewport state in the renderer session only', () => {
     const project = migrateProject(exampleProject);
     const editor = new EditorProjectStore();

@@ -3096,10 +3096,11 @@ export function CanvasStage({
     directPainterRef.current?.dispose();
     directPainterRef.current = null;
   }, []);
-  const directPixelRatio =
+  const fullPixelRatio =
     toolbarTransform.scale > 0
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
+  const directPixelRatio = playbackActive && viewport.lightPlayback ? fullPixelRatio / 2 : fullPixelRatio;
   useLayoutEffect(() => {
     const konvaCanvas = konvaArtworkCanvasRef.current;
     const directCanvas = directCanvasRef.current;

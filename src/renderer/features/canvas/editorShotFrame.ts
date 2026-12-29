@@ -3,21 +3,30 @@ import {
   type EvaluatedLayer, type EvaluatedShot, type PreparedShot, type Project, type Shot,
 } from '../../../domain';
 
-// One raw authoring frame per immutable input. Canvas-only dialogue projection,
-// the reference pose at zero and preview drafts are applied *after* this lookup.
-const frames = new WeakMap<PreparedShot, {
-  timeMs: number;
+// Reuse a short loop in the current shot, never a separate window for each
+// undo snapshot. Keep projections, reference poses and drafts out of this cache.
+interface Frame {
   shot: EvaluatedShot;
   byId?: ReadonlyMap<string, EvaluatedLayer>;
-}>();
+}
+let recent = new WeakMap<PreparedShot, Map<number, Frame>>();
 
 function frame(shot: Shot, timeMs: number, project: Project) {
   const prepared = prepareShotCached(project, shot);
-  let cached = frames.get(prepared);
-  if (!cached || cached.timeMs !== timeMs) {
-    cached = { timeMs, shot: evaluatePreparedShotAtTime(prepared, timeMs) };
-    frames.set(prepared, cached);
+  let frames = recent.get(prepared);
+  if (!frames) {
+    frames = new Map();
+    recent = new WeakMap([[prepared, frames]]);
   }
+  let cached = frames.get(timeMs);
+  if (cached) frames.delete(timeMs);
+  else {
+    cached = { shot: evaluatePreparedShotAtTime(prepared, timeMs) };
+    // Two seconds at 24 fps for a normal shot, fewer for very dense scenes.
+    const limit = Math.min(48, Math.max(2, Math.floor(960 / Math.max(1, shot.layers.length))));
+    if (frames.size >= limit) frames.delete(frames.keys().next().value!);
+  }
+  frames.set(timeMs, cached);
   return cached;
 }
 

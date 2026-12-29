@@ -1,7 +1,8 @@
 import { CREATIVE_TOOL_GROUPS, type CreativeToolId } from '../features/tools/creativeToolCatalog';
-import { useEffect, type ReactNode, type Ref } from 'react';
+import { useEffect, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { canvasViewportStore } from '../stores/canvasViewportStore';
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2, X } from 'lucide-react';
+import { Check, Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2, X } from 'lucide-react';
 import { useHistoryCommands } from '../features/editor/HistoryControls';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../ui/keyboard';
 import { formatTimecode } from '../features/timeline/timeGeometry';
@@ -85,6 +86,8 @@ export function WorkbenchCommandBar({
   onExportSettings, onExportQueue, onOpenPerformanceNotes, onCanvasView, onRehearsal, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
   const blocked = busy || modalOpen || previewOpen;
+  const lightPlayback = useSyncExternalStore(canvasViewportStore.subscribe, canvasViewportStore.getLightPlayback,
+    canvasViewportStore.getLightPlayback);
   const navigationDisabled = blocked || navigationBlocked;
   const saveDisabled = blocked || saveState === 'saving' || !snapshot.dirty;
   const previewDisabled = blocked || !shotId;
@@ -174,6 +177,9 @@ export function WorkbenchCommandBar({
       <CommandMenu label="视图">
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('fit')}>画布适合窗口</Menu.Item>
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('actual')}>画布实际大小</Menu.Item>
+        <Menu.CheckboxItem disabled={blocked} checked={lightPlayback} onCheckedChange={canvasViewportStore.setLightPlayback}>
+          <Menu.ItemIndicator><DecorativeIcon icon={Check} /></Menu.ItemIndicator>工作台轻量回放
+        </Menu.CheckboxItem>
         <Menu.Item disabled={previewDisabled} onSelect={onPreview} data-testid="quick-action-preview">成片预览…</Menu.Item>
         {onOpenPerformanceNotes && <Menu.Item disabled={blocked || playbackStatus !== 'idle'}
           onSelect={onOpenPerformanceNotes} data-testid="workbench-performance-notes">表演场记…</Menu.Item>}
