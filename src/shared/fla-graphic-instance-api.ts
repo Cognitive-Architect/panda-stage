@@ -98,6 +98,9 @@ export const GraphicPlacementSchema = z.strictObject({
 }).refine(value => !value.fit || value.initialScale === undefined)
   .refine(value => !value.recoverOnly || Boolean(value.requestedLayerId));
 
+/** Root of an explicitly selected library plan. Never a Scene occurrence. */
+export const FLA_DEFINITION_UNIT_ID = 'part-library-definition';
+
 export const FlaGraphicInstanceCommitRequestSchema = z.object({
   format: z.literal('fla-graphic-instance-commit'),
   version: z.literal(1),

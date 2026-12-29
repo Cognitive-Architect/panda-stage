@@ -441,7 +441,7 @@ export function shelfApproval(card: ArsenalCard, source: ArsenalCard['source']) 
   return card.approved && (card.approvedBy === source || card.approvedBy === 'both');
 }
 export type ArsenalShelfAction = z.infer<typeof ArsenalShelfActionSchema>;
-const Mode = z.enum(['snapshot', 'sequence', 'graphic']);
+const Mode = z.enum(['snapshot', 'sequence', 'graphic', 'definition']);
 const GraphicUnitId = FlaGraphicInstanceCommitRequestSchema.shape.plan.shape.unitId;
 export const ArsenalProfileSchema = z.strictObject({
   kind: z.literal('profile'), label: z.string(), assigned: z.boolean().optional(), recordedAssignment: z.literal(true).optional(),
@@ -584,6 +584,7 @@ const Prepared = z.discriminatedUnion('mode', [
     source: snapshot.source, target: snapshot.target, preview: snapshot.preview }),
   z.strictObject({ mode: z.literal('sequence'), manifest: FlaLibrarySequenceManifestSchema }),
   z.strictObject({ mode: z.literal('graphic'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
+  z.strictObject({ mode: z.literal('definition'), plan: FlaGraphicInstanceCommitRequestSchema.shape.plan }),
 ]);
 const extent = { width: z.number().positive(), height: z.number().positive() };
 const Rehearsal = z.strictObject({
@@ -650,7 +651,7 @@ export const FlaLibraryResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('page'), items: z.array(Candidate).max(24), pendingSources: z.array(CloudFile).max(100).optional(), scanned: z.int().nonnegative(),
     skipped: z.int().nonnegative(), next: Cursor.nullable(), coverage: LibraryScanCoverageSchema.optional() }),
   z.strictObject({ kind: z.literal('preview'), ...Selection, code: Candidate.shape.code, target: snapshot.target,
-    pngBase64: z.base64(), modes: z.array(Mode).max(3), suggestedClip: FlaFrameIntervalSchema.optional() }),
+    pngBase64: z.base64(), modes: z.array(Mode).max(4), suggestedClip: FlaFrameIntervalSchema.optional() }),
   z.strictObject({ kind: z.literal('companion'), ...CoverData, companionDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
   z.strictObject({ kind: z.literal('occurrences'), frameIndex: z.int().nonnegative(), items: z.array(z.strictObject({
     unitId: GraphicUnitId, name: z.string(), layer: z.string(), address: z.string(),

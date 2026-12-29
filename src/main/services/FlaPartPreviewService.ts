@@ -49,7 +49,7 @@ import {
   projectAffinePoint,
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
-import type { FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instance-api';
+import { FLA_DEFINITION_UNIT_ID, type FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instance-api';
 import {
   FLA_STATIC_TEXT_LIMITS,
   hasUnresolvedFlaStaticTextPlaceholder,
@@ -1231,7 +1231,13 @@ export interface FlaGraphicInstancePlanIdentity {
 export interface FlaGraphicDefinitionFrameBatch {
   readonly sourceFrameLabels?: readonly { sourceFrameIndex: number; text: string }[];
   readonly plan: FlaPartPlan;
-  readonly unit: FlaPartPreviewUnit;
+  readonly unit: FlaPartPreviewUnit | {
+    readonly occurrenceId: null;
+    readonly sourceAddress: null;
+    readonly sourceSymbolId: string;
+    readonly sourceDefinitionFrameCount: number;
+    readonly instanceColor?: undefined;
+  };
   readonly source: {
     readonly basename: string;
     readonly rawSha256: string;
@@ -1991,17 +1997,21 @@ export class FlaPartPreviewService {
       held.plan.sessionId !== identity.sessionId ||
       held.plan.generation !== identity.generation ||
       held.plan.poseIdentity !== identity.poseIdentity ||
-      (held.plan.capability !== 'GRAPHIC_INSTANCES_READY' && held.plan.capability !== 'EDITABLE_PARTS_READY')
+      (identity.unitId !== FLA_DEFINITION_UNIT_ID &&
+        held.plan.capability !== 'GRAPHIC_INSTANCES_READY' && held.plan.capability !== 'EDITABLE_PARTS_READY')
     ) {
       return { ok: false, code: 'STALE_PLAN', message: 'The FLA Part plan expired or changed. Preview the source again.' };
     }
     const plan = held.plan;
-    if (plan.target.kind !== 'scene' || plan.target.sceneIndex === null) {
-      return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'Choose a source-addressed Scene occurrence; an independent definition has no author placement.' };
-    }
-    const unit = plan.units.find((candidate) => candidate.unitId === identity.unitId);
-    if (!unit || !canImportGraphicInstanceAtScene(unit, plan.target.sceneIndex,
-      plan.target.selectedFrameIndex, plan.capability === 'GRAPHIC_INSTANCES_READY')) {
+    const standalone = identity.unitId === FLA_DEFINITION_UNIT_ID;
+    const unit = standalone
+      ? plan.target.kind === 'graphic-symbol' && held.selectedSymbol && held.selectedSymbol === plan.target.sourceLibraryItemName
+        ? { occurrenceId: null, sourceAddress: null, sourceSymbolId: held.selectedSymbol, sourceDefinitionFrameCount: plan.target.frameCount }
+        : undefined
+      : plan.units.find((candidate) => candidate.unitId === identity.unitId);
+    if (!unit || (unit.occurrenceId !== null && (plan.target.kind !== 'scene' ||
+        !canImportGraphicInstanceAtScene(unit, plan.target.sceneIndex,
+          plan.target.selectedFrameIndex, plan.capability === 'GRAPHIC_INSTANCES_READY')))) {
       return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'This object has no safe source-addressed Graphic instance import path.' };
     }
     const session = this.flaImportService.getSession(identity.sessionId);
@@ -2200,7 +2210,7 @@ export class FlaPartPreviewService {
     // filters so healthy sibling parts remain editable across source time. Fall
     // back cleanly to requiresFullFrame when any complex subtree cannot be safely
     // isolated.
-    if (firstFrame && unit.sourceAddress) {
+    if (firstFrame && (standalone || unit.sourceAddress)) {
       const resolveFrameForStructure = (ordinal: number): {
         readonly displayList: FlaResolvedDisplayList;
         readonly shapeBlocks: ReadonlyMap<string, string>;
@@ -2764,7 +2774,7 @@ export class FlaPartPreviewService {
         requiresFullFrame = true;
       }
       prepared.source.resetFrameBuildState();
-      if (frameCount === 1 && !requiresFullFrame && !anyFrameHasPartialFidelityFeatures) {
+      if (unit.sourceAddress && frameCount === 1 && !requiresFullFrame && !anyFrameHasPartialFidelityFeatures) {
         const resolvedForPreview = resolveFlaDisplayList({
           root: {
             kind: 'graphic',
@@ -2791,6 +2801,9 @@ export class FlaPartPreviewService {
           });
         }
       }
+    }
+    if (standalone && (requiresFullFrame || !structure || renderTargetId !== plan.target.renderTargetId)) {
+      return { ok: false, code: 'UNSUPPORTED_SOURCE', message: '无法保留这个元件的内部结构，可改选逐帧动画或当前静帧。' };
     }
     const batchBitmaps: FlaGraphicBatchBitmap[] = [];
     if (structure) {
@@ -3771,7 +3784,7 @@ export class FlaPartPreviewService {
     if (!response.ok || response.capability !== 'WHOLE_IMAGE_ONLY') {
       throw new Error('Whole-image preview response failed its validated capability check');
     }
-    this.holdResult(plan, null, canCreateWholeImageCharacter ? nativePreview : undefined);
+    this.holdResult(plan, null, canCreateWholeImageCharacter ? nativePreview : undefined, undefined, active.selectedSymbol);
     return response;
   }
 

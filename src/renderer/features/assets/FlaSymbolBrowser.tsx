@@ -34,8 +34,14 @@ const selectedSymbol = (item: FlaLibraryCandidate, selected?: FlaLibraryCandidat
   !!selected && selected.relativePath === item.relativePath && selected.sourceVersion === item.sourceVersion &&
   selected.archiveEntry === item.archiveEntry && selected.libraryItemName === item.libraryItemName &&
   selected.sourceTimelineIndex === item.sourceTimelineIndex;
-const names: Record<Mode, string> = { graphic: '原生元件', sequence: '逐帧动画', snapshot: '当前静帧' };
-const order: Mode[] = ['graphic', 'sequence', 'snapshot'];
+const names: Record<Mode, string> = { graphic: '舞台出场', definition: '原始元件', sequence: '逐帧动画', snapshot: '当前静帧' };
+const modeDetails: Record<Mode, string> = {
+  graphic: '按原场景、位置和播放起帧取出场，保留可编辑结构',
+  definition: '从所选帧开始，保留元件内部结构，不带舞台位置和出场表演',
+  sequence: '保留选段画面和时序，内部零件不能分开编辑',
+  snapshot: '只保留当前画面，失去动画和内部零件',
+};
+const order: Mode[] = ['graphic', 'definition', 'sequence', 'snapshot'];
 type RoundChoice = 'keep' | 'exclude';
 type ReferenceGroup = NonNullable<PictureRequest['references']>;
 type TemporaryReference = { label: string; replayable: boolean; instance: number | null; revision: number; region?: { x: number; y: number; width: number; height: number } };
@@ -500,7 +506,9 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
           (savedFrame !== undefined && result.target.selectedFrameIndex !== savedFrame)) throw Error('来源已变化，请重新搜索。');
       setFrame(result.target.selectedFrameIndex ?? 0);
       const insideLibrary = sourceTimelineIndex !== undefined || (item.location && item.location !== 'stage') || (item.frame ?? 1) > 1;
-      const preferred: Mode[] = index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
+      const preferred: Mode[] = (item.location === 'unplaced' || item.location === 'nested') && result.modes.includes('definition')
+        ? ['definition', 'sequence', 'snapshot']
+        : index !== undefined || savedFrame !== undefined || (insideLibrary && result.target.frameCount === 1)
         ? ['snapshot', 'graphic', 'sequence'] : insideLibrary ? ['sequence', 'snapshot', 'graphic'] : order;
       const interval = pick?.cue?.range;
       if (index === undefined || (preview?.suggestedClip && clip === preview.suggestedClip)) setClip(interval ?? result.suggestedClip);
@@ -567,9 +575,11 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
     else input.current?.focus();
   }
   const boardInterval = boardPick?.cue?.range;
-  const trialModes = order.filter(key => preview?.modes.includes(key) &&
+  const availableModes = order.filter(key => preview?.modes.includes(key) &&
+    !(key === 'graphic' && selected?.location === 'unplaced' && preview.modes.includes('definition')));
+  const trialModes = availableModes.filter(key => preview &&
     (!boardInterval || key === 'sequence' || preview.target.frameCount === 1) &&
-    (trial?.destination?.kind === 'part' ? key === 'graphic' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
+    (trial?.destination?.kind === 'part' ? key === 'graphic' || key === 'definition' : trial?.destination?.kind === 'timeline' ? key !== 'snapshot' : true));
   const trialMode = trialModes.includes(mode) ? mode : trialModes[0] ?? mode;
   async function place(box?: TrialBox, unitId?: string) {
     const target = trial?.shotId ?? shotId;
@@ -1108,8 +1118,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
               {!snapshot.project.shots.length && <option value="">请先创建镜头</option>}
               {snapshot.project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
             </select>
-            <select aria-label="采用方式" value={mode} disabled={!!activity} onChange={e => setMode(e.target.value as Mode)}>
-              {order.filter(key => preview.modes.includes(key)).map(key => <option key={key} value={key}>{names[key]}</option>)}
+            <select aria-label="采用方式" title={modeDetails[mode]} value={mode} disabled={!!activity} onChange={e => setMode(e.target.value as Mode)}>
+              {availableModes.map(key => <option key={key} value={key} title={modeDetails[key]}>{names[key]}</option>)}
             </select>
             <Button disabled={!shotId || !!activity || !onPlace || invalidClip || frame !== preview.target.selectedFrameIndex}
               onClick={() => void place()}>放入镜头</Button>
@@ -1125,7 +1135,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       locked={locked} busy={!!activity} message={activity ? activities[activity] : error}
       onStep={delta => { setTrial(previous => previous && { ...previous, candidate: undefined }); move(delta); }} onClose={activity === 'commit' ? undefined : closeTrial} onPlace={box => void place(box)}
       modeOptions={trialModes.map(key =>
-        <option key={key} value={key}>{names[key]}</option>)} />}
+        <option key={key} value={key} title={modeDetails[key]}>{names[key]}</option>)} />}
     {quick && <ArsenalPreview fullscreen={docked} file={reference?.file}
       label={reference?.label ?? (viewingPictures ? fileCaption(chosen?.relativePath ?? '') : selected?.displayName ?? selected?.libraryItemName ?? '')}
       png={reference ? reference.png : viewingPictures ? cover : preview?.pngBase64} message={activity ? activities[activity] : error}

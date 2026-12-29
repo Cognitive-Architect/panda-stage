@@ -146,6 +146,7 @@ const Selection = z.object({
   actions: z.object({
     snapshot: z.object({ params: z.object({ inspectionSessionId: z.uuid() }) }),
     sequence: SequenceAction.optional(), sequenceSample: SequenceAction.optional(),
+    parts: z.object({ params: z.object({ candidateId: z.string(), frameIndex: z.int().nonnegative() }) }).optional(),
     graphic: z.object({ params: z.object({ candidateId: z.string(), frameIndex: z.int().nonnegative().optional() }) }).optional(),
   }),
   snapshot: z.object({ source: Snapshot.source, target: Snapshot.target, preview: Snapshot.preview }),
@@ -535,6 +536,7 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const sample = actions.sequenceSample?.params.range;
         if (actions.sequence || sample) modes.push('sequence');
         if (actions.graphic) modes.push('graphic');
+        if (actions.parts && snapshot.target.kind === 'graphic-symbol') modes.push('definition');
         return { kind: 'preview', jobId: id, previewId, code: selection.code, target: snapshot.target,
           pngBase64: selection.pngBase64, modes, ...(sample ? { suggestedClip: {
             startFrameIndex: sample.startFrameIndex, endFrameIndex: sample.endFrameIndex,
@@ -592,6 +594,13 @@ export function createFlaSymbolBrowser(getJobs: () => Jobs | undefined, getGener
         const manifest = jobs.sequenceManifest(id, sequenceId);
         if (!manifest) throw Error('逐帧预览已失效，请重新选择。');
         prepared = { mode, manifest };
+      } else if (mode === 'definition' && actions.parts && snapshot.target.kind === 'graphic-symbol' && operation.kind === 'prepare') {
+        const { candidateId, frameIndex } = actions.parts.params;
+        const partId = z.uuid().parse(data(jobs.startParts(id, candidateId, 'parts', frameIndex)).previewId);
+        const result = await ready(() => jobs.partStatus(id, partId), signal);
+        const definition = nativePlan.safeParse({ nextCommand: result.definitionCommand });
+        if (!definition.success) throw Error('无法取得原始元件，请重新选择。');
+        prepared = { mode, plan: definition.data.nextCommand.params.plan };
       } else if (mode === 'graphic' && actions.graphic && operation.kind === 'prepare') {
         const session = active!;
         const { candidateId, frameIndex } = actions.graphic.params;

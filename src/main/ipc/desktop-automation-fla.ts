@@ -20,7 +20,7 @@ import type { FlaInspectionResponse } from '../../shared/fla-import-api';
 import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnapshotPreviewResponse, FlaSymbolVisibility, FlaSourceMotionRange } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
-import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
+import { FLA_DEFINITION_UNIT_ID, type FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
 import { FLA_PART_PREVIEW_LIMITS, type FlaPartPreviewRequest, type FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
@@ -73,7 +73,7 @@ type PartPreview = {
   target: NonNullable<FlaCastingEvidence['partTarget']>;
   response?: Exclude<FlaPartPreviewResponse, EditableParts | WholePose | { status: 'CHOICES_READY' }>
     | Pick<EditableParts, 'ok' | 'status' | 'capability' | 'planId' | 'poseIdentity' | 'target'>
-    | Pick<WholePose, 'ok' | 'status' | 'capability' | 'reason' | 'canPickPart' | 'stage'>;
+    | Pick<WholePose, 'ok' | 'status' | 'capability' | 'reason' | 'canPickPart' | 'stage' | 'planId' | 'poseIdentity'>;
   cancelled?: boolean;
   failed?: boolean;
 };
@@ -1101,8 +1101,8 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
           const { ok, status, capability, planId, poseIdentity, target } = response;
           preview.response = { ok, status, capability, planId, poseIdentity, target };
         } else if (response.ok && response.capability === 'WHOLE_IMAGE_ONLY') {
-          const { ok, status, capability, reason, canPickPart, stage } = response;
-          preview.response = { ok, status, capability, reason, canPickPart, stage };
+          const { ok, status, capability, reason, canPickPart, stage, planId, poseIdentity } = response;
+          preview.response = { ok, status, capability, reason, canPickPart, stage, planId, poseIdentity };
         } else preview.response = response;
       },
         () => { preview.failed = true; });
@@ -1118,20 +1118,26 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const response = preview.response;
       if (!response) return ok({ jobId: id, previewId, status: 'running' });
       if (!response.ok) return ok({ jobId: id, previewId, status: 'failed', error: response.error });
+      const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
+      const plan = parts?.getPlan(response.planId, current.result.sessionId, preview.generation);
+      const symbol = current.job.symbol;
+      const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
+      const root = preview.purpose === 'parts' && plan?.target.kind === 'graphic-symbol' &&
+        plan.target.renderTargetId === shown?.snapshot.target.renderTargetId &&
+        plan.target.selectedFrameIndex === shown.snapshot.target.selectedFrameIndex
+        ? { definitionCommand: { name: 'fla.graphic.import', params: { jobId: id, previewId,
+          plan: { ...identity, unitId: FLA_DEFINITION_UNIT_ID } } } } : {};
       if (response.capability === 'WHOLE_IMAGE_ONLY') return ok({
         jobId: id, previewId, status: 'completed', capability: response.capability, reason: response.reason,
+        ...root,
         ...(response.canPickPart ? { canPickPart: true, width: response.stage.width, height: response.stage.height } : {}),
       });
-      const plan = parts?.getPlan(response.planId, current.result.sessionId, preview.generation);
       const units = response.capability === 'EDITABLE_PARTS_READY'
         ? parts?.getPreviewParts(response.planId, current.result.sessionId, preview.generation)
         : plan && response.partPreviews;
       if (!units) return missing();
       const unit = unitId ? units.find(part => part.unitId === unitId) : undefined;
       if (unitId && !unit) return { ok: false, code: 'NOT_FOUND', message: 'The unit is not in the retained Part preview.' };
-      const identity = { sessionId: current.result.sessionId, planId: response.planId, generation: preview.generation, poseIdentity: response.poseIdentity };
-      const symbol = current.job.symbol;
-      const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId) : undefined;
       const matching = shown && preview.purpose === 'graphic-instance' && preview.target.renderTargetId === symbol?.sceneId &&
         preview.target.selectedFrameIndex === 0
         ? plan?.units.filter(item => item.sourceKind === 'graphic-symbol-occurrence' &&
@@ -1161,7 +1167,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         } });
       }
       return ok({ jobId: id, previewId, status: 'completed', capability: response.capability,
-        plan: identity,
+        plan: identity, ...root,
         ...(explicitScene ? { selectionIssue: 'EXPLICIT_OCCURRENCE_REQUIRED' } : {}),
         ...(canPlace ? { nextCommand: { name: 'fla.graphic.import',
           params: { jobId: id, previewId, plan: { ...identity, unitId: selected.unitId } } } } : {}),
@@ -1222,14 +1228,21 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const current = live(id);
       const holder = current?.job.parts?.get(previewId);
       const response = holder?.response;
-      return Boolean(current && holder?.id === previewId && !holder.cancelled &&
-        response?.ok && response.status === 'PREVIEW_READY' && response.capability !== 'WHOLE_IMAGE_ONLY' &&
-        response.planId === plan.planId && holder.generation === plan.generation &&
-        current.result.sessionId === plan.sessionId && response.poseIdentity === plan.poseIdentity &&
-        (response.capability === 'EDITABLE_PARTS_READY'
-          ? parts?.getPreviewParts(response.planId, plan.sessionId, holder.generation)
-          : response.partPreviews)?.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true) &&
-        parts?.getPlan(plan.planId, plan.sessionId, plan.generation));
+      if (!current || holder?.id !== previewId || holder.cancelled || !response?.ok ||
+          response.status !== 'PREVIEW_READY' || response.planId !== plan.planId || holder.generation !== plan.generation ||
+          current.result.sessionId !== plan.sessionId || response.poseIdentity !== plan.poseIdentity) return false;
+      const retained = parts?.getPlan(plan.planId, plan.sessionId, plan.generation);
+      if (!retained) return false;
+      if (plan.unitId === FLA_DEFINITION_UNIT_ID) {
+        const symbol = current.job.symbol;
+        const shown = symbol?.previewId ? current.job.shown?.get(symbol.previewId)?.snapshot.target : undefined;
+        return holder.purpose === 'parts' && retained.target.kind === 'graphic-symbol' &&
+          retained.target.renderTargetId === shown?.renderTargetId && retained.target.selectedFrameIndex === shown.selectedFrameIndex;
+      }
+      const units = response.capability === 'EDITABLE_PARTS_READY'
+        ? parts?.getPreviewParts(response.planId, plan.sessionId, holder.generation)
+        : response.capability === 'GRAPHIC_INSTANCES_READY' ? response.partPreviews : undefined;
+      return !!units?.some(unit => unit.unitId === plan.unitId && unit.graphicInstanceImportable === true);
     },
     hasSound(sessionId: string, soundId: string): boolean {
       return [...jobs.values()].some(({ cancelled, result }) => !cancelled && result?.ok &&

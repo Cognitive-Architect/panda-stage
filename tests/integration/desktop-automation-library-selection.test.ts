@@ -3786,6 +3786,42 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       return response;
     });
     expect(unplacedPreview.actions.snapshot).toBeTruthy();
+    // Taking the selected library definition is a separate operation. It
+    // must keep its own editable tree, without a made-up Scene occurrence.
+    const lookup = unplacedPreview.actions.parts;
+    const ownPreview = await run(lookup.name, lookup.params);
+    const standalone = await vi.waitFor(async () => {
+      const response = (await run('fla.inspect.parts.status',{jobId:unplacedJob,previewId:ownPreview.data.previewId})).data;
+      expect(response.status).toBe('completed');
+      return response;
+    });
+    expect(standalone.definitionCommand?.name).toBe('fla.graphic.import');
+    const take = standalone.definitionCommand;
+    const standaloneImport = await run(take.name,{...take.params,shotId,startTimeMs:0,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},
+      expectedRevision:store.getSnapshot()!.revision});
+    expect(standaloneImport.data).toMatchObject({layerId:expect.any(String),animationId:expect.any(String)});
+    const adopted = (await projects.open(target.projectRoot)).project;
+    expect(adopted.animations.find(row => row.id === standaloneImport.data.animationId)).toMatchObject({
+      kind:'fla-graphic',source:{sourceLibraryItemName:'道具/空闲'},structure:{frames:expect.any(Array)},
+    });
+    const newLayer = adopted.shots[0]!.layers.find(row => row.id === standaloneImport.data.layerId);
+    expect(newLayer?.source).toMatchObject({kind:'animation',animationId:standaloneImport.data.animationId});
+    expect(newLayer?.source).not.toHaveProperty('flaOccurrence');
+    expect(newLayer).toMatchObject({x:960,y:540});
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project.shots[0]!.layers.some(row => row.id === newLayer?.id)).toBe(false);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()!.project.shots[0]!.layers.at(-1)).toEqual(newLayer);
+    const second = await run(take.name,{...take.params,shotId,startTimeMs:200,
+      session:{sessionId:info.data.sessionId,projectId:initial.id,instanceId:store.getProjectInstanceId()},
+      expectedRevision:store.getSnapshot()!.revision});
+    expect(second.data).toMatchObject({animationId:standaloneImport.data.animationId,layerId:expect.any(String)});
+    expect(second.data.layerId).not.toEqual(newLayer!.id);
+    const repeated = (await projects.open(target.projectRoot)).project;
+    expect(repeated.assets).toEqual(adopted.assets);
+    expect(repeated.animations).toEqual(adopted.animations);
+    expect(repeated.shots[0]!.layers.slice(0,-1)).toEqual(adopted.shots[0]!.layers);
     const rejected = await run(unplacedPreview.actions.graphic.name,unplacedPreview.actions.graphic.params);
     await vi.waitFor(async () => {
       const response = (await run('fla.inspect.parts.status',{jobId:unplacedJob,previewId:rejected.data.previewId})).data;
@@ -3819,6 +3855,16 @@ it('adopts an explicit duplicate occurrence at a later Scene frame, preserving i
       await writeFile(path.join(dir, 'pair.fla'), await pair.generateAsync({ type: 'nodebuffer' }));
       await selectGraphic('pair.fla', 0, { libraryItemName: '乙/背面' });
       await selectGraphic('later.fla', 2, { sourceTimelineIndex: 1 });
+      const listing = await browser.read(dir, {kind:'search',file:'later.fla',search:'空闲',includeLibrary:true});
+      if (listing?.kind !== 'page' || !listing.items[0]) throw Error('Missing library listing');
+      const raw = await browser.read(dir, { kind:'inspect', relativePath:'later.fla',
+        sourceVersion:listing.items[0].sourceVersion,libraryItemName:'道具/空闲' });
+      if (raw?.kind !== 'preview') throw Error('Missing library definition');
+      expect(raw.modes).toContain('definition');
+      const definition = FlaLibraryOperationSchema.parse({kind:'prepare',mode:'definition',jobId:raw.jobId,previewId:raw.previewId});
+      expect(FlaLibraryResultSchema.parse(await browser.read(dir, definition))).toMatchObject({
+        kind:'ready',prepared:{mode:'definition',plan:{unitId:take.params.plan.unitId}},
+      });
     } finally { browser.close(); }
   } finally {
     close(); parts.close(); snapshots.close(); shelf.close(); store.clear();
