@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
-import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
+import { copyFile, link, lstat, open, readFile, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 // One complete picture track or mixed edition. Individual GOPs have their
@@ -76,7 +76,8 @@ export class EncodedExportCheckpoint {
     return (await EncodedExportCheckpoint.inspect(this.directory, this.byteLimit))?.key === this.identity;
   }
 
-  async restore(destination: string, signal: AbortSignal, independent = false): Promise<boolean> {
+  async restore(destination: string, signal: AbortSignal, independent = false,
+    inspectSegment?: (bytes: Uint8Array) => void): Promise<boolean> {
     this.checkedDigest = undefined;
     const video = path.join(this.directory, 'silent.track');
     let ownsDestination = false;
@@ -90,7 +91,14 @@ export class EncodedExportCheckpoint {
       const staged = await lstat(destination);
       if (!staged.isFile() || staged.isSymbolicLink() ||
           (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
-          staged.size !== parsed.size || await digestFile(destination, signal) !== parsed.digest) return false;
+          staged.size !== parsed.size) return false;
+      if (inspectSegment) {
+        // The direct MP4 reader needs the bytes of a bounded GOP anyway.
+        // Hash and inspect that same read, without reopening the staged file.
+        const bytes = await readFile(destination, { signal });
+        if (bytes.byteLength !== staged.size || createHash('sha256').update(bytes).digest('hex') !== parsed.digest) return false;
+        inspectSegment(bytes);
+      } else if (await digestFile(destination, signal) !== parsed.digest) return false;
       if (independent) {
         // On Windows copyFile preserves the cache's mtime. Only stamp a new
         // delivery, never a private hard link or the original cached track.

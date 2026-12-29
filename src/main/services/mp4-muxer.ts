@@ -651,7 +651,7 @@ export async function concatIndependentMp4Files(
   const segments = await Promise.all(
     request.names.map(async (name, i) => {
       const filePath = path.join(request.directory, name);
-      const bytes = Uint8Array.from(await readFile(filePath));
+      const bytes = await readFile(filePath, { signal });
       signal?.throwIfAborted();
       const parsed = parseMp4VideoFile(bytes);
       if (parsed.samples.length !== request.frameCounts[i]) {
@@ -718,7 +718,7 @@ export async function muxMp4VideoAndAudioTrack(
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
-  const vBytes = Uint8Array.from(await readFile(request.videoPath));
+  const vBytes = await readFile(request.videoPath, { signal });
   signal?.throwIfAborted();
   const vTrack = parseMp4VideoFile(vBytes);
   const fps = Math.max(1, Math.round(vTrack.timescale / (vTrack.samples[0]?.duration || 1000)));
@@ -767,7 +767,7 @@ export async function muxMp4VideoAndM4aFiles(
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
-  const aBytes = Uint8Array.from(await readFile(request.audioPath));
+  const aBytes = await readFile(request.audioPath, { signal });
   signal?.throwIfAborted();
   const aTrack = parseMp4AudioFile(aBytes);
   await muxMp4VideoAndAudioTrack(

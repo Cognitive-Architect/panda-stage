@@ -196,6 +196,45 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(encodeCalls).toBe(1); // ZERO new worker batch calls!
       expect(res2.encodedSegmentsReused).toBe(2);
       expect(res2.encodedFramesReused).toBe(48);
+      expect(res2.segmentEvidence.segments.map(row => row.outcome)).toEqual(['retained', 'retained']);
+      expect(res1.renderedByShot.get(shotId)).toBe(6);
+      expect(res2.renderedByShot.size).toBe(0);
+      // A bad byte must not invalidate its neighbor or alter the delivered movie.
+      const { readdir, writeFile } = await import('node:fs/promises');
+      const folders = path.join(cacheRoot, 'segments');
+      const slots = await readdir(folders);
+      let damaged = false;
+      for (const id of slots) {
+        const folder = path.join(folders, id);
+        const record = JSON.parse(await readFile(path.join(folder, 'silent.json'), 'utf8'));
+        if (record.key !== layout[0]!.cacheKey) continue;
+        const file = path.join(folder, 'silent.track');
+        const bytes = await readFile(file);
+        bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+        await writeFile(file, bytes);
+        damaged = true;
+      }
+      expect(damaged).toBe(true);
+      const dir3 = path.join(root, 'job3');
+      const outputPath = path.join(root, 'repaired.mp4');
+      await mkdir(dir3);
+      const repaired = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000012', input: fakeInput, layout,
+        directory: dir3, outputPath, cacheRoot, cacheOwner: 'test-owner', bitrateKbps: 1500,
+        solidClear: true, media: [], renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch: mockEncode, fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal, verifyRoute: () => true,
+      });
+      expect(repaired).toMatchObject({
+        status: 'completed', paintedFrames: 3, uniqueFrames: 3, encodedFramesReused: 24,
+        segmentRedrawReasons: { 'checkpoint-verification': 24 },
+        segmentEvidence: { segments: [
+          { fromFrame: 0, endFrameExclusive: 24, outcome: 'encoded', retention: 'retained-written' },
+          { fromFrame: 24, endFrameExclusive: 48, outcome: 'retained', retention: 'retained-read' },
+        ] },
+      });
+      expect(Buffer.compare(await readFile(outputPath), outBytes)).toBe(0);
+      expect(Buffer.compare(await readFile(out1), outBytes)).toBe(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

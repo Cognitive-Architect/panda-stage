@@ -153,6 +153,30 @@ describe('FFmpegAdapter', () => {
     expect((await check(JSON.stringify({ streams, packets: [] })))).not.toHaveProperty('probe');
   });
 
+  it('overlaps a long cold decode and packet inspection only when both proofs are valid', async () => {
+    const frames = 720;
+    const packets = Array.from({ length: frames }, (_, i) =>
+      'packet|' + i * 1000 + '|' + i * 1000 + '|1000|592|' + (i % 24 ? '___' : 'K__') + '|CRC32:a08fb1ee');
+    const table = packets.concat('stream|h264|avc1|1/24000|CRC32:c59384f7').join('\n');
+    const check = async (count = frames, stderr = '', rows = table) => {
+      const runner = new FakeRunner([
+        { code: 0, signal: null, stdout: rows, stderr: '' },
+        { code: 0, signal: null, stderr, stdout: JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264',
+          nb_read_frames: String(count), nb_frames: String(frames) }] }) },
+      ]);
+      const pending = new FFmpegAdapter({ runner }).checkMp4Revision(
+        'cold.mp4', frames, 24, [0, 24], undefined, new AbortController().signal, true);
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[0]?.args).toContain('-show_data_hash');
+      expect(runner.calls[1]?.args).toContain('-count_frames');
+      return pending;
+    };
+    expect(await check()).toMatchObject({ decoded: true, probe: { frameCount: frames } });
+    expect(await check(frames - 1)).toEqual({ decoded: false });
+    expect(await check(frames, 'decode failed')).toEqual({ decoded: false });
+    expect(await check(frames, '', table.replace('K__', '___'))).toEqual({ decoded: false });
+  });
+
   it('decodes the entire changed group and falls back on wrong seeks, missing frames, changed cuts or aborts', async () => {
     const rows = Array.from({ length: 8 }, (_, i) =>
       'packet|' + i * 1000 + '|' + (i - 2) * 1000 + '|1000|592|' + (i % 2 ? '___' : 'K__') + '|CRC32:a08fb1ee');

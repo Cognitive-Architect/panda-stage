@@ -1410,7 +1410,7 @@ export class FFmpegAdapter {
    * clock passed inspection. Decode every changed group from the actual
    * delivery. Require the exact seek position and all presentation slots. */
   async checkMp4Revision(file: string, frames: number, fps: number, starts: number[],
-    previous: DecodedMp4Segments | undefined, signal: AbortSignal):
+    previous: DecodedMp4Segments | undefined, signal: AbortSignal, parallelColdDecode = false):
     Promise<{ decoded: boolean; candidate?: DecodedMp4Segments; probe?: VideoProbeResult }> {
     try {
       // With no prior table we must decode anyway. Keep JSON packet output
@@ -1419,9 +1419,24 @@ export class FFmpegAdapter {
       // the new table together, just like the first short delivery.
       const comparable = previous && previous.rows.length === frames + 1 &&
         previous.starts.length === starts.length && starts.every((s, i) => previous.starts[i] === s);
-      const probe = !comparable && frames > 0 && frames <= Math.min(150, fps * 5)
-        ? await this.probeVideo(file, signal, undefined, true) : undefined;
-      const rows = probe ? this.firstPictureRows(probe, frames) : await this.mp4PictureTable(file, frames, signal);
+      let probe: VideoProbeResult | undefined;
+      let rows: string[] | undefined;
+      if (!comparable && frames > 0 && frames <= Math.min(150, fps * 5)) {
+        probe = await this.probeVideo(file, signal, undefined, true);
+        rows = this.firstPictureRows(probe, frames);
+      } else if (parallelColdDecode && !comparable && frames >= fps * 30) {
+        // This long, cold delivery needs both checks. Read the same staged
+        // movie concurrently and drain both readers before cleanup or retry.
+        let decoded: number | undefined;
+        const [packets, full] = await Promise.allSettled([
+          this.mp4PictureTable(file, frames, signal),
+          this.probeVideo(file, signal, undefined, false, count => { decoded = count; }, true),
+        ]);
+        signal.throwIfAborted();
+        if (packets.status === 'rejected' || full.status === 'rejected' || decoded !== frames) return { decoded: false };
+        rows = packets.value;
+        probe = full.value;
+      } else rows = await this.mp4PictureTable(file, frames, signal);
       if (!rows || !rows[frames]!.includes('|1/' + fps * 1000 + '|') || starts[0] !== 0 ||
           starts.some((s, i) => !Number.isInteger(s) || s >= frames || s <= (starts[i - 1] ?? -1) ||
             !rows[s]!.startsWith('packet|' + s * 1000 + '|') || !rows[s]!.split('|')[5]?.startsWith('K'))) {
@@ -1478,6 +1493,7 @@ export class FFmpegAdapter {
     previouslyDecodedFrames?: number,
     includeMp4Packets = false,
     onCleanDecode?: (frames: number) => void,
+    longColdDelivery = false,
   ): Promise<VideoProbeResult> {
     const resolvedVideoPath = path.resolve(videoPath);
     const args = [
@@ -1489,7 +1505,7 @@ export class FFmpegAdapter {
       // Only a verified restore or a checked video stream copy can supply a previous count.
       // Still read this file's streams, packet clock and container metadata.
       '-threads:v',
-      String(Math.min(4, availableParallelism())),
+      String(longColdDelivery ? Math.max(1, Math.min(7, availableParallelism() - 1)) : Math.min(4, availableParallelism())),
       previouslyDecodedFrames === undefined ? '-count_frames' : '-count_packets',
       '-show_streams',
       '-show_format',

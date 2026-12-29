@@ -2257,7 +2257,9 @@ export class ExportService {
         const before = (closedStarts || uncached) && currentEdition() && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
-          closedStarts, this.lastDecodedSegments, signal);
+          closedStarts, this.lastDecodedSegments, signal,
+          !idle && record.drawing?.mode !== 'quiet' && !this.foregroundRequest && !this.foregroundOwnsRenderer &&
+          !this.foregroundWork?.() && availableParallelism() >= 6);
         let decodedFrames: number | undefined;
         const result = revision?.probe ?? (copied || revision?.decoded
           ? await adapter.probeVideo(file, signal, record.totalFrames)
@@ -2569,7 +2571,8 @@ export class ExportService {
           this.visualIntermediate?.rendererIdentity ?? 'direct-batch',
           this.renderer.visualCacheIdentity,
         ]);
-        const directPlan = planDirectBatchSegments(
+        const planStarted = performance.now();
+        const directPlan = await planDirectBatchSegments(
           input,
           shots,
           frameSchedule(),
@@ -2577,7 +2580,9 @@ export class ExportService {
           directRoute,
           directEncoderIdentity!,
           this.visualIntermediate?.subtitleEnvironment,
+          signal,
         );
+        intervals.directPlanMs = Math.round(performance.now() - planStarted);
         if (directPlan) {
           if (!rendererPrepared) await prepareDrawing();
           const batchStartedAt = performance.now();
@@ -2651,8 +2656,10 @@ export class ExportService {
             });
             if (directResult.status === 'completed') {
               usedDirectBatch = true;
+              Object.assign(intervals, directResult.intervals);
               closedStarts = directResult.closedStarts;
               renderedFrames = directResult.paintedFrames;
+              if (renderedByShot) for (const [id, drawn] of directResult.renderedByShot) renderedByShot.set(id, drawn);
               encoderInputFrames = directResult.uniqueFrames;
               record.completedFrames = record.totalFrames;
               if (idle && order.layout[0]?.shotId) {
@@ -2669,6 +2676,9 @@ export class ExportService {
                 encodedSegmentsReused: directResult.encodedSegmentsReused,
                 encodedFramesReused: directResult.encodedFramesReused,
                 repeatedSegmentFrames: directResult.pskipFrames,
+                segmentEvidence: directResult.segmentEvidence,
+                segmentRecoveryRanges: directResult.segmentRecoveryRanges,
+                segmentRedrawReasons: directResult.segmentRedrawReasons,
                 memory: {
                   heapUsedStart: memStart.heapUsed,
                   heapUsedPeak: Math.max(memStart.heapUsed, memEnd.heapUsed),
