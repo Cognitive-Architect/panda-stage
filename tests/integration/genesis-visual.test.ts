@@ -1,3 +1,6 @@
+import type { SupplementBrief } from '../../src/shared/part-supplement-api';
+import { prepareSupplementPixels } from '../../src/main/services/supplement-materials';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import * as windowsVolume from '../../src/main/services/windows-volume';
 import * as fsPromises from 'node:fs/promises';
 import { decodePngBufferToRgba, encodeRgbaToPngBuffer } from '../../src/main/services/autorig/RgbaImageCodec';
@@ -1100,6 +1103,80 @@ async function localSkinTrialFixture() {
   const plan = (next: typeof edit) => visual.plan({...capture(),edit:next});
   return {root,editor,visual,options,projects,controller,shotId,capture,sync,actor,body,rows,hand,before,saved,edit,plan};
 }
+
+function handBrief(w: Awaited<ReturnType<typeof localSkinTrialFixture>>): SupplementBrief {
+  const { hand, shotId, actor, body } = w;
+  const { asset, part } = hand!;
+  return { shotId, first: 3, last: 7, purpose: 'turn', references: [], protect: [], must: '托住碗沿，腕口朝左', free: '指尖弯曲',
+    target: { kind: 'part', layerId: body.layer.id, characterId: actor.id, partId: part.partId, skinId: null,
+      assetId: asset.id, sha256: asset.sha256!, crop: { x: 0, y: 0, width: asset.width, height: asset.height } } };
+}
+
+it('reviews the pinned hand, references and permissions in both entries without admitting a plan', async () => {
+  const w = await localSkinTrialFixture();
+  const { root, visual, shotId, capture, sync, editor, hand } = w;
+  const brief = handBrief(w);
+  if (brief.target.kind !== 'part') throw Error('hand expected');
+  const { assetId, sha256, layerId, partId, crop } = brief.target;
+  brief.references.push({ shotId, layerId, assetId, sha256, partId, frame: 2, crop });
+  const edit = { kind: 'supplement-review' as const, shotId, brief };
+  let allowed = w.before;
+  for (const use of ['project-use','external-distribution'] as const)
+    allowed = recordPartSourceEvidence(allowed, assetId, sha256, { use, decision: 'allowed', basis: '私人场记，绝不外发' });
+  editor.updateProject(allowed, '核对许可'); await sync();
+  const scope = capture();
+  const first = await visual.plan({ ...scope, edit });
+  if (!first.ok || !first.supplementReview) throw Error(first.ok ? 'no review' : first.message);
+  expect(first.supplementReview.images).toHaveLength(2);
+  expect(first.supplementReview.images[0]).toMatchObject({ use: 'allowed', external: 'allowed', kind: 'target' });
+  expect(first.supplementReview.prompt).toContain(brief.must);
+  expect(first.supplementReview.prompt).not.toContain('私人场记');
+  expect(first.supplementReview.prompt).not.toContain(hand!.asset.relativePath);
+  expect(first.supplementReview.fit?.crop).toEqual(crop);
+  expect(first.supplementReview.called).toBe(false);
+  expect(await visual.commit({ ...scope, token: first.token })).toMatchObject({ ok: false });
+  editorProjectStore.open(root, scope.project);
+  const sessionId = randomUUID();
+  const request = DesktopAutomationRendererRequestSchema.parse({
+    appVersion:'test', requestId:randomUUID(), sessionId, deadlineMs:Date.now()+10000,
+    command:{ name:'visual.plan', session:{sessionId, projectId:scope.project.id, instanceId:editorProjectStore.getProjectInstanceId()}, edit },
+  });
+  const assistant = (switchShot = false) => executeGenesisVisualCommand(request, {
+    planVisual: (input: GenesisVisualPlanRequest) => {
+      if (switchShot) vi.spyOn(shotStore,'getNavigationGeneration').mockReturnValueOnce(91234);
+      return visual.plan({ ...scope, edit: input.edit });
+    }, commitVisual: () => { throw Error('read only'); },
+  } as never, () => true);
+  const result = await assistant();
+  expect(result).toMatchObject({ ok: true, data: { changed: false, supplementReview: { reviewId: first.supplementReview.reviewId } } });
+  try { expect(await assistant(true)).toMatchObject({ ok: false, message: expect.stringContaining('切换') }); }
+  finally { vi.restoreAllMocks(); }
+  expect(capture()).toEqual(scope);
+  expect(await visual.plan({ ...scope, edit: { ...edit, brief: { ...brief, must: 'file:///local/project.json' } } })).toMatchObject({ ok: false });
+  expect(await visual.plan({ ...scope, edit: { ...edit, brief: { ...brief, last: 100000 } } })).toMatchObject({ ok: false });
+  const revoked = recordPartSourceEvidence(scope.project,assetId,sha256,{ use:'external-distribution', decision:'restricted',basis:'撤回' });
+  editor.updateProject(revoked,'撤权'); await sync();
+  expect(await visual.plan({ ...scope, edit })).toMatchObject({ ok: false });
+  const after = await visual.plan({ ...capture(), edit });
+  if (!after.ok || !after.supplementReview) throw Error('missing review');
+  expect(after.supplementReview.images[0]).toMatchObject({ use: 'allowed', external: 'restricted' });
+  expect(after.supplementReview.reviewId).not.toBe(first.supplementReview.reviewId);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(scope.project);
+}, 20000);
+
+it('re-encodes only the crop without hidden RGB, protects the mask and never invents an image for a new prop', async () => {
+  const image = { width: 4, height: 1, data: new Uint8ClampedArray([1,2,3,255, 66,77,88,0, 4,5,6,255, 88,99,0,255]) };
+  const crop = { x: 1, y: 0, width: 2, height: 1 };
+  const { png, mask, fit } = prepareSupplementPixels(image, crop, [{ ...crop, width: 1 }], 2);
+  expect(fit.content).toEqual({ x: 0, y: 0, width: 2, height: 1 });
+  expect([...decodePngBufferToRgba(Buffer.from(png,'base64')).data]).toEqual([0,0,0,0, 4,5,6,255, 0,0,0,0, 0,0,0,0]);
+  expect([...decodePngBufferToRgba(Buffer.from(mask!,'base64')).data.filter((_, i) => i % 4 === 3)]).toEqual([255,0,255,255]);
+  const { visual, capture, shotId } = await workspace();
+  const brief: SupplementBrief = { shotId, target: { kind: 'new' }, first: 0, last: 0, purpose: 'prop', protect: [], references: [], must: '白瓷碗', free: '' };
+  const result = await visual.plan({ ...capture(), edit: { kind: 'supplement-review', shotId, brief } });
+  expect(result).toMatchObject({ ok: true, supplementReview: { images: [], called: false } });
+});
 
 async function settledLocalSkinTrialFixture() {
   const context=await localSkinTrialFixture();

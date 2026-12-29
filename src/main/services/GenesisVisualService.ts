@@ -1,3 +1,4 @@
+import { reviewSupplement } from './supplement-materials';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -288,6 +289,15 @@ export class GenesisVisualService {
       };
       const token = recovered?.token ?? randomUUID();
       let trialPins: LocalPropPngPin[] | undefined;
+      if (edit.kind === 'supplement-review') {
+        const actual = this.exactTrialScope(request);
+        const { review } = await reviewSupplement({ ...request, project: actual }, edit.brief);
+        this.exactTrialScope(request);
+        const target = edit.brief.target;
+        // A review can never be committed as a project edit.
+        return { ok: true, shotId: edit.shotId, token, project: actual, supplementReview: review,
+          layerId: target.kind === 'new' ? token : target.layerId };
+      }
       if (edit.kind === 'prop-external-review') {
         // Trust only the tracked editor snapshot, not rights records supplied
         // in a preview request from a renderer or automation caller.

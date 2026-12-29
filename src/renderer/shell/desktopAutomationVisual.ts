@@ -1,5 +1,6 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
+import { shotStore } from '../stores/shotStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 
 export async function executeGenesisVisualCommand(
@@ -21,9 +22,14 @@ export async function executeGenesisVisualCommand(
     editorProjectStore.assertProjectOperationIdle();
     const scope = { project: snapshot.project, projectRoot: snapshot.projectRoot, baseRevision: snapshot.revision, openInstanceId: instance };
     if (command.name === 'visual.plan') {
+      const navigation = shotStore.getNavigationGeneration();
       const plan = await actions.planVisual({ ...scope, edit: command.edit });
       if (!plan.ok) return { ok: false, code: 'COMMAND_FAILED', message: plan.message, ...(plan.localTrialBudget ? { localTrialBudget: plan.localTrialBudget } : {}) };
       if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return fail('工程已变更。');
+      if (plan.supplementReview && navigation !== shotStore.getNavigationGeneration()) return fail('镜头已切换，请重新核对。');
+      if (plan.supplementReview) return { ok: true, data: { changed: false, revision: snapshot.revision,
+        shotId: plan.shotId, brief: command.edit.kind === 'supplement-review' ? command.edit.brief : undefined,
+        supplementReview: plan.supplementReview } };
       if (plan.externalReview) return { ok: true, data: { changed: false, revision: snapshot.revision, externalReview: plan.externalReview } };
       const proposed = plan.project.shots.find(shot => shot.id === plan.shotId)?.layers.find(layer => layer.id === plan.layerId);
       const proposedAssetId = proposed?.source.kind === 'asset' ? proposed.source.assetId : undefined;

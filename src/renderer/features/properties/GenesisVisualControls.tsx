@@ -1,3 +1,4 @@
+import { SupplementControls } from './SupplementControls';
 import { LocalPropControls } from './LocalPropControls';
 import { LocalGapPatchControls } from './LocalGapPatchControls';
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -32,6 +33,7 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
   const activeActions = actions;
   const captured = snapshot;
   const currentShotId = shotId;
+  const shot = snapshot.project.shots.find(row => row.id === shotId);
   const oldAssetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
   const art = { style, color, size: Number(size) };
   const available = snapshot.project.assets.filter(asset => asset.kind === 'image' && asset.id !== oldAssetId);
@@ -108,6 +110,7 @@ export function GenesisVisualControls({ layer }: { layer?: Layer }) {
         onClick={() => void preview(layer ? { kind: 'restyle', shotId, layerId: layer.id, art }
           : { kind: 'create', shotId, art: configurable ? art : { style }, placeholder })}>预演生成</Button>
     </div>}
+    {shot && <SupplementControls project={snapshot.project} shot={shot} layer={layer} disabled={busy}/>}
     {layer && <LocalPropControls project={snapshot.project} projectRoot={snapshot.projectRoot} layer={layer} shotId={shotId}
       busy={busy} preview={edit => void preview(edit)} review={externalReview} invalidate={resetPlan} />}
     {layer && <LocalGapPatchControls key={layer.id + ':' + snapshot.project.assets.find(asset => asset.id === oldAssetId)?.sha256}
