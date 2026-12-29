@@ -22,7 +22,7 @@ const TO_DEG = 1 / TO_RAD;
 
 /** Solve a two- or three-segment chain in its owner's local coordinates. */
 export function solveRigidArm(rest: readonly ArmPoint[], target: ArmPoint, limits: readonly ArmJointLimit[],
-  seed: readonly number[] = []): RigidArmSolution {
+  seed: readonly number[] = [], preference?: 'keep-wrist'): RigidArmSolution {
   const count = rest.length - 1;
   if (count < 2 || count > 3 || limits.length !== count ||
     ![...rest, target].every(({ x, y }) => Number.isFinite(x) && Number.isFinite(y)) ||
@@ -49,6 +49,21 @@ export function solveRigidArm(rest: readonly ArmPoint[], target: ArmPoint, limit
   }
 
   const initial = segments.map((_, index) => clamp(seed[index] ?? 0, index));
+  // A held object should not turn the wrist through its full range at each
+  // drag. Try the existing grip as a rigid forearm first. Full three-joint
+  // motion remains available when this cannot place the hand on the target.
+  if (preference === 'keep-wrist' && count === 3 && seed.length >= 3) {
+    const [shoulder, elbow, wrist] = rest as readonly [ArmPoint, ArmPoint, ArmPoint, ArmPoint];
+    const angle = initial[2]! * TO_RAD, tip = segments[2]!;
+    const end = {
+      x: wrist.x + tip.x * Math.cos(angle) - tip.y * Math.sin(angle),
+      y: wrist.y + tip.x * Math.sin(angle) + tip.y * Math.cos(angle),
+    };
+    if (Math.hypot(end.x - elbow.x, end.y - elbow.y) >= 0.001) {
+      const held = solveRigidArm([shoulder, elbow, end], target, limits.slice(0, 2), initial.slice(0, 2));
+      if (held.distance <= 0.025) return forward([...held.jointAnglesDeg, initial[2]!]);
+    }
+  }
   const candidates = [initial];
   if (count === 2) {
     const start = rest[0]!;

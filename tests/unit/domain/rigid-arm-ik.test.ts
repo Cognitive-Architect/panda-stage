@@ -45,6 +45,23 @@ describe('rigid arm IK', () => {
     expect(() => solveRigidArm([arm[0]!, arm[0]!, arm[2]!], arm[1]!, limits)).toThrow('distinct');
   });
 
+  it('raises a cup without flipping the wrist when the existing grip can reach the next point', () => {
+    const rest = [{ x: 329, y: 340 }, { x: 335, y: 423 }, { x: 319, y: 533 }, { x: 310, y: 559 }];
+    const range = [{ minDeg: -95, maxDeg: 95 }, { minDeg: 0, maxDeg: 141 }, { minDeg: -38, maxDeg: 58 }];
+    const held = [30.55, 28.36, -29.84];
+    const raised = solveRigidArm(rest, { x: 202, y: 435 }, range, held, 'keep-wrist');
+    expect(raised.distance).toBeLessThan(0.06);
+    expect(raised.jointAnglesDeg[2]).toBeCloseTo(held[2]!, 3);
+  });
+
+  it('can reopen a folded hand if the target is outside the held grip range', () => {
+    const rest = [...arm, { x: 175, y: 0 }];
+    const solved = solveRigidArm(rest, { x: 120, y: 55 }, [...limits, { minDeg: -180, maxDeg: 180 }],
+      [0, 0, 180], 'keep-wrist');
+    expect(solved.distance).toBeLessThan(0.06);
+    expect(solved.jointAnglesDeg[2]).not.toBeCloseTo(180);
+  });
+
 
   it('maps stage clicks on a posed mirror back to stable part coordinates', () => {
     const parts = adaptivePartsFixture(IDS.assetChar).slice(0, 3).map((part, index) => ({
