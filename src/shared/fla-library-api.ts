@@ -121,7 +121,9 @@ const MotionSubject = z.strictObject({
   occurrenceSymbol: z.string().min(1).max(500), sourceLayerName: z.string().min(1).max(500),
   sourceAddress: z.string().min(1).max(16_384), windowStart: z.int().nonnegative(), windowEnd: z.int().nonnegative(),
 });
-const LibraryClip = FlaFrameIntervalSchema.safeExtend({ subject: MotionSubject.optional() });
+const LibraryClip = FlaFrameIntervalSchema.safeExtend({
+  subject: MotionSubject.optional(), subjectOnly: z.literal(true).optional(),
+}).refine(clip => !clip.subjectOnly || !!clip.subject);
 export type FlaLibraryClip = z.infer<typeof LibraryClip>;
 const ActorName = z.string().trim().min(1).max(100);
 const Feedback = z.strictObject({

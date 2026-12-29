@@ -1,6 +1,6 @@
 import type { FlaSourceMotionRangeEvidence, FlaSourceMotionRangeQuery } from '../../shared/fla-static-snapshot-api';
 import type { FlaStaticSnapshotDisplaySource, FlaStaticSnapshotDisplaySourceExecution } from './fla-static-snapshot-display-list-adapter';
-import type { FlaDisplayListElement } from './fla-display-list-resolver';
+import type { FlaDisplayListElement, FlaDisplayListFrameContext } from './fla-display-list-resolver';
 import type { FlaMotionCursor } from '../../shared/fla-static-snapshot-api';
 
 type SymbolElement = Extract<FlaDisplayListElement, { kind: 'symbol' }>;
@@ -25,6 +25,18 @@ function authoredAddress(element: SymbolElement) {
     ? `layer-${layer}-instance-${encodeURIComponent(element.instanceName)}`
     : `layer-${layer}-span-${start}`;
   return pieces.join('/');
+}
+
+/** Select after the outer timeline has been evaluated, before expanding
+ * nested artwork. Keep stage coordinates, timing and the child's own masks. */
+export function isolateFlaMotion(context: FlaDisplayListFrameContext, address: string): FlaDisplayListFrameContext | undefined {
+  const matches = context.layers.flatMap(layer => !layer.visible ? [] : layer.elements.flatMap(element =>
+    element.kind === 'symbol' && element.visible !== false && authoredAddress(element) === address ? [{ layer, element }] : []));
+  if (matches.length !== 1) return;
+  const { layer, element } = matches[0]!;
+  if (layer.maskedBy || layer.maskLayerId || layer.stageProjection || element.blendMode ||
+      (layer.frameFilter && layer.elements.some(sibling => sibling !== element && sibling.visible !== false))) return;
+  return { ...context, layers: [{ ...layer, elements: [element] }] };
 }
 
 /** Reuse the selected-frame adapter's actual evaluated transforms. Refuse

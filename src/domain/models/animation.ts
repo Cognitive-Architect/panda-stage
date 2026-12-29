@@ -35,6 +35,8 @@ const AnimationFrameV22Schema = z
   .strict();
 
 export const AnimationMotionOccurrenceSchema = z.strictObject({
+  /** Present only when the frame pixels contain just this occurrence. */
+  isolated: z.literal(true).optional(),
   symbol: z.string().min(1).max(500), layerName: z.string().min(1).max(500),
   authoredSpanStart: z.int().nonnegative(), sourceAddress: z.string().min(1).max(16_384),
   sourceTimelineIndex: z.int().nonnegative().optional(),

@@ -26,7 +26,7 @@ import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
 
 type SequenceJob = {
-  directorMotion?: { range: FlaSourceMotionRange; guarded: boolean };
+  directorMotion?: { range: FlaSourceMotionRange; guarded: boolean; isolatedAddress?: string };
   id: string;
   range: FlaFrameSequenceRange;
   completedFrameCount: number;
@@ -48,7 +48,7 @@ export interface FlaCastingEvidence {
 }
 type SequenceServices = {
   store: Pick<FlaFrameSequenceService, 'cancel' | 'subscribe' | 'isLatestAcceptedSequence' | 'getConfirmedSequence' | 'releaseSequence'>;
-  render: (request: FlaFrameSequenceRequest) => Promise<FlaFrameSequenceResponse>;
+  render: (request: FlaFrameSequenceRequest, isolatedAddress?: string) => Promise<FlaFrameSequenceResponse>;
 };
 
 type SnapshotImport = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.snapshot.import' }>;
@@ -384,7 +384,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         if (!result.ok || job.sequence !== sequence || !allowed(job.sourcePath)) return null;
         const motion = result.data.motion as ReturnType<typeof summarizeFlaSourceMotion>;
         if (motion?.status !== 'measured') return null;
+        if (direct?.isolatedAddress && motion.occurrence.sourceAddress !== direct.isolatedAddress) return null;
         return AnimationMotionOccurrenceSchema.parse({ ...motion.occurrence,
+          ...(direct?.isolatedAddress && { isolated: true }),
           ...(sourceTimelineIndex !== undefined && { sourceTimelineIndex }) });
       }
       return undefined;
@@ -874,7 +876,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
         }
       });
       void sequences.render({ format: 'fla-frame-sequence-render', version: 1,
-        requestId: sequence.id, sessionId: result.sessionId, range }).then(response => {
+        requestId: sequence.id, sessionId: result.sessionId, range }, directorMotion?.isolatedAddress).then(response => {
         if (sequence.status !== 'running') return;
         if (response.ok) {
           sequence.completedFrameCount = response.items.length;

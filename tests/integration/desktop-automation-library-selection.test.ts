@@ -451,7 +451,8 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
     '<layers>' + layer('向右', 20, 100) + layer('向左', 100, 20) +
     '<DOMLayer name="再出场"><frames>' + [0, 3, 6].map(frame =>
       '<DOMFrame index="' + frame + '" duration="3"><elements>' +
-      (frame === 3 ? '' : occurrence(10, 60).replace('甲/背面', '乙/背面').replace(' libraryItemName', ' name="same" libraryItemName')) +
+      (frame === 3 ? '' : occurrence(10, 60).replace('甲/背面', '乙/背面').replace(' libraryItemName',
+        (frame === 6 ? ' blendMode="multiply"' : '') + ' name="same" libraryItemName')) +
       '</elements></DOMFrame>').join('') + '</frames></DOMLayer></layers>'));
   const raw = await archive.generateAsync({ type: 'nodebuffer' });
   await writeFile(source, raw);
@@ -461,12 +462,15 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
     return session?.sourceBytes ? { bytes: session.sourceBytes, ...session.ir.source } : null;
   } };
   const pngBytes = encodeRgbaPng({ width: 3, height: 3, data: Buffer.alloc(36, 255) });
-  const rasterizer = { rasterize: async () => ({ pngBytes, width: 3, height: 3, pixelCount: 9 }),
-    cancel: () => false, close: () => undefined };
+  const rendered: string[] = [];
+  const rasterizer = { rasterize: async ({ svg }: { svg: string }) => {
+    rendered.push(svg);
+    return { pngBytes, width: 3, height: 3, pixelCount: 9 };
+  }, cancel: () => false, close: () => undefined };
   const snapshots = new FlaStaticSnapshotRenderSession({ sourceLookup, rasterizer });
   const sequences = new FlaFrameSequenceService({ rasterizer });
   const jobs = createDesktopFlaInspectionJobs(service, snapshots, undefined, {
-    store: sequences, render: request => renderFlaFrameSequence({ sequenceService: sequences, sourceLookup }, request),
+    store: sequences, render: (request, address) => renderFlaFrameSequence({ sequenceService: sequences, sourceLookup }, request, address),
   });
   const shelf = createArsenalShelf(dir, async png => Buffer.from(png, 'base64'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -571,7 +575,24 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
             .toMatchObject({ layerName: subject.sourceLayerName, sourceTimelineIndex: 0, symbol: '甲/背面' });
           return manifest.sequence.requestId;
         };
-        expect(await adopt(clip.subject)).not.toBe(await adopt(choices.items[1]!.subject));
+        const fullId = await adopt(clip.subject);
+        const fullFrames = rendered.slice(-6);
+        const isolated = await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: { ...clip, subjectOnly: true } });
+        if (isolated.kind !== 'ready' || isolated.prepared.mode !== 'sequence') throw Error('Missing isolated sequence');
+        const singleFrames = rendered.slice(-6);
+        const solo = isolated.prepared.manifest;
+        expect(solo.sequence.requestId).not.toBe(fullId);
+        expect(await jobs.motionForSequence(solo.sessionId, solo.sequence.requestId, () => false))
+          .toMatchObject({ isolated: true, layerName: '向右', sourceAddress: clip.subject.sourceAddress });
+        expect(new Set(singleFrames).size).toBe(6);
+        for (let i = 0; i < singleFrames.length; i++) {
+          const count = (svg: string) => svg.match(/<path\b/gu)?.length ?? 0;
+          expect(count(singleFrames[i]!)).toBeGreaterThan(0);
+          expect(count(fullFrames[i]!)).toBeGreaterThan(count(singleFrames[i]!));
+        }
+        expect(await adopt(clip.subject)).not.toBe(solo.sequence.requestId);
+        expect(rendered.slice(-6)).toEqual(fullFrames);
+        expect(fullId).not.toBe(await adopt(choices.items[1]!.subject));
         await expect(adopt({ ...clip.subject, sourceLayerName: '不存在' })).rejects.toThrow();
         await expect(adopt({ ...clip.subject, sourceAddress: 'scene:0/layer-0-instance-other/0' })).rejects.toThrow();
         await expect(read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
@@ -580,6 +601,9 @@ it.each([30, Number.MIN_VALUE])('measures exact selected FLA occurrence translat
         expect((await read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
           startFrameIndex: 6, endFrameIndex: 8, subject: choices.items[3]!.subject,
         } })).kind).toBe('ready');
+        await expect(read({ ...ref, kind: 'prepare', mode: 'sequence', clip: {
+          startFrameIndex: 6, endFrameIndex: 8, subject: choices.items[3]!.subject, subjectOnly: true,
+        } })).rejects.toThrow(/第 7 帧.*无法单独.*完整画面/);
       } finally { browser.close(); }
       await expect(run(match.nextCommand.name, { ...match.nextCommand.params, motionSelection: { ...match.nextCommand.params.motionSelection,
         digest: '0'.repeat(64) } })).rejects.toThrow();

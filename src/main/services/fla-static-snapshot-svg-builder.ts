@@ -1,6 +1,6 @@
 import type { FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
-import { observeFlaSourceMotionRange } from './fla-source-motion-range';
+import { isolateFlaMotion, observeFlaSourceMotionRange } from './fla-source-motion-range';
 /**
  * FLA V2-R1 SVG Builder.
  *
@@ -2515,6 +2515,7 @@ function mapResolverFailure(result: FlaDisplayListResolverResult): BuildSvgFailu
 function resolveTargetDisplayList(
   source: FlaStaticSnapshotDisplaySource,
   target: FlaRenderTarget,
+  isolatedAddress?: string,
 ): {
   readonly ok: true;
   readonly displayList: FlaResolvedDisplayList;
@@ -2607,6 +2608,12 @@ function resolveTargetDisplayList(
     return { ok: false, code: 'TARGET_UNSUPPORTED', message: 'Unknown target kind: ' + (target.kind as string) };
   }
 
+  if (isolatedAddress) {
+    const frameContext = isolateFlaMotion(root.frameContext, isolatedAddress);
+    if (!frameContext) return { ok: false, code: 'TARGET_UNSUPPORTED',
+      message: 'MOTION_ISOLATION_UNAVAILABLE' };
+    root = { ...root, frameContext };
+  }
   // Selected-frame parsing resets the adapter's mutable source map each time.
   // Keep only base blocks plus Shape/Text blocks referenced by selected contexts.
   const shapeBlocks = new Map(source.shapeBlocks);
@@ -3311,6 +3318,7 @@ export async function buildSvgForRenderTarget(
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   options?: {
     readonly observeDisplayList?: (displayList: FlaResolvedDisplayList) => void;
+    readonly isolatedAddress?: string;
     readonly symbolVisibility?: FlaSymbolVisibility;
     readonly maxPathCommandsPerShape?: number;
     readonly maxPathCommandsPerComposition?: number;
@@ -3328,7 +3336,7 @@ export async function buildSvgForRenderTarget(
   if (!sourceResult.ok) return sourceResult;
   const source = sourceResult.source;
   const resolveStartedAt = startFlaProfile();
-  const resolved = resolveTargetDisplayList(source, target);
+  const resolved = resolveTargetDisplayList(source, target, options?.isolatedAddress);
   if (!resolved.ok) return resolved;
   options?.observeDisplayList?.(resolved.displayList);
   finishFlaProfile('fla.preview.display-list-resolve', resolveStartedAt, details);
