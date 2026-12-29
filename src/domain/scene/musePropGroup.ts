@@ -84,7 +84,8 @@ function current(project: Project, sequenceId: string, member: Pick<MusePropMemb
   if (!span?.occurrence || !layer || layer.source.kind !== 'asset' || layer.locked || span.shot.sharedSceneLink ||
       (span.occurrence.takeId ?? set?.activeId ?? null) !== member.takeId || span.occurrence.exchange?.gap ||
       layer.localProp || layer.pinWarp || layer.doorGrip || layer.contactPasses?.length || layer.maskTargets ||
-      span.shot.layers.some(row => row.parentLayerId === layer.id || row.maskTargets?.includes(layer.id)) ||
+      span.shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+        row.maskTargets?.includes(layer.id)) ||
       span.shot.backgroundLayerId === layer.id || project.shotFinals?.some(row => row.shotId === member.shotId))
     throw Error('原对象已变化、锁定、定稿或带有未处理的关联。');
   const otherUse = project.editorialSequences?.some(seq => seq.occurrences.some(row => row.shotId === member.shotId &&

@@ -158,8 +158,8 @@ it.each([false, true])('assigns speech, performance, possession and knowledge on
   expect(view.dialogues[0]).toMatchObject({ characterId, speakerLayerId: second.id });
 });
 
-function propFixture() {
-  const { project: base, review, sourceId, workId, occurrences, assetId, requests } = museWatchFixture({ grips: true });
+function propFixture(linkedChild = false) {
+  const { project: base, review, sourceId, workId, occurrences, assetId, requests } = museWatchFixture({ grips: true, linkedChild });
   const v2 = crypto.randomUUID(), v3 = crypto.randomUUID();
   const old = base.assets.find(asset => asset.id === assetId)!;
   const project = ProjectSchema.parse({ ...base, assets: [...base.assets,
@@ -179,6 +179,17 @@ function propFixture() {
         { key: 'seen', text: '交接收据', at: { chapter: '第35章', start: 35, end: 35 } }] } } });
   return { project, sourceId, request, v2, v3, assetId };
 }
+
+it('retains both reverse shots when one replacement would disturb a timed child attachment', () => {
+  const { project, request } = propFixture(true);
+  const original = structuredClone(project);
+  expect(() => planMusePropRevision(project, request)).toThrow(/整组.*中场.*关联/u);
+  expect(project).toEqual(original);
+  const narrow = structuredClone(request);
+  narrow.group!.pop();
+  narrow.review.causalReview.affectedOccurrenceIds.pop();
+  expect(planMusePropRevision(project, narrow).project.shots[1]).toEqual(original.shots[1]);
+});
 
 it('keeps a bound reverse-shot pair atomic and the marked grip fixed through an actual unfolding take', async () => {
   const { project, sourceId, request, v2 } = propFixture();

@@ -4,7 +4,7 @@ import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 /** Synthetic repair-shop example. These are fictional author choices only. */
-export function museWatchFixture(options: { acting?: boolean; grips?: boolean; lockedBackdrop?: boolean; handoff?: boolean } = {}) {
+export function museWatchFixture(options: { acting?: boolean; grips?: boolean; lockedBackdrop?: boolean; handoff?: boolean; linkedChild?: boolean } = {}) {
   const base = buildProject();
   const sourceId = crypto.randomUUID(), sequenceId = crypto.randomUUID(), assetId = crypto.randomUUID();
   const workId = crypto.randomUUID();
@@ -17,6 +17,11 @@ export function museWatchFixture(options: { acting?: boolean; grips?: boolean; l
         ...(options.grips && { contactMarks: [{ id: crypto.randomUUID(), kind: 'grip', name: '握点', start: { x: 14, y: 3 } }] }) }) })),
     backgroundLayerId: null }));
   const occurrences = shots.map(shot => ({ id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs }));
+  if (options.linkedChild) {
+    const pair = shots[1]!;
+    pair.layers.push({ ...pair.layers[0]!, id: crypto.randomUUID(), name: '临时挂件', zIndex: 4,
+      parentKeys: [{ timeMs: 250, parentLayerId: pair.layers[1]!.id }, { timeMs: 750, parentLayerId: null }] });
+  }
   const canonical = ProjectSchema.parse({ ...base, assets: [...base.assets,
     { ...base.assets[0], id: assetId, sha256, name: '怀表', usage: 'prop', relativePath: 'assets/watch.png' }],
     shots: shots.map((shot, i) => ({ ...shot, backgroundLayerId: shot.layers[0]!.id, ...(options.acting && i === 1 && {
