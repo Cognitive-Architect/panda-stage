@@ -24,6 +24,7 @@ import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativ
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
 import type { DesktopAutomationAvailabilityContext, DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { executeRecordingCommand } from './desktopEventSound';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
@@ -144,6 +145,8 @@ export function useDesktopAutomation(state: EditorState): void {
             })()
           : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'artwork-return-impact'
           ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, latest.current.previewDraft), window.pandaStage.assets)
+          : !expired && (request.command.name === 'audio.search' || request.command.name === 'audio.event.preview' || request.command.name === 'audio.event.apply')
+          ? executeRecordingCommand(request,request.command,latest.current.previewDraft,canCommit)
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'dialogue.recording-review.decide'

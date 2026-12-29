@@ -1,3 +1,4 @@
+import { recordingPermission } from '../models/eventSound';
 import { validateProjectEdit } from '../editor-project-edit';
 import { planAudioClipTrimWithCueSync, setAudioClipSyncPoint } from './EffectCueService';
 import { type Project } from '../models/project';
@@ -52,6 +53,7 @@ export class AudioClipService {
       throw new Error('Standalone audio requires bgm or sfx role.');
     }
     const asset = this.readyAsset(project, input.assetId);
+    if (recordingPermission(project,asset)==='restricted') throw Error('此版录音已限制在本工程使用。');
     this.integer(input.startMs);
     const offsetMs = input.offsetMs ?? 0;
     this.integer(offsetMs);
@@ -144,6 +146,7 @@ export class AudioClipService {
     const { shot, clip } = this.target(project, input);
     if (clip.assetId === input.assetId) return project;
     const replacement = this.readyAsset(project, input.assetId);
+    if (recordingPermission(project,replacement)==='restricted') throw Error('此版录音已限制在本工程使用。');
     if (clip.offsetMs + audioClipDurationMs(clip) > replacement.durationMs!) {
       throw new Error('Replacement audio does not cover the complete authored source range.');
     }

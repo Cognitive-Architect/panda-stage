@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { RecordingFinder } from './RecordingFinder';
+import { EventSoundEditor } from './EventSoundEditor';
 import { AudioLines, Camera, Film, Images, Layers, Play, Scissors } from 'lucide-react';
 import { ReferenceMediaRangeSchema, type ReferenceMediaRange } from '../../../shared/asset-import-api';
 import type { FlaLibraryOperation, FlaLibraryResult } from '../../../shared/fla-library-api';
@@ -110,6 +112,8 @@ export function AdoptMedia({ libraryToken, selection, audioRange, timedVideo, an
       : animatedImage ? <Button disabled={locked} variant="secondary" onClick={() => void adopt('save')}>存为动画</Button>
       : <Button disabled={locked} variant={timedVideo || wholeSvg ? 'secondary' : undefined} title={timedVideo ? '作为视频参考导入' : undefined}
           onClick={() => void adopt()}>{selection.referenceRange ? '导入选段' : audioRange ? '导入原声' : wholeSvg ? '导入整图' : '导入素材'}</Button>}
+    {adopted?.kind==='audio' && adopted.sha256 && audioRange &&
+      <EventSoundEditor assetId={adopted.id} version={adopted.sha256} range={audioRange} disabled={locked} />}
     {timedVideo && <>
       <IconButton aria-label="取图入镜" title="取选段起点的原图，放入当前镜头" variant="secondary"
         icon={<Camera size={16} />} disabled={locked} onClick={() => void adopt('still')} />
@@ -212,7 +216,7 @@ export function MotionPreview({ item, preview, range, invoke, locked, positionMs
   </>;
 }
 
-function Clip({ item, invoke, onSource, audioCandidates, onAudioMatch, ...scope }: MediaControls & { item: Item; onSource(file: string): void; audioCandidates: Item[]; onAudioMatch(item: Item): void }) {
+function Clip({ item, invoke, onSource, audioCandidates, onAudioMatch, audioSearch, ...scope }: MediaControls & { audioSearch:string; item: Item; onSource(file: string): void; audioCandidates: Item[]; onAudioMatch(item: Item): void }) {
   const { relativePath, sourceVersion, kind } = item;
   const [preview, setPreview] = useState<Sample>();
   const [error, setError] = useState('');
@@ -302,6 +306,8 @@ function Clip({ item, invoke, onSource, audioCandidates, onAudioMatch, ...scope 
     {kind === 'audio' && previewKey === requestedKey && !changed && preview?.audioSourceVersion && preview.previewRange && <div>
       <Button variant="secondary" disabled={scope.locked || similarBusy || !similarCandidates.length} onClick={() => void findSimilar()}>
         查本页相似声音</Button>
+      {preview.audioBase64 && <RecordingFinder library={{ invoke, locked:scope.locked, search:audioSearch, open:onAudioMatch,
+        reference:{version:preview.audioSourceVersion,range:preview.previewRange,relativePath} }} />}
       {similarBusy && <small role="status">正在比较本地声音</small>}
       {similarError && <small role="alert">{similarError}</small>}
       {similar?.key === requestedKey && <>
@@ -442,6 +448,7 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
       const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
       buttons[buttons.indexOf(event.target as HTMLButtonElement) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
     }}>
+      {query.filter === 'audio' && <RecordingFinder library={{ invoke, locked:scope.locked, search:query.search, open:setChosen }}/>}
       {query.filter === 'audio' && <form onSubmit={event => { event.preventDefault(); void findPurpose(); }}>
         <input aria-label="声音用途" placeholder="本页用途或名称" value={purpose} maxLength={260} disabled={scope.locked || purposeBusy}
           onChange={event => { setPurpose(event.target.value); setPurposeResults(undefined); }} />
@@ -472,7 +479,7 @@ export function ArsenalMedia({ query, invoke, docked, chosen, setChosen, onSourc
       {chosen.kind === 'sequence' && <small>仅取回首帧；其他未到件帧需在图片库单独选择。</small>}
       {issue && <span role="alert">{issue}</span>}
     </section> : chosen?.kind === 'sequence' ? <ArsenalSequence key={chosen.relativePath + chosen.sourceVersion} item={chosen} invoke={invoke} {...scope} />
-      : chosen ? <Clip key={JSON.stringify([chosen.relativePath, chosen.sourceVersion, chosen.audioMatch])} item={chosen} onSource={onSource} invoke={invoke} audioCandidates={items} onAudioMatch={setChosen} {...scope} />
+      : chosen ? <Clip key={JSON.stringify([chosen.relativePath, chosen.sourceVersion, chosen.audioMatch])} item={chosen} onSource={onSource} invoke={invoke} audioSearch={query.search} audioCandidates={items} onAudioMatch={setChosen} {...scope} />
       : !docked && <div className="fla-symbol-image">{layered ? <Layers size={36} /> : numbered ? <Images size={36} /> : <Film size={36} />}</div>}
   </div>;
 }

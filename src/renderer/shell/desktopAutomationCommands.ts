@@ -535,6 +535,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       command.name === 'fla.raster.import' || command.name === 'fla.sound.import' || command.name === 'fla.snapshot.import' || command.name === 'fla.sequence.import' || command.name === 'fla.video.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.parts.import.status') {
     return fail('UNAVAILABLE', 'Asset import requires the guarded desktop dispatch.');
   }
+  if (command.name === 'audio.search' || command.name === 'audio.event.preview' || command.name === 'audio.event.apply')
+    return fail('UNAVAILABLE', '请通过本机工作台核对原录音。');
   if (command.name === 'audio.onset') return fail('UNAVAILABLE', '起音分析需要读取本地录音。');
   if (command.name === 'dialogue.voice.splice.analyze' || command.name === 'dialogue.voice.splice.preview') return fail('UNAVAILABLE', '口型分析需要本地录音读取。');
   if (command.name === 'graphic.palette.plan' || command.name === 'graphic.palette.apply')

@@ -179,7 +179,7 @@ export function recordPartSourceEvidence(
   project: Project, assetId: string, expectedVersion: string, input: PartSourceEvidenceInput,
   recordedAt = new Date().toISOString(),
 ): Project {
-  const asset = project.assets.find(item => item.kind === 'image' && item.id === assetId);
+  const asset = project.assets.find(item => (item.kind === 'image' || item.kind === 'audio') && item.id === assetId);
   if (!asset || asset.sha256 !== expectedVersion) throw new Error('原件版本已经变化，重新核对以后再记录。');
   const declaration = PartSourceEvidenceInputSchema.parse(input);
   const notes = project.partSourceEvidence ?? [];

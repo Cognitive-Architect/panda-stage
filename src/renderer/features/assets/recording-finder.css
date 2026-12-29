@@ -1,0 +1,38 @@
+.recording-finder, .recording-editor {
+  min-width: 0;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.recording-finder[open], .recording-editor { display: grid; gap: 6px; }
+.recording-finder summary { cursor: pointer; padding: 3px 0; }
+.recording-finder > div, .recording-editor > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.recording-finder small { display: block; overflow-wrap: anywhere; }
+.recording-finder :is(input, select), .recording-editor :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  color: inherit;
+  background: var(--ui-color-surface-work);
+  border: 1px solid var(--ui-color-border-default, GrayText);
+  border-radius: 4px;
+  min-height: 26px;
+}
+.recording-finder input[type="number"], .recording-editor input[type="number"] { width: 78px; }
+.recording-editor .recording-wave {
+  position: relative;
+  display: block;
+  cursor: crosshair;
+  overflow: hidden;
+  width: 100%;
+  border: none;
+  padding: 0;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  color: inherit;
+}
+.recording-wave svg { display: block; width: 100%; height: 60px; stroke: currentColor; }
+.recording-wave i { position: absolute; top: 0; bottom: 0; width: 2px; background: #db8356; }
