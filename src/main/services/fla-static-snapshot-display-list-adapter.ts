@@ -3445,12 +3445,13 @@ function buildGraphicFrameContext(
           outgoingMotionSpan.duration,
         )) {
         motionSpanMetadata = true;
-        if (!frameFilter) {
-          const authored = classicMotionFrameFilter(frame, 'start');
-          if (authored.ok && authored.filter?.kind === 'glow') frameFilter = authored.filter;
-        }
         const rawSync = outgoingMotionSpan.sourceFrame.attributes.motionTweenSync;
         motionSync = rawSync === undefined ? undefined : rawSync === 'true';
+      }
+      const heldDrawing = !isMask && selection.span.tweenType === 'none';
+      if (!frameFilter && (heldDrawing || motionSpanMetadata) && frame.xml.includes('<frameFilters')) {
+        const authored = classicMotionFrameFilter(frame, 'start');
+        if (authored.ok && authored.filter?.kind === 'glow') frameFilter = authored.filter;
       }
       if (!motionSpanMetadata) {
         const incomingMotionSpan = indexedLayer?.spans.find((span) =>

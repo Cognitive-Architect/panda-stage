@@ -954,8 +954,11 @@ it('records the exact first and last direct source frames skipped by a failing m
 });
 
 describe('B37 closed masked frame-effect layer', () => {
-  it.each(['none', 'all', 'last'])('retains only a closed animated clipped layer effect (backdrop blend: %s)', async (blend) => {
+  it.each([
+    ['none', 'motion'], ['all', 'motion'], ['last', 'motion'], ['none', 'hold'],
+  ])('retains only a closed clipped layer effect (backdrop blend: %s, span: %s)', async (blend, span) => {
     const backdropBlend = blend !== 'none';
+    const held = span === 'hold';
     const core = '<DOMSymbolItem name="Effect" symbolType="graphic"><timeline><DOMTimeline name="Effect"><layers>' +
       '<DOMLayer name="Core"><frames><DOMFrame index="0"><elements>' +
       makeRectShapeXml('#00ff00', 0, 0, 60, 60) +
@@ -963,7 +966,8 @@ describe('B37 closed masked frame-effect layer', () => {
     const offset = blend === 'last' ? 2 : 0;
     const duration = offset + 3;
     const frame = (index: number, tx: number, radius: number, start: boolean) =>
-      '<DOMFrame index="' + (index + offset) + '"' + (start ? ' duration="2" tweenType="motion" keyMode="22017"' : ' keyMode="9728"') +
+      '<DOMFrame index="' + (index + offset) + '"' + (start ? ' duration="2"' : '') +
+      (start && !held ? ' tweenType="motion" keyMode="22017"' : ' keyMode="9728"') +
       '><elements><DOMSymbolInstance libraryItemName="Effect" symbolType="graphic"' + (backdropBlend ? ' blendMode="multiply"' : '') + '>' +
       '<matrix><Matrix tx="' + tx + '" ty="10"/></matrix></DOMSymbolInstance></elements>' +
       '<frameFilters><GlowFilter blurX="' + radius + '" blurY="10" color="#ffaa00"/></frameFilters></DOMFrame>';
@@ -1016,7 +1020,8 @@ describe('B37 closed masked frame-effect layer', () => {
         const svg = await fs.readFile(path.join(ctx.projectRoot, asset.relativePath), 'utf8');
         expect(svg).toContain('<clipPath ');
         expect(svg).toContain('clip-path="url(#');
-        expect(svg).toContain('stdDeviation="' + ((10 + ordinal * 5) / 2) + ' 5"');
+        const blurX = held && ordinal === 1 ? 10 : 10 + ordinal * 5;
+        expect(svg).toContain('stdDeviation="' + (blurX / 2) + ' 5"');
         expect(svg).not.toContain('#ff0000');
         expect(effect.reason).toContain('逐帧局部画面');
         const sourceFrame = def.frames[ordinal]!;
@@ -1042,12 +1047,15 @@ describe('B37 closed masked frame-effect layer', () => {
           // known interior and clipped-edge pixels, not a claim of complete parity.
           expect(localPixel.every((value, i) => Math.abs(value - fullPixel[i]!) <= 16)).toBe(true);
           if (x === 75) expect(localPixel[1]).toBeGreaterThan(220);
-          if (x === 95) expect(localPixel[0]).toBeGreaterThan(100); // glow, not the unmasked green core
+          if (x === 95) {
+            expect(localPixel[0]).toBeGreaterThan(100); // glow, not the unmasked green core
+            expect(localPixel[3]).toBeGreaterThan(0);
+          }
         }
         effectIds.push(effect.fallbackAssetId);
         neighborIds.push(neighbor.fallbackAssetId);
       }
-      expect(new Set(effectIds).size).toBe(3);
+      expect(new Set(effectIds).size).toBe(held ? 2 : 3);
       expect(new Set(neighborIds).size).toBe(1);
       const loop = evaluateFlaGraphicFrame('loop', 0, undefined, 3, 3);
       expect(loop).toMatchObject({ ok: true, frameIndex: 0 });
