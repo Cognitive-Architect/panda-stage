@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 import React, { act } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain';
 import { StageRenderer } from '../../src/renderer/stage/StageRenderer';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 const globalScope = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
 globalScope.IS_REACT_ACT_ENVIRONMENT = true;
@@ -187,6 +188,36 @@ describe('Phase D3: StageRenderer DirectStagePainter opt-in seam', () => {
         preferDirectCanvas: true,
       })));
       expect(colors).toContain(backgroundColor);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('presents an already decoded face on its target frame before the next paint', async () => {
+    installImmediateImageAndCanvasMocks();
+    const project = buildProject();
+    project.assets = project.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) }));
+    const shot = project.shots[0]!;
+    shot.timelineEvents = [{ type: 'expression', id: crypto.randomUUID(), layerId: IDS.layerChar,
+      expressionId: IDS.expressionAngry, startMs: 250, endMs: 250 }];
+    const assetUrls = Object.fromEntries(project.assets.map(asset => [asset.id, 'blob:mock/' + asset.id]));
+    const frame = (time: number) => React.createElement(StageRenderer, {
+      project, assetUrls, evaluatedShot: evaluateShotAtTime(shot, time, project),
+      caption: time === 250 ? '开口' : null, preferDirectCanvas: true, prewarmAssetIds: [IDS.assetChar2],
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(frame(0)));
+      const stage = container.querySelector<HTMLElement>('[data-testid="stage-renderer"]')!;
+      expect(stage.dataset.stageReady).toBe('true');
+      await act(async () => {
+        flushSync(() => root.render(frame(250)));
+        expect(stage.dataset.stageTime).toBe('250');
+        expect(stage.dataset.captionText).toBe('开口');
+        expect(stage.dataset.layerVisualStateJson).toContain(IDS.assetChar2);
+      });
     } finally {
       await act(async () => root.unmount());
     }
