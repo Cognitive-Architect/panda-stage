@@ -96,7 +96,7 @@ export function TrialRegionInspector({ project, shot, frame, camera, root, seek,
       <summary>圈选检查遮挡</summary>
       <div className="genesis-trial-controls">
         <select aria-label="圈选部位" value={area} onChange={e => { reset(); setArea(e.currentTarget.value); }}>
-          {['眼睛','脸','手','道具'].map(text => <option key={text}>{text}</option>)}
+          {['眼睛','脸','手','道具','门槛','出入口','地标'].map(text => <option key={text}>{text}</option>)}
         </select>
         <select aria-label="被挡对象" value={subject} onChange={e => { reset(); setSubject(e.currentTarget.value); }}>
           <option value="">画面区域</option>

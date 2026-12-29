@@ -403,6 +403,7 @@ function buildFormalStageRenderModel(
       const isBackground =
         evaluatedShot.backgroundLayerId === layer.id &&
         part.slot === 'single' &&
+        !visual.adjustedEffects?.length &&
         visual.kind === 'ordinary-image';
       const partRender = isBackground
         ? render

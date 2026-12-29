@@ -9,6 +9,7 @@ import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import { ShotAudition } from './ShotAudition';
 import { MotionJoinControl } from './MotionJoinControl';
+import { EnvironmentTakeControl } from './EnvironmentTakeControl';
 import { actionJoinTracks } from '../../../domain/services/LayeredActionJoin';
 
 interface Props {
@@ -26,6 +27,7 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
   const [error, setError] = useState<string | null>(null);
   const [choice, setChoice] = useState<AuditionChoice>();
   const [joining, setJoining] = useState<{ frame?: number }>();
+  const [environment, setEnvironment] = useState<boolean | string>(false);
   const adjustable = shot.layers.some(layer => layer.shotMotion?.tracks.some(track =>
     track.property.startsWith('transform.') && track.keys.length > 1)) || actionJoinTracks(project, shot).length > 0;
   const input = useRef<HTMLInputElement>(null);
@@ -59,14 +61,15 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
   }
   return createPortal(
     <div className="shot-template-dialog-backdrop">
-      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={!!choice || !!joining}
+      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={!!choice || !!joining || !!environment}
         aria-labelledby="shot-takes-title" data-testid="shot-takes"
         onKeyDown={event => {
           trapDialogTabKey(event.currentTarget, event);
           if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
           if (event.target instanceof Element && event.target.closest('dialog:modal')) return;
           event.stopPropagation();
-          if (removing) setRemoving(undefined);
+          if (environment) setEnvironment(false);
+          else if (removing) setRemoving(undefined);
           else if (rename) edit();
           else if (joining) setJoining(undefined);
           else if (choice) setChoice(undefined);
@@ -76,6 +79,11 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
           <h3 id="shot-takes-title" className="shot-template-list-name">镜头方案 · {shot.name}</h3>
           <IconButton aria-label="关闭镜头方案" icon={<X size={16} />} onClick={onClose} variant="secondary" />
         </header>
+        {projectRoot && !joining && <Button variant="secondary" onClick={() => setEnvironment(!environment)}>
+          {environment ? '返回方案' : '布景切版'}
+        </Button>}
+        {environment && projectRoot ? <EnvironmentTakeControl project={project} shot={shot} root={projectRoot} close={onClose}
+          heldTakeId={typeof environment === 'string' ? environment : undefined} /> : <>
         {projectRoot && adjustable && <Button variant="secondary" onClick={() => setJoining(joining ? undefined : {})}>
           {joining ? '返回方案' : '修接缝'}
         </Button>}
@@ -100,7 +108,12 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
             {takes.map(take => (
               <li key={take.id} className="shot-template-list-item" data-selected={take.active}>
                 <button className="shot-template-list-select" type="button" aria-pressed={take.active}
-                  onClick={() => take.active ? onClose() : commit({ kind: 'switch', takeId: take.id })}>
+                  onClick={() => {
+                    const draft = project.shotTakes?.find(row => row.shotId === shot.id)?.takes.find(row => row.id === take.id)?.environment;
+                    if (projectRoot && draft?.held?.length && !draft.applied.length) setEnvironment(take.id);
+                    else if (take.active) onClose();
+                    else commit({ kind: 'switch', takeId: take.id });
+                  }}>
                   {take.active ? <Check size={16} aria-hidden /> : <span />}
                   <span className="shot-template-list-name">{take.name}</span>
                 </button>
@@ -128,6 +141,7 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
           <Button type="submit" disabled={!name.trim()}>{rename ? '重命名' : '新建方案'}</Button>
         </form>
         {error && <p role="alert" className="shot-template-dialog-error">{error}</p>}
+        </>}
       </div>
     </div>, document.body,
   );

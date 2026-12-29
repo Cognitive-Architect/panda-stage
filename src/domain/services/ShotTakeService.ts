@@ -68,11 +68,13 @@ export function editShotTake(project: Project, shotId: string, input: ShotTakeAc
         if (asset?.kind !== 'audio' || asset.sha256 !== sound.version) throw Error('混搭原声已变化，请重新试演。');
         if (recordingPermission(project,asset) === 'restricted') throw Error('录音已限制工程使用，请换一份。');
       }
-      for (const image of target.mix?.images ?? []) {
+      for (const image of [...(target.mix?.images ?? []), ...(target.environment?.images ?? [])]) {
         const asset = project.assets.find(a => a.id === image.id && a.kind === 'image');
-        if (!asset || asset.sha256 !== image.version) throw Error('混搭来源已变化，请重新试演。');
+        if (!asset || asset.sha256 !== image.version) throw Error(target.environment ? '布景来源已变化，请重新试演。' : '混搭来源已变化，请重新试演。');
         if (readImageSourceEvidence(project, image.id, 'project-use').status === 'restricted')
           throw Error('“' + asset.name + '”已限制工程使用，请换源。');
+        if ('graded' in image && image.graded && readImageSourceEvidence(project, image.id, 'adaptation').status === 'restricted')
+          throw Error('“' + asset.name + '”已限制改编，请换源。');
       }
       if (shot.sharedSceneLink) throw new Error('请先将共享场景转为独立镜头。');
       try {

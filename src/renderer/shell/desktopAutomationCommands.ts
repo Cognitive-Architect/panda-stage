@@ -114,6 +114,7 @@ import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopA
 import { findBorrowableMotions } from '../../domain/services/CharacterMotionSources';
 import { planMotionJoin } from '../../domain/services/MotionJoinService';
 import { planShotMix, adoptShotMix } from '../../domain/services/ShotMixService';
+import { planEnvironment, saveEnvironment } from '../../domain/services/EnvironmentTakeService';
 import { confirmMotionJoin, rejectedMotionJoin, reviewMotionJoin } from './motionJoinReview';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
@@ -1062,6 +1063,17 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'subtitle.style.edit') {
       editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
       return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'shot.environment.plan') {
+      const { project, ...plan } = planEnvironment(current.project, command.shotId, command.input);
+      const previewed = !!command.previewInEditor && !!plan.applied.length && previewDraft(project, command.shotId, 'shot');
+      return { ok: true, data: { revision: current.revision, ...plan, previewed } };
+    }
+    if (command.name === 'shot.environment.apply') {
+      const project = saveEnvironment(current.project, command.shotId, command.input, command.signature, command.takeName, command.activate);
+      editorProjectStore.updateProject(project, '布景切版');
+      return outcome(current.revision, { command: command.name, signature: command.signature, activated: command.activate,
+        takeId: project.shotTakes?.find(set => set.shotId === command.shotId)?.takes.at(-1)?.id });
     }
     if (command.name === 'shot.mix.plan') {
       const { project, ...plan } = planShotMix(current.project, command.shotId, command.input);
