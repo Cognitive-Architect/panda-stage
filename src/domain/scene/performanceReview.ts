@@ -1,4 +1,5 @@
 import type { Project, Shot } from '../models';
+import { summarizeFootSupportTimeline } from '../services/FootContactAlignment';
 import { resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import { sampleGripPoint, type GripSlipCheckInput, type Point2D } from '../services/GripSlipCheckService';
 import { lastValidFrameTime, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
@@ -71,6 +72,30 @@ export type ContactCheck = {
 };
 type Point = Point2D | undefined;
 const distance = (a: Point, b: Point) => a && b ? Math.hypot(a.x - b.x, a.y - b.y) : undefined;
+
+/** Keep planted support across frames, but do not invent a displacement
+ * between sparse gait annotations or different source clips. */
+export function trialFootTimeline(shot: Shot, fps: number) {
+  const marks = (shot.timelineMarkers ?? []).flatMap(m => m.footContact ?
+    [{ frame: frameIndexForTimeMs(m.timeMs, fps), foot: m.footContact }] : []);
+  return [...new Set(marks.map(m => m.foot.layerId))].map(layerId => {
+    const timeline = summarizeFootSupportTimeline(shot, layerId, fps);
+    const byLayer = marks.filter(m => m.foot.layerId === layerId);
+    return { layerId, at(frame: number) {
+      const feet = byLayer.filter(m => m.frame === frame).map(({ foot }) => {
+        const previous = byLayer.find(m => m.frame === frame - 1 && m.foot.side === foot.side &&
+          m.foot.source.version === foot.source.version && m.foot.source.fps === foot.source.fps &&
+          m.foot.source.frame + 1 === foot.source.frame)?.foot;
+        const speed = (key: 'heel' | 'forefoot') => {
+          const displacement = distance(previous?.[key], foot[key]);
+          return displacement === undefined ? undefined : displacement * fps;
+        };
+        return { ...foot, heelSpeed: speed('heel'), forefootSpeed: speed('forefoot') };
+      });
+      return { ...timeline.describeAtFrame(frame), feet };
+    } };
+  });
+}
 
 /** Explicit hold interval only. No silhouette, filename or static overlap
  * can establish a grip. Reuse the same bone/mark projection as grip-slip. */

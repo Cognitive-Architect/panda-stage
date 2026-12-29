@@ -49,11 +49,18 @@ export type TrialLane = {
 };
 export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLane; root: string }) {
   const fps = a.project.fps;
-  const last = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
+  const end = lastTrialFrame(Math.max(a.shot.durationMs, b.shot.durationMs), fps);
   const [frame, setFrame] = useState(0);
   const [playingFrom, setPlayingFrom] = useState<number>();
   const [actualCamera, setActualCamera] = useState(false);
   const [acrossCut, setAcrossCut] = useState(false);
+  const hasNext = Boolean(a.next || b.next);
+  const last = acrossCut ? lastTrialFrame(Math.max(a.next?.durationMs ?? 0, b.next?.durationMs ?? 0), fps) : end;
+  const changeSide = () => {
+    setPlayingFrom(undefined);
+    setFrame(acrossCut ? end : 0);
+    setAcrossCut(!acrossCut);
+  };
   const dialog = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
   function resize(wide: boolean) {
@@ -64,12 +71,14 @@ export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLan
     else node.show();
     setExpanded(wide);
   }
-  const cues = useMemo(() => [a, b].flatMap(({ shot, performances }, i) =>
-    performanceCheckpoints(shot, fps, performances).map(row => ({ ...row, side: i ? 'B' : 'A',
-      names: row.layers.map(id => shot.layers.find(s => s.id === id)?.name).filter(Boolean) })))
-    .sort((l, r) => l.frame - r.frame), [a, b, fps]);
+  const cues = useMemo(() => [a, b].flatMap((lane, i) => {
+    const shot = acrossCut ? lane.next : lane.shot;
+    return shot ? performanceCheckpoints(shot, fps, acrossCut ? [] : lane.performances).map(row => ({
+      ...row, side: i ? 'B' : 'A', names: row.layers.map(id => shot.layers.find(s => s.id === id)?.name).filter(Boolean),
+    })) : [];
+  }).sort((l, r) => l.frame - r.frame), [a, b, fps, acrossCut]);
   const issue = cues.find(c => c.issues.length);
-  const seek = (f: number) => { setPlayingFrom(undefined); setAcrossCut(false); setFrame(Math.min(last, Math.max(0, f))); };
+  const seek = (f: number) => { setPlayingFrom(undefined); setFrame(Math.min(last, Math.max(0, f))); };
   useEffect(() => {
     if (playingFrom === undefined) return;
     let token: number;
@@ -91,17 +100,17 @@ export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLan
       <IconButton aria-label={expanded ? '收起对照' : '放大对照'} title={expanded ? '收起对照' : '放大对照'}
         icon={expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />} variant="secondary" onClick={() => resize(!expanded)} />
       <IconButton aria-label="对照上一帧" title="上一帧" icon={<ChevronLeft size={16} />} variant="secondary"
-        disabled={!frame && !acrossCut} onClick={() => seek(acrossCut ? last : frame - 1)} />
+        disabled={!frame && !acrossCut} onClick={() => frame ? seek(frame - 1) : changeSide()} />
       <IconButton aria-label={playing ? '暂停对照' : '同步试播'} title={playing ? '暂停' : '同步试播'}
         icon={playing ? <Pause size={16} /> : <Play size={16} />} variant="secondary" onClick={() => {
-          const start = frame === last || acrossCut ? 0 : frame;
+          const start = frame === last ? 0 : frame;
           seek(start);
           if (!playing) setPlayingFrom(start);
         }} />
       <IconButton aria-label="对照下一帧" title="下一帧" icon={<ChevronRight size={16} />} variant="secondary"
-        disabled={frame >= last || acrossCut} onClick={() => seek(frame + 1)} />
+        disabled={frame >= last && (acrossCut || !hasNext)} onClick={() => frame < last ? seek(frame + 1) : changeSide()} />
       <input aria-label="双方案播放帧" type="range" min={0} max={last} value={frame} onChange={e => seek(e.currentTarget.valueAsNumber)} />
-      <output>{acrossCut ? '下镜' : frame + 1 + ' / ' + (last + 1)}</output>
+      <output>{acrossCut && '下镜 · '}{frame + 1 + ' / ' + (last + 1)}</output>
       <IconButton aria-label="按原运镜" aria-pressed={actualCamera} title="按原运镜" icon={<Video size={16} />}
         variant={actualCamera ? 'primary' : 'secondary'} onClick={() => setActualCamera(!actualCamera)} />
       <select aria-label="跳到表演节点" value="" onChange={e => seek(Number(e.currentTarget.value))}>
@@ -109,21 +118,22 @@ export function GenesisTrialPlayback({ a, b, root }: { a: TrialLane; b: TrialLan
         {cues.map(row => <option key={row.side + row.frame} value={row.frame}>{row.side} · {row.frame + 1} · {row.labels.join(' / ')} {row.names.join('、')}</option>)}
       </select>
       {issue && <Button variant="secondary" title={issue.issues.join('、')} onClick={() => seek(issue.frame)}>首个问题 · {issue.frame + 1}</Button>}
-      {(a.next || b.next) && <Button variant="secondary" onClick={() => {
-        setPlayingFrom(undefined); setFrame(last); setAcrossCut(!acrossCut);
-      }}>{acrossCut ? '切前' : '下镜首帧'}</Button>}
+      {hasNext && <Button variant="secondary" onClick={changeSide}>{acrossCut ? '切前' : '下镜首帧'}</Button>}
     </div>
     <div className="genesis-plan-trial-grid" aria-label="固定机位开场试摆">
       {[a,b].map((lane, index) => {
         const label = index ? '试摆 B' : '试摆 A';
-        const shot = acrossCut ? lane.next : timeMs < lane.shot.durationMs ? lane.shot : undefined;
+        const source = acrossCut ? lane.next : lane.shot;
+        const shot = source && timeMs < source.durationMs ? source : undefined;
         const current = cues.find(c => c.side === (index ? 'B' : 'A') && c.frame === frame);
         return <section key={label} aria-label={label}>
           <strong>{label}</strong>
-          {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={acrossCut ? 0 : timeMs} actualCamera={actualCamera} frame={acrossCut ? 0 : frame} seek={acrossCut ? () => {} : seek} /> :
-            <p>{acrossCut ? '无下镜' : '本段已结束'}</p>}
-          {!acrossCut && current && <div>{current.labels.join(' · ')} {current.names.join('、')} {current.issues.join('、')}</div>}
-          <div hidden={acrossCut || !shot}><TrialContactInspector key={lane.shot.id} project={lane.project} shot={lane.shot} frame={frame} label={label} seek={seek} /></div>
+          {shot ? <GenesisTrialFrame key={shot.id} {...lane} shot={shot} root={root} timeMs={timeMs} actualCamera={actualCamera} frame={frame} seek={seek} /> :
+            <p>{source ? '本段已结束' : '无下镜'}</p>}
+          {current && <div>{current.labels.join(' · ')} {current.names.join('、')} {current.issues.join('、')}</div>}
+          {[lane.shot, lane.next].map(part => part && <div key={part.id} hidden={shot !== part}>
+            <TrialContactInspector project={lane.project} shot={part} frame={frame} label={label} seek={seek} />
+          </div>)}
         </section>;
       })}
     </div>

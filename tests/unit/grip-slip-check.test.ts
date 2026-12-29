@@ -15,7 +15,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
-import { contactRun, performanceCheckpoints } from '../../src/domain/scene/performanceReview';
+import { contactRun, performanceCheckpoints, trialFootTimeline } from '../../src/domain/scene/performanceReview';
 
 function buildHeldBagFixture() {
   const base = buildProject();
@@ -125,6 +125,21 @@ it('requires joint movement and seen frames for an inferred grip, and keeps corr
   expect(contactRun(project, shot, input)[0]?.reason).toBe('attachment');
   bag.parentLayerId = IDS.layerChar;
   expect(contactRun(project, shot, input)[0]?.reason).toBe('wrong-owner');
+});
+
+it('measures foot speed only on consecutive samples and carries support until a lift', () => {
+  const { project, handLayerId } = buildHeldBagFixture();
+  const shot = project.shots[0]!;
+  shot.timelineMarkers = [0, 1, 4].map(frame => ({
+    timeMs: frameTimeMs(frame, 24), name: '左脚', id: randomUUID(),
+    footContact: { layerId: handLayerId, side: 'left', occurrence: 1, phase: frame === 4 ? 'lift-off' : 'support',
+      origin: 'manual', source: { version: '步子', frame, fps: 24 }, heel: { x: 5 * frame, y: 300 } },
+  }));
+  const [left] = trialFootTimeline(shot, 24);
+  expect(left!.at(1)).toMatchObject({ support: 'left', feet: [{ heelSpeed: 120 }] });
+  expect(left!.at(3)).toMatchObject({ support: 'left', feet: [] });
+  expect(left!.at(4).support).toBe('airborne');
+  expect(left!.at(4).feet[0]?.heelSpeed).toBeUndefined();
 });
 
 describe('grip slip inspection (#2140)', () => {

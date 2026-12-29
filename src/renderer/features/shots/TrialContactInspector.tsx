@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { animatedContactPoints } from '../../../domain/services/AnimatedContactComparisonService';
-import { contactRun, type ContactCheck } from '../../../domain/scene/performanceReview';
-import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
+import { formatFootSupportLabel } from '../../../domain/services/FootContactAlignment';
+import { contactRun, trialFootTimeline, type ContactCheck } from '../../../domain/scene/performanceReview';
+import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { Button } from '../../ui';
 
 interface Props { project: Project; shot: Shot; frame: number; label: string; seek(frame: number): void }
@@ -110,12 +111,17 @@ export function TrialContactInspector(props: Props) {
   const [notes, setNotes] = useState<Record<number, string[]>>({});
   const flags = notes[frame] ?? [];
   const pending = Object.entries(notes).find(([, row]) => row.includes('待修') || row.includes('缺段'));
-  const feet = (shot.timelineMarkers ?? []).flatMap(mark => mark.footContact && frameIndexForTimeMs(mark.timeMs, project.fps) === frame
-    ? [mark.footContact] : []);
+  const timelines = useMemo(() => trialFootTimeline(shot, project.fps), [shot, project.fps]);
   return <>
-    {feet.map((foot, i) => <output key={i}>{shot.layers.find(layer => layer.id === foot.layerId)?.name}
-      {foot.side === 'left' ? '左脚' : '右脚'} · {foot.intentionalAirborne ? '有意离地' : phases[foot.phase]}
-      {' · 跟 ' + coordinate(foot.heel) + ' · 掌 ' + coordinate(foot.forefoot)}</output>)}
+    {timelines.map(line => {
+      const status = line.at(frame);
+      return <div key={line.layerId}>{shot.layers.find(layer => layer.id === line.layerId)?.name} · {formatFootSupportLabel(status)}
+        {status.feet.map((foot, i) => <div key={i}>
+          {foot.side === 'left' ? '左脚' : '右脚'} · {phases[foot.phase]}
+          {' · 跟 ' + coordinate(foot.heel) + velocity(foot.heelSpeed) + ' · 掌 ' + coordinate(foot.forefoot) + velocity(foot.forefootSpeed)}
+        </div>)}
+      </div>;
+    })}
     <details onToggle={e => { if (e.currentTarget.open && at === undefined) setAt(frame); }}>
       <summary>核对握持</summary>
       {at !== undefined && <ContactFields {...props} at={at}/>}
