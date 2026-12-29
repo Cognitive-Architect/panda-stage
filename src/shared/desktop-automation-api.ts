@@ -1577,6 +1577,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('dialogue.schedule.plan'), ...DialogueScheduleShape }),
   z.strictObject({ name: z.literal('subtitle.style.edit'), ...Scene, expectedRevision: TimeMsSchema,
     styleId: z.uuid(), patch: SubtitleStyleOverrideSchema }),
+  z.strictObject({ name: z.literal('motion.mapping.sources'), ...GuardedScene, layerId: z.uuid(),
+    query: z.string().trim().max(160).optional(), offset: z.int().min(0).optional() }),
   z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),
   z.strictObject({ name: z.literal('motion.template.plan'), ...MotionTemplateShape }),
   z.strictObject({ name: z.literal('motion.template.apply'), ...MotionTemplateShape }),

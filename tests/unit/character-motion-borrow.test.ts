@@ -4,6 +4,7 @@ import { ProjectSchema, evaluateShotAtTime, planMappedCharacterMotion, suggestCh
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automation-api';
 import { prepareMotionMapping } from '../../src/renderer/shell/desktopAutomationPartMotion';
+import { findBorrowableMotions } from '../../src/domain/services/CharacterMotionSources';
 
 function scene() {
   const f = buildBoneFixture(3);
@@ -67,4 +68,20 @@ it('protects just the overlapping right-wrist rotation and permits a deliberate 
   expect(s.read(adopted.project, 500, s.right)).toBe(30);
   expect(s.read(adopted.project, 500, s.left)).toBe(-20);
   expect(adopted.project.shots[0]!.timelineEvents).toContainEqual(s.handFix);
+});
+
+it('ranks complete, related, compatible and partial actions by actual mapping rather than matching actor names', () => {
+  const s = scene();
+  const origin = { sourceProjectId: crypto.randomUUID(), sourceDefinitionId: crypto.randomUUID() };
+  const target = { ...s.actor, importProvenance: origin };
+  const make = (related: boolean, missing: boolean) => ({
+    ...s.actor, id: crypto.randomUUID(), importProvenance: related ? origin : undefined,
+    parts: s.actor.parts.map(p => missing && p.partId === s.left ? { ...p, displayName: '别的部件' } : p),
+    actions: [{ ...s.donor, id: crypto.randomUUID() }],
+  });
+  const project = { ...s.project, characters: [make(false, true), make(false, false), make(true, false), target] };
+  const { sources, fallback } = findBorrowableMotions(project, target, '伸手');
+  expect(sources.map(item => item.group)).toEqual(['本演员', '同源造型', '兼容演员', '局部借用']);
+  expect(fallback).toBeUndefined();
+  expect(findBorrowableMotions(project, target, '吹口哨').fallback).toMatch(/补帧/);
 });

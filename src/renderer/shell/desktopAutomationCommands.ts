@@ -110,6 +110,7 @@ import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomatio
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
+import { findBorrowableMotions } from '../../domain/services/CharacterMotionSources';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
 import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
@@ -1045,6 +1046,20 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'subtitle.style.edit') {
       editorProjectStore.editProject(project => new SubtitleStyleService().update(project, command.styleId, command.patch), '修改字幕样式');
       return outcome(current.revision, { command: command.name, styleId: command.styleId });
+    }
+    if (command.name === 'motion.mapping.sources') {
+      const layer = current.project.shots.find(s => s.id === command.shotId)?.layers.find(l => l.id === command.layerId);
+      const id = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+      const target = current.project.characters.find(c => c.id === id);
+      if (target?.mode !== 'adaptive-parts') return fail('COMMAND_FAILED', '请选择分件角色。');
+      const { sources, references, fallback } = findBorrowableMotions(current.project, target, command.query);
+      const offset = command.offset ?? 0;
+      const rows = sources.slice(offset, offset + 40).map(({ character, action, group, occurrence, window, matched, channels }) => ({
+        sourceCharacterId: character.id, sourceActionId: action.id, character: character.name, action: action.name,
+        group, sourceOccurrence: occurrence, window, matched, channels,
+      }));
+      return { ok: true, data: { revision: current.revision, sources: rows, references: references.slice(offset, offset + 40),
+        sourceCount: sources.length, referenceCount: references.length, fallback } };
     }
     if (command.name === 'motion.mapping.plan' || command.name === 'motion.mapping.apply') {
       const { project, receipt, actionId, eventId } = prepareMotionMapping(current.project, command);
