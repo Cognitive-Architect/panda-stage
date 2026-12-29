@@ -9,6 +9,7 @@ import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runRegionOcclusionSource } from './regionOcclusionSource';
+import { readArtworkGrips } from './artworkGripSource';
 import { runDesktopGraphicPalette } from './graphicPaletteSource';
 import { runDesktopNativeBitmapTrace } from './nativeBitmapTraceSource';
 import { runDesktopGraphicShapeSource } from './desktopAutomationGraphicShape';
@@ -141,6 +142,8 @@ export function useDesktopAutomation(state: EditorState): void {
                 return { ok: false as const, code: 'COMMAND_FAILED' as const, message: error instanceof Error ? error.message : '原件核对失败。' };
               }
             })()
+          : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'artwork-return-impact'
+          ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, latest.current.previewDraft), window.pandaStage.assets)
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
           : request.command.name === 'dialogue.recording-review.decide'

@@ -1403,7 +1403,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
       }} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
-      assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
+      snapshot={currentSnapshot} assets={currentProject?.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && currentProject?.id === projectId && onEditorialPreview && <EditorialStorySearch
       project={currentProject} revision={revision} blocked={pending || !visible} openHistory={onStoryHistory}
       preview={(target, observedRevision) => {

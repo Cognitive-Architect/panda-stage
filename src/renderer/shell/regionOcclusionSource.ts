@@ -4,9 +4,31 @@ import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import type { NormalizedOpaqueBounds } from '../../domain/services/RegionOcclusionCheckService';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { findVisibleImageBounds } from '../features/characters/characterAssemblyPreview';
-import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'review.occlusion.check' }>;
+
+export async function readSourcePixels(before: Pick<EditorProjectSnapshot, 'project' | 'projectRoot'>, assetId: string,
+  api: Pick<PandaStageBridge['assets'], 'readCanvasImage'>) {
+  const asset = before.project.assets.find(row => row.id === assetId);
+  if (asset?.kind !== 'image' || !asset.sha256 || asset.width * asset.height > 4_194_304 ||
+      !/^image\/(png|jpeg|webp|bmp|avif)$/iu.test(asset.mimeType)) return;
+  const response = await api.readCanvasImage({ projectRoot: before.projectRoot, assetId, sha256: asset.sha256 });
+  if (!response.ok || response.width * response.height > 4_194_304) return;
+  const bitmap = await createImageBitmap(new Blob([new Uint8Array(response.bytes).buffer], { type: response.mimeType }));
+  try {
+    if (bitmap.width !== response.width || bitmap.height !== response.height) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    try {
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      if (!context) return;
+      context.drawImage(bitmap, 0, 0);
+      return context.getImageData(0, 0, canvas.width, canvas.height);
+    } finally { canvas.width = 0; canvas.height = 0; }
+  } finally { bitmap.close(); }
+}
 
 /** Ordinary bitmap transparency is measured from the verified source, not a
  * hand-authored rectangle. This is still geometric evidence, not a rendered
@@ -42,32 +64,14 @@ export async function readOcclusionBounds(project: Project, projectRoot: string,
   const bounds: Record<string, NormalizedOpaqueBounds> = {}; // never treat caller hints as verified alpha
   const unavailable = new Set<string>();
   for (const assetId of assets) {
-    const asset = project.assets.find(row => row.id === assetId);
-    if (asset?.kind !== 'image' || !asset.sha256 || asset.width * asset.height > 4_194_304 ||
-        !/^image\/(png|jpeg|webp|bmp|avif)$/iu.test(asset.mimeType)) {
+    const pixels = await readSourcePixels({ project, projectRoot }, assetId, api).catch(() => undefined);
+    if (!pixels) {
       unavailable.add(assetId);
       continue;
     }
-    try {
-      const response = await api.readCanvasImage({ projectRoot, assetId, sha256: asset.sha256 });
-      if (!response.ok || response.width * response.height > 4_194_304) throw new Error('unsupported bitmap');
-      const bitmap = await createImageBitmap(new Blob([new Uint8Array(response.bytes).buffer], { type: response.mimeType }));
-      try {
-        if (bitmap.width !== response.width || bitmap.height !== response.height) throw new Error('dimension mismatch');
-        const canvas = document.createElement('canvas');
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-        try {
-          const context = canvas.getContext('2d', { willReadFrequently: true });
-          if (!context) throw new Error('canvas unavailable');
-          context.drawImage(bitmap, 0, 0);
-          const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
-          if (alpha) alpha[assetId] = pixels;
-          bounds[assetId] = findVisibleImageBounds(pixels.data, canvas.width, canvas.height, 1)
-            ?? { x: 0, y: 0, width: 0, height: 0 };
-        } finally { canvas.width = 0; canvas.height = 0; }
-      } finally { bitmap.close(); }
-    } catch { unavailable.add(assetId); }
+    if (alpha) alpha[assetId] = pixels;
+    bounds[assetId] = findVisibleImageBounds(pixels.data, pixels.width, pixels.height, 1)
+      ?? { x: 0, y: 0, width: 0, height: 0 };
   }
   return { bounds, unavailable };
 }
