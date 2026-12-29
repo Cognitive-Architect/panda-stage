@@ -9,7 +9,7 @@ import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
 type Props = {
   scope: Omit<GenesisVisualPlanRequest, 'edit'>; active(): boolean; disabled?: boolean;
-  brief: SupplementBrief; review: SupplementReview;
+  brief: SupplementBrief; review: SupplementReview; queue(piece: SupplementPiece): void; replacing: boolean;
 };
 type Trial = Extract<GenesisVisualPlanResponse, { ok: true }>;
 
@@ -26,12 +26,12 @@ export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }
   useEffect(() => () => { current.current++; }, []);
   const receipts = scope.project.supplementPlacements?.filter(row => row.layerId === layerId && row.shotId === shotId && !row.withdrawn);
   if (!receipts?.length) return null;
-  async function withdraw(placementId: string) {
+  async function withdraw(placementId: string, sourceIndex?: number) {
     if (!active() || !actions.planVisual || !actions.commitVisual || busy) return;
     const n = ++current.current;
     setBusy(true); setMessage('');
     try {
-      const planned = await actions.planVisual({ ...scope, edit: { kind: 'supplement-withdraw', shotId, placementId } });
+      const planned = await actions.planVisual({ ...scope, edit: { kind: 'supplement-withdraw', shotId, placementId, sourceIndex } });
       if (n !== current.current || !active()) return;
       if (!planned.ok) throw new Error(planned.message);
       const response = await actions.commitVisual({ ...scope, token: planned.token });
@@ -41,9 +41,11 @@ export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }
   }
   return <details><summary>已采用的补件 · {receipts.length}</summary>
     {receipts.map(row => <div key={row.id}>
-      {row.sources.map(({ candidate, applied }) => <div key={candidate.id}>
+      {row.sources.map(({ candidate, applied, dx, dy }, index) => <div key={index}>
         <strong>{description(candidate)}</strong>
-        <p>{applied.must}</p>
+        <p>F{applied.first}–{applied.last} · 偏移 {dx}, {dy} · {applied.must}</p>
+        {row.sources.length > 1 && <Button disabled={busy || disabled} variant="secondary"
+          onClick={() => void withdraw(row.id, index)}>撤回这一处</Button>}
         {candidate.reviewId && candidate.brief.must !== applied.must && <p>初稿要求 · {candidate.brief.must}</p>}
       </div>)}
       <Button disabled={busy || disabled} variant="secondary" onClick={() => void withdraw(row.id)}>撤回这次补件</Button>
@@ -52,7 +54,7 @@ export function SupplementAdoptions({ scope, active, shotId, layerId, disabled }
   </details>;
 }
 
-export function SupplementTrialControls({ scope, active, disabled, brief, review }: Props) {
+export function SupplementTrialControls({ scope, active, disabled, brief, review, queue, replacing }: Props) {
   const actions = useContext(GenesisScriptContext)!;
   const [png, setPng] = useState('');
   const [origin, setOrigin] = useState<'manual'|'local-model'>('manual');
@@ -191,7 +193,11 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
       </div>
       <p>助手提示 · 核对腕口、握点、透明边与松手时的跳闪</p>
       <div className="supplement-row">
-        <Button disabled={busy || disabled} onClick={() => void save()}>采用并保存</Button>
+        {selected && <Button disabled={busy || disabled} variant="secondary" onClick={() => queue({
+          brief, reviewId: review.reviewId, useConfirmed: use, includesProp: !clean,
+          feather, dx: 0, dy: 0, input: { kind: 'candidate', id: selected.id, adapt },
+        })}>{replacing ? '替换这一段' : '加入拼装'}</Button>}
+        {!replacing && <Button disabled={busy || disabled} onClick={() => void save()}>采用并保存</Button>}
         <Button disabled={busy} variant="secondary" onClick={reset}>拒绝本版</Button>
       </div>
     </>}

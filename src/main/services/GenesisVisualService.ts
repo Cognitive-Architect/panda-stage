@@ -1,7 +1,7 @@
 import { manageSupplementShelf, readSupplement, supplementDirectory } from './supplement-candidates';
 import { materializeSupplement, withdrawSupplement } from '../../domain/services/SupplementPlacement';
 import type { SupplementShelfRequest, SupplementShelfResponse } from '../../shared/genesis-visual-api';
-import { prepareSupplementTrial } from './supplement-trial';
+import { prepareSupplementTrial, remainingSupplementPieces } from './supplement-trial';
 import { reviewSupplement } from './supplement-materials';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -305,21 +305,28 @@ export class GenesisVisualService {
       };
       const token = recovered?.token ?? randomUUID();
       let trialPins: LocalPropPngPin[] | undefined;
-      if (edit.kind === 'supplement-withdraw') {
-        const restored = withdrawSupplement(this.exactTrialScope(request), edit.shotId, edit.placementId);
-        const result = { ok: true as const, shotId: edit.shotId, token, project: restored.project, layerId: restored.layer.id };
-        this.rememberPlan(token, { request, staged, result });
-        return result;
-      }
-      if (edit.kind === 'supplement-try') {
-        if (edit.pieces.length !== 1) throw new Error('请选择一件候选试装。');
-        const piece = edit.pieces[0]!;
-        const trial = await prepareSupplementTrial({ ...request, project: this.exactTrialScope(request) }, piece, token,
+      if (edit.kind === 'supplement-withdraw' || edit.kind === 'supplement-try') {
+        let actual = this.exactTrialScope(request);
+        let pieces;
+        if (edit.kind === 'supplement-withdraw') {
+          const restored = withdrawSupplement(actual, edit.shotId, edit.placementId);
+          if (edit.sourceIndex === undefined) {
+            const result = { ok: true as const, shotId: edit.shotId, token, project: restored.project, layerId: restored.layer.id };
+            this.rememberPlan(token, { request, staged, result });
+            return result;
+          }
+          const placement = actual.supplementPlacements!.find(row => row.id === edit.placementId)!;
+          actual = restored.project;
+          pieces = await remainingSupplementPieces({ ...request, project: actual }, placement, edit.sourceIndex);
+        } else pieces = edit.pieces;
+        const trial = await prepareSupplementTrial({ ...request, project: actual }, pieces, token,
           this.options.userData, () => this.exactTrialScope(request));
         this.exactTrialScope(request);
-        const result = { ok: true as const, shotId: edit.shotId, token, project: trial.draft.project, skinId: token,
-          layerId: trial.draft.layer.id, supplementCandidates: [trial.candidate] };
-        const captured = { ...request, edit: { ...edit, pieces: [{ ...piece, input: { kind: 'candidate' as const, id: trial.candidate.id } }] } };
+        const result = { ok: true as const, shotId: edit.shotId, token, project: trial.project, skinId: token,
+          layerId: trial.layerId, supplementCandidates: trial.candidates };
+        // Store only private candidate references, never the renderer's file payload.
+        const captured = { ...request, edit: { kind: 'supplement-try' as const, shotId: edit.shotId, pieces: pieces.map(
+          (piece, index) => ({ ...piece, input: { kind: 'candidate' as const, id: trial.candidates[index]!.id } })) } };
         this.rememberPlan(token, { request: captured, staged: trial.staged, result, trialPins: trial.pins });
         return result;
       }
@@ -547,7 +554,9 @@ export class GenesisVisualService {
             const mapped = new Map<string, ImageAsset>();
             for (const [index, slot] of proposed.slots.entries()) {
               const image = project.assets.find(row => row.id === receipt.slots[index]?.assetId);
-              if (image?.kind !== 'image' || image.sha256 !== slot.sha256 || captured.project.assets.some(row => row.id === image.id)) return false;
+              const isNew = staged.some(entry => entry.image.id === slot.assetId);
+              if (image?.kind !== 'image' || image.sha256 !== slot.sha256 ||
+                  (isNew ? captured.project.assets.some(row => row.id === image.id) : image.id !== slot.assetId)) return false;
               mapped.set(slot.assetId, image);
             }
             const expected = materializeSupplement(project, result.project, request.token, mapped);

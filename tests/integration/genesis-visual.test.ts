@@ -1342,6 +1342,81 @@ it('keeps the original slot and files on failed adoption and requires a new revi
   expect(await visual.shelf({...capture(),shotId,action:{kind:'list'}})).toMatchObject({ok:true,candidates:[candidate]});
 },20000);
 
+it('assembles hand, fingers and cuff per phase, fixes one bad alignment, then withdraws one region and the rest', async () => {
+  const w = await localSkinTrialFixture();
+  const { actor, body, shotId, editor, sync, visual, capture, root, projects, controller } = w;
+  const { skinRecolorParts } = await import('../../src/domain/services/CharacterSkinRecolorService');
+  const slots = skinRecolorParts(w.before,shotId,body.layer.id,null);
+  const hand = w.hand!, cuff = slots.find(row=>row.part.displayName==='右上臂')!;
+  let base = w.before;
+  for (const slot of [hand,cuff]) base = recordPartSourceEvidence(base, slot.asset.id, slot.asset.sha256!,
+    {use:'project-use',decision:'allowed',basis:'授权分件'});
+  editor.updateProject(base,'登记本件'); await sync();
+  const make = async (slot: typeof hand, x: number, width: number, first: number, last: number, color: number): Promise<SupplementPiece> => {
+    const { asset, part } = slot;
+    const brief: SupplementBrief = { ...handBrief(w), first,last, purpose:slot===hand?'turn':'cuff',
+      protect:slot===hand?[{x:4,y:3,width:2,height:2}]:[],
+      target:{kind:'part',layerId:body.layer.id,characterId:actor.id,skinId:null,partId:part.partId,
+        assetId:asset.id,sha256:asset.sha256!,crop:{x,y:0,width,height:asset.height}} };
+    const checked = await visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief}});
+    if (!checked.ok) throw Error(checked.message);
+    const data = new Uint8ClampedArray(asset.width*asset.height*4).fill(color);
+    for(let i=3;i<data.length;i+=4) data[i]=255;
+    data[3]=0;
+    return { brief, reviewId:checked.supplementReview!.reviewId, useConfirmed:true, includesProp:false, feather:0,dx:0,dy:0,
+      input:{kind:'import',origin:'manual',layout:'native',png:encodeRgbaToPngBuffer({width:asset.width,height:asset.height,data}).toString('base64')} };
+  };
+  const pieces = [
+    await make(hand,0,14,3,6,75), await make(hand,14,hand.asset.width-14,3,6,131),
+    await make(cuff,0,cuff.asset.width,3,9,175), await make(hand,0,hand.asset.width,7,9,213),
+  ];
+  const plan = async (items: SupplementPiece[]) => {
+    const result = await visual.plan({...capture(),edit:{kind:'supplement-try',shotId,pieces:items}});
+    if(!result.ok) throw Error(result.message);
+    return result;
+  };
+  const off = await plan(pieces.map((p,i)=>i===3?{...p,dx:2}:p));
+  const correct = await plan(pieces.map((p,i)=>({...p,input:{kind:'candidate',id:off.supplementCandidates![i]!.id}})));
+  const handSlots = (p: typeof correct.project) => p.supplementPlacements!.at(-1)!.slots.filter(row=>row.partId===hand.part.partId);
+  expect(handSlots(off.project)[0]!.sha256).toEqual(handSlots(correct.project)[0]!.sha256);
+  expect(handSlots(off.project)[1]!.sha256).not.toEqual(handSlots(correct.project)[1]!.sha256);
+  const first = handSlots(correct.project)[0]!;
+  const pixels = visual.readCandidateImage({projectRoot:root,assetId:first.assetId,sha256:first.sha256});
+  if(!pixels?.ok||pixels.status!=='ready')throw Error('no preview');
+  const image=decodePngBufferToRgba(Buffer.from(pixels.bytes));
+  const old=decodePngBufferToRgba(await readFile(path.join(root,hand.asset.relativePath)));
+  const pixel=(x:number,y:number)=>image.data[(y*image.width+x)*4];
+  expect([pixel(5,7),pixel(19,7),pixel(4,3)]).toEqual([75,131,old.data[(3*old.width+4)*4]]);
+  const save = async (token:string) => {
+    const done = await controller.startVisual({...capture(),token},sync,request=>visual.commit(request));
+    if(!done.ok)throw Error(done.message);
+    return (await projects.open(root)).project;
+  };
+  const opened=await save(correct.token), receipt=opened.supplementPlacements![0]!;
+  expect(receipt.sources).toHaveLength(4);
+  expect(receipt.switches.map(row=>row.after.startMs)).toEqual([3,7,10].map(frame=>frameTimeMs(frame,24)));
+  const cuffSlots = receipt.slots.filter(row=>row.partId===cuff.part.partId);
+  expect(cuffSlots[0]!.assetId).toBe(cuffSlots[1]!.assetId);
+  expect(opened.assets).toHaveLength(base.assets.length+3);
+  const moved={...opened,shots:opened.shots.map(s=>({...s,layers:s.layers.map(l=>l.id===body.layer.id?{...l,x:619}:l)}))};
+  editor.updateProject(moved,'另调站位'); await sync();
+  const request=async (placementId:string, sourceIndex?:number) => {
+    const reply=await visual.plan({...capture(),edit:{kind:'supplement-withdraw',shotId,placementId,sourceIndex}});
+    if(!reply.ok)throw Error(reply.message);
+    return save(reply.token);
+  };
+  const partial=await request(receipt.id,1);
+  const reduced=partial.supplementPlacements!.at(-1)!;
+  expect(reduced.sources.map(row=>row.candidate.id)).toEqual(receipt.sources.filter((_,i)=>i!==1).map(row=>row.candidate.id));
+  expect(reduced.slots[0]!.sha256).not.toBe(first.sha256);
+  expect(handSlots(partial)[1]!.assetId).toBe(handSlots(opened)[1]!.assetId);
+  expect(reduced.slots.find(slot => slot.partId === cuff.part.partId)?.assetId).toBe(cuffSlots[0]!.assetId);
+  expect(partial.assets).toHaveLength(opened.assets.length + 1);
+  const restored=await request(reduced.id);
+  expect(restored.shots[0]!.layers.find(row=>row.id===body.layer.id)?.x).toBe(619);
+  expect(restored.shots[0]!.timelineEvents).toEqual(base.shots[0]!.timelineEvents);
+},30000);
+
 async function settledLocalSkinTrialFixture() {
   const context=await localSkinTrialFixture();
   const {root,options,shotId,capture,body,rows,before,edit,plan}=context;

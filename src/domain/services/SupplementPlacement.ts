@@ -10,16 +10,18 @@ import { saveRecoloredSkin } from './CharacterSkinRecolorService';
 import { upsertCharacterSkinEvent } from './CharacterSkinAndMigrationService';
 import type { SupplementBrief } from '../../shared/part-supplement-api';
 
-export function placeSupplement(project: Project, brief: SupplementBrief, image: ImageAsset, skinId: string) {
-  const { shotId, target, first, last } = brief;
+type Part = Extract<SupplementBrief['target'], { kind: 'part' }>;
+
+export function placeSupplement(project: Project, shotId: string, first: number, last: number,
+  placements: { target: Part; image: ImageAsset }[], skinId: string) {
   assertShotEditable(project, shotId);
-  if (target.kind !== 'part') throw new Error('请在角色出场选择手型或袖口。');
+  const target = placements[0]!.target;
   const { layer, project: saved } = saveRecoloredSkin(project, {
     kind: 'skin-recolor', shotId, layerId: target.layerId, sourceSkinId: target.skinId,
     skinName: '补件 · F' + first + '–' + last,
-    parts: [{ partId: target.partId, sourceAssetId: target.assetId, sourceSha256: target.sha256,
-      operation: { kind: 'replace', assetId: image.id, sha256: image.sha256! } }],
-  }, skinId, [image]);
+    parts: placements.map(({ target: slot, image }) => ({ partId: slot.partId, sourceAssetId: slot.assetId, sourceSha256: slot.sha256,
+      operation: { kind: 'replace', assetId: image.id, sha256: image.sha256! } })),
+  }, skinId, placements.map(row => row.image));
   const shot = project.shots.find(item => item.id === shotId)!;
   const start = frameTimeMs(first, project.fps), end = frameTimeMs(last + 1, project.fps);
   let draft = upsertCharacterSkinEvent(saved, shotId, layer.id, start, skinId).project;
@@ -27,7 +29,7 @@ export function placeSupplement(project: Project, brief: SupplementBrief, image:
     event.type === 'character-skin' && event.layerId === layer.id && event.startMs === end)) {
     draft = upsertCharacterSkinEvent(draft, shotId, layer.id, end, target.skinId).project;
   }
-  return { layer, project: draft };
+  return draft;
 }
 
 function events(project: Project, shotId: string, layerId: string) {
@@ -44,6 +46,7 @@ export function attachSupplementReceipt(original: Project, draft: Project, recei
   if (!switches.length) throw new Error('试装没有改变指定时段。');
   let project = draft;
   for (const slot of receipt.slots) {
+    if (original.assets.some(asset => asset.id === slot.assetId)) continue;
     project = recordPartSourceEvidence(project, slot.assetId, slot.sha256,
       { use: 'project-use', decision: 'allowed', basis: '本次补件试装已核对来源和工程使用许可' });
   }
@@ -56,7 +59,7 @@ export function materializeSupplement(base: Project, draft: Project, id: string,
   const receipt = draft.supplementPlacements?.find(row => row.id === id);
   if (!receipt) throw new Error('缺少补件采用记录。');
   const slots = receipt.slots.map(slot => {
-    const image = mapped.get(slot.assetId);
+    const image = mapped.get(slot.assetId) ?? base.assets.find(asset => asset.id === slot.assetId && asset.kind === 'image');
     if (!image || image.sha256 !== slot.sha256) throw new Error('补件未完整保存。');
     return { ...slot, assetId: image.id };
   });

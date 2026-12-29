@@ -1,10 +1,11 @@
+import { SupplementAssembly, assemblyLabel, type AssemblyEntry } from './SupplementAssembly';
 import { SupplementAdoptions, SupplementTrialControls } from './SupplementTrialControls';
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { Layer, Project, Shot, ImageAsset } from '../../../domain';
 import type { CompositionCrop } from '../../../domain/models/compositionCrop';
 import { supplementAlternatives, supplementParts, supplementPurpose } from '../../../domain/services/SupplementScope';
 import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
-import type { SupplementBrief, SupplementReview } from '../../../shared/part-supplement-api';
+import type { SupplementBrief, SupplementReview, SupplementPiece } from '../../../shared/part-supplement-api';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
@@ -61,7 +62,7 @@ export function SupplementControls(props: Props) {
   const [open, setOpen] = useState(false);
   const { shot, layer } = props;
   if (!actions?.planVisual || (layer && layer.source.kind !== 'character' && !layer.localProp && shot.backgroundLayerId !== layer.id)) return null;
-  return <details className="supplement-controls" onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details className="supplement-controls" onToggle={event => event.currentTarget.open && setOpen(true)}>
     <summary>{!layer ? '新画道具' : layer.source.kind === 'character' ? '从当前帧补件' : '局部补画'}</summary>
     {open && <SupplementDraft {...props} key={[editorProjectStore.getProjectInstanceId(), shot.id, layer?.id].join(':')} />}
   </details>;
@@ -85,6 +86,7 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   const [references, setReferences] = useState<SupplementBrief['references']>([]);
   const [refShotId, setRefShotId] = useState(shot.id);
   const [adding, setAdding] = useState(false);
+  const [assembly, setAssembly] = useState<{ project: Project; entries: AssemblyEntry[]; replacing?: number }>();
   const [reviewed, setReviewed] = useState<{ brief: SupplementBrief; data: SupplementReview; project: Project; revision: number }>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const serial = useRef(0);
@@ -105,6 +107,21 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     try { return choices(project, refShot, row, refShot === shot ? first : 0); } catch { return []; }
   }) : [];
   const reset = () => { serial.current++; setBusy(false); setReviewed(undefined); setError(''); };
+  const entries = assembly?.project === project ? assembly.entries : [];
+  const replacing = assembly?.project === project ? assembly.replacing : undefined;
+  const queue = (piece: SupplementPiece) => {
+    const entry = { name: assemblyLabel(project, piece), piece, enabled: true };
+    const rows = replacing === undefined ? [...entries, entry] : entries.map((old,i) => replacing === i ? entry : old);
+    setAssembly({ project, entries: rows });
+    reset();
+  };
+  const revise = (index: number) => {
+    const { first, last, must, free, target, purpose, references, protect } = entries[index]!.piece.brief;
+    if (target.kind !== 'part') return;
+    reset(); setFirst(first); setLast(last); setPart(target.partId); setPurpose(purpose); setRegion(target.crop);
+    setProtecting(false); setProtect(protect); setReferences(references); setMust(must); setFree(free);
+    setAssembly({ project, entries, replacing: index });
+  };
   const clearArea = () => { reset(); setRegion(undefined); setProtect([]); setProtecting(false); };
   const current = reviewed?.project === project && reviewed.revision === scope.baseRevision ? reviewed : undefined;
   const review = async () => {
@@ -125,6 +142,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
   const purposes: SupplementBrief['purpose'][] = character ? ['pose','turn','cuff','profile'] : layer ? ['floor','prop'] : ['prop','actor'];
   return <div className="supplement-draft">
     {layer && <SupplementAdoptions scope={scope} active={active} shotId={shot.id} layerId={layer.id} disabled={disabled}/>}
+    {replacing !== undefined && <Button variant="secondary"
+      onClick={() => setAssembly({ project, entries })}>取消替换第 {replacing + 1} 段</Button>}
     <fieldset disabled={busy || disabled}>
       <div className="supplement-row">
         <label>首帧<input type="number" min={0} value={first} onChange={event => {
@@ -194,6 +213,8 @@ function SupplementDraft({ project, shot, layer, disabled }: Props) {
     {reviewed && !current && <p role="status">工程版本已变，请重新核对。</p>}
     {current && <MaterialList review={current.data}/>}
     {current?.brief.target.kind === 'part' && <SupplementTrialControls key={current.data.reviewId} brief={current.brief} review={current.data}
-      scope={scope} disabled={disabled} active={active}/>}
+      scope={scope} disabled={disabled} active={active} queue={queue} replacing={replacing !== undefined}/>}
+    {entries.length > 0 && <SupplementAssembly scope={scope} shot={shot} active={active} entries={entries}
+      disabled={disabled} revise={revise} update={rows => setAssembly({ project, entries: rows })}/>}
   </div>;
 }
