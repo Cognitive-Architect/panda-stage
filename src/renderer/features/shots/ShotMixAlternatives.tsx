@@ -9,17 +9,18 @@ export function ShotMixAlternatives({ project, shot, target, selected, set, opti
   project: Project; shot: Shot; target: string; selected?: Gap;
   set(value?: Gap): void; options?: ReturnType<typeof findShotAlternatives>;
 }) {
-  const [query, search] = useState('');
+  const [query, search] = useState(selected?.name ?? '');
   const [helper, choose] = useState('');
   const [asset, listen] = useState('');
   const [offset, seek] = useState(0);
   const last = Math.ceil(shot.durationMs * project.fps / 1000);
-  const [start, from] = useState(1);
-  const [end, until] = useState(last);
-  const [prefer, rank] = useState<Gap['prefer']>('effect');
+  const [start, from] = useState((selected?.fromFrame ?? 0) + 1);
+  const [end, until] = useState(selected?.untilFrame ?? last);
+  const [prefer, rank] = useState<Gap['prefer']>(selected?.prefer ?? 'effect');
   const props = shot.layers.filter(l => l.id !== shot.backgroundLayerId && l.id !== target && l.source.kind === 'asset');
   const audio = project.assets.filter(row => row.kind === 'audio');
-  const tryIt = (method?: Gap['method']) => set({ name: query.trim(), prefer, layerId: target, method,
+  const tryIt = (method?: Gap['method'], imageAssetId?: string) => set({ name: query.trim(), prefer, layerId: target, method,
+    ...method === 'borrow' ? { imageAssetId } : {},
     fromFrame: start-1, untilFrame: end,
     ...method === 'cover' ? { helperId: helper || props[0]?.id } : {},
     ...method === 'sound' ? { audioAssetId: asset || audio[0]?.id, offsetMs: offset } : {} });
@@ -38,7 +39,10 @@ export function ShotMixAlternatives({ project, shot, target, selected, set, opti
         <summary>找到 {options.count} 条线索 · {options.options.join('、')}</summary>
         {options.hits.map((h,i) => <div key={i} title={h.assetId ?? h.animationId ?? h.layerId}>
           {gapSources[h.kind]} · {h.name}{h.frame !== undefined && ' · 第 ' + (h.frame+1) + ' 帧'}
-          {h.status === 'restricted' && ' · 受限'}</div>)}
+          {h.status === 'restricted' ? ' · 受限' : h.assetId && <Button
+            variant={selected.imageAssetId === h.assetId ? 'primary' : 'secondary'}
+            disabled={start < 1 || end < start || end > last}
+            onClick={() => tryIt('borrow', h.assetId)}>试摆此件</Button>}</div>)}
       </details>}
       <div className="genesis-trial-controls" onChange={() => { if (selected.method) tryIt(); }}>
         <label>起帧<input aria-label="缺件起帧" type="number" value={start} min={1} max={last}

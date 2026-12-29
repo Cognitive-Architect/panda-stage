@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
 
-const method = z.enum(['cover', 'close', 'cut', 'sound']);
+const method = z.enum(['cover', 'close', 'cut', 'sound', 'borrow']);
 const scope = z.enum(['identity', 'look', 'place', 'acting', 'part', 'actor', 'shot']);
 const pick = z.strictObject({
   layerId: IdSchema, sourceLayerId: IdSchema.optional(), partId: IdSchema.optional(),
@@ -18,6 +18,7 @@ export const ShotMixInputSchema = z.strictObject({
   locks: z.array(ShotMixLockSchema).optional(),
   missing: z.strictObject({ name: NameSchema, prefer: z.enum(['effect', 'work']).optional(),
     method: method.optional(), layerId: IdSchema.optional(), helperId: IdSchema.optional(),
+    imageAssetId: IdSchema.optional(),
     audioAssetId: IdSchema.optional(), offsetMs: z.int().nonnegative().optional(), fromFrame: z.int().nonnegative().optional(), untilFrame: z.int().positive().optional(),
   }).optional(),
 });

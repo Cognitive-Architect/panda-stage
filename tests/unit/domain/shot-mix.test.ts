@@ -185,3 +185,27 @@ it('treats a protected phase as half-open and only proposes a change overlapping
   expect(planShotMix(base, a.id, request(24)).reviewOnly).toBe(false);
   expect(planShotMix(base, a.id, request(25)).reviewOnly).toBe(true);
 });
+
+it('tries a found image for only the requested interval and keeps the hidden donor and earlier takes intact', () => {
+  const p = buildProject(), prop = p.shots[0]!.layers[1]!;
+  if (prop.source.kind !== 'asset') throw Error('fixture');
+  prop.name = '隐藏的朱红木碗';
+  prop.visible = false;
+  const { base, source, a } = alternate(p, b => { b.layers[2]!.x += 20; });
+  const req = { source, missing: { name: '木碗', layerId: IDS.layerChar, method: 'borrow',
+    imageAssetId: prop.source.assetId, fromFrame: 12, untilFrame: 24 } };
+  const plan = planShotMix(base, a.id, req);
+  const preview = plan.project.shots[0]!;
+  expect(preview.layers[1]).toEqual(prop);
+  const borrowed = preview.layers.at(-1)!;
+  expect(borrowed).toMatchObject({ source: prop.source, visible: false, x: a.layers[2]!.x });
+  expect(preview.timelineEvents.filter(e => e.type === 'visibility' && e.layerId === borrowed.id)
+    .map(e => e.startMs)).toEqual([500, 1000]);
+  expect(plan.evidence.some(e => e.id === req.missing.imageAssetId)).toBe(true);
+  expect(() => planShotMix(base, a.id, { ...req, missing: { ...req.missing, imageAssetId: crypto.randomUUID() } })).toThrow();
+  const saved = adoptShotMix(base, a.id, req, plan.signature, '借木碗', true);
+  const copy = ProjectSchema.parse(JSON.parse(JSON.stringify(saved)));
+  expect(copy.shotTakes![0]!.takes.at(-1)!.mix?.missing).toEqual(req.missing);
+  expect(copy.assets).toEqual(base.assets);
+  expect(base.shots[0]).toEqual(a);
+});

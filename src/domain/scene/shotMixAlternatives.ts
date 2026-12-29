@@ -34,7 +34,8 @@ export function findShotAlternatives(project: Project, gap: Gap) {
     const locator = { shotId: shot.id, layerId: layer.id };
     const asset = source.kind === 'asset' ? project.assets.find(a => a.id === source.assetId) : undefined;
     if (exact(layer.name) || asset && exact(asset.name)) hits.push({ ...locator, kind: layer.visible ? 'original' : 'hidden',
-      name: shot.name + ' · ' + layer.name, assetId: asset?.id });
+      name: shot.name + ' · ' + layer.name, assetId: asset?.id,
+      status: asset && readImageSourceEvidence(project, asset.id, 'project-use').status });
     if (source.kind !== 'character') continue;
     const actor = project.characters.find(c => c.id === source.characterId);
     if (actor?.mode !== 'adaptive-parts') continue;
@@ -83,17 +84,19 @@ export function tryShotAlternative(project: Project, shot: Shot, gap: Gap): Shot
   }
   const subject = evaluateShotAtTime(shot,startMs,draft).layers.find(l => l.id === gap.layerId);
   if (!subject) throw Error('请点选要保留的画面对象。');
-  if (method === 'cover') {
-    const helper = shot.layers.find(l => l.id === gap.helperId && l.id !== subject.id && l.id !== shot.backgroundLayerId);
-    if (!helper || helper.source.kind !== 'asset') throw Error('请另选一张前景道具图。');
-    const { assetId } = helper.source;
+  if (method === 'cover' || method === 'borrow') {
+    const helper = method === 'cover' ? shot.layers.find(l => l.id === gap.helperId && l.id !== subject.id && l.id !== shot.backgroundLayerId) : undefined;
+    const assetId = method === 'borrow' ? gap.imageAssetId : helper?.source.kind === 'asset' ? helper.source.assetId : undefined;
+    const asset = project.assets.find(row => row.id === assetId);
+    if (asset?.kind !== 'image' || !assetId) throw Error('请另选一张工程中的图片。');
     if (readImageSourceEvidence(project, assetId, 'project-use').status === 'restricted') throw Error('这件道具限制工程使用。');
     const overlay = new LayerService().createFromAsset(draft, shot.id, { type: 'asset-image', version: 2,
       assetId, position: { x: subject.x, y: subject.y } });
     const layerId = overlay.layer.id;
     const s = result(overlay.project);
-    return { ...s, layers: s.layers.map(l => l.id === layerId ? { ...l, name: '前景 · ' + helper.name, visible: startMs === 0,
-      scaleX: helper.scaleX, scaleY: helper.scaleY, rotationDeg: helper.rotationDeg, flipX: helper.flipX } : l),
+    return { ...s, layers: s.layers.map(l => l.id === layerId ? { ...l,
+      name: (helper ? '前景 · ' + helper.name : '借件 · ' + asset.name).slice(0, 200), visible: startMs === 0,
+      ...helper && { scaleX: helper.scaleX, scaleY: helper.scaleY, rotationDeg: helper.rotationDeg, flipX: helper.flipX } } : l),
       timelineEvents: [...s.timelineEvents, ...[startMs,endMs].flatMap((ms,i) => ms <= 0 || ms >= shot.durationMs ? [] :
         [{ type: 'visibility' as const, layerId, id: crypto.randomUUID(), startMs: ms, endMs: ms,
           visible: i === 0, switchClock: 'frame' as const }])] };
