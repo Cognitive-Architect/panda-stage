@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { createMainWindow } from '../../src/main/windows/main-window';
-import { prepareEditor } from '../../src/main/windows/start-editor';
+import { launchEditor, prepareEditor } from '../../src/main/windows/start-editor';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
 const order = vi.hoisted(() => [] as string[]);
@@ -9,6 +9,9 @@ const handshake = vi.hoisted(() => ({ on: vi.fn(), removeListener: vi.fn() }));
 const navigate = vi.hoisted(() => vi.fn(async () => { order.push('navigate'); }));
 let sender: object;
 vi.mock('electron', () => ({
+  app: { whenReady: async () => {}, exit: vi.fn() },
+  Menu: { setApplicationMenu: vi.fn() },
+  protocol: { registerSchemesAsPrivileged: vi.fn() },
   ipcMain: handshake,
   screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1200, height: 760 } }) },
   BrowserWindow: class {
@@ -68,6 +71,32 @@ it('only accepts the module notification once from the new main frame without ar
   expect(handshake.removeListener).toHaveBeenCalledWith(channel, call);
   await start(vi.fn());
   expect(received).toHaveBeenCalledOnce();
+});
+
+it('parses the main bundle during navigation but only initializes services after the renderer signal', async () => {
+  order.length = 0;
+  let complete!: () => void;
+  navigate.mockImplementationOnce(() => {
+    order.push('navigate');
+    return new Promise<void>(resolve => { complete = resolve; });
+  });
+  const adopt = vi.fn();
+  const initialize = vi.fn(() => ({ useStartingEditor: adopt }));
+  launchEditor(() => {
+    order.push('parse');
+    return initialize;
+  });
+  await Promise.resolve();
+  expect(order.slice(-2)).toEqual(['navigate', 'parse']);
+  expect(initialize).not.toHaveBeenCalled();
+  const [channel, notify] = handshake.on.mock.calls.at(-1)!;
+  notify({ sender, senderFrame: (sender as { mainFrame: object }).mainFrame });
+  await Promise.resolve();
+  expect(adopt).toHaveBeenCalledOnce();
+  expect(handshake.removeListener).toHaveBeenCalledWith(channel, notify);
+  complete();
+  await adopt.mock.calls[0]![0](vi.fn());
+  expect(initialize).toHaveBeenCalledOnce();
 });
 
 it('starts Main after navigation when the early renderer signal is missing', async () => {
