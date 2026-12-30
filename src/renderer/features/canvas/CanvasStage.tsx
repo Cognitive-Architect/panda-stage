@@ -1,4 +1,5 @@
 import { resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
+import { isIndependentMouthPart } from '../../../domain/character-bone-pose';
 import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
 import { pointThroughContactMatrix } from '../../../domain/services/LayerContactMarkService';
 import { readCanvasControlColor } from './canvasControlColors';
@@ -2343,6 +2344,8 @@ export function CanvasStage({
     }
     const adaptiveParts = view.nodes.some((node) => node.role === 'part');
     const scopedPartEdit = activeCharacterInstanceScope?.layerId === motionLayer.id;
+    const keyedActor = scopedPartEdit && timelineUi.characterMotionAutoKey
+      ? snapshot.project.characters.find(character => character.id === view.characterId) : undefined;
     if (scopedPartEdit && characterInstanceTool === 'bones') return undefined;
     const activeParts = scopedPartEdit && characterInstanceSelection?.kind === 'part' ? characterInstanceSelection : null;
     if (adaptiveParts && !scopedPartEdit && armAssembly?.target.layerId !== motionLayer.id) return undefined;
@@ -2372,6 +2375,9 @@ export function CanvasStage({
       enabled: !armAssembly && !motionLayer.locked && isValidFrameTime(timelineUi.currentTimeMs),
       capabilities: (targetId) => {
         const base = nodeForTarget(targetId)?.capabilities;
+        if (base && keyedActor?.mode === 'adaptive-parts' && isIndependentMouthPart(keyedActor, targetId)) {
+          return { ...base, position: false, rotation: false, uniformScale: false };
+        }
         return base ? activeParts && activeParts.ids.length > 1
           ? { ...base, position: base.position && !scopedBatchPartCanvasIssue, rotation: false, uniformScale: false } : base
           : { position: false, rotation: false, uniformScale: false };

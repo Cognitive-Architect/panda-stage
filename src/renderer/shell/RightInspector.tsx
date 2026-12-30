@@ -1,4 +1,5 @@
 import { resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
+import { isIndependentMouthPart } from '../../domain/character-bone-pose';
 import { PropGroupControl } from '../features/properties/PropGroupControl';
 import { PathGlowControl } from '../features/properties/PathGlowControl';
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
@@ -462,6 +463,9 @@ export function RightInspector({
     selection.layer.characterAppearance.rig.supplementVisibility ? resolveEffectiveRig(declaredInstanceCharacter, selection.layer) : declaredInstanceCharacter;
   const protectedInstancePart = Boolean(selectedPartId && instanceCharacter?.mode === 'adaptive-parts' &&
     characterBoneProtectedPartIds(instanceCharacter).has(selectedPartId));
+  const independentMouth = Boolean(selectedPartId && instanceCharacter?.mode === 'adaptive-parts' &&
+    isIndependentMouthPart(instanceCharacter, selectedPartId));
+  const editableInstanceAppearance = !protectedInstancePart || (independentMouth && !motionUi.characterMotionAutoKey);
 
   const attachment = selectedPartId && editingCharacterInstance && currentShot && selection.layer && !protectedInstancePart
     ? resolveCharacterPartAttachmentAtTime(currentShot.timelineEvents, selection.layer.id, selectedPartId, motionUi.currentTimeMs)
@@ -1184,7 +1188,7 @@ export function RightInspector({
                       input={motionPanelInput}
                       capabilities={motionNode.capabilities}
                       locked={selection.layer.locked}
-                      suspended={editingSuspended || (motionNode.motion === 'character-clip-v1' &&
+                      suspended={editingSuspended || (independentMouth && motionUi.characterMotionAutoKey) || (motionNode.motion === 'character-clip-v1' &&
                         !motionUi.characterMotionAutoKey && !editingCharacterInstance)}
                     />
                   </details>
@@ -1217,7 +1221,7 @@ export function RightInspector({
       {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && snapshot && currentShot && selection.layer && selectedPartId &&
         <PartSourceEvidenceDetails key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id, selectedPartId])}
           project={snapshot.project} projectRoot={snapshot.projectRoot} address={{ shotId: currentShot.id, layerId: selection.layer.id, partId: selectedPartId, timeMs: motionUi.currentTimeMs }} />}
-      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && protectedInstancePart && (
+      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && !editableInstanceAppearance && (
         <p role="status">此部件由角色表情、口型或随头控制。</p>
       )}
       {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && deformationIssue && (
@@ -1234,7 +1238,7 @@ export function RightInspector({
           currentPointId={currentAttachmentPoint?.id} legalKeyFrame={legalAttachmentKeyFrame}
           disabled={editingSuspended || Boolean(selection.layer?.locked)} />
       )}
-      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && !protectedInstancePart &&
+      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && editableInstanceAppearance &&
         instanceEditScope && instanceSelection?.kind === 'part' && instanceSelection.ids.length === 1 && snapshot && (
           <CharacterInstanceBatchProperties snapshot={snapshot} instanceEdit={instanceEditScope} selection={instanceSelection}
             timeMs={motionUi.currentTimeMs} autoKey={motionUi.characterMotionAutoKey} suspended={editingSuspended} advancedOnly />
