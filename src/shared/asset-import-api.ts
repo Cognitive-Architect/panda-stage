@@ -64,6 +64,10 @@ export const AssetImportResultCodeSchema = z.enum([
 
 export const AssetImportResultSchema = z
   .object({
+    // Ordinary file batches identify each input independently of basename/deduplication.
+    // Optional for older/specialized (e.g. FLA derived-frame) producers.
+    inputIndex: z.number().int().nonnegative().optional(),
+    sourceId: z.uuid().optional(),
     sourceName: z.string().trim().min(1).max(260),
     status: AssetImportResultStatusSchema,
     sha256: z.string().regex(/^[0-9a-f]{64}$/u).nullable(),

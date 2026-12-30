@@ -1292,7 +1292,7 @@ export async function startDesktopAutomation(options: {
       if (rows.length) { details.set(unit.id, rows); step.detailCount = rows.length; }
     }
     if (unit.importMedia) {
-      const items = z.array(z.object({ status: z.string(), assetId: z.uuid().nullable(), assetKind: z.enum(['image', 'audio', 'video']).optional(),
+      const items = z.array(z.object({ status: z.string(), assetId: z.uuid().nullable(), assetKind: z.enum(['image', 'audio', 'video']).nullable().optional(),
         sourceName: z.string(), message: z.string().nullable().optional() })).safeParse(result.data.results);
       const item = items.success && items.data.length === 1 ? items.data[0] : undefined;
       if (item?.assetId && item.assetKind && (item.status === 'imported' || item.status === 'duplicate')) {

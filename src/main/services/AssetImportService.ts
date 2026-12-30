@@ -3,7 +3,7 @@ import type { VideoExtractSource } from '../../domain/models/asset';
 import { ANIMATION_MAX_FRAMES } from '../../domain/models/animation';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import { randomUUID } from 'node:crypto';
-import { unlink } from 'node:fs/promises';
+import { lstat, realpath, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { convertImageToDerivedPng } from './SafeImageConversionService';
@@ -17,6 +17,7 @@ import {
   AssetImportCandidateSchema,
   AssetImportDroppedRequestSchema,
   AssetImportProjectRequestSchema,
+  type AssetImportCandidate,
   type AssetImportDroppedRequest,
   type AssetImportResult,
 } from '../../shared/asset-import-api';
@@ -31,7 +32,7 @@ import {
   type AssetCopyFileIdentity,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
-import { matchesSelectedSource, SelectedSourceChangedError } from './selected-source-version';
+import { matchesSelectedSource, selectedSourceVersion, SelectedSourceChangedError } from './selected-source-version';
 import {
   MediaInspectionError,
   MediaInspectionService,
@@ -44,6 +45,11 @@ import type { AudioMetadataProbe } from './AssetMetadataService';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 
 const IMPORT_AUDIO_PROBE_BUDGET_MS = 5_000;
+const IMPORT_PREPARATION_CONCURRENCY = 4;
+type PreparedAssetSource =
+  | { failure: AssetImportResult }
+  | { inspected: InspectedMedia; sha256: string; canonicalPath: string; current: () => Promise<boolean>;
+      recheckDigest: () => Promise<void> };
 
 export interface AssetImportRevisionSnapshot {
   openInstanceId?: number | null;
@@ -148,12 +154,11 @@ export class AssetImportSaveUncertain extends Error {
 
 interface PendingFile extends RegisteredAssetFile {
   asset: Asset | null;
-  resultIndex: number | null;
 }
 
 function assetDeduplicationKey(sha256: string, kind: Asset['kind'],
   range?: { readonly startMs: number; readonly endMs: number }): string {
-  if (kind !== 'video') return sha256;
+  if (kind !== 'video') return `${kind}:${sha256}`;
   return range ? `video:${sha256}:${range.startMs}:${range.endMs}` : `video:${sha256}`;
 }
 
@@ -320,38 +325,44 @@ export class AssetImportService {
             const results: AssetImportResult[] = [];
             const repaired = new Map<string, Asset>();
 
+            // Only read/inspect/hash in parallel. Resolve IDs, collisions,
+            // copies, and the formal Project transaction in input order.
+            const sourceIds = new Map<string, string>();
+            const correlate = () => {
+              if (completion) return results;
+              return results.map((result, inputIndex) => {
+                // Source IDs identify submitted spellings, not lexical path
+                // normalization: symlink parents/.. and case-sensitive roots
+                // can otherwise collapse two different native inputs.
+                const key = request.candidates[inputIndex]!.sourcePath;
+                let sourceId = sourceIds.get(key);
+                if (!sourceId) { sourceId = randomUUID(); sourceIds.set(key, sourceId); }
+                return { ...result, inputIndex, sourceId };
+              });
+            };
+            let prepared: PreparedAssetSource[] = [];
             let audioProbeSignal: AbortSignal | undefined;
             for (const [index, candidate] of request.candidates.entries()) {
+              if (index % IMPORT_PREPARATION_CONCURRENCY === 0) {
+                prepared = await Promise.all(request.candidates.slice(index, index + IMPORT_PREPARATION_CONCURRENCY)
+                  .map(input => this.prepareSource({ ...input, referenceRange: input.referenceRange ?? request.referenceRange })));
+              }
+              const preparation = prepared[index % IMPORT_PREPARATION_CONCURRENCY]!;
+              if ('failure' in preparation) {
+                results.push(preparation.failure);
+                continue;
+              }
               const sourceName = this.sourceName(candidate.sourcePath);
               const version = candidate.expectedSourceVersion;
               const referenceRange = candidate.referenceRange ?? request.referenceRange;
-              const matchesSelection = () => !version || matchesSelectedSource(candidate.sourcePath, version);
-              const sourceChanged = (): AssetImportResult => ({
-                sourceName, status: 'failed', sha256: null, asset: null, duplicateOfAssetId: null,
-                code: 'ASSET_IMPORT_SOURCE_CHANGED', message: `“${sourceName}”已变化，请重新选中素材后导入。`,
-              });
+              const matchesSelection = preparation.current;
+              const sourceChanged = (): AssetImportResult => this.sourceChanged(sourceName);
               if (!(await matchesSelection())) {
                 results.push(sourceChanged());
                 continue;
               }
-              let inspected: InspectedMedia;
-              try {
-                inspected = await this.inspectionService.inspect(
-                  candidate.sourcePath,
-                  candidate.declaredMimeType,
-                );
-              } catch (error) {
-                results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
-                continue;
-              }
-
-              if (referenceRange && inspected.kind !== 'video') {
-                results.push(this.inspectionFailure(sourceName, new MediaInspectionError(
-                  'ASSET_IMPORT_UNSUPPORTED_TYPE', '仅视频与 GIF 支持参考选段。')));
-                continue;
-              }
-
-              let effectiveSourcePath = candidate.sourcePath;
+              let inspected = preparation.inspected;
+              let effectiveSourcePath = preparation.canonicalPath;
               let tempDerivedPngPath: string | null = null;
               let derivedOriginFormat: 'webp' | 'svg' | undefined;
               if (inspected.requiresDerivedPngConversion && (inspected.extension === '.webp' || inspected.extension === '.svg')) {
@@ -359,7 +370,7 @@ export class AssetImportService {
                 tempDerivedPngPath = path.join(os.tmpdir(), `panda-stage-derived-${randomUUID()}.png`);
                 try {
                   const convertedDims = await convertImageToDerivedPng(
-                    candidate.sourcePath,
+                    preparation.canonicalPath,
                     derivedOriginFormat,
                     tempDerivedPngPath,
                   );
@@ -378,29 +389,19 @@ export class AssetImportService {
                 }
               }
 
-              let sha256: string;
-              try {
-                sha256 = (
-                  await (version && !tempDerivedPngPath
-                    ? this.hashService.hashFile(effectiveSourcePath, undefined, version)
-                    : this.hashService.hashFile(effectiveSourcePath))
-                ).hex;
-              } catch (error) {
-                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
-                if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
-                  results.push(sourceChanged());
+              let sha256 = preparation.sha256;
+              if (tempDerivedPngPath) {
+                try {
+                  // Conversion produced new bytes. Recheck the original read,
+                  // including its digest, before giving those bytes an identity.
+                  await preparation.recheckDigest();
+                  sha256 = (await this.hashService.hashFile(effectiveSourcePath)).hex;
+                } catch (error) {
+                  await unlink(tempDerivedPngPath).catch(() => undefined);
+                  results.push(error instanceof SelectedSourceChangedError || !(await matchesSelection())
+                    ? sourceChanged() : this.hashFailure(sourceName));
                   continue;
                 }
-                results.push({
-                  sourceName,
-                  status: 'failed',
-                  sha256: null,
-                  asset: null,
-                  duplicateOfAssetId: null,
-                  code: 'ASSET_IMPORT_SOURCE_UNREADABLE',
-                  message: `无法读取“${sourceName}”进行 SHA-256 校验。`,
-                });
-                continue;
               }
 
               // The existing copy verification compares its bytes to this captured
@@ -427,18 +428,36 @@ export class AssetImportService {
               const rawKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
               const duplicateKey = origin ? JSON.stringify([rawKey, origin.projectId, origin.assetId, origin.version]) : rawKey;
               const duplicate = await duplicateLookup.find(sha256, duplicateKey);
+              if (!(await matchesSelection())) {
+                if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
+                results.push(sourceChanged());
+                continue;
+              }
               if (duplicate && !restoreTarget && !(completion?.freshImageIds && inspected.kind === 'image')) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
                 // Earlier large batches could run out of probe time. Reuse
                 // the verified project copy, keeping its ID and every clip.
+                let repairDurationMs: number | undefined;
                 if (!completion && duplicate.kind === 'audio' && duplicate.durationMs === undefined &&
                     duplicate.sha256 === sha256 && inspected.pcmDurationMs && !repaired.has(duplicate.id)) {
                   const owned = await this.inspectionService.inspect(path.join(transaction.projectRoot, duplicate.relativePath),
                     duplicate.mimeType).catch(() => undefined);
                   if (owned?.pcmDurationMs === inspected.pcmDurationMs) {
-                    repaired.set(duplicate.id, { ...duplicate, durationMs: owned.pcmDurationMs });
+                    repairDurationMs = owned.pcmDurationMs;
                   }
                 }
+                // Unlike the new-copy path, duplicate adoption has no
+                // subsequent owned copy hash. Re-read this exact source at
+                // the adoption boundary; equal metadata alone is not proof.
+                try {
+                  await preparation.recheckDigest();
+                } catch (error) {
+                  results.push(error instanceof SelectedSourceChangedError || !(await matchesSelection())
+                    ? sourceChanged() : this.hashFailure(sourceName));
+                  continue;
+                }
+                if (repairDurationMs !== undefined && duplicate.kind === 'audio')
+                  repaired.set(duplicate.id, { ...duplicate, durationMs: repairDurationMs });
                 results.push({
                   sourceName,
                   status: 'duplicate',
@@ -502,7 +521,6 @@ export class AssetImportService {
                 sourceName,
                 sha256,
                 asset: null,
-                resultIndex: null,
               };
               pendingFiles.push(pending);
 
@@ -510,6 +528,7 @@ export class AssetImportService {
               let video: FlaNativeVideoProbe | undefined;
               try {
                 await this.faults.afterFileRegistered?.(pending);
+                if (!(await matchesSelection())) throw new SelectedSourceChangedError();
                 copiedMedia = await this.inspectionService.inspect(
                   targetPath,
                   inspected.mimeType,
@@ -579,7 +598,6 @@ export class AssetImportService {
               );
               const asset: Asset = extract && created.kind !== 'video' ? { ...created, videoExtract: extract.source }
                 : origin && created.kind === 'image' ? { ...created, importedImageOrigin: origin } : created;
-              const resultIndex = results.length;
               results.push({
                 sourceName,
                 status: 'imported',
@@ -590,7 +608,6 @@ export class AssetImportService {
                 message: `已导入“${sourceName}”。`,
               });
               pending.asset = asset;
-              pending.resultIndex = resultIndex;
               duplicateLookup.register(duplicateKey, asset);
               occupiedNames.add(targetFileName.toLowerCase());
             }
@@ -603,7 +620,7 @@ export class AssetImportService {
                 baseRevision: request.baseRevision,
                 savedRevision: request.baseRevision,
                 projectChanged: false,
-                results,
+                results: correlate(),
               };
             }
 
@@ -625,13 +642,7 @@ export class AssetImportService {
               ? ProjectSchema.parse(await completion.apply(withAssets, results))
               : withAssets;
             const savedRevision = request.baseRevision + 1;
-            assertActive();
-            try {
-              const savedDocument = await transaction.save(
-                nextProject,
-                savedRevision,
-                expectedInstance !== undefined ? assertActive : undefined,
-              );
+            const savedResult = (project: Project) => {
               pendingFiles.length = 0;
               for (const result of results) {
                 const asset = result.duplicateOfAssetId && repaired.get(result.duplicateOfAssetId);
@@ -640,46 +651,52 @@ export class AssetImportService {
                   result.message = `已复用“${asset.name}”并补回时长。`;
                 }
               }
-              return {
-                project: savedDocument.project,
-                baseRevision: request.baseRevision,
+              return { project, baseRevision: request.baseRevision, savedRevision, projectChanged: true, results: correlate() };
+            };
+            assertActive();
+            try {
+              const savedDocument = await transaction.save(
+                nextProject,
                 savedRevision,
-                projectChanged: true,
-                results,
-              };
+                expectedInstance !== undefined ? assertActive : undefined,
+              );
+              return savedResult(savedDocument.project);
             } catch (error) {
-              // The owning Project service may have saved successfully before
-              // throwing (e.g. during an after-save notification). Never unlink
-              // a confirmed commit's media in the composite path.
-              if (completion) {
-                const onDisk = await this.projectService.openReadOnly(transaction.projectRoot).catch(() => null);
-                if (onDisk && projectsEqual(onDisk.project, nextProject)) {
-                  if (!completion.settleRecoveredSave(onDisk.project)) {
-                    throw deferRecovery(error, nextProject);
-                  }
-                  pendingFiles.length = 0;
-                  return { project: onDisk.project, baseRevision: request.baseRevision, savedRevision, projectChanged: true, results };
-                }
-                if (!onDisk || !projectsEqual(onDisk.project, diskProject)) {
+              // The formal Project owner may have published before an error
+              // was reported. Check actual disk state under the same lock.
+              const onDisk = await this.projectService.openReadOnly(transaction.projectRoot).catch(() => null);
+              if (onDisk && projectsEqual(onDisk.project, nextProject)) {
+                if (completion && !completion.settleRecoveredSave(onDisk.project))
                   throw deferRecovery(error, nextProject);
-                }
+                return savedResult(onDisk.project);
+              }
+              if (!onDisk || !projectsEqual(onDisk.project, diskProject)) {
+                if (completion) throw deferRecovery(error, nextProject);
+                // Unknown save outcome is not evidence that the copied files
+                // are unreferenced. Preserve them until the Project is checked.
+                throw new AssetImportServiceError('ASSET_IMPORT_ROLLBACK_FAILED', transaction.projectRoot,
+                  '无法确认素材导入的保存结果，已保留本次文件，请先核对工程。', { cause: error });
+              }
+              if (completion) {
                 const preserved = await rollbackCompositeFiles()
                   .catch(cleanupError => { throw deferRecovery(cleanupError, nextProject); });
                 if (preserved) throw deferRecovery(error, nextProject);
               } else {
                 await this.rollbackPendingFiles(transaction.projectRoot, pendingFiles, error);
               }
-              for (const pending of pendingFiles) {
-                if (pending.resultIndex === null) continue;
-                results[pending.resultIndex] = {
-                  sourceName: pending.sourceName,
+              const rolledBackIds = new Set(pendingFiles.flatMap(file => file.asset ? [file.asset.id] : []));
+              for (const [index, result] of results.entries()) {
+                // A later input may have reused an asset written by this very
+                // batch. Its formal identity did not survive the failed save.
+                if (!result.asset || !rolledBackIds.has(result.asset.id)) continue;
+                results[index] = {
+                  sourceName: result.sourceName,
                   status: 'failed',
-                  sha256: pending.sha256,
+                  sha256: result.sha256,
                   asset: null,
                   duplicateOfAssetId: null,
                   code: 'ASSET_IMPORT_SAVE_FAILED',
-                  message:
-                    '素材已回滚：项目保存失败，project.json 和 Asset 列表保持不变。',
+                  message: '素材已回滚：项目保存失败，project.json 和 Asset 列表保持不变。',
                 };
               }
               pendingFiles.length = 0;
@@ -688,7 +705,7 @@ export class AssetImportService {
                 baseRevision: request.baseRevision,
                 savedRevision: request.baseRevision,
                 projectChanged: false,
-                results,
+                results: correlate(),
               };
             }
           } catch (error) {
@@ -716,6 +733,63 @@ export class AssetImportService {
         `Asset import failed for ${request.projectRoot}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       );
+    }
+  }
+
+  private sourceChanged(sourceName: string): AssetImportResult {
+    return { sourceName, status: 'failed', sha256: null, asset: null, duplicateOfAssetId: null,
+      code: 'ASSET_IMPORT_SOURCE_CHANGED', message: `“${sourceName}”已变化，请重新选中素材后导入。` };
+  }
+
+  private hashFailure(sourceName: string): AssetImportResult {
+    return { sourceName, status: 'failed', sha256: null, asset: null, duplicateOfAssetId: null,
+      code: 'ASSET_IMPORT_SOURCE_UNREADABLE', message: `无法读取“${sourceName}”进行 SHA-256 校验。` };
+  }
+
+  private async prepareSource(candidate: AssetImportCandidate): Promise<PreparedAssetSource> {
+    const sourceName = this.sourceName(candidate.sourcePath);
+    const expected = candidate.expectedSourceVersion;
+    if (expected && !await matchesSelectedSource(candidate.sourcePath, expected))
+      return { failure: this.sourceChanged(sourceName) };
+    let canonicalPath: string;
+    let version: string;
+    try {
+      canonicalPath = await realpath(candidate.sourcePath);
+      const stats = await lstat(canonicalPath, { bigint: true });
+      if (!stats.isFile()) throw Error('Not a regular file.');
+      version = expected ?? selectedSourceVersion(stats);
+    } catch {
+      return { failure: expected ? this.sourceChanged(sourceName) : this.inspectionFailure(sourceName,
+        new MediaInspectionError('ASSET_IMPORT_SOURCE_UNREADABLE', `无法读取“${sourceName}”。`)) };
+    }
+    const current = async () => {
+      try {
+        return await realpath(candidate.sourcePath) === canonicalPath &&
+          await matchesSelectedSource(canonicalPath, version);
+      } catch { return false; }
+    };
+    let inspected: InspectedMedia;
+    try {
+      // Inspect the declared filename (including its extension) just as the
+      // legacy path did; the pinned canonical source is used for byte reads.
+      inspected = await this.inspectionService.inspect(candidate.sourcePath, candidate.declaredMimeType);
+    } catch (error) {
+      return { failure: await current() ? this.inspectionFailure(sourceName, error) : this.sourceChanged(sourceName) };
+    }
+    if (candidate.referenceRange && inspected.kind !== 'video') return { failure: this.inspectionFailure(sourceName,
+      new MediaInspectionError('ASSET_IMPORT_UNSUPPORTED_TYPE', '仅视频与 GIF 支持参考选段。')) };
+    try {
+      const { hex: sha256 } = await this.hashService.hashFile(canonicalPath, undefined, version);
+      if (!await current()) throw new SelectedSourceChangedError();
+      const recheckDigest = async () => {
+        if (!await current() ||
+            (await this.hashService.hashFile(canonicalPath, undefined, version)).hex !== sha256 ||
+            !await current()) throw new SelectedSourceChangedError();
+      };
+      return { inspected, sha256, canonicalPath, current, recheckDigest };
+    } catch (error) {
+      return { failure: error instanceof SelectedSourceChangedError || !await current()
+        ? this.sourceChanged(sourceName) : this.hashFailure(sourceName) };
     }
   }
 
@@ -940,7 +1014,7 @@ export class AssetImportService {
       asset: null,
       duplicateOfAssetId: null,
       code: normalized.code,
-      message: normalized.message,
+      message: normalized.code === 'ASSET_IMPORT_SOURCE_UNREADABLE' ? `无法读取“${sourceName}”。` : normalized.message,
     };
   }
 

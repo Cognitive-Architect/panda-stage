@@ -57,9 +57,16 @@ export function createAssetImportFeedback(
   const rejected = response.results.filter(
     (result) => result.status === 'rejected' || result.status === 'failed',
   );
+  const repeatedNames = new Set<string>();
+  const names = new Set<string>();
+  for (const { sourceName } of response.results) {
+    if (names.has(sourceName)) repeatedNames.add(sourceName);
+    names.add(sourceName);
+  }
   const failures = [
     ...rejected.map((result) => ({
-      sourceName: result.sourceName,
+      sourceName: repeatedNames.has(result.sourceName) && result.inputIndex !== undefined
+        ? `第 ${result.inputIndex + 1} 项 · ${result.sourceName}` : result.sourceName,
       message: result.message,
     })),
     ...audioFailures,

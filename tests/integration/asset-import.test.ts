@@ -7,12 +7,14 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AssetImportFileSystemCleanupError,
   AssetImportFileSystemService,
@@ -22,6 +24,7 @@ import {
   AssetImportServiceError,
   type AssetImportRevisionSnapshot,
 } from '../../src/main/services/AssetImportService';
+import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { HashService } from '../../src/main/services/HashService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FlaEmbeddedVideoService } from '../../src/main/services/FlaEmbeddedVideoService';
@@ -629,6 +632,7 @@ describe('asset import integration', () => {
       baseRevision: 0,
       candidates: [
         { sourcePath: source, declaredMimeType: 'image/png' },
+        { sourcePath: source, declaredMimeType: 'image/png' },
       ],
     });
 
@@ -637,9 +641,136 @@ describe('asset import integration', () => {
       code: 'ASSET_IMPORT_SAVE_FAILED',
       asset: null,
     });
+    expect(operation.results[1]).toMatchObject({
+      inputIndex: 1, status: 'failed', code: 'ASSET_IMPORT_SAVE_FAILED', asset: null, duplicateOfAssetId: null,
+    });
     expect(operation.project.assets).toEqual([]);
     expect(await hash(projectFile)).toBe(beforeHash);
     expect(await readdir(path.join(projectRoot, 'assets'))).toEqual([]);
+  });
+
+  it('returns the committed identities when a post-save notification throws after publication', async () => {
+    const { parent, projectRoot, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const source = await externalCopy(parent, '熊猫 图片.png');
+    const service = new AssetImportService({
+      projectService: new ProjectService({
+        onProjectSaved: () => { throw Error('Notification did not finish.'); },
+        onPostSaveError: () => { throw Error('Notification failure could not be reported.'); },
+      }),
+      getCurrentProjectSnapshot, createId: nextId,
+    });
+    const operation = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: Array.from({ length: 2 }, () => ({ sourcePath: source, declaredMimeType: 'image/png' })) });
+    const saved = (await new ProjectService().openReadOnly(projectRoot)).project;
+    expect(saved.assets).toHaveLength(1);
+    expect(operation.projectChanged).toBe(true);
+    expect(operation.savedRevision).toBe(1);
+    expect(operation.results).toMatchObject([
+      { inputIndex: 0, status: 'imported', asset: { id: saved.assets[0]!.id } },
+      { inputIndex: 1, status: 'duplicate', duplicateOfAssetId: saved.assets[0]!.id },
+    ]);
+    expect(await hash(path.join(projectRoot, saved.assets[0]!.relativePath))).toBe(await hash(source));
+    await expectAssetsMatchProject(projectRoot);
+  });
+
+  it('keeps input order when inspection finishes out of order and rejects a prepared source that changes', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const first = await externalCopy(parent, '熊猫 图片.png', 'first.png');
+    const second = await externalCopy(parent, '另一张 图片.png', 'second.png');
+    const sound = await externalCopy(parent, '熊猫 声音.wav', 'third.wav');
+    const firstHash = await hash(first);
+    const soundHash = await hash(sound);
+    const releaseFirst = deferred();
+    const inspections = new MediaInspectionService();
+    const inspect = inspections.inspect.bind(inspections);
+    const completion: string[] = [];
+    vi.spyOn(inspections, 'inspect').mockImplementation(async (file, mime) => {
+      if (file === first) await releaseFirst.promise;
+      const result = await inspect(file, mime);
+      if ([first, second, sound].includes(file)) completion.push(file);
+      if (file === second) releaseFirst.resolve();
+      return result;
+    });
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId,
+      inspectionService: inspections, faults: { afterFileRegistered: async () => {
+        // All preparation in the bounded group has completed before the first
+        // safe publication; a later input must not adopt newly substituted bytes.
+        if (completion.length === 3) {
+          await copyFile('tests/fixtures/assets/熊猫 图片.png', second);
+          completion.push('substituted');
+        }
+      } } });
+    const operation = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [
+        { sourcePath: first, declaredMimeType: 'image/png' },
+        { sourcePath: second, declaredMimeType: 'image/png' },
+        { sourcePath: sound, declaredMimeType: 'audio/wav' },
+      ] });
+    expect(completion.indexOf(second)).toBeLessThan(completion.indexOf(first));
+    expect(operation.results).toMatchObject([
+      { inputIndex: 0, status: 'imported', asset: { kind: 'image', sha256: firstHash } },
+      { inputIndex: 1, status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED', asset: null },
+      { inputIndex: 2, status: 'imported', asset: { kind: 'audio', sha256: soundHash } },
+    ]);
+    expect((await projectService.open(projectRoot)).project.assets).toEqual(operation.project.assets);
+    expect(operation.project.assets.map(asset => asset.sha256)).toEqual([firstHash, soundHash]);
+    await expectAssetsMatchProject(projectRoot);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps distinct input identities when native parent traversal is not lexical path normalization', async () => {
+    const { parent, projectRoot, projectService, assetImportService, created } = await harness();
+    const root = path.join(parent, 'native-paths');
+    const first = await externalCopy(parent, '熊猫 图片.png', 'same.png', 'native-paths');
+    const second = await externalCopy(parent, '另一张 图片.png', 'same.png', 'native-paths/real');
+    const nested = path.join(root, 'real', 'nested');
+    await mkdir(nested);
+    const alias = path.join(root, 'link');
+    await symlink(nested, alias, 'dir');
+    const traversed = alias + '/../same.png';
+    expect(path.resolve(traversed)).toBe(path.resolve(first));
+    expect(await hash(traversed)).toBe(await hash(second));
+    const operation = await assetImportService.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [first, traversed, traversed].map(sourcePath => ({ sourcePath, declaredMimeType: 'image/png' })) });
+    expect(operation.results.map(row => row.inputIndex)).toEqual([0, 1, 2]);
+    expect(operation.results[0]?.sourceId).not.toBe(operation.results[1]?.sourceId);
+    expect(operation.results[1]?.sourceId).toBe(operation.results[2]?.sourceId);
+    expect(operation.results[0]?.asset?.id).not.toBe(operation.results[1]?.asset?.id);
+    expect(operation.results[2]?.duplicateOfAssetId).toBe(operation.results[1]?.asset?.id);
+    expect((await projectService.openReadOnly(projectRoot)).project.assets).toHaveLength(2);
+  });
+
+  it('does not claim a duplicate from an earlier hash when current source bytes changed despite stable metadata', async () => {
+    const { parent, projectRoot, projectService, assetImportService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const old = await externalCopy(parent, '熊猫 图片.png', 'old.png');
+    const candidate = await externalCopy(parent, '熊猫 图片.png', 'candidate.png');
+    const alternate = await externalCopy(parent, '另一张 图片.png', 'alternate.png');
+    expect((await readFile(candidate)).length).toBe((await readFile(alternate)).length);
+    expect(await hash(candidate)).not.toBe(await hash(alternate));
+    const seeded = await assetImportService.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [{ sourcePath: old, declaredMimeType: 'image/png' }] });
+    const fresh = await externalCopy(parent, '熊猫 声音.wav', 'fresh.wav');
+    const hashes = new HashService();
+    const readHash = hashes.hashFile.bind(hashes);
+    const canonicalCandidate = await realpath(candidate);
+    let laterRead = false;
+    // Model a filesystem where replacement bytes can be read while metadata
+    // still matches. The two real fixture digests are different but their byte
+    // lengths are equal. Only the hash reader sees the changed bytes.
+    vi.spyOn(hashes, 'hashFile').mockImplementation(async (...args) =>
+      args[0] === canonicalCandidate && laterRead ? readHash(alternate) : readHash(...args));
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId,
+      hashService: hashes, faults: { afterFileRegistered: () => { laterRead = true; } } });
+    const operation = await service.importCandidates({ projectRoot, project: seeded.project, baseRevision: seeded.savedRevision,
+      candidates: [
+        { sourcePath: fresh, declaredMimeType: 'audio/wav' },
+        { sourcePath: candidate, declaredMimeType: 'image/png' },
+      ] });
+    expect(operation.results[0]).toMatchObject({ status: 'imported', asset: { kind: 'audio' } });
+    expect(operation.results[1]).toMatchObject({ inputIndex: 1, status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED',
+      asset: null, duplicateOfAssetId: null });
+    expect((await projectService.openReadOnly(projectRoot)).project.assets.map(asset => asset.id)).toEqual([
+      seeded.project.assets[0]!.id, operation.results[0]!.asset!.id,
+    ]);
   });
 
   it('rejects a queued same-revision import before copy, then preserves both assets after retry', async () => {
