@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { nativeActionFace } from '../../src/domain/selectors/nativeActionFace';
+import { nativeActionFace, nativeActionFaceFromVisual } from '../../src/domain/selectors/nativeActionFace';
+import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
+import { isFlaGraphicDefinition } from '../../src/domain/models/animation';
+import { graphicFaceProject } from '../helpers/graphicFaceProject';
 import type { FlaGraphicStructureFrame, FlaGraphicStructureNode } from '../../src/domain/models/flaGraphicStructure';
 import { invertAffineMatrix, multiplyAffineMatrices, projectAffinePoint } from '../../src/shared/affine-matrix';
 import { buildProject, IDS } from './domain/testProject';
@@ -64,6 +67,43 @@ describe('native action face placement', () => {
       children: [shape('c')],
     }] });
     expect(nativeActionFace(next, [], rest)?.layerIndex).toBe(1);
+  });
+
+  it('uses expanded symbol paths and evaluated transforms, including the SVG origin exactly once', () => {
+    const project = graphicFaceProject();
+    const definition = project.animations.find(isFlaGraphicDefinition)!;
+    const structure = definition.structure!;
+    structure.frames[0] = frame('anonymous',
+      { ...shape('foreground', 40, 10), drawOrder: 2 },
+      { type: 'symbol', symbolRef: '头部', nestedDefinitionId: 'head', id: 'instance',
+        localTransform: { ...identity, tx: 40, ty: 70 }, drawOrder: 1 },
+      { ...shape('background', 180, 180), drawOrder: 0 });
+    structure.symbolDefinitions = {
+      head: {
+        symbolRef: '头部', sourceFrameCount: 13,
+        children: [{ ...shape('skin'), sourceAddress: 'head/skin', fallbackAssetId: IDS.assetChar }],
+        timeline: { tracks: [{
+          trackId: 'addr:head/skin',
+          keyframes: [0, 250].map(timeMs => ({
+            timeMs, easing: 'linear' as const,
+            transform: { tx: timeMs / 5, ty: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 },
+          })),
+        }] },
+      },
+    };
+    const at = (internalTimeMs: number) => evaluateFlaGraphicVisual({
+      definition, frameOrdinal: 0, mode: 'instance', internalTimeMs,
+    })!;
+    const first = nativeActionFaceFromVisual(at(0), project.assets)!;
+    expect(first).toMatchObject({
+      layerIndex: 0, nodeIndex: 1, path: ['instance', 'skin'],
+      matrix: { a: 100, b: 0, c: 0, d: 120, tx: 50, ty: 50 },
+    });
+    const later = at(250);
+    const current = nativeActionFaceFromVisual(later, project.assets, first, ['instance'])!;
+    expect(current.matrix.tx).toBeCloseTo(100);
+    expect(current.path).toEqual(later.layers![0]!.nodes[1]!.children[0]!.path);
+    expect(nativeActionFaceFromVisual({ ...later, layers: null }, project.assets, first)).toBeUndefined();
   });
 
   it('honors a manual subtree path only within its own hierarchy', () => {

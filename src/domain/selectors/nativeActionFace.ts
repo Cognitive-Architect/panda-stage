@@ -1,11 +1,11 @@
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
-import type { EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
+import type { EvaluatedFlaGraphicNode, EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { applyFlaGraphicSubtreeViewBox, type FlaGraphicStructureNode } from '../models/flaGraphicStructure';
 import type { Project } from '../models/project';
 import { findAssetById } from './projectCollectionIndex';
 
 export interface NativeActionFace {
-  /** Source array positions, before any render-time sorting by drawOrder. */
+  /** Top-level positions in the supplied frame or evaluated visual's layer arrays. */
   readonly layerIndex: number;
   readonly nodeIndex: number;
   /** Maps a unit face rectangle to raw Graphic coordinates, before subtracting the anchor. */
@@ -32,24 +32,52 @@ export function nativeActionFace(
   reference?: NativeActionFace,
   nodePath?: readonly string[],
 ): NativeActionFace | undefined {
-  let best: NativeActionFace | undefined;
+  return locateFace(frame.layers, assets, reference, nodePath);
+}
+
+type LocatedFace = NativeActionFace & { readonly path: readonly string[] };
+type Node = FlaGraphicStructureNode | EvaluatedFlaGraphicNode;
+
+/** Use the resolved timeline, visibility and symbol hierarchy in actual paint order. */
+export function nativeActionFaceFromVisual(
+  visual: EvaluatedFlaGraphicVisual,
+  assets: Project['assets'],
+  reference?: NativeActionFace,
+  nodePath?: readonly string[],
+): LocatedFace | undefined {
+  return locateFace(visual.layers ?? [], assets, reference, nodePath);
+}
+
+function locateFace(
+  layers: readonly { name: string; nodes: readonly Node[] }[],
+  assets: Project['assets'],
+  reference?: NativeActionFace,
+  nodePath?: readonly string[],
+): LocatedFace | undefined {
+  let best: LocatedFace | undefined;
   let bestRank = 0;
   let bestArea = 0;
   let ambiguous = false;
 
   function visit(
-    node: FlaGraphicStructureNode, layerIndex: number, nodeIndex: number,
-    parent: AffineMatrix2D, depth: number, label: number,
+    item: Node, layerIndex: number, nodeIndex: number,
+    parent: AffineMatrix2D, parentPath: readonly string[], label: number,
   ): void {
-    if (nodePath && depth < nodePath.length && node.id !== nodePath[depth]) return;
-    const world = multiplyAffineMatrices(parent, node.localTransform);
+    const evaluated = 'source' in item ? item : undefined;
+    if (evaluated && !evaluated.renderable) return;
+    const node = 'source' in item ? item.source : item;
+    const path = evaluated?.path ?? [...parentPath, node.id];
+    if (nodePath && path.some((id, i) => i < nodePath.length && id !== nodePath[i])) return;
+    const world = evaluated?.worldTransform ?? multiplyAffineMatrices(parent, node.localTransform);
     if (node.type === 'group' || node.type === 'symbol') {
       if (node.opacity === 0) return;
       const rank = node.type === 'symbol' ? Math.max(label, faceLabel(node.symbolRef)) : label;
-      for (const child of node.children ?? []) visit(child, layerIndex, nodeIndex, world, depth + 1, rank);
+      for (const child of evaluated?.children ?? node.children ?? []) {
+        visit(child, layerIndex, nodeIndex, world, path, rank);
+      }
       return;
     }
-    if (nodePath && depth + 1 < nodePath.length) return;
+    if (nodePath && path.length < nodePath.length) return;
     if (node.type === 'opaque' && (node.opaqueKind !== 'shape' || node.fallbackScope !== 'subtree')) return;
     const assetId = node.type === 'bitmap' ? node.assetId : node.fallbackAssetId;
     const contours = node.type === 'opaque' ? node.coveragePathData : undefined;
@@ -64,7 +92,8 @@ export function nativeActionFace(
     const asset = node.type === 'bitmap' ? findAssetById(assets, assetId) : undefined;
     const box = node.type === 'opaque' ? node.fallbackViewBox : asset?.kind === 'image' ? asset : undefined;
     if (!box || !box.width || !box.height) return;
-    const matrix = multiplyAffineMatrices(applyFlaGraphicSubtreeViewBox(node, world), {
+    // Evaluation already composed the isolated SVG's viewBox origin.
+    const matrix = multiplyAffineMatrices(evaluated ? world : applyFlaGraphicSubtreeViewBox(node, world), {
       a: box.width, b: 0, c: 0, d: box.height, tx: 0, ty: 0,
     });
     if (!invertAffineMatrix(matrix)) return;
@@ -76,16 +105,16 @@ export function nativeActionFace(
       if (shared || area === bestArea) ambiguous = true;
       if (shared || area <= bestArea) return;
     }
-    best = { layerIndex, nodeIndex, matrix, contours, assetId };
+    best = { layerIndex, nodeIndex, matrix, contours, assetId, path };
     bestArea = area;
     bestRank = rank;
     ambiguous = false;
   }
 
   const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
-  frame.layers.forEach((layer, layerIndex) => {
+  layers.forEach((layer, layerIndex) => {
     const label = faceLabel(layer.name);
-    layer.nodes.forEach((node, nodeIndex) => visit(node, layerIndex, nodeIndex, identity, 0, label));
+    layer.nodes.forEach((node, nodeIndex) => visit(node, layerIndex, nodeIndex, identity, [], label));
   });
   return ambiguous ? undefined : best;
 }
