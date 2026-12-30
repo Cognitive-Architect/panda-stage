@@ -231,6 +231,7 @@ function mouthExpressionFallback(
   return {
     ...evaluated,
     assetId: fallbackAssetId ?? '',
+    ...(evaluated.mouthPose?.target.kind === 'mouth' && { mouthFallbackPartId: evaluated.mouthPose.target.partId }),
     mouthPose: undefined,
     talkingAnimationElapsedMs: undefined,
     mouthOverrideAssetId: null,

@@ -70,9 +70,11 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
   if (!snapshot || !character) return null;
 
   const needsMouthTarget = !pose && character.mode === 'adaptive-parts' && !character.faceBinding;
+  const mouthTargets = character.mode === 'adaptive-parts'
+    ? character.parts.filter(part => part.partId !== character.faceBinding?.targetPartId) : [];
   const mouthPart = character.mode === 'adaptive-parts' && initialMouth?.projectRoot === snapshot.projectRoot &&
     initialMouth.characterId === character.id
-    ? character.parts.find((part) => part.partId === initialMouth.partId)
+    ? mouthTargets.find((part) => part.partId === initialMouth.partId)
     : undefined;
   const partSource = !pose && mouthPart ? resolveCharacterPartVisualSource(mouthPart) : undefined;
   const scopedGraphic = partSource?.kind === 'fla-graphic' && (
@@ -170,7 +172,7 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
         else setInitialMouth(partId === 'face' ? undefined : { projectRoot: snapshot.projectRoot, characterId: character.id, partId });
       }}>
       {needsMouthTarget ? <option value="" disabled>请选择嘴部零件</option> : <option value="face" disabled={!character.faceBinding}>整脸</option>}
-      {character.parts.map((part) => <option key={part.partId} value={part.partId}>{part.displayName ?? '独立部件'}</option>)}
+      {mouthTargets.map((part) => <option key={part.partId} value={part.partId}>{part.displayName ?? '独立部件'}</option>)}
     </select></label>
   ) : null;
   function chooseSource(source: MouthPoseSource) {

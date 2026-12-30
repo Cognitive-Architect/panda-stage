@@ -566,6 +566,7 @@ export function applyProductPreviewMouthFallback(
     return {
       ...layer,
       assetId: activeFace.fallbackAssetId ?? '',
+      ...(layer.mouthPose?.target.kind === 'mouth' && { mouthFallbackPartId: layer.mouthPose.target.partId }),
       mouthPose: undefined,
       talkingAnimationElapsedMs: undefined,
       mouthOverrideAssetId: null,

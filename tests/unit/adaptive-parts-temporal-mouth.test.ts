@@ -331,16 +331,21 @@ it.each([[false, true], [true, true], [true, false]])('replaces one independent 
   expect(visualAt(650)).toEqual(before);
 });
 
-it('uses one independent mouth for open/rest cues without a full-face open image, including preview and export', () => {
+it.each([false, true])('uses one independent mouth for open/rest cues and restores a grouped mouth (FLA subtree=%s)', (subtree) => {
   const { project, shotId, layerId, characterId, angryExprId, smileExprId } = buildPhaseBProject({ includeMouth: false });
   const mouthId = crypto.randomUUID(), closedAsset = crypto.randomUUID();
   const open = crypto.randomUUID(), rest = crypto.randomUUID();
   const target = { kind: 'mouth', partId: mouthId };
+  const originalMouth = subtree ? {
+    partId: mouthId, displayName: '子元件嘴', source: { kind: 'manual', sourceId: closedAsset },
+    drawOrder: 2, visible: true, restTransform: { a: 1, b: 0, c: 0, d: 1, tx: -10, ty: -30 },
+    visualSource: { kind: 'fla-graphic', animationId: faceSource(0).animationId, nodePath: ['face-0'], poseFrameOrdinal: 0 },
+  } : makeWholePart(mouthId, '嘴', closedAsset, 100, 100, 2, -10, -30);
   let edited = ProjectSchema.parse({
     ...project, assets: [...project.assets, imageAsset(closedAsset, '闭嘴', 100, 100)],
     characters: project.characters.map(character => character.id === characterId && character.mode === 'adaptive-parts'
       ? { ...character, faceBinding: { ...character.faceBinding, keepBase: true, replacePartIds: [mouthId] },
-        parts: [...character.parts, makeWholePart(mouthId, '嘴', closedAsset, 100, 100, 2, -10, -30)],
+        parts: [...character.parts, originalMouth],
         mouthPoseSet: {
           poses: [
             { id: rest, name: '闭嘴', target, source: { kind: 'image', assetId: closedAsset } },
@@ -371,7 +376,8 @@ it('uses one independent mouth for open/rest cues without a full-face open image
   const features = [PART_BODY_ASSET, PART_FACE_ASSET, EXPR_SMILE_ASSET];
   expect(inspect(0)).toEqual([...features, closedAsset]);
   expect(inspect(250)).toEqual([...features, MOUTH_OPEN_ASSET]);
-  expect(inspect(250, MOUTH_OPEN_ASSET)).toEqual([...features, closedAsset]);
+  const restored = [...features, subtree ? undefined : closedAsset];
+  expect(inspect(250, MOUTH_OPEN_ASSET)).toEqual(restored);
   expect(inspect(500)).toHaveLength(3);
   expect(inspect(625)).toEqual([...features, MOUTH_OPEN_ASSET]);
   expect(inspect(750)).toEqual([...features, closedAsset]);
@@ -380,7 +386,8 @@ it('uses one independent mouth for open/rest cues without a full-face open image
   const missing = new Set([MOUTH_OPEN_ASSET]);
   const preview = applyProductPreviewMouthFallback(edited, shot, frame, missing);
   const fallback = resolveLayerVisualParts(edited, shot, preview.layers.find(layer => layer.id === layerId)!, 250);
-  expect(fallback.parts.filter(part => part.visible).map(part => part.assetId)).toEqual([...features, closedAsset]);
+  expect(fallback.parts.filter(part => part.visible).map(part => part.assetId)).toEqual(restored);
+  if (subtree) expect(fallback.parts.at(-1)?.flaGraphic?.resourceAssetIds).toContain(IDS.assetChar);
   readyAssetIds.delete(MOUTH_OPEN_ASSET);
   const editor = resolveEditorTemporalAssetResolution(edited, shot, frame, readyAssetIds, new Map(), undefined, missing);
   expect(editor.visualsByLayer.get(layerId)?.parts).toEqual(fallback.parts);
@@ -428,6 +435,7 @@ it.each(['whole image', 'cropped image', 'bound face'])('preserves the first ind
   const add = [...details.querySelectorAll('button')].find(button => button.textContent === '添加姿态')!;
   const target = details.querySelector('select')!;
   expect(target.value).toBe(bound ? 'face' : '');
+  expect([...target.options].some(option => option.value === PART_FACE_ID)).toBe(!bound);
   expect(target.options[1]?.value).toBe(PART_BODY_ID);
   expect(add.disabled).toBe(!bound);
   if (!bound) act(() => add.click());

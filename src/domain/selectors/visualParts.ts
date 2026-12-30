@@ -1028,11 +1028,6 @@ function projectAdaptivePartsFaceVisual(input: {
     for (const { target } of character.mouthPoseSet.poses) {
       if (target.kind !== 'mouth') continue;
       if (wholeFace || (input.preservePartId && target.partId !== input.preservePartId)) replaceSet.add(target.partId);
-      // Preview can clear a missing pose and request its original Part directly.
-      else if (!evaluated.mouthPose && evaluated.assetId && parts.some(part =>
-        adaptivePartIdOfSource(part.source) === target.partId && part.assetId === evaluated.assetId)) {
-        replaceSet.delete(target.partId);
-      }
     }
   }
   for (const part of parts) {
@@ -2546,6 +2541,7 @@ function resolveLayerVisualPartsBase(
       parts,
       evaluated,
       sourceExpressionId: source.expressionId,
+      preservePartId: evaluated.mouthFallbackPartId,
       validImageAssetIds,
       isImageUnavailable,
     });
