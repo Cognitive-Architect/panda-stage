@@ -71,7 +71,13 @@ const retentionMs = 15 * 60_000;
 const maxReceipts = 12;
 const SAVED_OBSERVATION_READ_BYTES = 1024 * 1024;
 const maxPriorityOvertakes = 3;
-const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
+// Admission, repeated reads and cancellation all describe the same observation.
+// Add job controls only after the caller has projected the authorized view.
+const ok = (data: Record<string, unknown>): DesktopAutomationResult => {
+  const result = { ok: true as const, data };
+  return data.jobId && data.status && typeof data.kind === 'string' && data.kind.endsWith('-observation')
+    ? liveJobReceipt('observation', result) : result;
+};
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
 /** Project the already-authorized ordinary observation receipt. Neither
@@ -4557,10 +4563,6 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   function inspect(cmd: JobCommand): DesktopAutomationResult {
-    return liveJobReceipt('observation', inspectObservation(cmd));
-  }
-
-  function inspectObservation(cmd: JobCommand): DesktopAutomationResult {
     const batch = consumers.get(cmd.jobId)?.batch ?? batches.get(cmd.jobId);
     if (batch) {
       const describeResult = (materializePrefix = true) => batch.silhouette ? describeSilhouette(batch, batch.silhouette)
@@ -5389,13 +5391,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           current = current && sameSnapshot(getIdentity(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
         }
         if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');
-        return liveJobReceipt('observation', ok(observationStatusView(
-          describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'), cmd.receiptMode)));
+        return ok(observationStatusView(
+          describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'), cmd.receiptMode));
       }
       const job = jobs.get(cmd.jobId);
       if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);
       if (!await canDeliver(job)) return fail('REVISION_CONFLICT', '表演认可或保存来源已变化，请重新查找。');
-      return liveJobReceipt('observation', ok(observationStatusView(job.protectedWindow ? describeProgress(job) : describe(job), cmd.receiptMode)));
+      return ok(observationStatusView(job.protectedWindow ? describeProgress(job) : describe(job), cmd.receiptMode));
     },
     inspect,
 

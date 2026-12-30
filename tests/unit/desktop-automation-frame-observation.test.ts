@@ -621,6 +621,7 @@ describe('formal desktop frame observation', () => {
       await observation.whenSettled(jobId);
       expect(data(observation.inspect(status))).toEqual({
         jobId, kind: 'frame-observation', status: 'completed', cancelling: false,
+        jobType: 'observation', phase: 'completed', nextActions: ['job.status'],
       });
       expect(data(await observation.inspectAuthorized(status))).toMatchObject({
         status: 'completed', frames: [{ shotTimeMs: 42, path: expect.any(String) }],
