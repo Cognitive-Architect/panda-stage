@@ -1176,8 +1176,8 @@ function matchesEvidenceBoundLinearStroke(
 
 // Compact XFL uses the same round fixed-width stroke as solid ink and
 // ordinary pad/sRGB paint. Validate color stops and matrix values below in
-// parseLinearGradientPaint, including the held color after the second stop.
-function isSimpleTwoStopStroke(solidStrokeXml: string, gradientBlock: string): boolean {
+// parseLinearGradientPaint, including the held color after the last stop.
+function isSimpleFixedWidthGradientStroke(solidStrokeXml: string, gradientBlock: string): boolean {
   const ink = xmlAttributes(solidStrokeXml.match(/<SolidStroke\b[^>]*>/u)?.[0]);
   if (!ink || !hasExactAttributeNames(ink, ['scaleMode', 'weight']) ||
       ink.scaleMode !== 'normal' || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
@@ -1186,7 +1186,10 @@ function isSimpleTwoStopStroke(solidStrokeXml: string, gradientBlock: string): b
   if (!hasExactAttributeNames(matrix, ['a', 'd', 'tx', 'ty']) &&
       !hasExactAttributeNames(matrix, ['a', 'b', 'c', 'd', 'tx', 'ty'])) return false;
   const stops = extractSelfClosingTags(gradientBlock, 'GradientEntry');
-  return stops.length === 2 && stops.every(tag => hasExactAttributeNames(xmlAttributes(tag), ['color', 'ratio']));
+  const fullRangeTriple = stops.length === 3 && xmlAttributes(stops[0])?.ratio === '0' &&
+    xmlAttributes(stops[2])?.ratio === '1';
+  return (stops.length === 2 || fullRangeTriple) &&
+    stops.every(tag => hasExactAttributeNames(xmlAttributes(tag), ['color', 'ratio']));
 }
 
 function hasExplicitSafeLinearStrokeSemantics(
@@ -1939,7 +1942,7 @@ function parseSolidStrokeStyle(
     if (!gradientBlock) return unsupported('linear-gradient stroke paint structure');
     const matchesEvidence = matchesEvidenceBoundLinearStroke(style, solidStrokeXml);
     const supportedPaint = hasExplicitSafeLinearStrokeSemantics(solidStrokeXml, gradientBlock) ||
-      (!variableWidth.block && isSimpleTwoStopStroke(solidStrokeXml, gradientBlock));
+      (!variableWidth.block && isSimpleFixedWidthGradientStroke(solidStrokeXml, gradientBlock));
     const closedStructure = hasClosedLinearStrokeStructure(
       style,
       solidStrokeXml,
