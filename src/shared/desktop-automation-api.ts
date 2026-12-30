@@ -1521,10 +1521,18 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     sheet: z.strictObject({
       version: z.literal(1), backgroundLayerId: z.uuid().optional(),
       lines: z.array(z.strictObject({
-        characterId: z.uuid(), layerId: z.uuid(), assetId: z.uuid(), startMs: TimeMsSchema,
+        characterId: z.uuid(), layerId: z.uuid(), assetId: z.uuid().optional(), startMs: TimeMsSchema,
         mode: z.enum(['spoken', 'thought']), text: z.string().trim().min(1).max(8000),
         action: z.strictObject({ actionId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
-      })).min(1).max(100),
+        schedule: z.strictObject({
+          durationMs: z.int().positive().optional(),
+          sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+          subtitle: z.boolean().optional(), autoSpeech: z.boolean().optional(),
+        }).optional(),
+      }).refine(line => !!line.assetId || !!line.schedule, '录音或首排设置不能为空。')
+        .refine(line => line.assetId ? line.schedule?.durationMs === undefined
+          : line.schedule?.sourceStartMs === undefined && line.schedule?.sourceEndMs === undefined,
+        '录音时长来自解码，只有未配音对白可指定估时；裁切需要录音。')).min(1).max(100),
       sounds: z.array(z.strictObject({ assetId: z.uuid(), startMs: TimeMsSchema,
         volume: z.number().min(0).max(1).optional() })).max(100).optional(),
       camera: z.array(z.strictObject({ timeMs: TimeMsSchema, zoom: z.number().positive(),

@@ -6,6 +6,7 @@ import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-spe
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { AudioClipService } from '../../domain/services/AudioClipService';
 import { upsertCharacterActionEvent } from '../../domain/services/CharacterActionEventService';
+import { estimateUnvoicedDialogueDurationMs } from '../../domain/services/AutoSubtitleAudioService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { LayerMotionService } from '../../domain/services/LayerMotionService';
 import { prepareShotCamera, setShotCameraKey } from '../../domain/shot-camera';
@@ -32,7 +33,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const assets = window.pandaStage.assets;
   const sources = command.name === 'episode.retake' ? command.lines : [...command.sheet.lines, ...(command.sheet.sounds ?? [])];
   for (const { assetId } of sources) {
-    if (lengths.has(assetId)) continue;
+    if (!assetId || lengths.has(assetId)) continue;
     const asset = snapshot.project.assets.find(a => a.id === assetId);
     const unavailable = (): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST',
       message: '无法使用录音 ' + assetId + '，请检查素材文件、许可和时长。' });
@@ -81,14 +82,29 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
   };
   let next = project;
   const current = () => next.shots.find(s => s.id === shotId)!;
-  const lines = sheet.lines.map(({ layerId, characterId, assetId, startMs: requested, text, mode: delivery, action }, index) => {
+  const lines = sheet.lines.map(({ layerId, characterId, assetId, startMs: requested, text, mode: delivery, action, schedule }, index) => {
     const label = title + '第 ' + (index + 1) + ' 句';
     const layer = resolveDialogueSpeakerLayer(shot, { characterId, speakerLayerId: layerId });
     if (!layer || layer.locked) throw Error(label + '的出场与演员不符或已锁定，请核对出场。');
-    const startMs = requested;
-    const endMs = startMs + audioLength(assetId);
-    if (endMs > shot.durationMs) throw Error(label + '录音超出镜头，请将镜头延长至至少 ' + endMs + ' ms。');
+    const startMs = schedule ? snap(requested) : requested;
+    const offsetMs = schedule?.sourceStartMs ?? 0;
+    let durationMs: number;
+    if (assetId) {
+      const length = audioLength(assetId);
+      // New first-pass scheduling requires verified playable bytes, not header estimates.
+      if (schedule && !decoded?.has(assetId)) throw Error(label + '录音 ' + assetId + ' 尚未核对可播放时长。');
+      const sourceEnd = schedule?.sourceEndMs ?? length;
+      if (sourceEnd > length || sourceEnd <= offsetMs) throw Error(label + '录音 ' + assetId + ' 的裁切超出可播放时长。');
+      durationMs = sourceEnd - offsetMs;
+    } else {
+      durationMs = schedule?.durationMs ?? estimateUnvoicedDialogueDurationMs(text);
+    }
+    const endMs = startMs + durationMs;
+    if (endMs > shot.durationMs) throw Error(label + '对白超出镜头，请将镜头延长至至少 ' + endMs + ' ms。');
     const thought = delivery === 'thought';
+    const speechDisabled = thought || schedule?.autoSpeech === false;
+    const subtitleHidden = schedule?.subtitle === false;
+    const durationMode = !assetId && schedule?.durationMs !== undefined ? 'manual' : 'auto';
     const intersects = (range: { startMs: number; endMs: number }) => range.startMs < endMs && startMs < range.endMs;
     const overlaps = current().dialogues.filter(d =>
       (d.speakerLayerId === undefined ? d.characterId === characterId : d.speakerLayerId === layerId) &&
@@ -97,9 +113,11 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
     if (line) {
       const clip = current().audioClips.find(c => c.id === line?.audioClipId);
       if (overlaps.length !== 1 || line.text !== text || line.characterId !== characterId || line.voiceSplice ||
-          line.startMs !== startMs || line.endMs !== endMs || !!line.autoSpeechDisabled !== thought ||
-          clip?.assetId !== assetId || clip.startMs !== startMs || clip.endMs !== endMs || clip.offsetMs ||
-          clip.muted || !clip.volume) {
+          line.startMs !== startMs || line.endMs !== endMs || !!line.autoSpeechDisabled !== speechDisabled ||
+          (schedule && (!!line.subtitleHidden !== subtitleHidden || line.audioDurationMode !== durationMode ||
+            line.speakerLayerId !== layerId || (line.voiceContext === 'thought') !== thought)) ||
+          (assetId ? clip?.assetId !== assetId || clip.startMs !== startMs || clip.endMs !== endMs ||
+            clip.offsetMs !== offsetMs || clip.muted || !clip.volume : line.audioClipId !== undefined || !!line.preparedAudio)) {
         throw Error(label + '与已有对白冲突，请检查演法、录音和时间。');
       }
       // Pin an old implicit speaker before a second appearance can make it ambiguous.
@@ -107,11 +125,12 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
         next = new DialogueService().update(next, { shotId, dialogueId: line.id, speakerLayerId: layerId });
       }
     } else {
-      const result = new DialogueService().createManyTimedWithAudio(next, { shotId, lines: [{
-        characterId, speakerLayerId: layerId, text, audioAssetId: assetId, startMs, endMs,
-        voiceContext: thought ? 'thought' : 'speech', presentation: { autoSpeechDisabled: thought },
+      const service = new DialogueService();
+      const result = service.createManyTimed(next, { shotId, lines: [{
+        characterId, speakerLayerId: layerId, text, audioAssetId: assetId, startMs, endMs, offsetMs, durationMode,
+        voiceContext: thought ? 'thought' : 'speech', presentation: { autoSpeechDisabled: speechDisabled },
       }] });
-      next = result.project;
+      next = subtitleHidden ? service.update(result.project, { shotId, dialogueId: result.dialogueIds[0]!, subtitleHidden: true }) : result.project;
       line = current().dialogues.find(d => d.id === result.dialogueIds[0])!;
     }
     let actionEventId: string | undefined;
@@ -130,6 +149,7 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
       actionEventId = findAction()?.id;
     }
     return { layerId, characterId, assetId, mode: delivery, startMs, endMs, action: actionRange, voiceProfileId: line.voiceProfileId,
+      ...(schedule && { offsetMs, durationMode, subtitle: !subtitleHidden, autoSpeech: !speechDisabled, durationBasis: assetId ? 'decoded' : schedule.durationMs !== undefined ? 'manual' : 'estimated' }),
       ...(mode === 'apply' && { dialogueId: line.id, audioClipId: line.audioClipId, actionEventId }) };
   });
   const sounds = (sheet.sounds ?? []).map(({ assetId, startMs: requested, volume = 1 }) => {

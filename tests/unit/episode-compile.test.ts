@@ -1,5 +1,6 @@
-import { afterEach, expect, it } from 'vitest';
-import { CharacterService, DialogueService, ProjectSchema } from '../../src/domain';
+import { afterEach, expect, it, vi } from 'vitest';
+import { CharacterService, DialogueService, ProjectSchema, evaluateShotAtTime, projectShotDialogueVisual } from '../../src/domain';
+import { prepareEpisodeAudio } from '../../src/renderer/shell/desktopAutomationEpisode';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -11,7 +12,7 @@ function execute(command: unknown, episodeAudioMs?: ReadonlyMap<string, number>)
     requestId: crypto.randomUUID(), sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command,
   }), episodeAudioMs }, () => false);
 }
-afterEach(() => store.clear());
+afterEach(() => { vi.unstubAllGlobals(); store.clear(); });
 
 function setup(locked = false, implicit = false, contextualVoices = false) {
   const base = buildProject();
@@ -122,4 +123,80 @@ it('formal episode scene compilation chooses the actor thought default without c
     { voiceProfileId: thought, voiceContext: 'thought', voiceProfileInherits: true, autoSpeechDisabled: true },
   ]);
   expect(run()).toMatchObject({ ok: true, data: { changed: false } });
+});
+
+it('first-pass scheduling creates only the explicit occurrence, uses decoded trim and leaves independent imports on Undo', () => {
+  const { run, sheet, second, snapshot } = setup();
+  const before = snapshot().project;
+  const input = { version: 1, lines: [{ ...sheet.lines[0], layerId: second, startMs: 49,
+    schedule: { sourceStartMs: 100, sourceEndMs: 800, subtitle: true, autoSpeech: true } }] };
+  expect(run(input, 'plan', 840)).toMatchObject({ ok: true, data: { changed: false, status: 'planned',
+    lines: [{ startMs: 42, endMs: 742, durationBasis: 'decoded', offsetMs: 100 }] } });
+  expect(snapshot().project).toBe(before);
+  expect(run(input, 'apply')).toMatchObject({ ok: false, message: expect.stringMatching(/尚未核对/) });
+  expect(run(input, 'apply', 790)).toMatchObject({ ok: false, message: expect.stringMatching(/裁切超出/) });
+  expect(snapshot().project).toBe(before);
+  expect(run(input, 'apply', 840)).toMatchObject({ ok: true });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(snapshot().project)));
+  saved.characters[0]!.mouthOpenAssetId = IDS.assetChar2;
+  const shot = saved.shots[0]!;
+  const visual = projectShotDialogueVisual(saved, shot, evaluateShotAtTime(shot, 200, saved));
+  expect(visual.layers.find(layer => layer.id === second)?.mouthOverrideAssetId).toBe(IDS.assetChar2);
+  expect(visual.layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId).not.toBe(IDS.assetChar2);
+  expect(shot.dialogues).toMatchObject([{ speakerLayerId: second, text: '正说', startMs: 42, endMs: 742, autoSpeechDisabled: false }]);
+  expect(shot.dialogues).toHaveLength(1);
+  expect(shot.audioClips).toMatchObject([{ assetId: sheet.lines[0]!.assetId, role: 'dialogue', startMs: 42, endMs: 742, offsetMs: 100 }]);
+  expect(run(input, 'apply', 840)).toMatchObject({ ok: true, data: { status: 'reused' } });
+  store.undo();
+  expect(snapshot().project).toEqual(before);
+});
+
+it('unvoiced planning estimates or respects manual duration and supports opt-out without touches to existing lines', () => {
+  const { run, sheet, snapshot, second } = setup();
+  const line = { characterId: IDS.character, layerId: second, startMs: 100, mode: 'spoken', text: '先排一句' };
+  const input = { version: 1, lines: [{ ...line, schedule: { durationMs: 500, subtitle: false, autoSpeech: false } },
+    { ...line, startMs: 1000, text: '估时一句', schedule: {} }] };
+  expect(run(input)).toMatchObject({ ok: true });
+  const original = snapshot().project;
+  const shot = original.shots[0]!;
+  expect(shot.dialogues).toMatchObject([
+    { speakerLayerId: second, startMs: 83, endMs: 583, audioDurationMode: 'manual', subtitleHidden: true, autoSpeechDisabled: true },
+    { speakerLayerId: second, startMs: 1000, audioDurationMode: 'auto', autoSpeechDisabled: false },
+  ]);
+  expect(shot.dialogues[1]!.endMs).toBeGreaterThan(1000);
+  expect(shot.audioClips).toEqual([]);
+  expect(run(input)).toMatchObject({ ok: true, data: { status: 'reused' } });
+  // A real recording which overlaps the manual plan cannot overwrite it.
+  const conflict = { version: 1, lines: [{ ...line, assetId: sheet.lines[0]!.assetId, schedule: {} }] };
+  expect(run(conflict, 'apply', 840)).toMatchObject({ ok: false, message: expect.stringMatching(/冲突/) });
+  expect(snapshot().project).toBe(original);
+  store.undo();
+  expect(snapshot().project.shots[0]!.dialogues).toEqual([]);
+});
+
+it('formal preparation derives time from decoded samples and rejects failed decoding without creating a half-line', async () => {
+  const { sheet, second, snapshot } = setup();
+  const state = execute({ name: 'state' });
+  if (!state.ok) throw Error(state.message);
+  const request = DesktopAutomationRendererRequestSchema.parse({ requestId: crypto.randomUUID(), sessionId,
+    appVersion: '0.1.0', deadlineMs: Date.now() + 5000, command: { name: 'episode.compile',
+      session: state.data.session, mode: 'apply', shotId: IDS.shot, expectedRevision: snapshot().revision,
+      sheet: { version: 1, lines: [{ ...sheet.lines[0], layerId: second, startMs: 0, schedule: {} }] } } });
+  if (request.command.name !== 'episode.compile') throw Error('unexpected request');
+  const bytes = new Uint8Array([1, 2, 3]);
+  const getAudioInfo = vi.fn(async () => ({ ok: true, byteLength: bytes.length }));
+  const readAudio = vi.fn(async () => ({ ok: true, bytes }));
+  const decodeAudioData = vi.fn().mockRejectedValueOnce(Error('bad recording'))
+    .mockResolvedValueOnce({ length: 40320, sampleRate: 48000 });
+  vi.stubGlobal('window', { pandaStage: { assets: { getAudioInfo, readAudio } } });
+  vi.stubGlobal('OfflineAudioContext', class { decodeAudioData = decodeAudioData; });
+  const before = snapshot().project;
+  const apply = (episodeAudioMs: ReadonlyMap<string, number>) => executeDesktopAutomation({ ...request, episodeAudioMs }, () => false);
+  expect(await prepareEpisodeAudio(request, request.command, () => true, apply))
+    .toMatchObject({ ok: false, message: expect.stringContaining(sheet.lines[0]!.assetId) });
+  expect(snapshot().project).toBe(before);
+  expect(await prepareEpisodeAudio(request, request.command, () => true, apply))
+    .toMatchObject({ ok: true, data: { lines: [{ startMs: 0, endMs: 840, durationBasis: 'decoded' }] } });
+  expect(snapshot().project.shots[0]!.audioClips).toMatchObject([{ startMs: 0, endMs: 840, offsetMs: 0 }]);
+  expect(getAudioInfo).toHaveBeenCalledWith(expect.objectContaining({ assetId: sheet.lines[0]!.assetId, sha256: 'f'.repeat(64) }));
 });

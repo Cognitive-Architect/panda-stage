@@ -155,6 +155,7 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 - 先用 `mode: "plan"` 核对解码时长、出场、动作和机位，放弃预览不会写工程。用同一版本和制作单改为 `"apply"`，整组一次撤销。回执包含对白、录音片段和动作的正式 ID。仍需 `project.save` 落盘。
 - `sheet` 包含 `version: 1` 和 `lines`。每句填 `characterId`、`layerId`、`assetId`、`text`、`startMs` 及 `mode`。正说用 `"spoken"`，心声用 `"thought"`，后者保留声音身份和手动表演，关闭自动开口。可在句上加 `action: {actionId, startMs, endMs}`。
+- 首排快捷入口可在句上附加 `schedule: {sourceStartMs?, sourceEndMs?, subtitle?, autoSpeech?}`：以工程帧格吸附开始时刻，录音保持解码后的实际毫秒与明确裁切（不自动裁掉静音、不截断、不改变音速）。未配音时省略 `assetId`，传 `schedule: {}` 用文字估时，或 `schedule: {durationMs: 1200}` 保留导演指定正时长。字幕与自动说话表现可分别用 `subtitle: false`、`autoSpeech: false` 关闭；后者沿用口型与头动的共同自动开关，心声始终关闭自动开口。已有录音及手动演法不被此开关删除。首排有冲突时先调整位置或延镜，既有定稿对白不自动移动。旧无 `schedule` 的制作单仍使用原有毫秒位置。
 - 可选 `backgroundLayerId` 校验现有背景，`sounds` 每项填 `{assetId, startMs, volume?}`，`camera` 填 `{timeMs, zoom, centerX?, centerY?}`，`keys` 填 `{layerId, timeMs, values}`，属性沿用 `layer.keyframe`。时间从镜头起点计算，录音和音效保留毫秒，画面吸附到帧。
 - 冲突时保留已导入素材，修正制作单后重试。相同项可复用，手调冲突需先处理。正式写入前会再次核对当前会话和版本。
 
