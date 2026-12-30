@@ -176,11 +176,18 @@ describe('Issue #495 Character visual identity parity', () => {
     // DialogueSpeakerControl owner, which itself renders the existing
     // CharacterIdentityPicker. The Character identity owner did not change.
     expect(inspector.match(/<DialogueSpeakerControl/gu)).toHaveLength(4);
-    // The new selects are for stage-instance binding and style-edit scope,
-    // not parallel Character identity selectors.
-    expect(inspector.match(/<select\b/gu)).toHaveLength(2);
-    expect(inspector).toContain("value={dialogue.speakerLayerId === null");
-    expect(inspector).toContain("value={subtitleEditScope === 'character'");
+    // Allow only the existing stage-instance / style-scope and FLASHCUT
+    // per-line voice controls. A new native Character selector would fail
+    // this exact binding allowlist, even if another select were removed.
+    expect(inspector.match(/<select\b/gu)).toHaveLength(4);
+    expect([...inspector.matchAll(/<select\b[\s\S]*?<\/select>/gu)]
+      .map(([control]) => control.match(/\bvalue=\{([^}]+)\}/u)?.[1]).sort())
+      .toEqual([
+        "dialogue.speakerLayerId === null ? 'missing' : dialogue.speakerLayerId ?? 'auto'",
+        "dialogue.voiceContext ?? 'speech'",
+        "dialogue.voiceProfileInherits ? 'inherit' : dialogue.voiceProfileId",
+        "subtitleEditScope === 'character' && !character ? 'shared' : subtitleEditScope",
+      ]);
     expect(speakerControl.match(/<CharacterIdentityPicker/gu)).toHaveLength(1);
     expect(inspector).toContain('useCharacterAvatarThumbnails');
     expect(inspector).toContain('characterId,');

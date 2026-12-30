@@ -2,6 +2,10 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { CharacterService, DialogueService } from '../../src/domain';
+import { RightInspector } from '../../src/renderer/shell/RightInspector';
+import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import { CharacterVoiceProfileEditor } from '../../src/renderer/features/characters/CharacterVoiceProfileEditor';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
@@ -44,6 +48,57 @@ it('creates a second real profile and chooses default and thought independently 
     expect(editorProjectStore.getSnapshot()!.project.voiceProfiles.at(-1)?.thoughtDefault).toBeUndefined();
   } finally {
     await act(async () => root.unmount());
+    editorProjectStore.clear();
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('changes a line voice in the docked inspector without replacing its visual Character identity', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) } });
+  const actors = new CharacterService();
+  let project = actors.createVoiceProfile(buildProject(), IDS.character, {
+    name: '心声', locale: 'zh-CN', rate: 0.8, pitch: -0.3,
+  });
+  const thoughtId = project.voiceProfiles.at(-1)!.id;
+  project = actors.setThoughtVoiceProfile(project, IDS.character, thoughtId);
+  project = new DialogueService().createMany(project, { shotId: IDS.shot, pointTimeMs: 0, lines: [
+    { characterId: IDS.character, speakerLayerId: IDS.layerChar, text: '测试' },
+  ] });
+  const initial = project.shots[0]!.dialogues[0]!;
+  expect(initial.speakerLayerId).toBe(IDS.layerChar);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    editorProjectStore.open('/voice-profile-line-ui.pandastage', project);
+    shotStore.select(IDS.shot);
+    dialogueSelectionStore.select(initial.id);
+    await act(async () => root.render(createElement(RightInspector, {})));
+    const section = host.querySelector<HTMLDetailsElement>('[data-testid="dialogue-inspector-speaker-section"]')!;
+    await act(async () => { section.open = true; });
+    const line = () => editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!;
+    const voice = section.querySelector<HTMLSelectElement>('select[aria-label="单句声音配置"]')!;
+    const context = section.querySelector<HTMLSelectElement>('select[aria-label="声音情境"]')!;
+    const choose = async (select: HTMLSelectElement, value: string) => act(async () => {
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect([...voice.options].map(option => option.value)).toEqual(['inherit', IDS.voiceProfile, thoughtId]);
+    expect(voice.value).toBe('inherit');
+    await choose(context, 'thought');
+    expect(line()).toMatchObject({ characterId: IDS.character, voiceProfileId: thoughtId, voiceContext: 'thought' });
+    await choose(voice, IDS.voiceProfile);
+    expect(line()).toMatchObject({ characterId: IDS.character, voiceProfileId: IDS.voiceProfile, voiceContext: 'thought' });
+    await choose(voice, 'inherit');
+    expect(line()).toMatchObject({ characterId: IDS.character, voiceProfileId: thoughtId, voiceContext: 'thought' });
+    expect(line().speakerLayerId).toBe(IDS.layerChar);
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(project.characters);
+    expect(section.querySelectorAll('[role="radiogroup"]')).toHaveLength(1);
+  } finally {
+    await act(async () => root.unmount());
+    dialogueSelectionStore.clear();
     editorProjectStore.clear();
     host.remove();
     vi.unstubAllGlobals();
