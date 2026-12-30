@@ -1225,6 +1225,7 @@ async function initialize(): Promise<void> {
         archiveEntries: session.archiveEntries,
         media: session.ir.media,
         loadMedia: session.loadMedia,
+        hydrateMedia: session.hydrateMedia,
       };
     },
   };

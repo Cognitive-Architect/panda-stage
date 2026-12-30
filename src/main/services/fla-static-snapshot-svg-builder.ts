@@ -3313,6 +3313,39 @@ export async function buildRenderableTargetCatalog(
   return { ok: true, entries, omittedCandidateCount, omittedDirectory, summary };
 }
 
+/** Bitmap names reachable in the resolved source frame, including bitmap fills.
+ * Source names remain unresolved here: the inspection metadata index is the
+ * authority for exact/ambiguous aliases, even when no pixel payload is loaded.
+ */
+export function collectFlaResolvedBitmapReferences(
+  displayList: FlaResolvedDisplayList,
+  shapeBlocks: ReadonlyMap<string, string>,
+): ReadonlySet<string> {
+  const references = new Set<string>();
+  const seenShapes = new Set<string>();
+  const visit = (node: FlaResolvedDisplayNode): void => {
+    if (node.kind === 'group') {
+      for (const child of node.children) visit(child);
+    } else if (node.kind === 'bitmap') {
+      references.add(node.libraryItemName);
+    } else if (node.kind === 'shape' && !seenShapes.has(node.shapeId)) {
+      seenShapes.add(node.shapeId);
+      const block = shapeBlocks.get(node.shapeId);
+      if (!block) return;
+      const shape = parseShapeAt(block);
+      if (shape.issue) return;
+      const used = new Set(shape.edgeStrings.flatMap(edge => [edge.fillStyle0, edge.fillStyle1]));
+      for (const style of shape.fillStyles) {
+        if (style.type !== 'bitmap' || !used.has(style.index)) continue;
+        const paint = parseBitmapFillPaint(style, node.shapeId);
+        if (paint.ok) references.add(paint.paint.bitmapPath);
+      }
+    }
+  };
+  for (const layer of displayList.layers) for (const node of layer.children) visit(node);
+  return references;
+}
+
 // ---- Public SVG builder for a given render target ----
 export async function buildSvgForRenderTarget(
   bytes: Uint8Array,
@@ -3321,6 +3354,7 @@ export async function buildSvgForRenderTarget(
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   options?: {
     readonly observeDisplayList?: (displayList: FlaResolvedDisplayList) => void;
+    readonly prepareBitmapMedia?: (references: ReadonlySet<string>) => Promise<FlaStaticSnapshotBitmapMediaLookup>;
     readonly isolatedAddress?: string;
     readonly symbolVisibility?: FlaSymbolVisibility;
     readonly maxPathCommandsPerShape?: number;
@@ -3343,8 +3377,11 @@ export async function buildSvgForRenderTarget(
   if (!resolved.ok) return resolved;
   options?.observeDisplayList?.(resolved.displayList);
   finishFlaProfile('fla.preview.display-list-resolve', resolveStartedAt, details);
+  const selectedMediaLookup = options?.prepareBitmapMedia
+    ? await options.prepareBitmapMedia(collectFlaResolvedBitmapReferences(resolved.displayList, resolved.shapeBlocks))
+    : resolveBitmapMedia;
   if (target.compatibility.includes('unknown') &&
-      catalogSupportReason(resolved.shapeBlocks, resolved.displayList, resolveBitmapMedia, true, resolved.staticTextBlocks).isBlank) {
+      catalogSupportReason(resolved.shapeBlocks, resolved.displayList, selectedMediaLookup, true, resolved.staticTextBlocks).isBlank) {
     return { ok: false, code: 'TARGET_EMPTY', message: '此源帧没有可见内容。' };
   }
   const svgStartedAt = startFlaProfile();
@@ -3355,7 +3392,7 @@ export async function buildSvgForRenderTarget(
     stageHeight: source.stageHeight,
     shapeBlocks: resolved.shapeBlocks,
     staticTextBlocks: resolved.staticTextBlocks,
-    resolveBitmapMedia,
+    resolveBitmapMedia: selectedMediaLookup,
     symbolVisibility: options?.symbolVisibility,
     maxPathCommandsPerShape: options?.maxPathCommandsPerShape,
     maxPathCommandsPerComposition: options?.maxPathCommandsPerComposition,

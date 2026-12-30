@@ -92,6 +92,7 @@ import {
   buildSvgForResolvedDisplayList,
   buildSvgForRenderTarget,
   catalogSupportReason,
+  collectFlaResolvedBitmapReferences,
   extractFlaGraphicMaskPathData,
   extractFlaGraphicShapeCoverage,
   planStaticScale9Placement,
@@ -99,6 +100,7 @@ import {
   stableRenderTargetId,
 } from './fla-static-snapshot-svg-builder';
 import {
+  createFlaSelectedBitmapMediaLoader,
   createFlaStaticSnapshotBitmapMediaLookup,
 } from './fla-static-snapshot-media-resolver';
 import type {
@@ -699,6 +701,7 @@ function toSnapshotSource(
     archiveEntries: session.archiveEntries,
     media: session.ir.media,
     loadMedia: session.loadMedia,
+    hydrateMedia: session.hydrateMedia,
   };
 }
 
@@ -3233,9 +3236,11 @@ export class FlaPartPreviewService {
         active.request,
       );
     }
-    const media = sourceIdentity.loadMedia ? await sourceIdentity.loadMedia() : sourceIdentity.media;
+    const mediaLookup = await createFlaSelectedBitmapMediaLoader(sourceIdentity,
+      () => this.ensureCurrentAndWithinBudget(active)).prepare(
+      collectFlaResolvedBitmapReferences(nativeResolved.displayList, shapeBlocks),
+    );
     if (active.settled) return active.settledPromise;
-    const mediaLookup = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
     if (active.request.checkCandidate) {
       const check = catalogSupportReason(shapeBlocks, nativeResolved.displayList, mediaLookup, true, staticTextBlocks);
       if (check.unsupportedReason) return this.failure('UNSUPPORTED_SOURCE', check.unsupportedReason, active.request);

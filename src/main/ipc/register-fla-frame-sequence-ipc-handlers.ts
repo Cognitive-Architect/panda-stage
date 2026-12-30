@@ -46,7 +46,7 @@ import {
   prepareFlaStaticSnapshotDisplaySource,
 } from '../services/fla-static-snapshot-svg-builder';
 import type { FlaStaticSnapshotDisplaySourceExecution } from '../services/fla-static-snapshot-display-list-adapter';
-import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
+import { createFlaSelectedBitmapMediaLoader } from '../services/fla-static-snapshot-media-resolver';
 import type { FlaRenderTarget } from '../../shared/fla-static-snapshot-api';
 import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import { fixedSenderGuard } from './trusted-sender';
@@ -95,9 +95,13 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   // the builder must therefore return the same Panda-owned target identity
   // for the selected logical target on both calls.
   if (execution && !execution.shouldContinue()) return;
-  const media = source.loadMedia ? await source.loadMedia() : source.media;
+  const mediaLoader = createFlaSelectedBitmapMediaLoader(source, execution?.shouldContinue);
+  const resolveBitmapMedia = mediaLoader.lookup;
+  // Older in-process consumers have no metadata-backed hydration. Preserve
+  // their original full-media behavior; modern inspection sessions discover
+  // names without loading any unselected pixel data.
+  if (!source.hydrateMedia) await mediaLoader.prepare(new Set());
   if (execution && !execution.shouldContinue()) return;
-  const resolveBitmapMedia = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
   const prepared = await prepareFlaStaticSnapshotDisplaySource(
     source.bytes,
     'catalog',
@@ -111,7 +115,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   let catalog = await buildRenderableTargetCatalog(
     source.bytes,
     resolveBitmapMedia,
-    { sequenceTargetId: range.renderTargetId },
+    { sequenceTargetId: range.renderTargetId, metadataOnlyBitmaps: Boolean(source.hydrateMedia) },
     prepared.source,
     execution,
   );
@@ -125,7 +129,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   const isSelectedTarget = (entry: { target: FlaRenderTarget }) => entry.target.renderTargetId === range.renderTargetId;
   let baseTarget = catalog.entries.find(isSelectedTarget)?.target;
   if (!baseTarget) {
-    catalog = await buildRenderableTargetCatalog(source.bytes, resolveBitmapMedia, { includeAuthoredStates: true }, prepared.source, execution);
+    catalog = await buildRenderableTargetCatalog(source.bytes, resolveBitmapMedia, { includeAuthoredStates: true, metadataOnlyBitmaps: Boolean(source.hydrateMedia) }, prepared.source, execution);
     if (catalog.ok) baseTarget = catalog.entries.find(isSelectedTarget)?.target;
   }
   if (!baseTarget) {
@@ -141,7 +145,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
       frameTarget,
       resolveBitmapMedia,
       prepared.source,
-      { isolatedAddress },
+      { isolatedAddress, prepareBitmapMedia: mediaLoader.prepare },
     );
     if (execution && !execution.shouldContinue()) return;
     if (!svg.ok) {

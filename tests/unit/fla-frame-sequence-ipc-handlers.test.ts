@@ -1,4 +1,7 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
+import JSZip from 'jszip';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { createFlaStaticSnapshotBitmapMediaLookup } from '../../src/main/services/fla-static-snapshot-media-resolver';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const electronMocks = vi.hoisted(() => ({
@@ -185,6 +188,53 @@ describe('R2-H.1 frame sequence render IPC', () => {
     expect(snapshot).toMatchObject({ ok: true, svg: collected[0]!.svg });
     expect(collected[0]!.svg).toContain('#336699');
     expect(collected.at(-1)!.svg).toContain('#cc3355');
+  });
+
+  it('renders the selected sequence from metadata with one hydration per referenced bitmap', async () => {
+    const zip = new JSZip();
+    zip.file('DOMDocument.xml', '<DOMDocument width="100" height="100"><timelines><DOMTimeline name="Scene"><layers><DOMLayer><frames><DOMFrame index="0"><elements/></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+    const frames = (name: string, files: string[]) => `<DOMSymbolItem name="${name}" symbolType="graphic"><timeline><DOMTimeline name="${name}"><layers><DOMLayer><frames>${files.map((file, index) => `<DOMFrame index="${index}"><elements><DOMBitmapInstance libraryItemName="${file}"/></elements></DOMFrame>`).join('')}</frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>`;
+    zip.file('LIBRARY/Selected.xml', frames('Selected', ['shared.png', 'other.png', 'shared.png']));
+    zip.file('LIBRARY/Unrelated.xml', frames('Unrelated', ['unavailable.png']));
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const media = ['shared.png', 'other.png', 'unavailable.png'].map((name, index) => ({
+      id: `fla-media-${index}`, name, sourceReference: name, bitmapDataReference: null,
+      width: 1, height: 1, sourceFormat: 'png' as const,
+    }));
+    const decoded = media.slice(0, 2).map((item, index) => ({ ...item, payload: {
+      mimeType: 'image/png' as const, width: 1, height: 1,
+      bytes: Uint8Array.from(encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(index * 255, 0, 0, 255) })),
+      alpha: { kind: 'opaque' as const, zeroAlphaPixels: 0, partialAlphaPixels: 0 },
+    } }));
+    const hydrateMedia = vi.fn(async (id: string) => {
+      const result = decoded.find(item => item.id === id);
+      if (!result) throw new Error('Unselected bitmap must not be read');
+      return result;
+    });
+    const loadMedia = vi.fn(async () => { throw new Error('Full decode is unnecessary'); });
+    const lookup = createFlaStaticSnapshotBitmapMediaLookup(media);
+    const catalog = await buildRenderableTargetCatalog(bytes, lookup, { metadataOnlyBitmaps: true });
+    if (!catalog.ok) throw new Error(catalog.message);
+    const target = catalog.entries.find(entry => entry.target.sourceLibraryItemName === 'Selected')!.target;
+    const collected: Array<{ frameIndex: number; svg: string }> = [];
+    const mocks = makeMocks({ sourceLookup: { getSource: vi.fn(() => ({ ...source, bytes, media, loadMedia, hydrateMedia })) } });
+    mocks.sequenceService.renderSequence.mockImplementation(async (_session, _range, input) => {
+      for await (const frame of input) collected.push(frame);
+      return successResponse;
+    });
+    register(mocks);
+    expect(await handler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER)(event(), {
+      ...validRenderRequest,
+      range: { renderTargetId: target.renderTargetId, startFrameIndex: 0, endFrameIndex: 2 },
+    })).toMatchObject({ ok: true });
+    expect(collected.map(frame => frame.frameIndex)).toEqual([0, 1, 2]);
+    expect(hydrateMedia.mock.calls.map(([id]) => id)).toEqual(['fla-media-0', 'fla-media-1']);
+    expect(loadMedia).not.toHaveBeenCalled();
+    for (const { frameIndex, svg } of collected) {
+      const reference = await buildSvgForRenderTarget(bytes, { ...target, selectedFrameIndex: frameIndex },
+        createFlaStaticSnapshotBitmapMediaLookup(decoded));
+      expect(reference).toMatchObject({ ok: true, svg });
+    }
   });
 
   it('trusted sender + valid request invokes renderSequence with parsed request', async () => {
