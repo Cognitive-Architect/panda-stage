@@ -20,11 +20,15 @@ const PreviewImage = z.strictObject({
   kind: z.enum(['target', 'reference']), png: z.base64(), sha256: z.hash('sha256'),
   use: z.enum(['allowed','restricted','unknown']), external: z.enum(['allowed','restricted','unknown']),
 });
+const StockSource = z.strictObject({assetId:z.uuid(),sha256:z.hash('sha256')});
+const StockChoice = StockSource.extend({
+  name:z.string(), use:z.enum(['allowed','restricted','unknown']), adaptation:z.enum(['allowed','restricted','unknown']),
+});
 export const SupplementReviewSchema = z.strictObject({
   reviewId: z.hash('sha256'), called: z.literal(false), prompt: z.string(),
   images: z.array(PreviewImage), mask: z.base64().optional(),
   fit: z.strictObject({ crop: Crop, content: Crop, size: z.int().positive() }).optional(),
-  alternatives: z.array(z.string()), additions: z.array(z.string()),
+  alternatives: z.array(z.string()), stock: z.array(StockChoice).max(24).optional(), additions: z.array(z.string()),
 });
 export type SupplementReview = z.infer<typeof SupplementReviewSchema>;
 
@@ -32,12 +36,12 @@ export const SupplementReviewEditSchema = z.strictObject({
   kind: z.literal('supplement-review'), shotId: z.uuid(), brief: SupplementBriefSchema,
 });
 
-const SourceKind = z.enum(['manual', 'local-model', 'simulation', 'images']);
+const SourceKind = z.enum(['manual', 'local-model', 'simulation', 'images', 'stock']);
 export const SupplementCandidateSchema = z.strictObject({
   id: z.uuid(), brief: SupplementBriefSchema, reviewId: z.hash('sha256'),
   origin: SourceKind, layout: z.enum(['native', 'padded']), sha256: z.hash('sha256'),
-  createdAt: z.iso.datetime(), operationId: z.uuid().optional(),
-});
+  createdAt: z.iso.datetime(), operationId: z.uuid().optional(), stockSource: StockSource.optional(),
+}).refine(row => (row.origin === 'stock') === Boolean(row.stockSource), '库存候选需要固定来源版本。');
 export type SupplementCandidate = z.infer<typeof SupplementCandidateSchema>;
 export const SupplementPropPose = z.strictObject({ x:z.number().finite(), y:z.number().finite(),
   width:z.number().finite().positive(), anchor:z.enum(['center','bottom']) });
@@ -48,6 +52,7 @@ export const SupplementPieceSchema = z.strictObject({
     z.strictObject({ kind: z.literal('import'), origin: z.enum(['manual', 'local-model']),
       layout: z.enum(['native', 'padded']), png: z.string().max(89_478_488) }),
     z.strictObject({ kind: z.literal('candidate'), id: z.uuid(), adapt: z.boolean().optional() }),
+    StockSource.extend({kind:z.literal('stock')}),
   ]),
   useConfirmed: z.boolean(), includesProp: z.boolean(), pose: SupplementPropPose.optional(),
   feather: z.int().min(0).max(16), dx: z.int().min(-8192).max(8192), dy: z.int().min(-8192).max(8192),

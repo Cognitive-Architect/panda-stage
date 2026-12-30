@@ -9,6 +9,7 @@ import { resolveCharacterPartVisualSource } from '../models/character';
 import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { frameTimeMs } from '../timeline/frame-grid';
 import { skinRecolorScope } from './CharacterSkinRecolorService';
+import { readImageSourceEvidence } from './PartSourceEvidenceService';
 import { localPropCropSource, LOCAL_PROP_PIXEL_LIMIT } from './LocalPropService';
 
 export const supplementPurpose = {
@@ -95,6 +96,28 @@ export function resolveSupplementScope(project: Project, brief: SupplementBrief)
     return { asset, crop: row.crop };
   });
   return { shot, target, references };
+}
+
+// Same pixel grid makes a concrete trial possible, not a claim of a semantic match.
+export function supplementStock(project: Project, target: ImageAsset) {
+  return project.assets.flatMap(asset => asset.kind === 'image' && asset.mimeType === 'image/png' &&
+    asset.sha256 && asset.id !== target.id && asset.sha256 !== target.sha256 &&
+    asset.width === target.width && asset.height === target.height
+      ? [{ assetId:asset.id, sha256:asset.sha256, name:asset.name,
+        use:readImageSourceEvidence(project,asset.id,'project-use').status,
+        adaptation:readImageSourceEvidence(project,asset.id,'adaptation').status }] : [])
+    .sort((a,b) => Number(b.use === 'allowed' && b.adaptation === 'allowed') -
+      Number(a.use === 'allowed' && a.adaptation === 'allowed')).slice(0,24);
+}
+
+export function resolveSupplementStock(project: Project, target: ImageAsset | undefined, pin: {assetId:string;sha256:string}) {
+  const stock = project.assets.find((asset): asset is ImageAsset => asset.kind === 'image' && asset.id === pin.assetId);
+  if (!target || !stock || stock.mimeType !== 'image/png' || stock.id === target.id || stock.sha256 !== pin.sha256 ||
+      stock.sha256 === target.sha256 || stock.width !== target.width || stock.height !== target.height ||
+      readImageSourceEvidence(project,stock.id,'project-use').status !== 'allowed' ||
+      readImageSourceEvidence(project,stock.id,'adaptation').status !== 'allowed')
+    throw new Error('库存原画版本、像素尺寸或使用与改编许可未确认。');
+  return stock;
 }
 
 export function supplementAlternatives(project: Project, target?: ImageAsset) {

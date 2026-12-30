@@ -3,8 +3,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { SupplementPlacement } from '../../domain/models/supplement';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { ImageAsset } from '../../domain/models/asset';
-import { assertRecolorSource, readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
-import { resolveSupplementScope, supplementParts } from '../../domain/services/SupplementScope';
+import { assertRecolorSource, readImageSourceEvidence, recordPartSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
+import { resolveSupplementScope, resolveSupplementStock, supplementParts } from '../../domain/services/SupplementScope';
 import { attachSupplementReceipt, placeSupplement } from '../../domain/services/SupplementPlacement';
 import type { GenesisVisualPlanRequest } from '../../shared/genesis-visual-api';
 import type { SupplementPiece } from '../../shared/part-supplement-api';
@@ -50,8 +50,15 @@ async function preparePiece(request: GenesisVisualPlanRequest, piece: Supplement
     if (restored.candidate.reviewId !== piece.reviewId && !(input.kind === 'candidate' && input.adapt))
       throw new Error('这是旧版候选，请先选择适配新版。');
   }
-  const layout = input.kind === 'import' ? input.layout : restored!.candidate.layout;
-  const bytes = input.kind === 'import' ? Buffer.from(input.png, 'base64') : restored!.bytes;
+  const stockSource = input.kind === 'stock' ? {assetId:input.assetId,sha256:input.sha256} : restored?.candidate.stockSource;
+  if (stockSource && target.kind !== 'part') throw new Error('库存补件只用于明确的原生部件槽。');
+  const stock = stockSource && resolveSupplementStock(request.project,original,stockSource);
+  const stockPixels = stock && await readLocalPropPng(request.projectRoot,stock,pin=>pins.push(pin));
+  const stockBytes = stockPixels && encodeRgbaToPngBuffer(stockPixels);
+  if (stockBytes && restored && !restored.bytes.equals(stockBytes)) throw new Error('库存临时稿与固定原画不一致。');
+  const layout = input.kind === 'import' ? input.layout : input.kind === 'stock' ? 'native' : restored!.candidate.layout;
+  const bytes = input.kind === 'import' ? Buffer.from(input.png, 'base64')
+    : input.kind === 'stock' && stockBytes ? stockBytes : restored!.bytes;
   const patch = decodeSupplement(bytes, layout === 'native' ? original : { width: 1024, height: 1024 }, brief.purpose !== 'floor');
   const source = original && await readLocalPropPng(request.projectRoot, original, pin => pins.push(pin));
   const check = () => {
@@ -60,7 +67,7 @@ async function preparePiece(request: GenesisVisualPlanRequest, piece: Supplement
   };
   check();
   const candidate = restored?.candidate ?? await stageSupplement(directory, { brief, reviewId: piece.reviewId,
-    layout, origin: input.kind === 'import' ? input.origin : 'manual' }, bytes, check);
+    layout, origin: input.kind === 'import' ? input.origin : 'stock', ...(stockSource ? {stockSource} : {}) }, bytes, check);
   if (target.kind === 'part' && source)
     return { kind:'part' as const, candidate, piece, target, patch, source, layout, pins, check };
   return { kind:'art' as const, candidate, piece, patch, source, layout, pins, check };
@@ -140,6 +147,12 @@ export async function prepareSupplementTrial(request: GenesisVisualPlanRequest, 
           staged.push({ image, bytes });
           project = { ...project, assets: [...project.assets, image] };
         }
+        // A retained slot can keep the exact asset identity after a partial
+        // withdrawal. Re-evaluate restrictions even when no new bytes are made.
+        if (inputs.some(row => row.candidate.stockSource &&
+          readImageSourceEvidence(request.project,row.candidate.stockSource.assetId,'external-distribution').status === 'restricted') &&
+          readImageSourceEvidence(project,image.id,'external-distribution').status !== 'restricted')
+          project = recordPartSourceEvidence(project,image.id,sha256,{use:'external-distribution',decision:'restricted',basis:'包含限制外发的库存部件'});
         baked.set(key, image);
       }
       const { instance } = parts.find(slot => slot.part.partId === partId)!;

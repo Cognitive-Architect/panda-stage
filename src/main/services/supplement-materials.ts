@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { CompositionCrop } from '../../domain/models/compositionCrop';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
-import { resolveSupplementScope, supplementAlternatives, supplementPrompt, supplementPurpose } from '../../domain/services/SupplementScope';
+import { resolveSupplementScope, supplementAlternatives, supplementStock, supplementPrompt, supplementPurpose } from '../../domain/services/SupplementScope';
 import type { GenesisVisualPlanRequest } from '../../shared/genesis-visual-api';
 import type { SupplementBrief, SupplementReview } from '../../shared/part-supplement-api';
 import { encodeRgbaToPngBuffer, type RgbaImageData } from './autorig/RgbaImageCodec';
@@ -72,6 +72,7 @@ export async function reviewSupplement(request: GenesisVisualPlanRequest, brief:
   const reviewId = createHash('sha256').update(stableReceiptJson({ projectId: project.id, openInstanceId, baseRevision,
     brief, prompt, images, fit, mask })).digest('hex');
   const review: SupplementReview = { called: false, reviewId, prompt, images, fit, mask, additions,
-    alternatives: supplementAlternatives(project, target) };
+    alternatives: supplementAlternatives(project, target),
+    ...(brief.target.kind === 'part' && target ? {stock:supplementStock(project,target)} : {}) };
   return { review, pins };
 }
