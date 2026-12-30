@@ -43,6 +43,7 @@ import type { FlaPartPreviewResponse } from '../../src/shared/fla-part-preview-a
 import type { FlaRenderableTargetCatalogResponse } from '../../src/shared/fla-static-snapshot-api';
 import { buildProject, IDS } from './domain/testProject';
 import { projectShotDialogueVisual } from '../../src/domain/selectors/temporalRender';
+import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 
 const GRAPHIC_ID = 'c3000000-0000-4000-8000-000000000001';
 const FRAME0_ASSET_ID = 'c5000000-0000-4000-8000-000000000001';
@@ -597,6 +598,23 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     expect(first.parts[0]!.flaGraphic?.frameOrdinal).toBe(0);
     expect(next.parts[3]!.flaGraphic?.frameOrdinal).toBe(1);
     expect(first.resources.required.some(ref => ref.assetId === IDS.assetChar)).toBe(true);
+    const service = new CharacterPartInstanceService();
+    const target = { layerId: shot.layers.at(-1)!.id, shotId: shot.id, partId: mouthId };
+    const adjustment = { offsetX: 3, offsetY: 1, rotationDeg: 0, scaleX: 1, scaleY: 1 };
+    expect(() => service.setAdjustment(staged, { ...target, partId: faceId }, adjustment)).toThrow();
+    const moved = service.setAdjustment(staged, target, adjustment);
+    const atNext = (project: Project) => {
+      const current = project.shots[0]!;
+      return resolveLayerVisualParts(project, current,
+        projectShotDialogueVisual(project, current, evaluateShotAtTime(current, 250, project)).layers.at(-1)!, 250);
+    };
+    const adjusted = atNext(moved);
+    expect(adjusted.parts[1]!.imageTransform).toEqual(next.parts[1]!.imageTransform);
+    expect(adjusted.parts[2]!.imageTransform!.tx - next.parts[2]!.imageTransform!.tx).toBeCloseTo(3);
+    expect(adjusted.parts[2]!.imageTransform!.ty - next.parts[2]!.imageTransform!.ty).toBeCloseTo(1);
+    const hidden = atNext(service.setAppearance(moved, target, { visible: false }));
+    expect(hidden.parts.flatMap(part => part.flaGraphic?.layers?.map(l => l.name) ?? [part.assetId]))
+      .toEqual(['脸', IDS.assetChar, '帽檐']);
   });
 
   it.each(['structured', 'playback-only first', 'playback-only last'])(
