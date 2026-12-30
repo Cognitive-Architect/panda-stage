@@ -1855,6 +1855,40 @@ export async function startDesktopAutomation(options: {
     }
   }
 
+  /** Decode a complete upload once, before choosing transient or durable execution.
+   * Valid chunks stay available until admission; a declined attempt need not upload them again.
+   */
+  function readProductionInput(command: Extract<z.infer<typeof DesktopAutomationSocketCommandSchema>, { name: 'production.submit' }>):
+    { ok: true; input: z.infer<typeof ProductionScriptSchema>; stagedDigest?: string } | Extract<DesktopAutomationResult, { ok: false }> {
+    pruneProductionUploads();
+    const key = productionKey(command.operationId, command.generation);
+    const { script } = command;
+    if (typeof script === 'string' || 'units' in script) {
+      if (stagedProduction.has(key)) return failure('INVALID_REQUEST', 'This operationId already belongs to a staged script.');
+      return { ok: true, input: script };
+    }
+    const stagedDigest = script.staged;
+    const upload = stagedProduction.get(key);
+    if (!upload || !sameProductionSession(upload.session, command.session) || upload.digest !== stagedDigest ||
+        upload.chunks.length !== upload.count) {
+      return failure('INVALID_REQUEST', 'The staged script is incomplete, expired, or bound to another Project.');
+    }
+    const bytes = Buffer.concat(upload.chunks, upload.bytes);
+    if (createHash('sha256').update(bytes).digest('hex') !== stagedDigest) {
+      stagedProduction.delete(key);
+      return failure('INVALID_REQUEST', 'The staged script digest does not match. Upload again before submitting.');
+    }
+    const decoded = (() => {
+      try { return ProductionScriptSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); }
+      catch { return undefined; }
+    })();
+    if (!decoded?.success) {
+      stagedProduction.delete(key);
+      return failure('INVALID_REQUEST', 'The staged bytes do not contain a valid script.');
+    }
+    return { ok: true, input: decoded.data, stagedDigest };
+  }
+
   // A watch keeps exactly one correlated read outstanding. Capture the token
   // BEFORE taking the snapshot: changes during a read or a slow stdout write
   // then make the next read return immediately, without a queue of old frames.
@@ -2508,6 +2542,10 @@ export async function startDesktopAutomation(options: {
             : failure('INVALID_REQUEST', 'This upload identity is already in use.'));
           return;
         }
+        if (recoveryReservations.has(operationId)) {
+          reply(failure('UNAVAILABLE', 'This production checkpoint is being opened. Check the original operation.'));
+          return;
+        }
         const prior = stagedProduction.get(key);
         if (prior && (!sameProductionSession(prior.session, session) || prior.digest !== digest || prior.count !== count)) {
           reply(failure('INVALID_REQUEST', 'The staged upload is bound to different production input.'));
@@ -2548,6 +2586,10 @@ export async function startDesktopAutomation(options: {
         const live = production.get(productionKey(operationId, 'generation' in command ? command.generation : undefined));
         const sameLive = live && sameProductionSession(live.session, command.session);
         const durableSubmit = command.name === 'production.submit' && command.durable;
+        if (durableSubmit && Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
+          reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
+          return;
+        }
         if (durableSubmit && live && (!sameLive || !live.recovery)) {
           // A settled non-durable receipt is still the sole owner of its ID.
           // Changing persistence mode is not authorization to start it again.
@@ -2593,12 +2635,18 @@ export async function startDesktopAutomation(options: {
             reply(failure('INVALID_REQUEST', 'Use an original durable operation without a session generation.'));
             return;
           }
+          const submittedPlan = !journal && command.name === 'production.submit' ? readProductionInput(command) : undefined;
+          if (submittedPlan && !submittedPlan.ok) {
+            recoveryReservations.delete(operationId);
+            reply(submittedPlan);
+            return;
+          }
           const expectedRevision = start && 'expectedRevision' in command ? command.expectedRevision : undefined;
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
             void (async () => {
               try {
                 if (!scope.ok) { reply(scope); return; }
-                const plan = journal?.plan ?? (command.name === 'production.submit' ? command.script : null);
+                const plan = journal?.plan ?? submittedPlan?.input ?? null;
                 const units = plan && typeof plan !== 'string' && 'units' in plan ? orderedProductionUnits(plan.units) : null;
                 if (!units || units.some(unit => !('script' in unit || 'revise' in unit || 'saveCopy' in unit || 'exportMedia' in unit))) {
                   reply(failure('INVALID_REQUEST', 'Durable production accepts native script, revision, copy and export units only.'));
@@ -2641,10 +2689,6 @@ export async function startDesktopAutomation(options: {
                 }
                 let recoveredSteps: Map<string, ProductionStepReceipt> | undefined = evidence?.steps;
                 if (!journal && command.name === 'production.submit') {
-                  if (Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
-                    reply(failure('INVALID_REQUEST', 'Put all input choices inside the original durable units.'));
-                    return;
-                  }
                   // A disk save can still contain another take even when the
                   // desktop request names a valid open instance and revision.
                   const liveSnapshot = units.some(unit => 'revise' in unit)
@@ -2673,10 +2717,12 @@ export async function startDesktopAutomation(options: {
                 journal.status = 'active';
                 const job: ProductionReceipt = { signature: journal.signature, session: command.session, revision: expectedRevision,
                   submittedAt: performance.now(), recovery: journal, recoveredSteps,
+                  stagedDigest: submittedPlan?.stagedDigest,
                   ...(evidence && { resumeEligible: new Set(evidence.data.eligible) }) };
                 production.set(productionKey(operationId), job);
                 try { await recoveryStore.write(journal); }
                 catch (error) { production.delete(productionKey(operationId)); throw error; }
+                if (submittedPlan?.stagedDigest) stagedProduction.delete(productionKey(operationId));
                 if (status === null) return;
                 runProductionUnits(readyWindow, operationId, units, job);
                 reply(describeProduction(operationId, job));
@@ -2686,8 +2732,8 @@ export async function startDesktopAutomation(options: {
                 recoveryReservations.delete(operationId);
               }
             })();
-          }, !journal && command.name === 'production.submit' && typeof command.script !== 'string' &&
-            'units' in command.script && command.script.units.some(unit => 'revise' in unit));
+          }, submittedPlan?.ok === true && typeof submittedPlan.input !== 'string' && 'units' in submittedPlan.input &&
+            submittedPlan.input.units.some(unit => 'revise' in unit));
           return;
         }
         if (reserved) recoveryReservations.delete(operationId);
@@ -2913,8 +2959,6 @@ export async function startDesktopAutomation(options: {
             : 'Legacy receipt capacity reached. Use production.archive to start an explicit generation.'));
           return;
         }
-        let input: z.infer<typeof ProductionScriptSchema>;
-        let stagedDigest: string | undefined;
         if (command.name === 'edit.submit') {
           pruneProductionUploads();
           if (stagedProduction.has(key)) {
@@ -2934,35 +2978,9 @@ export async function startDesktopAutomation(options: {
           reply(describeProduction(operationId, receipt));
           return;
         }
-        const { script } = command;
-        if (typeof script === 'string' || 'units' in script) input = script;
-        else {
-          pruneProductionUploads();
-          stagedDigest = script.staged;
-          const upload = stagedProduction.get(key);
-          if (!upload || !sameProductionSession(upload.session, command.session) || upload.digest !== stagedDigest ||
-              upload.chunks.length !== upload.count) {
-            reply(failure('INVALID_REQUEST', 'The staged script is incomplete, expired, or bound to another Project.'));
-            return;
-          }
-          const bytes = Buffer.concat(upload.chunks, upload.bytes);
-          if (createHash('sha256').update(bytes).digest('hex') !== stagedDigest) {
-            stagedProduction.delete(key);
-            reply(failure('INVALID_REQUEST', 'The staged script digest does not match. Upload again before submitting.'));
-            return;
-          }
-          const decoded = (() => {
-            try { return ProductionScriptSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); }
-            catch { return undefined; }
-          })();
-          if (!decoded?.success) {
-            stagedProduction.delete(key);
-            reply(failure('INVALID_REQUEST', 'The staged bytes do not contain a valid script.'));
-            return;
-          }
-          input = decoded.data;
-          stagedProduction.delete(key);
-        }
+        const decoded = readProductionInput(command);
+        if (!decoded.ok) { reply(decoded); return; }
+        const { input, stagedDigest } = decoded;
         if (typeof input !== 'string' && Object.entries(params).some(([key, value]) =>
           !['session', 'expectedRevision', 'script'].includes(key) && value !== undefined)) {
           reply(failure('INVALID_REQUEST', 'A multi-unit script only accepts options within its units.'));
@@ -2975,6 +2993,7 @@ export async function startDesktopAutomation(options: {
         }
         const receipt: ProductionReceipt = { signature, generation, session: command.session, revision: command.expectedRevision, stagedDigest, submittedAt: performance.now() };
         production.set(key, receipt);
+        if (stagedDigest) stagedProduction.delete(key);
         if (typeof input === 'string') {
           const scriptCommand: ScriptApplyCommand = { ...params, script: input, name: 'script.apply' };
           runProduction(readyWindow, operationId, scriptCommand, receipt, value => { receipt.result = value; productions.changed(); });

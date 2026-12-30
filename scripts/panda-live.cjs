@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const LIBRARY_BOARD_CHECKPOINT_LIMIT = 256 * 1024;
+const LOCAL_SHORT_REQUEST_LIMIT = 64 * 1024;
+const LOCAL_PRODUCTION_REQUEST_LIMIT = 256 * 1024;
 const LIBRARY_BOARD_BUSY_WAIT_MS = 15_000;
 const isInspectionBusy = result => !result.ok && result.code === 'UNAVAILABLE' &&
   result.message === 'Another desktop FLA inspection is running.';
@@ -137,13 +139,13 @@ async function* streamLines(input) {
       const end = newline < 0 ? bytes.length : newline;
       const part = bytes.subarray(start, end);
       size += part.length;
-      if (size > 64 * 1024) throw new Error('Stream input line exceeds the local request size limit.');
+      if (size > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Stream input line exceeds the production request size limit.');
       pieces.push(part);
       if (newline < 0) break;
-      const line = Buffer.concat(pieces).toString('utf8').trim();
+      const line = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(pieces));
       pieces = [];
       size = 0;
-      if (line) yield line;
+      if (line.trim()) yield line;
       start = end + 1;
     }
   }
@@ -359,6 +361,9 @@ const streamHelp = {
   name: 'stream',
   startup: 'The Windows bundled launcher starts its own editor only when no desktop session is live and no session option was given. Other launches require a live session.',
   framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?,parallelRead?}. Read replies by id; EOF closes the client.',
+  limits: { lineBytes: LOCAL_SHORT_REQUEST_LIMIT, productionSubmitLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
+    productionStagedScriptBytes: LOCAL_PRODUCTION_REQUEST_LIMIT, productionChunkBytes: 24 * 1024,
+    note: 'Only production.submit may exceed the ordinary line limit; the client chunks the script, not media bytes. The authenticated wire limit remains 64 KiB.' },
   parallelReads: { option: 'parallelRead:true', limit: MAX_PARALLEL_STREAM_READS, commands: [...parallelStreamReads],
     ordering: 'Explicit unbound reads may return out of order by request ID. All other requests wait for prior reads and preserve input order.' },
   commands: {
@@ -462,7 +467,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
         if (id && parallel.has(id)) {
           await parallel.get(id);
           await writeResult(output, { id, result: { ok: false, code: 'CLI_ERROR', message: 'A parallel read already used this in-flight ID.' } });
-        } else if (!id || !parsed.command || Array.isArray(parsed.command) || !parallelStreamReads.has(parsed.command.name) ||
+        } else if (!id || Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT || !parsed.command || Array.isArray(parsed.command) || !parallelStreamReads.has(parsed.command.name) ||
             watches.has(id) || (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
             (parsed.useBoundProject !== undefined && parsed.useBoundProject !== false) ||
             Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject', 'parallelRead'].includes(key))) {
@@ -490,6 +495,9 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
         const request = parsed.command;
+        if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT && request.name !== 'production.submit') {
+          throw new Error('Only production.submit may exceed the short stream line limit.');
+        }
         const isBind = request.name === 'bind';
         let answer;
         if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
@@ -581,8 +589,13 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
               : parsed.useBoundProject ? withBoundProject(request, bound) : request;
             const retryable = parallelStreamReads.has(command.name) ||
               ['help', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
+            // Validate and stage the local envelope before beginning transport,
+            // so a locally rejected command is never reported as an unknown write.
+            const prepared = command.name === 'production.submit' ? prepareProductionSubmission(command) : null;
             try {
-              answer = await transport.send(command, parsed.timings === true);
+              answer = prepared ? await submitProductionWith((name, value) =>
+                transport.send({ ...value, name }, parsed.timings === true), prepared)
+                : await transport.send(command, parsed.timings === true);
             } catch (error) {
               if (retryable) {
                 try { answer = await transport.send(command, parsed.timings === true); } catch (second) {
@@ -651,6 +664,25 @@ async function readStdin(maxBytes = 64 * 1024) {
   return input;
 }
 
+function decodeProductionParameters(bytes) {
+  // A lossy decode changes authored text before the upload digest is computed.
+  // TextDecoder strips an optional initial UTF-8 BOM and rejects bad sequences.
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch (cause) { throw new Error('Production parameters must be valid UTF-8.', { cause }); }
+}
+
+async function readProductionStdin(input, maxBytes) {
+  const pieces = [];
+  let size = 0;
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    size += bytes.length;
+    if (size > maxBytes) throw new Error('Command parameters are too large.');
+    pieces.push(bytes);
+  }
+  return decodeProductionParameters(Buffer.concat(pieces, size));
+}
+
 async function readDescriptor(file) {
   const descriptor = JSON.parse(await fs.readFile(file, 'utf8'));
   const { protocol, port, credential } = descriptor;
@@ -666,27 +698,50 @@ function command(descriptor, name, params, timeout) {
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
 }
 
-async function submitProduction(descriptor, params) {
-  if (Buffer.byteLength(JSON.stringify(params)) <= 60 * 1024) return command(descriptor, 'production.submit', params);
+function prepareProductionSubmission(input) {
+  // command name is determined by the CLI, not an arbitrary payload property.
+  const params = { ...input };
+  delete params.name;
+  const size = Buffer.byteLength(JSON.stringify(params));
+  if (size > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Command parameters are too large.');
+  if (size <= 60 * 1024) return { params };
   if (typeof params.script !== 'string' && params.script?.version !== 1 && !Array.isArray(params.script?.units)) {
     throw new Error('Production upload requires text or a version 1 structured script.');
   }
   const bytes = Buffer.from(JSON.stringify(params.script), 'utf8');
-  if (bytes.length > 256 * 1024) throw new Error('Production script exceeds the staging size limit.');
+  if (bytes.length > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Production script exceeds the staging size limit.');
   const digest = createHash('sha256').update(bytes).digest('hex');
   const staged = { ...params, script: { staged: digest } };
   if (Buffer.byteLength(JSON.stringify(staged)) > 60 * 1024) throw new Error('Production options are too large.');
-  const size = 24 * 1024;
-  const count = Math.ceil(bytes.length / size);
+  return { params: staged, bytes, digest };
+}
+
+async function submitProductionWith(send, { params, bytes, digest }) {
+  if (!bytes) return send('production.submit', params);
+  const chunkSize = 24 * 1024;
+  const count = Math.ceil(bytes.length / chunkSize);
+  const started = performance.now();
+  let stageRequests = 0;
   for (let index = 0; index < count; index++) {
-    const answer = await command(descriptor, 'production.stage', { session: params.session,
+    const answer = await send('production.stage', { session: params.session,
       operationId: params.operationId, ...(params.generation ? { generation: params.generation } : {}), index, count, digest,
-      chunk: bytes.subarray(index * size, (index + 1) * size).toString('base64'),
+      chunk: bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64'),
     });
-    if (!answer.ok) return answer;
-    if (answer.data.status === 'submitted') break;
+    stageRequests++;
+    if (!answer.result.ok) return answer;
+    if (answer.result.data.status === 'submitted') break;
   }
-  return command(descriptor, 'production.submit', staged);
+  const stagedUploadMs = performance.now() - started;
+  const answer = await send('production.submit', params);
+  if (answer.timing) answer.timing = { ...answer.timing, stagedUploadMs, stageRequests };
+  return answer;
+}
+
+async function submitProduction(descriptor, params) {
+  const { result } = await submitProductionWith(async (name, value) => ({
+    result: await command(descriptor, name, value),
+  }), prepareProductionSubmission(params));
+  return result;
 }
 
 function isArsenalPreview() {
@@ -1607,7 +1662,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
     });
   }
   let params = {};
-  const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
+  const paramsLimit = name === 'production.submit' ? LOCAL_PRODUCTION_REQUEST_LIMIT : LOCAL_SHORT_REQUEST_LIMIT;
   const boardCheckpointFile = name === 'library.board' && rawParams === '--params-file' &&
     path.basename(fileParam) === 'remaining.json' && path.basename(path.dirname(path.resolve(fileParam))).startsWith('panda-board-');
   if (rawParams === '--params-file') {
@@ -1622,14 +1677,16 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
         length += bytesRead;
       }
       if (length === buffer.length) throw new Error('Command parameters are too large.');
-      params = JSON.parse(buffer.subarray(0, length).toString('utf8').replace(/^\uFEFF/u, ''));
+      const bytes = buffer.subarray(0, length);
+      params = JSON.parse(name === 'production.submit' ? decodeProductionParameters(bytes) : bytes.toString('utf8').replace(/^\uFEFF/u, ''));
       if (length > paramsLimit && (!boardCheckpointFile || !Array.isArray(params?.checkpointItems))) {
         throw new Error('Command parameters are too large.');
       }
     } finally { await file.close(); }
   } else if (rawParams) {
     params = name === 'help' && /^[a-z.]+$/u.test(rawParams)
-      ? { command: rawParams } : JSON.parse(rawParams === '-' ? await readStdin(paramsLimit) : rawParams);
+      ? { command: rawParams } : JSON.parse(rawParams === '-' ? name === 'production.submit'
+        ? await readProductionStdin(input, paramsLimit) : await readStdin(paramsLimit) : rawParams);
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
