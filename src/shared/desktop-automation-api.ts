@@ -1585,6 +1585,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     lines: z.array(z.strictObject({
       shotId: z.uuid(), dialogueId: z.uuid(), expectedText: z.string(), expectedAssetId: z.uuid(),
       text: z.string().trim().min(1).max(8000), assetId: z.uuid(), allowExtend: z.boolean().optional(),
+      target: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('occurrence'), sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid().nullable() }),
+        z.strictObject({ kind: z.literal('shared') }),
+      ]).optional(),
       headPartIds: z.array(z.uuid()).min(1).max(128).optional(),
       listener: z.strictObject({ layerId: z.uuid(), expressionId: z.uuid(),
         beforeEndMs: z.int().positive(), holdMs: z.int().positive() }).optional(),

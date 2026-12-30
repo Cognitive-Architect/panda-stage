@@ -158,6 +158,7 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 - 首排快捷入口可在句上附加 `schedule: {sourceStartMs?, sourceEndMs?, subtitle?, autoSpeech?}`：以工程帧格吸附开始时刻，录音保持解码后的实际毫秒与明确裁切（不自动裁掉静音、不截断、不改变音速）。未配音时省略 `assetId`，传 `schedule: {}` 用文字估时，或 `schedule: {durationMs: 1200}` 保留导演指定正时长。字幕与自动说话表现可分别用 `subtitle: false`、`autoSpeech: false` 关闭；后者沿用口型与头动的共同自动开关，心声始终关闭自动开口。已有录音及手动演法不被此开关删除。首排有冲突时先调整位置或延镜，既有定稿对白不自动移动。旧无 `schedule` 的制作单仍使用原有毫秒位置。
 - 可选 `backgroundLayerId` 校验现有背景，`sounds` 每项填 `{assetId, startMs, volume?}`，`camera` 填 `{timeMs, zoom, centerX?, centerY?}`，`keys` 填 `{layerId, timeMs, values}`，属性沿用 `layer.keyframe`。时间从镜头起点计算，录音和音效保留毫秒，画面吸附到帧。
 - 冲突时保留已导入素材，修正制作单后重试。相同项可复用，手调冲突需先处理。正式写入前会再次核对当前会话和版本。
+- 已配音制作单局部换录用 `episode.retake` 的 `mode: plan|apply` 与 `lines`（每句仍需原对白 ID、旧词、原录音 ID、改词与候选录音 ID）。同一原镜反复出场时必须明确 `target: {kind:"occurrence",sequenceId,occurrenceId,takeId}`（无 Take 时为 null）或 `target: {kind:"shared"}`（所有出场须使用同一当前演法）。单次出场仅接受普通原速、完全落于可用范围内的等时替录，由正式 Take 与该出场原子保存；不改原镜或其他出场。计划只返回时序影响和目标，不写入演法；正式采纳回执给出新的 Take ID 与该句整集时段。重交时须验证当前 Take ID，已采纳的同词同录音复用，不重造 Take；原身份失效则拒绝。共享多次出场的改时、出场保护或复杂联动不在本捷径内，需另行核对单句换录时间方案。
 
 ### 整集混合制作单（只看计划，version 2）
 

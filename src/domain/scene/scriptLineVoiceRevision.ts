@@ -961,7 +961,7 @@ export function scriptLineVoiceTimingImpact(base: Project, candidate: Project, s
     const next = nextShot.dialogues.find(item => item.id === row.id);
     add('dialogue', row.id, row.text, row, next, row.id === dialogueId && row.text !== next?.text);
     add('subtitle', row.id, row.text, row.subtitleHidden ? undefined : row.subtitleWindow ?? row,
-      !next || next.subtitleHidden ? undefined : next.subtitleWindow ?? next);
+      !next || next.subtitleHidden ? undefined : next.subtitleWindow ?? next, row.id === dialogueId && row.text !== next?.text);
     const before = getClip(oldShot, row), after = next && getClip(nextShot, next);
     add('recording', row.id, row.text, before, after, row.id === dialogueId && (before?.assetId !== after?.assetId || before?.offsetMs !== after?.offsetMs));
   }
@@ -981,8 +981,9 @@ export function scriptLineVoiceTimingImpact(base: Project, candidate: Project, s
       label + (event.type === 'mouth-pose' ? event.origin === 'manual' ? ' · 手调口型' : ' · 自动口型' : ' · 表演'),
       event, next, false, detached);
   }
-  for (const event of nextEvents.values()) if (event.type === 'mouth-pose') {
-    add('mouth', event.id, (nextShot.layers.find(row => row.id === event.layerId)?.name ?? '表演') + ' · 自动口型', undefined, event);
+  for (const event of nextEvents.values()) if (event.type === 'mouth-pose' || event.type === 'expression' || event.type === 'character-action') {
+    add(event.type === 'mouth-pose' ? 'mouth' : 'performance', event.id,
+      (nextShot.layers.find(row => row.id === event.layerId)?.name ?? '表演') + (event.type === 'mouth-pose' ? ' · 自动口型' : ' · 表演'), undefined, event);
   }
   return rows;
 }
