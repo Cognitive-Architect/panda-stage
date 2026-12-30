@@ -242,6 +242,7 @@ it('rejects invalid staged productions before editor admission, with no partial 
       executeScript: () => { dispatches++; return { ok: false, code: 'COMMAND_FAILED', message: 'Unexpected script.' }; },
     });
     const session = wire.session();
+    if (session.instanceId === null) throw Error('Expected an open editor instance for the staged production guard.');
     const operationId = randomUUID();
     const script = { units: [{ id: 'one', script: '镜头：多字节' }] };
     const bytes = Buffer.from(JSON.stringify(script));

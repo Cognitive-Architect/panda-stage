@@ -296,8 +296,10 @@ it('keeps identical action names in selected directory and ZIP members distinct 
     const sourceDigest = createHash('sha256').update(same).digest('hex');
     const ids: string[] = [];
     for (const row of [first!, second!]) {
+      if (!row.archiveEntry) throw Error('Expected exact ZIP member identity.');
+      const archiveEntry = row.archiveEntry;
       const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
-        ...row, sourcePath: path.join(root, 'pack.zip'), sourceDigest, frameCount: 1, frameIndex: 0,
+        ...row, archiveEntry, sourcePath: path.join(root, 'pack.zip'), sourceDigest, frameCount: 1, frameIndex: 0,
         originalSize: { width: 4, height: 4 }, pngBase64: 'AAAA',
       }));
       if (kept.kind !== 'shelf') throw Error('Expected retained candidate');

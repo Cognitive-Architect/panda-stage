@@ -918,7 +918,9 @@ it('freezes actual image and recording bytes before source replacement and ident
   const jobId = randomUUID(), request = { jobId, outputPath: path.join(fixture.outputDirectory, 'queue.mp4'),
     target: { format: 'mp4', scope: { kind: 'project' } } } as const;
   const bg = project.assets.find(a => a.id === IDS.assetBg)!;
-  const replacement = Uint8Array.from(png); replacement[replacement.length - 1] ^= 1;
+  const replacement = Uint8Array.from(png);
+  const lastByte = replacement.length - 1;
+  replacement[lastByte] = replacement[lastByte]! ^ 1;
   const changedAudio = Buffer.from(wav); changedAudio.writeInt16LE(1234, 44);
   try {
     for (const asset of project.assets) await writeFile(path.join(fixture.projectRoot, asset.relativePath), asset.kind === 'audio' ? wav : png);
