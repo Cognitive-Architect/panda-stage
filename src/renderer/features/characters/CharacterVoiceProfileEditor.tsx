@@ -38,12 +38,13 @@ function VoiceDraftForm({ profile, onSave, disabled }: {
     }}>
       <label>配置名称<input required maxLength={200} value={name} onChange={event => setName(event.currentTarget.value)} disabled={disabled} /></label>
       <label>来源<select value={source} onChange={event => setSource(event.currentTarget.value as SourceKind | '')} disabled={disabled}>
-        <option value="">未指定（旧配置）</option><option value="edge">Edge 在线</option><option value="system">本机语音</option>
+        <option value="">未指定（旧配置）</option><option value="edge">Edge 在线（接入待验）</option><option value="system">本机语音</option>
         <option value="external">外部文件</option><option value="recording">真人录音</option>
       </select></label>
       {source ? <>
         <label>音色标识<input required maxLength={200} value={voiceId} onChange={event => setVoiceId(event.currentTarget.value)} disabled={disabled} /></label>
         <label>声音版本<input maxLength={200} value={version} onChange={event => setVersion(event.currentTarget.value)} disabled={disabled} /></label>
+        {source === 'edge' && <small>当前仅保存配置；音色尚未联网核验，不发送台词。</small>}
       </> : null}
       <label>语言<input required maxLength={35} value={locale} onChange={event => setLocale(event.currentTarget.value)} disabled={disabled} /></label>
       <label>合成语速（倍）<input required type="number" min={0.5} max={2} step="any" value={rate} onChange={event => setRate(event.currentTarget.value)} disabled={disabled} /></label>

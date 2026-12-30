@@ -31,6 +31,10 @@ it('creates a second real profile and chooses default and thought independently 
     await act(async () => { host.querySelector('details')!.open = true; });
     const unchanged = editorProjectStore.getSnapshot()!;
     expect(unchanged.project.voiceProfiles[0]).not.toHaveProperty('volume');
+    await choose('来源', 'edge');
+    expect(host.textContent).toContain('当前仅保存配置；音色尚未联网核验，不发送台词。');
+    expect(editorProjectStore.getSnapshot()).toBe(unchanged);
+    await choose('来源', '');
     await act(async () => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
     expect(editorProjectStore.getSnapshot()).toBe(unchanged);
     expect(editorProjectStore.getSnapshot()!.project.voiceProfiles[0]).not.toHaveProperty('settingsEdited');

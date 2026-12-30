@@ -318,3 +318,21 @@ pnpm verify:fla-compatibility
 The verifier uses real Electron and the built parser/import APIs. It cancels an isolated inspection without writing, verifies all decoded bitmap identities, checks JPEG-origin and transparent data, imports all 158 in one saved revision, then ends the session and reopens the Project to check assets and thumbnails. The FLA is read-only. Each run writes its receipt and disposable Project under a fresh directory in ignored `dist/verification/fla-compatibility`; set `PANDA_STAGE_FLA_ACCEPTANCE_ROOT` to an authorized external directory if needed.
 
 Run the current `pnpm verify:fla:snapshot-workbench`, `pnpm verify:fla:sequence-range`, and `pnpm verify:fla:workbench` checks for the unified workbench, sequence range, and Creator flows. The old raster review scripts are historical; do not restore obsolete controls. For transaction failure injection and journal recovery use `tests/unit/fla-asset-commit.test.ts` and `tests/unit/fla-import-recovery.test.ts`. If the external sample or Windows is unavailable, record that evidence as pending. The snapshot and sequence verifiers use generated fixtures by default and identify them in their receipts. For a generated Creator fixture, append `--synthetic-smoke` to `pnpm verify:fla:workbench`. These receipts do not satisfy original-sample or Owner UAT verification.
+
+### Edge 单句独立工具开发核对（非预装能力）
+
+`node scripts/edge-tts-single-line.cjs plan` 从 UTF-8 标准输入读取一条 JSON，
+仅输出服务、音色、带单位的调整量、字符数与本次批准指纹，不调用服务。人工核对原输入
+只有获准外发的测试台词，再以同一份输入调用 `run --package-root <已独立安装的绝对包目录>
+--output <尚不存在的绝对 MP3 路径> --approve <plan 返回的 approval>`。JSON 字段为
+`text`、`voiceId`、`ratePercent`、`pitchHz`、`volumePercent`（后面三项是 Edge
+原生调整量，不是项目归一化音高或后期播放速度）。台词不放进命令参数、输出或诊断；
+拒绝或指纹不一致时不启动子进程。不自动安装、搜索 PATH、切换服务、外发相邻台词或改动工程。
+生成文件仅为待试听候选，人工通过正式素材导入与对白绑定使用，不意味着已通过解码验收。
+合成期间若输出目录身份变更则拒绝发布；`cleanupPending` 表示保留未确认的临时内容，
+不递归删除或追踪被移动的目录。
+
+只选择自行核实并信任的本机安装；包信息与路径核对不等于源码完整性认证。
+工具边界依据 [上游 1.9.2 CLI 合同](https://github.com/andresayac/edge-tts/blob/main/src/commands/SynthesizeCommand.ts)
+的 stdin 与 MP3 文件接口。当前 probe 不分发 GPL-3.0-only 的 @andresaya/edge-tts 包，
+不等于许可审核、在线服务使用条件、实际 Windows 首启/联网合成、真实音色可用性或离线重开均已确认。
