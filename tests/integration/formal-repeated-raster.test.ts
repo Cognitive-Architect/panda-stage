@@ -74,6 +74,8 @@ it.each([false, true])('writes all three ordered CFR slots with real decoded pic
     expect(stdout.byteLength).toBe(16 * 16 * 3);
     expect([stdout[0]! > 128, stdout[256]! > 128, stdout[512]! > 128])
       .toEqual(recurring ? [true, false, true] : [true, true, false]);
+    const repeatSlot = recurring ? 2 : 1;
+    expect(stdout.subarray(repeatSlot * 256, (repeatSlot + 1) * 256)).toEqual(stdout.subarray(0, 256));
     const clock = await run(ffprobePath, ['-v', 'error', '-select_streams', 'v:0',
       '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'json', targetPath]);
     const times = (JSON.parse(clock.stdout).frames as { best_effort_timestamp_time: string }[])

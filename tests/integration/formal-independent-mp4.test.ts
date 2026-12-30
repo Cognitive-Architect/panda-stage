@@ -12,6 +12,7 @@ import { ExportService, type FrameRenderer, type IdlePredictionEvent } from '../
 import * as encoder from '../../src/main/services/export-encoder-write';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
+import { prepareRepeatFrame } from '../../src/main/services/export-repeat-frame';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -421,7 +422,21 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
                 .map(key => ({ ...key, interpolationToNext: 'linear' })) }] },
           }),
         }, ...(retime ? [{ ...first, id: tailId, name: '未改的片尾镜头', durationMs: 500,
-          layers: movingMarker(458) }] : [])] });
+          // The uninterrupted, retimed and resumed routes must all paint
+          // a distinct tail. Give its moving marker an actual scene-space
+          // origin instead of depending on the global output-slot number.
+          layers: movingMarker(458).map(layer => layer.zIndex === 1 ? { ...layer, y: layer.y + 150 } : layer) }] : [])] });
+      if (retime) {
+        const images = Object.fromEntries(project.assets.filter(asset => asset.kind === 'image').map(asset => [asset.id, asset.id]));
+        const candidate = { project, cameraMode: 'static' as const };
+        const middleStart = prepareRepeatFrame(candidate, project.shots[1]!, images)?.(0);
+        const tailStart = prepareRepeatFrame(candidate, project.shots[2]!, images)?.(0);
+        // Prove the fixture's intended distinct tail is represented in
+        // formal draw instructions, not an accidental cache eviction.
+        expect(middleStart).toBeDefined();
+        expect(tailStart).toBeDefined();
+        expect(tailStart).not.toBe(middleStart);
+      }
       // At 24 fps these are native author frames 98 and 101; the only
       // edited key is the return pose. The same audio clip remains absolute.
       return retime && value ? new LayerMotionService().retimeKey(project, {
@@ -466,8 +481,11 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
           const shot = project.shots.find(item => item.id === request.shotId)!;
           const pose = evaluateExportShotAtTime(project, shot, request.shotLocalTimeMs!);
           const x = pose.layers.find(layer => layer.id === character.id)!.x;
-          const color = [Math.round(x) % 256, mode === 'moved-cut' ? request.shotLocalTimeMs! % 256 :
-            held && request.frameIndex === 24 ? 23 : request.frameIndex, shot.id === first.id ? openingColour : 127, 255];
+          // Encode the actual evaluated moving marker for retime/reopen cases.
+          // A cached formally equal pose must also yield equal fixture pixels.
+          const markerGreen = retime ? Math.round(pose.layers.find(layer => layer.id === IDS.layerAsset)!.y - 600)
+            : mode === 'moved-cut' ? request.shotLocalTimeMs! % 256 : held && request.frameIndex === 24 ? 23 : request.frameIndex;
+          const color = [Math.round(x) % 256, markerGreen, shot.id === first.id ? openingColour : 127, 255];
           const pixels = (channels: number) => Uint8Array.from({ length: width * height * channels }, (_, i) => color[i % channels]!);
           const frame = { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height };
           return request.readCanvas === 'rgb24' ? { ...frame, rgbBytes: pixels(3) } : { ...frame, rgbaBytes: pixels(4) };
