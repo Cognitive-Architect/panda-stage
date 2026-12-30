@@ -123,6 +123,21 @@ it.each(['PREPARATION_FAILED', 'OUTPUT_TARGET_CHANGED'])('directs %s during init
     nextActions: expect.arrayContaining(['export.enqueue']), recovery: expect.stringContaining('new jobId') } });
 });
 
+it('keeps failed redeliveries in their original batch', async () => {
+  const batchId = randomUUID(), q = queueHarness(), job = seriesOrder(batchId, 0);
+  q.store.freeze.mockRejectedValueOnce(Object.assign(Error('disk full'), { code: 'ENOSPC' }));
+  await q.submit(job);
+  await tick();
+  const saved = await q.store.load();
+  saved.items[0]!.series!.redeliveryOf = randomUUID();
+  await q.store.save(saved);
+  await q.reopen();
+  const receipt = await q.control(job.jobId);
+  expect(receipt).toMatchObject({ data: { batchId, jobId: job.jobId, reason: 'DISK_FULL',
+    nextActions: expect.arrayContaining(['series.delivery']), recovery: expect.stringContaining('retry-item') } });
+  expect(receipt).not.toMatchObject({ data: { nextActions: expect.arrayContaining(['export.enqueue']) } });
+});
+
 it('directs a production-owned ready job back to its production operation', () => {
   const operationId = randomUUID(), generation = randomUUID();
   expect(liveJobReceipt('export', { ok: true, data: { phase: 'prepared', status: 'pending' } }, { operationId, generation }))

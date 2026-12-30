@@ -34,13 +34,21 @@ function queueReceipt(item: QueueJob, command: JobControl, cancellation?: 'accep
     : (state === 'running' || state === 'queued') && phase !== 'committing' ? ['pause'] : [];
   const nextActions = ['job.status'];
   if (queueActions.length) nextActions.push('export.queue');
-  const resubmit = (state === 'attention' || state === 'failed') && !queueActions.length;
+  const noSource = (state === 'attention' || state === 'failed') && !queueActions.length;
+  const resubmit = noSource && !item.series;
+  const batchId = noSource && item.series?.batchId;
+  const retryDelivery = item.series?.redeliveryOf && state === 'attention' && item.hasStarted === false &&
+    reason && reason !== 'SUBMIT_AGAIN';
+  if (batchId) nextActions.push('series.delivery');
   if (resubmit) nextActions.push('export.enqueue');
   if (!settled && phase !== 'committing') nextActions.push('job.cancel');
   const concise = command.name === 'job.status' && (command.receiptMode === 'brief' || command.receiptMode === 'diagnostic');
   const data = concise ? { jobId, projectId, revision, reason, state, completedFrames, totalFrames, queuePaused, storageError } : item;
   return { ok: true, data: { ...data, jobType: 'queue', status: state, phase, nextActions, queueActions,
     ...(resubmit && { recovery: 'Check source and target, then submit export.enqueue with a new jobId.' }),
+    ...(batchId && { batchId, recovery: retryDelivery
+      ? 'Resolve the preparation failure, then use series.delivery retry-item with the same batchId and jobId.'
+      : 'Check the original batch using series.delivery status with this batchId.' }),
     ...(command.name === 'job.cancel' && { accepted: cancellation === 'accepted' }) } };
 }
 
