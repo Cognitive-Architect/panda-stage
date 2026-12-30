@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, realpath, rm, readFile, stat } from 'node:fs/promises';
+import { copyFile, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { EpisodeSheet, EpisodeProductionRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { ProjectService } from './ProjectService';
+import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
+import { SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes } from './selected-source-version';
 import { AssetImportService } from './AssetImportService';
 import type { AudioMetadataProbe } from './AssetMetadataService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
@@ -13,6 +15,16 @@ import { episodeTimeline, type EpisodeActor } from './episode-timeline';
 type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe };
 type Progress = { status: 'running' | 'failed' | 'completed'; phase: string; projectRoot?: string; projectId?: string;
   receiptPath?: string; shotCount?: number; message?: string };
+type Access = {
+  canOperate: (file: string, level: number, projectId?: string, subtree?: boolean) => boolean;
+  canOperateLexical: (file: string, level: number, projectId?: string, subtree?: boolean) => boolean;
+};
+class EpisodeAccessDenied extends Error {
+  constructor(level: 4 | 5) { super('AGENT_ACCESS_REQUIRED_L' + level); }
+}
+
+const MAX_EPISODE_REUSE_JSON_BYTES = 64 * 1024 * 1024;
+
 type Submission = Extract<EpisodeProductionRequest['action'], { kind: 'submit' }>;
 
 // Keep every user-supplied string on stdin, outside the executable script.
@@ -49,7 +61,24 @@ async function speak(sheet: EpisodeSheet, directory: string) {
   return lines.map((_, index) => path.join(directory, index + '.wav'));
 }
 
-async function importMedia(root: string, sheet: EpisodeSheet, recordings: string[], audioProbe: AudioMetadataProbe) {
+async function importMedia(root: string, sheet: EpisodeSheet, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void) {
+  assertAccess();
+  const staged: string[] = [];
+  for (const source of Object.values(sheet.media)) {
+    assertAccess();
+    const directory = await mkdtemp(path.join(root, '.input-'));
+    // The original basename is the formal import display name; unique private
+    // directories avoid collisions without persisting any staging pathname.
+    const destination = path.join(directory, path.basename(source));
+    try { await copyScopedSelectedSource(source, destination, assertSourceAccess); }
+    catch (error) {
+      assertAccess();
+      if (error instanceof SelectedSourceAccessDenied || error instanceof SelectedSourceChangedError) throw error;
+      throw new Error('无法安全准备所选素材。', { cause: error });
+    }
+    staged.push(destination);
+  }
+  assertAccess();
   const created = await new ProjectService().createAt(root, 'Assembly', { name: sheet.name });
   let active = { project: created.project, revision: 0, openInstanceId: 1 };
   const projectService = new ProjectService({ onProjectSaved: (_root, project, revision) => {
@@ -57,14 +86,18 @@ async function importMedia(root: string, sheet: EpisodeSheet, recordings: string
   } });
   const importer = new AssetImportService({ projectService, audioProbe,
     getCurrentProjectSnapshot: r => r === created.projectRoot ? active : null });
-  const paths = [...recordings, ...Object.values(sheet.media)];
+  const paths = [...recordings, ...staged];
   const ids: string[] = [];
   for (let i = 0; i < paths.length; i += 100) {
+    assertAccess();
     const candidates = paths.slice(i, i + 100).map(sourcePath => ({
       sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
     }));
     const batch = await importer.importCandidates({ projectRoot: created.projectRoot,
-      project: active.project, baseRevision: active.revision, candidates });
+      project: active.project, baseRevision: active.revision, candidates }).catch(error => {
+      assertAccess();
+      throw new Error('无法导入已准备的素材。', { cause: error });
+    });
     for (const result of batch.results) {
       const id = result.asset?.id ?? result.duplicateOfAssetId;
       if (!id) throw Error('无法导入 ' + result.sourceName);
@@ -87,7 +120,7 @@ export class EpisodeProductionService {
   private jobs = new Map<string, { hash: string; progress: Progress }>();
   constructor(private readonly services: Services) {}
 
-  run({ operationId, action }: EpisodeProductionRequest) {
+  run({ operationId, action }: EpisodeProductionRequest, access: Access) {
     const job = this.jobs.get(operationId);
     if (action.kind !== 'submit') return job?.progress ?? { status: 'unknown' };
     const hash = createHash('sha256').update(JSON.stringify(action)).digest('hex');
@@ -96,25 +129,74 @@ export class EpisodeProductionService {
     if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
     const progress: Progress = { status: 'running', phase: '准备' };
     this.jobs.set(operationId, { hash, progress });
-    void this.produce(action, hash, progress).catch((error: unknown) => {
+    void this.produce(action, hash, progress, access).catch((error: unknown) => {
       progress.status = 'failed';
-      progress.message = error instanceof Error ? error.message.slice(0, 700) : '整集制作失败';
+      const denial = error instanceof SelectedSourceAccessDenied || error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
+      if (denial instanceof EpisodeAccessDenied) {
+        progress.phase = '权限暂停';
+        progress.message = denial.message;
+      } else progress.message = error instanceof Error ? error.message.slice(0, 700) : '整集制作失败';
     });
     return progress;
   }
 
-  private async produce({ parentDirectory, sheet }: Submission, hash: string, progress: Progress) {
+  private async produce({ parentDirectory, sheet }: Submission, hash: string, progress: Progress, access: Access) {
+    const assertOutput = (parent: string) => {
+      // The parent holds the temporary assembly while the new project is being made.
+      if (!access.canOperate(parent, 5) || !access.canOperate(parent, 4) ||
+          (!access.canOperate(path.join(parent, sheet.name + '.pandastage'), 5, undefined, true) ||
+          !access.canOperate(path.join(parent, sheet.name + '.pandastage'), 4, undefined, true)))
+        throw new EpisodeAccessDenied(5);
+    };
+    const sources = new Set([sheet.faceLibraryPath, ...Object.values(sheet.media),
+      ...sheet.cast.flatMap(row => [row.sourcePath, ...(row.extraFaceLibraryPath ? [row.extraFaceLibraryPath] : [])])]);
+    const confirmedSources = new Set<string>();
+    const assertSources = () => {
+      // The target project does not yet exist, so an existing-project-only L4
+      // grant cannot silently authorize copying into a new project.
+      for (const source of [...sources, ...confirmedSources]) if (!access.canOperateLexical(source, 4))
+        throw new EpisodeAccessDenied(4);
+    };
+    assertOutput(parentDirectory);
     const parent = await realpath(parentDirectory);
     const dest = path.join(parent, sheet.name + '.pandastage');
+    const assertAccess = () => { assertOutput(parentDirectory); assertOutput(parent); assertSources(); };
+    const assertProductionSource = (source: string, lexicalOnly: boolean) => {
+      assertAccess();
+      if (!(lexicalOnly ? access.canOperateLexical(source, 4) : access.canOperate(source, 4))) throw new EpisodeAccessDenied(4);
+      if (!lexicalOnly) confirmedSources.add(source);
+    };
+    assertOutput(parent);
     const receiptPath = path.join(dest, 'episode-receipt.json');
     const exists = await stat(dest).catch((e: NodeJS.ErrnoException) => {
       if (e.code !== 'ENOENT') throw e;
       return null;
     });
     if (exists) {
-      const prior = JSON.parse(await readFile(receiptPath, 'utf8'));
+      const assertReuse = (source: string, lexicalOnly = false) => {
+        assertOutput(parentDirectory);
+        assertOutput(parent);
+        if (!(lexicalOnly ? access.canOperateLexical(source, 4) : access.canOperate(source, 4))) throw new EpisodeAccessDenied(4);
+      };
+      const readDocument = async (source: string) => {
+        try { return await readScopedSelectedSourceBytes(source, assertReuse, MAX_EPISODE_REUSE_JSON_BYTES); }
+        catch (error) {
+          assertReuse(source, true);
+          if (error instanceof SelectedSourceAccessDenied) throw error;
+          throw new Error('原工程或回执无法安全读取。', { cause: error });
+        }
+      };
+      const receipt = await readDocument(receiptPath);
+      let prior;
+      try { prior = JSON.parse(receipt.bytes.toString('utf8')); }
+      catch (error) { throw new Error('原单回执格式无效。', { cause: error }); }
+      if (!prior || typeof prior !== 'object' || !Array.isArray(prior.shots) || !Array.isArray(prior.actors))
+        throw Error('原单回执不完整。');
       if (prior.hash !== hash) throw Error('目标工程已有其他制作单，请另存副本。');
-      const saved = await new ProjectService().openReadOnly(dest);
+      const projectFile = await readDocument(path.join(dest, 'project.json'));
+      const saved = await new ProjectService().openReadOnly(dest, projectFile.bytes).catch(error => {
+        throw new Error('原工程格式无效。', { cause: error });
+      });
       if (saved.project.id !== prior.projectId) throw Error('原工程已替换，请核对回执。');
       if (prior.shots.length !== sheet.shots.length || prior.actors.length !== sheet.cast.length)
         throw Error('原单回执不完整。');
@@ -125,24 +207,32 @@ export class EpisodeProductionService {
         const shot = saved.project.shots.find(s => s.id === row.shotId);
         const line = shot?.dialogues.find(d => d.id === row.dialogueId);
         if (!line || !shot?.audioClips.some(c => c.id === line.audioClipId && c.assetId === row.voiceId))
-          throw Error(row.key + ' 的台词或录音已变更，保留现有工程。');
+          throw Error('原单的台词或录音已变更，保留现有工程。');
       }
+      await receipt.assertCurrent();
+      await projectFile.assertCurrent();
+      assertReuse(receiptPath);
+      assertReuse(path.join(dest, 'project.json'));
       Object.assign(progress, { status: 'completed', phase: '复用', projectId: saved.project.id,
         projectRoot: dest, receiptPath, shotCount: saved.project.shots.length });
       return;
     }
+    assertAccess();
     const staging = await mkdtemp(path.join(parent, '.episode-'));
     try {
+      assertAccess();
       progress.phase = '本机配音';
       const recordings = await speak(sheet, staging);
       progress.phase = '导入和测量';
-      const { projectRoot, project, voices, media } = await importMedia(staging, sheet, recordings, this.services.audioProbe);
+      const { projectRoot, project, voices, media } = await importMedia(staging, sheet, recordings, this.services.audioProbe, assertAccess, assertProductionSource);
       const cast = new Map<string, EpisodeActor>();
       const actors = [];
       for (const row of sheet.cast) {
+        assertAccess();
         progress.phase = '装配 ' + row.name;
         const actor = await assembleT01Actor({ ...this.services, ...row, faceLibraryPath: sheet.faceLibraryPath,
-          projectRoot: path.join(staging, randomUUID() + '.pandastage') });
+          projectRoot: path.join(staging, randomUUID() + '.pandastage'), assertSourceAccess: assertProductionSource });
+        assertAccess();
         for (const asset of actor.project.assets) {
           const relativePath = 'assets/' + asset.id + path.extname(asset.relativePath);
           await copyFile(path.join(actor.projectRoot, asset.relativePath), path.join(projectRoot, relativePath));
@@ -167,7 +257,8 @@ export class EpisodeProductionService {
       }));
       progress.phase = '交付';
       const receipt = { hash, projectId: project.id, actors, voice: sheet.voice, media: Object.fromEntries(media), shots };
-      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, JSON.stringify(receipt, null, 2));
+      assertAccess();
+      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, JSON.stringify(receipt, null, 2), assertAccess);
       Object.assign(progress, { status: 'completed', phase: '完工', projectRoot: saved.projectRoot,
         projectId: project.id, receiptPath, shotCount: shots.length });
     } finally {

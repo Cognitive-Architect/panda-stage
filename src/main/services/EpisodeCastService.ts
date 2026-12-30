@@ -27,6 +27,7 @@ export interface EpisodeCastInput {
   flaImportService: FlaImportService;
   partPreviewService: FlaPartPreviewService;
   rasterizer: FlaStaticSnapshotRasterizer;
+  assertSourceAccess?: (source: string, lexicalOnly: boolean) => void;
 }
 type Bounds = { x: number; y: number; width: number; height: number };
 type Pose = { animationId: string; actionId: string; width: number; height: number; bounds: Bounds;
@@ -36,7 +37,7 @@ type Pose = { animationId: string; actionId: string; width: number; height: numb
 // with a single held key. Nested tween data and the user's archive stay intact.
 async function samplePoseSource(input: EpisodeCastInput) {
   const { flaImportService, sourcePath } = input;
-  const inspection = await flaImportService.inspectSource(sourcePath, randomUUID());
+  const inspection = await flaImportService.inspectSource(sourcePath, randomUUID(), undefined, undefined, input.assertSourceAccess);
   if (!inspection.ok) throw Error(inspection.error.message);
   const session = flaImportService.getSession(inspection.sessionId);
   try {
@@ -57,7 +58,7 @@ async function samplePoseSource(input: EpisodeCastInput) {
     const temp = path.join(path.dirname(input.projectRoot), randomUUID() + '.fla');
     await writeFile(temp, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { flag: 'wx' });
     try {
-      const poseInspection = await flaImportService.inspectSource(temp, randomUUID());
+      const poseInspection = await flaImportService.inspectSource(temp, randomUUID(), undefined, undefined, input.assertSourceAccess);
       if (!poseInspection.ok) throw Error(poseInspection.error.message);
       flaImportService.releaseSession(inspection.sessionId);
       return { sessionId: poseInspection.sessionId, sourceSha256, sampled };
@@ -158,7 +159,7 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   if (!face) throw Error('请校准脸底：' + input.name);
 
   const { flaImportService, rasterizer } = input;
-  const inspection = await flaImportService.inspectSource(input.faceLibraryPath, randomUUID());
+  const inspection = await flaImportService.inspectSource(input.faceLibraryPath, randomUUID(), undefined, undefined, input.assertSourceAccess);
   if (!inspection.ok) throw Error(inspection.error.message);
   const { sessionId } = inspection;
   const images: Record<string, string> = {};
@@ -226,7 +227,7 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   };
   const expressions = ['开心', '狡猾'];
   if (input.extraFaceLibraryPath) {
-    const extra = await flaImportService.inspectSource(input.extraFaceLibraryPath, randomUUID());
+    const extra = await flaImportService.inspectSource(input.extraFaceLibraryPath, randomUUID(), undefined, undefined, input.assertSourceAccess);
     if (!extra.ok) throw Error(extra.error.message);
     try {
       const bytes = flaImportService.getSession(extra.sessionId)?.sourceBytes;

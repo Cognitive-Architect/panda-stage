@@ -60,7 +60,8 @@ export class ProjectFileSystemService {
     return path.join(projectRoot, PROJECT_FILE_NAME);
   }
 
-  async createProjectTree(projectRoot: string): Promise<void> {
+  async createProjectTree(projectRoot: string, writeGuard?: () => void): Promise<void> {
+    writeGuard?.();
     try {
       await mkdir(projectRoot, { recursive: false });
     } catch (error) {
@@ -71,7 +72,12 @@ export class ProjectFileSystemService {
     }
 
     try {
-      await Promise.all(
+      if (writeGuard) {
+        for (const directory of PROJECT_DIRECTORIES) {
+          writeGuard();
+          await mkdir(path.join(projectRoot, directory), { recursive: false });
+        }
+      } else await Promise.all(
         PROJECT_DIRECTORIES.map((directory) =>
           mkdir(path.join(projectRoot, directory), { recursive: false }),
         ),
@@ -119,9 +125,10 @@ export class ProjectFileSystemService {
   }
 
   async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false,
-    allowMissingAsset?: (relativePath: string) => boolean): Promise<void> {
+    allowMissingAsset?: (relativePath: string) => boolean, writeGuard?: () => void): Promise<void> {
     const copied = new Set<string>();
     for (const relativePath of paths) {
+      writeGuard?.();
       // A persisted reference can be missing or unsafe in a legacy project.
       let source: string | null;
       try {
@@ -141,7 +148,9 @@ export class ProjectFileSystemService {
       }
       const target = path.resolve(targetRoot, relativePath);
       if (copied.has(target)) continue;
+      writeGuard?.();
       await mkdir(path.dirname(target), { recursive: true });
+      writeGuard?.();
       await copyFile(source, target);
       copied.add(target);
     }
@@ -152,6 +161,7 @@ export class ProjectFileSystemService {
     serializedProject: string,
     commitGuard?: () => void,
     onInstalledVersion?: (version: string) => void,
+    writeGuard?: () => void,
   ): Promise<void> {
     await this.assertProjectRoot(projectRoot);
     const targetPath = this.projectFilePath(projectRoot);
@@ -165,9 +175,12 @@ export class ProjectFileSystemService {
 
     try {
       await this.faults.beforeTemporaryWrite?.(context);
+      writeGuard?.();
       handle = await open(temporaryPath, 'wx', 0o600);
       temporaryFileExists = true;
+      writeGuard?.();
       await handle.writeFile(serializedProject, 'utf8');
+      writeGuard?.();
       await handle.sync();
       const written = onInstalledVersion ? await handle.stat({ bigint: true }).catch(() => undefined) : undefined;
       await handle.close();

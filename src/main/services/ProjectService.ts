@@ -240,10 +240,10 @@ export class ProjectService {
    * @param templateRoot - Optional source template directory.
    * @returns The freshly created project document.
    */
-  async publishEpisode(parent: string, project: Project, staging: string, receipt: string): Promise<ProjectDocument> {
+  async publishEpisode(parent: string, project: Project, staging: string, receipt: string, commitGuard: () => void = () => {}): Promise<ProjectDocument> {
     const root = this.resolveNewProjectRoot(parent, project.name);
     return this.writeNewProject(root, () => ProjectSchema.parse(project), staging,
-      { requireAllAssets: true, commitGuard: () => {},
+      { requireAllAssets: true, commitGuard, writeGuard: commitGuard,
         verifyCopy: () => writeFile(path.join(root, 'episode-receipt.json'), receipt, { flag: 'wx' }) });
   }
 
@@ -642,16 +642,25 @@ export class ProjectService {
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
     options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
-      allowMissingAsset?: (relativePath: string) => boolean }): Promise<ProjectDocument> {
-    await this.fileSystem.createProjectTree(projectRoot);
+      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void }): Promise<ProjectDocument> {
+    options?.writeGuard?.();
+    if (options?.writeGuard) await this.fileSystem.createProjectTree(projectRoot, options.writeGuard);
+    else await this.fileSystem.createProjectTree(projectRoot);
     try {
+      options?.writeGuard?.();
       const project = snapshot();
       if (copyFrom) {
-        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath),
-          options?.requireAllAssets, options?.allowMissingAsset);
+        const paths = project.assets.map(asset => asset.relativePath);
+        if (options?.writeGuard) await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths,
+          options.requireAllAssets, options.allowMissingAsset, options.writeGuard);
+        else await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths, options?.requireAllAssets, options?.allowMissingAsset);
       }
+      options?.writeGuard?.();
       await options?.verifyCopy?.(project);
-      await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
+      options?.writeGuard?.();
+      if (options?.writeGuard) await this.fileSystem.writeProjectFileAtomically(projectRoot,
+        this.serialize(project), options.commitGuard, undefined, options.writeGuard);
+      else await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
       return this.document(projectRoot, project);
     } catch (error) {
       await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);

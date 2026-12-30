@@ -30,6 +30,7 @@ import {
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
 import { isolateLargeFlaLibrary } from './fla-library-only';
 import { readFlaEmbeddedVideo } from './fla-native-video';
+import { SelectedSourceAccessDenied } from './selected-source-version';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import {
   FlaPreflightError,
@@ -134,7 +135,7 @@ export class FlaImportService {
   }
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
-    scope?: 'library'): Promise<FlaInspectionResponse> {
+    scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
     }
@@ -146,7 +147,7 @@ export class FlaImportService {
     this.active = active;
     try {
       const sourceReadStartedAt = startFlaProfile();
-      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion);
+      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
       finishFlaProfile('fla.source.file-read', sourceReadStartedAt, {
         requestId,
         byteLength: source.bytes.byteLength,
@@ -320,6 +321,7 @@ export class FlaImportService {
       }
       return response;
     } catch (error) {
+      if (error instanceof SelectedSourceAccessDenied) throw error;
       if (abortController.signal.aborted) {
         return errorResponse('USER_CANCELLED', 'FLA inspection was cancelled', { trace });
       }

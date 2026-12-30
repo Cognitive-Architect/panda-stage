@@ -2492,7 +2492,7 @@ export async function startDesktopAutomation(options: {
         else if (command.action.kind === 'openEditor') {
           await options.openEpisodeEditor?.();
           reply({ ok: true, data: { status: 'opening' } });
-        } else reply({ ok: true, data: options.episodeProduction.run(command) });
+        } else reply({ ok: true, data: options.episodeProduction.run(command, libraryShelf) });
         return;
       }
       const window = options.getWindow();
