@@ -181,6 +181,10 @@ export function createDesktopExportJobs(
       await job.ticket.settle({ status, nativeJobId: nativeId, completedFrames: native?.completedFrames, totalFrames: native?.totalFrames,
         ...(status === 'completed' && native && { file: exporter.getCompletedOutputPath(native.jobId) ?? native.outputPath,
           publishedFileIdentity: native.publishedFileIdentity }) });
+      if (job.checkpointFailed) {
+        delete job.checkpointFailed;
+        changed();
+      }
     } catch {
       // The admission remains unresolved on disk. A write error must not turn a published file into a failed export.
       job.checkpointFailed = true;
