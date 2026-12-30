@@ -64,7 +64,7 @@ export function countGenesisOutputFaces(project: Project, shots: readonly Shot[]
       if (line.audioClipId && !voice) return [];
       const { startMs, endMs } = voice ?? line;
       add(startMs); add(endMs);
-      return isAutomaticSpeechDisabled(line) ? [] : [{ startMs, endMs, periodMs: speechPerformanceMotion(line.speechPerformance).periodMs }];
+      return isAutomaticSpeechDisabled(line) ? [] : [{ startMs, endMs, periodMs: speechPerformanceMotion(line.speechPerformance, line.speechArrangement).periodMs }];
     });
     const times = [...changes].sort((a, b) => a - b);
     for (const [i, first] of times.entries()) {

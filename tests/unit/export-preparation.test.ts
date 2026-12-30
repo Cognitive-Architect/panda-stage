@@ -2028,6 +2028,23 @@ describe('DL-01 export preparation domain rules', () => {
     });
     expect(evaluateExportShotAtTime(excited, excited.shots[0]!, 458, DIALOGUE_ID).layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId).toBe(mouthAssetId);
     expect(collectExportPreparationMedia(excited).map(({ asset }) => asset.id)).toContain(mouthAssetId);
+    // The refined automatic arrangement uses the same shorter cadence, but
+    // an explicit S06 line emotion wins and keeps the previous look.
+    const withArrangement = (arrangement: 'classic' | 'natural' | 'refined', explicit = false) => ProjectSchema.parse({
+      ...closedOnlyProject,
+      shots: closedOnlyProject.shots.map(shot => ({ ...shot, dialogues: shot.dialogues.map(line => ({
+        ...line, speechArrangement: arrangement, ...(explicit ? { speechPerformance: 'calm' } : {}),
+      })) })),
+    });
+    for (const arrangement of ['classic', 'natural', 'refined'] as const) {
+      const arranged = withArrangement(arrangement);
+      const open = arrangement === 'refined';
+      expect(evaluateExportShotAtTime(arranged, arranged.shots[0]!, 458, DIALOGUE_ID).layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId === mouthAssetId).toBe(open);
+      expect(collectExportPreparationMedia(arranged).map(({ asset }) => asset.id).includes(mouthAssetId)).toBe(open);
+    }
+    const explicit = withArrangement('refined', true);
+    expect(evaluateExportShotAtTime(explicit, explicit.shots[0]!, 458, DIALOGUE_ID).layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId).toBeNull();
+    expect(collectExportPreparationMedia(explicit).map(({ asset }) => asset.id)).not.toContain(mouthAssetId);
   });
 
 

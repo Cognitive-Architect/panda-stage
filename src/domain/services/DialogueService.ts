@@ -1,4 +1,6 @@
-import { SpeechPerformanceSchema } from '../models/speechPerformance';
+import { assertShotEditable } from '../models/shotFinal';
+import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
+import { isAutomaticSpeechDisabled, SpeechArrangementSchema, SpeechPerformanceSchema, type SpeechArrangement } from '../models/speechPerformance';
 import { contextualVoiceProfileId, newRecordingVoiceProfileHash, preserveRecordingVoiceProfile, type VoiceSelection } from '../selectors/dialogueVoiceProfile';
 import { followDialogueAnchors } from './DialogueAnchorService';
 import type { PrepareDialogueAudioInput, PreparedDialogueAudio } from '../models/dialogue';
@@ -793,6 +795,27 @@ export class DialogueService {
         candidate.id === dialogue.id ? next : candidate,
       ),
     });
+  }
+
+  /** Change only the automatic presentation of one unambiguous, editable line. */
+  setSpeechArrangement(project: Project, shotId: string, dialogueId: string, requested: SpeechArrangement | null): Project {
+    assertShotEditable(project, shotId);
+    const shot = this.shot(project, shotId);
+    const line = this.dialogue(shot, dialogueId);
+    const speaker = resolveDialogueSpeakerLayer(shot, line);
+    if (shot.sharedSceneLink || !speaker || speaker.locked) throw new Error('请选择未锁定且归属明确的原镜头对白。');
+    if (requested !== null && (line.speechPerformance !== undefined || isAutomaticSpeechDisabled(line))) {
+      throw new Error('保留本句已有的显式演法或自动说话关闭设置。');
+    }
+    const arrangement = requested === null ? undefined : SpeechArrangementSchema.parse(requested);
+    if (arrangement === line.speechArrangement) return project;
+    const updated = { ...line };
+    if (arrangement === undefined) delete updated.speechArrangement;
+    else updated.speechArrangement = arrangement;
+    // No timing, source or binding edit. Keep all manual mouth/face and
+    // action events exactly as authored.
+    return this.finish(project, { ...project, shots: project.shots.map(row => row.id === shotId
+      ? { ...row, dialogues: row.dialogues.map(old => old.id === dialogueId ? updated : old) } : row) });
   }
 
   /** Keep source, timing, and speaker binding intact when auditioning an exclusive recording. */
@@ -1912,6 +1935,7 @@ export class DialogueService {
     delete narration.voiceProfileInherits;
     delete narration.voiceContext;
     delete narration.speechPerformance;
+    delete narration.speechArrangement;
     if (narration.voiceContextSuppressedSpeech) delete narration.autoSpeechDisabled;
     delete narration.voiceContextSuppressedSpeech;
     delete narration.recordedVoiceProfileHash;

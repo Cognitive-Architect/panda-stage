@@ -1,4 +1,4 @@
-import { isAutomaticSpeechDisabled, speechPerformanceMotion, type SpeechPerformance } from './models/speechPerformance';
+import { isAutomaticSpeechDisabled, speechPerformanceMotion, type SpeechPerformance, type SpeechArrangement } from './models/speechPerformance';
 import type { ExportAudioGroup } from './selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -211,8 +211,9 @@ function characterVisibleDuringMouthOpen(
   audioClip: { startMs: number; endMs: number },
   speakerLayerId: string,
   performance?: SpeechPerformance,
+  arrangement?: SpeechArrangement,
 ): boolean {
-  const { periodMs, openMs } = speechPerformanceMotion(performance);
+  const { periodMs, openMs } = speechPerformanceMotion(performance, arrangement);
   const activeEndMs = Math.min(audioClip.endMs, shot.durationMs);
   if (audioClip.startMs >= activeEndMs) return false;
   const stateChangeTimes = [
@@ -374,6 +375,7 @@ function addShotVisualAssets(
       mouthTiming,
       speaker.id,
       dialogue.speechPerformance,
+      dialogue.speechArrangement,
     );
     if (!visibleDuringMouthOpen) continue;
     if (character.mouthOpenVisualSource) {

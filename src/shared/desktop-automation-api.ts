@@ -1,3 +1,4 @@
+import { SpeechArrangementSchema } from '../domain/models/speechPerformance';
 import { EpisodeProductionCommand } from './episode-production';
 import { BundleAction } from './arsenal-bundle';
 import { castingPreferences } from '../domain/scene/castingPreference';
@@ -481,6 +482,7 @@ const GuardedDialogueEditSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), layerId: z.uuid().optional() }),
   ]) }),
   z.strictObject({ kind: z.literal('arrange'), startMs: TimeMsSchema.optional() }),
+  z.strictObject({ kind: z.literal('speech.arrangement'), arrangement: SpeechArrangementSchema.nullable() }),
   z.strictObject({ kind: z.literal('voice.profile'), voiceProfileId: z.uuid().nullable().optional(), voiceContext: z.enum(['speech', 'thought']).optional() })
     .refine(edit => edit.voiceProfileId !== undefined || edit.voiceContext !== undefined, 'Choose a voice profile or context.'),
   z.strictObject({ kind: z.literal('voice.prepare'), source: DialogueVoiceSourceSchema.nullable() }),

@@ -1,3 +1,5 @@
+import { isAutomaticSpeechDisabled, SPEECH_ARRANGEMENT_LABELS, SpeechArrangementSchema } from '../../domain/models/speechPerformance';
+import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { AssetReplacementRehearsalControls } from './AssetReplacementRehearsalControls';
 import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
 import { EditorialStorySearch } from './EditorialStorySearch';
@@ -173,6 +175,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   });
   const [dialogueId, setDialogueId] = useState(shot.dialogues[0]?.id ?? '');
   const selectedDialogue = shot.dialogues.find(row => row.id === dialogueId);
+  const arrangementTarget = useRef({ shotId: shot.id, dialogueId });
+  useLayoutEffect(() => { arrangementTarget.current = { shotId: shot.id, dialogueId }; }, [shot.id, dialogueId]);
   const selectedPart = parts.find(row => row.key === dialogueId);
   const contacts = shot.timelineMarkers?.filter(marker => marker.footContact) ?? [];
   const selectedContact = contacts.find(row => row.id === dialogueId);
@@ -858,6 +862,28 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     })();
   }
 
+  async function trySpeechArrangements(run: Run) {
+    const scope = currentScope.current;
+    const target = arrangementTarget.current;
+    const snapshot = editorProjectStore.getSnapshot();
+    if (!selectedDialogue || !session || !visible || scope.revision !== revision ||
+      snapshot !== currentSnapshot || snapshot?.project.id !== projectId || shotStore.getCurrentShotId() !== shot.id) return;
+    const line = selectedDialogue;
+    const arrangementOptions = [...SpeechArrangementSchema.options.map(arrangement => ({
+      arrangement, label: SPEECH_ARRANGEMENT_LABELS[arrangement],
+    })), ...(line.speechArrangement ? [{ arrangement: null, label: '恢复原有演法' }] : [])];
+    const opened = await run({ kind: 'start', expectedRevision: revision, shotIds: [shot.id], goal: '单句自动演法对照',
+      variants: arrangementOptions.map(({ arrangement, label }) => ({ label: label + ' · ' + line.text.slice(0, 32), operations: [
+        { name: 'dialogue.edit', shotId: shot.id, dialogueId: line.id, edit: { kind: 'speech.arrangement', arrangement } },
+      ] })) });
+    const openedSetId = String(opened.setId);
+    if (scope !== currentScope.current || target !== arrangementTarget.current || editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) {
+      await run({ kind: 'release', setId: openedSetId });
+      return;
+    }
+    showCandidates(openedSetId, opened.candidates as Candidate[]);
+  }
+
   async function comparePicks(run: Run) {
     if (!setId) return;
     const scope = currentScope.current;
@@ -962,6 +988,16 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
       <Button disabled={!session || pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run))}>试演新版本</Button>
+      {selectedDialogue && <details>
+        <summary>单句自动演法对照</summary>
+        {selectedDialogue.speechPerformance !== undefined || isAutomaticSpeechDisabled(selectedDialogue)
+          ? <p>保留本句显式说话演法或关闭自动说话的设置。</p>
+          : <><span>当前：{selectedDialogue.speechArrangement ? SPEECH_ARRANGEMENT_LABELS[selectedDialogue.speechArrangement] : '原有演法'}。仅改变原镜头此句的自动嘴型节拍和头动（共享出镜沿用本句）。自然表演沿用原有默认节拍，不改录音、时间和手修。</span>
+            <Button variant="secondary" disabled={!session || pending || !visible || !!repair || repairReadOnly || !currentProject ||
+              !!shot.sharedSceneLink || currentProject.shotFinals?.some(row => row.shotId === shot.id) ||
+              !resolveDialogueSpeakerLayer(shot, selectedDialogue) || !!resolveDialogueSpeakerLayer(shot, selectedDialogue)?.locked}
+              onClick={() => handle(trySpeechArrangements)}>试演三档（仅此句）</Button></>}
+      </details>}
       {setId && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32 || !!repair || repairReadOnly}
         onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>

@@ -17,6 +17,7 @@ export function dialogueReceipt(dialogue: Dialogue, audioClips: readonly AudioCl
     dialogueId: dialogue.id, speakerType: dialogue.speakerType ?? 'character', characterId: dialogue.characterId ?? null,
     voiceProfileId: dialogue.voiceProfileId ?? null,
     voiceProfileInherits: dialogue.voiceProfileInherits ?? false, voiceContext: dialogue.voiceContext ?? 'speech',
+    speechArrangement: dialogue.speechArrangement ?? null,
     speakerLayerId: dialogue.speakerLayerId ?? null, startMs: dialogue.startMs, endMs: dialogue.endMs,
     audioClipId: dialogue.audioClipId ?? null, voiceSplice: dialogue.voiceSplice ?? null, voice: voice ? audioReceipt(voice) : null,
     preparedAudio: dialogue.preparedAudio ?? null, audioDurationMode: dialogue.audioDurationMode ?? null,
@@ -52,6 +53,10 @@ function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { na
       if (dialogue.preparedAudio) assertAssetAvailable(dialogue.preparedAudio.assetId);
       next = dialogues.arrange(project, { ...target, frameSpanMs: integerFrameSpanMs(), startMs: edit.startMs });
       label = '安排对白';
+      break;
+    case 'speech.arrangement':
+      next = dialogues.setSpeechArrangement(project, shotId, dialogueId, edit.arrangement);
+      label = '选择单句自动演法';
       break;
     case 'voice.profile':
       next = dialogues.update(project, { ...target, voiceProfileId: edit.voiceProfileId, voiceContext: edit.voiceContext });

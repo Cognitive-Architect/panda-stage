@@ -443,7 +443,7 @@ function projectResolvedMouth(
       return sourceTime >= start && sourceTime < end;
     })) continue;
     const character = project.characters.find(({ id }) => id === line.characterId);
-    const motion = speechPerformanceMotion(line.speechPerformance);
+    const motion = speechPerformanceMotion(line.speechPerformance, line.speechArrangement);
     if ((timeMs - startMs) % motion.periodMs >= motion.openMs ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (!character.mouthOpenAssetId && !character.mouthOpenVisualSource && !independentMouthPair(character))) continue;
@@ -650,7 +650,7 @@ function projectResolvedHeadMotion(
     if (!character || !supportsHeadMotion) return layer;
     const headGroupTransform = resolveTalkingHeadMotionTransform(
       neutralShot.timeMs - startMs, endMs - startMs,
-      (character.talkingHeadMotionIntensityPercent ?? 100) * speechPerformanceMotion(line.speechPerformance).headPercent / 100,
+      (character.talkingHeadMotionIntensityPercent ?? 100) * speechPerformanceMotion(line.speechPerformance, line.speechArrangement).headPercent / 100,
     );
     if (!headGroupTransform.translateX && !headGroupTransform.translateY && !headGroupTransform.rotationDeg) return layer;
     changed = true;
