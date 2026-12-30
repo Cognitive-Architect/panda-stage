@@ -627,6 +627,8 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 ## 本机交付队列
 
+单次导出和 `observe.clip` 受理时写入本机凭据。断线后用原 `jobId` 查 `job.status`。内存记录淘汰或重开应用后，`recovered: true` 表示来自本机保存的回执。能核对发布时的文件身份才返回 `completed` 和成片位置。简要、诊断模式不显示路径。没有原生文件身份证据的多文件产物、未结算的任务或文件已被替换时，保留 `unknown`，先核对原任务与产物，不会自动重做。已取消任务不自动恢复。确认失败后，解决失败原因再用新编号提交。原会话的分块读取授权不会随回执恢复。
+
 - `export.enqueue` 入队后自动执行，无需 `export.start`。用 `job.status {jobId}` 或 `watch` 查询单次导出、队列和画格观察，不传 `session`。可带 `receiptMode`。回执中的 `jobType` 分别为 `export`、`queue`、`observation`。跨类型重号时，查询和取消都要补传 `jobType`。
 - 队列回执保留 `state`，同时返回同值的 `status`、当前 `phase`、已知的帧进度、`nextActions` 和可用于 `export.queue` 的 `queueActions`。全队暂停时排队项仍为 `queued`，`queuePaused: true` 且阶段为 `paused`，恢复全队时省略动作中的 `jobId`。遇到 `attention` 会返回原因并结束本次观察。
 - 取消队列任务用 `job.cancel {jobId, jobType: "queue", sessionId}`，从本次 `session.info` 取 `sessionId`。普通单次导出和画格观察仍可用 `job.cancel {jobId}`。提交中取消未被接受时，根据原编号继续查询实际结果。

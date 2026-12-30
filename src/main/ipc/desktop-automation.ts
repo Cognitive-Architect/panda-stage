@@ -24,7 +24,7 @@ import { canonicalFeedbackRoot, createProductionFeedbackDraftStore } from './des
 import { feedbackDraftPreview, rankFeedbackDrafts } from '../../shared/production-feedback-draft';
 import { portableTargetOperationId } from '../services/portable-production-continuation';
 import { capturePortableProductionProgress, claimPortableProductionUnit, verifyPortableClaimResume, createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
-  type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
+  createDesktopExportRecovery, type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import { ApprovedCameraEvidenceSchema, type CameraBorrowReference } from '../../domain/models/cameraBorrow';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
@@ -481,8 +481,8 @@ export async function startDesktopAutomation(options: {
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'prepareRecentFrame' | 'discardPreparedFrame' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
-  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'> &
-    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe'>>;
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'> &
+    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'>>;
   queueReady?: Promise<void>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive' | 'lookup'> & Partial<Pick<ExportQueue, 'provenance' | 'performanceDeliveryEvidence'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -804,6 +804,7 @@ export async function startDesktopAutomation(options: {
   const production = new Map<string, ProductionReceipt>();
   const exportOwner = (jobId: string) => [...production.values()].find(job => job.activeExport?.jobId === jobId)?.activeExport;
   const recoveryStore = createProductionRecoveryStore(options.userData);
+  const exportRecovery = createDesktopExportRecovery(options.userData);
   const recoveryReservations = new Set<string>();
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
@@ -2381,10 +2382,13 @@ export async function startDesktopAutomation(options: {
         const { jobId, jobType } = command;
         const worker = options.exportQueue?.worker;
         const queued = !jobType || jobType === 'queue' ? await worker?.lookup(jobId) : undefined;
+        const concise = command.name === 'job.status' && (command.receiptMode === 'brief' || command.receiptMode === 'diagnostic');
+        const prior = (!jobType || jobType === 'export') && !options.exportJobs?.has(jobId)
+          ? await exportRecovery.lookup(jobId, undefined, concise) : undefined;
         if (socket.destroyed) return;
         const frames = (!jobType || jobType === 'observation') && options.frameObservation?.has(jobId) ? options.frameObservation : undefined;
         const single = (!jobType || jobType === 'export') && options.exportJobs?.has(jobId) ? options.exportJobs : undefined;
-        if ([queued, frames, single].filter(Boolean).length > 1) {
+        if ([queued, frames, single ?? prior].filter(Boolean).length > 1) {
           reply(failure('INVALID_REQUEST', 'Multiple jobs share this jobId. Specify jobType: queue, export or observation.'));
           return;
         }
@@ -2428,7 +2432,12 @@ export async function startDesktopAutomation(options: {
             return new Promise<boolean>(resolve => readObservationScope(editor, session, revision, scope =>
               resolve(scope.ok && scope.root === root && scope.dirty === dirty)));
           }) : jobs.inspect(command)));
-        } else if (single) reply(liveJobReceipt('export', single.inspect(command), exportOwner(jobId)?.operationId));
+        } else if (single) {
+          const result = single.inspect(command);
+          if (single.requestTracked && result.ok && ['completed', 'failed', 'cancelled'].includes(String(result.data.status)) && !result.data.cancelling)
+            await single.whenExportSettled(jobId);
+          reply(liveJobReceipt('export', result, exportOwner(jobId)?.operationId));
+        } else if (prior) reply(prior.ok && command.name === 'job.cancel' ? { ok: true, data: { ...prior.data, accepted: false } } : prior);
         else reply(failure('NOT_FOUND', 'No matching desktop job. Check the original jobId, jobType and desktop session.'));
         return;
       }
@@ -3624,6 +3633,8 @@ export async function startDesktopAutomation(options: {
           root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
             : command.name === 'export.start' && exportOwner(command.jobId)
               ? failure('INVALID_REQUEST', 'Production owns this export. Use production.status to check its progress.')
+            : jobs.requestTracked && (command.name === 'export.prepare' || command.name === 'observe.clip')
+              ? jobs.requestTracked(command, root, exportRecovery)
             : jobs.request(command, root, false, canSealPackage, command.name === 'project.save-as' && command.sourceOperationId
               ? async () => capturePortableProductionProgress(recoveryStore, command.sourceOperationId!, root,
                 await savedProductionProject(root, command.session.projectId), command.expectedRevision,

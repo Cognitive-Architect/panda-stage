@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { createDesktopExportRecovery } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import type { ExportService } from '../../src/main/services/ExportService';
 import { DesktopExportCommandSchema, DesktopVideoResultReadCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -51,6 +52,37 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
 }
 
 describe('CLI over formal export preparation (native renderer start observed at its seam)', () => {
+  it('recovers a published movie from its original job after restart, never by output name alone', async () => {
+    const h = await harness();
+    const jobId = randomUUID(), nativeJobId = randomUUID(), outputPath = path.join(h.root, 'movie.mp4');
+    const command = { name: 'export.prepare' as const, ...h.parameters, jobId, outputPath,
+      target: { format: 'mp4' as const, scope: { kind: 'project' as const } } };
+    h.start.mockImplementationOnce(async () => {
+      await writeFile(outputPath, 'published');
+      const stat = await lstat(outputPath, { bigint: true });
+      h.getJob.mockReturnValue({ jobId: nativeJobId, status: 'completed', phase: 'finished',
+        completedFrames: 24, totalFrames: 24, durationMs: 1000, outputDirectory: null, outputPath, error: null,
+        publishedFileIdentity: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') });
+      return { jobId: nativeJobId, status: 'running' };
+    });
+    const store = createDesktopExportRecovery(h.root);
+    expect(await h.jobs.requestTracked(command, h.root, store)).toMatchObject({ ok: true, data: { jobId } });
+    expect(await store.lookup(jobId)).toMatchObject({ data: { status: 'unknown', jobId } });
+    h.request({ name: 'export.start', session: h.session, jobId });
+    await h.jobs.whenExportSettled(jobId);
+    const reopened = createDesktopExportRecovery(h.root);
+    expect(await reopened.lookup(jobId)).toMatchObject({ ok: true, data: { status: 'completed', outputPath, nativeJobId } });
+    const next = await harness();
+    expect(await next.jobs.requestTracked(command, h.root, reopened)).toMatchObject({ data: { status: 'completed' } });
+    expect(await next.jobs.requestTracked({ ...command, outputPath: outputPath + '2' }, h.root, reopened))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    await writeFile(outputPath, 'replaced!');
+    expect(await reopened.lookup(jobId)).toMatchObject({ data: { status: 'unknown', jobId, nativeJobId } });
+    expect(await reopened.lookup(jobId)).not.toHaveProperty('data.outputPath');
+    expect(h.start).toHaveBeenCalledOnce();
+    expect(next.start).not.toHaveBeenCalled();
+  });
+
   it('acknowledges early start and dispatches once across ready, running and completed requests', async () => {
     const h = await harness();
     const jobId = randomUUID();

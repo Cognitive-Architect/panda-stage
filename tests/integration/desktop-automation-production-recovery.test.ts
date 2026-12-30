@@ -959,7 +959,7 @@ it('recovers the original saved director receipt if the final unit checkpoint wa
   }
 }, 15_000);
 
-it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie after the enclosing production settlement was lost without rerunning the export (%s)', async scenario => {
+it.each(['recovery', 'result-chunks', 'single-job'] as const)('reopens the exact native movie after the enclosing production settlement was lost without rerunning the export (%s)', async scenario => {
   const { readFile, realpath } = await import('node:fs/promises');
   const { vi } = await import('vitest');
   const { ExportPreparationService } = await import('../../src/main/services/ExportPreparationService');
@@ -1009,6 +1009,44 @@ it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie 
     const operationId = randomUUID(), outputPath = path.join(dir, 'film.mp4');
     const exportUnit = { id: 'movie', exportMedia: { outputPath, target: { format: 'mp4', scope: { kind: 'project' },
       output: { width: 16, height: 16, fps: 24, fit: 'fit', quality: 'standard', audio: false, transparent: false } } } };
+    if (scenario === 'single-job') {
+      const jobs = makeJobs();
+      wire = await openRecoveryWire(dir, original.id, { exportJobs: jobs });
+      const jobId = randomUUID(), cancelled = randomUUID();
+      const command = { ...exportUnit.exportMedia, jobId, expectedRevision: 0, session: wire.session() };
+      await wire.run('export.prepare', command);
+      await wire.run('export.start', { jobId, session: wire.session() });
+      // Drop the client before reading the final receipt. Completion is durable without polling.
+      await jobs.whenExportSettled(jobId);
+      // Fill the existing 32-entry cache with blocked preflights. The published result must
+      // remain available without launching, or even admitting, another copy of that movie.
+      for (let i = 0; i < 32; i++) {
+        const other = randomUUID();
+        jobs.request({ name: 'export.prepare', ...command, jobId: other,
+          target: { format: 'mp4', scope: { kind: 'project' } } }, doc.projectRoot);
+        await jobs.whenPrepared(other);
+      }
+      expect(jobs.has(jobId)).toBe(false);
+      expect(await wire.run('job.status', { jobId })).toMatchObject({ data: { recovered: true, status: 'completed' } });
+      expect(await wire.run('export.prepare', command)).toMatchObject({ data: { recovered: true, status: 'completed' } });
+      await wire.run('export.prepare', { ...command, jobId: cancelled, outputPath: path.join(dir, 'cancelled.mp4') });
+      await jobs.whenPrepared(cancelled);
+      expect(await wire.run('job.cancel', { jobId: cancelled })).toMatchObject({ data: { status: 'cancelled' } });
+      wire.close();
+      wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });
+      expect(await wire.run('job.status', { jobId })).toMatchObject({ data: { jobId, recovered: true, status: 'completed',
+        nativeJobId: expect.any(String), outputPath: expect.any(String), completedFrames: 12 } });
+      expect((await wire.run('job.status', { jobId, receiptMode: 'brief' })).data).not.toHaveProperty('outputPath');
+      expect(await adapter.probeVideo(outputPath)).toMatchObject({ frameCount: 12 });
+      expect(await wire.run('job.cancel', { jobId })).toMatchObject({ data: { accepted: false, status: 'completed' } });
+      expect(await wire.run('job.status', { jobId: cancelled })).toMatchObject({ data: { status: 'cancelled', recovered: true } });
+      await expect(wire.run('export.prepare', { ...command, session: wire.session(), outputPath: path.join(dir, 'new.mp4') }))
+        .rejects.toThrow(/different export/);
+      await writeFile(outputPath, 'another file');
+      expect(await wire.run('job.status', { jobId })).toMatchObject({ data: { jobId, status: 'unknown', recovered: true } });
+      expect(started).toHaveBeenCalledOnce();
+      return;
+    }
     // Let the native proof be written, then fail just the enclosing final
     // settlement. Reopening must use the original job rather than rerunning it.
     let prevented = false;
