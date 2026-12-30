@@ -7,6 +7,35 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject } from '../unit/domain/testProject';
 
+it.each([false, true])('allows only opted-in isolated work to finish across a revision (liveReview=%s)', async liveReview => {
+  vi.useFakeTimers();
+  try {
+    const project = buildProject(), shot = project.shots[0]!, layer = shot.layers[1]!;
+    editorProjectStore.open('live-review.pandastage', project);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const setId = randomUUID();
+    const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), () => true);
+    const move = { name: 'layer.edit', shotId: shot.id, layerId: layer.id,
+      edit: { kind: 'transform', scope: 'base', mode: 'absolute', transform: { x: 730 } } };
+    expect(run({ kind: 'start-sequence', planId: setId, shotIds: [shot.id], goal: '站位',
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, ...(liveReview && { liveReview }),
+      variant: { label: '调整', operations: [move] } })).toMatchObject({ ok: true, data: { status: 'running' } });
+    editorProjectStore.editProject(p => ({ ...p, name: '导演手改' }), '改名');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(run({ kind: 'sequence-status', setId })).toMatchObject({ ok: true,
+      data: { status: liveReview ? 'ready' : 'stopped-revision' } });
+    const current = editorProjectStore.getSnapshot()!.project;
+    expect(current.name).toBe('导演手改');
+    expect(current.shots).toEqual(project.shots);
+  } finally {
+    editorProjectStore.clear();
+    vi.useRealTimers();
+  }
+});
+
 it('automatically computes 48/49 ordered operations privately and confirms both Shots as one edit', async () => {
   vi.useFakeTimers();
   try {

@@ -54,6 +54,18 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
     if (!ms) throw Error('请先解码并试听候选录音。');
     checkAsset(assetId);
     if (line.text === text && clip.assetId === assetId) {
+      if (headPartIds && (line.speechHeadPartIds?.length !== headPartIds.length ||
+        !headPartIds.every(id => line.speechHeadPartIds?.includes(id))))
+        throw Error('录音已复用，但头部绑定已变化，请保留现有手改并核对。');
+      if (listener) {
+        const start = resolveTimelineFrameTime(line.endMs - listener.beforeEndMs, shot.durationMs);
+        const end = resolveTimelineFrameTime(start + listener.holdMs, shot.durationMs);
+        const linked = shot.timelineEvents.filter(event => event.layerId === listener.layerId &&
+          shot.dialogueAnchors?.some(a => a.dialogueId === dialogueId && a.target.kind === 'event' && a.target.eventId === event.id));
+        if (start >= end || !linked.some(e => e.type === 'expression' && e.startMs === start && e.expressionId === listener.expressionId) ||
+          !linked.some(e => e.type === 'expression' && e.startMs === end))
+          throw Error('录音已复用，但听者反应已变化，请保留现有手改并核对。');
+      }
       lines.push({ shotId, dialogueId, assetId, status: 'reused' });
       continue;
     }
@@ -71,7 +83,8 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
       const durationMs = shot.durationMs + extension;
       project = new ShotService().setDuration(project, shotId, durationMs);
       project = { ...project, shots: project.shots.map(s => s.id !== shotId ? s : { ...s,
-        timelineEvents: s.timelineEvents.map(e => e.type === 'character-action' && e.endMs === shot.durationMs
+        timelineEvents: s.timelineEvents.map(e => e.type === 'character-action' && e.startMs === 0 && e.endMs === shot.durationMs &&
+          s.layers.some(layer => layer.id === e.layerId && !layer.locked)
           ? { ...e, endMs: durationMs } : e),
       }) };
     }

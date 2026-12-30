@@ -199,7 +199,7 @@ export function projectNativeActionFace(
     const paths = head && samePose ? character.parts.flatMap(part => {
       const source = part.visualSource;
       return head.ids.includes(part.partId) && source?.kind === 'fla-graphic' &&
-        bound?.kind === 'fla-graphic' && source.animationId === bound.animationId && source.nodePath?.length === 1 ? [source.nodePath] : [];
+        sameFrame(assembly.find(p => idOf(p) === part.partId)) && source.nodePath?.length === 1 ? [source.nodePath] : [];
     }) : [];
     const moving = (node: Node) => paths.some(path => sameNodePath(node.path, path));
     const move = head && paths.length && path && paths.some(candidate => sameNodePath(candidate, path))
