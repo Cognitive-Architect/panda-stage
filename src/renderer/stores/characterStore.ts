@@ -45,6 +45,19 @@ export class CharacterStore {
     private readonly service: CharacterService,
   ) {}
 
+  createVoiceProfile(characterId: string, draft: Parameters<CharacterService['createVoiceProfile']>[2], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.createVoiceProfile(project, characterId, draft), '新增声音配置', expected);
+  }
+  updateVoiceProfile(characterId: string, profileId: string, draft: Parameters<CharacterService['updateVoiceProfile']>[3], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.updateVoiceProfile(project, characterId, profileId, draft), '修改声音配置', expected);
+  }
+  setDefaultVoiceProfile(characterId: string, profileId: string, expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setDefaultVoiceProfile(project, characterId, profileId), '设置默认声音', expected);
+  }
+  setThoughtVoiceProfile(characterId: string, profileId: string | null, expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setThoughtVoiceProfile(project, characterId, profileId), '设置心声配置', expected);
+  }
+
   create(input: CreateCharacterInput): Project {
     return this.apply(
       (project) => this.service.create(project, input),

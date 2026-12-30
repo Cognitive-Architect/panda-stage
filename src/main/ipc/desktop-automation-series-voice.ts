@@ -1,3 +1,4 @@
+import { recordingVoiceProfileMatches, voiceProfileHash } from '../../domain/selectors/dialogueVoiceProfile';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -46,7 +47,7 @@ async function pin(saved: Saved, series: Context['series'], episodeId: string, i
   if (!source) return undefined;
   const { shot, line, characterId, voiceProfileId } = source;
   const voiceProfile = saved.project.voiceProfiles.find(row => row.id === voiceProfileId && row.characterId === characterId);
-  if (!voiceProfile) return undefined;
+  if (!voiceProfile || !recordingVoiceProfileMatches(line, voiceProfile)) return undefined;
   const ids = line.voiceSplice?.clips.map(row => row.id) ?? [line.audioClipId];
   const segments = await Promise.all(ids.map(async id => {
     const clip = shot.audioClips.find(row => row.id === id);
@@ -70,7 +71,7 @@ async function pin(saved: Saved, series: Context['series'], episodeId: string, i
   if (!first) return undefined;
   const { clipId, assetId, assetHash, sourceStartMs, sourceEndMs } = first;
   return { shotId, dialogueId, dialogueText: line.text, clipId, assetId, assetHash, characterId, voiceProfileId,
-    voiceProfileHash: hash(voiceProfile), lineStartMs: line.startMs, lineEndMs: line.endMs,
+    voiceProfileHash: voiceProfileHash(voiceProfile), lineStartMs: line.startMs, lineEndMs: line.endMs,
     clipStartMs: first.startMs, clipEndMs: first.endMs, sourceStartMs, sourceEndMs,
     ...(line.voiceSplice ? { segments: segments.map(({ clipId, assetId, assetHash, clipStartMs, clipEndMs, sourceStartMs, sourceEndMs, volume }) =>
       ({ clipId, assetId, assetHash, clipStartMs, clipEndMs, sourceStartMs, sourceEndMs, volume })) } : {}) };

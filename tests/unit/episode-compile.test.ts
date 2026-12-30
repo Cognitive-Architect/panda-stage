@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { DialogueService, ProjectSchema } from '../../src/domain';
+import { CharacterService, DialogueService, ProjectSchema } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -13,7 +13,7 @@ function execute(command: unknown, episodeAudioMs?: ReadonlyMap<string, number>)
 }
 afterEach(() => store.clear());
 
-function setup(locked = false, implicit = false) {
+function setup(locked = false, implicit = false, contextualVoices = false) {
   const base = buildProject();
   const shot = base.shots[0]!;
   const second = crypto.randomUUID();
@@ -22,8 +22,14 @@ function setup(locked = false, implicit = false) {
   const actor = shot.layers.find(l => l.id === IDS.layerChar)!;
   const project = ProjectSchema.parse({ ...base, assets: [...base.assets, audio],
     shots: [{ ...shot, layers: [...shot.layers, { ...actor, id: second, zIndex: 3, locked }] }] });
+  let voiceProject = project;
+  if (contextualVoices) {
+    const actors = new CharacterService();
+    voiceProject = actors.createVoiceProfile(voiceProject, IDS.character, { name: '心声', locale: 'zh-CN', rate: 0.9, pitch: -0.1 });
+    voiceProject = actors.setThoughtVoiceProfile(voiceProject, IDS.character, voiceProject.voiceProfiles.at(-1)!.id);
+  }
   const source = implicit ? new DialogueService().createManyTimedWithAudio(project, { shotId: shot.id,
-    lines: [{ characterId: IDS.character, text: '正说', audioAssetId: audio.id, startMs: 4, endMs: 875 }] }).project : project;
+    lines: [{ characterId: IDS.character, text: '正说', audioAssetId: audio.id, startMs: 4, endMs: 875 }] }).project : voiceProject;
   store.open('C:/tmp/scene.pandastage', source);
   const state = execute({ name: 'state' });
   if (!state.ok) throw Error(state.message);
@@ -104,4 +110,16 @@ it('uses decoded lengths for adjacent recordings and effects and merges compatib
   expect(shot.audioClips.find(c => c.role === 'sfx')?.endMs).toBe(2851);
   expect(shot.camera?.keys).toContainEqual(expect.objectContaining({ timeMs: 1000, centerX: 850 }));
   expect(run(input, 'apply', 840)).toMatchObject({ ok: true, data: { status: 'reused' } });
+});
+
+it('formal episode scene compilation chooses the actor thought default without changing spoken voice or duplicating recordings', () => {
+  const { run, snapshot } = setup(false, false, true);
+  expect(run()).toMatchObject({ ok: true, data: { changed: true } });
+  const project = snapshot().project;
+  const thought = project.voiceProfiles.at(-1)!.id;
+  expect(project.shots[0]!.dialogues).toMatchObject([
+    { voiceProfileId: IDS.voiceProfile, voiceProfileInherits: true, autoSpeechDisabled: false },
+    { voiceProfileId: thought, voiceContext: 'thought', voiceProfileInherits: true, autoSpeechDisabled: true },
+  ]);
+  expect(run()).toMatchObject({ ok: true, data: { changed: false } });
 });

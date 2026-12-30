@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { DialogueService, LayerService, ProjectSchema } from '../../src/domain';
+import { CharacterService, DialogueService, LayerService, ProjectSchema } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { applyDialogueVoiceSplice, revertDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
@@ -104,6 +104,16 @@ it.skipIf(!hasFfmpeg)('recovers scoped local voice approvals across sessions, re
         identityId: 'boss', label: '老板', objectId: IDS.character } }));
     }
     const review = await data(studio({ action: 'voice-review', identityId: 'boss', samples: first.selections }));
+    // A prospective configuration change cannot relabel the already-bound
+    // recording as a new original voice approval.
+    const actors = new CharacterService();
+    let prospective = actors.createVoiceProfile(first.project, IDS.character,
+      { name: '新声音', locale: 'zh-CN', rate: 1.2, pitch: 0 });
+    prospective = actors.setDefaultVoiceProfile(prospective, IDS.character, prospective.voiceProfiles.at(-1)!.id);
+    await projects.save(first.root, prospective);
+    expect(await agent({ action: 'voice-review', episodeId: 'ep1', identityId: 'boss', samples: first.selections }))
+      .toMatchObject({ ok: false });
+    await writeFile(path.join(first.root, 'project.json'), files[0]!);
     const approval = { action: 'voice-approve', recordId: 'original', identityId: 'boss', kind: 'original', version: 'v1',
       conditions: { kind: 'series', story: { start: 100, end: 400 } }, pronunciation: '“放”用短促四声',
       speechHabits: '先喊话，低声认错', director: '导演甲', reason: '确认老板原声', samples: first.selections };

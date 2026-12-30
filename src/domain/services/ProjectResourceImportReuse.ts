@@ -536,7 +536,12 @@ function compareVoiceProfile(
     src.name === tgt.name &&
     src.locale === tgt.locale &&
     src.rate === tgt.rate &&
-    src.pitch === tgt.pitch
+    src.pitch === tgt.pitch &&
+    src.pitchHz === tgt.pitchHz &&
+    src.volume === tgt.volume &&
+    src.source?.kind === tgt.source?.kind &&
+    src.source?.voiceId === tgt.source?.voiceId &&
+    src.source?.version === tgt.source?.version
   );
 }
 
@@ -965,6 +970,13 @@ function evaluateCharacterCompatibility(options: {
     };
   }
 
+  // Reuse currently carries a single default-profile ID mapping. A multi-voice
+  // character must retain distinct profile identities rather than merge a line's
+  // independently selected voice into the target default.
+  if (sourceProject.voiceProfiles.filter(row => row.characterId === sourceChar.id).length > 1 ||
+      targetProject.voiceProfiles.filter(row => row.characterId === targetChar.id).length > 1) {
+    return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED', reason: '多套声音配置需独立复制，避免串用目标角色的声音。' };
+  }
   const srcVoice = sourceProject.voiceProfiles.find(
     (v) => v.id === sourceChar.defaultVoiceProfileId,
   );

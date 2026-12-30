@@ -211,6 +211,8 @@ export class DialogueStore {
     input: {
       speakerType?: 'character' | 'narrator';
       characterId?: string;
+      voiceContext?: UpdateDialogueInput['voiceContext'];
+      voiceProfileId?: string | null;
       speakerLayerId?: string;
       useAutomaticSpeaker?: boolean;
       subtitleHidden?: boolean;

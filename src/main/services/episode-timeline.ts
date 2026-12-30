@@ -1,3 +1,4 @@
+import { contextualVoiceProfileId, newRecordingVoiceProfileHash } from '../../domain/selectors/dialogueVoiceProfile';
 import { randomUUID } from 'node:crypto';
 import { ShotSchema, type Project, type Shot } from '../../domain';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
@@ -93,6 +94,7 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
     if (row.soundIn) sound(row.soundIn, 'sfx');
     if (row.soundOut) sound(row.soundOut, 'sfx', true);
     const character = project.characters.find(c => c.id === cast.get(row.speaker)?.characterId);
+    const voiceProfileId = character ? contextualVoiceProfileId(project, character, !!row.thought) : undefined;
     const keys = row.camera.map(({ at, zoom, x, y }) => ({
       timeMs: frameTimeMs(Math.round(at * (frames - 1)), project.fps), zoom, rotationDeg: 0,
       centerX: Math.min(1920 - 960 / zoom, Math.max(960 / zoom, x)),
@@ -103,7 +105,9 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
       dialogues: [{ id: randomUUID(), audioClipId, startMs, endMs,
         text: row.thought ? '（心声）' + row.text : row.text, subtitleStyleId: style.id,
         subtitleStyleInherits: true, audioDurationMode: 'auto', autoSpeechDisabled: !!row.thought,
-        ...(character ? { characterId: character.id, voiceProfileId: character.defaultVoiceProfileId, speakerLayerId }
+        ...(character ? { characterId: character.id, voiceProfileId, voiceProfileInherits: true, speakerLayerId,
+          ...(row.thought ? { voiceContext: 'thought', voiceContextSuppressedSpeech: true } : {}),
+          recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, { characterId: character.id, voiceProfileId }) }
           : { speakerType: 'narrator' }) }],
     });
   });

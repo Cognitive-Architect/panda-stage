@@ -1,3 +1,4 @@
+import { contextualVoiceProfileId, newRecordingVoiceProfileHash, preserveRecordingVoiceProfile, type VoiceSelection } from '../selectors/dialogueVoiceProfile';
 import { followDialogueAnchors } from './DialogueAnchorService';
 import type { PrepareDialogueAudioInput, PreparedDialogueAudio } from '../models/dialogue';
 import { SubtitleRevealMsSchema, SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
@@ -55,7 +56,7 @@ export class DialogueServiceError extends Error {
   }
 }
 
-export interface CreateDialogueInput {
+export interface CreateDialogueInput extends VoiceSelection {
   shotId: string;
   /** Character speaker: the project Character that owns the voice. */
   characterId?: string;
@@ -78,7 +79,7 @@ export interface CreateManyDialogueInput {
     text: string;
     prepareAudio?: PrepareDialogueAudioInput;
     speakerLayerId?: string | null;
-  }>;
+  } & VoiceSelection>;
 }
 
 export interface TimedDialoguePresentation {
@@ -87,16 +88,16 @@ export interface TimedDialoguePresentation {
   subtitlePosition?: NonNullable<SubtitleStyleOverride['position']>;
 }
 
-function timedPresentation(existing: Dialogue | undefined, presentation: TimedDialoguePresentation | undefined) {
+function timedPresentation(existing: Pick<Dialogue, 'voiceContext' | 'subtitleLocalStyle'> | undefined, presentation: TimedDialoguePresentation | undefined) {
   return {
-    ...(presentation?.autoSpeechDisabled !== undefined ? { autoSpeechDisabled: presentation.autoSpeechDisabled } : {}),
+    ...(presentation?.autoSpeechDisabled !== undefined && existing?.voiceContext !== 'thought' ? { autoSpeechDisabled: presentation.autoSpeechDisabled } : {}),
     ...(presentation?.subtitlePosition !== undefined ? { subtitleLocalStyle: SubtitleStyleOverrideSchema.parse({
       ...existing?.subtitleLocalStyle, position: presentation.subtitlePosition,
     }) } : {}),
   };
 }
 
-export interface CreateTimedDialogueLine {
+export interface CreateTimedDialogueLine extends VoiceSelection {
   presentation?: TimedDialoguePresentation;
   speakerLayerId?: string | null;
   /** Optional existing formal Dialogue.id in this shot to update in place. */
@@ -138,7 +139,7 @@ export interface CreateManyTimedDialogueResult {
   audioClipIds: (string | null)[];
 }
 
-export interface UpdateDialogueInput {
+export interface UpdateDialogueInput extends VoiceSelection {
   shotId: string;
   dialogueId: string;
   /**
@@ -382,7 +383,7 @@ export class DialogueService {
       startMs: timeMs,
       endMs: timeMs,
       text: this.validText(input.text),
-      ...(input.prepareAudio ? { preparedAudio: this.prepareSource(project, input.prepareAudio) } : {}),
+      ...(input.prepareAudio ? { preparedAudio: this.prepareSource(project, input.prepareAudio), recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, speaker) } : {}),
     };
     return this.replaceShot(project, shot.id, {
       ...shot,
@@ -411,7 +412,7 @@ export class DialogueService {
         startMs: timeMs,
         endMs: timeMs,
         text: this.validText(line.text),
-        ...(line.prepareAudio ? { preparedAudio: this.prepareSource(project, line.prepareAudio) } : {}),
+        ...(line.prepareAudio ? { preparedAudio: this.prepareSource(project, line.prepareAudio), recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, speaker) } : {}),
       };
     });
     return this.replaceShot(project, shot.id, {
@@ -513,6 +514,10 @@ export class DialogueService {
           );
         }
 
+        if (line.voiceContext !== undefined || line.voiceProfileId !== undefined) {
+          updatedDialogue = this.applyVoiceSelection(project, updatedDialogue, line);
+        }
+
         if (!asset) {
           if (existing.audioClipId || existing.preparedAudio) {
             throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '已有配音来源，请先解除配音或明确选择录音。');
@@ -562,6 +567,10 @@ export class DialogueService {
           ...updatedDialogue,
           ...this.explicitSpeakerTarget(shot, updatedDialogue.characterId, line.speakerLayerId),
           audioClipId: clipId,
+          recordedVoiceProfileHash: sameAsset ? (updatedDialogue.voiceProfileId === existing.voiceProfileId
+            ? existing.recordedVoiceProfileHash : preserveRecordingVoiceProfile(project, existing))
+            : existing.preparedAudio?.assetId === asset.id ? preserveRecordingVoiceProfile(project, existing)
+              : newRecordingVoiceProfileHash(project, updatedDialogue),
           ...(line.durationMode === undefined ? {} : { audioDurationMode: line.durationMode }),
         };
         dialogueIds.push(existing.id);
@@ -573,7 +582,7 @@ export class DialogueService {
           nextDialogues.push({
             id: dialogueId,
             ...speaker,
-            ...timedPresentation(undefined, line.presentation),
+            ...timedPresentation(speaker.voiceContext === 'thought' ? speaker : undefined, line.presentation),
             ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
             subtitleStyleId: shot.defaultSubtitleStyleId,
             subtitleStyleInherits: true,
@@ -600,7 +609,7 @@ export class DialogueService {
         const nextDialogue: Dialogue = {
           id: dialogueId,
           ...speaker,
-          ...timedPresentation(undefined, line.presentation),
+          ...timedPresentation(speaker.voiceContext === 'thought' ? speaker : undefined, line.presentation),
           ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
           subtitleStyleId: shot.defaultSubtitleStyleId,
           subtitleStyleInherits: true,
@@ -609,6 +618,7 @@ export class DialogueService {
           endMs,
           text,
           audioClipId: clipId,
+          recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, speaker),
         };
         nextDialogues.push(nextDialogue);
         nextAudioClips = [...nextAudioClips, nextClip];
@@ -673,6 +683,9 @@ export class DialogueService {
         input.characterId ?? dialogue.characterId,
       );
     }
+    if (input.voiceProfileId !== undefined || input.voiceContext !== undefined) {
+      next = this.applyVoiceSelection(project, next, input);
+    }
     if (input.useAutomaticSpeaker) {
       if (next.speakerLayerId !== undefined) {
         next = { ...next };
@@ -717,7 +730,7 @@ export class DialogueService {
         }
       }
     }
-    if (input.autoSpeechDisabled !== undefined && input.autoSpeechDisabled !== (next.autoSpeechDisabled ?? false)) {
+    if (input.autoSpeechDisabled !== undefined && next.voiceContext !== 'thought' && input.autoSpeechDisabled !== (next.autoSpeechDisabled ?? false)) {
       next = { ...next };
       if (input.autoSpeechDisabled) next.autoSpeechDisabled = true;
       else delete next.autoSpeechDisabled;
@@ -806,7 +819,9 @@ export class DialogueService {
     const preparedAudio = source ? this.prepareSource(project, source) : undefined;
     if (JSON.stringify(preparedAudio) === JSON.stringify(dialogue.preparedAudio)) return project;
     return this.replaceShot(project, shotId, {
-      ...shot, dialogues: shot.dialogues.map((line) => line.id === dialogueId ? { ...line, preparedAudio } : line),
+      ...shot, dialogues: shot.dialogues.map((line) => line.id === dialogueId ? { ...line, preparedAudio,
+        recordedVoiceProfileHash: preparedAudio ? (preparedAudio.assetId === line.preparedAudio?.assetId
+          ? preserveRecordingVoiceProfile(project, line) : newRecordingVoiceProfileHash(project, line)) : undefined } : line),
     });
   }
 
@@ -940,7 +955,7 @@ export class DialogueService {
       audioClips: nextAudioClips,
       dialogues: shot.dialogues.map((candidate) =>
         candidate.id === dialogue.id
-          ? { ...candidate, ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId }
+          ? { ...candidate, ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, candidate) }
           : candidate,
       ),
     });
@@ -1470,6 +1485,7 @@ export class DialogueService {
       if (candidate.id !== dialogueId) return candidate;
       const unboundDialogue: Dialogue = { ...candidate };
       delete unboundDialogue.audioClipId;
+      delete unboundDialogue.recordedVoiceProfileHash;
       return unboundDialogue;
     });
     const clipStillReferenced = dialogues.some(
@@ -1781,9 +1797,10 @@ export class DialogueService {
    */
   private resolveNewSpeaker(
     project: Project,
-    input: { characterId?: string; speakerType?: DialogueSpeakerType },
-  ): Pick<Dialogue, 'speakerType' | 'characterId' | 'voiceProfileId'> {
+    input: { characterId?: string; speakerType?: DialogueSpeakerType } & VoiceSelection,
+  ): Pick<Dialogue, 'speakerType' | 'characterId' | 'voiceProfileId' | 'voiceProfileInherits' | 'voiceContext' | 'voiceContextSuppressedSpeech' | 'autoSpeechDisabled'> {
     if (input.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
+      if (input.voiceProfileId !== undefined || input.voiceContext !== undefined) throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '旁白不绑定角色声音。');
       return { speakerType: DIALOGUE_SPEAKER_NARRATOR };
     }
     if (input.characterId === undefined) {
@@ -1793,10 +1810,52 @@ export class DialogueService {
       );
     }
     const character = this.character(project, input.characterId);
+    const voiceProfileId = input.voiceProfileId ?? contextualVoiceProfileId(project, character, input.voiceContext === 'thought');
+    this.assertVoiceOwner(project, character.id, voiceProfileId);
     return {
       characterId: character.id,
-      voiceProfileId: character.defaultVoiceProfileId,
+      voiceProfileId,
+      ...(input.voiceProfileId == null ? { voiceProfileInherits: true as const } : {}),
+      ...(input.voiceContext === 'thought' ? { voiceContext: 'thought' as const, autoSpeechDisabled: true, voiceContextSuppressedSpeech: true as const } : {}),
     };
+  }
+
+  private assertVoiceOwner(project: Project, characterId: string, profileId: string): void {
+    if (!project.voiceProfiles.some(row => row.id === profileId && row.characterId === characterId)) {
+      throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '请选择当前说话角色的声音配置。');
+    }
+  }
+
+  private applyVoiceSelection(project: Project, line: Dialogue, input: VoiceSelection): Dialogue {
+    if (!line.characterId || line.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
+      throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '旁白不绑定角色声音。');
+    }
+    const next: Dialogue = { ...line };
+    if (input.voiceContext === 'thought') {
+      next.voiceContext = 'thought';
+      if (!next.autoSpeechDisabled) {
+        next.autoSpeechDisabled = true;
+        next.voiceContextSuppressedSpeech = true;
+      }
+    } else if (input.voiceContext === 'speech') {
+      delete next.voiceContext;
+      if (next.voiceContextSuppressedSpeech) delete next.autoSpeechDisabled;
+      delete next.voiceContextSuppressedSpeech;
+    }
+    if (input.voiceProfileId === null) next.voiceProfileInherits = true;
+    else if (input.voiceProfileId !== undefined) {
+      this.assertVoiceOwner(project, line.characterId, input.voiceProfileId);
+      next.voiceProfileId = input.voiceProfileId;
+      delete next.voiceProfileInherits;
+    }
+    if (next.voiceProfileInherits) {
+      next.voiceProfileId = contextualVoiceProfileId(project, this.character(project, line.characterId), next.voiceContext === 'thought');
+    }
+    if (next.voiceProfileId !== line.voiceProfileId) {
+      next.recordedVoiceProfileHash = preserveRecordingVoiceProfile(project, line);
+    }
+    if (JSON.stringify(next) === JSON.stringify(line)) return line;
+    return next;
   }
 
   /** Narration carries no Character and no VoiceProfile. */
@@ -1808,6 +1867,11 @@ export class DialogueService {
     };
     delete narration.characterId;
     delete narration.voiceProfileId;
+    delete narration.voiceProfileInherits;
+    delete narration.voiceContext;
+    if (narration.voiceContextSuppressedSpeech) delete narration.autoSpeechDisabled;
+    delete narration.voiceContextSuppressedSpeech;
+    delete narration.recordedVoiceProfileHash;
     delete narration.speakerLayerId;
     return narration;
   }
@@ -1831,8 +1895,12 @@ export class DialogueService {
       voiceProfileId: this.characterVoiceProfileId(dialogue, character),
     };
     delete next.speakerType;
-    if (character.id !== dialogue.characterId && next.speakerLayerId !== undefined) {
-      next.speakerLayerId = null;
+    if (character.id !== dialogue.characterId) {
+      if (next.speakerLayerId !== undefined) next.speakerLayerId = null;
+      next.voiceProfileInherits = true;
+      next.voiceProfileId = contextualVoiceProfileId(project, character, next.voiceContext === 'thought');
+      next.recordedVoiceProfileHash = dialogue.characterId === undefined && (dialogue.audioClipId || dialogue.preparedAudio)
+        ? 'unknown' : preserveRecordingVoiceProfile(project, dialogue);
     }
     return next;
   }

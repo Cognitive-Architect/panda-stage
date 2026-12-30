@@ -1553,3 +1553,16 @@ div.character-compact-row-main {
   outline: 2px solid var(--ui-color-focus-ring);
   outline-offset: 2px;
 }
+
+.character-voice-profiles form,
+.character-voice-profiles label {
+  display: grid;
+  gap: var(--ui-space-2);
+  min-width: 0;
+}
+
+.character-voice-profiles input,
+.character-voice-profiles select {
+  min-width: 0;
+  width: 100%;
+}

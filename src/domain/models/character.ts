@@ -1548,7 +1548,25 @@ export const AdaptivePartsCharacterSchema = AdaptivePartsCharacterCurrentSchema;
 export const CharacterFaceGraphicSourceSchema = CharacterFaceGraphicSourceV22Schema;
 export const CharacterExpressionSchema = CharacterExpressionV22Schema;
 export const CharacterSchema = CharacterCurrentSchema;
-export const VoiceProfileSchema = VoiceProfileV22Schema;
+/**
+ * Legacy rate is a multiplier and pitch is normalized, never Hertz.
+ * New source metadata is declarative; it does not imply availability or authorization.
+ */
+export const VoiceProfileSchema = VoiceProfileV22Schema.extend({
+  source: z.strictObject({
+    kind: z.enum(['edge', 'system', 'external', 'recording']),
+    voiceId: NameSchema,
+    version: NameSchema.optional(),
+  }).optional(),
+  pitchHz: z.number().finite().min(-500).max(500).optional(),
+  volume: z.number().finite().min(0).max(2).optional(),
+  thoughtDefault: z.literal(true).optional(),
+  // An old recording without its own proof cannot identify pre-edit settings.
+  settingsEdited: z.literal(true).optional(),
+}).refine(profile => profile.pitchHz === undefined || profile.pitch === 0, {
+  path: ['pitchHz'], message: 'An explicit Hertz adjustment and legacy normalized pitch cannot both be active.',
+});
+
 
 export type AdaptivePartsFaceAnchorRect = z.infer<typeof AdaptivePartsFaceAnchorRectSchema>;
 export type AdaptivePartsFaceBinding = z.infer<typeof AdaptivePartsFaceBindingSchema>;

@@ -1,3 +1,4 @@
+import { contextualVoiceProfileId } from '../../../domain/selectors/dialogueVoiceProfile';
 import { DialogueVoiceSpliceControls } from './DialogueVoiceSpliceControls';
 import { DialogueAnchors } from './DialogueAnchors';
 import { readClipOnset } from './clipOnset';
@@ -387,6 +388,35 @@ export function DialogueInspector({
     </label>
   ) : null;
 
+  const voiceProfiles = snapshot?.project.voiceProfiles.filter(row => row.characterId === character?.id) ?? [];
+  const contextualVoice = snapshot && character
+    ? voiceProfiles.find(row => row.id === contextualVoiceProfileId(snapshot.project, character, dialogue.voiceContext === 'thought'))
+    : undefined;
+  const voiceProfileControl = !narratorSpeaker && character && voiceProfiles.length > 0 ? (
+    <>
+      <label className="dialogue-field">
+        <span>声音情境</span>
+        <select aria-label="声音情境" disabled={readOnly} value={dialogue.voiceContext ?? 'speech'}
+          onChange={event => report('speaker', () => dialogueStore.update(dialogue.id, {
+            voiceContext: event.currentTarget.value === 'thought' ? 'thought' : 'speech',
+          }), '声音情境设置失败。')}>
+          <option value="speech">正说</option><option value="thought">心声</option>
+        </select>
+      </label>
+      <label className="dialogue-field">
+        <span>声音配置</span>
+        <select aria-label="单句声音配置" disabled={readOnly}
+          value={dialogue.voiceProfileInherits ? 'inherit' : dialogue.voiceProfileId}
+          onChange={event => report('speaker', () => dialogueStore.update(dialogue.id, {
+            voiceProfileId: event.currentTarget.value === 'inherit' ? null : event.currentTarget.value,
+          }), '声音配置设置失败。')}>
+          <option value="inherit">跟随情境{contextualVoice ? ` · ${contextualVoice.name}` : ''}</option>
+          {voiceProfiles.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+        </select>
+      </label>
+    </>
+  ) : null;
+
   const subtitleVisibilityControl = (
     <label className="dialogue-field">
       <span>显示字幕</span>
@@ -578,8 +608,9 @@ export function DialogueInspector({
 
   const autoSpeechControl = timed && character ? (
     <label className="dialogue-field">
-      <span>自动说话表现</span>
+      <span>{dialogue.voiceContext === 'thought' ? '自动说话表现（心声不自动开口）' : '自动说话表现'}</span>
       <input type="checkbox" checked={!dialogue.autoSpeechDisabled}
+        disabled={readOnly || dialogue.voiceContext === 'thought'}
         onChange={({ currentTarget }) => {
           const autoSpeechDisabled = !currentTarget.checked;
           report('speaker', () => dialogueStore.update(dialogue.id, { autoSpeechDisabled }), '说话表现设置失败。');
@@ -1242,6 +1273,7 @@ export function DialogueInspector({
             />
           </label>
           {speakerInstanceControl}
+          {voiceProfileControl}
           {error?.scope === 'speaker' ? (
             <p
               className="dialogue-editor-error"
@@ -1544,6 +1576,7 @@ export function DialogueInspector({
             thumbnails={characterThumbnails}
           />
           {speakerInstanceControl}
+          {voiceProfileControl}
           {error?.scope === 'speaker' ? (
             <p className="dialogue-editor-error" role="alert">
               {error.message}
@@ -1854,6 +1887,7 @@ export function DialogueInspector({
             />
           </label>
           {speakerInstanceControl}
+          {voiceProfileControl}
           {error?.scope === 'speaker' ? (
             <p
               className="dialogue-editor-error"
@@ -1972,6 +2006,7 @@ export function DialogueInspector({
             thumbnails={characterThumbnails}
           />
         </label>
+        {voiceProfileControl}
         {subtitleWarning ? (
           <p
             className="dialogue-editor-error"

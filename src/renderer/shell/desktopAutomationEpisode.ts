@@ -109,7 +109,7 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
     } else {
       const result = new DialogueService().createManyTimedWithAudio(next, { shotId, lines: [{
         characterId, speakerLayerId: layerId, text, audioAssetId: assetId, startMs, endMs,
-        presentation: { autoSpeechDisabled: thought },
+        voiceContext: thought ? 'thought' : 'speech', presentation: { autoSpeechDisabled: thought },
       }] });
       next = result.project;
       line = current().dialogues.find(d => d.id === result.dialogueIds[0])!;

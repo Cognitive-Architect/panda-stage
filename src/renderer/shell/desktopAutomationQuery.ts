@@ -129,7 +129,7 @@ function summarizeAsset(asset: Asset) {
   };
 }
 
-function queryCharacter(character: Character, input: Extract<QueryTarget, { kind: 'character' }>) {
+function queryCharacter(character: Character, input: Extract<QueryTarget, { kind: 'character' }>, project: EditorProjectSnapshot['project']) {
   const { id, name, mode, appearanceStatus, defaultExpressionId } = character;
   const parts = mode === 'adaptive-parts' ? character.parts : [];
   const bones = mode === 'adaptive-parts' ? character.bones ?? [] : [];
@@ -142,6 +142,10 @@ function queryCharacter(character: Character, input: Extract<QueryTarget, { kind
     partCount: parts.length, boneCount: bones.length, expressionCount: expressions.length, actionCount: actions.length,
     subtitleStylePreference: character.subtitleStylePreference ?? null,
   };
+  if (input.section === 'voices') {
+    return { character: summary, section: 'voices', defaultVoiceProfileId: character.defaultVoiceProfileId,
+      ...projectPage(project.voiceProfiles.filter(row => row.characterId === character.id), input, row => row.name, row => row) };
+  }
   if (input.section === 'mouth') {
     const poses = character.mouthPoseSet;
     return { character: summary, section: 'mouth', driveMode: poses?.driveMode ?? null,
@@ -632,7 +636,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     }
     case 'character': {
       const character = project.characters.find(({ id }) => id === target.characterId);
-      return character ? ok(queryCharacter(character, target)) : { ok: false, code: 'NOT_FOUND', message: 'Character not found in this Project.' };
+      return character ? ok(queryCharacter(character, target, project)) : { ok: false, code: 'NOT_FOUND', message: 'Character not found in this Project.' };
     }
   }
   if (!('shotId' in target)) return { ok: false, code: 'NOT_FOUND', message: 'Query target not found.' };

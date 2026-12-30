@@ -1,10 +1,16 @@
+import { CharacterService } from '../../src/domain';
 import { expect, it } from 'vitest';
 import { episodeTimeline } from '../../src/main/services/episode-timeline';
 import { EpisodeProductionCommand, type EpisodeSheet } from '../../src/shared/episode-production';
 import { buildProject, IDS } from './domain/testProject';
 
-function setup() {
-  const project = buildProject();
+function setup(contextualVoices = false) {
+  let project = buildProject();
+  if (contextualVoices) {
+    const actors = new CharacterService();
+    project = actors.createVoiceProfile(project, IDS.character, { name: '心声', locale: 'zh-CN', rate: 0.9, pitch: -0.1 });
+    project = actors.setThoughtVoiceProfile(project, IDS.character, project.voiceProfiles.at(-1)!.id);
+  }
   const voice = crypto.randomUUID();
   project.assets.push({ id: voice, name: '说话', kind: 'audio', mimeType: 'audio/wav',
     relativePath: 'voice.wav', sha256: 'f'.repeat(64), durationMs: 2300 });
@@ -18,7 +24,7 @@ function setup() {
   const cast = new Map([['a', { characterId: IDS.character, expressionIds: {}, poses: {
     stand: { actionId: crypto.randomUUID(), width: 400, height: 800, bounds: { x: 0, y: 0, width: 400, height: 800 } },
   } }]]);
-  return { sheet, run: (id = voice) => episodeTimeline(project, sheet, cast, new Map([['bg', IDS.assetBg]]), [id, id]) };
+  return { sheet, project, run: (id = voice) => episodeTimeline(project, sheet, cast, new Map([['bg', IDS.assetBg]]), [id, id]) };
 }
 
 it('projects measured audio and distinct appearances on the editor frame grid', () => {
@@ -39,4 +45,14 @@ it('accepts local inputs and declines remote media before starting production', 
   expect(EpisodeProductionCommand.safeParse(command).success).toBe(true);
   sheet.media.bg = 'https://example.org/test.png';
   expect(EpisodeProductionCommand.safeParse(command).success).toBe(false);
+});
+
+it('headless episode shot authoring retains contextual choice and declared recording evidence', () => {
+  const { run, project } = setup(true);
+  const [spoken, thought] = run();
+  expect(spoken!.dialogues[0]).toMatchObject({ voiceProfileId: IDS.voiceProfile, voiceProfileInherits: true, autoSpeechDisabled: false,
+    recordedVoiceProfileHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(thought!.dialogues[0]).toMatchObject({ voiceProfileId: project.voiceProfiles.at(-1)!.id, voiceProfileInherits: true, voiceContext: 'thought',
+    autoSpeechDisabled: true, recordedVoiceProfileHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(thought!.dialogues[0]!.recordedVoiceProfileHash).not.toBe(spoken!.dialogues[0]!.recordedVoiceProfileHash);
 });

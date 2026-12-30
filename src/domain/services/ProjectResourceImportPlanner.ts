@@ -960,6 +960,14 @@ function collectResourceClosure(
   for (const selection of selections) {
     if (selection.kind === 'character') {
       collectCharacter(selection.id);
+      // The explicit standalone character package retains all its voice choices;
+      // a shot dependency keeps only its existing default and used line voices.
+      if (collectedCharacters.has(selection.id)) for (const profile of voiceProfilesById.values()) {
+        if (profile.characterId !== selection.id || visited.has(`voiceProfile:${profile.id}`)) continue;
+        visited.add(`voiceProfile:${profile.id}`);
+        collectedVoiceProfiles.set(profile.id, profile);
+      }
+
     } else if (selection.kind === 'animation') {
       collectAnimation(selection.id, '所选素材');
     } else if (selection.kind === 'image') {

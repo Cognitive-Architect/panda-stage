@@ -339,7 +339,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('graphic-nodes'), animationId: z.uuid(), frameOrdinal: TimeMsSchema,
     parentPath: GraphicNodePathSchema.optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('character'), characterId: z.uuid(),
-    section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins', 'bitmap-skins']).optional(), ...QueryPage }),
+    section: z.enum(['expressions', 'parts', 'assembly', 'bones', 'actions', 'mouth', 'body-poses', 'arm-chains', 'vector-skins', 'bitmap-skins', 'voices']).optional(), ...QueryPage }),
   z.strictObject({ kind: z.literal('universal-motions'), ...QueryPage }),
   z.strictObject({ kind: z.literal('gait-rhythms'), steps: z.number().int().min(1).max(MAX_GAIT_STEPS), ...QueryPage }),
   z.strictObject({ kind: z.literal('bitmap-skin-status'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
@@ -480,6 +480,8 @@ const GuardedDialogueEditSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), layerId: z.uuid().optional() }),
   ]) }),
   z.strictObject({ kind: z.literal('arrange'), startMs: TimeMsSchema.optional() }),
+  z.strictObject({ kind: z.literal('voice.profile'), voiceProfileId: z.uuid().nullable().optional(), voiceContext: z.enum(['speech', 'thought']).optional() })
+    .refine(edit => edit.voiceProfileId !== undefined || edit.voiceContext !== undefined, 'Choose a voice profile or context.'),
   z.strictObject({ kind: z.literal('voice.prepare'), source: DialogueVoiceSourceSchema.nullable() }),
   z.strictObject({ kind: z.literal('voice.bind'), source: DialogueVoiceSourceSchema }),
   z.strictObject({ kind: z.literal('voice.edit'), startMs: TimeMsSchema, sourceStartMs: TimeMsSchema, sourceEndMs: TimeMsSchema }),
@@ -994,7 +996,7 @@ const mouthCueStep = z.strictObject({ name: z.literal('mouth.cue'), shotId: z.uu
 const dialogueCreateStep = z.strictObject({ name: z.literal('dialogue.create'), shotId: z.uuid(), pointTimeMs: TimeMsSchema,
   text: z.string().trim().min(1).max(8_000), speaker: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('narrator') }),
-    z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
+    z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), voiceProfileId: z.uuid().optional(), voiceContext: z.enum(['speech', 'thought']).optional() }),
   ]) });
 const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shotId: z.uuid(), dialogueId: z.uuid(),
   edit: GuardedDialogueEditSchema.refine(edit => edit.kind !== 'voice.splice' && edit.kind !== 'voice.splice.restore',
@@ -1547,7 +1549,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('dialogue.create'), ...GuardedScene, pointTimeMs: TimeMsSchema,
     text: z.string().trim().min(1).max(8_000), speaker: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('narrator') }),
-      z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
+      z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), voiceProfileId: z.uuid().optional(), voiceContext: z.enum(['speech', 'thought']).optional() }),
     ]) }),
   z.strictObject({ name: z.literal('dialogue.edit'), ...GuardedScene, dialogueId: z.uuid(), edit: GuardedDialogueEditSchema }),
   z.strictObject({ name: z.literal('dialogue.voice.splice.preview'), ...GuardedScene, dialogueId: z.uuid(),

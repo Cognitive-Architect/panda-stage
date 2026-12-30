@@ -1,3 +1,4 @@
+import { contextualVoiceProfileId, preserveRecordingVoiceProfile, voiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import {
   AdaptivePartsCharacterSchema,
   AdaptivePartsFaceBindingSchema,
@@ -13,6 +14,8 @@ import {
   MouthPoseSetSchema,
   TalkingAnimationPlaybackSchema,
   ProjectSchema,
+  VoiceProfileSchema,
+  type VoiceProfile,
   TalkingHeadMotionIntensityPercentSchema,
   cloneAdaptivePartsFaceBinding,
   cloneAdaptivePartsHeadMotionBinding,
@@ -108,6 +111,8 @@ export class CharacterServiceError extends Error {
     this.name = 'CharacterServiceError';
   }
 }
+
+export type VoiceProfileDraft = Omit<VoiceProfile, 'id' | 'characterId' | 'thoughtDefault' | 'settingsEdited'>;
 
 export interface CharacterExpressionDraft {
   name: string;
@@ -415,6 +420,73 @@ export class CharacterService {
     this.createId = options.createId ?? (() => crypto.randomUUID());
     this.createCharacterId = options.createCharacterId ?? this.createId;
     this.now = options.now ?? (() => new Date());
+  }
+
+  createVoiceProfile(project: Project, characterId: string, draft: VoiceProfileDraft): Project {
+    this.character(project, characterId);
+    const profile = VoiceProfileSchema.parse({ ...draft, id: this.createId(), characterId });
+    return this.finish(project, { ...project, voiceProfiles: [...project.voiceProfiles, profile] });
+  }
+
+  updateVoiceProfile(project: Project, characterId: string, profileId: string, draft: VoiceProfileDraft): Project {
+    const previous = this.voiceProfile(project, characterId, profileId);
+    const profile = VoiceProfileSchema.parse({ ...draft, id: profileId, characterId,
+      thoughtDefault: previous.thoughtDefault, settingsEdited: previous.settingsEdited });
+    if (voiceProfileHash(previous) === voiceProfileHash(profile)) return project;
+    // Future configuration changes are not evidence about recordings already bound
+    // to this ID. Newly bound recordings carry their own declared profile hash.
+    profile.settingsEdited = true;
+    return this.finish(project, { ...project, voiceProfiles: project.voiceProfiles.map(row => row.id === profileId ? profile : row) });
+  }
+
+  setDefaultVoiceProfile(project: Project, characterId: string, profileId: string): Project {
+    const character = this.character(project, characterId);
+    this.voiceProfile(project, characterId, profileId);
+    if (character.defaultVoiceProfileId === profileId) return project;
+    return this.rebindInheritedVoices(project, {
+      ...project,
+      characters: project.characters.map(row => row.id === characterId ? { ...row, defaultVoiceProfileId: profileId } : row),
+    }, characterId);
+  }
+
+  setThoughtVoiceProfile(project: Project, characterId: string, profileId: string | null): Project {
+    this.character(project, characterId);
+    if (profileId !== null) this.voiceProfile(project, characterId, profileId);
+    const voiceProfiles = project.voiceProfiles.map(row => {
+      if (row.characterId !== characterId || Boolean(row.thoughtDefault) === (row.id === profileId)) return row;
+      const result = { ...row };
+      if (row.id === profileId) result.thoughtDefault = true;
+      else delete result.thoughtDefault;
+      return result;
+    });
+    if (voiceProfiles.every((row, index) => row === project.voiceProfiles[index])) return project;
+    return this.rebindInheritedVoices(project, { ...project, voiceProfiles }, characterId);
+  }
+
+  private voiceProfile(project: Project, characterId: string, profileId: string): VoiceProfile {
+    this.character(project, characterId);
+    const profile = project.voiceProfiles.find(row => row.id === profileId && row.characterId === characterId);
+    if (!profile) throw new Error('请选择当前角色的声音配置。');
+    return profile;
+  }
+
+  private rebindInheritedVoices(project: Project, next: Project, characterId: string): Project {
+    const character = this.character(next, characterId);
+    // Only active authored lines follow today's configuration. Historical
+    // take/template snapshots keep their original references.
+    const finalized = new Set(project.shotFinals?.map(row => row.shotId));
+    const shots = next.shots.map(shot => {
+      // The prospective default must not directly edit a finalized shot.
+      if (finalized.has(shot.id)) return shot;
+      const dialogues = shot.dialogues.map(row => {
+        if (row.characterId !== characterId || !row.voiceProfileInherits) return row;
+        const voiceProfileId = contextualVoiceProfileId(next, character, row.voiceContext === 'thought');
+        return row.voiceProfileId === voiceProfileId ? row : { ...row, voiceProfileId,
+          recordedVoiceProfileHash: preserveRecordingVoiceProfile(project, row) };
+      });
+      return dialogues.every((row, index) => row === shot.dialogues[index]) ? shot : { ...shot, dialogues };
+    });
+    return this.finish(project, { ...next, shots });
   }
 
   create(project: Project, input: CreateCharacterInput): Project {

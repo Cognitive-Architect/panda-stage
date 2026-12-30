@@ -132,6 +132,7 @@ import {
   type CharacterLayoutReuseTarget,
 } from './characterLayoutReuse';
 import { AdaptiveCharacterManagement } from './AdaptiveCharacterManagement';
+import { CharacterVoiceProfileEditor } from './CharacterVoiceProfileEditor';
 import { CharacterActionLibrary } from './CharacterActionLibrary';
 import { placeCharacterInCurrentShot } from './placeCharacterInCurrentShot';
 import type {
@@ -3748,6 +3749,10 @@ function AdaptivePartsAssemblyWorkbench({
                     }
                   }}
                 />
+              ) : null}
+              {adaptivePartsActionsRef ? (
+                <CharacterVoiceProfileEditor characterId={assemblyCharacter.id}
+                  disabled={hasPendingChanges || hasInvalidAdjustmentDraft || isCharacterAssemblyPending(project, session)} />
               ) : null}
               {activeHeadMotionPartIds.length > 0 ? (
                 <section

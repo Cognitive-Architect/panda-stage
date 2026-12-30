@@ -88,6 +88,8 @@ function refineDialogueSpeaker(
     speakerType?: DialogueSpeakerType;
     characterId?: string;
     voiceProfileId?: string;
+    voiceProfileInherits?: boolean;
+    voiceContext?: 'thought';
     speakerLayerId?: string | null;
   },
   context: z.RefinementCtx,
@@ -106,6 +108,9 @@ function refineDialogueSpeaker(
         message: 'Narration dialogue must not reference a voice profile.',
         path: ['voiceProfileId'],
       });
+    }
+    if (dialogue.voiceProfileInherits !== undefined || dialogue.voiceContext !== undefined) {
+      context.addIssue({ code: 'custom', path: ['voiceContext'], message: 'Narration does not inherit character voices.' });
     }
     if (dialogue.speakerLayerId !== undefined) {
       context.addIssue({
@@ -162,6 +167,12 @@ export const DialogueV22Schema = z
     speakerType: DialogueSpeakerTypeV22Schema.optional(),
     characterId: IdSchema.optional(),
     voiceProfileId: IdSchema.optional(),
+    // Absent on legacy and explicitly selected lines: keep their existing binding.
+    voiceProfileInherits: z.literal(true).optional(),
+    voiceContext: z.literal('thought').optional(),
+    voiceContextSuppressedSpeech: z.literal(true).optional(),
+    recordedVoiceProfileHash: z.union([z.literal('unknown'), z.string().regex(/^[a-f0-9]{64}$/u)]).optional(),
+
     audioClipId: IdSchema.optional(),
     speakerLayerId: IdSchema.nullable().optional(),
     subtitleHidden: z.boolean().optional(),
