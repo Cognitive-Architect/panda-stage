@@ -18,6 +18,14 @@ const splitCache = new WeakMap<Graphic, Map<string, Split>>();
 
 type Path = readonly string[];
 
+function matchingNodes(nodes: readonly Node[], match: (node: Node) => boolean, found: Node[] = []): Node[] {
+  for (const node of nodes) {
+    if (match(node)) found.push(node);
+    if (node.children.length) matchingNodes(node.children, match, found);
+  }
+  return found;
+}
+
 function sliceVisual(graphic: Graphic, layers: Row[]): Graphic {
   const resources = new Set<string>();
   for (const layer of layers) collectRetainedResourceIds(layer.nodes, resources);
@@ -160,9 +168,9 @@ export function projectNativeActionFace(
       const name = originalRow?.name;
       // A profile eye may live between hair drawings. Replace only the
       // explicitly grouped symbol, even when later frames suffix its path.
-      const eye = originalRow?.nodes.find(node => sameNodePath(node.path, source.nodePath!))?.source;
+      const eye = originalRow && matchingNodes(originalRow.nodes, node => sameNodePath(node.path, source.nodePath!))[0]?.source;
       if (binding?.replacePartIds.includes(part.partId) && eye?.type === 'symbol') {
-        const matches = graphic.layers?.flatMap(row => row.nodes.filter(node =>
+        const matches = graphic.layers?.flatMap(row => matchingNodes(row.nodes, node =>
           node.source.type === 'symbol' && node.source.symbolRef === eye.symbolRef));
         if (matches?.length === 1) {
           hide.push(matches[0]!.path);

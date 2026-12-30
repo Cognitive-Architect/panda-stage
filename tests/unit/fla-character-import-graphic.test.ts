@@ -636,7 +636,12 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
         const brim = hat.type === 'group' && hat.children[0];
         if (!brim || brim.type !== 'opaque') throw Error('Expected hat');
         brim.fallbackAssetId = BITMAP_ASSET_ID;
-        if (pose.ordinal === 1) cover(hat, 'M 0 5 H 80 V 50 H 0 Z');
+        if (pose.ordinal === 1) {
+          cover(hat, 'M 0 5 H 80 V 50 H 0 Z');
+          const hair = pose.layers[3]!;
+          hair.nodes = [{ type: 'group', id: 'hair-group', groupId: 'hair', drawOrder: 0,
+            localTransform: matrix(0, 0), children: hair.nodes }];
+        }
       }
     }
     const fitted = atNext(lowered);
