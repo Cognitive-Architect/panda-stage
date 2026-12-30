@@ -50,42 +50,54 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
   decoded?: ReadonlyMap<string, number>): RetakeResult {
   let project = base;
   const dialogue = new DialogueService();
-  const lines: RetakeLineReceipt[] = [];
-  const seen = new Set<string>();
+  const lines = new Map<string, RetakeLineReceipt>();
+  if (new Set(command.lines.map(row => row.dialogueId)).size !== command.lines.length)
+    throw Error('需要不同的已配音对白。');
   for (const input of command.lines) {
     const { shotId, dialogueId, text, assetId, headPartIds, listener } = input;
-    if (seen.has(dialogueId)) throw Error('需要不同的已配音对白。');
-    seen.add(dialogueId);
+    if (lines.has(dialogueId)) continue;
     if (input.target?.kind === 'occurrence') {
-      const view = occurrenceTakeSource(project, shotId, input.target);
+      const target = input.target;
+      const view = occurrenceTakeSource(project, shotId, target);
       const localShot = view.span.shot;
-      const local = localShot.dialogues.find(row => row.id === dialogueId);
-      if (!local || local.startMs < view.sourceMin || local.endMs > view.sourceMax ||
-          decoded?.get(assetId) !== local.endMs - local.startMs)
-        throw Error('单次出场换录需要完整落在本次出场内的等长录音；请先核对剪辑时序。');
-      // Run the existing retake owner against the exact selected native Take.
-      // The temporary source has no editorial links; never write it back wholesale.
-      const result = retakeEpisode(view.source, { ...command, lines: [{ ...input, target: undefined }] }, checkAsset, decoded);
-      const receipt = { ...result.receipt.lines[0]!, editorialPositionMs: {
-        startMs: view.span.startMs + local.startMs - view.span.sourceInMs,
-        endMs: view.span.startMs + local.endMs - view.span.sourceInMs,
-      } };
-      if (result.project === view.source) {
-        lines.push({ ...receipt, target: input.target });
-        continue;
-      }
-      const alternate = result.project.shots.find(row => row.id === shotId)!;
-      if (alternate.durationMs !== localShot.durationMs || receipt.changes?.some(change =>
-        change.disposition !== 'fixed' && [change.before, change.after].some(range =>
-          range && (range.startMs < view.sourceMin || range.endMs > view.sourceMax))))
-        throw Error('换录会改变本次出场外的表演或时序；保留原版。');
-      assertUnchangedVoiceParticleDependencies(view.source, localShot, alternate);
-      const takeId = exclusiveOccurrenceTake(project, view) ?? crypto.randomUUID();
-      project = writeOccurrenceTake(project, view, alternate, {
-        activeTakeId: view.existing?.activeId ?? crypto.randomUUID(), takeId, name: '出镜 ' + (view.span.index + 1) + ' · 换录',
+      // Every line for this appearance names the same starting Take. Validate
+      // them together before forking it, rather than mistaking our own newly
+      // assigned candidate identity for a stale request from the caller.
+      const group = command.lines.filter(row => row.target?.kind === 'occurrence' &&
+        row.target.sequenceId === target.sequenceId && row.target.occurrenceId === target.occurrenceId);
+      const localLines = group.map(row => {
+        if (row.shotId !== shotId || row.target?.kind !== 'occurrence' || row.target.takeId !== target.takeId)
+          throw Error('同次出场换录须使用同一原演法；请重新预览。');
+        const local = localShot.dialogues.find(line => line.id === row.dialogueId);
+        if (!local || local.startMs < view.sourceMin || local.endMs > view.sourceMax ||
+            decoded?.get(row.assetId) !== local.endMs - local.startMs)
+          throw Error('单次出场换录需要完整落在本次出场内的等长录音；请先核对剪辑时序。');
+        return local;
       });
-      // Plans do not persist the randomly assigned candidate Take identity.
-      lines.push({ ...receipt, target: command.mode === 'plan' ? input.target : { ...input.target, takeId } });
+      // Run the existing retake owner against an isolated native Take once.
+      const result = retakeEpisode(view.source, { ...command, lines: group.map(row => ({ ...row, target: undefined })) }, checkAsset, decoded);
+      let retainedTarget = target;
+      if (result.project !== view.source) {
+        const alternate = result.project.shots.find(row => row.id === shotId)!;
+        if (alternate.durationMs !== localShot.durationMs || result.receipt.lines.some(receipt => receipt.changes?.some(change =>
+          change.disposition !== 'fixed' && [change.before, change.after].some(range =>
+            range && (range.startMs < view.sourceMin || range.endMs > view.sourceMax)))))
+          throw Error('换录会改变本次出场外的表演或时序；保留原版。');
+        assertUnchangedVoiceParticleDependencies(view.source, localShot, alternate);
+        const takeId = exclusiveOccurrenceTake(project, view) ?? crypto.randomUUID();
+        project = writeOccurrenceTake(project, view, alternate, {
+          activeTakeId: view.existing?.activeId ?? crypto.randomUUID(), takeId, name: '出镜 ' + (view.span.index + 1) + ' · 换录',
+        });
+        // Plans do not persist the randomly assigned candidate Take identity.
+        if (command.mode !== 'plan') retainedTarget = { ...target, takeId };
+      }
+      for (const [index, receipt] of result.receipt.lines.entries()) {
+        const local = localLines[index]!;
+        lines.set(receipt.dialogueId, { ...receipt, target: retainedTarget, editorialPositionMs: {
+          startMs: view.span.startMs + local.startMs - view.span.sourceInMs,
+          endMs: view.span.startMs + local.endMs - view.span.sourceInMs,
+        } });
+      }
       continue;
     }
     const scope = describeScriptLineVoiceTarget(project, shotId);
@@ -113,7 +125,7 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
           !linked.some(e => e.type === 'expression' && e.startMs === end))
           throw Error('录音已复用，但听者反应已变化，请保留现有手改并核对。');
       }
-      lines.push({ shotId, dialogueId, assetId, status: 'reused' });
+      lines.set(dialogueId, { shotId, dialogueId, assetId, status: 'reused' });
       continue;
     }
     assertShotEditable(project, shotId);
@@ -152,7 +164,7 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
     const after = project.shots.find(s => s.id === shotId)!;
     const updated = after.dialogues.find(d => d.id === dialogueId)!;
     if (updated.endMs !== endMs || updated.startMs !== line.startMs) throw Error('无法保留整句录音。');
-    lines.push({ shotId, dialogueId, assetId, previousAssetId: clip.assetId, durationMs: ms, extension,
+    lines.set(dialogueId, { shotId, dialogueId, assetId, previousAssetId: clip.assetId, durationMs: ms, extension,
       tailMs: after.durationMs - endMs, thought: line.voiceContext === 'thought' || !!line.autoSpeechDisabled, speakerLayerId: line.speakerLayerId,
       headPartIds, listener, changes: scriptLineVoiceTimingImpact(base, project, shotId, dialogueId) });
   }
@@ -162,5 +174,5 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
     shiftMs += shot.durationMs - base.shots[i]!.durationMs;
     return offsetMs ? [{ shotId: shot.id, offsetMs }] : [];
   });
-  return { project, receipt: { lines, shifted, durationDeltaMs: shiftMs } };
+  return { project, receipt: { lines: command.lines.map(input => lines.get(input.dialogueId)!), shifted, durationDeltaMs: shiftMs } };
 }

@@ -114,3 +114,85 @@ it('plans and adopts one repeated appearance without changing its sibling or sou
   expect(run({ ...request, lines: [{ ...line, target: { kind: 'shared' } }] })).toMatchObject({ ok: true });
   expect(editorialClock(snapshot().project).spans.map(span => span.shot.dialogues[0]!.text)).toEqual(['新词', '新词']);
 });
+
+it('plans and applies two equal-length recordings to one repeated appearance against its original Take', async () => {
+  const { editorialClock } = await import('../../src/domain/selectors/editorialClock');
+  const { saveAndReopenProject } = await import('../helpers/saveAndReopenProject');
+  const audio = Array.from({ length: 4 }, (_, i) => ({
+    id: randomUUID(), kind: 'audio', name: '录音' + i, mimeType: 'audio/wav', durationMs: 1000,
+    relativePath: 'assets/' + i + '.wav', sha256: String(i).repeat(64),
+  }));
+  const base = buildProject(), sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const times = [200, 1400];
+  let project = new DialogueService().createManyTimedWithAudio(ProjectSchema.parse({ ...base, assets: [...base.assets, ...audio] }), {
+    shotId: IDS.shot, lines: times.map((startMs, i) => ({ characterId: IDS.character, text: '原词' + i,
+      audioAssetId: audio[i]!.id, startMs, endMs: startMs + 1000 })),
+  }).project;
+  const durationMs = project.shots[0]!.durationMs;
+  project = ProjectSchema.parse({ ...project, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+    id: sequenceId, name: '同镜两次', occurrences: [first, second].map(id => ({
+      id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: durationMs,
+    })),
+  }] });
+  const target = { kind: 'occurrence', sequenceId, occurrenceId: second, takeId: null };
+  const lines = project.shots[0]!.dialogues.map((dialogue, i) => ({
+    shotId: IDS.shot, dialogueId: dialogue.id, expectedText: '原词' + i, expectedAssetId: audio[i]!.id,
+    text: '新词' + i, assetId: audio[i + 2]!.id, target,
+  }));
+  store.open('C:/tmp/retake-pair.pandastage', project);
+  const session = { sessionId: randomUUID(), instanceId: store.getProjectInstanceId(), projectId: project.id };
+  const snapshot = () => store.getSnapshot()!;
+  const run = (command: object) => executeDesktopAutomation({
+    ...DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId: session.sessionId,
+      appVersion: 'test', deadlineMs: Date.now() + 5000, command: { session, expectedRevision: snapshot().revision, ...command } }),
+    episodeAudioMs: new Map(audio.map(a => [a.id, a.durationMs])),
+  }, () => false);
+  const before = snapshot();
+  const request = { name: 'episode.retake', mode: 'apply', lines };
+  expect(run({ ...request, mode: 'plan' })).toMatchObject({ ok: true, data: {
+    status: 'planned', durationDeltaMs: 0, lines: lines.map((line, i) => ({
+      dialogueId: line.dialogueId, target, editorialPositionMs: { startMs: durationMs + times[i]!, endMs: durationMs + times[i]! + 1000 },
+      changes: expect.arrayContaining([{ kind: 'recording', id: line.dialogueId, label: line.expectedText, disposition: 'changed',
+        before: { startMs: times[i]!, endMs: times[i]! + 1000 }, after: { startMs: times[i]!, endMs: times[i]! + 1000 } }]),
+    })),
+  } });
+  expect(snapshot()).toBe(before);
+  for (const invalid of [{ ...lines[1]!, expectedText: '过期旧词' },
+    { ...lines[1]!, target: { ...target, takeId: randomUUID() } }]) {
+    expect(run({ ...request, lines: [lines[0], invalid] })).toMatchObject({ ok: false });
+    expect(snapshot()).toBe(before);
+  }
+  const applied = run(request);
+  expect(applied).toMatchObject({ ok: true, data: { status: 'applied', durationDeltaMs: 0 } });
+  const changed = snapshot().project, clock = editorialClock(changed);
+  const takeId = clock.spans[1]!.occurrence!.takeId;
+  expect(takeId).toBeTruthy();
+  expect(applied).toMatchObject({ data: { lines: lines.map(line => ({ dialogueId: line.dialogueId,
+    target: { ...target, takeId } })) } });
+  expect(changed.shotTakes?.[0]?.takes).toHaveLength(2);
+  const verify = (saved: typeof project) => {
+    expect(saved.shots).toEqual(project.shots);
+    const [original, revised] = editorialClock(saved).spans;
+    expect(original?.shot).toEqual(project.shots[0]);
+    expect(revised?.occurrence?.takeId).toBe(takeId);
+    expect(revised?.shot.dialogues.map(line => [line.text, line.startMs, line.endMs])).toEqual([
+      ['新词0', 200, 1200], ['新词1', 1400, 2400],
+    ]);
+    expect(revised?.shot.dialogues.map(line => revised.shot.audioClips.find(clip => clip.id === line.audioClipId)?.assetId))
+      .toEqual([audio[2]!.id, audio[3]!.id]);
+  };
+  verify(changed);
+  expect(snapshot().revision).toBe(before.revision + 1);
+  expect(run(request)).toMatchObject({ ok: false });
+  const currentLines = lines.map(line => ({ ...line, target: { ...target, takeId } }));
+  expect(run({ ...request, lines: currentLines, expectedRevision: before.revision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(run({ ...request, lines: currentLines })).toMatchObject({ ok: true, data: {
+    status: 'reused', lines: currentLines.map(line => ({ dialogueId: line.dialogueId, target: line.target, status: 'reused' })),
+  } });
+  expect(snapshot().project).toBe(changed);
+  expect(run({ name: 'undo' }).ok).toBe(true);
+  expect(snapshot().project).toEqual(before.project);
+  expect(run({ name: 'redo' }).ok).toBe(true);
+  verify(snapshot().project);
+  verify(await saveAndReopenProject(changed));
+});
