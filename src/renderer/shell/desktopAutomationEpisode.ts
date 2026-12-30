@@ -88,7 +88,8 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
     if (endMs > shot.durationMs) throw Error(label + '录音超出镜头，请将镜头延长至至少 ' + endMs + ' ms。');
     const thought = delivery === 'thought';
     const intersects = (range: { startMs: number; endMs: number }) => range.startMs < endMs && startMs < range.endMs;
-    const overlaps = current().dialogues.filter(d => resolveDialogueSpeakerLayer(current(), d)?.id === layerId &&
+    const overlaps = current().dialogues.filter(d =>
+      (d.speakerLayerId === undefined ? d.characterId === characterId : d.speakerLayerId === layerId) &&
       (intersects(d) || resolveDialogueVoiceParts(current(), d, id => project.assets.find(a => a.id === id)).some(intersects)));
     let line = overlaps[0];
     if (line) {
@@ -98,6 +99,10 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: C
           clip?.assetId !== assetId || clip.startMs !== startMs || clip.endMs !== endMs || clip.offsetMs ||
           clip.muted || !clip.volume) {
         throw Error(label + '与已有对白冲突，请检查演法、录音和时间。');
+      }
+      // Pin an old implicit speaker before a second appearance can make it ambiguous.
+      if (line.speakerLayerId === undefined) {
+        next = new DialogueService().update(next, { shotId, dialogueId: line.id, speakerLayerId: layerId });
       }
     } else {
       const result = new DialogueService().createManyTimedWithAudio(next, { shotId, lines: [{

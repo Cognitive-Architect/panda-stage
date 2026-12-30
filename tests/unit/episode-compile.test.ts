@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { ProjectSchema } from '../../src/domain';
+import { DialogueService, ProjectSchema } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -13,7 +13,7 @@ function execute(command: unknown, episodeAudioMs?: ReadonlyMap<string, number>)
 }
 afterEach(() => store.clear());
 
-function setup(locked = false) {
+function setup(locked = false, implicit = false) {
   const base = buildProject();
   const shot = base.shots[0]!;
   const second = crypto.randomUUID();
@@ -22,7 +22,9 @@ function setup(locked = false) {
   const actor = shot.layers.find(l => l.id === IDS.layerChar)!;
   const project = ProjectSchema.parse({ ...base, assets: [...base.assets, audio],
     shots: [{ ...shot, layers: [...shot.layers, { ...actor, id: second, zIndex: 3, locked }] }] });
-  store.open('C:/tmp/scene.pandastage', project);
+  const source = implicit ? new DialogueService().createManyTimedWithAudio(project, { shotId: shot.id,
+    lines: [{ characterId: IDS.character, text: '正说', audioAssetId: audio.id, startMs: 4, endMs: 875 }] }).project : project;
+  store.open('C:/tmp/scene.pandastage', source);
   const state = execute({ name: 'state' });
   if (!state.ok) throw Error(state.message);
   const snapshot = () => store.getSnapshot()!;
@@ -79,6 +81,16 @@ it('protects a locked second appearance and preserves the first', () => {
   const before = snapshot();
   expect(run()).toMatchObject({ ok: false });
   expect(snapshot().project).toBe(before.project);
+});
+
+it('binds the existing implicit line to the requested appearance without adding a second recording', () => {
+  const { run, sheet, snapshot } = setup(false, true);
+  const original = snapshot().project.shots[0]!.dialogues[0]!;
+  const input = { version: 1, lines: [sheet.lines[0]] };
+  expect(run(input)).toMatchObject({ ok: true, data: { changed: true } });
+  expect(snapshot().project.shots[0]!.dialogues).toEqual([{ ...original, speakerLayerId: IDS.layerChar }]);
+  expect(run(input)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(snapshot().project.shots[0]!.audioClips).toHaveLength(1);
 });
 
 it('uses decoded lengths for adjacent recordings and effects and merges compatible camera values', () => {
