@@ -5,7 +5,7 @@ import type {
   VisualLocalRect,
 } from '../../../domain';
 import { transformVisualRectByPart } from '../../../domain';
-import { invertAffineMatrix } from '../../../shared/affine-matrix';
+import { invertAffineMatrix, projectAffinePoint, type AffineMatrix2D } from '../../../shared/affine-matrix';
 
 export type AdaptivePartAlphaHitMode = 'alpha' | 'transparent' | 'list-only';
 
@@ -224,6 +224,14 @@ export function hitTestAdaptivePartsAtPoint(
   // These parts are painted in ascending draw order, including ties.
   const ordered = parts.filter((part) => part.visible !== false)
     .sort((left, right) => left.drawOrder - right.drawOrder);
+  return hitInDrawOrder(ordered, surfacesByPartId, point);
+}
+
+function hitInDrawOrder(
+  ordered: readonly LayerVisualPart[],
+  surfacesByPartId: ReadonlyMap<string, AdaptivePartHitSurface>,
+  point: Point,
+): LayerVisualPart | null {
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const part = ordered[index]!;
     const surface = surfacesByPartId.get(part.partId);
@@ -238,6 +246,48 @@ export function hitTestAdaptivePartsAtPoint(
     }
   }
   return null;
+}
+
+/** Fit the face's original aspect inside its visible silhouette. The first
+ * drawing is the blank face, followed by the actual foreground in paint order. */
+export function fitVisibleFacePlacement(
+  drawings: readonly LayerVisualPart[],
+  surfaces: ReadonlyMap<string, AdaptivePartHitSurface>,
+  anchor: VisualLocalRect,
+  sourceToStage: AffineMatrix2D,
+): { scale: number; offsetX: number; offsetY: number } | null {
+  const visible = drawings.filter(part => part.visible !== false && part.opacity !== 0);
+  if (!drawings[0] || visible[0] !== drawings[0] || visible.some(part => {
+    const surface = surfaces.get(part.partId);
+    return !surface || surface.alpha.mode === 'list-only';
+  })) return null;
+  // Largest square in normalised face coordinates, using one row of storage.
+  // A fixed grid bounds the work even for very large FLA drawings.
+  const size = 48;
+  const side = new Uint8Array(size + 1);
+  let best = 0, dx = 0, dy = 0;
+  for (let y = 1; y <= size; y++) {
+    let diagonal = 0;
+    for (let x = 1; x <= size; x++) {
+      const point = projectAffinePoint(sourceToStage, {
+        x: anchor.x + (x - 0.5) * anchor.width / size,
+        y: anchor.y + (y - 0.5) * anchor.height / size,
+      });
+      const above = side[x]!;
+      const length = hitInDrawOrder(visible, surfaces, point) === drawings[0]
+        ? 1 + Math.min(above, side[x - 1]!, diagonal) : 0;
+      diagonal = above;
+      side[x] = length;
+      const cx = x - (size + length) / 2, cy = y - (size + length) / 2;
+      if (length > best || (length === best && cx * cx + cy * cy < dx * dx + dy * dy)) {
+        best = length;
+        dx = cx;
+        dy = cy;
+      }
+    }
+  }
+  if (best / size < 0.1) return null;
+  return { scale: best / size, offsetX: dx * anchor.width / size, offsetY: dy * anchor.height / size };
 }
 
 export function assemblyMarqueeRect(start: Point, end: Point): VisualLocalRect {

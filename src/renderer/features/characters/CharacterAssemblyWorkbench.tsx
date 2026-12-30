@@ -34,6 +34,7 @@ import {
   scanAdaptivePartReferences,
   hasCharacterFaceTimelineEvents,
   selectFlaGraphicSubtreeVisual,
+  stripCropTransformFromAdaptivePartMatrix,
   transformVisualRectByPart,
   type AdaptivePartsCharacterDefinition,
   type CharacterPartStaticAdjustment,
@@ -113,6 +114,7 @@ import {
 } from './characterAssemblyPreview';
 import {
   assemblyMarqueeRect,
+  fitVisibleFacePlacement,
   getAdaptivePartAlphaHitMap,
   hitTestAdaptivePartsAtPoint,
   selectAdaptivePartsInMarquee,
@@ -1953,6 +1955,19 @@ function AdaptivePartsAssemblyWorkbench({
       };
     });
   }, [activeHeadMotionPartSet, adaptiveHeadPreviewActive, headMotionPreviewOffset, visual?.parts]);
+  const fitFace = (): void => {
+    if (!activeFaceBinding?.keepBase) return;
+    const { targetPartId, anchorRect } = activeFaceBinding;
+    const original = session.draft.parts.find(part => part.partId === targetPartId);
+    const index = canvasParts.findIndex(part => adaptiveCharacterPartIdOf(part) === targetPartId);
+    const base = canvasParts[index];
+    if (!original || !base?.imageTransform) return;
+    const foreground = canvasParts.slice(index + 1).filter(part => adaptiveCharacterPartIdOf(part) !== targetPartId);
+    const placement = fitVisibleFacePlacement([base, ...foreground], hitSurfaces, anchorRect,
+      stripCropTransformFromAdaptivePartMatrix(original, base.imageTransform));
+    if (placement) updateFacePlacementDraft(placement);
+    else setMessage('未找到可用脸区，请手动对齐。');
+  };
   // A face base and its transparent features share one editable Part. Keep
   // both hit surfaces, but give the original visible bounds one set of controls.
   const controlByPart = new Map<string, LayerVisualPart>();
@@ -3858,6 +3873,11 @@ function AdaptivePartsAssemblyWorkbench({
                 />
                 <span>保留脸底</span>
               </label>
+              {activeFaceBinding.keepBase && (
+                <button type="button" className="adaptive-parts-row-menu-button" onClick={fitFace}>
+                  贴合可见脸区
+                </button>
+              )}
               <label className="adaptive-character-management-flip">
                 <input
                   checked={activeFaceBinding.placement.flipX}
