@@ -2,7 +2,9 @@
 import { act, createElement, useContext } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { CharacterMotionService, LayerService, characterBonePoseValues } from '../../src/domain';
+import { CharacterMotionService, CharacterService, LayerService, characterBonePoseValues } from '../../src/domain';
+import { CharacterMotionGesture } from '../../src/renderer/features/canvas/characterMotionGesture';
+import { IDS } from './domain/testProject';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -20,6 +22,55 @@ afterEach(() => {
   editorProjectStore.clear();
   timelineUiStore.setCharacterMotionAutoKey(false);
   vi.unstubAllGlobals();
+});
+
+it('moves and hides only the independent mouth on this instance without enabling replacement or keys', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) } });
+  const { project, characterId, shotId, layerId, partIds } = buildBoneFixture();
+  const partId = partIds[1]!, id = crypto.randomUUID();
+  const configured = new CharacterService().setMouthPoseSet(project, characterId, {
+    poses: [{ id, name: '嘴', source: { kind: 'image', assetId: IDS.assetChar }, target: { kind: 'mouth', partId } }],
+    driveMode: 'mouth-poses', restPoseId: id, analyzerMapping: { open: id, rest: id, wide: id, closed: id, round: id },
+  });
+  editorProjectStore.open('D:/mouth-instance', configured);
+  shotStore.select(shotId);
+  timelineUiStore.resetForShot();
+  timelineUiStore.setCharacterMotionAutoKey(false);
+  selectionStore.select(layerId);
+  selectionStore.enterCharacterInstanceEdit(layerId);
+  selectionStore.selectCharacterInstanceItem('part', partId);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, { layerListDocked: true })));
+    const current = () => editorProjectStore.getSnapshot()!.project;
+    const overrides = () => current().shots.find(s => s.id === shotId)!.layers.find(l => l.id === layerId)!.characterPartOverrides;
+    expect(host.querySelector('[data-testid="character-instance-source"]')).toBeNull();
+    const gesture = new CharacterMotionGesture(editorProjectStore,
+      { shotId, layerId, partId, timeMs: 0, editScope: 'instance', autoKey: false }, () => true);
+    act(() => gesture.commit({ 'transform.offsetX': 12, 'transform.offsetY': -3 }));
+    const visible = () => host.querySelector<HTMLSelectElement>('[aria-label="部件显隐"]');
+    expect(visible()?.value).toBe('1');
+    visible()!.closest('details')!.open = true;
+    act(() => {
+      visible()!.value = '0';
+      visible()!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(visible()?.value).toBe('0');
+    expect(overrides()).toMatchObject({ [partId]: { visible: false, adjustment: { offsetX: 12, offsetY: -3 } } });
+    expect(Object.keys(overrides()!)).toEqual([partId]);
+    expect(current().characters).toEqual(configured.characters);
+    act(() => editorProjectStore.undo());
+    expect(visible()?.value).toBe('1');
+    act(() => timelineUiStore.setCharacterMotionAutoKey(true));
+    expect(visible()).toBeNull();
+    expect(host.querySelector<HTMLInputElement>('[data-testid="character-part-transform-panel"] input')?.disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
 });
 
 it('shows a true mixed Part selection and previews and commits relative changes only on A', async () => {
