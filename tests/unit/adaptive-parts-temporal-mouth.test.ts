@@ -489,20 +489,20 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('offers an editable opening only for matching artwork and direction, with approved supplements last', () => {
+it('offers an editable opening only for matching artwork and direction, with approved supplements last', async () => {
   const { project, characterId, shotId, layerId } = buildPhaseBProject({ includeMouth: false });
   const id = () => crypto.randomUUID();
   const partId = id(), rest = id(), dedicated = id(), closed = id();
   const image = (assetId: string) => ({ kind: 'image' as const, assetId });
   const target = { kind: 'mouth' as const, partId };
   const tags = ['画风：水墨', '朝向：右'];
-  const side = { ...imageAsset(id(), '右'), keywords: [...tags, '张嘴'] };
+  const side = { ...imageAsset(id(), '右'), sha256: 'd'.repeat(64), keywords: [...tags, '张嘴'] };
   const wrong = { ...imageAsset(id(), '左'), keywords: [tags[0]!, '朝向：左', '张嘴'] };
   const other = { ...imageAsset(id(), '异风格'), keywords: ['画风：素描', tags[1]!, '张嘴'] };
   const supplement = { ...imageAsset(id(), '手修嘴'), sha256: 'c'.repeat(64), keywords: side.keywords };
   const input = ProjectSchema.parse({
     ...project,
-    assets: [...project.assets, { ...imageAsset(closed, '静止', 100, 100), keywords: tags },
+    assets: [...project.assets, { ...imageAsset(closed, '静止', 100, 100), sha256: 'a'.repeat(64), keywords: tags },
       wrong, other, supplement, side],
     characters: project.characters.map(actor => actor.id === characterId && actor.mode === 'adaptive-parts'
       ? { ...actor, faceBinding: { ...actor.faceBinding, keepBase: true },
@@ -539,12 +539,26 @@ it('offers an editable opening only for matching artwork and direction, with app
   mountedContainer = document.createElement('div');
   mountedRoot = createRoot(mountedContainer);
   const onPreviewPose = vi.fn();
-  act(() => mountedRoot!.render(createElement(MouthPoseSetEditor, { characterId, defaultOpen: true, onPreviewPose })));
+  const onOpeningTrial = vi.fn();
+  act(() => mountedRoot!.render(createElement(MouthPoseSetEditor, { characterId, defaultOpen: true, onPreviewPose, onOpeningTrial })));
   const picker = mountedContainer.querySelector<HTMLSelectElement>('select[aria-label="补齐张嘴"]')!;
   expect([...picker.options].map(item => item.textContent)).toEqual([
     '补齐张嘴', '专属 · 咧嘴', '同风格同向 · 右', '已获准补件 · 手修嘴',
   ]);
+  const original = editorProjectStore.getSnapshot()!;
   act(() => { picker.value = '1'; picker.dispatchEvent(new Event('change', { bubbles: true })); });
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  const trial = onOpeningTrial.mock.lastCall?.[0];
+  expect(trial?.candidate.characters.find((actor: AdaptivePartsCharacter) => actor.id === characterId)?.mouthPoseSet?.poses.at(-1)?.source).toEqual(image(side.id));
+  expect(trial?.base).toBe(original.project);
+  act(() => mountedContainer!.querySelector<HTMLButtonElement>('[data-testid="mouth-opening-cancel"]')!.click());
+  expect(editorProjectStore.getSnapshot()).toBe(original);
+  expect(onOpeningTrial.mock.lastCall?.[0]).toBeNull();
+  act(() => { picker.value = '1'; picker.dispatchEvent(new Event('change', { bubbles: true })); });
+  const selectedTrial = onOpeningTrial.mock.lastCall?.[0];
+  act(() => mountedContainer!.querySelector<HTMLButtonElement>('[data-testid="mouth-opening-adopt"]')!.click());
+  expect(editorProjectStore.getSnapshot()!.project.characters.find(actor => actor.id === characterId)?.mouthPoseSet)
+    .toEqual(selectedTrial.candidate.characters.find((actor: AdaptivePartsCharacter) => actor.id === characterId)?.mouthPoseSet);
   const adopted = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
   const set = adopted.characters.find(actor => actor.id === characterId)!.mouthPoseSet!;
   expect(onPreviewPose).toHaveBeenCalledWith(set.analyzerMapping.open);
@@ -560,6 +574,104 @@ it('offers an editable opening only for matching artwork and direction, with app
   act(() => { editorProjectStore.undo(); });
   expect(editorProjectStore.getSnapshot()!.project.characters.find(actor => actor.id === characterId)!.mouthPoseSet!.analyzerMapping.open)
     .toBe(rest);
+
+  // The actual assembly workbench must consume the trial's native visual,
+  // not merely show a candidate label or mutate the actor to load the image.
+  act(() => mountedRoot!.unmount());
+  mountedRoot = null;
+  mountedContainer.remove();
+  mountedContainer = document.createElement('div');
+  document.body.append(mountedContainer);
+  mountedRoot = createRoot(mountedContainer);
+  const tinyImage = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const previewUrl = (assetId: string) => tinyImage + '#' + assetId;
+  const displayImage = vi.fn(async ({ assetId }: { assetId: string }) => ({ status: 'ready', url: previewUrl(assetId) }));
+  window.pandaStage = { assets: {
+    readThumbnail: vi.fn().mockResolvedValue({ ok: true, status: 'missing' }),
+    displayImage,
+  } } as unknown as typeof window.pandaStage;
+  vi.stubGlobal('Image', class {
+    naturalWidth = 100;
+    naturalHeight = 100;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    private value = '';
+    set src(value: string) {
+      this.value = value;
+      if (value) queueMicrotask(() => this.onload?.());
+    }
+    get src() { return this.value; }
+  });
+  if (typeof globalThis.ResizeObserver !== 'function') {
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  }
+  if (typeof globalThis.IntersectionObserver !== 'function') {
+    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} unobserve() {} });
+  }
+  try {
+    shotStore.select(shotId);
+    selectionStore.selectExplicit(layerId);
+    expect(characterAssemblySessionStore.beginAdaptiveParts(characterId).ok).toBe(true);
+    function Workbench() {
+      const snap = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+      const session = useSyncExternalStore(characterAssemblySessionStore.subscribe, characterAssemblySessionStore.getSnapshot);
+      return snap && session && isAdaptivePartsAssemblySnapshot(session) ?
+        createElement(CharacterAssemblyWorkbench, { projectSnapshot: snap, session }) : null;
+    }
+    await act(async () => mountedRoot!.render(createElement(Workbench)));
+    await act(async () => mountedContainer!.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-tab-mouth"]')!.click());
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const pick = mountedContainer.querySelector<HTMLSelectElement>('select[aria-label="补齐张嘴"]')!;
+    const choose = async (index = '1') => await act(async () => {
+      pick.value = index; pick.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const canvasMouth = () => [...mountedContainer!.querySelectorAll<HTMLImageElement>(
+      '[data-testid="adaptive-parts-assembly-canvas-part"][data-part-id="' + partId + '"] img')].map(img => img.getAttribute('src'));
+    // The old actor-specific artwork has no source version in this fixture,
+    // so it cannot render on the native canvas and must not be accepted
+    // merely because it appeared in the existing local candidate list.
+    await choose('0');
+    expect(mountedContainer.querySelector<HTMLButtonElement>('[data-testid="mouth-opening-adopt"]')!.disabled).toBe(true);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    await choose();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(mountedContainer.querySelector<HTMLButtonElement>('[data-testid="mouth-opening-adopt"]')!.disabled).toBe(false);
+    expect(displayImage).toHaveBeenCalledWith(expect.objectContaining({ assetId: side.id, sha256: side.sha256, purpose: 'canvas' }));
+    expect(canvasMouth()).toEqual([previewUrl(side.id)]);
+    const play = mountedContainer.querySelector<HTMLButtonElement>('[data-testid="mouth-opening-play"]')!;
+    let nextFrame: FrameRequestCallback | undefined;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => { nextFrame = callback; return 1; });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => { nextFrame = undefined; });
+    act(() => play.click());
+    expect(play.getAttribute('aria-pressed')).toBe('true');
+    expect(mountedContainer.querySelector<HTMLButtonElement>('[data-testid="mouth-opening-adopt"]')!.disabled).toBe(true);
+    const frame = nextFrame!;
+    expect(frame).toBeDefined();
+    await act(async () => frame(performance.now() + 200));
+    expect(canvasMouth()).toEqual([previewUrl(closed)]);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    // Leaving the mouth view discards a pending trial and releases the
+    // alternate render; returning may not silently restore/adopt it.
+    const actionTab = [...mountedContainer.querySelectorAll<HTMLButtonElement>('nav[aria-label="角色操作"] button')]
+      .find(button => button.textContent?.trim() === '动作')!;
+    expect(actionTab).toBeDefined();
+    await act(async () => actionTab.click());
+    expect(mountedContainer.querySelector('[data-testid="mouth-opening-play"]')).toBeNull();
+    await act(async () => mountedContainer!.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-tab-mouth"]')!.click());
+    expect(mountedContainer.querySelector('[data-testid="mouth-opening-adopt"]')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(canvasMouth()).toEqual([previewUrl(closed)]);
+    await choose();
+    await act(async () => mountedContainer!.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-tab-parts"]')!.click());
+    await act(async () => mountedContainer!.querySelector<HTMLButtonElement>('[data-testid="adaptive-parts-tab-mouth"]')!.click());
+    expect(mountedContainer.querySelector('[data-testid="mouth-opening-adopt"]')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(canvasMouth()).toEqual([previewUrl(closed)]);
+  } finally {
+    act(() => mountedRoot!.unmount());
+    mountedRoot = null;
+    vi.unstubAllGlobals();
+  }
 });
 
 it.each(['whole image', 'cropped image', 'bound face'])('preserves the first independent mouth from a %s', (sourceKind) => {

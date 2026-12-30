@@ -1,4 +1,5 @@
-import { MouthPoseSetEditor } from './MouthPoseSetEditor';
+import { MouthPoseSetEditor, type MouthOpeningTrial } from './MouthPoseSetEditor';
+import { speechPerformanceMotion } from '../../../domain/models/speechPerformance';
 import {
   useCallback,
   useEffect,
@@ -1125,6 +1126,7 @@ function AdaptivePartsAssemblyWorkbench({
   const [talkingExpressionId, setTalkingExpressionId] = useState<string>();
   const [previewMouthOpen, setPreviewMouthOpen] = useState(false);
   const [mouthPosePreviewId, setMouthPosePreviewId] = useState<string>();
+  const [mouthOpeningTrial, setMouthOpeningTrial] = useState<MouthOpeningTrial | null>(null);
   const [talkingPreviewPlaying, setTalkingPreviewPlaying] = useState(false);
   const [talkingPreviewElapsedMs, setTalkingPreviewElapsedMs] = useState(0);
   const [headMotionPreviewPlaying, setHeadMotionPreviewPlaying] = useState(false);
@@ -1279,16 +1281,26 @@ function AdaptivePartsAssemblyWorkbench({
             assemblyCharacter.talkingAnimationPlayback,
           ))),
   );
+  const openingTrialScope = session.sessionId + ':' + session.generation;
+  const activeOpeningTrial = mouthOpeningTrial && leftTab === 'mouth' && mouthOpeningTrial.scope === openingTrialScope &&
+    mouthOpeningTrial.base === project && mouthOpeningTrial.characterId === session.characterId &&
+    mouthOpeningTrial.instanceId === editorProjectStore.getProjectInstanceId() &&
+    !isCharacterAssemblyPending(project, session) ? mouthOpeningTrial : null;
+  const trialCadence = speechPerformanceMotion();
+  const trialPoseId = activeOpeningTrial && talkingPreviewPlaying &&
+    talkingPreviewElapsedMs % trialCadence.periodMs >= trialCadence.openMs
+      ? activeOpeningTrial.restPoseId : activeOpeningTrial?.openPoseId;
   useEffect(() => {
     setTalkingExpressionId(undefined);
     setTalkingPreviewPlaying(false);
     setTalkingPreviewElapsedMs(0);
     setPreviewMouthOpen(false);
     setMouthPosePreviewId(undefined);
+    setMouthOpeningTrial(null);
     setHeadMotionPreviewPlaying(false);
   }, [projectRoot, session.characterId]);
   useEffect(() => {
-    if (!talkingPreviewPlaying || leftTab !== 'mouth' || !hasAvailableAdaptiveTalkingSource) {
+    if (!talkingPreviewPlaying || leftTab !== 'mouth' || (!hasAvailableAdaptiveTalkingSource && !activeOpeningTrial)) {
       setTalkingPreviewPlaying(false);
       setTalkingPreviewElapsedMs(0);
       return undefined;
@@ -1301,24 +1313,24 @@ function AdaptivePartsAssemblyWorkbench({
     };
     frameId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frameId);
-  }, [hasAvailableAdaptiveTalkingSource, leftTab, talkingPreviewPlaying]);
+  }, [activeOpeningTrial, hasAvailableAdaptiveTalkingSource, leftTab, talkingPreviewPlaying]);
   const visual = useMemo(
     () =>
       buildAdaptivePartsAssemblyPreviewVisual(
-        project,
+        activeOpeningTrial?.candidate ?? project,
         session,
-        leftTab === 'mouth' && talkingPreviewPlaying && activeAdaptiveTalkingExpressionId
+        !activeOpeningTrial && leftTab === 'mouth' && talkingPreviewPlaying && activeAdaptiveTalkingExpressionId
           ? activeAdaptiveTalkingExpressionId
           : effectivePreviewExpressionId,
-        effectivePreviewMouthOpen,
-        leftTab === 'mouth' || actionPoseActive ? mouthPosePreviewId : undefined,
-        leftTab === 'mouth' && talkingPreviewPlaying ? talkingPreviewElapsedMs : undefined,
+        !activeOpeningTrial && effectivePreviewMouthOpen,
+        trialPoseId ?? (leftTab === 'mouth' || actionPoseActive ? mouthPosePreviewId : undefined),
+        !activeOpeningTrial && leftTab === 'mouth' && talkingPreviewPlaying ? talkingPreviewElapsedMs : undefined,
         actionPoseActive && nativeAction && activeActionFrame ? { actionId: nativeAction.id,
           frameOrdinal: activeActionFrame.ordinal,
           ...(previewCalibration?.basis === projectSnapshot && !showOriginalAction ? { proposed: previewCalibration.value } : {}),
         } : undefined,
       ),
-    [activeAdaptiveTalkingExpressionId, effectivePreviewExpressionId, effectivePreviewMouthOpen, leftTab, mouthPosePreviewId, project, session, talkingPreviewElapsedMs, talkingPreviewPlaying, actionPoseActive, nativeAction, activeActionFrame, previewCalibration, projectSnapshot, showOriginalAction],
+    [activeAdaptiveTalkingExpressionId, activeOpeningTrial, effectivePreviewExpressionId, effectivePreviewMouthOpen, leftTab, mouthPosePreviewId, project, session, talkingPreviewElapsedMs, talkingPreviewPlaying, trialPoseId, actionPoseActive, nativeAction, activeActionFrame, previewCalibration, projectSnapshot, showOriginalAction],
   );
   const imageAssets = useMemo(() => {
     const ids = new Set<string>();
@@ -1947,6 +1959,20 @@ function AdaptivePartsAssemblyWorkbench({
     }
     return result;
   }, [actionPoseActive, activeFaceBinding?.targetPartId, imageState.images, session.draft.parts, visual?.activeFace, visual?.parts]);
+  const trialOpenPose = activeOpeningTrial?.candidate.characters.find(actor => actor.id === session.characterId)
+    ?.mouthPoseSet?.poses.find(pose => pose.id === activeOpeningTrial.openPoseId);
+  const trialTarget = trialOpenPose?.target.kind === 'mouth' ? trialOpenPose.target.partId : undefined;
+  const trialSource = trialOpenPose?.source;
+  const trialVisualPart = trialTarget && trialSource && visual?.parts.find(part =>
+    part.visible !== false && part.opacity !== 0 && adaptiveCharacterPartIdOf(part) === trialTarget &&
+    (trialSource.kind === 'image' ? part.assetId === trialSource.assetId :
+      part.source.kind === 'adaptive-part-fla-graphic' && part.source.animationId === trialSource.animationId));
+  const trialPreviewReady = Boolean(activeOpeningTrial && !talkingPreviewPlaying && trialVisualPart && trialVisualPart.imageTransform &&
+    (trialVisualPart.flaGraphic ? graphicPartRasters.get(trialVisualPart.partId)?.visibleRect &&
+      trialVisualPart.flaGraphic.resourceAssetIds.every(id => imageState.images.has(id) &&
+        imageState.sourceKeys.get(id) === project.assets.find(asset => asset.id === id)?.sha256)
+      : trialVisualPart.assetId && imageState.images.has(trialVisualPart.assetId) &&
+        imageState.sourceKeys.get(trialVisualPart.assetId) === project.assets.find(asset => asset.id === trialVisualPart.assetId)?.sha256));
   const hitSurfaces = useMemo(() => {
     const surfaces = new Map<string, AdaptivePartHitSurface>();
     for (const part of visual?.parts ?? []) {
@@ -3207,13 +3233,26 @@ function AdaptivePartsAssemblyWorkbench({
           </div>
           <div className="adaptive-parts-expression-tab character-float-section-stack" hidden={leftTab !== 'mouth'}>
             {assemblyCharacter ? <MouthPoseSetEditor characterId={assemblyCharacter.id} defaultOpen disabled={hasPendingChanges}
+              active={leftTab === 'mouth'} openingTrialScope={openingTrialScope} openingTrialReady={trialPreviewReady}
               previewPoseId={mouthPosePreviewId}
+              onOpeningTrial={(trial) => {
+                setMouthOpeningTrial(trial);
+                setPreviewMouthOpen(false);
+                setMouthPosePreviewId(undefined);
+                setTalkingPreviewPlaying(false);
+                setTalkingPreviewElapsedMs(0);
+                setHeadMotionPreviewPlaying(false);
+              }}
               onPreviewPose={(id) => {
                 setPreviewMouthOpen(false);
                 setTalkingPreviewPlaying(false);
                 setMouthPosePreviewId(id ?? undefined);
               }} /> : null}
-            {activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (() => {
+            {activeOpeningTrial ? <button type="button" aria-pressed={talkingPreviewPlaying}
+              data-testid="mouth-opening-play" onClick={() => setTalkingPreviewPlaying(playing => !playing)}>
+              {talkingPreviewPlaying ? '停止开闭试演' : '开闭试演（无声）'}
+            </button> : null}
+            {!activeOpeningTrial && activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (() => {
                   const openAdaptiveMouthSwap = (trigger: HTMLElement | null): void => {
                     setExpressionSwapRequest({
                       title: '更换张嘴图',
@@ -3371,7 +3410,7 @@ function AdaptivePartsAssemblyWorkbench({
                     </div>
                   );
                 })() : null}
-            {activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (
+            {!activeOpeningTrial && activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (
               <section aria-label="说话动画" className="character-mouth-talking-section" data-testid="adaptive-mouth-talking-section">
                 <TalkingAnimationPicker
                   key={assemblyCharacter.id}
@@ -3410,7 +3449,7 @@ function AdaptivePartsAssemblyWorkbench({
                 ) : null}
               </section>
             ) : null}
-            {activeHeadMotionPartIds.length > 0 ? (
+            {!activeOpeningTrial && activeHeadMotionPartIds.length > 0 ? (
               <div className="adaptive-mouth-head-nod-summary" data-testid="adaptive-mouth-head-nod-summary">
                 <span>点头强度 · {adaptiveHeadIntensityPercent}%</span>
                 <div className="adaptive-mouth-head-nod-actions">

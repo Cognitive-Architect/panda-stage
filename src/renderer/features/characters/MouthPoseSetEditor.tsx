@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   MouthPoseCategorySchema, CharacterService, resolveCharacterPartVisualSource, resolveExpressionVisualSource,
-  type ImageAsset, type MouthPose, type MouthPoseCategory, type MouthPoseSet, type MouthPoseSource,
+  type ImageAsset, type MouthPose, type MouthPoseCategory, type MouthPoseSet, type MouthPoseSource, type Project,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { isWholeFaceMouthSource } from '../../../domain/selectors/characterFaceSource';
@@ -20,12 +20,28 @@ export const MOUTH_POSE_LABELS: Record<MouthPoseCategory, string> = {
   rest: '静止', open: '张嘴', wide: '咧嘴', round: '圆嘴', closed: '闭嘴',
 };
 
-export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled, onPreviewPose, previewPoseId }: {
+export type MouthOpeningTrial = {
+  readonly base: Project;
+  readonly candidate: Project;
+  readonly instanceId: ReturnType<typeof editorProjectStore.getProjectInstanceId>;
+  readonly characterId: string;
+  readonly scope: string;
+  readonly openPoseId: string;
+  readonly restPoseId: string;
+  readonly label: string;
+};
+
+export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled, onPreviewPose, previewPoseId,
+  onOpeningTrial, active = true, openingTrialScope = '', openingTrialReady = true }: {
   characterId: string;
   defaultOpen?: boolean;
   disabled?: boolean;
   onPreviewPose?: (id: string | null) => void;
   previewPoseId?: string | null;
+  onOpeningTrial?: (trial: MouthOpeningTrial | null) => void;
+  active?: boolean;
+  openingTrialScope?: string;
+  openingTrialReady?: boolean;
 }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribePresentation, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
@@ -35,6 +51,13 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
   const [initialPick, setInitialPick] = useState<{ target: typeof initialMouth; source: MouthPoseSource }>();
   const [expanded, setExpanded] = useState(defaultOpen);
   const [error, setError] = useState('');
+  const [openingTrial, setOpeningTrial] = useState<MouthOpeningTrial | null>(null);
+  const onOpeningTrialRef = useRef(onOpeningTrial);
+  onOpeningTrialRef.current = onOpeningTrial;
+  const clearOpeningTrial = () => {
+    setOpeningTrial(null);
+    onOpeningTrialRef.current?.(null);
+  };
   const [visibleImageIds, setVisibleImageIds] = useState<readonly string[]>([]);
   const set = character?.mouthPoseSet;
   const pose = set?.poses.find((candidate) => candidate.id === selectedId) ?? set?.poses[0];
@@ -54,10 +77,20 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     setInitialPick(undefined);
     setExpanded(defaultOpen);
     setError('');
+    setOpeningTrial(null);
+    onOpeningTrialRef.current?.(null);
     onPreviewPoseRef.current?.(null);
   }, [contextKey, defaultOpen]);
   const projectAssets = snapshot?.project.assets;
   const project = snapshot?.project;
+  const trialCurrent = openingTrial !== null && openingTrial.base === project && openingTrial.instanceId === projectInstanceId &&
+    openingTrial.characterId === characterId && openingTrial.scope === openingTrialScope && active && expanded && !disabled;
+  useEffect(() => {
+    if (openingTrial && !trialCurrent) {
+      setOpeningTrial(null);
+      onOpeningTrialRef.current?.(null);
+    }
+  }, [openingTrial, trialCurrent]);
   const openings = useMemo(() => expanded && project ? mouthOpeningChoices(project, characterId) : [],
     [expanded, project, characterId]);
   const images = useMemo(() => projectAssets?.filter((asset) => asset.kind === 'image') ?? [], [projectAssets]);
@@ -216,7 +249,10 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     onToggle={(event) => {
       const open = event.currentTarget.open;
       setExpanded(open);
-      if (!open) onPreviewPose?.(null);
+      if (!open) {
+        clearOpeningTrial();
+        onPreviewPose?.(null);
+      }
     }}>
     <summary>可编辑口型</summary>
     <fieldset disabled={disabled}>
@@ -246,24 +282,59 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
           if (!choice || !project || editorProjectStore.getSnapshot()?.project !== project ||
               editorProjectStore.getProjectInstanceId() !== projectInstanceId) return;
           try {
-            const next = adoptMouthOpening(project, characterId, choice);
-            const id = next.characters.find(item => item.id === characterId)!.mouthPoseSet!.analyzerMapping.open;
-            editorProjectStore.updateProject(next, '补齐张嘴');
-            setSelectedId(id);
-            onPreviewPose?.(id);
+            // The same formal transform prepares an immutable candidate. It may
+            // include a new editable Graphic, but it belongs only to this trial
+            // until the captured project/instance is explicitly adopted.
+            const candidate = adoptMouthOpening(project, characterId, choice);
+            const poses = candidate.characters.find(item => item.id === characterId)!.mouthPoseSet!;
+            const trial: MouthOpeningTrial = {
+              base: project, candidate, instanceId: projectInstanceId, characterId, scope: openingTrialScope,
+              openPoseId: poses.analyzerMapping.open, restPoseId: poses.restPoseId,
+              label: choice.label,
+            };
+            setOpeningTrial(trial);
+            onPreviewPose?.(null);
+            onOpeningTrialRef.current?.(trial);
             setError('');
           } catch (reason) {
+            clearOpeningTrial();
             setError(reason instanceof Error ? reason.message : '无法使用此嘴型。');
           }
         }}>
           <option value="" disabled>补齐张嘴</option>
           {openings.map((choice, index) => <option key={index} value={index}>{openingLabels[choice.kind]} · {choice.label}</option>)}
         </select>}
+        {trialCurrent && openingTrial ? <div>
+          <span>{onOpeningTrial ? '试装' : '待采纳'} · {openingTrial.label}</span>
+          <button type="button" data-testid="mouth-opening-adopt" disabled={!openingTrialReady}
+            title={!openingTrialReady ? '停止试演并确认候选画面可见后采纳' : undefined} onClick={() => {
+            if (!openingTrialReady) return;
+            const live = editorProjectStore.getSnapshot();
+            if (!live || live.project !== openingTrial.base || editorProjectStore.getProjectInstanceId() !== openingTrial.instanceId ||
+                openingTrial.scope !== openingTrialScope || !active || disabled) {
+              clearOpeningTrial();
+              setError('角色或素材已变化，请重新试装。');
+              return;
+            }
+            try {
+              editorProjectStore.updateProject(openingTrial.candidate, '补齐张嘴');
+              setSelectedId(openingTrial.openPoseId);
+              clearOpeningTrial();
+              onPreviewPose?.(openingTrial.openPoseId);
+              setError('');
+            } catch {
+              clearOpeningTrial();
+              setError('无法采纳嘴型，请重新试装。');
+            }
+          }}>采纳</button>
+          <button type="button" data-testid="mouth-opening-cancel" onClick={clearOpeningTrial}>取消试装</button>
+        </div> : null}
         {expanded ? <div aria-label="口型姿态" className="character-mouth-pose-list" role="group">
           {set.poses.map((item) => <CharacterCompactObjectRow
             key={item.id} title={item.name} disabled={disabled} selected={pose.id === item.id}
             previewing={previewPoseId === item.id} thumbnail={renderPoseThumbnail(item)}
             onSelect={() => {
+              clearOpeningTrial();
               setSelectedId(item.id);
               onPreviewPose?.(item.id);
             }} />)}
