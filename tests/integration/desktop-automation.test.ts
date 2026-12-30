@@ -109,7 +109,9 @@ it('accepts session queries while export.queue waits for restored jobs', async (
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   let finish!: () => void;
   const queueReady = new Promise<void>(resolve => { finish = resolve; });
-  const worker = { command: vi.fn().mockResolvedValue({ items: [] }), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const jobId = crypto.randomUUID();
+  const worker = { command: vi.fn().mockResolvedValue({ items: [] }), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(),
+    lookup: vi.fn().mockResolvedValue({ jobId, state: 'queued', queuePaused: true }) };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3', getWindow: () => null,
     queueReady, exportQueue: { worker, snapshot: () => null } });
@@ -117,10 +119,17 @@ it('accepts session queries while export.queue waits for restored jobs', async (
     const run = await desktopAutomationSocket(path.join(dir, (await readdir(dir))[0]!));
     const { sessionId } = (await run('session.info')).data;
     const pending = run('export.queue', { sessionId, action: { kind: 'list' } });
+    const restored = run('job.status', { jobId, receiptMode: 'standard' }).catch(error => error);
     expect((await run('session.info')).data.sessionId).toBe(sessionId);
     expect(worker.command).not.toHaveBeenCalled();
+    expect(worker.lookup).not.toHaveBeenCalled();
     finish();
     await expect(pending).resolves.toMatchObject({ ok: true, data: { items: [] } });
+    await expect(restored).resolves.toMatchObject({ ok: true, data: { jobType: 'queue', jobId,
+      status: 'queued', state: 'queued', phase: 'paused', queueActions: ['resume'] } });
+    await expect(run('job.status', { jobId, session: {} })).rejects.toThrow(/remove.*session/i);
+    await expect(run('export.start', { jobId, session: { sessionId, projectId: crypto.randomUUID(), instanceId: 3 } }))
+      .rejects.toThrow(/export\.queue/);
   } finally {
     finish();
     close();
@@ -432,14 +441,14 @@ it('routes formal export jobs only after authenticating the live project, and po
   const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
-  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(), lookup: vi.fn() };
   const snapshot = vi.fn().mockReturnValue({ openInstanceId: 3, project: { id: projectId }, revision: 7 });
   worker.submit.mockResolvedValue({ state: 'preparing' });
   worker.command.mockResolvedValue({ items: [] });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
     exportQueue: { worker, snapshot },
-    exportJobs: { request: formalRequest, inspect, cache, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
+    exportJobs: { request: formalRequest, inspect, cache, has: () => formalRequest.mock.calls.length > 0, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
@@ -485,9 +494,26 @@ it('routes formal export jobs only after authenticating the live project, and po
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
+    worker.lookup.mockResolvedValue({ jobId, state: 'running', phase: 'rendering', completedFrames: 2, totalFrames: 50 });
+    await expect(run('job.cancel', { jobId })).rejects.toMatchObject({ stdout: expect.stringContaining('jobType') });
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(await run('job.status', { jobId, jobType: 'queue' })).toMatchObject({ data: {
+      status: 'running', phase: 'rendering', completedFrames: 2, totalFrames: 50 } });
+    expect(await run('job.status', { jobId, jobType: 'export' })).toMatchObject({ data: {
+      status: 'pending', jobType: 'export' } });
+    await expect(run('job.cancel', { jobId, jobType: 'queue', sessionId: randomUUID() }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
     await expect(run('export.queue', { sessionId: randomUUID(), action: { kind: 'list' } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
     expect(worker.command).not.toHaveBeenCalled();
+    worker.command.mockResolvedValueOnce({ jobId, state: 'cancelled' });
+    expect(await run('job.cancel', { jobId, jobType: 'queue', sessionId: session.sessionId }))
+      .toMatchObject({ data: { jobType: 'queue', status: 'cancelled', accepted: true } });
+    expect(worker.command).toHaveBeenCalledExactlyOnceWith({ kind: 'cancel', jobId });
+    worker.lookup.mockResolvedValue({ jobId, state: 'completed', outputPath: params.outputPath });
+    expect(await run('job.cancel', { jobId, jobType: 'queue', sessionId: session.sessionId }))
+      .toMatchObject({ data: { status: 'completed', outputPath: params.outputPath, accepted: false } });
+    expect(worker.command).toHaveBeenCalledOnce();
     const derived = { jobId: randomUUID(), sourceJobId: jobId, target: { kind: 'audit' } };
     worker.derive.mockResolvedValue({ state: 'queued' });
     expect(await run('export.derive', { sessionId: session.sessionId, ...derived })).toMatchObject({ ok: true, data: { state: 'queued' } });

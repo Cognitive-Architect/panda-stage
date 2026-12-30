@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { claimQueueProfile, ExportQueue } from '../../src/main/services/ExportQueue';
+import { controlQueueJob } from '../../src/main/ipc/desktop-automation-jobs';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { SeriesDeliveryActionSchema } from '../../src/shared/series-delivery-api';
@@ -86,6 +87,10 @@ function queueHarness() {
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
     action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
+    control: async (jobId: string, name: 'job.status' | 'job.cancel' = 'job.status') => {
+      const item = await queue.lookup(jobId);
+      return item && controlQueueJob(queue, item, { name, jobId });
+    },
     page: async () => QueuePageSchema.parse(await queue.command({ kind: 'list' })),
     reopen: async () => { queue.close(); await tick(); queue = make(); await queue.open(); },
   };
@@ -147,8 +152,10 @@ it('deduplicates an exact submission, guards the ticket and gives one worker the
   expect(q.started).toEqual([b.jobId, a.jobId, b.jobId]);
   q.finishing();
   await expect(q.action({ kind: 'cancel', jobId: b.jobId })).rejects.toThrow('FINISHING');
+  expect(await q.control(b.jobId, 'job.cancel')).toMatchObject({ data: { accepted: false, status: 'running', phase: 'committing' } });
   q.finish();
   await tick();
+  expect(await q.control(b.jobId, 'job.cancel')).toMatchObject({ data: { accepted: false, status: 'completed', outputPath: b.outputPath } });
   expect((await q.page()).counts).toEqual({ completed: 2 });
   expect(await q.submit(a)).toMatchObject({ state: 'completed', attempts: 1, released: true });
   expect(q.store.release).toHaveBeenCalledTimes(2);
@@ -165,6 +172,8 @@ it('restores interrupted work only with consent and never revives a cancelled jo
   await q.reopen();
   await tick();
   expect(await q.page()).toMatchObject({ paused: true, counts: { queued: 1, paused: 1 } });
+  expect(await q.control(a.jobId)).toMatchObject({ data: { status: 'queued', phase: 'paused', reason: 'INTERRUPTED' } });
+  expect(await q.control(b.jobId)).toMatchObject({ data: { status: 'paused', queueActions: ['resume'] } });
   expect(await q.action({ kind: 'status', jobId: a.jobId }))
     .toMatchObject({ state: 'queued', hasStarted: true, reason: 'INTERRUPTED', attempts: 0 });
   expect(await q.action({ kind: 'status', jobId: b.jobId }))
@@ -181,6 +190,7 @@ it('restores interrupted work only with consent and never revives a cancelled jo
   await q.reopen();
   await tick();
   expect((await q.page()).counts).toEqual({ cancelled: 1, paused: 1 });
+  expect(await q.control(a.jobId)).toMatchObject({ data: { status: 'cancelled', queueActions: [] } });
   expect(q.store.release).toHaveBeenCalledTimes(1);
 });
 
@@ -195,6 +205,7 @@ it('keeps a changed target for review, bounds temporary failures and delivers th
   q.finish();
   await tick(5000);
   expect((await q.page()).counts).toEqual({ attention: 1, failed: 1, completed: 1 });
+  expect(await q.control(a.jobId)).toMatchObject({ data: { status: 'attention', reason: 'OUTPUT_TARGET_CHANGED', queueActions: ['retry'] } });
   expect(await q.action({ kind: 'status', jobId: b.jobId })).toMatchObject({ attempts: 3, reason: 'EBUSY' });
   expect(await q.action({ kind: 'status', jobId: a.jobId })).toMatchObject({ reason: 'OUTPUT_TARGET_CHANGED', attempts: 1 });
   q.errors.clear();

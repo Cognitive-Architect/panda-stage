@@ -624,6 +624,9 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 ## 本机交付队列
 
+- `export.enqueue` 入队后自动执行，无需 `export.start`。用 `job.status {jobId}` 或 `watch` 查询单次导出、队列和画格观察，不传 `session`。可带 `receiptMode`。回执中的 `jobType` 分别为 `export`、`queue`、`observation`。跨类型重号时，查询和取消都要补传 `jobType`。
+- 队列回执保留 `state`，同时返回同值的 `status`、当前 `phase`、已知的帧进度、`nextActions` 和可用于 `export.queue` 的 `queueActions`。全队暂停时排队项仍为 `queued`，`queuePaused: true` 且阶段为 `paused`，恢复全队时省略动作中的 `jobId`。遇到 `attention` 会返回原因并结束本次观察。
+- 取消队列任务用 `job.cancel {jobId, jobType: "queue", sessionId}`，从本次 `session.info` 取 `sessionId`。普通单次导出和画格观察仍可用 `job.cancel {jobId}`。提交中取消未被接受时，根据原编号继续查询实际结果。
 - 用 `export.enqueue` 提交当前工程。沿用 `export.prepare` 的 `session`、`expectedRevision`、`jobId`、绝对 `outputPath`、`target` 和可选 `cameraMode`，可加 `startPaused:true`。相同请求和任务编号可以重发。若回执丢失，先查该编号。`preparing` 表示正在复制，等到 `queued`、`paused` 或 `running` 才具备脱离原工程的条件。
 - 用 `export.deliver` 一次捕获当前工程。传 `session`、`expectedRevision` 和非空 `items`，每项填写单份任务的 `jobId`、`outputPath`、`target` 及可选参数。按输入顺序返回 `deliveries`，分别检查 `ok` 和后续任务状态，保留已接受的任务。重新提交时沿用原编号；同一编号更改规格会收到 `JOB_ID_CONFLICT`。同批次可共享已读取的素材，磁盘副本由各任务独立释放。
 - 可以给每份任务加 `edition`，例如 `{"hideSubtitles":true,"mutedRoles":["dialogue"]}`。支持 `subtitleAnchorY`（0 到 1）、`hideLayers`（每项含 `shotId` 与 `layerId`）和静音 `dialogue`、`bgm` 或 `sfx`。只改交付副本。输出 `target.output.fit` 为 `crop` 时，可用 `cropPosition` 从 0 到 1 调整取景，0 取左边或上边，默认 0.5 居中。

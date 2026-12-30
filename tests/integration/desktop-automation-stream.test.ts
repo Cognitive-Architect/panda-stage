@@ -1180,6 +1180,34 @@ it('delivers the authorized observation as soon as its files settle, even across
   }
 });
 
+it('watches a paused queue job through rendering and publication without starting a second export', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-queue-watch-'));
+  const jobId = randomUUID();
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const lookup = vi.fn().mockResolvedValueOnce({ jobId, state: 'paused' })
+    .mockResolvedValueOnce({ jobId, state: 'queued' })
+    .mockResolvedValueOnce({ jobId, state: 'running', phase: 'rendering', completedFrames: 3, totalFrames: 5 })
+    .mockResolvedValue({ jobId, state: 'completed', outputPath: 'finished.mp4' });
+  const worker = { lookup, command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3', getWindow: () => null,
+    exportQueue: { worker, snapshot: () => null } });
+  const client = startClient(path.join(dir, (await readdir(dir))[0]!));
+  try {
+    const { id } = await client.send({ name: 'watch', status: { name: 'job.status', jobId }, intervalMs: 250, timeoutMs: 5000 });
+    for (const phase of ['paused', 'queued', 'rendering']) {
+      expect(await client.event()).toMatchObject({ id, state: 'progress', result: { data: { jobType: 'queue', phase } } });
+    }
+    expect(await client.event()).toMatchObject({ id, state: 'settled', result: { data: { status: 'completed', outputPath: 'finished.mp4' } } });
+    expect(worker.command).not.toHaveBeenCalled();
+    expect(worker.submit).not.toHaveBeenCalled();
+  } finally {
+    client.stop();
+    close();
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
 it('sends correlated changes from formal receipt reads without blocking foreground commands or replaying any write', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-watch-'));
   const jobId = randomUUID(), failedId = randomUUID(), ongoingId = randomUUID(), projectId = randomUUID();
@@ -1194,7 +1222,7 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
   };
   const wire = await openWire(dir, () => { throw new Error('The watcher must only query Main.'); }, {
     request: formalRequest, inspect, cache: async () => { throw new Error('Unexpected cache request'); },
-    has: () => false, whenCopySettled: () => undefined,
+    has: id => id === jobId || id === failedId || id === ongoingId, whenCopySettled: () => undefined,
     whenPrepared: () => undefined, whenExportSettled: async () => {},
   });
   const client = startClient(wire.file);

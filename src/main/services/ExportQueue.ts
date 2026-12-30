@@ -735,6 +735,13 @@ export class ExportQueue {
     return result;
   }
 
+  /** A restored queue may own the same id as a live editor job. Look up without mutating either. */
+  async lookup(jobId: string) {
+    await this.pending;
+    const item = find(this.index, jobId);
+    return item && { ...this.receipt(item), queuePaused: this.index.paused, storageError: this.storageError };
+  }
+
   async command(action: QueueAction) {
     await this.pending;
     const view = () => {

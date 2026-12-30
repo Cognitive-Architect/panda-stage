@@ -205,11 +205,13 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       // A verified restart envelope is actionable, but no work is running.
       // Preserve the eligible/conditional units and release the watch without dispatching them.
       if ((command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) ||
-          (command.name === 'library.inspect.queue' && ['stopped', 'budget-paused'].includes(status))) {
+          (command.name === 'library.inspect.queue' && ['stopped', 'budget-paused'].includes(status)) ||
+          (result.data?.jobType === 'queue' && status === 'attention')) {
         return await notify('interrupted', result);
       }
       if (settledReceiptStatuses.has(status)) return await notify('settled', result, timing);
       if (!activeReceiptStatuses.has(status) &&
+          !(result.data?.jobType === 'queue' && ['preparing', 'queued', 'paused'].includes(status)) &&
           !(command.name === 'library.inspect.queue' && ['queued', 'draining', 'foreground-paused'].includes(status)))
         return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
         message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });

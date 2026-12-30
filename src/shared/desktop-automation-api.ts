@@ -2121,6 +2121,7 @@ const DesktopSaveAsCommandSchema = z.strictObject({ name: z.literal('project.sav
   parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional(),
   // Absent preserves the ordinary/legacy full copy. An explicit empty set excludes all local notes.
   handoffNoteIds: z.array(z.uuid()).max(4096).refine(ids => new Set(ids).size === ids.length).optional() });
+const JobIdentity = { jobId: z.uuid(), jobType: z.enum(['export', 'queue', 'observation']).optional() };
 export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('export.prepare'), ...ExportRequestShape, target: ExportTargetSchema,
     estimateReuse: z.boolean().optional(), checkProduction: z.boolean().optional() }),
@@ -2129,8 +2130,8 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   DesktopSaveAsCommandSchema,
   z.strictObject({ name: z.literal('export.start'), ...Scene, jobId: z.uuid(), retry: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('export.mode'), ...Scene, jobId: z.uuid(), mode: IdleModeSchema }),
-  z.strictObject({ name: z.literal('job.status'), jobId: z.uuid(), receiptMode: ReceiptModeSchema.optional() }),
-  z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
+  z.strictObject({ name: z.literal('job.status'), ...JobIdentity, receiptMode: ReceiptModeSchema.optional() }),
+  z.strictObject({ name: z.literal('job.cancel'), ...JobIdentity, sessionId: z.uuid().optional() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
 /** Read only a bounded portion of an original immutable job result. */
