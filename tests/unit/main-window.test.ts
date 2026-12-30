@@ -4,12 +4,13 @@ import { launchEditor, prepareEditor } from '../../src/main/windows/start-editor
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
 const order = vi.hoisted(() => [] as string[]);
+const hasSwitch = vi.hoisted(() => vi.fn(() => false));
 const events = vi.hoisted(() => new Map<string, () => void>());
 const handshake = vi.hoisted(() => ({ on: vi.fn(), removeListener: vi.fn() }));
 const navigate = vi.hoisted(() => vi.fn(async () => { order.push('navigate'); }));
 let sender: object;
 vi.mock('electron', () => ({
-  app: { whenReady: async () => {}, exit: vi.fn() },
+  app: { whenReady: async () => {}, exit: vi.fn(), commandLine: { hasSwitch } },
   Menu: { setApplicationMenu: vi.fn() },
   protocol: { registerSchemesAsPrivileged: vi.fn() },
   ipcMain: handshake,
@@ -71,6 +72,19 @@ it('only accepts the module notification once from the new main frame without ar
   expect(handshake.removeListener).toHaveBeenCalledWith(channel, call);
   await start(vi.fn());
   expect(received).toHaveBeenCalledOnce();
+});
+
+it('starts episode production without creating an editor window', async () => {
+  hasSwitch.mockReturnValueOnce(true);
+  const calls = navigate.mock.calls.length;
+  const adopt = vi.fn();
+  const initialize = vi.fn(() => ({ useStartingEditor: adopt }));
+  launchEditor(() => initialize);
+  await Promise.resolve();
+  expect(hasSwitch).toHaveBeenCalledWith('episode-worker');
+  expect(initialize).toHaveBeenCalledOnce();
+  expect(adopt).not.toHaveBeenCalled();
+  expect(navigate).toHaveBeenCalledTimes(calls);
 });
 
 it('parses the main bundle during navigation but only initializes services after the renderer signal', async () => {
