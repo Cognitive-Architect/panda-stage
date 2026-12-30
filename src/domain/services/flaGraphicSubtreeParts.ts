@@ -3,6 +3,7 @@ import {
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
 import {
+  evaluateFlaGraphicNodeCompositePlan,
   evaluateFlaGraphicVisual,
   type EvaluatedFlaGraphicNode,
 } from '../evaluate-fla-graphic';
@@ -699,24 +700,26 @@ function friendlyNodeIdentityTail(value: string | undefined): string | null {
 function readableSubtreePartLabel(
   node: EvaluatedFlaGraphicNode,
   partNumber: number,
+  layerName: string | undefined,
 ): string {
+  const fallback = layerName || `零件 ${partNumber}`;
   const explicit = node.displayName?.trim();
   if (explicit && !GENERATED_NODE_IDENTITY_PATTERN.test(explicit)) {
     return explicit;
   }
   switch (node.source.type) {
     case 'symbol':
-      return friendlyNodeIdentityTail(node.source.symbolRef) ?? `零件 ${partNumber}`;
+      return friendlyNodeIdentityTail(node.source.symbolRef) ?? fallback;
     case 'group':
-      return friendlyNodeIdentityTail(node.source.groupId) ?? `零件 ${partNumber}`;
+      return friendlyNodeIdentityTail(node.source.groupId) ?? fallback;
     case 'bitmap': {
       const bitmapName = friendlyNodeIdentityTail(
         node.source.sourceBasename ?? node.source.bitmapRef,
       )?.replace(/\.[^.]+$/u, '');
-      return bitmapName || `零件 ${partNumber}`;
+      return bitmapName || fallback;
     }
     case 'opaque':
-      return `零件 ${partNumber}`;
+      return fallback;
   }
 }
 
@@ -746,8 +749,11 @@ function readableSkippedLabel(
   }
 }
 
-function isContainerNode(node: EvaluatedFlaGraphicNode): boolean {
-  return node.source.type === 'group' || node.source.type === 'symbol';
+function canSplitContainer(node: EvaluatedFlaGraphicNode): boolean {
+  // Applying a group mask, tint or opacity to each isolated child can change
+  // the pixels where the children overlap. Keep that group intact.
+  return (node.source.type === 'group' || node.source.type === 'symbol') &&
+    node.children.length > 0 && !evaluateFlaGraphicNodeCompositePlan(node).needsComposite;
 }
 
 /**
@@ -789,19 +795,18 @@ export function collectFlaGraphicSubtreeSelections(
     };
   }
 
-  let roots: EvaluatedFlaGraphicNode[] = evaluated.layers.flatMap((layer) =>
-    sortedChildrenByDrawOrder(layer.nodes),
-  );
-  // Unwrap a single whole-artwork container (up to 2 wrapper layers) when it is
-  // the only top-level item, so a single wrapping Group/Symbol yields its parts.
-  for (let unwrapDepth = 0; unwrapDepth < 2; unwrapDepth += 1) {
-    if (
-      roots.length !== 1 ||
-      !isContainerNode(roots[0]!) ||
-      roots[0]!.children.length === 0
-    ) {
-      break;
+  // Anonymous DOMGroups carry generated IDs. Keep the artist's layer name as
+  // a label only. Source paths and drawing order disambiguate repeated names.
+  const layerNames = new Map<string, string>();
+  let roots = evaluated.layers.flatMap((layer) => {
+    const name = layer.name.trim();
+    if (name && !/^(?:(?:layer|图层)[ _-]*\d*|main|parts)$/iu.test(name)) {
+      for (const node of layer.nodes) layerNames.set(node.path[0]!, name);
     }
+    return sortedChildrenByDrawOrder(layer.nodes);
+  });
+  // Follow neutral wrappers to the first actual set of editable siblings.
+  while (roots.length === 1 && canSplitContainer(roots[0]!)) {
     roots = sortedChildrenByDrawOrder(roots[0]!.children);
   }
 
@@ -834,7 +839,7 @@ export function collectFlaGraphicSubtreeSelections(
   ): boolean => {
     const candidateSelection: FlaGraphicSubtreeSelectionInput = {
       nodePath: [...node.path],
-      label: readableSubtreePartLabel(node, selections.length + 1),
+      label: readableSubtreePartLabel(node, selections.length + 1, layerNames.get(node.path[0]!)),
       ...(node.regionRef ? { regionRef: node.regionRef } : {}),
       ...(regionVector ? { regionVector } : {}),
     };
@@ -843,6 +848,9 @@ export function collectFlaGraphicSubtreeSelections(
     );
     if (overlapsExisting) return false;
     selections.push(candidateSelection);
+    if (node.children.length > 0 && !canSplitContainer(node)) {
+      warnings.add('带有遮罩或合成效果的部件保留整组编辑。');
+    }
     if (assessment.warning) warnings.add(assessment.warning);
     return true;
   };
@@ -863,8 +871,7 @@ export function collectFlaGraphicSubtreeSelections(
       }
       if (
         allowContainerRescue &&
-        isContainerNode(node) &&
-        node.children.length > 0
+        canSplitContainer(node)
       ) {
         const rescued = inspectNodes(
           sortedChildrenByDrawOrder(node.children),

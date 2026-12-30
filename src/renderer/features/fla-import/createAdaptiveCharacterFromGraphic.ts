@@ -348,9 +348,8 @@ export async function createAdaptiveCharacterFromFlaGraphic(
     assets: liveSnapshot.project.assets,
   });
   if (collection.selections.length < 2) {
-    const detail = collection.skipped[0]?.reason
-      ? `（${collection.skipped[0].reason}）`
-      : '';
+    const reason = collection.skipped[0]?.reason ?? collection.warnings[0];
+    const detail = reason ? `（${reason}）` : '';
     return {
       ok: false,
       kind: 'no-multipart-candidates',

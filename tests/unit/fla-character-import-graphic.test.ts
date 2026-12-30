@@ -351,6 +351,37 @@ describe('collectFlaGraphicSubtreeSelections (#1203 V1-A)', () => {
     expect(created.parts).toHaveLength(28);
   });
 
+  it('keeps authored layer names and back-to-front order for anonymous groups, including repeated hair', () => {
+    const { project, definition } = makeRichGraphicProject([]);
+    const layers = ['头发', '下手', '身体', '上手', '脸', '头发', '帽子'].map((name, i) => ({
+      name,
+      nodes: [makeSubtreeGroupNode(`g${i}`, `fla-group-${i}`, 0, 10 * i, 0)],
+    }));
+    const actor = FlaGraphicDefinitionSchema.parse({
+      ...definition, structure: { version: 1, frames: [{ ordinal: 0, layers }] },
+    });
+    const { selections } = collectFlaGraphicSubtreeSelections({ definition: actor, frameOrdinal: 0, assets: project.assets });
+    const { parts } = buildAdaptivePartsFromFlaGraphicSubtrees({ project, definition: actor, frameOrdinal: 0, selections });
+    expect(parts.map(part => part.displayName)).toEqual(['头发', '下手', '身体', '上手', '脸', '头发 (2)', '帽子']);
+    expect(parts.map(part => part.drawOrder)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(selections.map(item => item.nodePath)).toEqual(layers.map(layer => [layer.nodes[0]!.id]));
+  });
+
+  it('unwraps deep neutral wrappers but keeps an overlapping translucent group composited once', () => {
+    const children = [makeSubtreeGroupNode('back', '后发', 0, 0, 0), makeSubtreeGroupNode('front', '前发', 1, 20, 0)];
+    function wrapped(id: string, nodes: FlaGraphicStructureNode[], opacity = 1): FlaGraphicStructureNode {
+      return { id, type: 'group', groupId: id, localTransform: matrix(), drawOrder: 0, children: nodes, opacity };
+    }
+    const { definition } = makeRichGraphicProject([wrapped('outer', [wrapped('hair', children, 0.5)])]);
+    const { selections, warnings } = collectFlaGraphicSubtreeSelections({ definition, frameOrdinal: 0 });
+    expect(selections.map(item => item.nodePath)).toEqual([['outer', 'hair']]);
+    expect(warnings.join('')).toContain('整组');
+
+    const neutral = makeRichGraphicProject([wrapped('a', [wrapped('b', [wrapped('c', children)])])]);
+    const separate = collectFlaGraphicSubtreeSelections({ definition: neutral.definition, frameOrdinal: 0 });
+    expect(separate.selections.map(item => item.label)).toEqual(['后发', '前发']);
+  });
+
   it('does not auto-split a single Shape into multiple parts', () => {
     const singleShape: FlaGraphicStructureNode = {
       id: 'only-shape',
