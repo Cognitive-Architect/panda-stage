@@ -1,6 +1,6 @@
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { isIndependentMouthPart } from '../character-bone-pose';
-import { measureFlaGraphicSubtreeBounds, selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
+import { isStrictPrefixPath, measureFlaGraphicSubtreeBounds, sameNodePath, selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
 import { transformCommands, type FlaEditableShapeRegion } from '../fla-shape-vector';
 import { isFlaGraphicDefinition, resolveCharacterPartVisualSource, type Project } from '../models';
 import { updateFlaGraphicStructureAuthoredTransform } from '../models/flaGraphicInstanceOverrides';
@@ -58,12 +58,17 @@ function candidates(project: Project, characterId: string, partId: string) {
   ]);
   const face = actor.parts.find(row => row.partId === actor.faceBinding?.targetPartId)?.visualSource;
   function inspect(source: Leaf, label: string, detachable: boolean, standalone = false) {
-    if (face?.kind === 'fla-graphic' && face.animationId === source.animationId && face.nodePath &&
-        face.nodePath.length === source.nodePath.length && face.nodePath.every((id, i) => source.nodePath[i] === id)) return;
     const key = JSON.stringify([characterId, partId, rest?.id, source.animationId, source.frameOrdinal, source.nodePath]);
     if (seen.has(key)) return;
     try {
       if (describeNativeGraphicNodeSource(project, source).leafCount !== 1) return;
+      if (face?.kind === 'fla-graphic' && face.animationId === source.animationId && face.nodePath) {
+        // A group wrapping a single drawing and that drawing are the same artwork.
+        // Keep separate mouth leaves selectable inside a multi-part face.
+        if (sameNodePath(face.nodePath, source.nodePath) || isStrictPrefixPath(source.nodePath, face.nodePath)) return;
+        if (isStrictPrefixPath(face.nodePath, source.nodePath) &&
+            describeNativeGraphicNodeSource(project, { ...source, nodePath: face.nodePath }).leafCount === 1) return;
+      }
       const frame = resolveCharacterFaceSourceOrNull(project, {
         kind: 'fla-graphic', animationId: source.animationId, firstFrame: source.frameOrdinal,
       })?.flaGraphic;

@@ -6,7 +6,7 @@ import {
 import { measureFlaGraphicSubtreeBounds } from '../../src/domain/fla-graphic-subtree';
 import { resolveCharacterFaceSource } from '../../src/domain/selectors/characterFaceSource';
 import { adoptLocalMouthPose, localMouthPoseChoices } from '../../src/domain/services/LocalMouthPoseService';
-import { addNativeGraphicNode, createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { addNativeGraphicNode, createBlankNativeGraphicDefinition, groupNativeGraphicNodes, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { buildProject, IDS } from './domain/testProject';
@@ -41,8 +41,22 @@ function fixture() {
     driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open: rest, closed: rest, round: rest, wide: rest },
   });
   const placed = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, characterId, { x: 960, y: 540 });
-  return { ...placed, partId, faceId, characterId, rest, face, leaf };
+  return { ...placed, partId, faceId, characterId, rest, face, base, leaf };
 }
+
+it.each([false, true])('rejects an alias of the entire face but keeps a separate mouth inside the group (separate=%s)', separate => {
+  const { project, characterId, partId, faceId, face, base, leaf } = fixture();
+  const { animationId } = face;
+  const grouped = groupNativeGraphicNodes(project, { animationId, frameOrdinal: 0,
+    nodePaths: separate ? [base.nodePath, leaf.nodePath] : [base.nodePath] });
+  const child = [...grouped.groupPath, ...(separate ? leaf : base).nodePath];
+  const scoped = ProjectSchema.parse({ ...grouped.project, characters: grouped.project.characters.map(actor =>
+    actor.id === characterId && actor.mode === 'adaptive-parts' ? { ...actor, parts: actor.parts.map(part => ({
+      ...part, visualSource: { kind: 'fla-graphic', animationId, poseFrameOrdinal: 0,
+        nodePath: part.partId === faceId ? grouped.groupPath : child },
+    })) } : actor) });
+  expect(localMouthPoseChoices(scoped, characterId, partId).some(row => row.kind === 'part')).toBe(separate);
+});
 
 it('opens the editable contour inside the mouth canvas without shrinking the corners, then reopens and plays it', async () => {
   const { project, characterId, partId, faceId, rest, layer } = fixture();
