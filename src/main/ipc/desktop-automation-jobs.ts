@@ -5,16 +5,21 @@ type JobControl = Extract<DesktopExportCommand, { name: 'job.status' | 'job.canc
 type QueueJob = NonNullable<Awaited<ReturnType<ExportQueue['lookup']>>>;
 
 export function liveJobReceipt(jobType: 'export' | 'observation', result: DesktopAutomationResult,
-  owner?: { operationId: string; generation?: string }): DesktopAutomationResult {
+  owner?: { operationId: string; generation?: string }, concise = false): DesktopAutomationResult {
   if (!result.ok) return result;
-  const { data } = result;
+  const data = concise ? Object.fromEntries(Object.entries(result.data).filter(([key]) => [
+    'jobId', 'projectId', 'instanceId', 'revision', 'nativeJobId', 'status', 'phase', 'cancelling', 'completedFrames',
+    'totalFrames', 'durationMs', 'checkpointFailed', 'snapshotAvailable', 'expiresAt', 'startRequested', 'recovery',
+    'diagnosticRef', 'resultRef', 'packageRef',
+  ].includes(key))) : result.data;
+  if (concise && (result.data.outputPath || result.data.packagePath)) data.pathWithheld = true;
   const phase = data.phase ?? (data.queued ? 'queued' : data.status);
   if (owner) return { ok: true, data: { ...data, jobType, phase, operationId: owner.operationId,
     ...(owner.generation && { generation: owner.generation }),
     nextActions: ['production.status'], recovery: 'Check production.status for the original operation. Production controls this export.' } };
   const nextActions = phase === 'prepared' || (phase === 'preparing' && data.startRequested === false && !data.cancelling)
     ? ['export.start', 'job.cancel']
-    : data.status === 'failed' && data.snapshotAvailable && data.error !== 'PROJECT_SNAPSHOT_CHANGED' ? ['export.start']
+    : data.status === 'failed' && data.snapshotAvailable && result.data.error !== 'PROJECT_SNAPSHOT_CHANGED' ? ['export.start']
     : data.status === 'running' && !data.cancelling && phase !== 'copying' && phase !== 'committing'
       ? ['job.status', 'job.cancel'] : ['job.status'];
   return { ok: true, data: { ...data, jobType, phase, nextActions } };

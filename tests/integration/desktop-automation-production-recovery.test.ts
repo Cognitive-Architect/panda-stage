@@ -1018,11 +1018,16 @@ it.each(['recovery', 'result-chunks', 'single-job'] as const)('reopens the exact
       await wire.run('export.start', { jobId, session: wire.session() });
       // Drop the client before reading the final receipt. Completion is durable without polling.
       await jobs.whenExportSettled(jobId);
+      for (const receiptMode of ['brief', 'diagnostic']) {
+        const { data } = await wire.run('job.status', { jobId, receiptMode });
+        expect(data).toMatchObject({ pathWithheld: true, status: 'completed', completedFrames: 12 });
+        expect(data).not.toHaveProperty('outputPath');
+      }
       // Fill the existing 32-entry cache with blocked preflights. The published result must
       // remain available without launching, or even admitting, another copy of that movie.
       for (let i = 0; i < 32; i++) {
         const other = randomUUID();
-        jobs.request({ name: 'export.prepare', ...command, jobId: other,
+        jobs.request({ name: 'export.prepare', ...command, session: { ...command.session, instanceId: command.session.instanceId! }, jobId: other,
           target: { format: 'mp4', scope: { kind: 'project' } } }, doc.projectRoot);
         await jobs.whenPrepared(other);
       }
@@ -1034,6 +1039,8 @@ it.each(['recovery', 'result-chunks', 'single-job'] as const)('reopens the exact
       expect(await wire.run('job.cancel', { jobId: cancelled })).toMatchObject({ data: { status: 'cancelled' } });
       wire.close();
       wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });
+      await expect(wire.run('project.save-as', { session: wire.session(), jobId, expectedRevision: 0,
+        parentDirectory: dir, projectName: 'different' })).rejects.toThrow(/jobId/);
       expect(await wire.run('job.status', { jobId })).toMatchObject({ data: { jobId, recovered: true, status: 'completed',
         nativeJobId: expect.any(String), outputPath: expect.any(String), completedFrames: 12 } });
       expect((await wire.run('job.status', { jobId, receiptMode: 'brief' })).data).not.toHaveProperty('outputPath');

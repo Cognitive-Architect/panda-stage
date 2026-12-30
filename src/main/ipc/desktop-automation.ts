@@ -2433,10 +2433,13 @@ export async function startDesktopAutomation(options: {
               resolve(scope.ok && scope.root === root && scope.dirty === dirty)));
           }) : jobs.inspect(command)));
         } else if (single) {
-          const result = single.inspect(command);
-          if (single.requestTracked && result.ok && ['completed', 'failed', 'cancelled'].includes(String(result.data.status)) && !result.data.cancelling)
+          let result = single.inspect(command);
+          if (single.requestTracked && result.ok && ['completed', 'failed', 'cancelled'].includes(String(result.data.status)) && !result.data.cancelling) {
             await single.whenExportSettled(jobId);
-          reply(liveJobReceipt('export', result, exportOwner(jobId)));
+            const settled = single.inspect({ name: 'job.status', jobId });
+            if (settled.ok && settled.data.checkpointFailed) result = { ok: true, data: { ...result.data, checkpointFailed: true } };
+          }
+          reply(liveJobReceipt('export', result, exportOwner(jobId), concise));
         } else if (prior) reply(prior.ok && command.name === 'job.cancel' ? { ok: true, data: { ...prior.data, accepted: false } } : prior);
         else reply(failure('NOT_FOUND', 'No matching desktop job. Check the original jobId, jobType and desktop session.'));
         return;
@@ -3630,7 +3633,9 @@ export async function startDesktopAutomation(options: {
         }
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
-          root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
+          async root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
+            : command.name === 'project.save-as' && !jobs.has(command.jobId) && await exportRecovery.lookup(command.jobId)
+              ? failure('INVALID_REQUEST', 'Cannot reuse this export jobId for a saved copy. Choose a new jobId.')
             : command.name === 'export.start' && exportOwner(command.jobId)
               ? failure('INVALID_REQUEST', 'Production owns this export. Use production.status to check its progress.')
             : jobs.requestTracked && (command.name === 'export.prepare' || command.name === 'observe.clip')
