@@ -1057,6 +1057,26 @@ describe('Phase B: AdaptiveParts Timeline Expressions, MouthCue & Simple Mouth (
 
     // At 50ms: SimpleMouth is inside open phase (50 % 320 < 160ms), no MouthCue -> shows MouthOpenPng!
     expect(facePartAt(50).assetId).toBe(MOUTH_OPEN_ASSET);
+    // Dialogue must not borrow an opening registered to another mouth slot.
+    const rest = crypto.randomUUID(), open = crypto.randomUUID();
+    const first = crypto.randomUUID(), second = crypto.randomUUID(), sideAsset = crypto.randomUUID();
+    const mixed = ProjectSchema.parse({
+      ...project, assets: [...project.assets, imageAsset(sideAsset, '侧面嘴', 100, 100)],
+      characters: project.characters.map(actor => actor.id === setup.characterId && actor.mode === 'adaptive-parts'
+        ? { ...actor, faceBinding: { ...actor.faceBinding, keepBase: true },
+          parts: [...actor.parts, makeWholePart(first, '正面嘴', MOUTH_OPEN_ASSET, 100, 100, 2, 0, 0),
+            makeWholePart(second, '侧面嘴', sideAsset, 100, 100, 3, 0, 0)],
+          mouthPoseSet: {
+            poses: [{ id: rest, name: '正面', target: { kind: 'mouth', partId: first }, source: { kind: 'image', assetId: PART_FACE_ASSET } },
+              { id: open, name: '侧面', target: { kind: 'mouth', partId: second }, source: { kind: 'image', assetId: sideAsset } }],
+            driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open, wide: rest, closed: rest, round: rest },
+          } } : actor),
+    });
+    const speaking = evaluateExportShotAtTime(mixed, mixed.shots[0]!, 50).layers.find(l => l.id === setup.layerId)!;
+    expect(speaking.mouthPose?.id).toBe(rest);
+    const visible = resolveLayerVisualParts(mixed, mixed.shots[0]!, speaking, 50).parts.filter(p => p.visible !== false);
+    expect(visible.some(p => p.assetId === sideAsset)).toBe(false);
+    expect(visible.some(p => p.partId === setup.layerId + ':' + first)).toBe(true);
     // At 200ms: SimpleMouth is closed phase (200 % 320 >= 160ms), no defaultExpression -> original part PNG!
     expect(facePartAt(200).assetId).toBe(PART_FACE_ASSET);
     // At 340ms: SimpleMouth open phase (340 % 320 = 20 < 160ms) STILL overrides ExpressionEvent when cue=none!

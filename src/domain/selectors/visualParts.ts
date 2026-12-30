@@ -925,13 +925,21 @@ function projectAdaptivePartsFaceVisual(input: {
     project,
     character,
     visualDefinition,
-    parts: inputParts,
+    parts: assembledParts,
     evaluated,
     sourceExpressionId,
     validImageAssetIds,
     isImageUnavailable,
   } = input;
   const faceBinding = character.faceBinding;
+  // Mouth slots are mutually exclusive even on an unpainted face or when
+  // its expression cannot be loaded. Leave all other source parts intact.
+  const inputParts = input.preservePartId && character.mouthPoseSet
+    ? assembledParts.map(part => {
+        const id = adaptivePartIdOfSource(part.source);
+        return id && id !== input.preservePartId && isIndependentMouthPart(character, id)
+          ? { ...part, visible: false } : part;
+      }) : assembledParts;
   const pose = input.expressionOnly ? undefined : evaluated.mouthPose;
   const independentTarget = pose?.target.kind === 'mouth' ? pose.target.partId : undefined;
   const compatibleMouthAssetIds = new Set<string>();
