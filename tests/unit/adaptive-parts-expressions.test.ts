@@ -439,6 +439,13 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     expect(bottom(fitted)).toBeLessThanOrEqual(base.ty + 60 + 1e-6);
     expect(bottom(free)).toBeGreaterThan(base.ty + 60);
     expect(free.tx + 120 * free.a + 90 * free.c).toBeCloseTo(base.tx + 45 + 2 + 30);
+    const regrouped = service.setAdaptivePartsFaceBinding(nudged, characterId, {
+      targetPartId: PART_FACE, replacePartIds: [PART_EYE_EXTRA],
+    });
+    expect(service.getAdaptivePartsDefinition(regrouped, characterId).faceBinding?.expressionPlacements)
+      .toEqual({ [smile!.id]: { offsetX: 5, offsetY: -4, allowOverflow: false } });
+    const rebound = service.setAdaptivePartsFaceBinding(regrouped, characterId, { targetPartId: PART_HEAD });
+    expect(service.getAdaptivePartsDefinition(rebound, characterId).faceBinding?.expressionPlacements).toBeUndefined();
     const removed = service.removeExpression(nudged, characterId, smile!.id);
     expect((removed.characters.at(-1)! as AdaptivePartsCharacter).faceBinding?.expressionPlacements).toBeUndefined();
   });

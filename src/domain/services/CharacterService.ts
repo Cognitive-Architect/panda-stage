@@ -1032,8 +1032,9 @@ export class CharacterService {
     );
     // A new measurement must never rebase an already calibrated face.
     const current = character.faceBinding;
-    const sameParts = current?.targetPartId === input.targetPartId &&
-      current.replacePartIds.length === replacePartIds.length && current.replacePartIds.every(id => replacePartIds.includes(id));
+    const sameTarget = current?.targetPartId === input.targetPartId;
+    const sameParts = sameTarget && current.replacePartIds.length === replacePartIds.length &&
+      current.replacePartIds.every(id => replacePartIds.includes(id));
     const anchorRect = sameParts ? current.anchorRect : computeAdaptiveFaceAnchorRect({
       visibleBoundsByAssetId: input.visibleBoundsByAssetId,
       sourceRootTransform: character.sourceRootTransform,
@@ -1058,11 +1059,11 @@ export class CharacterService {
       ...(sameParts ? current.placement : {}),
       ...(input.placement ?? {}),
     });
-    const keepBase = input.keepBase ?? (current?.targetPartId === input.targetPartId && current.keepBase);
+    const keepBase = input.keepBase ?? (sameTarget && current.keepBase);
     const faceBinding = AdaptivePartsFaceBindingSchema.parse({
       targetPartId: input.targetPartId,
       ...(keepBase ? { keepBase: true } : {}),
-      ...(sameParts && current.expressionPlacements ? { expressionPlacements: current.expressionPlacements } : {}),
+      ...(sameTarget && current.expressionPlacements ? { expressionPlacements: current.expressionPlacements } : {}),
       replacePartIds,
       anchorRect,
       placement,
