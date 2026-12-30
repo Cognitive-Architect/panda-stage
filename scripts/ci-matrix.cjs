@@ -572,7 +572,7 @@ function failedTestDiagnostic(report) {
 }
 
 function rendererTypeHeapEnv(env, memoryBytes) {
-  // Only the dedicated hosted renderer check uses this budget. Preserve a
+  // Only the renderer check needs the larger budget. Preserve a
   // caller's explicit heap setting and reuse the existing Windows key casing.
   const keys = Object.keys(env).filter(key => key.toUpperCase() === 'NODE_OPTIONS');
   if (keys.length > 1) return {};

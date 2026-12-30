@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
+import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 
 // Exercise the production CLI with a recorded package-manager boundary. No
@@ -14,7 +15,9 @@ function fixture() {
     writeFileSync(join(dir, name), content);
   };
   mkdirSync(join(dir, 'scripts'));
-  copyFileSync('scripts/ci-local.cjs', join(dir, 'scripts/ci-local.cjs'));
+  for (const script of ['ci-local.cjs', 'ci-matrix.cjs', 'ci-timing.cjs']) {
+    copyFileSync(join('scripts', script), join(dir, 'scripts', script));
+  }
   const scripts = { 'verify:a': 'pnpm build && electron scripts/verify-a.cjs', 'verify:b': 'pnpm build && electron scripts/verify-b.cjs',
     'verify:alternate': 'pnpm build && electron scripts/verify-a.cjs alternate' };
   write('package.json', JSON.stringify({ scripts }));
@@ -27,6 +30,7 @@ function fixture() {
   write('fake-pnpm.cjs', `
 const fs = require('node:fs'), path = require('node:path');
 const a = process.argv.slice(2);
+if (process.env.PROBE_HEAP) fs.appendFileSync('heap.log', (process.env.NODE_OPTIONS || '')+'\\n');
 fs.appendFileSync('commands.log', JSON.stringify(a)+'\\n');
 if (process.env.ASSERT_VERIFIER_SLOT === '1') {
   const slot=JSON.parse(fs.readFileSync('.cache/flash-ci/verifier-output.lock','utf8'));
@@ -96,6 +100,25 @@ if (process.env.FAIL_TEST_CHECK === '1') process.exitCode=1;
 }
 
 describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', () => {
+  it('checks both build targets using the native caches and scopes heap changes to the renderer', () => {
+    const f = fixture();
+    try {
+      const original = '--enable-source-maps';
+      const cold = f.run(['typecheck'], { PROBE_HEAP: '1', NODE_OPTIONS: original });
+      expect(cold).toHaveLength(2);
+      expect(cold[0]!.slice(0, 4)).toEqual(['exec', 'tsc', '--noEmit', '--incremental']);
+      expect(cold[1]!.slice(0, 6)).toEqual(['exec', 'tsc', '-p', 'tsconfig.electron.json', '--noEmit', '--incremental']);
+      const explicit = '--max-old-space-size=4608';
+      expect(f.run(['typecheck'], { PROBE_HEAP: '1', NODE_OPTIONS: explicit })).toEqual(cold);
+      const { rendererTypeHeapEnv } = createRequire(import.meta.url)('../../scripts/ci-matrix.cjs');
+      const budget = rendererTypeHeapEnv({ NODE_OPTIONS: original }, totalmem());
+      expect(readFileSync(join(f.dir, 'heap.log'), 'utf8').trim().split('\n'))
+        .toEqual([budget.NODE_OPTIONS ?? original, original, explicit, explicit]);
+      f.run(['typecheck'], { FAIL_TEST_CHECK: '1' }, 1);
+      expect(f.commands()).toHaveLength(1);
+    } finally { f.close(); }
+  });
+
   it('reruns actual checks on cold/warm and isolates caches', () => {
     const f = fixture();
     try {
