@@ -6,7 +6,7 @@ import { useExportForegroundPlayback } from '../../shell/exportForegroundPlaybac
 
 type PreviewState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
-export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose, onPlayed, readSavedRecording }: {
+export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose, onPlayed, onSourceCheck, readSavedRecording }: {
   projectRoot: string;
   assetId: string;
   sha256: string;
@@ -15,6 +15,8 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
   endMs?: number;
   onClose(): void;
   onPlayed?(): void;
+  /** Report a failed source read/decode or successful playback, not full listening. */
+  onSourceCheck?(available: boolean): void;
   readSavedRecording?(): Promise<{ bytes: Uint8Array; mimeType: string }>;
 }): React.JSX.Element {
   const [state, setState] = useState<PreviewState>('idle');
@@ -26,6 +28,8 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
   const player = useRef<{ element: HTMLAudioElement; dispose(): void } | null>(null);
   const playedRef = useRef(onPlayed);
   playedRef.current = onPlayed;
+  const sourceCheckRef = useRef(onSourceCheck);
+  sourceCheckRef.current = onSourceCheck;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const readSavedRef = useRef(readSavedRecording);
@@ -47,7 +51,8 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
 
   const start = useCallback(async () => {
     if (loading.current) return;
-    const fail = (message: string) => {
+    const fail = (message: string, sourceUnavailable = false) => {
+      if (sourceUnavailable) sourceCheckRef.current?.(false);
       stop();
       setError(message);
       setState('error');
@@ -76,6 +81,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
     const isCurrent = () => generation.current === requested;
     loading.current = true;
     setState('loading');
+    let sourceRead = false;
     try {
       let response: { bytes: Uint8Array; mimeType: string };
       if (readSavedRef.current) {
@@ -85,18 +91,25 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
         const info = await window.pandaStage.assets.getAudioInfo(request);
         if (!isCurrent()) return;
         if (!info.ok) {
-          fail('无法读取音频。请检查源文件是否存在、格式是否为 WAV 或 MP3，以及大小是否超过 64 MiB。');
+          fail('无法读取音频。请检查源文件是否存在、格式是否为 WAV 或 MP3，以及大小是否超过 64 MiB。', true);
           return;
         }
         const native = await window.pandaStage.assets.readAudio({ ...request, expectedByteLength: info.byteLength });
         if (!isCurrent()) return;
-        if (!native.ok) { fail('音频读取失败，请检查源文件后重试。'); return; }
+        if (!native.ok) { fail('音频读取失败，请检查源文件后重试。', true); return; }
         response = native;
       }
       if (!isCurrent()) return;
+      sourceRead = true;
       const element = new Audio();
       const url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
-      const onPlay = () => { if (isCurrent()) { loading.current = false; setState('playing'); } };
+      const onPlay = () => {
+        if (isCurrent()) {
+          sourceCheckRef.current?.(true);
+          loading.current = false;
+          setState('playing');
+        }
+      };
       const onPause = () => { if (isCurrent() && !element.ended) { loading.current = false; setState('paused'); } };
       const onEnd = () => {
         if (!isCurrent()) return;
@@ -105,7 +118,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
           element.played.end(0)*1000 >= (endMs ?? element.duration*1000)-1) playedRef.current();
         stop(); setState('idle'); closeRef.current();
       };
-      const onError = () => { if (isCurrent()) fail('此音频无法播放，请检查文件后重试。'); };
+      const onError = () => { if (isCurrent()) fail('此音频无法播放，请检查文件后重试。', true); };
       const onMetadata = () => {
         if (!isCurrent()) return;
         element.currentTime = Math.min(startMs / 1000, element.duration);
@@ -145,7 +158,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
         setState(element.paused || element.ended ? 'paused' : 'playing');
       }
     } catch {
-      if (isCurrent()) fail('无法播放此音频，请检查文件后重试。');
+      if (isCurrent()) fail('无法播放此音频，请检查文件后重试。', !sourceRead);
     }
   }, [assetId, endMs, savedRecording, projectRoot, sha256, startMs, stop]);
 

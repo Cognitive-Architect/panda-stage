@@ -40,3 +40,32 @@
   opacity: 0.6;
   cursor: not-allowed;
 }
+
+.dialogue-audio-option-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--ui-space-1);
+}
+
+.dialogue-audio-audition {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.dialogue-audio-audition .asset-audio-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+}
+
+.dialogue-audio-audition .asset-audio-preview-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dialogue-audio-audition .asset-audio-preview small {
+  flex-basis: 100%;
+  color: var(--ui-color-error-text);
+}

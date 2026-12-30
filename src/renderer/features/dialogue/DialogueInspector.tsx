@@ -7,7 +7,7 @@ import { DialogueEdgeTrimControl } from './DialogueEdgeTrimControl';
 import { canTrimBoundAudioEdges } from '../../../domain/services/DialogueService';
 import { MouthPoseDraftControl } from './MouthPoseDraftControl';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
+import { Clock3, MessageSquareText, Play, Trash2, UserRound, Volume2 } from 'lucide-react';
 import {
   getBoundAudioEndRange,
   isAudioAssetReady,
@@ -18,14 +18,15 @@ import {
 } from '../../../domain';
 import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
 import { DialoguePreparedAudioPicker } from './DialoguePreparedAudioPicker';
+import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 import { resolveDialogueSubtitleStyle } from '../../../shared/preview/dialogue-subtitle';
 import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
-import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { dialogueStore } from '../../stores/dialogueStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { shotStore } from '../../stores/shotStore';
 const subtitleStyleService = new SubtitleStyleService();
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, IconButton } from '../../ui';
 import { SubtitleStyleControls } from '../subtitles/SubtitleStyleControls';
 import {
   CharacterAvatar,
@@ -247,7 +248,7 @@ export function DialogueInspector({
   const sourceAvailableDurationMs = audioClip && audioAsset?.durationMs
     ? Math.max(0, audioAsset.durationMs - audioClip.offsetMs)
     : 0;
-  const audioSummary = audioClip
+  const audioSummary = dialogue?.voiceSplice ? '分段配音' : audioClip
     ? `音频 ${formatHumanAudioDuration(audioClipDurationMs)}`
     : dialogue?.audioClipId
       ? '绑定配音不可用'
@@ -271,6 +272,11 @@ export function DialogueInspector({
   const [error, setError] = useState<DialogueInspectorError | null>(null);
   const [audioTrimEditorOpen, setAudioTrimEditorOpen] = useState(false);
   const [audioPickerOpen, setAudioPickerOpen] = useState(false);
+  const [sourceAudition, setSourceAudition] = useState<{
+    snapshot: EditorProjectSnapshot; instance: number | null; shotId: string; dialogueId: string;
+    assetId: string; sha256: string; name: string; startMs: number; endMs: number;
+  }>();
+  const [failedAuditionSources, setFailedAuditionSources] = useState<Set<string>>(() => new Set());
   const [subtitleEditScope, setSubtitleEditScope] = useState<'shared' | 'character' | 'local'>('shared');
   const audioPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const audioPickerOptionsRef = useRef<HTMLDivElement>(null);
@@ -299,7 +305,16 @@ export function DialogueInspector({
 
   useEffect(() => {
     setAudioPickerOpen(false);
+    setSourceAudition(undefined);
   }, [dialogue?.id, currentShotId, presentation, dialogue?.startMs, dialogue?.endMs]);
+
+  useEffect(() => {
+    setSourceAudition(undefined);
+  }, [snapshot, instance, readOnly, audioPickerOpen]);
+
+  useEffect(() => {
+    setFailedAuditionSources(new Set());
+  }, [instance]);
 
   useEffect(() => {
     if (audioPickerOpen) {
@@ -691,7 +706,30 @@ export function DialogueInspector({
         }} />}
     </details>
   ) : null;
-  const audioBindingControl = timed ? (
+  // Audition uses the existing bounded project-source reader/player. It never
+  // writes a binding: the existing source button below remains the only edit.
+  const currentAudition = sourceAudition && audioPickerOpen && !readOnly && !dialogue.voiceSplice && sourceAudition.snapshot === snapshot &&
+    sourceAudition.instance === instance && sourceAudition.shotId === shot.id && sourceAudition.dialogueId === dialogue.id
+    ? sourceAudition : undefined;
+  const auditionSource = (asset: AudioAsset) => {
+    if (!snapshot || !asset.sha256 || !isAudioAssetReady(asset) || readOnly || dialogue.voiceSplice ||
+        editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id || !isCurrentDockedTarget()) return;
+    const clip = audioClip?.assetId === asset.id ? audioClip : undefined;
+    const startMs = clip?.offsetMs ?? 0;
+    const endMs = clip ? startMs + clip.endMs - clip.startMs : asset.durationMs!;
+    if (startMs < 0 || endMs <= startMs || endMs > asset.durationMs!) return;
+    setSourceAudition({ snapshot, instance, shotId: shot.id, dialogueId: dialogue.id, assetId: asset.id,
+      sha256: asset.sha256, name: asset.name, startMs, endMs });
+  };
+  const sourceKey = (assetId: string, sha256: string) => JSON.stringify([instance, assetId, sha256]);
+  const audioBindingControl = timed ? dialogue.voiceSplice ? (
+    <div className="dialogue-audio-state is-bound" data-audio-bound="true">
+      <div className="dialogue-audio-source-card" data-testid="dialogue-inspector-audio-summary">
+        <strong>分段配音 · {dialogue.voiceSplice.clips.length} 段</strong>
+        <span>通过「局部换录与原速比较」核对；整句换用前先恢复原录音。</span>
+      </div>
+    </div>
+  ) : (
     <div
       className={`dialogue-audio-state${audioClip ? ' is-bound' : ' is-empty'}`}
       data-audio-bound={String(Boolean(audioClip))}
@@ -789,9 +827,12 @@ export function DialogueInspector({
             aria-controls={`dialogue-audio-options-${dialogue.id}`}
             className="dialogue-audio-select-action"
             data-testid="dialogue-inspector-audio"
-            disabled={audioAssets.length === 0}
+            disabled={audioAssets.length === 0 || readOnly}
             ref={audioPickerTriggerRef}
-            onClick={() => setAudioPickerOpen((open) => !open)}
+            onClick={() => {
+              setSourceAudition(undefined);
+              setAudioPickerOpen((open) => !open);
+            }}
             type="button"
           >
             {audioAssets.length === 0
@@ -838,6 +879,7 @@ export function DialogueInspector({
               onKeyDown={(event) => {
                 if (event.key !== 'Escape') return;
                 event.stopPropagation();
+                setSourceAudition(undefined);
                 setAudioPickerOpen(false);
                 audioPickerTriggerRef.current?.focus();
               }}
@@ -847,43 +889,77 @@ export function DialogueInspector({
                   asset.durationMs !== undefined &&
                   asset.durationMs > 0 &&
                   asset.metadata?.status !== 'error';
+                const supported = Boolean(asset.sha256 && (asset.mimeType === 'audio/wav' || asset.mimeType === 'audio/mpeg'));
+                const failed = Boolean(asset.sha256 && failedAuditionSources.has(sourceKey(asset.id, asset.sha256)));
                 return (
-                  <button
-                    aria-pressed={audioClip?.assetId === asset.id}
-                    className="dialogue-audio-option"
-                    data-asset-id={asset.id}
-                    data-testid="dialogue-inspector-audio-option"
-                    disabled={!ready}
-                    key={asset.id}
-                    onClick={() => {
-                      const applied = report(
-                        'audio',
-                        () => dialogueStore.bindAudio(dialogue.id, asset.id),
-                        '配音绑定失败。',
-                      );
-                      if (applied) {
-                        setAudioPickerOpen(false);
-                        audioPickerTriggerRef.current?.focus();
-                      }
-                    }}
-                    type="button"
-                  >
-                    <strong>{asset.name}</strong>
-                    <span>
-                      {ready
-                        ? '可用'
-                        : asset.metadata?.status === 'error'
-                          ? '不可用'
-                          : '尚未准备好'}
-                      {asset.durationMs !== undefined
-                        ? ` · ${formatTimecode(asset.durationMs)}`
-                        : null}
-                    </span>
-                  </button>
+                  <div className="dialogue-audio-option-row" key={asset.id}>
+                    <button
+                      aria-pressed={audioClip?.assetId === asset.id}
+                      className="dialogue-audio-option"
+                      data-asset-id={asset.id}
+                      data-testid="dialogue-inspector-audio-option"
+                      disabled={!ready || readOnly || failed}
+                      onClick={() => {
+                        if (readOnly || failed || dialogue.voiceSplice || editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) return;
+                        const applied = report(
+                          'audio',
+                          () => dialogueStore.bindAudio(dialogue.id, asset.id),
+                          '配音绑定失败。',
+                        );
+                        if (applied) {
+                          setSourceAudition(undefined);
+                          setAudioPickerOpen(false);
+                          audioPickerTriggerRef.current?.focus();
+                        }
+                      }}
+                      type="button"
+                    >
+                      <strong>{asset.name}</strong>
+                      <span>
+                        {failed ? '试听失败 · 请重试' : ready
+                          ? '可用'
+                          : asset.metadata?.status === 'error'
+                            ? '不可用'
+                            : '尚未准备好'}
+                        {asset.durationMs !== undefined
+                          ? ` · ${formatTimecode(asset.durationMs)}`
+                          : null}
+                        {ready && (audioClip?.assetId === asset.id ? ' · 当前配音' : !failed && ' · 换用')}
+                      </span>
+                    </button>
+                    <IconButton variant="secondary" aria-label={`试听${asset.name}`}
+                      title={supported ? `试听${asset.name}` : '此素材暂无可核对的 WAV/MP3 源'}
+                      disabled={!ready || !supported || readOnly}
+                      icon={<DecorativeIcon icon={Play} size={14} />} onClick={() => auditionSource(asset)} />
+                  </div>
                 );
               })}
             </div>
           ) : null}
+          {currentAudition && <div className="dialogue-audio-audition" onKeyDown={event => {
+            if (event.key !== 'Escape') return;
+            event.stopPropagation();
+            setSourceAudition(undefined);
+            audioPickerTriggerRef.current?.focus();
+          }}>
+            <AssetAudioPreview key={JSON.stringify([currentAudition.assetId, currentAudition.sha256, currentAudition.startMs, currentAudition.endMs])}
+              projectRoot={currentAudition.snapshot.projectRoot} assetId={currentAudition.assetId}
+              sha256={currentAudition.sha256} name={currentAudition.name} startMs={currentAudition.startMs}
+              endMs={currentAudition.endMs} onSourceCheck={available => {
+                // Keep only local evidence for this exact version. A new source
+                // version is independent; a successful retry clears its failure.
+                if (editorProjectStore.getSnapshot() !== currentAudition.snapshot ||
+                    editorProjectStore.getProjectInstanceId() !== currentAudition.instance ||
+                    shotStore.getCurrentShotId() !== currentAudition.shotId || !isCurrentDockedTarget()) return;
+                const key = sourceKey(currentAudition.assetId, currentAudition.sha256);
+                setFailedAuditionSources(previous => {
+                  if (previous.has(key) === !available) return previous;
+                  const next = new Set(previous);
+                  if (available) next.delete(key); else next.add(key);
+                  return next;
+                });
+              }} onClose={() => setSourceAudition(value => value === currentAudition ? undefined : value)} />
+          </div>}
         </div>
       )}
       {unavailableAudioCount > 0 ? (
@@ -1924,6 +2000,12 @@ export function DialogueInspector({
         <SecondarySection
           className="dialogue-properties-section dialogue-properties-audio-section dialogue-landscape-properties-section dialogue-landscape-properties-audio-section"
           data-testid="dialogue-inspector-audio-section"
+          onToggle={event => {
+            if (event.target === event.currentTarget && event.currentTarget instanceof HTMLDetailsElement && !event.currentTarget.open) {
+              setSourceAudition(undefined);
+              setAudioPickerOpen(false);
+            }
+          }}
         >
           <SecondaryHeading className="dialogue-properties-section-heading">
             <DecorativeIcon icon={Volume2} size={18} />
