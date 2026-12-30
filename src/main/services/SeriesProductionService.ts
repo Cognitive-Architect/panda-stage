@@ -728,7 +728,10 @@ export class SeriesProductionService {
         const existing = await this.read(request.batchId), fingerprint = digest(request);
         if (existing) {
           if (existing.fingerprint !== fingerprint) throw new Error('该批次 ID 对应的是另一份输入。');
-          return { receipt: publicReceipt(existing), admitted: !existing.paused };
+          // Replaying an accepted request only retrieves its persisted receipt.
+          // A reconnect must not turn an unfinished or unconfirmed operation
+          // into a new worker admission; continuing requires explicit recover.
+          return { receipt: publicReceipt(existing), admitted: false };
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
