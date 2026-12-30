@@ -650,6 +650,35 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     expect(editorProjectStore.getSnapshot()!.project).toEqual(projectAfterExtraRemoved);
   });
 
+  it('paints a layered face twice but exposes one keyboard target and one resize handle', async () => {
+    const { project, characterId } = buildAdaptiveExpressionProject();
+    const bound = service.setAdaptivePartsFaceBinding(project, characterId, { targetPartId: PART_FACE, keepBase: true });
+    const withSmile = service.addExpression(bound, characterId, { name: '微笑', assetId: SMILE_PNG_ID });
+    const actor = withSmile.characters.at(-1)! as AdaptivePartsCharacter;
+    const ready = service.setDefaultExpression(withSmile, characterId, actor.expressions![0]!.id);
+    const alpha = hitTesting.createAdaptivePartAlphaHitMapFromRgba(new Uint8ClampedArray([1, 1, 1, 255]), 1, 1, 1, 1);
+    vi.spyOn(hitTesting, 'getAdaptivePartAlphaHitMap').mockReturnValue(alpha);
+    const image = document.createElement('img');
+    image.src = 'data:image/png;base64,AA==';
+    const images = new Map(ready.assets.map(asset => [asset.id, image] as const));
+    vi.spyOn(CanvasImageResourceSession.prototype, 'reconcile').mockImplementation((_input, listener) =>
+      listener({ ...EMPTY_CANVAS_IMAGE_STATE, images }));
+    try {
+      editorProjectStore.open(PROJECT_ROOT, ready);
+      expect(characterAssemblySessionStore.beginAdaptiveParts(characterId).ok).toBe(true);
+      characterAssemblySessionStore.setAssemblyContinuityOwner(characterId);
+      await act(async () => root.render(createElement(LiveAdaptiveWorkbench)));
+      const face = `[data-part-id="${PART_FACE}"]`;
+      act(() => container.querySelector<HTMLButtonElement>(face + ' [data-testid="adaptive-parts-assembly-row-select"]')!.click());
+      const drawing = face + '[data-testid="adaptive-parts-assembly-canvas-part"]';
+      expect(container.querySelectorAll(drawing + ' img')).toHaveLength(2);
+      expect(container.querySelectorAll(drawing + '[role="button"][tabindex="0"]')).toHaveLength(1);
+      expect(container.querySelectorAll(face + ' .adaptive-parts-assembly-scale-handle')).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('supports UI binding -> expression add/preview/default/placement -> History Undo/Redo inside AdaptivePartsAssemblyWorkbench', async () => {
     const { project, characterId } = buildAdaptiveExpressionProject();
     editorProjectStore.open(PROJECT_ROOT, project);

@@ -1953,6 +1953,17 @@ function AdaptivePartsAssemblyWorkbench({
       };
     });
   }, [activeHeadMotionPartSet, adaptiveHeadPreviewActive, headMotionPreviewOffset, visual?.parts]);
+  // A face base and its transparent features share one editable Part. Keep
+  // both hit surfaces, but give the original visible bounds one set of controls.
+  const controlByPart = new Map<string, LayerVisualPart>();
+  for (const part of canvasParts) {
+    const id = adaptiveCharacterPartIdOf(part);
+    if (!id || part.visible === false || !hitSurfaces.has(part.partId)) continue;
+    const current = controlByPart.get(id);
+    if (!current || (!partVisibleRects.has(current.partId) && partVisibleRects.has(part.partId))) {
+      controlByPart.set(id, part);
+    }
+  }
   const rows = [...session.draft.parts].sort(
     (left, right) => right.drawOrder - left.drawOrder,
   );
@@ -3427,6 +3438,7 @@ function AdaptivePartsAssemblyWorkbench({
                 ? graphicPartRasters.get(part.partId)
                 : undefined;
               if (part.flaGraphic ? !graphicRaster : !image) return null;
+              const controls = controlByPart.get(partId) === part;
               const selected = selectedPartIds.has(partId);
               const sourcePart = session.draft.parts.find((candidate) => candidate.partId === partId);
               const partSource = sourcePart
@@ -3455,15 +3467,16 @@ function AdaptivePartsAssemblyWorkbench({
                     transformOrigin: 'top left',
                     width: part.localRect.width,
                   }}
-                  onKeyDown={(event) => {
+                  onKeyDown={controls ? (event) => {
                     if (event.key !== 'Enter') return;
                     event.preventDefault();
                     selectPart(partId);
-                  }}
-                  role="button"
-                  aria-pressed={selected}
-                  tabIndex={0}
-                  aria-label={`选择并拖动${sourcePart?.displayName ?? sourceName ?? '部件'}`}
+                  } : undefined}
+                  role={controls ? 'button' : undefined}
+                  aria-hidden={controls ? undefined : true}
+                  aria-pressed={controls ? selected : undefined}
+                  tabIndex={controls ? 0 : undefined}
+                  aria-label={controls ? `选择并拖动${sourcePart?.displayName ?? sourceName ?? '部件'}` : undefined}
                 >
                   {part.flaGraphic && graphicRaster ? (
                     <img
@@ -3494,9 +3507,8 @@ function AdaptivePartsAssemblyWorkbench({
                 </div>
               );
             })}
-          {canvasParts.map((part) => {
-            const partId = adaptiveCharacterPartIdOf(part);
-            if (!partId || !selectedPartIds.has(partId) || part.visible === false) return null;
+          {[...controlByPart].map(([partId, part]) => {
+            if (!selectedPartIds.has(partId)) return null;
             // The existing Graphic leaf geometry can still draw a list-selected
             // outline when alpha cannot be sampled. Marquee uses painted bounds only.
             const graphicRect = part.flaGraphic && hitSurfaces.get(part.partId)?.alpha.mode === 'list-only'
