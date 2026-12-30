@@ -140,6 +140,7 @@ describe('shared FLA Graphic Canvas renderer', () => {
   it.each([
     { name: 'up', matrix: matrix(2, -40), rect: { x: -10, y: -50, width: 20, height: 60 } },
     { name: 'left', matrix: matrix(-40, 2), rect: { x: -42, y: -10, width: 52, height: 20 } },
+    { name: 'fractional overflow', matrix: matrix(-40.25, 40.25), rect: { x: -43, y: -10, width: 53, height: 49 } },
     { name: 'right/down', matrix: matrix(40, 40), rect: { x: -10, y: -10, width: 56, height: 48 } },
     { name: 'scale/rotate', matrix: { a: 0, b: 3, c: -2, d: 0, tx: 2, ty: 2 }, rect: { x: -16, y: -10, width: 26, height: 26 } },
   ])('keeps a nested Child visible outside authored bounds: $name (#1092 B)', ({ matrix: childMatrix, rect }) => {

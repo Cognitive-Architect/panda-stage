@@ -573,8 +573,15 @@ function renderFlaGraphicCanvasUncached(
     }
   };
   includeNodes(visual.layers.flatMap((layer) => layer.nodes));
-  const sourceWidth = right - left;
-  const sourceHeight = bottom - top;
+  // A subtree and the full frame can extend past different sides of the
+  // authored canvas. Round only their raster edges on the same anchored grid.
+  // Stretching a ceil-sized bitmap back into fractional bounds shifts details.
+  const localLeft = Math.floor(left - visual.anchor.x);
+  const localTop = Math.floor(top - visual.anchor.y);
+  const sourceWidth = Math.ceil(right - visual.anchor.x) - localLeft;
+  const sourceHeight = Math.ceil(bottom - visual.anchor.y) - localTop;
+  left = visual.anchor.x + localLeft;
+  top = visual.anchor.y + localTop;
   if (
     !Number.isFinite(sourceWidth) ||
     !Number.isFinite(sourceHeight) ||
