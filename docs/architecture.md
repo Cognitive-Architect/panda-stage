@@ -85,7 +85,10 @@ EditorProjectStore (single dirty/revision source)
 The first session recovery, a large change, or a file system without the
 required hardlink support still writes a complete v1 Project envelope using the
 existing atomic writer. For an eligible same-catalog edit, a v2 receipt stores
-only replacement Shots and their timestamp. It has its own UUID-named sibling
+replacement Shots or a single appended Shot and the update timestamp. A lone
+full Shot at the checkpoint length denotes an append. Earlier v2 readers
+support only replacements, so restore and formally save before downgrading.
+The receipt has its own UUID-named sibling
 hardlink to a complete synced v1 checkpoint, authenticated by its digest.
 Restore validates and reconstructs the Project through the formal migration and
 schema. It needs that pair, not previous receipts or current `project.json`.
