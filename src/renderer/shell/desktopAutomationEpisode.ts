@@ -1,5 +1,6 @@
 import type { Project } from '../../domain/models/project';
 import { recordingPermission } from '../../domain/models/eventSound';
+import { isAutomaticSpeechDisabled } from '../../domain/models/speechPerformance';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { layerRootMotionClip } from '../../domain/layer-animation';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
@@ -152,7 +153,9 @@ export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: L
       actionEventId = findAction()?.id;
     }
     return { layerId, characterId, assetId, mode: delivery, startMs, endMs, action: actionRange, voiceProfileId: line.voiceProfileId,
-      ...(schedule && { offsetMs, durationMode, subtitle: !subtitleHidden, autoSpeech: !speechDisabled, durationBasis: assetId ? 'decoded' : schedule.durationMs !== undefined ? 'manual' : 'estimated' }),
+      ...(schedule && { offsetMs, durationMode, subtitle: !subtitleHidden,
+        autoSpeechRequested: schedule.autoSpeech !== false, autoSpeech: !isAutomaticSpeechDisabled(line),
+        durationBasis: assetId ? 'decoded' : schedule.durationMs !== undefined ? 'manual' : 'estimated' }),
       ...(mode === 'apply' && { dialogueId: line.id, audioClipId: line.audioClipId, actionEventId }) };
   });
   const sounds = (sheet.sounds ?? []).map(({ assetId, startMs: requested, volume = 1 }) => {

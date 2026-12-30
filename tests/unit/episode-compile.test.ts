@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { CharacterService, DialogueService, ProjectSchema, evaluateShotAtTime, projectShotDialogueVisual } from '../../src/domain';
+import type { SpeechPerformance } from '../../src/domain/models/speechPerformance';
 import { prepareEpisodeAudio } from '../../src/renderer/shell/desktopAutomationEpisode';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
@@ -14,8 +15,9 @@ function execute(command: unknown, episodeAudioMs?: ReadonlyMap<string, number>)
 }
 afterEach(() => { vi.unstubAllGlobals(); store.clear(); });
 
-function setup(locked = false, implicit = false, contextualVoices = false) {
+function setup(locked = false, implicit = false, contextualVoices = false, performance?: SpeechPerformance) {
   const base = buildProject();
+  if (performance !== undefined) base.characters[0]!.mouthOpenAssetId = IDS.assetChar2;
   const shot = base.shots[0]!;
   const second = crypto.randomUUID();
   const audio = { id: crypto.randomUUID(), kind: 'audio', name: '录音', mimeType: 'audio/mpeg',
@@ -23,7 +25,7 @@ function setup(locked = false, implicit = false, contextualVoices = false) {
   const actor = shot.layers.find(l => l.id === IDS.layerChar)!;
   const project = ProjectSchema.parse({ ...base, assets: [...base.assets, audio],
     shots: [{ ...shot, layers: [...shot.layers, { ...actor, id: second, zIndex: 3, locked }] }] });
-  let voiceProject = project;
+  let voiceProject = performance === undefined ? project : new CharacterService().setDefaultSpeechPerformance(project, IDS.character, performance);
   if (contextualVoices) {
     const actors = new CharacterService();
     voiceProject = actors.createVoiceProfile(voiceProject, IDS.character, { name: '心声', locale: 'zh-CN', rate: 0.9, pitch: -0.1 });
@@ -199,4 +201,32 @@ it('formal preparation derives time from decoded samples and rejects failed deco
     .toMatchObject({ ok: true, data: { lines: [{ startMs: 0, endMs: 840, durationBasis: 'decoded' }] } });
   expect(snapshot().project.shots[0]!.audioClips).toMatchObject([{ startMs: 0, endMs: 840, offsetMs: 0 }]);
   expect(getAudioInfo).toHaveBeenCalledWith(expect.objectContaining({ assetId: sheet.lines[0]!.assetId, sha256: 'f'.repeat(64) }));
+});
+
+it.each([
+  ['offscreen', 'spoken', true, false],
+  ['thought', 'spoken', true, false],
+  ['calm', 'thought', true, false],
+  ['calm', 'spoken', false, false],
+  ['calm', 'spoken', true, true],
+] as const)('reports effective scheduled speech for %s default and %s line (requested %s)', (performance, mode, requested, effective) => {
+  const { run, snapshot } = setup(false, false, false, performance);
+  const input = { version: 1, lines: [{ characterId: IDS.character, layerId: IDS.layerChar, startMs: 0,
+    mode, text: '可预演的台词', schedule: { durationMs: 500, autoSpeech: requested } }] };
+  const before = snapshot();
+  expect(run(input, 'plan')).toMatchObject({ ok: true, data: { status: 'planned', changed: false,
+    lines: [{ autoSpeechRequested: requested, autoSpeech: effective }] } });
+  expect(snapshot()).toBe(before);
+  expect(run(input)).toMatchObject({ ok: true, data: { status: 'applied', changed: true,
+    lines: [{ autoSpeechRequested: requested, autoSpeech: effective }] } });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(snapshot().project)));
+  const shot = saved.shots[0]!;
+  expect(shot.dialogues).toMatchObject([{ startMs: 0, endMs: 500, speakerLayerId: IDS.layerChar,
+    speechPerformance: performance, autoSpeechDisabled: mode === 'thought' || !requested }]);
+  const visual = projectShotDialogueVisual(saved, shot, evaluateShotAtTime(shot, 100, saved));
+  expect(visual.layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId === IDS.assetChar2).toBe(effective);
+  const applied = snapshot();
+  expect(run(input)).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
+    lines: [{ autoSpeechRequested: requested, autoSpeech: effective }] } });
+  expect(snapshot()).toBe(applied);
 });
