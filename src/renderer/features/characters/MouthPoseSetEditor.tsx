@@ -5,6 +5,7 @@ import {
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { isWholeFaceMouthSource } from '../../../domain/selectors/characterFaceSource';
+import { adoptMouthOpening, mouthOpeningChoices } from '../../../domain/services/MouthOpeningService';
 import { isFlaGraphicDefinition } from '../../../domain';
 import { GraphicFacePicker, GraphicFacePreview } from './GraphicFacePicker';
 import { ImageAssetPicker } from './ImageAssetPicker';
@@ -13,6 +14,7 @@ import { CharacterCompactObjectRow } from './CharacterCompactObjectRow';
 import { getThumbnailFallbackIconKind, ThumbnailStateIcon } from './ThumbnailStateIcon';
 
 const characters = new CharacterService();
+const openingLabels = { own: '专属', compatible: '同风格同向', part: '拆取', vector: '可编辑矢量', supplement: '已获准补件' };
 
 export const MOUTH_POSE_LABELS: Record<MouthPoseCategory, string> = {
   rest: '静止', open: '张嘴', wide: '咧嘴', round: '圆嘴', closed: '闭嘴',
@@ -55,6 +57,9 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     onPreviewPoseRef.current?.(null);
   }, [contextKey, defaultOpen]);
   const projectAssets = snapshot?.project.assets;
+  const project = snapshot?.project;
+  const openings = useMemo(() => expanded && project ? mouthOpeningChoices(project, characterId) : [],
+    [expanded, project, characterId]);
   const images = useMemo(() => projectAssets?.filter((asset) => asset.kind === 'image') ?? [], [projectAssets]);
   const pickerSource = pose?.source ?? (initialPick?.target === initialMouth ? initialPick?.source : undefined);
   const selectedAssetId = pickerSource?.kind === 'image' ? pickerSource.assetId : null;
@@ -236,6 +241,24 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
         {expressions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select> : null}
       {set && pose ? <>
+        {openings.length > 0 && <select aria-label="补齐张嘴" value="" onChange={event => {
+          const choice = openings[Number(event.currentTarget.value)];
+          if (!choice || !project || editorProjectStore.getSnapshot()?.project !== project ||
+              editorProjectStore.getProjectInstanceId() !== projectInstanceId) return;
+          try {
+            const next = adoptMouthOpening(project, characterId, choice);
+            const id = next.characters.find(item => item.id === characterId)!.mouthPoseSet!.analyzerMapping.open;
+            editorProjectStore.updateProject(next, '补齐张嘴');
+            setSelectedId(id);
+            onPreviewPose?.(id);
+            setError('');
+          } catch (reason) {
+            setError(reason instanceof Error ? reason.message : '无法使用此嘴型。');
+          }
+        }}>
+          <option value="" disabled>补齐张嘴</option>
+          {openings.map((choice, index) => <option key={index} value={index}>{openingLabels[choice.kind]} · {choice.label}</option>)}
+        </select>}
         {expanded ? <div aria-label="口型姿态" className="character-mouth-pose-list" role="group">
           {set.poses.map((item) => <CharacterCompactObjectRow
             key={item.id} title={item.name} disabled={disabled} selected={pose.id === item.id}
