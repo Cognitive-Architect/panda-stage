@@ -28,6 +28,7 @@ export function FlaStageF2UnavailableDetails({
       <p>其他可用目标不受影响。</p>
       <details data-testid="fla-stage-f2-more-details">
         <summary>更多说明</summary>
+        <p>源帧：第 {(entry.target.selectedFrameIndex ?? 0) + 1} 帧</p>
         <p>{boundedUnsupportedReason(entry.unsupportedReason)}</p>
       </details>
     </div>
@@ -40,6 +41,26 @@ export function FlaStageF2UnavailableDetails({
  */
 export function boundedUnsupportedReason(reason: string | undefined): string {
   const normalized = reason?.toLocaleLowerCase() ?? '';
+  // The source builder already decides whether this paint can be rendered.
+  // Only translate its known reasons and bounded style index, never raw XML or
+  // arbitrary source names. This lets the artist locate and repair the stroke.
+  const stroke = normalized.match(/^shape .+? strokestyle (\d{1,9}) (.+)/u);
+  if (stroke) {
+    const label = `渐变描边（样式 ${stroke[1]}）`;
+    const detail = stroke[2] ?? '';
+    if (detail.startsWith('has unsupported linear-gradient solidstroke semantics with unproven defaults or paint properties')) {
+      return `${label}尚不能确认默认值或绘制属性，请保留原元件。`;
+    }
+    if (detail === 'has an invalid or out-of-order gradient stop ratio') {
+      return `${label}的色标位置无效或顺序错误。`;
+    }
+    if (detail.startsWith('has an invalid gradient stop color') || detail.startsWith('has an invalid gradient stop alpha')) {
+      return `${label}的色标颜色或透明度无效。`;
+    }
+    if (/^has (?:a malformed(?: or missing)?|an invalid) gradient matrix/u.test(detail)) {
+      return `${label}的渐变矩阵缺失或无效。`;
+    }
+  }
   if (normalized.includes('shape') || normalized.includes('vector')) {
     return '该目标包含当前还不能安全渲染的矢量内容。';
   }

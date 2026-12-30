@@ -78,7 +78,8 @@ describe('Snapshot failure recovery (#1107)', () => {
       return request.symbolVisibility?.hiddenId === items[1]!.id
         ? { ok: false, error: { code: 'TARGET_UNSUPPORTED', message: '不可预览' } }
         : { ...ready(request), targetRenderTargetId: request.target.renderTargetId,
-            sha256: (request.symbolVisibility?.hiddenId ? 'd' : 'b').repeat(64), symbolChoices: { items, truncated: false } };
+            sha256: (request.symbolVisibility?.hiddenId ? 'd' : 'b').repeat(64), symbolChoices: { items, truncated: false },
+            ...(request.target.renderTargetId === entries[0]!.target.renderTargetId ? { maskWarning: 'Mask for first pose' } : {}) };
     });
     const show = async (index: number) => {
       await act(async () => root.render(createElement(FlaStaticSnapshotReview, {
@@ -96,6 +97,7 @@ describe('Snapshot failure recovery (#1107)', () => {
       await flush();
     };
     await show(0);
+    expect(container.querySelector('[data-testid="fla-snapshot-preview-region"]')?.textContent).toContain('Mask for first pose');
     const original = describeFlaUnifiedCandidate(candidates[0]!);
     expect(original.observedSha256).toBe('b'.repeat(64));
     onCheckCandidates([original]);
@@ -105,6 +107,7 @@ describe('Snapshot failure recovery (#1107)', () => {
     await hide(1);
     expect(candidates[0]?.selectable).toBe(false);
     await show(1);
+    expect(container.querySelector('[data-testid="fla-snapshot-preview-region"]')?.textContent).not.toContain('Mask for first pose');
     await act(async () => release!());
     await flush();
     expect(candidates[0]?.preview.status).toBe('unsupported');
@@ -139,6 +142,23 @@ describe('Snapshot failure recovery (#1107)', () => {
       expect(client.preview.mock.calls.at(-1)?.[0].symbolVisibility.hiddenId ?? '').toBe(id);
       expect(container.querySelector('[data-testid="fla-snapshot-preview-image"]')).not.toBeNull();
     }
+  });
+
+  it('discloses partial mask and bone output beside the focused native snapshot without disabling import', async () => {
+    client.preview.mockImplementation(async (request: FlaStaticSnapshotPreviewRequest) => ({
+      ...ready(request), maskWarning: 'Moving windows: MissingWindow', ikPoseWarning: 'Bad armature: 第 1–8 帧',
+      projectionWarning: 'Scale9: skewed transform',
+    }));
+    await render();
+    expect(container.querySelector('[data-testid="fla-snapshot-preview-image"]')).not.toBeNull();
+    const preview = container.querySelector('[data-testid="fla-snapshot-preview-region"]');
+    expect(preview?.textContent).toContain('部分遮罩内容未显示');
+    expect(preview?.textContent).toContain('MissingWindow');
+    expect(preview?.textContent).toContain('跳过了无法读取的骨架动作');
+    expect(preview?.textContent).toContain('Bad armature');
+    expect(preview?.textContent).toContain('Scale9: skewed transform');
+    expect(container.querySelector('[data-testid="fla-snapshot-preview-status"]')?.textContent).toBe('可导入');
+    expect(client.commit).not.toHaveBeenCalled();
   });
 
   it('shows one centered recovery group with collapsed diagnostics and retries this candidate', async () => {
