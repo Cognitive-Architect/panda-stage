@@ -229,7 +229,9 @@ it('applies existing local shelf grants to the real whole-episode command and ch
 
 it('preserves the selected filename of retained bytes and rejects a revoked final project commit', async () => {
   const locality = vi.spyOn(windowsVolume, 'queryWindowsFileAvailability').mockResolvedValue('local');
-  const directory = await mkdtemp(path.join(tmpdir(), 'panda-episode-commit-'));
+  // Production resolves the parent before calling publishEpisode. Keep the
+  // same precondition on Windows, where tmpdir can use an 8.3 alias.
+  const directory = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'panda-episode-commit-')));
   try {
     const { ProjectService } = await import('../../src/main/services/ProjectService');
     const { AtomicWriteCommitRejectedError, ProjectFileSystemService } = await import('../../src/main/services/ProjectFileSystemService');
@@ -420,7 +422,9 @@ it('never opens denied reuse receipt or project leaves outside an otherwise perm
 });
 
 it('stops each subsequent new-project write when permission is revoked during creation or copying', async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'panda-scope-publish-'));
+  // Production resolves the parent before calling publishEpisode. Keep the
+  // same precondition on Windows, where tmpdir can use an 8.3 alias.
+  const directory = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'panda-scope-publish-')));
   const { ProjectService } = await import('../../src/main/services/ProjectService');
   const { ProjectFileSystemService } = await import('../../src/main/services/ProjectFileSystemService');
   const { buildProject } = await import('../unit/domain/testProject');

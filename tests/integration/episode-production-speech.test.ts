@@ -53,7 +53,7 @@ it('uses exact local speech requests once and maps their native recordings to ea
     });
     const characterId = project.characters[0]!.id;
     const { assets, animations, characters, voiceProfiles } = project;
-    return { project, projectRoot: created.projectRoot, revision: 0, characterId, actionIds: {}, expressionIds: {}, poses: {}, mouthPartId: '',
+    return { project, projectRoot: created.projectRoot, revision: 0, characterId, actionIds: {}, expressionIds: {}, poses: {}, mouthPartId: randomUUID(),
       receipt: { name: input.name, sourceSha256: '0'.repeat(64), sampledFirstFrame: [], partCount: 0, elapsedMs: 0 },
       delta: { assets, animations, characters, voiceProfiles } };
   });

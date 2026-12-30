@@ -3932,7 +3932,7 @@ it('keeps a pending native character version out of default production until exp
 });
 
 it('discloses a same-id Graphic dependency revision on an exact old mirror without blocking independent artwork', async () => {
-  const { ResourceLibraryOperationSchema } = await import('../../src/shared/resource-library-api');
+  const { ResourceLibraryOperationSchema, ResourceLibraryNativeResponseSchema } = await import('../../src/shared/resource-library-api');
   const directory = await makeTempDir('panda-vector-mirror-impact-');
   const source = await createSourceFixture(directory);
   const folder = path.join(directory, 'library');
@@ -3986,16 +3986,21 @@ it('discloses a same-id Graphic dependency revision on an exact old mirror witho
   snapshot = { ...snapshot, project: (await projects.openReadOnly(host.projectRoot)).project };
   const originals = await readFile(path.join(host.projectRoot, 'project.json'));
   const scope = { kind: 'instance', shotId: shot.id, layerId: active.layer.id };
-  const inspect = (proposalPartId?: string) => runLibraryOperation(access, folder, ResourceLibraryOperationSchema.parse({
-    kind: 'sync', characterId: character.id, versionId: next.version.id, impactScope: scope, proposalPartId,
-  }), snapshot);
+  const inspect = async (proposalPartId?: string) => {
+    const result = await runLibraryOperation(access, folder, ResourceLibraryOperationSchema.parse({
+      kind: 'sync', characterId: character.id, versionId: next.version.id, impactScope: scope, proposalPartId,
+    }), snapshot);
+    const reply = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: result.sync });
+    if (reply.status !== 'sync-plan') throw new Error('incomplete reply');
+    return reply.sync;
+  };
   const result = await inspect();
-  expect(result.sync?.occurrenceImpact?.rows).toMatchObject([{ shotId: shot.id, layerId: active.layer.id, parts: [
+  expect(result.occurrenceImpact?.rows).toMatchObject([{ shotId: shot.id, layerId: active.layer.id, parts: [
     { sourcePartId: originalPart.partId, status: 'available', artwork: { replacementAssetId: local.assetId } },
     { sourcePartId: vectorPartId, status: 'blocked', reason: 'Graphic 内容或依赖版本已变化；保留本地矢量精修，需单独核对。' },
   ] }]);
   await expect(inspect(vectorPartId)).rejects.toThrow('没有经过认可版本核对');
-  expect((await inspect(originalPart.partId)).sync?.verifiedArtworkProposal).toBeDefined();
+  expect((await inspect(originalPart.partId)).verifiedArtworkProposal).toBeDefined();
   expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
   const reopened = (await projects.openReadOnly(host.projectRoot)).project;
   expect(reopened.animations).toEqual(local.project.animations);
