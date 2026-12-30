@@ -59,7 +59,7 @@ it.each([['mp3', 1], ['wav', 2]] as const)('probes a frozen %s (%i channel) reco
     });
     const mux = adapter.muxAudioMix.bind(adapter);
     const tracedMux = vi.spyOn(adapter, 'muxAudioMix');
-    const deliver = async (name: string, bytes: Uint8Array, ordinary: boolean, damage = false) => {
+    const deliver = async (name: string, bytes: Uint8Array<ArrayBuffer>, ordinary: boolean, damage = false) => {
       waits.length = 0;
       observed.mockClear();
       tracedMux.mockImplementation(async (request, signal, evidence) => {
