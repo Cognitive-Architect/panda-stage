@@ -308,6 +308,25 @@ export interface EditBoundDialogueAudioInput {
   sourceEndMs: number;
 }
 
+/** The edge-trim shortcut may edit one independent source occurrence only.
+ * The ordinary manual timing editor remains available for deliberately linked
+ * performance and cue edits. Keep this guard at the transaction boundary. */
+export function canTrimBoundAudioEdges(shot: Shot, dialogueId: string): boolean {
+  const dialogue = shot.dialogues.find(row => row.id === dialogueId);
+  const clip = shot.audioClips.find(row => row.id === dialogue?.audioClipId);
+  if (!dialogue || !clip || clip.role !== 'dialogue' || dialogue.voiceSplice ||
+      clip.syncPointSourceMs !== undefined || shot.dialogueAnchors?.some(row => row.dialogueId === dialogueId)) return false;
+  if (shot.dialogues.some(row => row.id !== dialogueId && (row.audioClipId === clip.id ||
+      row.voiceSplice?.clips.some(part => part.id === clip.id)))) return false;
+  const linkedEvents = new Set(shot.timelineEvents.filter(row => 'dialogueId' in row && row.dialogueId === dialogueId)
+    .map(row => row.id));
+  return !shot.effectCues?.some(cue => cue.audioClipIds.includes(clip.id) || cue.dialogueIds?.includes(dialogueId) ||
+    cue.eventIds.some(id => linkedEvents.has(id)) ||
+    (cue.driver.kind === 'audio' && cue.driver.id === clip.id) ||
+    (cue.driver.kind === 'dialogue' && cue.driver.id === dialogueId) ||
+    (cue.driver.kind === 'event' && linkedEvents.has(cue.driver.id)));
+}
+
 export interface ResizeBoundAudioEndInput {
   shotId: string;
   dialogueId: string;
@@ -1448,6 +1467,17 @@ export class DialogueService {
       shotId: shot.id, dialogueId: dialogue.id, startMs: clip.startMs,
       sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + endMs - clip.startMs,
     });
+  }
+
+  trimBoundAudioEdges(project: Project, input: Omit<EditBoundDialogueAudioInput, 'startMs'>): Project {
+    const shot = this.shot(project, input.shotId);
+    if (!canTrimBoundAudioEdges(shot, input.dialogueId))
+      throw Error('此对白与其他声音或表演联动，不能单独裁切首尾。');
+    const line = this.dialogue(shot, input.dialogueId);
+    const clip = this.audioClip(shot, line.audioClipId!);
+    if (input.sourceStartMs < clip.offsetMs || input.sourceEndMs > clip.offsetMs + clip.endMs - clip.startMs)
+      throw Error('裁切建议已超出当前源片段。');
+    return this.editBoundAudio(project, { ...input, startMs: clip.startMs });
   }
 
   /** Edits the occurrence's playback interval and source trim without altering the recording. */

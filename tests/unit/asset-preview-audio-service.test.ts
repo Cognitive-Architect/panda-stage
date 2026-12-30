@@ -11,7 +11,13 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, type Project } from '../../src/domain';
+import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
+import { readClipEdgeTrim } from '../../src/renderer/features/dialogue/clipOnset';
+import { DialogueStore } from '../../src/renderer/stores/dialogueStore';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { bindEffectCue } from '../../src/domain/services/EffectCueService';
+import { editDialogueAnchor } from '../../src/domain/services/DialogueAnchorService';
+import { canTrimBoundAudioEdges } from '../../src/domain/services/DialogueService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { MediaInspectionError } from '../../src/main/services/MediaInspectionService';
@@ -19,7 +25,7 @@ import type { MediaInspectionService } from '../../src/main/services/MediaInspec
 import {
   ASSET_PREVIEW_AUDIO_MAX_BYTES,
 } from '../../src/shared/asset-preview-audio-api';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 const AUDIO_ID = '10000000-0000-4000-8000-000000000201';
 const temporaryDirectories: string[] = [];
@@ -179,6 +185,118 @@ describe('AssetPreviewAudioService', () => {
       audioTiming: { analyzeAudioTiming: vi.fn().mockRejectedValue(new Error('analysis unavailable')) },
     });
     await expect(failed.analyzeDialogueSilence(request(input))).resolves.toBeNull();
+  });
+
+  it('suggests only real leading/trailing silence on an exact selected recording and rechecks changed bytes', async () => {
+    const input = await createAudioProject({ durationMs: 1000, bytes: createWav(1000, [[0, 200], [400, 650], [800, 1000]]) });
+    const adapter = new FFmpegAdapter({ ffmpegPath: path.join(input.projectRoot, 'unused.exe') });
+    const service = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => ({ project: input.project }), audioTiming: adapter });
+    const dialogue = new DialogueService();
+    const project = dialogue.createManyTimedWithAudio(input.project, { shotId: IDS.shot,
+      lines: [{ text: '测试', characterId: IDS.character, audioAssetId: AUDIO_ID, startMs: 0, endMs: 1000 }],
+    }).project;
+    const shot = project.shots[0]!;
+    const line = shot.dialogues[0]!;
+    const clip = shot.audioClips.find(row => row.id === line.audioClipId)!;
+    const asset = input.project.assets.find(row => row.id === AUDIO_ID)!;
+    if (asset.kind !== 'audio') throw Error('fixture');
+    const api = { analyzeDialogueSilence: (request: unknown) => service.analyzeDialogueSilence(request) };
+    const crop = await readClipEdgeTrim(input.projectRoot, asset, clip, api);
+    expect(crop).toBeDefined();
+    expect(crop!.sourceStartMs).toBeGreaterThan(150);
+    expect(crop!.sourceStartMs).toBeLessThan(200);
+    expect(crop!.sourceEndMs).toBeGreaterThan(800);
+    expect(crop!.sourceEndMs).toBeLessThan(850);
+    // Native source-only crop preserves the actual in-sentence pause.
+    const adopted = dialogue.editBoundAudio(project, { shotId: shot.id, dialogueId: line.id, startMs: clip.startMs, ...crop! });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+    expect(reopened.shots[0]!.audioClips.find(row => row.id === clip.id)).toMatchObject({
+      assetId: clip.assetId, offsetMs: crop!.sourceStartMs, startMs: clip.startMs,
+      endMs: clip.startMs + crop!.sourceEndMs - crop!.sourceStartMs,
+    });
+    expect(reopened.assets).toEqual(project.assets);
+    expect(await readFile(input.sourcePath)).toEqual(input.bytes);
+    // A selection starting/ending in sound must not delete its interior silence.
+    expect(await readClipEdgeTrim(input.projectRoot, asset, { ...clip, offsetMs: 250, endMs: 500 }, api)).toBeUndefined();
+    await writeFile(input.sourcePath, createWav(1000, [[0, 300], [850, 1000]]));
+    expect(await readClipEdgeTrim(input.projectRoot, asset, clip, api)).toBeUndefined();
+  });
+
+  it('rejects old silence evidence when a recording changes during awaited decode', async () => {
+    const input = await createAudioProject({ durationMs: 1000, bytes: createWav(1000, [[0, 200], [800, 1000]]) });
+    const adapter = new FFmpegAdapter({ ffmpegPath: path.join(input.projectRoot, 'unused.exe') });
+    let decoded!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { decoded = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const service = new AssetPreviewAudioService({
+      getCurrentProjectSnapshot: () => ({ project: input.project }),
+      audioTiming: { supportsInMemoryWav: true, analyzeAudioTiming: async (...args) => {
+        const timing = await adapter.analyzeAudioTiming(...args);
+        decoded(); await gate; return timing;
+      } },
+    });
+    const result = service.analyzeDialogueSilence({ ...request(input), purpose: 'trim' });
+    await started;
+    // Same project revision and catalog identity, but new source bytes.
+    await writeFile(input.sourcePath, createWav(1000, [[0, 100], [900, 1000]]));
+    release();
+    await expect(result).resolves.toBeNull();
+  });
+
+  it('refuses linked dialogue edge trim through the actual History store without changing an unrelated sound', async () => {
+    const input = await createAudioProject({ durationMs: 1000, bytes: createWav(1000) });
+    const service = new DialogueService();
+    const voiced = service.createManyTimedWithAudio(input.project, { shotId: IDS.shot,
+      lines: [{ text: '测试', characterId: IDS.character, audioAssetId: AUDIO_ID, startMs: 0, endMs: 1000 }],
+    }).project;
+    const shot = voiced.shots[0]!, line = shot.dialogues[0]!;
+    const effectId = '10000000-0000-4000-8000-000000000203';
+    const withSfx = ProjectSchema.parse({ ...voiced, shots: [{ ...shot, audioClips: [...shot.audioClips, {
+      id: effectId, assetId: AUDIO_ID, role: 'sfx', name: '动作声', startMs: 1000, endMs: 1300, offsetMs: 0, volume: 1,
+    }] }] });
+    const linked = bindEffectCue(withSfx, shot.id, {
+      name: '对白结束触发', driver: { kind: 'dialogue', id: line.id, edge: 'end' },
+      audioClipIds: [effectId], layerIds: [], eventIds: [],
+    }).project;
+    expect(canTrimBoundAudioEdges(linked.shots[0]!, line.id)).toBe(false);
+    const editor = new EditorProjectStore();
+    editor.open(input.projectRoot, linked);
+    const store = new DialogueStore(editor, { getCurrentShotId: () => shot.id },
+      service, { getSnapshot: () => ({ currentTimeMs: 0 }) }, { select: vi.fn() });
+    const before = editor.getSnapshot();
+    expect(() => store.trimBoundAudioEdges({ dialogueId: line.id, sourceStartMs: 100, sourceEndMs: 800 }))
+      .toThrow(/联动/u);
+    expect(editor.getSnapshot()).toBe(before);
+    expect(before!.project.shots[0]!.audioClips.find(row => row.id === effectId)).toMatchObject({ startMs: 1000, endMs: 1300 });
+    expect(before!.dirty).toBe(false);
+    // The old manual transaction would really retime the independent SFX.
+    store.editBoundAudio({ dialogueId: line.id, startMs: 0, sourceStartMs: 100, sourceEndMs: 800 });
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips.find(row => row.id === effectId))
+      .toMatchObject({ startMs: 700, endMs: 1000 });
+
+    const eventId = '90000000-0000-4000-8000-000000000209';
+    const withAction = ProjectSchema.parse({ ...withSfx, shots: withSfx.shots.map(row => row.id !== shot.id ? row :
+      { ...row, timelineEvents: [...row.timelineEvents, {
+        id: eventId, layerId: IDS.layerChar, type: 'move', startMs: 1000, endMs: 1500,
+        from: { x: 0, y: 0 }, to: { x: 50, y: 0 }, easing: 'linear',
+      }] }) });
+    const anchored = editDialogueAnchor(withAction, { shotId: shot.id, dialogueId: line.id, edge: 'end', eventId });
+    editor.open(input.projectRoot, anchored);
+    const anchoredBefore = editor.getSnapshot();
+    expect(canTrimBoundAudioEdges(anchored.shots[0]!, line.id)).toBe(false);
+    expect(() => store.trimBoundAudioEdges({ dialogueId: line.id, sourceStartMs: 100, sourceEndMs: 800 }))
+      .toThrow(/联动/u);
+    expect(editor.getSnapshot()).toBe(anchoredBefore);
+
+    // Unlinked exact same edit invokes the formal transaction and one Undo.
+    editor.open(input.projectRoot, withSfx);
+    store.trimBoundAudioEdges({ dialogueId: line.id, sourceStartMs: 100, sourceEndMs: 800 });
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips.find(row => row.id === line.audioClipId))
+      .toMatchObject({ offsetMs: 100, startMs: 0, endMs: 700 });
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips.find(row => row.id === effectId))
+      .toMatchObject({ startMs: 1000, endMs: 1300 });
+    editor.undo();
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips).toEqual(withSfx.shots[0]!.audioClips);
   });
 
   it('keeps trailing silence when a WAV has no catalog duration', async () => {

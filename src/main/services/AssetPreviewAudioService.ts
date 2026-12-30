@@ -175,7 +175,10 @@ export class AssetPreviewAudioService {
     const asset = project?.assets.find(candidate => candidate.id === request.assetId);
     if (asset?.kind !== 'audio' || asset.sha256 !== request.sha256) return null;
     const key = JSON.stringify([request.projectRoot, request.assetId, request.sha256]);
-    let pending = this.silenceBySource.get(key);
+    // Explicit edge trimming rechecks source bytes instead of trusting a
+    // previously cached silence analysis.
+    let pending = purpose === 'trim' ? this.readDialogueSilence(request, asset.durationMs).catch(() => null)
+      : this.silenceBySource.get(key);
     if (!pending) {
       pending = this.readDialogueSilence(request, asset.durationMs).catch(() => null);
       this.silenceBySource.set(key, pending);
@@ -186,6 +189,18 @@ export class AssetPreviewAudioService {
     }
     const raw = await pending;
     if (!raw) return null;
+    if (purpose === 'trim') {
+      // Read after the final awaited analysis/temp-file cleanup just as the
+      // recognition path does. The catalog hash alone cannot witness a
+      // recording being replaced externally during the decoder invocation.
+      if (!(await this.read(request)).ok) return null;
+      const current = this.borrowValidatedProject
+        ? this.borrowValidatedProject(request.projectRoot)
+        : this.getCurrentProjectSnapshot?.(request.projectRoot)?.project ?? null;
+      const currentAsset = current?.assets.find(row => row.id === request.assetId);
+      if (currentAsset?.kind !== 'audio' || currentAsset.sha256 !== asset.sha256 ||
+          currentAsset.relativePath !== asset.relativePath || currentAsset.durationMs !== asset.durationMs) return null;
+    }
     // Mouth animation bridges clicks and brief gaps. For a door hit, that
     // click may be the entire cue. Never merge it into the adjacent silence.
     const joined: DialogueSilenceIntervals = [];

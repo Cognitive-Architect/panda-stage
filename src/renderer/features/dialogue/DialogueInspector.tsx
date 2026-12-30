@@ -3,6 +3,8 @@ import { contextualVoiceProfileId } from '../../../domain/selectors/dialogueVoic
 import { DialogueVoiceSpliceControls } from './DialogueVoiceSpliceControls';
 import { DialogueAnchors } from './DialogueAnchors';
 import { readClipOnset } from './clipOnset';
+import { DialogueEdgeTrimControl } from './DialogueEdgeTrimControl';
+import { canTrimBoundAudioEdges } from '../../../domain/services/DialogueService';
 import { MouthPoseDraftControl } from './MouthPoseDraftControl';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
@@ -678,6 +680,15 @@ export function DialogueInspector({
         </label>
         <button type="submit" className="dialogue-secondary-action">应用配音范围</button>
       </form>
+      {!readOnly && snapshot && audioAsset?.sha256 && canTrimBoundAudioEdges(shot, dialogue.id) && <DialogueEdgeTrimControl
+        key={JSON.stringify([snapshot.revision, audioAsset.sha256, audioClip.id, audioClip.startMs, audioClip.endMs, audioClip.offsetMs])}
+        projectRoot={snapshot.projectRoot} asset={audioAsset} clip={audioClip}
+        isCurrent={() => editorProjectStore.getSnapshot() === snapshot &&
+          editorProjectStore.getProjectInstanceId() === instance && shotStore.getCurrentShotId() === shot.id &&
+          isCurrentDockedTarget()}
+        apply={crop => {
+          if (!report('audio', () => dialogueStore.trimBoundAudioEdges({ dialogueId: dialogue.id, ...crop }), '无法应用首尾裁切。')) throw Error('无法应用首尾裁切。');
+        }} />}
     </details>
   ) : null;
   const audioBindingControl = timed ? (

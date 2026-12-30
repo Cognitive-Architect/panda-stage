@@ -276,6 +276,10 @@ export class DialogueStore {
     this.editShot((project, shotId) => this.service.editBoundAudio(project, { ...input, shotId }), '精调对白配音');
   }
 
+  trimBoundAudioEdges(input: Pick<EditBoundDialogueAudioInput, 'dialogueId' | 'sourceStartMs' | 'sourceEndMs'>): void {
+    this.editShot((project, shotId) => this.service.trimBoundAudioEdges(project, { ...input, shotId }), '裁切对白首尾静音');
+  }
+
   unbindAudio(dialogueId: string): void {
     this.editShot(
       (project, shotId) => this.service.unbindAudio(project, shotId, dialogueId),
