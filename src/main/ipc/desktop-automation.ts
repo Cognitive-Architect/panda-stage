@@ -2424,14 +2424,14 @@ export async function startDesktopAutomation(options: {
               socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
             }
           }
-          reply(liveJobReceipt('observation', jobs.inspectAuthorized ? await jobs.inspectAuthorized(command, async ({ session, revision, root, dirty }) => {
+          reply(jobs.inspectAuthorized ? await jobs.inspectAuthorized(command, async ({ session, revision, root, dirty }) => {
             // A CLI edit can finish just before the autosave snapshot arrives.
             // Reuse the workbench's live scope check for a completed silhouette.
             const editor = options.getWindow();
             if (!editor || editor.isDestroyed() || editor.webContents.isLoadingMainFrame()) return false;
             return new Promise<boolean>(resolve => readObservationScope(editor, session, revision, scope =>
               resolve(scope.ok && scope.root === root && scope.dirty === dirty)));
-          }) : jobs.inspect(command)));
+          }) : jobs.inspect(command));
         } else if (single) {
           let result = single.inspect(command);
           if (single.requestTracked && result.ok && ['completed', 'failed', 'cancelled'].includes(String(result.data.status)) && !result.data.cancelling) {

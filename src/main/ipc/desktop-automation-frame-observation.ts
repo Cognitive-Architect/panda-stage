@@ -1,5 +1,6 @@
 import { planRehearsalBeatWindow, rehearsalBeatLane, type BeatLane, type BeatWindowPlan } from '../../domain/services/RehearsalBeatObservation';
 import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
+import { liveJobReceipt } from './desktop-automation-jobs';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
 import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
 import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
@@ -4556,6 +4557,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   function inspect(cmd: JobCommand): DesktopAutomationResult {
+    return liveJobReceipt('observation', inspectObservation(cmd));
+  }
+
+  function inspectObservation(cmd: JobCommand): DesktopAutomationResult {
     const batch = consumers.get(cmd.jobId)?.batch ?? batches.get(cmd.jobId);
     if (batch) {
       const describeResult = (materializePrefix = true) => batch.silhouette ? describeSilhouette(batch, batch.silhouette)
@@ -5384,13 +5389,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           current = current && sameSnapshot(getIdentity(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
         }
         if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');
-        return ok(observationStatusView(
-          describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'), cmd.receiptMode));
+        return liveJobReceipt('observation', ok(observationStatusView(
+          describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'), cmd.receiptMode)));
       }
       const job = jobs.get(cmd.jobId);
       if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);
       if (!await canDeliver(job)) return fail('REVISION_CONFLICT', '表演认可或保存来源已变化，请重新查找。');
-      return ok(observationStatusView(job.protectedWindow ? describeProgress(job) : describe(job), cmd.receiptMode));
+      return liveJobReceipt('observation', ok(observationStatusView(job.protectedWindow ? describeProgress(job) : describe(job), cmd.receiptMode)));
     },
     inspect,
 
