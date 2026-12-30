@@ -71,6 +71,7 @@ import {
   frameTimeMs,
   isValidFrameTime,
   lastValidFrameTime,
+  resolveTimelineFrameTime,
 } from '../timeline/frame-grid';
 import { normalizeLayerRotation } from './LayerService';
 import { PositionProjectService } from './PositionProjectService';
@@ -612,6 +613,54 @@ export class LayerMotionService {
       ...clip,
       tracks: nextTracks,
     });
+  }
+
+  /** Combine a shot-local series before validating the composed animation once. */
+  applyKeySeries(
+    project: Project, input: LayerMotionTargetInput,
+    keys: readonly { timeMs: number; values: Partial<LayerMotionValues> }[], snap: boolean,
+  ): Project {
+    const { shot, layer } = assertMutableLayerContext(project, input.shotId, input.layerId);
+    const frames = new Map<number, Partial<LayerMotionValues>>();
+    for (const key of keys) {
+      if (!Number.isFinite(key.timeMs) || key.timeMs < 0 || key.timeMs > shot.durationMs) {
+        throw new Error(`镜头“${shot.name}”的 ${key.timeMs} ms 超出镜头范围。`);
+      }
+      const time = snap ? resolveTimelineFrameTime(key.timeMs, shot.durationMs, project.fps) : key.timeMs;
+      assertValidFrame(shot, time);
+      validateMotionPatch(key.values);
+      const values: Partial<LayerMotionValues> = frames.get(time) ?? {};
+      for (const property of Object.keys(key.values) as AnimationProperty[]) {
+        const value = key.values[property];
+        if (value === undefined) continue;
+        if (values[property] !== undefined && values[property] !== value) {
+          throw new Error(`镜头“${shot.name}” F${frameIndexForTimeMs(time, project.fps)} 的 ${property} 数值冲突，请保留一个值或分到不同帧。`);
+        }
+        values[property] = value;
+      }
+      frames.set(time, values);
+    }
+    const existing = layerRootMotionClip(layer);
+    const clip = existing ? structuredClone(existing) : createLayerAnimationClip(project, shot.id, layer.id);
+    const target = layerTargetRef(layer.id);
+    for (const [time, values] of frames) {
+      const missing = { ...values };
+      let anchored = false;
+      for (const track of clip.tracks) {
+        if (track.target.kind !== 'layer' || track.target.layerId !== layer.id) continue;
+        const key = track.keys.find(candidate => candidate.timeMs === time);
+        if (!key) continue;
+        if (key.dialogueAnchorId) anchored = true;
+        const value = values[track.property];
+        if (value === undefined) continue;
+        key.value = value;
+        delete missing[track.property];
+      }
+      if (!Object.keys(missing).length) continue;
+      if (anchored) throw new Error('Cannot add a new unlinked property to a dialogue-anchored frame.');
+      clip.tracks = pasteTargetKeySnapshotAtTime(clip.tracks, target, shot.durationMs, time, missing);
+    }
+    return this.commitLayerClip(project, shot.id, layer.id, clip, [...frames.keys()]);
   }
 
   /** Write relative Property Track keys at `input.timeMs` (no static Layer write). */

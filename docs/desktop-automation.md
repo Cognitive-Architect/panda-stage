@@ -132,7 +132,7 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 给角色的一条腿、手臂等分件写一段表演时，在 `character.part.keyframe` 指定 `shotId`、`layerId`、`partId` 和 `edit:{kind:"upsert-many",keys:[{timeMs:0,values:{"transform.offsetX":0}},{timeMs:125,values:{"transform.offsetX":5}}]}`。一次最多 100 个不同画格，写入当前镜头。相同姿势在不同画格会分别保留，用于停顿。任一项失败都不改变镜头，成功后可整体撤销。不会修改素材库中的角色。
 
-对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。
+对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 组根属性值。镜头内时间按工程帧率吸附，同帧同属性同值合并，异值指出冲突帧。保留已有曲线和对白锚点，缩放按基础值与关键帧倍率相乘后检查。任一项失败整批不生效，成功只增加一笔历史，重复净零不写。
 
 普通 X/Y 组选段与拟音共同平移使用现有 `layer.keyframe` / `edit.kind:"retime-position-group"`，在精确 `entries`、授权半开范围 `startMs/endMs` 和可选 `protectedRanges` 外加 `soundGroup:{anchor:{layerId,property,timeMs},clips:[{expected:<实际音频片段完整对象>,mode:"follow"|"fixed"}],markers:[<实际选中普通时间标记>]}`。共享源镜明确传 `sequenceId/occurrenceId`，仅该出场的独立 Take 变化。节拍键必须属于所选 X/Y 键，带声平移的各项 `offsetFrames` 一致。明确设置 `soundGroup.eventMapping:"selected-key"` 后也可使用原生 `entries[].frames` 变速：同对象双轴的选段、起点偏移和时长须一致，按所选节拍键实际映射到的帧位差移动标记及指定拟音，保持既有声画偏差；未明确映射不猜测其他事件。声音仍不改变原速、裁切或时长；同一拟音既显式选择又由标记驱动只移动一次。固定音不移动；标记已绑定的固定音沿用正式关联锁定。未授权的其他关联、对白、接触、共享范围和不可保持的时差拒绝整组，预览 `preview:true` 返回实际键、节拍键映射前后时间与指定声音起点变更/随动关系，零写；去除预览参数并核对当前 revision 后一次事务及 Undo。GUI 从原曲线组选段面板、精确 SFX 多选及明确标记/节拍键进入相同规划。此候选显示实际画面草稿和声位变化，不代表已完成原速听感验收。
 

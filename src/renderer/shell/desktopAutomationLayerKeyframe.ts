@@ -226,11 +226,7 @@ export function applyDesktopLayerKeyframe(
         }
       }
     }
-    // Compose the existing domain edits in memory. The outer formal edit validates
-    // and publishes the result once; any rejected point leaves the whole request unchanged.
-    const next = edit.keys.reduce((draft, { timeMs, values }) => applyDesktopLayerKeyframe(draft, {
-      ...command, edit: { kind: 'upsert', timeMs, values },
-    }).project, project);
+    const next = motion.applyKeySeries(project, { shotId, layerId }, edit.keys, edit.kind === 'upsert-many');
     return { project: next, label: '批量编辑图层关键帧', value: {
       shotId, layerId, action: edit.kind, timeDomain: 'shot-local', requestedKeyCount: edit.keys.length,
     } };

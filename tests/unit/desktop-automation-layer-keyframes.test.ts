@@ -451,6 +451,33 @@ it('plans and scales only addressed property keys, retaining unselected keys, va
   expect(view.snapshot().project).toEqual(before.project);
 });
 
+it('combines matching values on a snapped frame and rejects conflicting values without partial edits', () => {
+  const view = workspace();
+  const before = view.snapshot();
+  const key = (timeMs: number, x: number) => ({ timeMs, values: { 'transform.offsetX': x } });
+  expect(view.keyframe({ kind: 'upsert-many', keys: [key(41, 5), key(42, 7)] }))
+    .toMatchObject({ ok: false, message: expect.stringMatching(/F1.*offsetX.*冲突/) });
+  expect(view.snapshot()).toBe(before);
+  expect(view.keyframe({ kind: 'upsert-many', keys: [key(41, 5), key(42, 5),
+    { timeMs: 42, values: { 'transform.offsetY': 3 } }] })).toMatchObject({ ok: true });
+  expect(view.layer().shotMotion!.tracks.map(track => track.keys.map(k => [k.timeMs, k.value])))
+    .toEqual([[[0, 0], [42, 5]], [[0, 0], [42, 3]]]);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+});
+
+it('explains an illegal composed scale with the shot, axis, frame and correction', () => {
+  const base = buildProject();
+  const layer = base.shots[0]!.layers.find(item => item.id === IDS.layerAsset)!;
+  layer.scaleX = 0.88;
+  const view = workspace(base, { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const before = view.snapshot();
+  const response = view.keyframe({ kind: 'upsert-many', keys: [{ timeMs: 125, values: { 'transform.scaleX': 0.05 } }] });
+  expect(response).toMatchObject({ ok: false, message: expect.stringContaining(view.shot().name) });
+  expect(response).toMatchObject({ message: expect.stringMatching(/F3.*scaleX.*0\.88.*0\.05.*0\.044.*0\.05–20.*调高/) });
+  expect(view.snapshot()).toBe(before);
+});
+
 it('edits 100 keys in one native Undo, keeps net zero, and refuses the entire invalid batch', () => {
   const base = buildProject();
   const large = { ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 5000 })) };

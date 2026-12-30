@@ -672,7 +672,7 @@ const transformKeyframeValues = z.partialRecord(TransformAnimationPropertySchema
   .refine(values => Object.keys(values).length > 0, 'Provide at least one authored transform key value.');
 const transformKeyframeSeries = z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
   timeMs: TimeMsSchema, values: transformKeyframeValues,
-})).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Provide unique authored frame times.') });
+})).min(1).max(100) });
 const StagePickTokenSchema = z.strictObject({
   projectId: z.uuid(),
   instanceId: z.number().int().nonnegative(),
@@ -950,7 +950,8 @@ const characterPartKeyframeStep = z.strictObject({ name: z.literal('character.pa
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('pivot'), pivot: TargetLocalPivotSchema }),
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: transformKeyframeValues }),
-    transformKeyframeSeries,
+    transformKeyframeSeries.refine(({ keys }) => new Set(keys.map(key => key.timeMs)).size === keys.length,
+      'Provide unique authored frame times.'),
     z.strictObject({ kind: z.literal('appearance'), timeMs: TimeMsSchema, visible: z.boolean().optional(),
       opacity: z.number().min(0).max(1).optional() }).refine(row => row.visible !== undefined || row.opacity !== undefined),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
