@@ -574,7 +574,7 @@ function projectResolvedMouth(
     }
 
     if (shouldOpenFromDialogue && restPose?.target.kind === 'mouth') {
-      const openPose = poseSet?.poses.find(({ id }) => id === poseSet.analyzerMapping.open);
+      const openPose = independent?.open ?? poseSet?.poses.find(({ id }) => id === poseSet.analyzerMapping.open);
       changed = true;
       return { ...layer, mouthPose: openPose?.target.kind === 'mouth' ? openPose : restPose };
     }

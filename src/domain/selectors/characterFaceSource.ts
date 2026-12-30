@@ -30,10 +30,15 @@ export function independentMouthPair(character: Character) {
   const set = character.mouthPoseSet;
   if (character.mode !== 'adaptive-parts' || !character.faceBinding?.keepBase || set?.driveMode !== 'mouth-poses') return;
   const rest = set.poses.find(pose => pose.id === set.restPoseId);
-  const open = set.poses.find(pose => pose.id === set.analyzerMapping.open);
-  if (rest?.target.kind === 'mouth' && open?.target.kind === 'mouth' && open.id !== rest.id &&
-      rest.target.partId !== character.faceBinding.targetPartId && open.target.partId === rest.target.partId) {
-    return { rest, open };
+  if (rest?.target.kind !== 'mouth' || rest.target.partId === character.faceBinding.targetPartId) return;
+  const mapping = set.analyzerMapping;
+  // New sets map every category to rest. Reuse a configured opening on this same Part.
+  const candidates = mapping.open === rest.id ? [mapping.wide, mapping.round] : [mapping.open];
+  for (const id of candidates) {
+    const open = set.poses.find(pose => pose.id === id);
+    if (open?.target.kind === 'mouth' && open.id !== rest.id && open.target.partId === rest.target.partId) {
+      return { rest, open };
+    }
   }
 }
 

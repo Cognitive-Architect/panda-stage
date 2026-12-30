@@ -354,7 +354,8 @@ it.each([false, true])('uses one independent mouth for open/rest cues and restor
             { id: open, name: '开口', target, source: { kind: 'image', assetId: MOUTH_OPEN_ASSET } },
             ...(!subtree ? [{ id: crypto.randomUUID(), name: '整脸', target: { kind: 'face' }, source: faceSource(1) }] : []),
           ],
-          driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open, wide: open, closed: rest, round: open },
+          driveMode: 'mouth-poses', restPoseId: rest,
+          analyzerMapping: { rest, open: subtree ? rest : open, wide: open, closed: rest, round: open },
         } } : character),
   });
   edited = upsertMouthCueEventAtTime(edited, shotId, layerId, 'open', 250);
