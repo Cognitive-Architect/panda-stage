@@ -119,3 +119,23 @@ export function clipObservationPcmPrefix(bytes: Uint8Array, frameCount: number, 
   result.set(bytes.subarray(wave.dataOffset, wave.dataOffset + count), 44);
   return result;
 }
+
+/** Measure digital rails in the complete, exact-duration retained observation WAV.
+ * Full-scale integer samples are evidence, not proof of clipping cause or listening. */
+export function measureObservationPcm16(bytes: Uint8Array, durationMs: number) {
+  const pcm = clipObservationPcmPrefix(bytes, durationMs, 1000, durationMs);
+  const wave = readCanonicalPcm16(pcm, pcm.byteLength)!;
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  let peakMagnitude = 0, railSamples = 0;
+  let firstRailSampleFrame: number | undefined;
+  for (let offset = 44; offset < pcm.byteLength; offset += 2) {
+    const value = view.getInt16(offset, true);
+    peakMagnitude = Math.max(peakMagnitude, Math.abs(value));
+    if (value === -32768 || value === 32767) {
+      railSamples++;
+      firstRailSampleFrame ??= Math.floor((offset - 44) / wave.blockAlign);
+    }
+  }
+  return { channels: wave.channels, sampleRate: 48000 as const, sampleFrames: wave.dataBytes / wave.blockAlign,
+    peakMagnitude, railSamples, firstRailSampleFrame };
+}

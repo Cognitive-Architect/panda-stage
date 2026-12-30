@@ -146,6 +146,7 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     ok: true as const, data: { revision: 5, status: 'completed', playbackAvailable: true,
       candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
         { id: candidateId, version: 3, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit: { ...audit,
+          soundReview: 'available-not-listened', soundLevelEvidence: { basis: 'retained-pcm16-lane', startMs: 833, endMs: 1625, channels: 2, sampleRate: 48000, sampleFrames: 38016, peakMagnitude: 32768, railSamples: 2, firstRail: { sampleFrame: 24000, sampleTimeMs: 1333, frame: 32, timeMs: 1333 } },
           pictureEvidence: { referenceId: setId, candidateId, region: { x: 0, y: 0, width: 2, height: 2 }, compared: [], unexamined: [], changes: [], firstChangeCertainInRange: false },
           authoredNotes: [{ candidateId, category: 'seam', frame: 32, text: '人工露缝', retainedFrame: true, timeMs: location.timeMs, layerId, evidence: { candidateVersion: 3, picture: 'retained-not-inspected', sound: 'unavailable', reference: { candidateId: setId, candidateVersion: 1, picture: 'retained-not-inspected', timeMs: location.timeMs } } }] } }] },
   }));
@@ -202,6 +203,10 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     expect(peaks).toHaveLength(2);
     await act(async () => peaks[1]!.click());
     expect(jumpToAudit).toHaveBeenNthCalledWith(5, shotId, { timeMs: location.timeMs, layerIds: [layerId], boneId }, 5, candidateId, 3);
+    expect(host.textContent).toContain('满幅样本 2 个（削波疑点，非成因判断）');
+    const railJump = [...host.querySelectorAll('button')].find(row => row.textContent === '定位满幅画格')!;
+    await act(async () => railJump.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(6, shotId, { timeMs: 1333, layerIds: [] }, 5, candidateId, 3);
     const [, locator, observedRevision, selected] = jumpToAudit.mock.calls[1]!;
     await expect(preload.api!.desktopAutomation.rehearsal({ name: 'rehearsal', session,
       action: { kind: 'preview', setId, candidateId: selected, shotId,

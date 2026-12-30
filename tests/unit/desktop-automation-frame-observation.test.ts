@@ -11,7 +11,8 @@ import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-au
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
-import { clipObservationPcmPrefix, readWaveMetadata } from '../../src/shared/wave-audio-metadata';
+import { encodeStereoPcm16Wav } from '../../src/main/services/audio-inprocess-mixer';
+import { clipObservationPcmPrefix, measureObservationPcm16, readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
@@ -54,7 +55,7 @@ async function fixture(run: (setup: {
   replaceSnapshot(next?: Project): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
-  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound: boolean | number = false, readVisualEpoch?: () => string | undefined) {
+  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound: boolean | number | Uint8Array = false, readVisualEpoch?: () => string | undefined) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -71,7 +72,7 @@ async function fixture(run: (setup: {
   } : {}) };
   let project = projectOverride ?? ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
   if (actualSound) {
-    const bytes = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+    const bytes = actualSound instanceof Uint8Array ? actualSound : await readFile('tests/fixtures/assets/熊猫 声音.wav');
     const id = randomUUID();
     await mkdir(path.join(root, 'assets'), { recursive: true });
     await writeFile(path.join(root, 'assets/voice.wav'), bytes);
@@ -81,7 +82,7 @@ async function fixture(run: (setup: {
       shots: project.shots.map(shot => shot.id !== secondShotId ? shot : { ...shot, audioClips:
         Array.from({ length: typeof actualSound === 'number' ? actualSound : 1 }, (_, index) =>
           ({ id: randomUUID(), name: 'Existing audio fixture', assetId: id, role: 'sfx',
-            startMs: index * 250, endMs: (index + 1) * 250, offsetMs: 0, volume: 1 })),
+            startMs: index * 250, endMs: (index + 1) * 250, offsetMs: 0, volume: actualSound instanceof Uint8Array ? 1.5 : 1 })),
       }) });
   }
   if (authored) project = new DialogueService().createManyTimed(project, { shotId: secondShotId, lines: [{
@@ -159,6 +160,67 @@ async function fixture(run: (setup: {
 }
 
 describe('formal desktop frame observation', () => {
+  it('measures exact PCM rail samples, silence and rejects an incomplete observation waveform', () => {
+    const silence = new Float32Array(480 * 2);
+    expect(measureObservationPcm16(encodeStereoPcm16Wav(silence), 10)).toEqual({
+      channels: 2, sampleRate: 48000, sampleFrames: 480, peakMagnitude: 0, railSamples: 0, firstRailSampleFrame: undefined,
+    });
+    silence[11] = -1;
+    silence[12] = 1;
+    silence[13] = 0.5;
+    const wave = encodeStereoPcm16Wav(silence);
+    expect(measureObservationPcm16(wave, 10)).toEqual({
+      channels: 2, sampleRate: 48000, sampleFrames: 480, peakMagnitude: 32768, railSamples: 2, firstRailSampleFrame: 5,
+    });
+    expect(() => measureObservationPcm16(wave, 11)).toThrow();
+    expect(() => measureObservationPcm16(wave.subarray(0, -2), 10)).toThrow();
+  });
+
+  it('reports actual full-scale samples in a retained native rehearsal soundtrack and withdraws the evidence with the waveform', async () => {
+    const pcm = new Float32Array(48_000 * 0.25 * 2);
+    // Synthetic stereo plateau, with explicit 1.5× gain in the fixture to reach the output rail.
+    pcm.fill(1, 4800 * 2, 6000 * 2);
+    const wave = encodeStereoPcm16Wav(pcm);
+    await fixture(async ({ root, observation, request, result, readProject }) => {
+      const setId = randomUUID();
+      const before = readProject();
+      const action = { kind: 'observe' as const, setId, shotId: request.shotId, jobId,
+        expectedRevision: request.expectedRevision, candidateIds: [setId], output: { width: 2, height: 2 },
+        continuous: { startFrame: 1, endFrame: 4, audit: {} } };
+      expect(observation.requestRehearsal(action, request.session, root, [{ id: setId, label: '原版', version: 1, changes: [] }]).ok).toBe(true);
+      const receipt = await result();
+      expect(receipt).toMatchObject({ status: 'completed', candidates: [{ audit: {
+        soundReview: 'available-not-listened', soundLevelEvidence: {
+          basis: 'retained-pcm16-lane', startMs: 42, endMs: 208, sampleRate: 48000,
+          channels: 2, peakMagnitude: 32767, railSamples: expect.any(Number), firstRail: { frame: 2, timeMs: 83 },
+        },
+      } }] });
+      const lane = (receipt.candidates as Array<{ audioPath: string; audit: { soundLevelEvidence: { railSamples: number } } }>)[0]!;
+      const retained = await readFile(lane.audioPath);
+      const meta = readWaveMetadata(retained)!;
+      let railSamples = 0;
+      for (let i = meta.dataOffset!; i < meta.dataOffset! + meta.dataBytes; i += 2) {
+        const sample = retained.readInt16LE(i);
+        if (sample === -32768 || sample === 32767) railSamples++;
+      }
+      expect(railSamples).toBeGreaterThan(0);
+      expect(lane.audit.soundLevelEvidence.railSamples).toBe(railSamples);
+      const diagnostic = data(observation.inspect({ name: 'job.status', jobId, receiptMode: 'diagnostic' }));
+      expect(diagnostic).toMatchObject({ candidates: [{ audit: { soundLevelEvidence: lane.audit.soundLevelEvidence } }] });
+      expect(JSON.stringify(diagnostic)).not.toContain(lane.audioPath);
+      const summary = data(observation.summarizeRehearsalFrames({ name: 'rehearsal.frame.summary', jobId, shotId: request.shotId,
+        session: request.session, expectedRevision: request.expectedRevision, budget: { level: 'custom', maxImages: 1 } }, root));
+      expect(summary).toMatchObject({ groups: [{ frameIndex: 2, reason: 'audit-evidence' }], auditEvidence: {
+        candidates: [{ soundLevelEvidence: lane.audit.soundLevelEvidence }] } });
+      await writeFile(lane.audioPath, Buffer.from('changed retained waveform'));
+      const invalidated = data(observation.inspect({ name: 'job.status', jobId }));
+      const invalidatedAudit = (invalidated.candidates as Array<{ audit: unknown }>)[0]!.audit;
+      expect(invalidatedAudit).not.toHaveProperty('soundLevelEvidence');
+      expect(invalidatedAudit).toMatchObject({ retainedFrames: [{ startFrame: 1, endFrame: 4 }] });
+      expect(readProject()).toEqual(before);
+    }, false, false, undefined, undefined, undefined, wave);
+  });
+
   it.each(['share', 'cancel-first', 'cancel-second', 'epoch', 'different-frame', 'unknown-epoch', 'source-change'] as const)('shares only an exact in-flight still: %s', async mode => {
     const base = buildProject();
     const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
